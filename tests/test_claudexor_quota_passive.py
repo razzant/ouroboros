@@ -633,20 +633,25 @@ def test_confirmed_account_write_fences_another_clients_earlier_read(passive_eng
         roster_read.set()
         return result
 
-    def hold_sibling(_request):
-        sibling_entered.set()
-        assert release.wait(10)
+    held_calls = 0
+
+    def hold_first_sibling(_request):
+        nonlocal held_calls
+        held_calls += 1
+        if held_calls == 1:
+            sibling_entered.set()
+            assert release.wait(10)
 
     monkeypatch.setattr(wire.ClaudexorGateway, "credential_profiles", read_roster)
     delayed_path = "/v2/quota" if view else "/v2/agent-capabilities"
-    engine.state["hooks"][delayed_path] = hold_sibling
+    engine.state["hooks"][delayed_path] = hold_first_sibling
     engine.provision()
     app = Starlette(routes=[
         Route("/api/claudexor/status", api_claudexor_status),
         Route("/api/claudexor/credential-profiles/{harness}/{profile_id}",
               api_claudexor_credential_profile, methods=["PATCH", "DELETE"]),
     ])
-    with TestClient(app) as reader, TestClient(app) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+    with TestClient(app) as reader, TestClient(app) as writer, ThreadPoolExecutor(max_workers=2) as pool:
         pending = pool.submit(reader.get, "/api/claudexor/status" + view)
         try:
             assert roster_read.wait(5) and sibling_entered.wait(5)
@@ -654,10 +659,14 @@ def test_confirmed_account_write_fences_another_clients_earlier_read(passive_eng
             confirmed = writer.request(method,
                 "/api/claudexor/credential-profiles/claude/work-research", **arguments)
             assert confirmed.status_code == 200
+            if view:
+                current = pool.submit(writer.get, "/api/claudexor/status" + view).result(5).json()
+                assert not pending.done(), "post-write quota GET must answer under its new revision before GET #1 releases"
         finally:
             release.set()
         late = pending.result(5).json()
-        current = reader.get("/api/claudexor/status" + view).json()
+        if not view:
+            current = reader.get("/api/claudexor/status" + view).json()
     assert late["reads"]["accounts"] == "not_read" and late["unified_accounts"] is False
     assert not any(row["profile"]["enabled"] for row in late["profiles"].get("profiles", []))
     assert late["reads"]["quota"] == "ok", "account ordering never discards an independent quota read"
@@ -921,6 +930,65 @@ def test_mid_flight_account_change_fences_every_joined_passive_caller_and_error_
         assert fenced["quota"] == ENGINE_FRESHNESS_QUOTA["snapshots"]
     assert fresh["reads"] == {"catalog": "not_read", "accounts": "ok", "quota": "ok"}
     assert fresh["profiles"]["profiles"][0]["profile"]["enabled"] is False
+    assert claudexor_passive._PASSIVE_IN_FLIGHT == {}
+
+    # HTTP-to-HTTP revision straddle on one ASGI loop: GET #1 holds on /v2/quota after reading enabled=True;
+    # _account_changed disables the profile; GET #2 answers accounts="ok" with enabled=False BEFORE GET #1 releases.
+    engine.state["responses"]["/v2/credential-profiles"] = {
+        "profiles": [deepcopy(_NAMED)], "harnessAccounts": [], "accountPools": [_POOL],
+    }
+    http_entered, http_roster_read, http_release = Event(), Event(), Event()
+    http_quota_calls = 0
+    real_roster = wire.ClaudexorGateway.credential_profiles
+
+    def spy_http_roster(gateway, **kwargs):
+        out = real_roster(gateway, **kwargs)
+        http_roster_read.set()
+        return out
+
+    def hold_first_http_quota(_request):
+        nonlocal http_quota_calls
+        http_quota_calls += 1
+        if http_quota_calls == 1:
+            http_entered.set()
+            assert http_release.wait(10)
+
+    with monkeypatch.context() as http_patch:
+        http_patch.setattr(wire.ClaudexorGateway, "credential_profiles", spy_http_roster)
+        engine.state["hooks"]["/v2/quota"] = hold_first_http_quota
+
+        async def _http_straddle():
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            def make_req():
+                return Request({"type": "http", "method": "GET", "path": "/api/claudexor/status",
+                                "query_string": b"view=quota", "headers": []}, receive)
+
+            get_1 = asyncio.create_task(api_claudexor_status(make_req()))
+            try:
+                await asyncio.to_thread(lambda: assert_ev(http_roster_read) and assert_ev(http_entered))
+                claudexor_accounts._account_changed("claude", "work-research", False, home=str(engine.config_dir))
+                engine.state["responses"]["/v2/credential-profiles"] = {
+                    "profiles": [{**_NAMED, "profile": {**_NAMED["profile"], "enabled": False}}],
+                    "harnessAccounts": [], "accountPools": [_POOL],
+                }
+                get_2_body = json.loads((await asyncio.wait_for(api_claudexor_status(make_req()), timeout=5)).body)
+                assert not get_1.done(), "HTTP GET #2 must not join pre-write HTTP GET #1's held flight"
+                assert get_2_body["reads"] == {"catalog": "not_read", "accounts": "ok", "quota": "ok"}
+                assert get_2_body["profiles"]["profiles"][0]["profile"]["enabled"] is False
+            finally:
+                http_release.set()
+            get_1_body = json.loads((await asyncio.wait_for(get_1, timeout=5)).body)
+            assert get_1_body["reads"] == {"catalog": "not_read", "accounts": "not_read", "quota": "ok"}
+            assert get_1_body["profiles"] == {} and get_1_body["unified_accounts"] is False
+
+        def assert_ev(ev):
+            assert ev.wait(5)
+            return True
+
+        asyncio.run(_http_straddle())
+    engine.state["hooks"].pop("/v2/quota", None)
     assert claudexor_passive._PASSIVE_IN_FLIGHT == {}
 
     # BaseException in _read_quota_payload runs once, propagates to leader + joined follower, and clears _PASSIVE_IN_FLIGHT.

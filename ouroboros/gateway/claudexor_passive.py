@@ -245,9 +245,6 @@ def _quota_payload(
     return _fence_accounts(copy.deepcopy(shared.result()), revision)
 
 
-_DEFAULT_QUOTA_PAYLOAD = _quota_payload
-
-
 async def await_quota_payload(
     *,
     revision: int | None = None,
@@ -256,13 +253,9 @@ async def await_quota_payload(
     to_thread: Callable[..., Any] = asyncio.to_thread,
 ) -> dict[str, Any]:
     """Acquire or join the in-flight Future on the loop before dispatching worker I/O."""
-    rev = _account_revision() if revision is None else revision
-    if _quota_payload is not _DEFAULT_QUOTA_PAYLOAD:
-        raw = (await to_thread(_quota_payload) if model is None and request_kind == "text"
-               else await to_thread(lambda: _quota_payload(model=model, request_kind=request_kind)))
-        return _fence_accounts(copy.deepcopy(raw), rev)
     from ouroboros.claudexor_daemon import owned_config_dir
 
+    rev = _account_revision() if revision is None else revision
     home = Path(owned_config_dir())
     key = (str(home), model, request_kind, rev)
     shared, owner = _acquire_in_flight(key, join=True)

@@ -948,7 +948,7 @@ def prepared_wrapup_candidate(
         drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs or ".").parent,
         task_id=ctx.task_id, event_queue=ctx.event_queue,
         use_local=ctx.active_use_local,
-        task_attempt=ctx.accumulated_usage.get("_task_attempt"),
+        task_attempt=ctx.accumulated_usage.get("_task_attempt"), round_idx=getattr(ctx, "round_idx", None),
         deadline_ts=ctx.deadline_ts,
         model_role=options["model_role"],
         model_account_override=options["model_account_override"],

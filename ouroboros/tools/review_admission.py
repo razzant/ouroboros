@@ -383,6 +383,7 @@ def skill_credential_admission(plan: dict) -> tuple:
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import resolve_target
+    from ouroboros.provider_models import provider_for_model
     from ouroboros.remote_engines import engine_connection
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_model_routes import adaptive_quorum
@@ -404,7 +405,8 @@ def skill_credential_admission(plan: dict) -> tuple:
                 f"Reviewer {seat} needs credentials for {exc.connection}. "
                 "Add an API key or sign in under Settings › Accounts and keys, then run Review.")}
         except ConnectionUnavailable as exc:
-            remote = exc.connection.startswith("claudexor@")
+            # A remote engine fails a session seat's engine or a claudexor route; the grammar stays in provider_models.
+            remote = plan["routes"][i] == ReviewRouteKind.AGENT_SESSION or provider_for_model(model) == "claudexor"
             page = "Claudexor engines" if remote else "Accounts and keys"
             refusals[i] = {"kind": "remote_engine_connection_unavailable" if remote else exc.code, "seat_id": seat, "message": (
                 f"Reviewer {seat} cannot use the {exc.connection} connection ({exc.reason.replace('_', ' ')}). "

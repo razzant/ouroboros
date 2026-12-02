@@ -190,15 +190,21 @@ def estimate_context_prompt_tokens(
         return text
 
     shapes = _request_shapes(visible(messages), tools, provider, reasoning_effort)
-    from ouroboros.llm_openai_compatible import local_server_route
-
-    if local_server_route({"provider": provider, "base_url": base_url}):  # from the declarations visible() drops
+    if sends_local_copy(provider, base_url):  # from the declarations visible() drops
         from ouroboros.llm_messages import split_local_system_prefix
 
         local, moved = split_local_system_prefix(messages)
         shapes = ((visible(local), shapes[0][1]),) if moved else shapes
     longest = max(len(serialized(*shape)) for shape in shapes)
     return longest if chars else max(1, (longest + 3) // 4)
+
+
+def sends_local_copy(provider: str, base_url: str) -> bool:
+    """Whether a request on this route goes out as a local server's copy (``llm_openai_compatible.local_server_route``):
+    the estimator counts that copy, and a start walk keyed on it walks again only where it changes (#4620)."""
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    return local_server_route({"provider": provider, "base_url": base_url})
 
 
 def required_book_addition(plan: Any, mode: str) -> int:

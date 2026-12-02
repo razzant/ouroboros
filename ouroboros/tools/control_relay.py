@@ -69,8 +69,13 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
     try:  # a teller whose room cannot be read now sends nothing rather than return a note to a guessed room
         room = int(primary["chat_id"]) if primary else _teller_room(ctx)
     except (StoreError, ValueError) as exc:
+        refused = f"TELL_REJECTED: {target}: this work's room cannot be read now ({type(exc).__name__})"
+        if handed:  # two outcomes: the handover above is a durable write and stands, only the note was not sent
+            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
+                text=f"{handed} Its separate note was not sent: {refused}. Retry the note alone shortly.",
+                meta={"reason_code": "teller_room_unreadable", "arrival_handed": True}))
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE", meta={"reason_code": "teller_room_unreadable"},
-            text=f"TELL_REJECTED: {target}: this work's room cannot be read now ({type(exc).__name__}); nothing was sent. Retry shortly."))
+            text=f"{refused}; nothing was sent. Retry shortly."))
     event = {"type": "steer_task", "routing_token": relay_id, "relay_id": relay_id,
              "target_task_id": target, "message": note, "quotes": quotes,
              "summary": summary.strip() if isinstance(summary, str) else "",

@@ -17,7 +17,7 @@ import { modalNotice } from './toast.js';
 import {
     buttonHtml, catalogNeedsText, catalogWhoHtml, chipHtml, connectsServices, connectsText, countsAsYoursText, factsText, nameMatch, officialMarkHtml, plural,
     relativeAge, skillIconHtml, skillNames, skillOfferChanged, skipReviewButtonHtml, statusHtml, trustSentence, versionText,
-    skillTitle,
+    skillDoorNameHtml,
 } from './skill_presentation.js';
 
 const HIDDEN_KEY = 'ouroboros.skills.recommendedHidden';
@@ -250,7 +250,7 @@ export function renderBrowseCard(item, { state, categoryLabels = new Map(), show
         .filter((cat) => cat !== CONNECTORS || !connects).map((cat) => chipHtml(categoryLabels.get(cat) || cat, 'neutral')) : [])].join('');
     const icon = connects ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(item.icon, 18)}</span>` : '';
     return `<article class="ui-card marketplace-card skills-head-card" data-item="${id}" data-source="${escapeHtml(item.source_id)}">
-        <div class="skills-head-title">${icon}<button type="button" class="skills-card-name ui-hit-area" data-browse-action="open" data-item="${id}"><span data-i18n-authored>${escapeHtml(skillTitle(item))}</span><span class="skills-card-name-more" aria-hidden="true">›</span></button>${marks}</div>
+        <div class="skills-head-title">${icon}<button type="button" class="skills-card-name ui-hit-area" data-browse-action="open" data-item="${id}">${skillDoorNameHtml(item)}</button>${marks}</div>
         <p class="skills-card-purpose"${long ? ' data-browse-purpose-preview' : ''} data-i18n-authored>${escapeHtml(item.description || '')}</p>
         ${long ? `<button type="button" class="skills-read-more ui-hit-area" data-browse-action="open" data-item="${id}">Read more ›</button>` : ''}
         <div class="skills-card-meta-lines">
@@ -293,7 +293,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             <input type="search" class="ui-control skills-search" data-browse-search placeholder="Search skills" aria-label="Search skills" autocomplete="off" enterkeyhint="search">
             <label class="ui-field-inline skills-browse-filter"><span>Source</span><select class="ui-control" data-browse-source aria-label="Source"><option value="all">All sources</option></select></label>
             <label class="ui-field-inline skills-browse-filter"><span>Sort</span><select class="ui-control" data-browse-sort aria-label="Sort"></select></label>
-            <label class="skills-official-toggle"><span class="ui-switch"><input type="checkbox" role="switch" data-browse-official aria-checked="false"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></span><span>Official only</span></label>
+            <label class="ui-switch-field"><span class="ui-switch"><input type="checkbox" role="switch" data-browse-official aria-checked="false"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></span><span>Official only</span></label>
         </div>`;
     pane.innerHTML = '<div class="skills-browse"><div class="skills-category-strip scroll-fade-x" data-browse-categories role="group" aria-label="Categories" data-scroll-x></div><div class="ui-status skills-browse-status" data-browse-status role="status" aria-live="polite"></div><div data-browse-board></div><div class="skills-browse-more" data-browse-more hidden><button type="button" class="btn btn-ghost btn-sm" data-browse-action="browse_more">Show more</button></div></div>';
     const searchInput = chrome.querySelector('[data-browse-search]');

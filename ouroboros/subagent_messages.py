@@ -45,13 +45,14 @@ DELIVERY_KINDS = ("document", "links", "photo", "video", "quiz", "card")
 def is_conversation_card_content(row, kind, child=lambda _row: False):
     """A host placement or a child's words, including lineage recovered from its task.
 
-    Delivered media/questions stand alone; a routing notice names its subject, not its speaker.
-    History and message dating use this same rule, with their own bounded lineage reader.
+    Delivered media/questions stand alone; a routing notice or a Stop's receipt names its subject, not its speaker
+    (``SUBJECT_ROW_TYPES``), whatever lineage the row carries. History, search, unread and message dating use this same
+    rule, with their own bounded lineage reader.
     """
-    from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES
+    from ouroboros.project_dialogue import SUBJECT_ROW_TYPES
 
     return row.get("card_row") in CARD_ROW_PLACEMENTS or (
-        kind not in DELIVERY_KINDS and kind not in ORIGIN_ADDRESSED_NOTICE_TYPES
+        kind not in DELIVERY_KINDS and kind not in SUBJECT_ROW_TYPES
         and (is_task_card_message(row) or child(row)))
 
 

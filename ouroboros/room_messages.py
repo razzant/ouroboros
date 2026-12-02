@@ -46,7 +46,10 @@ def counts(row: Any, child=lambda _row: False) -> bool:
     if kind in _HOST_ROWS or is_conversation_card_content(row, kind, child):
         return False
     if row.get("direction") == "system" or row.get("role") == "system":
-        return kind in _SYSTEM_MESSAGES or bool(_FINAL.fullmatch(str(row.get("delivery_id") or "")))
+        # A root's final, its Stop receipt too; a child's Stop receipt only names its subject, a receipt here as ever.
+        final = bool(_FINAL.fullmatch(str(row.get("delivery_id") or "")))
+        return kind in _SYSTEM_MESSAGES or final and not (
+            kind == "cancel_receipt" and (is_task_card_message(row) or child(row)))
     return row.get("direction") == "out" and (str(row.get("text") or "").strip() not in ("", "​")
                                               or kind in DELIVERY_KINDS)
 

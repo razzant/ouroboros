@@ -16,6 +16,8 @@ const LISTING = fixture('extensions_v4.json').skills;
 const item = (id) => structuredClone(CATALOG.items.find((entry) => entry.id === id));
 const installed = (name) => structuredClone(LISTING.find((skill) => skill.name === name));
 const text = (html) => html.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+// The words a card's name prints: its door's text without the › (skill_presentation.skillDoorNameHtml).
+const doorName = (html) => text(html.match(/<(button|span)[^>]*class="skills-card-name[^"]*"[^>]*>([\s\S]*?)<\/\1>/)[2]).replace('›', '');
 const tone = (html) => html.match(/^<span class="ui-status skills-status" data-tone="([^"]+)"/)?.[1];
 // Work that runs now: the shared moving mark in the sentence's ink (web/modules/status_mark.js).
 const MOVING = /data-work><span class="status-mark" aria-hidden="true" data-shape="moving" data-hue="ink">/;
@@ -54,7 +56,7 @@ test('a card is found by the title it prints, its widget\'s title and its id typ
     const labels = new Map(CATALOG.categories.map((cat) => [cat.id, cat.label]));
     for (const title of ['Account limits', 'Claudexor Quotas']) {
         const entry = titled(title);
-        assert.match(renderBrowseCard(entry, { state: { status: '', action: '' } }), new RegExp(`>${title}<`), 'the card prints the title');
+        assert.equal(doorName(renderBrowseCard(entry, { state: { status: '', action: '' } })), title, 'the card prints the title');
         for (const query of [title, title.toUpperCase(), ` ${title.toLowerCase()} `, 'claudexor_quotas', 'Claudexor Quotas',
             'claudexor-quotas', 'claudexor', 'razzant', 'subscription']) {
             assert.equal(matchesQuery(entry, query, labels), true, `${title}: ${query}`);
@@ -65,7 +67,7 @@ test('a card is found by the title it prints, its widget\'s title and its id typ
     }
     const relay = disjoint();
     const card = renderBrowseCard(relay, { state: { status: '', action: '' } });
-    assert.match(card, />Messages for others</);
+    assert.equal(doorName(card), 'Messages for others');
     assert.doesNotMatch(card, /Courier Desk/, 'the widget\'s title finds the card without being printed on it');
     for (const query of ['Messages for others', 'messages FOR', 'Courier Desk', 'courier_desk', 'courier-desk', 'relay post', 'relay-post', 'relay_post']) {
         assert.equal(matchesQuery(relay, query, labels), true, query);
@@ -302,7 +304,8 @@ test('before the installed listing is read, the catalog\'s own join says install
 test('a card: name opens the sheet, Official only on endorsed entries, unknown popularity is said, categories under All', () => {
     const labels = new Map(CATALOG.categories.map((cat) => [cat.id, cat.label]));
     const weather = renderBrowseCard(item('ouroboros/weather'), { state: { status: 'S', action: 'A' }, categoryLabels: labels });
-    assert.match(weather, /data-browse-action="open" data-item="ouroboros\/weather"><span data-i18n-authored>weather/);
+    assert.match(weather, /data-browse-action="open" data-item="ouroboros\/weather">/);
+    assert.equal(doorName(weather), 'weather');
     assert.match(weather, /data-official-mark/);
     assert.doesNotMatch(weather, /data-official-source/, 'the mark is explained from this entry, never a source looked up by id');
     assert.match(weather, />▲ 25 votes</);
@@ -371,7 +374,7 @@ test('Browse uses the optional title or connector label while retaining its cano
     for (const [extra, title] of [[{ ...connector, title: 'Email tools' }, 'Email tools'], [connector, 'Mailbox'], [{ connects: ['Mail'] }, 'weather'], [{}, 'weather']]) {
         const candidate = { ...base, ...extra };
         const html = renderBrowseCard(candidate, { state: browseCardState(candidate) });
-        assert.ok(html.includes(`<span data-i18n-authored>${title}</span>`));
+        assert.equal(doorName(html), title);
         assert.match(html, /skills-card-who"><span data-i18n-authored>weather<\/span>/);
         assert.match(html, /data-item="ouroboros\/weather"/);
     }

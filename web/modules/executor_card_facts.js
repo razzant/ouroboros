@@ -106,8 +106,9 @@ export function executorChip(evt, known = null) {
     const history = report && { lastUpdate: report, ...((seen ?? attempt) !== null && { lastUpdateAttempt: seen ?? attempt }) };
     const receipt = (made) => ({ ...made, ended, ...(history && { ...history, title: `${made.title}. ${report}` }) });
     if (UNSTARTED_REASONS.has(String(evt?.reason_code || ''))) {
-        // The typed $0 terminal of a helper the host could not start (#363): its route was refused,
-        // or its delegate tools were hidden or uncheckable; the route names the pin, the code says it never ran.
+        // The typed $0 terminal of a helper the host could not start (#363): its route was refused, its
+        // working folder or input files were not prepared, or its delegate tools were hidden or uncheckable;
+        // the route names the pin, the code says why.
         // Checked before the evidence branches — an empty custody read would
         // otherwise print "no run yet" over a child never dispatched at all.
         // Evidence-grade so a later dispatch-shaped frame cannot downgrade it.

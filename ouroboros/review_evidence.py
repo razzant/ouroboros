@@ -16,7 +16,7 @@ import logging
 import pathlib
 from typing import Any, Dict
 
-from ouroboros.utils import truncate_review_artifact, truncate_within_limit  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
+from ouroboros.utils import truncate_within_limit
 log = logging.getLogger(__name__)
 
 

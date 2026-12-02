@@ -76,6 +76,59 @@ def transport(tmp_path, monkeypatch):
         yield root, client, sent
 
 
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_anthropic_single_send_stops_at_the_first_redirect(transport, monkeypatch, status, asynchronous):
+    import requests
+    from ouroboros.transport_custody import is_pre_dispatch_transport_failure, single_physical_send
+
+    root, client, _sent = transport
+    initial = "https://provider.invalid/v1/messages"
+    next_url = "https://provider.invalid/v2/messages"
+    target = client._resolve_remote_target("anthropic::test-model")
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: {**target, "base_url": initial.rsplit("/", 1)[0]})
+    seen = []
+
+    def receive(_adapter, request, **_kwargs):
+        seen.append((request.method, request.url))
+        reply = requests.Response()
+        reply.request, reply.url = request, request.url
+        if request.url == initial:
+            reply.status_code, reply.reason = status, "Redirect"
+            reply.headers["Location"] = "/v2/messages"
+            reply._content = b""
+        else:
+            assert request.url == next_url
+            reply.status_code, reply.reason = 200, "OK"
+            reply._content = json.dumps({"content": [{"type": "text", "text": "ok"}],
+                                        "stop_reason": "end_turn",
+                                        "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
+        reply._content_consumed = True
+        return reply
+
+    # The fixture normally stubs requests.post. Restore the real HTTP client above the fake transport.
+    monkeypatch.setattr("requests.adapters.HTTPAdapter.send", receive)
+    monkeypatch.setattr("requests.post", lambda url, **kw: requests.api.request("POST", url, **kw))
+
+    def call():
+        args = dict(messages=[{"role": "user", "content": "hello"}], model="anthropic::test-model",
+                    model_role="light", max_tokens=16)
+        return asyncio.run(client.chat_async(**args)) if asynchronous else client.chat(**args)
+
+    with single_physical_send(lambda _reservation: None), pytest.raises(requests.HTTPError) as caught:
+        call()
+    assert caught.value.response.status_code == status
+    assert not is_pre_dispatch_transport_failure(caught.value)
+    assert seen == [("POST", initial)]
+    [attempt] = ledger_rows(root)
+    assert attempt["state"] == "unresolved"
+
+    seen.clear()
+    message, _usage = call()
+    assert message["content"] == "ok"
+    assert seen == [("POST", initial), ("POST", next_url)]
+
+
 @pytest.mark.parametrize(("preference", "provider", "asynchronous"), [
     ("standard", "openai", False),
     ("fast", "openrouter", True),

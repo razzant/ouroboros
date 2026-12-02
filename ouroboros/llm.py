@@ -267,8 +267,7 @@ class LLMClient(
         self._client_api_key: Optional[str] = None
         self._async_client = None
         self._async_client_api_key: Optional[str] = None
-        self._local_client = None
-        self._local_port: Optional[int] = None
+        self._local_clients: Dict[bool, Tuple[int, Any]] = {}
         self._remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._async_remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
         self._gigachat_clients: Dict[Tuple[str, str, str, str, str, bool], Any] = {}

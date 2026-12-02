@@ -193,15 +193,6 @@ def _read_secret(root: Any, link_id: str) -> str:
         return ""
 
 
-def _drop_secret(root: Any, link_id: str) -> None:
-    path = token_path(root, link_id)
-    path.unlink(missing_ok=True)
-    try:
-        path.parent.rmdir()
-    except OSError:
-        pass
-
-
 def _key_named(name: str) -> bool:
     name = name.lower()
     return name == "token.json" or name.startswith(".token.json.tmp.")
@@ -604,15 +595,18 @@ def _drop_link_files(root: Any, link_id: str) -> None:
     leaves only once its room's receipt says so (``peer_replies._reconcile_sending``)."""
     from ouroboros.peer_channel_queue import is_parked_queue_name
 
+    key = token_path(root, link_id)
     for folder in ("replies", "messages", "owed", "queued"):
-        directory = token_path(root, link_id).parent / folder
+        directory = key.parent / folder
         with contextlib.suppress(FileNotFoundError, NotADirectoryError):
             for entry in list(directory.iterdir()):
                 if _RECEIPT_NAME.fullmatch(entry.name) or (folder == "queued" and is_parked_queue_name(entry.name)):
                     entry.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             directory.rmdir()
-    _drop_secret(root, link_id)
+    key.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        key.parent.rmdir()  # only when nothing else is there
 
 
 def link_code(link_id: str, install_a: str, install_b: str, key_a: str, key_b: str) -> str:
@@ -1199,32 +1193,41 @@ def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None 
             "may_start": bool(invite.get("may_start")), "code": code, "protocol": PROTOCOL}
 
 
-def revoke(root: Any, link_id: str) -> dict:
-    """My human's revoke: the secret, the link's answer and message receipts, queued messages and the replies owed
-    there leave, the inbound key stops matching and the place pauses."""
+def revoke(root: Any, link_id: str, *, expect_pending: bool = False, expect_no_ssh_step: bool = False) -> dict:
+    """Remove the key, answer and message receipts, queued messages and owed replies, and pause the place.
+    A code-check sheet's pending-link and SSH-step preconditions refuse in the update that marks the revoke; its
+    retry of a removal already committed here finishes link cleanup without changing the place, then refuses."""
     from ouroboros import peer_channel, peer_channel_queue
     from ouroboros.places import AUTHOR_OWNER, STATE_PAUSED, PlaceError, edit_place
 
     link_id = _valid_link_id(link_id)
 
-    def mark(document: dict) -> dict | None:
+    def mark(document: dict) -> tuple[dict | None, bool]:
         row = document["links"].get(link_id)
+        removed = bool(expect_pending and row and row.get("revoked_at"))  # a stop may cut its cleanup short
+        if expect_pending and row is not None and row.get("code_confirmed_at") and not removed:
+            raise PeerLinkError("link_not_pending", "This link is no longer awaiting code confirmation.", 409)
+        if expect_no_ssh_step and row is not None and not removed and _ssh_pending_step(row):
+            raise PeerLinkError("revoke_scope_changed", "Only removal on this computer is available during this pairing step.", 409)
         if row is not None and not row.get("revoked_at"):
             row["revoked_at"] = utc_now_iso()
-        return dict(row) if row is not None else None
-    row = update_registry(root, mark)
+        return (dict(row) if row is not None else None), removed
+    row, removed = update_registry(root, mark)
     if row is None:
         raise PeerLinkError("link_unknown", "no such link", 401)
     _drop_link_files(root, link_id)
     peer_channel_queue.retire_link_waits(root, link_id)
     peer_channel.remove_link_channel_sockets(root, link_id, row)
-    try:
-        edit_place(root, row["place_id"], "set_state", author=AUTHOR_OWNER, state=STATE_PAUSED)
-    except PlaceError as exc:
-        if exc.code != "place_not_found":
-            raise
+    if not removed:
+        try:
+            edit_place(root, row["place_id"], "set_state", author=AUTHOR_OWNER, state=STATE_PAUSED)
+        except PlaceError as exc:
+            if exc.code != "place_not_found":
+                raise
     from ouroboros import peer_ssh_manager
     peer_ssh_manager.notify_link_changed(root, link_id)
+    if removed:  # the refusal keeps the other machine untouched
+        raise PeerLinkError("link_not_pending", "This link is no longer awaiting code confirmation.", 409)
     return link_view(root, link_id)
 
 

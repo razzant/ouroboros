@@ -40,7 +40,7 @@ def _fake_ssh(base):
     return executable
 
 
-def _wait_pairing_server(url, root, proc, candidate):
+def _wait_pairing_server(url, root, proc, candidate, place_ids):
     """Pairing needs the real configured owner/letters doors, not completed model work."""
     _wait_health(url, timeout_sec=20)
     binding = read_service_bindings(root)["main"]
@@ -58,7 +58,7 @@ def _wait_pairing_server(url, root, proc, candidate):
         if peer_channel.door_socket_path(root).is_socket():
             try:
                 with urllib.request.urlopen(url + "/api/places", timeout=2) as reply:
-                    assert json.load(reply)["places"] == []
+                    assert {p["place_id"] for p in json.load(reply)["places"]} == set(place_ids)
                     return
             except OSError as exc:
                 last = str(exc)
@@ -67,7 +67,7 @@ def _wait_pairing_server(url, root, proc, candidate):
 
 
 @contextmanager
-def _server(profile, candidate, unused_model_port, fake_env=None):
+def _server(profile, candidate, unused_model_port, fake_env=None, *, place_ids=()):
     data_dir = profile / "data"
     assert peer_channel.resolve_door_dir(data_dir) == data_dir / "state" / "peer"
     env = isolated_environment(profile, candidate.path, process_temp=profile.parent / "t")
@@ -95,7 +95,7 @@ def _server(profile, candidate, unused_model_port, fake_env=None):
             proc = container.spawn([sys.executable, "server.py"], cwd=candidate.path, env=env,
                                    stdout=log, stderr=subprocess.STDOUT)
             url = f"http://127.0.0.1:{port}"
-            _wait_pairing_server(url, data_dir, proc, candidate)
+            _wait_pairing_server(url, data_dir, proc, candidate, place_ids)
             print(f"PAIRING_READY profile={profile.name} real_owner_read=true letters_socket=true", flush=True)
         yield {"url": url, "data_dir": data_dir, "env": env, "repo_dir": candidate.path}
     finally:
@@ -153,8 +153,19 @@ def fake_ssh_peer_env(tmp_path, ui_candidate_checkout):
             there = servers.enter_context(_server(base / "b", candidate, model_port))
             home = _install_cli(there)
             state.write_text(json.dumps({"master_mode": "ok", "remote_home": str(home)}), encoding="utf-8")
-            here = servers.enter_context(_server(base / "a", candidate, model_port, fake_env))
-            yield here, there, fake_ssh, log
+            opener = servers.enter_context(ExitStack())
+
+            def start_here(place_ids=()):
+                return opener.enter_context(_server(base / "a", candidate, model_port, fake_env, place_ids=place_ids))
+
+            here = start_here()
+
+            def restart_here(place_id, before_boot):
+                opener.close()  # prove the old holder is gone before booting the same disposable profile
+                before_boot(here["data_dir"])
+                return start_here((place_id,))
+
+            yield {**here, "restart": restart_here}, there, fake_ssh, log
     finally:
         # Never clean a derived socket directory or an allocation with unproven process custody.
         if not ui_candidate_checkout.unproven:

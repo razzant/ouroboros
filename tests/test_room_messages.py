@@ -473,6 +473,20 @@ def test_legacy_child_words_are_card_content_but_deliveries_and_root_finals_coun
     assert not room_messages.due(tmp_path, {}, {}, False)
 
 
+@pytest.mark.parametrize("fields, child, dates", [
+    pytest.param({}, False, True, id="a-roots-is-its-final"),
+    pytest.param({"delegation_role": "subagent"}, False, False, id="a-childs-its-lineage-lent"),
+    pytest.param({}, True, False, id="a-childs-its-lineage-recovered"),
+    pytest.param({"delivery_id": "cancel:t:stop-1"}, False, False, id="a-stop-episodes"),
+])
+def test_a_stop_receipt_dates_its_room_only_as_a_roots_final(fields, child, dates):
+    """The rule unread and history now share calls a Stop's receipt no card's content (it only names its task, #4549);
+    the room's time stays as it was: a root's receipt is that root's final, a child's a receipt that counts nothing."""
+    row = {"direction": "system", "type": "cancel_receipt", "task_id": "t", "text": "Stopped.", "chat_id": 5,
+           "delivery_id": "final:t:0123456789abcdef", **fields}
+    assert room_messages.counts(row, lambda _row: child) is dates
+
+
 def test_legacy_role_classification_decodes_after_releasing_the_store(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from ouroboros import store, store_capture

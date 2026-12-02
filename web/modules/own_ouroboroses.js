@@ -278,9 +278,10 @@ export function channelStatusWords(place) {
         reconnect: Boolean(alias && (state === 'active' || state === 'silent')) };
     if (state === 'check' || ch?.reason === 'code_check_pending') return { word: tr('peer.channel.pending', 'Waiting for code check'), tone: 'warn', detail: '', reconnect: false };
     if (ch?.reason === 'no_ssh_alias') return { word: tr('peer.channel.no_alias', 'No SSH name saved'), tone: 'muted', detail: '', reconnect: false };
-    // A Pause does not stop a confirmed link's channel, so a stopped one never points to Active.
+    // A Pause does not stop a confirmed link's channel, so a stopped one never points to Active: when its ordinary start did
+    // not open it, Reconnect tries once more (refused in the owner's words while the switch cannot be read).
     return { word: tr('peer.channel.stopped', 'Channel stopped'), tone: 'muted', detail: ch?.detail || '',
-        reconnect: Boolean(alias && (state === 'active' || state === 'silent')) };
+        reconnect: Boolean(alias && ['active', 'silent', 'paused'].includes(state)) };
 }
 
 /** Reconnect refused, in the owner's words and its next step; null leaves the generic words (errorWords). */

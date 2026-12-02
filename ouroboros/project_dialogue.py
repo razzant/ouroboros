@@ -605,6 +605,9 @@ ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
 # Host refusals and relay answers stand in their source chat regardless of the task's room;
 # relay answers are also work speech (WORK_SPEECH_ELSEWHERE_TYPES), never terminal facts.
 ORIGIN_ADDRESSED_NOTICE_TYPES = frozenset({"task_not_started", "task_start_unconfirmed", "steer_not_delivered", "relay_reply"})
+# Rows whose task is their subject, never their speaker: those, and a Stop's receipt (``terminal_delivery``), whose room
+# stays the room rule's. Each is a row of the conversation, never of that task's card nor its evidence (CLIENT_CONTRACT §5).
+SUBJECT_ROW_TYPES = ORIGIN_ADDRESSED_NOTICE_TYPES | frozenset({"cancel_receipt"})
 
 # A root's deliberate notice to Main (send_user_message destination="main"); never a task's final answer.
 MAIN_NOTICE_TYPE = "main_notice"
@@ -749,6 +752,8 @@ TASK_CAUSE_PHRASES = {
     "deep_self_review_error": "The deep self-review stopped on an error",
     # A helper the host could not start (agent_dispatch.executor_blocked_outcome): it never ran and spent nothing.
     "subagent_executor_unavailable": "This subagent could not start because its route was unavailable; it spent nothing",
+    "subagent_workspace_unprepared": "No start sent: working folder not prepared; nothing was spent",
+    "subagent_inputs_unprepared": "No start sent: input files not prepared; nothing was spent",
     "delegate_tools_invisible": "This subagent could not start because the tools that run its session are hidden from it; it spent nothing",
     "delegate_visibility_unverified": "This subagent could not start because its tools could not be checked; it spent nothing",
     # #869: the provider-death rail's terminal words; the amount of retained text is

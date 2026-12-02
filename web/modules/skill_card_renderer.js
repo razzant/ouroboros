@@ -27,7 +27,7 @@ import { signInMetaHtml, signInTray } from './skill_sign_in.js';
 import {
     buttonHtml, canUpdateWithoutReview, chipHtml, connectsServices, connectsText, countsAsYoursText, declaredPermissionWords, grantPhrases, officialMarkHtml,
     plural, relativeAge, shortDate, skillIconHtml, skipReviewButtonHtml, trayHtml, updateRejectionSentence, versionText,
-    manifestUnread, opensDetail, skillTitle,
+    manifestUnread, opensDetail, skillDoorNameHtml, skillTitle,
 } from './skill_presentation.js';
 
 function hasSkillUiTab(skill, live = {}) {
@@ -1016,7 +1016,7 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
         </div></details>`;
     const title = `<span data-i18n-authored>${escapeHtml(skillTitle(skill))}</span>`;
     const headName = !opensDetail(skill) ? `<span class="skills-card-name" tabindex="-1">${title}</span>`
-        : `<button type="button" class="skills-card-name ui-hit-area" ${actionAttrs(skill.name, 'open_detail')}>${title}<span class="skills-card-name-more" aria-hidden="true">›</span></button>`;
+        : `<button type="button" class="skills-card-name ui-hit-area" ${actionAttrs(skill.name, 'open_detail')}>${skillDoorNameHtml(skill)}</button>`;
     return `<article class="ui-card skills-card skills-installed-card" data-skill="${safeName}"${safeRowKey ? ` data-skill-row="${safeRowKey}"` : ''}${skill.lifecycle_virtual ? ' data-lifecycle-virtual' : ''}${model.needs ? ' data-needs-you' : ''}${reviewing ? ' data-reviewing="1"' : ''}${repairing ? ' data-repairing="1"' : ''}>
         <header class="skills-card-head">
             <div class="skills-card-title">

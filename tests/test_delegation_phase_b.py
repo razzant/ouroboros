@@ -70,7 +70,7 @@ def test_configured_nanny_note_states_the_charter_and_defers_truth_to_receipt():
         resolved_from="main", provenance="configured_subagent",
     )
     note = dispatch_executor_note(_resolution(), lane)
-    assert "For fresh work the host starts the exact leaf before your first round" in note
+    assert "For fresh work the host attempts the exact leaf before your first round without waiting; read its receipt." in note
     assert "Restored supervision follows its continuation receipt" in note
     assert "the receipt states custody" in note
     assert "duplicate of already-paid work" in note

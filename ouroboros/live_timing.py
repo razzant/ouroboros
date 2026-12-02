@@ -32,7 +32,10 @@ def record_timing(host, event, *, at=None):
             or (event == "first_audio" and (current["provider_ready_at"] is None
                 or current.get('prepared_ready_at') is not None and current.get('switched_at') is None))):
         return
-    # An account rebind can fit twice before open: the last completed fit is the sent one.
+    # An account rebind can fit twice before open: the last completed fit is the sent one. A candidate replaced within the
+    # renewal (an answer after its seal) leaves its ready and quiet marks to the one that switches.
+    if event == "fit_done" and current["prepared_ready_at"] is not None:
+        current.update(prepared_ready_at=None, quiet_at=None)
     if current[field] is None or event == "fit_done":
         current[field] = stamp
     if event == "first_audio":

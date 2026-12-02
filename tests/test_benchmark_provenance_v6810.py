@@ -168,6 +168,10 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     # mirrors that tuple — changing the provenance of an already-reported result to
     # describe a code that cannot appear in it.
     "subagent_executor_unavailable": (False, "agent.py executor_blocked_outcome; a subagent terminal, never a trial's"),
+    # The same unrun subagent terminal when the host could not prepare the child's working folder, or its input files
+    # (nothing sent).
+    "subagent_workspace_unprepared": (False, "agent_dispatch.py executor_blocked_outcome; a subagent terminal, never a trial's"),
+    "subagent_inputs_unprepared": (False, "agent_dispatch.py executor_blocked_outcome; a subagent terminal, never a trial's"),
     # Q1A preflight (2026-08-10 amendments): an explicit harness pin whose child toolset
     # hides the delegate verbs ends the CHILD unrun before any LLM spend — the same
     # subagent-terminal class as subagent_executor_unavailable, never a trial's code.
@@ -192,7 +196,13 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
         "gateways/search_api.py a web_search query DeepSeek's documented contract refuses, returned to the LLM before "
         "any reservation; the root task remains live",
     ),
-    # tell_task: both are one-call tool results for the model's next turn, never the root task's terminal reason.
+    # tell_task: all three are one-call tool results for the model's next turn, never the root task's terminal reason.
+    "teller_room_unreadable": (
+        False,
+        "tools/control_relay.py tell_task refusal when the telling work's own room cannot be read now (TELL_REJECTED "
+        "before its note is written: completed_no_effect when the call wrote nothing, arrival_handed when its arrival "
+        "was handed over earlier in the same call and stands) returned to the LLM; the root task remains live",
+    ),
     "argument_invalid": (
         False,
         "tools/control_relay.py tell_task argument refusal (TOOL_ARG_ERROR, published as completed_no_effect before "
@@ -207,7 +217,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     ),
     "finalize_control_pending": (
         False,
-        "loop_transport.wait_transport_repeat llm_not_dispatched event; the never-sent repeat was withdrawn, while the later task terminal carries owner_requested_finalization or its actual rail reason",
+        "Historical llm_not_dispatched event: the retired transport repeat was withdrawn before dispatch; the later task terminal carries owner_requested_finalization or its actual rail reason",
     ),
     "host_cancelled": (
         False,
@@ -532,7 +542,7 @@ def _runtime_reason_code_literals() -> dict[str, str]:
 
 # Historical reason codes keep their recorded decision, truncating or not, after their producing rail is retired:
 # old records still carry them.
-_RETIRED_REASON_CODES = {"children_unabsorbed", "delegated_custody_unreconciled"}
+_RETIRED_REASON_CODES = {"children_unabsorbed", "delegated_custody_unreconciled", "finalize_control_pending"}
 
 
 def test_every_runtime_reason_code_has_a_recorded_truncation_decision():

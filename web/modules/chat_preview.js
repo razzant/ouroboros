@@ -10,8 +10,10 @@
  * the feed puts its bubble (chat_render_batch.js insertTimelineNode): by the time it is stamped with (a missing one is
  * the moment it is drawn, a delayed delivery keeps its earlier one), equal times by stream position
  * (chat_timeline_order.js), a row already there keeping its place; time and position are kept
- * for that alone, and the bound keeps the rows that placement puts last. Live echoes, controls, attachments and
- * session metadata never enter it; another origin, a document proving no data profile, or refused storage opens cold.
+ * for that alone, and the bound keeps the rows that placement puts last. A row replay put in a card (a child's words, a
+ * placed host row) is no bubble and has none here: an older page's replay that moves one there forgets the room's entry.
+ * Live echoes, controls, attachments and session metadata never enter it; another origin, a document proving no data
+ * profile, or refused storage opens cold.
  *
  * The first canonical replay retires the painted copy, and no later show paints one. A passage the owner holds
  * selected stays, labelled, until the selection is released: the live selection, or the copy room_retire.js keeps on
@@ -34,7 +36,12 @@ export const PREVIEW_KEY = 'ouroboros.chat-preview.v1';
 // Every key this preview writes: the record, and each room's entry (previewEntryKey). An eraser takes them all.
 export const PREVIEW_FAMILY = 'ouroboros.chat-preview.';
 export const PREVIEW_SCOPE_META = 'ouroboros-chat-preview-scope';
-const RECORD = '{"v":3}';  // the entries' form; {"v":2,"rooms":[…]} was every room in this one key
+// The entries' form, named by the record and by each entry: a tab still running an older form writes under the same keys,
+// so the record alone proves no entry's bytes. The earlier forms (v3's entries, v2's one record of every room) kept a
+// child's words as a bubble of the conversation and no row says whose words it was: their text is never read again (#4549).
+// Each form's next touch erases the other's entries: until every older tab reloads, a room may open without its preview.
+const FORM = 4;
+export const PREVIEW_RECORD = `{"v":${FORM}}`;
 // v2's one record held 200,000 characters in all. A room keeps as much: its newest 80 rows within that many characters
 // of entry text, so no room keeps less than it did. Every room: 1,000,000 with their keys, about 2 MB at WebKit's 2
 // bytes a character, under half an origin's 5 MB localStorage, the rest left to the shell's own keys.
@@ -86,9 +93,10 @@ function erase(store) {
     store.removeItem(PREVIEW_KEY);
     for (const name of familyOf(store)) store.removeItem(name);
 }
-// `{"read":<ms>,"rows":[…]}`: when the copy was saved, and the newest whole rows that keep its text within ROOM_CHARS.
+// `{"read":<ms>,"v":4,"rows":[…]}`: when the copy was saved, its form, and the newest whole rows that keep its text
+// within ROOM_CHARS.
 function entryText(rows, read) {
-    const head = `{"read":${read},"rows":[`;
+    const head = `{"read":${read},"v":${FORM},"rows":[`;
     const pieces = rows.slice(-MAX_ROWS).map(row => JSON.stringify(row));
     let budget = ROOM_CHARS - head.length - ']}'.length;
     let from = pieces.length;
@@ -105,25 +113,13 @@ const roomOf = (name) => {
     return { scope: Array.isArray(key) ? String(key[0] ?? '') : '',
         project: Array.isArray(key?.[1]) ? String(key[1][1] ?? '') : '' };
 };
-// Whether `store` holds this form's record. v2's one record moves into entries once, the order it kept by time read,
-// stamped below any time this page could have asked the registry (its list then still takes a Project it omits);
-// entries standing without a record (an eraser took it) are erased before anything is read or written. `create` starts
-// an empty record.
+// Whether `store` holds this form's record. Another form's record, and entries standing without a record (an eraser
+// took it), are erased before anything is read or written. `create` starts an empty record.
 function current(store, create = false) {
-    const raw = store.getItem(PREVIEW_KEY);
-    if (raw === RECORD) return true;
-    let rooms = [];
-    try {
-        const data = raw && raw.length <= V2_CHARS ? JSON.parse(raw) : null;
-        if (data?.v === 2 && Array.isArray(data.rooms)) rooms = data.rooms.filter(room => typeof room?.key === 'string'
-            && Array.isArray(room.rows));
-    } catch { /* unreadable: nothing to move */ }
+    if (store.getItem(PREVIEW_KEY) === PREVIEW_RECORD) return true;
     erase(store);
-    if (!rooms.length && !create) return false;
-    store.setItem(PREVIEW_KEY, RECORD);
-    rooms.forEach(({ key, rows }, index) => {
-        store.setItem(`${PREVIEW_KEY}:${key}`, entryText(rows.filter(savedRow), rooms.length - index));
-    });
+    if (!create) return false;
+    store.setItem(PREVIEW_KEY, PREVIEW_RECORD);
     return true;
 }
 
@@ -174,8 +170,9 @@ export function previewsRefused(error, storage) {
 }
 
 /** `label(role, isProgress, systemType, opts)` is chat_activity.js `senderLabel`: the speaker frozen as the canonical
- * bubble names it, never the row's source or session. `mutate` is the room's stable-viewport write. */
-export function createChatPreview({ feed, room, label, mutate, kept = () => null,
+ * bubble names it, never the row's source or session. `cardRows` holds the rows the room's replay put in a card (chat.js
+ * applyHistoryMessages): what it drew, never a second reading of the row. `mutate` is the room's stable-viewport write. */
+export function createChatPreview({ feed, room, label, mutate, kept = () => null, cardRows = new WeakSet(),
     canShow = () => true, scope = documentScope(feed.ownerDocument),
     storage = () => globalThis.localStorage }) {
     const doc = feed.ownerDocument;
@@ -188,8 +185,8 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
     const saved = () => {
         try {
             const raw = stored(storage());
-            const rows = raw && raw.length <= ROOM_CHARS ? JSON.parse(raw)?.rows : null;
-            return Array.isArray(rows) ? rows.filter(savedRow) : null;
+            const data = raw && raw.length <= ROOM_CHARS ? JSON.parse(raw) : null;
+            return data?.v === FORM && Array.isArray(data.rows) ? data.rows.filter(savedRow) : null;
         } catch { return null; }
     };
     // This room's entry first (an empty one too: it was read empty), stamped with when it was saved; once it landed,
@@ -221,7 +218,7 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
                 written = put();
             }
             const rest = written ? others() : [];
-            let total = PREVIEW_KEY.length + RECORD.length + entry.length + text.length
+            let total = PREVIEW_KEY.length + PREVIEW_RECORD.length + entry.length + text.length
                 + rest.reduce((sum, other) => sum + other.size, 0);
             while (total > TOTAL_CHARS && rest.length) {
                 const other = rest.shift();
@@ -235,7 +232,7 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
     // stampHistoryNode): a missing time is the moment it is drawn, one that does not parse leaves it untimed.
     const fromHistory = (messages, now = new Date().toISOString()) => (Array.isArray(messages) ? messages : [])
         .filter(row => row?.history_id && typeof row.text === 'string' && row.text && ROLES.includes(row.role)
-            && !row.is_progress && !CARD_ROWS.includes(row.system_type)).map(row => {
+            && !row.is_progress && !CARD_ROWS.includes(row.system_type) && !cardRows.has(row)).map(row => {
             const { ts: at, tsTail } = timelineTime(row.ts || now), position = row.history_position;
             const source = position ? String(position.source) : '';
             return { id: String(row.history_id), role: row.role, text: hostRowDisplayText(row), speaker: label(row.role, false,
@@ -325,6 +322,15 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
                 else rows[at] = row;
             }
             write(rows);
+        },
+        /** The rows a replay drew, whichever page brought them: where this room's entry keeps one as a bubble that it
+         * put in a card (its lineage came with an older page, or a selection holds the bubble a while), the entry is
+         * forgotten, never rewritten, so no older text stands for another tab's save; the next newest window writes it. */
+        placed(messages) {
+            const moved = new Set(messages.filter(row => cardRows.has(row)).map(row => String(row.history_id)));
+            if (profile && !disposed && moved.size && saved()?.some(row => moved.has(row.id))) {
+                try { storage().removeItem(entry); } catch { /* storage unavailable */ }
+            }
         },
         retire,
         /** Any read the room made was refused for authentication: discard (every painted copy). A page that merely
