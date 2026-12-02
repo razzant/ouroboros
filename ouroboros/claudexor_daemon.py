@@ -363,6 +363,64 @@ def attach_login_command(job_id: str, *, argv: list[str], shell: str = "") -> st
     raise ValueError(f"unsupported shell target: {target}")
 
 
+def _env_path_inside(raw_value: str, root: pathlib.Path) -> bool:
+    """Whether an env path resolves inside *root* (case/symlink-safe, never raises)."""
+    text = str(raw_value or "").strip()
+    if not text:
+        return False
+    try:
+        target = pathlib.Path(text).expanduser().resolve(strict=False)
+        base = root.expanduser().resolve(strict=False)
+        return target == base or target.is_relative_to(base)
+    except OSError:
+        return False
+
+
+def _daemon_env(
+    config_dir: pathlib.Path,
+    *,
+    command: Optional[list[str]] = None,
+    shed_run_scopes: bool = True,
+) -> dict[str, str]:
+    """External-engine child env: strip serving OUROBOROS_* routing, keep host/auth/locators."""
+    from ouroboros.config import DATA_DIR, REPO_DIR
+    from ouroboros.node_runtime import carry_pinned_node, without_selected_driver_node
+    from ouroboros.platform_layer import scrub_repo_from_pythonpath
+    from ouroboros.process_scope import shed_scopes
+
+    raw = dict(os.environ)
+    env = shed_scopes(raw) if shed_run_scopes else raw
+    data_root = pathlib.Path(DATA_DIR)
+    explicit_port = str(raw.get("OUROBOROS_PORT_FILE", "") or "").strip()
+    port_file = pathlib.Path(explicit_port) if explicit_port else data_root / "state" / "server_port"
+    without_selected_driver_node(env)
+    for key in [k for k in env if k.upper().startswith(("OUROBOROS_", "_PYI_"))]:
+        env.pop(key, None)
+    env = scrub_repo_from_pythonpath(env, REPO_DIR)
+    for py_key in [k for k in env if k.upper() in {"PYTHONPYCACHEPREFIX", "PYTHONUSERBASE"}]:
+        if _env_path_inside(env.get(py_key, ""), data_root):
+            env.pop(py_key, None)
+    # Narrow non-root locators: consumed only by test-evidence routing, pinned Node and client port
+    # discovery — never by launch_roots/config/state resolution.
+    env["OUROBOROS_OWNER_DATA_ROOT"] = str(data_root)
+    env["OUROBOROS_CLIENT_PORT_FILE"] = str(port_file)
+    carry_pinned_node(env, str(data_root))
+    env["CLAUDEXOR_CONFIG_DIR"] = str(config_dir)
+    # Loopback-only ephemeral port is the engine default; scrub operator-level overrides that cross homes.
+    for crossing in ("CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT"):
+        env.pop(crossing, None)
+    if command:
+        command_bin = pathlib.Path(command[0]).parent
+        if command_bin.is_dir():
+            # Windows materializes os.environ with its native "Path" key: prepend onto the host's key
+            # and drop empty PATH entries (POSIX empty entry means CWD).
+            path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+            inherited = str(env.get(path_key, "") or "")
+            composed = [str(command_bin), *inherited.split(os.pathsep)]
+            env[path_key] = os.pathsep.join(part for part in composed if part)
+    return env
+
+
 class OwnedClaudexorDaemon:
     """Supervisor for the one Ouroboros-owned daemon (module singleton)."""
 
@@ -712,28 +770,9 @@ class OwnedClaudexorDaemon:
         """Publish our own startup through the existing marker and process custody."""
         config_dir = owned_config_dir()
         config_dir.mkdir(parents=True, exist_ok=True)
-        from ouroboros.process_scope import shed_scopes
-        # Inheritance is not a lifetime transfer: the installation-owned daemon keeps the installation marker
-        # and sheds the spawning worker's task and engine-run markers, or the first task to need it would end it.
-        env = shed_scopes(dict(os.environ))
-        env["CLAUDEXOR_CONFIG_DIR"] = str(config_dir)
-        # Loopback-only ephemeral port is the engine default; scrub operator-level overrides that cross homes.
-        for crossing in ("CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT"):
-            env.pop(crossing, None)
-        command_bin = pathlib.Path(command[0]).parent
-        if command_bin.is_dir():
-            # Windows materializes os.environ with its native "Path" key: a plain "PATH" lookup misses it and would
-            # hand the child only the Node bin dir as PATH (the engine reports git_missing); prepend onto the host's key.
-            path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
-            # An EMPTY PATH component means the CURRENT WORKING DIRECTORY on
-            # POSIX. A host with no PATH (a scrubbed service manager, a bare
-            # container unit) would otherwise leave a trailing empty entry
-            # here and make CWD an executable search root for a long-lived
-            # daemon that shells out to tools of its own. Drop every empty
-            # component; order is otherwise preserved exactly.
-            inherited = str(env.get(path_key, "") or "")
-            composed = [str(command_bin), *inherited.split(os.pathsep)]
-            env[path_key] = os.pathsep.join(part for part in composed if part)
+        # Inheritance is not a lifetime transfer: keep the installation marker, shed the spawning
+        # worker's task/run markers, and strip serving OUROBOROS_* roots/authority from the engine.
+        env = _daemon_env(config_dir, command=command, shed_run_scopes=True)
         runtime = runtime_manager.status()
         log_path = config_dir / "daemon.log"
         from ouroboros.config import DATA_DIR
@@ -1011,10 +1050,7 @@ class OwnedClaudexorDaemon:
             command = get_runtime_manager().resolve_cli_command(require_npm=False)
             if not command:
                 return False
-            env = dict(os.environ)
-            env["CLAUDEXOR_CONFIG_DIR"] = str(owned_config_dir())
-            for crossing in ("CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT"):
-                env.pop(crossing, None)
+            env = _daemon_env(owned_config_dir(), shed_run_scopes=False)
             result = subprocess.run(
                 [*command, "daemon", "stop", "--json"], env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,

@@ -981,7 +981,10 @@ def _default_base_url() -> str:
     try:
         from ouroboros.config import resolve_port_file
 
-        port_text = resolve_port_file().read_text(encoding="utf-8").strip()
+        explicit = os.environ.get("OUROBOROS_PORT_FILE", "").strip() or os.environ.get("OUROBOROS_DATA_DIR", "").strip()
+        client_port = "" if explicit else os.environ.get("OUROBOROS_CLIENT_PORT_FILE", "").strip()
+        port_path = pathlib.Path(client_port) if client_port else resolve_port_file()
+        port_text = port_path.read_text(encoding="utf-8").strip()
         if port_text:
             port = int(port_text)
     except Exception:

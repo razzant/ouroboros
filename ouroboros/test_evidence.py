@@ -47,7 +47,7 @@ def _private_copy_evidence_parent(repo, data_root=None) -> Path | None:
     create, import or alter records; an absent, incomplete or unreadable owner leaves the
     caller's ordinary checkout-parent destination in place.
     """
-    data_root = data_root or os.environ.get("OUROBOROS_DATA_DIR")
+    data_root = data_root or os.environ.get("OUROBOROS_DATA_DIR") or os.environ.get("OUROBOROS_OWNER_DATA_ROOT")
     if not data_root:
         return None
     try:

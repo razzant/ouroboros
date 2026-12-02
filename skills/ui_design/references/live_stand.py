@@ -55,9 +55,10 @@ OK_BODIES = {"/api/settings": {"ok": True, "immediate_changed": True, "next_task
 
 
 def live_url() -> str:
-    """The running server: OUROBOROS_PORT_FILE or <data>/state/server_port, else OUROBOROS_SERVER_PORT, else 8765."""
-    candidates = [os.environ.get("OUROBOROS_PORT_FILE", "").strip()]
-    data = os.environ.get("OUROBOROS_DATA_DIR", "").strip() or str(Path.home() / "Ouroboros" / "data")
+    """The running server: OUROBOROS_PORT_FILE, OUROBOROS_CLIENT_PORT_FILE or <data>/state/server_port, else OUROBOROS_SERVER_PORT, else 8765."""
+    candidates = [os.environ.get("OUROBOROS_PORT_FILE", "").strip(), os.environ.get("OUROBOROS_CLIENT_PORT_FILE", "").strip()]
+    data = (os.environ.get("OUROBOROS_DATA_DIR", "").strip()
+            or os.environ.get("OUROBOROS_OWNER_DATA_ROOT", "").strip() or str(Path.home() / "Ouroboros" / "data"))
     candidates.append(str(Path(data) / "state" / "server_port"))
     for c in candidates:
         try:
