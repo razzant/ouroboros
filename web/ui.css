@@ -955,7 +955,7 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    inside its place or ↗ (data-out) for a door out to another section, drawn by its producer (page_icons.js
    doorSignHtml). Decorative, in its door's ink at the size of the words it ends (a row says it quieter, below); it
    points the other way in a right-to-left interface. */
-.ui-door-sign { display: inline-flex; flex: none; margin-inline-start: 0.15em; vertical-align: -0.125em; }
+.ui-door-sign { display: inline-flex; flex: none; margin-inline-start: var(--space-1); vertical-align: -0.125em; }
 .ui-door-sign > svg { display: block; width: 1em; height: 1em; }
 /* After an entity's name it joins the name's last character in one run that does not break, quieter than the name. */
 .ui-door-end { white-space: nowrap; }
