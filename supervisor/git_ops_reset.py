@@ -852,22 +852,23 @@ def safe_restart(
 
 def _record_checkout_facts(facts: dict, *, invalidate_bootstrap: bool = True, stamp_observed: bool = True) -> None:
     """Field-update the checkout projection (#1307): never a stale whole-state write."""
-    from supervisor.state import StateUnavailable
+    from supervisor import state as sup_state
 
+    drive = _go().current_drive_root()
     if invalidate_bootstrap:
         # Restore and managed rollback also reach this seam, including a reset
         # back to the same HEAD. They must never inherit an earlier smoke receipt.
         _forget_bootstrap_receipt()
     try:
-        _go().update_state(lambda live: live.update(facts))
-    except StateUnavailable:
+        sup_state.update_state_for(drive, lambda live: live.update(facts), fallback=_go().update_state)
+    except sup_state.StateUnavailable:
         log.warning("Checkout facts not recorded in state: runtime state unavailable", exc_info=True)
         return
     if not stamp_observed:
         return
     try:
         from ouroboros.startup_migrations import stamp
-        stamp(_go().DRIVE_ROOT, observed_state_sha=facts.get("current_sha"))
+        stamp(drive, observed_state_sha=facts.get("current_sha"))
     except Exception:
         # Bookkeeping never fails a checkout: without the stamp the next start re-imports.
         log.warning("Observed checkout SHA not stamped; the next start re-imports the obligation sets", exc_info=True)

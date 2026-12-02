@@ -295,7 +295,8 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
             state["target_ref"] = cached_target_ref
         state["warnings"].append("official_status_requires_check")
         try:
-            cache = (_go().load_state() or {}).get("managed_update_cache") or {}
+            from supervisor import state as sup_state
+            cache = (sup_state.load_state_for(_go().current_drive_root(), fallback=_go().load_state) or {}).get("managed_update_cache") or {}
             identity_matches = all(
                 str(cache.get(key) or "") == str(state.get(key) or "")
                 for key in ("remote", "remote_branch", "target_ref", "update_channel")
@@ -412,7 +413,6 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
         return state
     state["checked_target_sha"] = latest_sha
     try:
-        from supervisor.state import update_state
         snapshot = {
             key: state.get(key)
             for key in (
@@ -426,7 +426,10 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
         snapshot["checked_head_sha"] = state["current_sha"]
         snapshot["checked_at"] = _go().utc_now_iso()
         state["checked_at"] = snapshot["checked_at"]
-        update_state(lambda saved: saved.__setitem__("managed_update_cache", snapshot))
+        from supervisor import state as sup_state
+        sup_state.update_state_for(
+            _go().current_drive_root(), lambda saved: saved.__setitem__("managed_update_cache", snapshot)
+        )
     except Exception:
         log.debug("managed update status cache save failed", exc_info=True)
     return state
