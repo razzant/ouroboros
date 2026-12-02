@@ -247,7 +247,7 @@ class LLMClient(
         with capture_attempt_ids() as attempt_ids:
             if use_local:
                 turn_state_for_route(model_turn_state, "local")
-                local_kwargs = {"timeout": timeout, "model_role": model_role}
+                local_kwargs = {"timeout": timeout, **({"model_role": model_role} if model_role else {})}
                 if reasoning_effort is not None:
                     local_kwargs["reasoning_effort"] = reasoning_effort
                 if processing_preference is not None:
@@ -332,7 +332,7 @@ class LLMClient(
 
             def local_call():
                 adopt_physical_attempt_capture(None)
-                local_kwargs = {"timeout": timeout, "model_role": model_role}
+                local_kwargs = {"timeout": timeout, **({"model_role": model_role} if model_role else {})}
                 if reasoning_effort is not None:
                     local_kwargs["reasoning_effort"] = reasoning_effort
                 if processing_preference is not None:
