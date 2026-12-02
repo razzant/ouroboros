@@ -503,8 +503,8 @@ test('the sheet is the composer\'s Model sheet; its Main row is the one way to f
     assert.equal(c.fact().getAttribute('aria-expanded'), 'true');
     assert.deepEqual([c.popup().getAttribute('role'), c.popup().getAttribute('aria-label'), c.popup().parentNode === c.doc.body],
         ['dialog', 'Model for this work', true]);
-    assert.deepEqual(c.popup().children.map((node) => node.className), ['card-model-head', 'chat-model-search ui-search', 'model-sheet-list',
-        'model-tier'], 'this work\'s own words and acts above the field, its tier at the foot');
+    assert.deepEqual(c.popup().children.map((node) => node.className), ['card-model-head', 'chat-model-search ui-search', 'ui-field-help',
+        'model-sheet-list', 'model-tier'], 'this work\'s own words and acts above the field and its help, its tier at the foot');
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · you chose it');
     assert.deepEqual(c.acts(), [], 'no separate action: the list\'s Main row is the way');
     assert.equal(c.popup().querySelector('.card-model-acts').hidden, true);

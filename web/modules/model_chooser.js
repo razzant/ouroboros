@@ -1,11 +1,16 @@
 // Editable suggestions shared by the product's model editors. The input is
 // the draft authority; catalogs enrich its list and never assign a value.
+import { tr } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindOptionPress, bindPopoverPosition } from './ui_interactions.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
 import { bindModelProgramFooter } from './model_program.js';
 
 const choosers = new WeakMap();
+
+/** The one help a typed model id has, under an unlisted id here and under the Model sheet's field (model_sheet.js):
+ *  typing is welcome, and nothing promises that the source serves the id. Its words come by their code. */
+export const modelIdHelp = () => tr('model.id_help', 'You can enter a model ID your source supports.');
 
 /** `meta` is a fact beside the name (a catalog price): shown apart, never part of the label or the search. */
 export function modelOptions(items = []) {
@@ -42,7 +47,7 @@ export function modelChooserHtml(attrs, value, listId, items = [], { placeholder
         data-model-chooser data-model-programs="${escapeHtml(JSON.stringify(programs))}" role="combobox" aria-autocomplete="list" aria-expanded="false"
         aria-controls="${escapeHtml(listId)}" value="${escapeHtml(value)}"
         placeholder="${escapeHtml(placeholder)}" autocomplete="off" spellcheck="false">
-        ${popup}${labelUnlisted ? '<span class="ui-field-help" data-model-custom role="status" hidden>Custom ID · Not in this list</span>' : ''}</span>`;
+        ${popup}${labelUnlisted ? `<span class="ui-field-help" data-model-custom role="status" data-i18n-skip hidden>${escapeHtml(modelIdHelp())}</span>` : ''}</span>`;
 }
 
 // The name is the name element's text alone: the price beside it never joins the label, the search or a repaint.
@@ -143,8 +148,9 @@ export function bindModelChooser(input) {
         if (!visible.length && !list.querySelector('.ui-model-empty')) {
             const empty = doc.createElement('div');
             empty.className = 'ui-model-empty';
-            empty.textContent = owner.querySelector('[data-model-custom]') ? 'Custom ID · Not in this list'
-                : 'No matching suggestions. You can keep this model ID.';
+            const unlisted = owner.querySelector('[data-model-custom]');
+            empty.textContent = unlisted ? modelIdHelp() : 'No matching suggestions. You can keep this model ID.';
+            if (unlisted) empty.dataset.i18nSkip = '';
             list.appendChild(empty);
         }
         highlight(selected === undefined ? -1 : visible.findIndex((item) => item.value === selected));

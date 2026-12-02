@@ -6154,8 +6154,9 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
     overflow: hidden;
 }
 .model-sheet[aria-busy="true"] :is(.model-sheet-list, .card-model-acts) { pointer-events: none; opacity: 0.6; }
-/* Its field is the one search capsule (ui.css .ui-search). */
-.model-sheet > .chat-model-search { flex: 0 0 auto; margin-bottom: var(--space-1); }
+/* Its field is the one search capsule (ui.css .ui-search); the help under it says that a model ID can be typed. */
+.model-sheet > .chat-model-search { flex: 0 0 auto; }
+.model-sheet > .ui-field-help { flex: 0 0 auto; margin: var(--space-1) 0; padding-inline: var(--space-3); }
 .model-sheet-list { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
 .model-sheet-scrim { position: fixed; inset: 0; z-index: calc(var(--z-popover) - 1); background: var(--scrim); }
 /* Unplaced, it names its own height bound, which an expanded quotation in its head takes a third of. */

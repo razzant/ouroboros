@@ -582,7 +582,8 @@ returns plain ones there): the next Send is ordinary.
 
 **A press opens the Model sheet** (never hover), the one exception to inline capsules: a floating sheet above the row
 (a modal bottom sheet in the stack layout: its scrim's press or Back closes it first) that never moves the composer
-and leaves with its room. From the top: the field (`Model or source`), while the room follows Main one line
+and leaves with its room. From the top: the field (`Model or source`), its help (the editable chooser's sentence: a
+model ID the source supports can be entered), while the room follows Main one line
 naming `Settings › Models`, Main's pin and a pick's effect (new tasks take it on Auto with its own window;
 running keep theirs), `Pinned`, `Recent` (the room's model now first), then the sources that can lead a work (those Settings
 offers the Main role, never agent sessions; a connected computer's own, `Codex on build-box`, wears the server glyph): one source's models at once, several under `All sources · Codex,
@@ -3204,7 +3205,7 @@ After a failed Connect that line is the offer, with no claim about
 the cause (owner decision 2026-11-20). A line arriving keeps focus on the control another family
 or program line held. Mouse, touch and keyboard Update
 keep the list open through progress and result, then refresh its suggestions. Typed
-values/carets survive; “Custom ID · Not in this list” stays under an unlisted input.
+values/carets survive; under an unlisted input its help says that a model ID the source supports can be entered.
 Full evidence stays in Accounts. Flex gaps wrap facts without an orphan separator; the
 version and the newest fact are one fact, joined by “ · ”, which never starts a line.
 

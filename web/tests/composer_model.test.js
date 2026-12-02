@@ -254,9 +254,15 @@ test('a press opens the Model sheet over the page, by the composer row; a second
     const sheet = r.sheet();
     assert.deepEqual([sheet.className, sheet.getAttribute('role'), sheet.getAttribute('aria-label'), sheet.parentNode === r.doc.body],
         ['ui-popup model-sheet', 'dialog', 'Model for new work here', true], 'not in the composer\'s flow');
-    assert.deepEqual(sheet.children.map((node) => node.className), ['chat-model-search ui-search', 'model-sheet-list', 'model-tier'],
-        'the field (the one search capsule), the list, and the tier strip at its foot');
+    assert.deepEqual(sheet.children.map((node) => node.className), ['chat-model-search ui-search', 'ui-field-help', 'model-sheet-list', 'model-tier'],
+        'the field (the one search capsule) and its help, the list, and the tier strip at its foot');
     assert.equal(r.input().getAttribute('aria-controls'), r.list().id);
+    // The help invites, never refuses (owner decision 27.11.2026): the chooser's one sentence, under the field by a
+    // stable id of the sheet's own that the field describes itself with.
+    const help = sheet.children[1];
+    assert.equal(help.textContent, 'You can enter a model ID your source supports.');
+    assert.match(help.id, /^model-sheet-\d+-help$/);
+    assert.equal(r.input().getAttribute('aria-describedby'), help.id);
     assert.match(r.el.innerHTML, /^<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog">/,
         'the head says it opens a dialog');
     assert.deepEqual([r.modelHead.getAttribute('aria-expanded'), r.el.dataset.sheetOpen, r.row.dataset.ownerSheet],
