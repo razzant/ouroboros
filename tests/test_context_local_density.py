@@ -923,6 +923,32 @@ def test_the_send_time_pointer_carries_the_wakes_interruption_note(routes, monke
     assert _pointer_source(env, task, pointer) == task["text"] and INTERRUPTED in task["text"]
 
 
+def test_an_own_wakes_refused_delivery_steps_to_the_exact_pointer_in_the_same_round(routes, monkeypatch, tmp_path):
+    """r17 (1) by another route (r18b): a density witness written after the start lets the round boundary's estimate
+    hold the whole input, which the instance refuses; the size retry delivers the wake's last form and the instance
+    refuses that as well. The recovery then ran its passes and never tried the task's exact pointer in that round:
+    nothing was sent. The exact pointer is the next step after a refused wake delivery, as at the start, its reply
+    following the view it leaves."""
+    from ouroboros import capability_evidence as ce, local_model
+    from ouroboros.context_fit import density_model
+
+    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(40))
+    chars = 4 * 70_000  # a comparable request of another text, at the estimator's own density
+    ce.record_token_density(ce.canonical_evidence_root(), density_model(plan.provider, plan.model), prompt_chars=chars,
+                            prompt_tokens=chars // 4, route_fp=plan.route_fp, basis=ce.MAIN_DENSITY_BASIS,
+                            view_kind=plan.view_kind)
+    counted, measure = [], local_model.get_manager().measure_prepared_input
+    _instance(monkeypatch, lambda payload, **kw: counted.append(_flat(payload["messages"])) or measure(payload, **kw),
+              window=80_000)
+    projection = task["metadata"]["wake_observation"]["projection_text"]
+    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert passes[:2] == ["wake_input_by_source", "task_input_by_source"] and message["content"] == "Reply."
+    assert task["text"] in counted[0] and projection in counted[1]  # the whole input, then the wake's last form
+    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
+    assert len(sent) == 1 and pointer.count(INTERRUPTED) == 1 and sent[0]["max_tokens"] > 8_192
+    assert _pointer_source(env, task, pointer) == task["text"]
+
+
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 

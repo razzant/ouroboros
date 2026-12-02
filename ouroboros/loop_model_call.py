@@ -1458,7 +1458,8 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
 
     ``prepared`` names a change the caller already made without a model (a wake's stored-source delivery, owner-Nano's
     exact input pointer, the view a route rebind narrowed after the refusal, or a refused raised reply lowered to the
-    reserve): it is retried first, then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``).
+    reserve): it is retried first, then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``). A
+    wake's delivery refused as well is followed by its task's exact input pointer where that applies (r18b).
     """
     def _skipped(reason: str) -> Tuple[Any, float, str]:
         _emit_overflow_retry_skipped(ctx, reason)
@@ -1473,13 +1474,15 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     target, slack = _refusal_target(ctx, fit, failed_capture, rebound=prepared == REBOUND_VIEW_STEP)
     fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=False) or fit) if ctx.refused_density else fit
     real = getattr(failed_capture, "predicted_free_tokens", None) is None  # the round's start: a provider's, not an estimate
-    for steps in ((prepared,),) * bool(prepared) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
+    pointer = ((INPUT_POINTER_STEP,),) * (prepared == WAKE_DELIVERY_STEP)  # the wake's last form refused too
+    for steps in ((prepared,),) * bool(prepared) + pointer + REFUSAL_PASSES + BOOK_YIELD_PASSES:
         if steps != (prepared,):
             key = (fit.measurement.round_id, "+".join(steps))  # once per round, never re-armed for a route
             if key in done or steps in BOOK_YIELD_PASSES and not book_yield_due(ctx):  # a yield: due on this view
                 continue
             done.add(key)
-            if not _apply_refusal_pass(ctx, steps, fit, target, slack, real, earlier_change=fit.measurement.round_id in changed):
+            if not (_project_start_input(ctx) if steps == (INPUT_POINTER_STEP,) else _apply_refusal_pass(
+                    ctx, steps, fit, target, slack, real, earlier_change=fit.measurement.round_id in changed)):
                 continue
             changed.add(fit.measurement.round_id)  # a fallback's re-entry of this round reads it too
         density, ctx.refused_density = ctx.refused_density, None  # the retry is measured and sent ordinarily
