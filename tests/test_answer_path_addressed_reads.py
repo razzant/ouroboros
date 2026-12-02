@@ -684,10 +684,10 @@ def test_a_digest_many_packs_hold_is_read_from_one_copy_and_a_bad_copy_yields_th
         packs.blob_bytes(roots[K_SMALL], refs[K_SMALL])
     real = packs._indexed_placements
 
-    def held_past_the_first(*args, first=True):  # the packer takes the lock between two questions
-        if not first:
+    def held_past_the_first(root, query, params, **kwargs):  # the packer takes the lock between two questions
+        if params[-2:] != ("", 0):
             raise packs.EvidenceUnavailable("evidence_unavailable: held", reason="busy")
-        return real(*args, first=first)
+        return real(root, query, params, **kwargs)
 
     monkeypatch.setattr(packs, "_indexed_placements", held_past_the_first)
     with pytest.raises(packs.EvidenceUnavailable):  # where a sound copy may lie is unknown: never the first's damage
