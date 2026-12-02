@@ -1,7 +1,7 @@
 """The owned llama-cpp-python server: an input-measurement route, a replayed tool call rendered with object
-arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does), a request's
-own template arguments handed to the template (``TemplateArgumentsCarrier``), and the environment its managed launch
-starts with (last-position logits only)."""
+arguments first and with the JSON text the OpenAI wire carries only if the template fails on them
+(``served_formatter_call``), a request's own template arguments handed to the template (``TemplateArgumentsCarrier``),
+and the environment its managed launch starts with (last-position logits only)."""
 
 import contextlib
 import contextvars
@@ -90,17 +90,24 @@ def formatter_with_request_arguments(chat_formatter):
 
 
 def served_formatter_call(render):
-    """The Jinja formatter call this server makes: messages rendered as given and, only if the template fails on them,
-    again with object arguments: a template that prints the text keeps it, one that needs a mapping gets one
-    (measurement too)."""
+    """The Jinja formatter call this server makes, measurement's too: a replayed call's arguments go to the template
+    as the object their JSON text encodes (``object_tool_arguments``), and as the text only if it fails on the object.
+
+    A template may iterate the arguments (``tool_call.arguments|items``, Qwen3.5 and later), failing on text, or print
+    text in a notation its model never wrote: Gemma 4's unsloth template writes ``call:read_file{"path": "/x"}`` where
+    the model wrote ``call:read_file{path:<|"|>/x<|"|>}``, and so the model sees its past calls (council TC,
+    2026-12-02: 27 of 113 templates rendered print the text otherwise than the object). llama.cpp's own server hands a
+    template that reads arguments the object (b12421 ``common/chat.cpp`` ``func_args_not_string``). A template that
+    takes only the text (functionary v3.2's) gets it once its object render fails; one that prints a mapping as Python
+    (two Apriel templates) would show it so, a residual no shipped preset meets."""
     def call(self, *, messages, **kwargs):
-        try:
+        objects = object_tool_arguments(messages)
+        if objects == messages:
             return render(self, messages=messages, **kwargs)
-        except Exception:
-            objects = object_tool_arguments(messages)
-            if objects == messages:
-                raise
+        try:
             return render(self, messages=objects, **kwargs)
+        except Exception:
+            return render(self, messages=messages, **kwargs)
 
     call._ouroboros_served_call = True
     return call
@@ -173,10 +180,11 @@ def with_last_position_logits(environ: Mapping[str, str]) -> dict:
 
 
 def install_served_formatter_call() -> None:
-    """Patch this server process once, before any model loads: the Jinja formatter retries a failed render with object
-    tool arguments, and every handler built from a formatter after this (a GGUF template, ``hf-tokenizer-config``)
-    hands that formatter the served request's template arguments (``formatter_with_request_arguments``). The formats
-    the vendor registers at import read no template arguments, at count or at generation."""
+    """Patch this server process once, before any model loads: the Jinja formatter renders replayed tool arguments as
+    objects first (``served_formatter_call``), and every handler built from a formatter after this (a GGUF template,
+    ``hf-tokenizer-config``) hands that formatter the served request's template arguments
+    (``formatter_with_request_arguments``). The formats the vendor registers at import read no template arguments, at
+    count or at generation."""
     from llama_cpp import llama_chat_format
 
     formatter = llama_chat_format.Jinja2ChatFormatter

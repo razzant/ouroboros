@@ -496,7 +496,11 @@ def test_the_wizard_presets_and_the_factory_window_start_a_fresh_install():
 class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
     """The second round of a tool task, and the reasoning shapes both paths must read alike."""
 
-    def test_a_replayed_call_renders_as_an_object_only_when_the_template_needs_one(self):
+    def test_a_replayed_call_renders_with_object_arguments_first_and_as_text_only_if_objects_fail(self):
+        """A template is handed a replayed call's arguments as the object they encode, whether it would fail on the
+        JSON text (Qwen3.5's ``arguments|items``) or print it in a notation its model never wrote (Gemma 4's unsloth
+        template, 27 of 113 templates the TC council rendered); llama.cpp's own server does the same
+        (``common/chat.cpp`` ``func_args_not_string``). Only a template that fails on the object gets the text."""
         from ouroboros.local_model_server import object_tool_arguments, served_formatter_call
 
         history = [{"role": "user", "content": "read it"},
@@ -512,13 +516,23 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
             seen.append(arguments)
             return "rendered"
 
-        def printing(_self, *, messages, **kwargs):  # a template that writes the text as it is
+        def printing(_self, *, messages, **kwargs):  # a template that writes either as it is given
             seen.append(messages[1]["tool_calls"][0]["function"]["arguments"])
+            return "rendered"
+
+        def texting(_self, *, messages, **kwargs):  # a template that takes the text alone (functionary v3.2)
+            arguments = messages[1]["tool_calls"][0]["function"]["arguments"]
+            if not isinstance(arguments, str):
+                raise TypeError("can only concatenate str")
+            seen.append(arguments)
             return "rendered"
 
         self.assertEqual(served_formatter_call(iterating)(None, messages=history), "rendered")
         self.assertEqual(seen.pop(), {"path": "README.md", "limit": 3})
         self.assertEqual(served_formatter_call(printing)(None, messages=history), "rendered")
+        self.assertEqual(seen, [{"path": "README.md", "limit": 3}])  # the object, and no second render
+        seen.clear()
+        self.assertEqual(served_formatter_call(texting)(None, messages=history), "rendered")
         self.assertEqual(seen.pop(), '{"path": "README.md", "limit": 3}')
         self.assertEqual(history[1]["tool_calls"][0]["function"]["arguments"], '{"path": "README.md", "limit": 3}')
         odd = [history[0], {"role": "assistant", "tool_calls": [{"function": {"name": "x", "arguments": "not json"}}]}]
