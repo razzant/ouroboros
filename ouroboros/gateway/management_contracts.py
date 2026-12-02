@@ -1270,7 +1270,7 @@ class UpdateLetter(TypedDict):  # outlives the update it describes; relation let
     saved yet (still projected for a checked range, retained material or the owner's request)."""
 
     state: str  # ready | failed (old records only) | none
-    relation: str  # pending: offered now; applied: in the running source; superseded: a newer target appeared; other: the source moved elsewhere
+    relation: str  # pending: offered now; applied: in the running source; superseded: same base, different target (not ancestry); other: source moved
     text: str  # markdown; empty when nothing is saved.
     author_version: str  # the Ouroboros version that wrote it.
     target_version: str  # the version it describes.
@@ -1280,6 +1280,7 @@ class UpdateLetter(TypedDict):  # outlives the update it describes; relation let
     key: Dict[str, Any]  # {base_sha, target_sha, update_channel, target_ref}; the exact range the text describes ({} without text).
     has_last_good: bool  # `text` is an old previous good letter kept through a failed rewrite; `relation`, `key` and the provenance describe THAT letter.
     description_current: bool  # the shown text covers exactly the running-source to checked-target range; a newer post-merge run never clears it.
+    target_in_offer: bool  # a superseded text's target lies inside that checked range, by recorded whole-range membership or first-parent qualification.
     failed_at: str  # ISO 8601 of the retained failure or the check's material error.
     latest_failed_key: Optional[Dict[str, Any]]  # that failure's range, never the provenance of retained text.
     # Exact-range receipts and observed CI, with gaps. ``landed_over_review`` lists this install's recorded
@@ -1287,11 +1288,10 @@ class UpdateLetter(TypedDict):  # outlives the update it describes; relation let
     qualification: NotRequired[Optional[Dict[str, Any]]]  # Only ``qualification_summary`` reduces that list to a count.
     revision: int  # compared by every writer; 0 before the first save.
     author: Dict[str, Any]  # {task_id, model, requested} — host-derived
-    checked_key: Optional[Dict[str, Any]]  # the range the last fetching check offered.
-    # text_bytes is the max_bytes for reading the whole update_material text.
-    material: Optional[Dict[str, Any]]  # {key, collected_at, text_bytes (query_data's count), commits, bodies_read, bodies_omitted}
-    request: Optional[Dict[str, Any]]  # {task_id, current_task_id, mode, key, requested_at, status (retry/Continue), saved,
-    #                                    cancel_state "pending" while a Stop is carried out (status stays as read)}
+    checked_key: Optional[Dict[str, Any]]  # the last offer whose check facts were recorded.
+    material: Optional[Dict[str, Any]]  # {key, collected_at, text_bytes (the max_bytes reading the whole text), commits, bodies_read, bodies_omitted}
+    request: Optional[Dict[str, Any]]  # {task_id, current_task_id, mode, key, requested_at, revision_at_request (save CAS),
+    #                                    replaces_revision? (proven partial text), saved, status, execution_observation: unknown, stop_state: held/pausing/unknown, cancel_state: pending}
 
 
 class UpdateTransactionState(TypedDict, total=False):
