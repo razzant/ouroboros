@@ -195,6 +195,31 @@ export function translateString(text, element = null, entries = state.entries) {
 const KEY_WHITESPACE_RE = /[ \t\n\r\f\v]+/g;
 export function keyText(text) { return String(text ?? '').replace(KEY_WHITESPACE_RE, ' ').trim(); }
 
+// A door's sign is drawn after its words, never typed into them (#4373 item 8; page_icons.js doorSignHtml). A memory
+// saved while a door's English still ended in a typed › keeps that mark in its keys and texts: a translation whose
+// English has no such mark is shown without it, so the drawn sign is the only one.
+const TYPED_SIGN_RE = /\s+›\s*$/;
+const unsigned = (text, english) => (typeof text === 'string' && TYPED_SIGN_RE.test(text) && !TYPED_SIGN_RE.test(String(english ?? ''))
+    ? text.replace(TYPED_SIGN_RE, '') : text);
+// The owner's and an import's words outrank a generated translation (i18n_memory.py _PRECEDENCE).
+const PINNED = { owner: 3, imported: 2 };
+
+/** A pinned entry saved under a door label's earlier form (its English and a typed ›) also answers the label without
+ *  the mark, unless the memory holds that label from a source as strong; a generated one is left to go stale, so the
+ *  door shows its English and asks for it, as any reworded English does. */
+function withEarlierDoorLabels(entries) {
+    for (const [key, entry] of Object.entries(entries)) {
+        const [core, ...scope] = key.split(SCOPE_SEPARATOR);
+        if (key.startsWith(CODE_PREFIX) || !TYPED_SIGN_RE.test(core) || !PINNED[entry?.provenance]) continue;
+        const bare = [keyText(core.replace(TYPED_SIGN_RE, '')), ...scope].join(SCOPE_SEPARATOR);
+        if ((PINNED[entries[bare]?.provenance] || 0) >= PINNED[entry.provenance]) continue;
+        const forms = entry.forms && typeof entry.forms === 'object'
+            ? Object.fromEntries(Object.entries(entry.forms).map(([name, form]) => [name, unsigned(form, bare)])) : entry.forms;
+        entries[bare] = { ...entry, ...(typeof entry.text === 'string' ? { text: unsigned(entry.text, bare) } : {}), ...(forms ? { forms } : {}) };
+    }
+    return entries;
+}
+
 /** The single-number template a rendered string reports as its miss ("12.3 KB" → "{n} KB"),
  *  or the string itself. One memory entry then covers every value instead of one per value. */
 export function missKeyFor(text) {
@@ -217,17 +242,17 @@ export function lookupString(text, element = null, entries = state.entries) {
         for (const scope of state.scopes) {
             if (!matchesScope(element, scope)) continue;
             const scoped = entryText(entries[core + SCOPE_SEPARATOR + scope]);
-            if (typeof scoped === 'string') return { text: parts[1] + scoped + parts[3], found: true };
+            if (typeof scoped === 'string') return { text: parts[1] + unsigned(scoped, core) + parts[3], found: true };
         }
     }
     const exact = entryText(entries[core]);
-    if (typeof exact === 'string') return { text: parts[1] + exact + parts[3], found: true };
+    if (typeof exact === 'string') return { text: parts[1] + unsigned(exact, core) + parts[3], found: true };
     const numbered = NUMBER_RE.exec(core);
     if (numbered && !/\d/.test(numbered[1] + numbered[3])) {
         const key = `${numbered[1]}{n}${numbered[3]}`;
         const value = Number(numbered[2].replace(',', '.'));
         const templated = entryText(entries[key], value);
-        if (typeof templated === 'string') return { text: parts[1] + templated.split('{n}').join(numbered[2]) + parts[3], found: true };
+        if (typeof templated === 'string') return { text: parts[1] + unsigned(templated, key).split('{n}').join(numbered[2]) + parts[3], found: true };
     }
     return { text, found: false };
 }
@@ -303,7 +328,7 @@ export function tr(code, english = '') {
             noteMiss(CODE_PREFIX + code, { source: english, stale: true });
             return english;
         }
-        return text;
+        return unsigned(text, english);
     }
     noteMiss(CODE_PREFIX + code, { source: english });
     return english;
@@ -336,7 +361,7 @@ export function fmt(key, params = {}, template = key) {
     let chosen = template;
     if (!state.english) {
         const text = entryText(state.entries[key], params.n);
-        if (typeof text === 'string') chosen = text;
+        if (typeof text === 'string') chosen = unsigned(text, template);
         else noteMiss(key, { source: template, params: Object.keys(params) });
     }
     return fill(chosen, params);
@@ -653,7 +678,7 @@ export function applyPayload(payload) {
     state.language = String(data.language || '');
     state.english = typeof data.english === 'boolean' ? data.english : englishTag(state.language);
     state.revision = Number(data.revision) || 0;
-    state.entries = Object.assign(Object.create(null), data.entries && typeof data.entries === 'object' ? data.entries : {});
+    state.entries = withEarlierDoorLabels(Object.assign(Object.create(null), data.entries && typeof data.entries === 'object' ? data.entries : {}));
     state.scopes = collectScopes(state.entries);
     // Every translated text the memory holds: a producer that already read its label through
     // `tr` may sit where the overlay walks, and what it wrote is a translation, not a new key.

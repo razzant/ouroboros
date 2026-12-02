@@ -116,6 +116,38 @@ test('tr treats a code whose English moved since generation as a stale miss', as
     applyPayload(EN);
 });
 
+// A door's sign is drawn after its words, never typed into them (#4373 item 8). A memory saved before that keeps the
+// doors' earlier labels ("All {n} ›", "Read more ›") and translations that end in the mark. Pinned words, the owner's or
+// an import's, answer the bare label and show without the mark, so the drawn sign is the only one; a generated entry is
+// left to go stale, its door shows English and asks again, as any reworded English does.
+test("a door's words saved with a typed sign: pinned words answer the bare label without it, generated ones are asked again", () => {
+    const memory = (provenance, words) => ({ language: 'fr', english: false, revision: 3, entries: {
+        'All {n} ›': { text: words[0], provenance, source: 'All {n} ›' },
+        'Read more ›': { text: words[1], provenance, source: 'Read more ›' },
+        [CODE_PREFIX + 'places.notes.all']: { text: words[2], provenance, source: 'All notes ›' },
+    } });
+    const doors = () => {  // a template, a literal the overlay reads in the page, a stable code
+        const root = el('div', {}, el('button', {}, 'Read more'));
+        createTranslator().applyTo(root);
+        return [fmt('All {n}', { n: 4 }), root.childNodes[0].childNodes[0].nodeValue, tr('places.notes.all', 'All notes')];
+    };
+    for (const provenance of ['owner', 'imported']) {
+        applyPayload(memory(provenance, ['Mes {n} conversations', 'Lire la suite ›', 'Mes notes ›']));
+        assert.deepEqual(doors(), ['Mes 4 conversations', 'Lire la suite', 'Mes notes'], provenance);
+        assert.deepEqual(pendingMisses(), [], `${provenance}: nothing is asked again`);
+    }
+    applyPayload(memory('generated', ['Les {n} fils ›', 'Lire la suite ›', 'Toutes les notes ›']));
+    assert.deepEqual(doors(), ['All 4', 'Read more', 'All notes']);
+    assert.deepEqual(pendingMisses().sort(), ['All {n}', CODE_PREFIX + 'places.notes.all', 'Read more'].sort());
+    // A label the memory already holds without the mark keeps its own entry, unless the earlier one outranks it.
+    applyPayload({ language: 'fr', english: false, revision: 4, entries: {
+        'Read more ›': { text: 'Lire la suite ›', provenance: 'imported' }, 'Read more': { text: 'En savoir plus', provenance: 'owner' },
+        'All {n} ›': { text: 'Mes {n} conversations', provenance: 'owner' }, 'All {n}': { text: 'Les {n}', provenance: 'generated', source: 'All {n}' },
+    } });
+    assert.deepEqual([lookupString('Read more').text, fmt('All {n}', { n: 4 })], ['En savoir plus', 'Mes 4 conversations']);
+    applyPayload(EN);
+});
+
 test('applyPayload keeps the payload for binders that paint from it', () => {
     assert.equal(applyPayload(RU) && currentPayload(), RU);
     applyPayload(EN);

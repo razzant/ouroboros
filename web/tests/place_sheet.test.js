@@ -983,6 +983,23 @@ test('the description is its own optional line: empty until written, never a not
     assert.equal(placeChangeFor('circle', inCircle('team'), { value: 'team' }), null);
 });
 
+// An owner who translated the sheet's doors before their sign was drawn (#4373 item 8): their words, saved under the
+// earlier label or with a typed mark, show once, the drawn sign beside them (i18n.js keeps pinned door words).
+test("a door's words an owner saved with a typed sign show once, beside the drawn sign", (t) => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'fr', english: false, revision: 2, entries: {
+        'All {n} ›': { text: 'Mes {n} conversations', provenance: 'owner' },
+        'code:places.notes.all': { text: 'Mes notes ›', provenance: 'owner' },
+    } });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const room = (id) => ({ room_chat_id: id, address: `room ${id}`, unanswered_count: 0, label: `Room ${id}`,
+        last_at: `2026-11-0${id}T00:00:00Z`, conversation_id: `c${id}`, thread_id: '' });
+    const roomIndex = { rooms: [1, 2, 3, 4].map(room), coverage: { discovery: 'arrivals', importing: false, gaps: false } };
+    const html = placeSheetBodyHtml(slack, { circles: CIRCLES, roomIndex });
+    assert.deepEqual([doorIn(html, 'data-place-act="all-rooms"'), doorIn(html, 'data-place-act="show-notes"')],
+        [drawnDoor('Mes 4 conversations', IN), drawnDoor('Mes notes', IN)]);
+});
+
 test('conversations: one door to the newest, three recent rows, the rest on request', () => {
     const room = (id, at) => ({ room_chat_id: id, address: `room ${id}`, unanswered_count: 0, label: `Room ${id}`, last_at: at, conversation_id: `c${id}`, thread_id: '' });
     const rooms = [room(1, '2026-11-01T00:00:00Z'), room(2, '2026-11-03T00:00:00Z'), room(3, '2026-11-02T00:00:00Z'), room(4, '2026-11-04T00:00:00Z')];
