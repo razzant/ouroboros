@@ -158,8 +158,8 @@ def test_logs_long_filter_word_never_crowds_its_neighbours_or_clear():
     assert {"logs-kinds", "app-tab-strip", "scroll-fade-x"} <= set(rail.group(1).split())
     alone = _block(css, SECTION_PAGE_ALONE)
     assert 'html[data-layout="stack"] #page-dashboard .logs-kinds { grid-area: 2 / 1 / auto / -1;' in alone
-    # The first row ends with the page's own band command, Logs' Clear or Costs' Refresh (owner 27.11.2026, #4373 item 3).
-    assert 'html[data-layout="stack"] #page-dashboard :is(.logs-clear-list, .costs-refresh) { grid-area: 1 / 3; }' in alone
+    # Where the first row's own command (Logs' Clear, Costs' Refresh) is drawn is read on the drawn row, not in the rule's
+    # words: tests/test_header_question_a_browser.py::test_a_named_return_yields_to_the_pages_own_name_and_controls.
 
 
 def test_an_automatic_section_page_keeps_its_list_when_the_container_narrows_before_javascript():

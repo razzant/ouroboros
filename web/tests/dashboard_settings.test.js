@@ -1248,8 +1248,10 @@ test('Costs’ Refresh stands in the band’s page column as a word, only while 
     const header = dashboard.page.querySelector('.app-page-header');
     const refresh = header.querySelector('#btn-refresh-costs');
     assert.equal(refresh?.parentElement, header.querySelector('.section-lead-page'), 'the page column of the band holds Refresh (dashboard.js setControls)');
-    assert.deepEqual([refresh.className, refresh.textContent, refresh.getAttribute('aria-label'), refresh.dataset.dashboardControls],
-        ['btn btn-default costs-refresh', 'Refresh', null, 'costs'], 'a visible word in the header\'s button, as Logs\' Clear');
+    assert.deepEqual(['btn', 'btn-default', 'costs-refresh', 'btn-sm'].map((name) => refresh.classList.contains(name)), [true, true, true, false],
+        'the header\'s button, as Logs\' Clear, never the small one (the classes in any order)');
+    assert.deepEqual([refresh.textContent, refresh.getAttribute('aria-label'), refresh.dataset.dashboardControls], ['Refresh', null, 'costs'],
+        'a visible word, the band\'s control of Costs');
     const body = dashboard.page.querySelector('#page-costs');
     assert.equal(body.querySelector('#btn-refresh-costs'), null, 'the tab body holds no Refresh of its own');
     assert.deepEqual(body.querySelectorAll('.costs-meter-head').flatMap((head) => head.querySelectorAll('button')).map((button) => button.getAttribute('aria-label')), ['Open Consciousness'],

@@ -121,7 +121,8 @@ test('Telegram sections keep a visible drawer control and one title baseline ins
     assert.deepEqual(names.length && rules.filter((rule) => full(rule) && rule.is.has('.app-page-title') && rule.is.has('.app-page-lead-title'))
         .map(({ body }) => body.right), ['var(--telegram-header-end)'], 'the name takes the row up to the host\'s buttons');
     const ends = rules.filter(({ body }) => '--telegram-title-end' in body).map(({ body }) => body['--telegram-title-end']);
-    assert.ok(header.some(({ body }) => body['--telegram-title-end'] === 'calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2))'), ends);
+    assert.ok(header.some(({ body }) => body['--telegram-title-end'] === 'calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2))'),
+        `the name's track ends a gap before the action as drawn: ${ends.join(' | ')}`);
     assert.ok(ends.every((end) => !/\+ \d+px/.test(end)), `no fixed allowance for the action: ${ends}`);
     assert.doesNotMatch(telegram, /@container tgrow/);
     // The header is no size container: the lead over the rail reads the place's box (ui.css --section-rail-w), as the

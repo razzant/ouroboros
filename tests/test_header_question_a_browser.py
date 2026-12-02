@@ -917,12 +917,13 @@ RETURN_PAINT = """([root, name, control]) => {
         title: box(title), titleWhole: title ? title.scrollWidth <= title.clientWidth + 0.5 : null, control: actBox,
         right: header.getBoundingClientRect().right};
 }"""
-# Costs' band row: whether the page column's lead overflows, and the painted boxes of Back and Refresh in it.
-COSTS_ROW = """() => {
+# A Dashboard page's band row as drawn: whether the page column's lead overflows, and the painted boxes of Back and of
+# the page's own command in it (`control`: Costs' Refresh, Logs' Clear).
+PAGE_ROW = """(control) => {
     const lead = document.querySelector('#page-dashboard > .app-page-header .section-lead-page'), painted = %s;
     const box = (el) => { const r = painted(el); return r && {left: r.left, right: r.right, cy: r.top + r.height / 2}; };""" % PAINTED + """
     return {layout: document.documentElement.dataset.layout, overflow: lead.scrollWidth - lead.clientWidth,
-        back: box(lead.querySelector('[data-shell-back]')), refresh: box(lead.querySelector('#btn-refresh-costs'))};
+        back: box(lead.querySelector('[data-shell-back]')), control: box(lead.querySelector(control))};
 }"""
 BETA = {**PROJECT, 'id': 'proj-beta', 'name': 'Beta', 'chat_id': 43}
 LONG_TOO = {**PROJECT, 'id': 'proj-long-too', 'name': 'Review the sidebar navigation and keyboard shortcuts for accessibility', 'chat_id': 45}
@@ -947,7 +948,8 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
     controls win): on each side of the header's own width, for a section page (Dashboard › Logs, its filters and
     Clear; Dashboard › Costs and its Refresh), a name-only header (Circles) and a room header (a Project opened from
     it), which Back form paints, whether the destination's words show, and that the page's own name stays whole and its
-    controls stay in the window. Costs' row is also read where its Refresh joined it (#4373 item 3, 670 to 760 px)."""
+    controls stay in the window. Costs' row is also read where its Refresh joined it (#4373 item 3, 670 to 760 px), and on
+    a phone's one column (390 px) Back, the page's name and its command (Costs' Refresh, Logs' Clear) share the first row."""
     page = _open(engine_ui, 1280, 801, seed=_two_projects)
     try:
         _band(page, 66)
@@ -987,16 +989,22 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
             skills['wrapped'] = page.evaluate("""() => [...document.querySelectorAll('#page-skills > .app-page-header .extensions-toolbar button')]
                 .filter((b) => b.getClientRects().length && b.getBoundingClientRect().height > 31).map((b) => b.id)""")
             seen[width] = {'logs': logs, 'costs': costs, 'circles': circles, 'room': room, 'skills': skills}
-        # Costs' row where its page control joined it: Back, the page's name and Refresh on one line that never overflows.
+        # Costs' row where its page control joined it: Back, the page's name and Refresh on one line that never overflows;
+        # on a phone's one column the same, and Logs' Clear ends its first row the same way.
         page.set_viewport_size({'width': 1280, 'height': 801})
         page.evaluate("() => document.documentElement.style.removeProperty('--sidebar-width')")
         from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', {detail: {tab: 'costs'}}))",
                           "() => document.querySelector('#btn-refresh-costs:not([hidden])')")
         rows = {}
-        for width in (670, 715, 760):
+        for width in (390, 670, 715, 760):
             page.set_viewport_size({'width': width, 'height': 801})
             page.evaluate(settle)
-            rows[width] = page.evaluate(COSTS_ROW)
+            rows[width] = page.evaluate(PAGE_ROW, '#btn-refresh-costs')
+        page.set_viewport_size({'width': 390, 'height': 801})
+        page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', {detail: {tab: 'logs'}}))")
+        page.wait_for_function("() => document.querySelector('#page-dashboard .logs-clear-list')?.getClientRects().length")
+        page.evaluate(settle)
+        rows['logs-390'] = page.evaluate(PAGE_ROW, '.logs-clear-list')
         # Long names on both sides in a room bar at the widths around its threshold (a 1600 px window): once the panel
         # has settled, Back's centre is Back's, it never overlaps the opened room's name, it is the round arrow or a
         # capsule whose word reads, and a click on its centre returns to the first room.
@@ -1034,9 +1042,11 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
         for where in ('logs', 'costs', 'circles', 'room'):
             assert narrow[where]['words'] == '' and abs(narrow[where]['back']['w'] - narrow[where]['back']['h']) < 1, (where, narrow)
         for width, row in rows.items():
-            assert row['back'] and row['refresh'], (width, 'Back and Refresh are painted before they are compared', row)
-            assert row['overflow'] <= 0.5 and row['refresh']['right'] <= width + 0.5, (width, row)
-            assert row['refresh']['left'] >= row['back']['right'] - 0.5 and abs(row['refresh']['cy'] - row['back']['cy']) < 1, (width, row)
+            assert row['back'] and row['control'], (width, 'Back and the command are painted before they are compared', row)
+            # Logs' rail runs to the page's edges past the column (its own sideways scroller): only Costs' row has no overflow.
+            logs = width == 'logs-390'
+            assert (logs or row['overflow'] <= 0.5) and row['control']['right'] <= (390 if logs else width) + 0.5, (width, row)
+            assert row['control']['left'] >= row['back']['right'] - 0.5 and abs(row['control']['cy'] - row['back']['cy']) < 1, (width, row)
         for key, room in rooms.items():
             back, title = room['back'], room['title']
             assert back and title, (key, room)
