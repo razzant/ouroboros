@@ -97,12 +97,13 @@ test('Telegram sections keep a visible drawer control and one title baseline ins
     assert.ok(telegram.includes('@container tgrow (max-width: calc(328px + 4rem - 0.02px)) {'), 'the row\'s own query');
     // Out of the row the action stays positioned: its finger's reach (ui.css .ui-hit-area) is measured from its own
     // box, never the header's (a static Refresh took the presses of every Skills tab at 320 and 350 px).
-    assert.match(narrow.slice(0, narrow.indexOf('\n}')), /:is\(\.app-page-toolbar > button:last-child, \.logs-clear-list\) \{ position: relative; inset: auto; \}[\s\S]*:is\(\.app-page-title, \.app-page-lead-title\) \{ right: var\(--telegram-header-end\); \}/);
-    assert.doesNotMatch(telegram, /button:last-child, \.logs-clear-list\) \{ position: static/);
+    // The row's action is a toolbar's last button, Logs' Clear or Costs' Refresh (each a page's own band command).
+    assert.match(narrow.slice(0, narrow.indexOf('\n}')), /:is\(\.app-page-toolbar > button:last-child, \.logs-clear-list, \.costs-refresh\) \{ position: relative; inset: auto; \}[\s\S]*:is\(\.app-page-title, \.app-page-lead-title\) \{ right: var\(--telegram-header-end\); \}/);
+    assert.doesNotMatch(telegram, /button:last-child, \.logs-clear-list, \.costs-refresh\) \{ position: static/);
     // The name ends in an ellipsis: a block whose line is the row's height (a flex box cut "Consciousne" mid-letter).
     assert.match(telegram, /:is\(\.app-page-title, \.app-page-lead-title\) \{[^}]*display: block;\n    line-height: var\(--touch-target-min\);/);
     assert.doesNotMatch(telegram.slice(telegram.indexOf(':is(.app-page-title, .app-page-lead-title) {'), telegram.indexOf('grid-area: auto;\n}', telegram.indexOf(':is(.app-page-title, .app-page-lead-title) {'))), /display: flex/);
-    assert.match(telegram, /:is\(\.app-page-toolbar > button:last-child, \.logs-clear-list\) \{\n    position: absolute;/, 'a wide row keeps the action in it');
+    assert.match(telegram, /:is\(\.app-page-toolbar > button:last-child, \.logs-clear-list, \.costs-refresh\) \{\n    position: absolute;/, 'a wide row keeps the action in it');
     // A page's name takes the host row's one title slot: a page alone, and two panes of an automatic view; a list
     // alone (the automatic view in one column) keeps the place's name.
     const hide = (view) => `.section-place[data-section-view="${view}"] > .app-page-header .app-page-title { display: none; }`;

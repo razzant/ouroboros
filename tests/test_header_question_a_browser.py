@@ -914,6 +914,13 @@ RETURN_PAINT = """([root, name, control]) => {
         title: box(title), titleWhole: title ? title.scrollWidth <= title.clientWidth + 0.5 : null, control: actBox,
         right: header.getBoundingClientRect().right};
 }"""
+# Costs' band row: whether the page column's lead overflows, and the boxes of Back and Refresh in it.
+COSTS_ROW = """() => {
+    const lead = document.querySelector('#page-dashboard > .app-page-header .section-lead-page');
+    const box = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return {left: r.left, right: r.right, cy: r.top + r.height / 2}; };
+    return {layout: document.documentElement.dataset.layout, overflow: lead.scrollWidth - lead.clientWidth,
+        back: box(lead.querySelector('[data-shell-back]')), refresh: box(lead.querySelector('#btn-refresh-costs'))};
+}"""
 BETA = {**PROJECT, 'id': 'proj-beta', 'name': 'Beta', 'chat_id': 43}
 LONG_TOO = {**PROJECT, 'id': 'proj-long-too', 'name': 'Review the sidebar navigation and keyboard shortcuts for accessibility', 'chat_id': 45}
 NAMED_SETTINGS = {**PROJECT, 'id': 'proj-settings', 'name': 'Settings', 'chat_id': 44}
@@ -935,8 +942,9 @@ def _project(page, project):
 def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
     """A return from a long-named Project (owner 27.11.2026: the return names where it leads; the page's own name and
     controls win): on each side of the header's own width, for a section page (Dashboard › Logs, its filters and
-    Clear), a name-only header (Circles) and a room header (a Project opened from it), which Back form paints, whether
-    the destination's words show, and that the page's own name stays whole and its controls stay in the window."""
+    Clear; Dashboard › Costs and its Refresh), a name-only header (Circles) and a room header (a Project opened from
+    it), which Back form paints, whether the destination's words show, and that the page's own name stays whole and its
+    controls stay in the window. Costs' row is also read where its Refresh joined it (#4373 item 3, 670 to 760 px)."""
     page = _open(engine_ui, 1280, 801, seed=_two_projects)
     try:
         _band(page, 66)
@@ -960,6 +968,9 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
             logs['filters'] = page.evaluate("() => document.querySelector('#page-dashboard .logs-kinds').getBoundingClientRect().width")
             logs['clear'] = page.evaluate("() => document.querySelector('#page-dashboard .logs-clear-list').getBoundingClientRect().right")
             logs['content'] = page.evaluate("() => document.getElementById('content').getBoundingClientRect().width")
+            from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', {detail: {tab: 'costs'}}))",
+                              "() => document.querySelector('#page-dashboard.active [data-shell-back]') && document.querySelector('#btn-refresh-costs:not([hidden])')")
+            costs = page.evaluate(RETURN_PAINT, ['#page-dashboard > .app-page-header', '[data-dashboard-lead-name]', '#btn-refresh-costs'])
             from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-circles'))",
                               "() => document.querySelector('#page-circles.active [data-shell-back]')")
             circles = page.evaluate(RETURN_PAINT, ['#page-circles > .app-page-header', '.app-page-title', '.app-page-toolbar button'])
@@ -972,7 +983,17 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
             # The page's own controls stay one line each beside the return (they never wrap because of it).
             skills['wrapped'] = page.evaluate("""() => [...document.querySelectorAll('#page-skills > .app-page-header .extensions-toolbar button')]
                 .filter((b) => b.getClientRects().length && b.getBoundingClientRect().height > 31).map((b) => b.id)""")
-            seen[width] = {'logs': logs, 'circles': circles, 'room': room, 'skills': skills}
+            seen[width] = {'logs': logs, 'costs': costs, 'circles': circles, 'room': room, 'skills': skills}
+        # Costs' row where its page control joined it: Back, the page's name and Refresh on one line that never overflows.
+        page.set_viewport_size({'width': 1280, 'height': 801})
+        page.evaluate("() => document.documentElement.style.removeProperty('--sidebar-width')")
+        from_long_project("() => window.dispatchEvent(new CustomEvent('ouro:open-dashboard', {detail: {tab: 'costs'}}))",
+                          "() => document.querySelector('#btn-refresh-costs:not([hidden])')")
+        rows = {}
+        for width in (670, 715, 760):
+            page.set_viewport_size({'width': width, 'height': 801})
+            page.evaluate(settle)
+            rows[width] = page.evaluate(COSTS_ROW)
         # Long names on both sides in a room bar at the widths around its threshold (a 1600 px window): once the panel
         # has settled, Back's centre is Back's, it never overlaps the opened room's name, it is the round arrow or a
         # capsule whose word reads, and a click on its centre returns to the first room.
@@ -991,22 +1012,25 @@ def test_a_named_return_yields_to_the_pages_own_name_and_controls(engine_ui):
             seen[f'room-{panel}'] = paint
             page.mouse.click(paint['centre']['x'], paint['centre']['y'])
             page.wait_for_function("name => document.querySelector('.project-panel.open #project-panel-title')?.textContent === name", arg=PROJECT['name'])
-        print(json.dumps({'named_return_paint': seen, 'engine': engine_ui['engine']}))
+        print(json.dumps({'named_return_paint': seen, 'costs_rows': rows, 'engine': engine_ui['engine']}))
         setup_browser.capture(page, f'named-return-yields-{engine_ui["engine"]}')
         rooms = {key: seen.pop(key) for key in [k for k in seen if str(k).startswith('room-')]}
         for width, places in seen.items():
             for where, paint in places.items():
                 # Always: the page's own name whole, its controls inside the window, the return never wider than 16rem.
                 assert paint['title'] and paint['title']['w'] > 1 and paint['titleWhole'], (width, where, paint)
-                assert paint['back']['w'] <= 256.5 and paint['control']['right'] <= paint['right'] + 0.5, (width, where, paint)
+                assert paint['control'] and paint['back']['w'] <= 256.5 and paint['control']['right'] <= paint['right'] + 0.5, (width, where, paint)
             assert seen[width]['logs']['filters'] >= 60 and seen[width]['logs']['clear'] <= width, (width, seen[width]['logs'])
         # The wide side names where the return leads; the narrow side keeps the circle, its words gone.
         wide, narrow = seen[1280], seen[860]
-        assert wide['logs']['words'].startswith('Notifications') and wide['circles']['words'].startswith('Notifications'), wide
+        assert all(wide[where]['words'].startswith('Notifications') for where in ('logs', 'costs', 'circles')), wide
         assert narrow['logs']['content'] <= 330, narrow['logs']  # the room's minimum column
         assert wide['logs']['back']['w'] > wide['logs']['back']['h'], wide
-        for where in ('logs', 'circles', 'room'):
+        for where in ('logs', 'costs', 'circles', 'room'):
             assert narrow[where]['words'] == '' and abs(narrow[where]['back']['w'] - narrow[where]['back']['h']) < 1, (where, narrow)
+        for width, row in rows.items():
+            assert row['refresh'] and row['overflow'] <= 0.5 and row['refresh']['right'] <= width + 0.5, (width, row)
+            assert row['refresh']['left'] >= row['back']['right'] - 0.5 and abs(row['refresh']['cy'] - row['back']['cy']) < 1, (width, row)
         for key, room in rooms.items():
             back, title = room['back'], room['title']
             assert room['centre']['mine'] and back['right'] <= title['x'] + 0.5, (key, room)

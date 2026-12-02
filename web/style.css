@@ -6554,7 +6554,7 @@ html[data-layout="stack"] #page-dashboard .logs-kinds { margin-block: calc(-1 * 
     /* The rail runs to the page's edges and keeps the column's inset inside, so a chip it hides fades at the edge. */
     html[data-layout="stack"] #page-dashboard .logs-kinds { grid-area: 2 / 1 / auto / -1; padding: var(--space-2) var(--page-header-padding-x);
         margin: 0 calc(-1 * var(--page-header-padding-x)); max-width: none; scroll-padding-inline: var(--page-header-padding-x); }
-    html[data-layout="stack"] #page-dashboard .logs-clear-list { grid-area: 1 / 3; }
+    html[data-layout="stack"] #page-dashboard :is(.logs-clear-list, .costs-refresh) { grid-area: 1 / 3; }
     html[data-layout="stack"] #page-dashboard .logs-local-report { grid-area: 3 / 1 / auto / -1; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-lead { grid-area: lead; }
@@ -6856,6 +6856,9 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
    (amber only when the limit is reached, the owner's move), and one quiet line of what the number leaves out. */
 .costs-meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: var(--space-4); align-items: start; }
 .costs-meter { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+/* Refresh reads the whole page again, so it ends the page column's band (dashboard.js setControls), as Logs' Clear
+   does; a card's head keeps only the door to its own figure's page. */
+.costs-refresh { flex: none; margin-inline-start: auto; }
 .costs-meter-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: var(--control-h-sm); }
 .costs-meter-title { margin: 0; min-width: 0; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-title); font-weight: 600; }
 .costs-meter-action {
@@ -13355,7 +13358,7 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:is(:has(> .app-page-toolbar), [data-controls]) {
     --telegram-title-end: calc(var(--telegram-header-end) + 96px);
 }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list) {
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) {
     position: absolute; top: var(--telegram-row-top); right: var(--telegram-header-end); grid-area: auto;
 }
 /* The row keeps the name at least 4rem beside that action: 156px before it (the host's 108px, ☰ and its gap), 196px
@@ -13364,7 +13367,7 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-
    box its finger's reach is measured from (ui.css .ui-hit-area): unpositioned, that reach spread over the header and
    took the presses of the tabs beside it. */
 @container tgrow (max-width: calc(328px + 4rem - 0.02px)) {
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list) { position: relative; inset: auto; }
+    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) { position: relative; inset: auto; }
     html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
 }
 /* Below the host's row a rail and the actions that left the row share lines in flow: an action that does not fit

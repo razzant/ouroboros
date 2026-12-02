@@ -58,23 +58,39 @@ function costsPage(t, values = {}, meta = {}) {
     };
 }
 
-test('return refresh keeps the known budget in place while reading, but a failed answer becomes unavailable', async (t) => {
+test('both sums say Reading… while they are read, a retry included; a known amount stays until its new answer', async (t) => {
+    // Owner 27.11.2026 (#4373 item 3): the two meters wait in one word, and a figure already known never collapses into it.
     const page = costsPage(t);
     const lead = page.mount.querySelector('#cost-spent');
-    assert.equal(lead.textContent, 'Loading…', 'the first read has no known amount');
+    const allowance = page.mount.querySelector('#costs-allowance-spent');
+    const why = page.mount.querySelector('#costs-allowance-spend');  // the sentence that says why the 24 hours are unknown
+    assert.deepEqual([lead.textContent, allowance.textContent], ['Reading…', 'Reading…'], 'the first read has no known amount');
     page.routes.set('/api/cost-breakdown', response({ total_calls: 1, accounting: {
         settled_usd: 12, confirmed_usd: 12, estimated_usd: 0, reserved_usd: 0,
         unresolved_upper_bound_usd: 0, unknown_unmetered: 0, limit_usd: 200 } }));
+    page.routes.set('/api/consciousness', response({}, 503));
+    page.routes.set('/api/state', response({}, 503));
     await page.refresh();
     const known = lead.textContent;
     assert.match(known, /12/);
-    let answer;
-    page.routes.set('/api/cost-breakdown', () => new Promise(resolve => { answer = resolve; }));
+    assert.deepEqual([allowance.textContent, why.hidden], ['Unknown', false], 'a failed read says so, and why');
+    const held = {};
+    const hold = (url) => page.routes.set(url, () => new Promise((resolve) => { held[url] = resolve; }));
+    hold('/api/cost-breakdown');
+    hold('/api/consciousness');
     await page.refresh();
-    assert.equal(lead.textContent, known, 'a return never collapses its known budget into a loading placeholder');
-    answer(response({}, 503));
+    assert.equal(lead.textContent, known, 'a return never collapses its known budget into the waiting word');
+    assert.deepEqual([allowance.textContent, why.hidden], ['Reading…', true], 'the retry of an unknown figure waits in the same word');
+    held['/api/cost-breakdown'](response({}, 503));
+    held['/api/consciousness'](response({ enabled: true, spent_24h_usd: 1, daily_usd: 20 }));
     await settle();
+    const spent = allowance.textContent;
     assert.equal(lead.textContent, 'Unavailable');
+    assert.match(spent, /1/);
+    hold('/api/cost-breakdown');
+    hold('/api/consciousness');
+    await page.refresh();
+    assert.deepEqual([lead.textContent, allowance.textContent], ['Reading…', spent], 'the other way round: each card by what it knows');
 });
 
 test('the limits card is the data module\'s Costs rows, each with its name, its meta and the notes that describe it', async (t) => {
