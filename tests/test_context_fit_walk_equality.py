@@ -392,7 +392,8 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
 ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 226}, "by_budget": 423,
                    "note": "f4db3d6655a011a261d3f1a70af09695b15ac224d8bf73682b8279eca3a4c600",
-                   "facts": "81c7199600ba7510dcd513287581bfab3bf3b4e362150de447cf8483022b386f",
+                   # FORMS_VERSION bumped 2 -> 3 for standalone host-notice lane-1/Other-conversations forms (steps/note/room unchanged).
+                   "facts": "048b990a67a206c616b42dbf2b63bb41f056305755d1e4e1aea1ca3e73bc89f1",
                    "room": "f159c9d48681be22d5d1b003d0e8e94750c169b09e32147cbee70604f3df743c"}
 
 

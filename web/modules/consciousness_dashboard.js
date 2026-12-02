@@ -271,19 +271,10 @@ function mountSettingsCards(host, { state, openSettings, openDashboardTab, route
         'consciousness-places': () => openCircles(),
         'consciousness-evolution': () => openDashboardTab?.('evolution', { row: 'OUROBOROS_POST_TASK_EVOLUTION' }),
     };
-    const cards = mountTabSettings(host, 'consciousness', { state, words: (settings) => cardWords(settings, route()), openDoor: (row) => doors[row.id]?.(),
+    // The wake range reads "[shortest] to [longest] min" as its row draws a pair (settings_controls.js), unit included.
+    return mountTabSettings(host, 'consciousness', { state, words: (settings) => cardWords(settings, route()), openDoor: (row) => doors[row.id]?.(),
         cards: [{ title: 'On its own', fold: 'More: conversations at once' },
             { title: 'Around it', rows: ['consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution'] }] });
-    // The range reads "[shortest] to [longest] s".
-    const range = Array.from(host.querySelectorAll('[data-setting-row]')).find((node) => node.dataset.settingRow === 'OUROBOROS_BG_WAKEUP');
-    const longest = range?.querySelectorAll('[data-setting-control]')[1];
-    if (longest) {
-        const to = host.ownerDocument.createElement('span');
-        to.className = 'settings-row-unit';
-        to.textContent = 'to';
-        longest.parentElement.insertBefore(to, longest);
-    }
-    return cards;
 }
 
 /** Mount the tab into its Dashboard panel. */

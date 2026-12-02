@@ -880,6 +880,26 @@ test('the home opens every one of these pages by the path its row names', () => 
     assert.equal(settingsPageFor('computer/advanced').prefix, 'computer/advanced', 'the longest prefix serves a page under Host computer');
 });
 
+test('Appearance: how size works on this surface is said once, in the Size row after its one line', async (t) => {
+    // #4375 item 2 (owner 27.11.2026): where the browser keeps the size, its keys are named where the size is looked for;
+    // where the app or the screen sets it, the slider stays beside the same note.
+    const page = await open(t, 'appearance');
+    const size = page.row('appearance:size');
+    const notes = page.container.querySelectorAll('[data-interface-size-note]');
+    assert.equal(notes.length, 1, 'one note on the page');
+    assert.equal(size.querySelector('.ui-row-meta').querySelector('[data-interface-size-note]'), notes[0]);
+    assert.equal(page.container.querySelectorAll('.settings-card-note').some((node) => node.matches('[data-interface-size-note]')), false);
+    // This test's window is a browser on a computer: no slider, so the row keeps no end column.
+    assert.equal(size.querySelector('[data-interface-size-row]').hidden, true);
+    assert.equal(size.hasAttribute('data-no-actions'), true);
+    assert.match(notes[0].textContent, /^This browser sets the size of the page/);
+    assert.equal(page.row('appearance:theme').hasAttribute('data-no-actions'), false, 'the strip beside Theme keeps its place');
+    // Where the slider stands, it is described by the row's caption and this note, as Language's select by its own.
+    const described = (size.querySelector('[data-interface-size-input]').getAttribute('aria-describedby') || '').split(/\s+/);
+    assert.deepEqual(described.map((id) => page.container.querySelector(`[id="${id}"]`)),
+        [size.querySelector('[data-setting-meta]'), notes[0]]);
+});
+
 test('a switch a page draws by hand is stamped as a switch, so a narrow row keeps it at its end', async (t) => {
     // settings.css keeps a door, a switch, a stored key and a short number at a narrow row's end; a custom row's
     // control goes under its words. A page that draws its own switch says so in the row's description (`as`).
