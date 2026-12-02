@@ -885,38 +885,35 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         downloadFile(state.selectedPath, { openExternal: true }).catch(showError);
     });
 
-    // A file dragged over the page, its band included (filter, location), uploads here; the overlay stays the layout's.
-    page.addEventListener('dragenter', (event) => {
+    // A drag that carries files uploads here, the band's filter and location included, the overlay on the layout; any
+    // other drag (words, a link) stays the browser's, so words dropped on the filter edit it as in any field.
+    const onFileDrag = (type, take) => page.addEventListener(type, (event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes('Files')) return;
         event.preventDefault();
+        take(event);
+    });
+
+    onFileDrag('dragenter', () => {
         state.dragDepth += 1;
         layoutEl.classList.add('drag-active');
     });
 
-    page.addEventListener('dragover', (event) => {
-        event.preventDefault();
-        if (event.dataTransfer) {
-            event.dataTransfer.dropEffect = 'copy';
-        }
+    onFileDrag('dragover', (event) => {
+        event.dataTransfer.dropEffect = 'copy';
     });
 
-    page.addEventListener('dragleave', (event) => {
-        event.preventDefault();
+    onFileDrag('dragleave', () => {
         state.dragDepth = Math.max(0, state.dragDepth - 1);
         if (state.dragDepth === 0) {
             layoutEl.classList.remove('drag-active');
         }
     });
 
-    page.addEventListener('drop', async (event) => {
-        event.preventDefault();
+    onFileDrag('drop', (event) => {
         state.dragDepth = 0;
         layoutEl.classList.remove('drag-active');
         hideContextMenu();
-        try {
-            await uploadFiles(event.dataTransfer && event.dataTransfer.files);
-        } catch (err) {
-            showError(err);
-        }
+        uploadFiles(event.dataTransfer.files).catch(showError);
     });
 
     contextMenuEl.addEventListener('click', (event) => {

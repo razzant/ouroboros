@@ -1039,11 +1039,12 @@ def test_the_filter_example_is_whole_at_either_type_size(files_ui):
         page.close()
 
 
-# A local file dragged to a point and dropped there, dispatched at what lies under the point as a desktop's drag reaches
-# it: where that is, whether the enter, the move and the drop were taken (their defaults prevented), and whether the
-# drop overlay showed meanwhile and left after the drop.
-DROP_AT = """([x, y]) => { const target = document.elementFromPoint(x, y), transfer = new DataTransfer();
-    transfer.items.add(new File(['upload body'], 'upload.txt', {type: 'text/plain'}));
+# A local file (or, given `words`, those words) dragged to a point and dropped there, dispatched at what lies under the
+# point as a desktop's drag reaches it: where that is, whether the enter, the move and the drop were taken (their
+# defaults prevented), and whether the drop overlay showed meanwhile and left after the drop.
+DROP_AT = """([x, y, words]) => { const target = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    if (words) transfer.setData('text/plain', words);
+    else transfer.items.add(new File(['upload body'], 'upload.txt', {type: 'text/plain'}));
     const layout = document.querySelector('.files-layout');
     const fire = (type) => { const event = new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: transfer});
         target.dispatchEvent(event); return event.defaultPrevented; };
@@ -1073,6 +1074,36 @@ def test_a_file_dropped_over_the_band_uploads(files_ui):
                     break
                 page.wait_for_timeout(25)
             assert fixture["uploads"] == before + 1, ("the drop asks for the upload", width, selector, fixture["uploads"])
+        page.close()
+
+
+def test_words_dragged_onto_the_filter_stay_the_browsers_own_drop(files_ui):
+    """Only a drag that carries files is Files' to take (C-6 review, Astra A-R2-1): the page leaves any other drag to the
+    browser, so words dragged onto the filter edit it as in any field, with no drop overlay and no upload, in the band
+    (a mouse window under 720 px) as at the list's head on a desk. In both engines the drag dispatched at the filter is
+    not taken; Chromium also drives a real drag through its protocol, and the words land in the field."""
+    ui, engine = files_ui, files_ui["engine"]
+    for width, height, where in ((600, 838, "band"), (1280, 800, "list")):
+        page, fixture = _files_at(ui, width, height, False)
+        box, before = page.locator("#files-search").bounding_box(), fixture["uploads"]
+        point = [box["x"] + 12, box["y"] + box["height"] / 2]
+        seen = page.evaluate(DROP_AT, [*point, "notes"])
+        assert seen["target"] == "files-search" and seen["where"] == where, (width, seen)
+        assert seen["taken"] == [False, False, False] and not seen["on"] and seen["off"], ("not taken", width, seen)
+        if engine == "chromium":
+            drag = page.context.new_cdp_session(page)
+            for kind in ("dragEnter", "dragOver", "drop"):
+                drag.send("Input.dispatchDragEvent", {"type": kind, "x": point[0], "y": point[1], "data": {
+                    "items": [{"mimeType": "text/plain", "data": "notes"}], "dragOperationsMask": 1}})
+            drag.detach()
+            for _ in range(200):
+                if page.input_value("#files-search") == "notes":
+                    break
+                page.wait_for_timeout(25)
+            assert page.input_value("#files-search") == "notes", ("the words land in the filter", width)
+        else:
+            page.wait_for_timeout(250)  # an upload the drop asked for would have reached the gateway by now
+        assert fixture["uploads"] == before, ("nothing uploads", width, fixture["uploads"])
         page.close()
 
 
