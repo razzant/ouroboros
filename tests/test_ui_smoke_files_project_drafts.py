@@ -1098,6 +1098,41 @@ def test_a_fitting_location_leaves_the_drawer_its_drag(files_ui):
         page.close()
 
 
+# The filter: the layout, where it stands (the band, the list's head), whether it is shown, the focus and its value.
+FILTER_STATE = """() => { const filter = document.querySelector('#files-search');
+    return {layout: document.documentElement.dataset.layout, place: filter.closest('.files-band') ? 'band'
+            : filter.closest('.files-toolbar') ? 'list' : null, shown: filter.getClientRects().length > 0,
+            focus: document.activeElement?.id || null, value: filter.value}; }"""
+
+
+def test_a_phone_turned_while_the_filter_composes_keeps_its_letters(files_ui):
+    """A phone turned while the filter composes text (an input method's letters not yet committed; C-6 review, Astra
+    A1): an engine ends the composition of a node it moves and keeps those letters before the committed text ("に日本"),
+    so the header's binder moves nothing while a field it would move composes (page_header.js). Through the turn the
+    filter stays shown and focused in the band with its letters; after the commit it takes the turned layout's place,
+    the list's head, holding the committed text alone. Chromium composes through CDP; Playwright's WebKit has no input
+    method driver, so the case is NOT_RUN there (the binder's own case is web/tests/page_header.test.js)."""
+    ui, engine = files_ui, files_ui["engine"]
+    if engine != "chromium":
+        pytest.skip("NOT_RUN: Playwright's WebKit has no input method composition driver")
+    page, _ = _files_at(ui, 390, 844, True)
+    page.locator("#files-search").focus()
+    ime = page.context.new_cdp_session(page)
+    ime.send("Input.imeSetComposition", {"text": "に", "selectionStart": 1, "selectionEnd": 1})
+    page.set_viewport_size({"width": 844, "height": 390})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
+    page.evaluate(FRAMES)
+    held = page.evaluate(FILTER_STATE)
+    assert held == {"layout": "docked", "place": "band", "shown": True, "focus": "files-search", "value": "に"}, held
+    ime.send("Input.insertText", {"text": "日本"})
+    ime.detach()
+    page.wait_for_function("() => document.querySelector('#files-search').closest('.files-toolbar') !== null")
+    page.evaluate(FRAMES)
+    seen = page.evaluate(FILTER_STATE)
+    assert seen == {"layout": "docked", "place": "list", "shown": True, "focus": "files-search", "value": "日本"}, seen
+    _capture(page, f"files-{engine}-turned-while-composing")
+
+
 SHOWN_ROWS = "() => [...document.querySelectorAll('#files-list .files-entry')].filter((row) => row.getClientRects().length).length"
 
 

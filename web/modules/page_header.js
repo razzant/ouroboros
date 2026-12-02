@@ -249,11 +249,22 @@ export function bindPageHeader(header, { lead = null, stack = [] } = {}) {
     // A bar whose actions are already in it (Circles, Files), or that holds the place's name alone (Widgets), still
     // lays out as the desk band of every page.
     let docked = null;
+    // A field composing text (an input method's letters not yet committed) keeps its place: an engine ends the
+    // composition of a node it moves, keeps those letters and puts the committed text after them. The placement waits
+    // for the commit (or the field's focus leaving), then takes the layout current at that moment.
+    const composing = new Set();
+    let waiting = false, timer = 0;
+    const compose = (event) => {
+        if (event.type === 'compositionstart') { composing.add(event.currentTarget); return; }
+        composing.delete(event.currentTarget);
+        if (waiting && !composing.size) { waiting = false; timer = setTimeout(place); }
+    };
     const place = (layout) => {
         const active = doc.activeElement;
         const next = (typeof layout === 'string' ? layout : currentLayout()) === 'docked'
             || doc.documentElement?.dataset.telegramFullscreen === 'active';
         if (next === docked) return;
+        if (composing.size) { waiting = true; return; }
         docked = next;
         for (const { node, there, desk, home } of moves) {
             if (desk === docked) there.append(node); else home.after(node);
@@ -266,10 +277,16 @@ export function bindPageHeader(header, { lead = null, stack = [] } = {}) {
         if (active?.isConnected && doc.activeElement !== active) active.focus?.({ preventScroll: true });
     };
     place();
+    const composition = ['compositionstart', 'compositionend', 'focusout'];
+    for (const { node } of moves) for (const type of composition) node.addEventListener?.(type, compose);
     const disposeFade = bindScrollFade(header, { axis: 'x' });
     const offLayout = onLayoutChange(place);
     doc.defaultView?.addEventListener?.('ouro:host-chrome', place);
-    return () => { disposeFade(); offLayout(); doc.defaultView?.removeEventListener?.('ouro:host-chrome', place); };
+    return () => {
+        disposeFade(); offLayout(); doc.defaultView?.removeEventListener?.('ouro:host-chrome', place);
+        for (const { node } of moves) for (const type of composition) node.removeEventListener?.(type, compose);
+        clearTimeout(timer);
+    };
 }
 
 /** A bar narrower than this (px) cannot hold the status, the consciousness chip, Restart, Panic and the budget. */

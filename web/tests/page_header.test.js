@@ -298,8 +298,9 @@ test('a room\'s bar ends in one group of capsules, the consciousness chip first,
     assert.doesNotMatch(css.match(/\.chat-budget-pill \{([^}]*)\}/)[1], /flex-direction: column/);
 });
 
-test('a page\'s own navigation starts its bar on a desk and goes back under the row in the stack layout', () => {
-    // A small DOM: comment marks, and an engine that drops focus from a node it moves.
+test('a page\'s own navigation starts its bar on a desk and goes back under the row in the stack layout', async () => {
+    // A small DOM: comment marks, an engine that drops focus from a node it moves, and events a node hears.
+    const tick = () => new Promise((resolve) => setTimeout(resolve));
     const doc = { activeElement: null, createComment: () => el('#comment') };
     function el(name, ...kids) {
         const node = { name, children: [], parentNode: null, attrs: new Set(), ownerDocument: doc, isConnected: true,
@@ -327,6 +328,10 @@ test('a page\'s own navigation starts its bar on a desk and goes back under the 
                 return walk(node);
             },
             toggleAttribute(attr, on) { if (on) node.attrs.add(attr); else node.attrs.delete(attr); },
+            heard: new Map(),
+            addEventListener(type, fn) { node.heard.set(type, new Set([...(node.heard.get(type) || []), fn])); },
+            removeEventListener(type, fn) { node.heard.get(type)?.delete(fn); if (!node.heard.get(type)?.size) node.heard.delete(type); },
+            fire(type) { for (const fn of node.heard.get(type) || []) fn({ type, target: node, currentTarget: node }); },
             focus() { doc.activeElement = node; } };
         node.classList = new ClassList(node);
         node.classList.add(name);
@@ -394,7 +399,26 @@ test('a page\'s own navigation starts its bar on a desk and goes back under the 
         doc.documentElement.dataset.telegramFullscreen = 'expanded';
         layout('stack');
         assert.deepEqual(places(), phone);
+        // A phone turned while the filter composes (an input method's letters not yet committed): an engine ends the
+        // composition of a node it moves and keeps those letters before the committed text, so nothing moves until the
+        // commit; then the placement current at that moment, and the filter keeps focus.
+        filter.fire('compositionstart');
+        globalThis.window.ouroLayout.layout = 'docked';
+        layout('docked');
+        assert.deepEqual(places(), phone, 'a composing filter holds the placement where it stands');
+        filter.fire('compositionend');
+        assert.deepEqual(places(), phone, 'the commit finishes before anything moves');
+        await tick();
+        assert.deepEqual(places(), desk, 'after the commit, the turned layout\'s places');
+        assert.equal(doc.activeElement, filter);
+        filter.fire('compositionstart');  // turned and turned back before the commit: nothing to move
+        globalThis.window.ouroLayout.layout = 'stack'; layout('stack');
+        globalThis.window.ouroLayout.layout = 'docked'; layout('docked');
+        filter.fire('focusout');  // focus leaving the field ends its composition too
+        await tick();
+        assert.deepEqual(places(), desk);
         off();
+        assert.equal(filter.heard.size + hidden.heard.size + location.heard.size, 0, 'the binder lets go of what it heard');
         delete doc.documentElement;
         // A header that holds the place's name alone (Widgets, owner 27.11.2026) is the desk band too; nothing moves.
         const nameOnly = el('app-page-header', el('app-page-title-block'));
