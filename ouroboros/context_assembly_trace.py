@@ -305,24 +305,26 @@ def _local_carriers(messages, key, row, notice, spans=None):
     put the notice: whole inside that notice, or its head ending the system item's last text (a block, or a lane's
     fold of them) and its rest inside that notice. Where the sender recorded the blocks of the one string it joined
     (``spans``) and how many stable blocks precede C there (the notice's ``stable_blocks``), C's head is the range
-    after them, ending the string, whatever index an earlier view gave C; with no range after them C moved whole.
-    Without the fact no item holds a notice: one in text is quoted."""
+    after them, ending the string, whatever index an earlier view gave C; only with no range after them did C move
+    whole, so only then does the notice hold all of it. Without the fact no item holds a notice: one in text is quoted."""
     from ouroboros.llm_messages import local_notice_body
 
     index = notice.get('message') if isinstance(notice, dict) else None
     opened = messages[index] if type(index) is int and 0 < index < len(messages) else None
     if not row['changing'] or not isinstance(opened, dict) or opened.get('role') != 'user':
         return
+    content, stable = messages[0].get('content'), notice.get('stable_blocks')
+    joined = isinstance(content, str) and spans is not None
+    # In a joined string's send the notice holds C whole only where C left no head: no range after its stable blocks
+    whole = not joined or type(stable) is not int or isinstance(spans, (list, tuple)) and stable == len(spans)
     for rest_path, rest in _text_block(opened.get('content'), 0, f'$.{key}[{index}].content'):
         if (bounds := local_notice_body(rest, notice)) is None:
             continue
         start, end = bounds
-        if end - start == row['carrier_chars']:
+        if whole and end - start == row['carrier_chars']:
             yield rest_path, rest, start, end, None
         head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (end - start)
-        content = messages[0].get('content')
-        if isinstance(content, str) and spans is not None:
-            stable = notice.get('stable_blocks')
+        if joined:
             head = _span(spans, stable, content) if type(stable) is int else None
             if head is not None and head[1] == len(content) and 0 < head_chars == head[1] - head[0]:
                 yield f'$.{key}[0].content', content, *head, (rest_path, rest, start, end)

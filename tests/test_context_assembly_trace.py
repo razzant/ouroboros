@@ -440,6 +440,23 @@ def _layout_of(messages, witnesses, layout):
                            spans=layout.get('system_spans'))
 
 
+def _view(*, handbook='', identity='', head='', room='R'):
+    """One start's rows and witnesses as Main sends them (``ContextFitProjection.system_message``): the governance
+    block ``A``, a required handbook ``handbook`` (D), an identity block ``identity`` (B) and C, whose head is
+    ``head`` and whose rest is ``room``; an empty part renders nothing."""
+    import json
+
+    from ouroboros.context_fit import ContextFitProjection
+
+    core = ContextCore(base_prompt='A', bible_md='', body_map='', development_md=handbook, semi_stable_text='',
+                       dynamic_text='', user_content_json='"task"', development_required=bool(handbook),
+                       semi_stable_sections=(HostSection('identity', identity),) if identity else (),
+                       dynamic_head_sections=(HostSection('knowledge_index', head),) if head else ())
+    blocks, facts = capture_system_projection(core, ('A', handbook), '', room, 'max', {}, (), True, shown=None, facts={})
+    projection = ContextFitProjection('max', json.dumps(blocks), 1, 1, 1.0, **projection_fields(blocks, facts))
+    return [projection.system_message(), {'role': 'user', 'content': 'task'}], projection.assembly_witnesses
+
+
 def test_a_view_from_before_a_moved_boundary_claims_none_of_its_neighbours_text(tmp_path, monkeypatch):
     """Between two builds the boundary between the stable block and C's head moved: ``B`` and ``X\\n\\nH`` became
     ``B\\n\\nX`` and ``H``. The person's own server is sent ``A\\n\\nB\\n\\nX\\n\\nH`` with each block's range recorded.
@@ -566,6 +583,26 @@ def test_a_block_of_an_earlier_view_is_never_located_in_another_blocks_range():
                        for witnesses in (current, earlier)]
     assert found == {'stable at the head': [['located'] * 2, ['located', 'position_unverified', 'position_unverified']],
                      'C at a stable block': [['located'] * 3, ['located', 'position_unverified']]}, found
+
+
+@pytest.mark.parametrize('case', ['repeated', 'tail only'])
+def test_the_notice_holds_a_whole_c_only_where_c_moved_whole(case):
+    """While C's head still ends the one string (its notice counts fewer stable blocks than the string has ranges),
+    the notice holds C's rest alone: an earlier C that reads like that rest is located nowhere, also where a stable
+    block repeats it and so left the notice its only candidate (Astra, sys-r4: 257aeb79 then confirmed it). The
+    current view locates every block, C across the string and the notice."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    rows, current = _view(identity='R' if case == 'repeated' else '', head='H')
+    _earlier_rows, earlier = _view(head='R', room='')
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    assert sent[0]['content'] == ('A\n\nR\n\nH' if case == 'repeated' else 'A\n\nH')
+    found = {name: _layout_of(sent, witnesses, routed['wire_layout'])
+             for name, witnesses in (('current', current), ('earlier', earlier))}
+    assert [block['status'] for block in found['current']] == ['located'] * len(current), found['current']
+    assert found['current'][-1]['continued_text']['path'] == '$.messages[1].content'
+    assert found['earlier'][-1]['status'] == 'position_unverified', found['earlier']
 
 
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():
