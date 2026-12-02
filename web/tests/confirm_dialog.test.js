@@ -246,3 +246,31 @@ test('the question is described by its words', async (t) => {
     await press(dialog, '[data-confirm-cancel]');
     assert.equal(await answer, false);
 });
+
+// An owner already gone (its signal aborted before it asks) is answered no at once and changes nothing: another open
+// question stays, nothing mounts in the host, nothing is made inert, the focus stays where it was (review N5).
+test('a question whose owner has already gone answers no at once and touches nothing', async (t) => {
+    setup(t);
+    const host = document.createElement('dialog');
+    const panel = document.createElement('div');
+    host.appendChild(panel);
+    document.body.appendChild(host);
+    // What the host is asked to do, even for a moment: a question mounted in it, its panel made inert or released.
+    const touched = [];
+    const mount = host.appendChild.bind(host);
+    host.appendChild = (node) => { touched.push('mount'); return mount(node); };
+    Object.defineProperty(panel, 'inert', { get: () => false, set: (value) => touched.push(`inert ${value}`) });
+    const open = openConfirmDialog({ title: 'Delete the note?', confirmLabel: 'Delete', danger: true });
+    const first = opened();
+    const focused = document.activeElement;
+    const gone = new AbortController();
+    gone.abort();
+    assert.equal(await openConfirmDialog({ title: 'Disconnect?', host, signal: gone.signal }), false);
+    assert.deepEqual([opened(), touched, document.activeElement === focused], [first, [], true],
+        'the open question stays; nothing mounts in the host, nothing is made inert, the focus stays');
+    assert.deepEqual(await openConfirmDialog({ title: 'Rename?', input: true, signal: gone.signal }), { confirmed: false, value: '' },
+        'in the shape its mode promises');
+    assert.equal(opened(), first);
+    await press(first, '[data-confirm-cancel]');
+    assert.equal(await open, false);
+});

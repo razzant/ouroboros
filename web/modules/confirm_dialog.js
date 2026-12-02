@@ -71,6 +71,8 @@ export function openConfirmDialog({
     returnFocus = undefined,
     focusCancel = false,
 } = {}) {
+    // An owner already gone (its signal aborted before it asks) is answered no at once: nothing mounts, nothing else closes.
+    if (signal?.aborted) return Promise.resolve(input ? { confirmed: false, value: '' } : false);
     if (activeClose) activeClose(false);
     return new Promise((resolve) => {
         const backdrop = document.createElement('div');
