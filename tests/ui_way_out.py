@@ -3,13 +3,16 @@ item 7). Found by its producer's action hook, it is the button its computed acce
 name, it shows no words, and the shared × (page_icons.js SHELL_ICONS.close) is all it holds, in its round capsule."""
 from __future__ import annotations
 
-import re
-from pathlib import Path
+# The shared × as the page itself holds it: the shell's own part, read from the module the app serves, so the
+# expectation is the part the producers draw, whatever the spelling of its source.
+_SHARED_CLOSE = """async () => {
+    const {SHELL_ICONS} = await import('/static/modules/page_icons.js');
+    const holder = document.createElement('template');
+    holder.innerHTML = SHELL_ICONS.close;
+    return holder.content.querySelector('path')?.getAttribute('d') ?? null;
+}"""
 
-_GLYPHS = Path(__file__).resolve().parents[1] / "web" / "modules" / "fluent_glyphs.js"
-DISMISS = re.search(r"""'dismiss-20-regular': '<path d="([^"]+)\"""", _GLYPHS.read_text(encoding="utf-8")).group(1)
-
-_READ = """(button) => {
+_READ ="""(button) => {
     const kids = [...button.children];
     const svg = kids.length === 1 && kids[0].localName === 'svg' ? kids[0] : null;
     return {tip: button.getAttribute('title'), words: button.textContent.trim(), round: button.classList.contains('btn-glyph'),
@@ -22,5 +25,7 @@ def assert_shared_close(scope, hook: str, name: str) -> None:
     found = scope.get_by_role("button", name=name, exact=True).evaluate_all(
         "(nodes, hook) => nodes.some((node) => node.matches(hook))", hook)
     assert found, f"{hook}: no button whose computed name is {name!r}"
+    dismiss = getattr(scope, "page", scope).evaluate(_SHARED_CLOSE)
+    assert dismiss, "the shell's shared × has no path"
     state = scope.locator(hook).evaluate(_READ)
-    assert state == {"tip": name, "words": "", "round": True, "glyph": DISMISS}, (hook, state)
+    assert state == {"tip": name, "words": "", "round": True, "glyph": dismiss}, (hook, state)
