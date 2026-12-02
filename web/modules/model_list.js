@@ -196,8 +196,10 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             else if (gaps.length) note(fmt('Could not read every list: {sources}.', { sources: gaps.map(sourceName).join(', ') }));
         }
         if (!status.failed && !search.only) for (const problem of index.problems || []) note(problem);
-        // A state read that changes nothing here writes nothing: the list keeps its scroll and its active row.
-        const html = `<div class="chat-model-rows scroll-fade-y" role="rowgroup">${parts.join('')}</div>`;
+        // A state read that changes nothing here writes nothing: the list keeps its scroll and its active row. The rows
+        // scroll under the field that drives them and are never a Tab stop of their own (Tab leaves for the tier), even
+        // where an engine would stop on a scroller whose rows hold none.
+        const html = `<div class="chat-model-rows scroll-fade-y" role="rowgroup" tabindex="-1">${parts.join('')}</div>`;
         search.picks = picks;
         if (html !== search.html) {
             const scrolled = el.querySelector('.chat-model-rows')?.scrollTop || 0;

@@ -89,6 +89,8 @@ test('the field is a combobox over the grid; the grid names itself and every cel
     assert.equal(input.dataset.i18nSkip, '', 'its placeholder may name a source: the overlay leaves it to the list');
     const l = mountList();
     assert.deepEqual([l.grid.getAttribute('role'), l.grid.getAttribute('aria-label'), l.grid.id], ['grid', 'Models', 'models-list']);
+    // The field drives the rows; their scroller is never a Tab stop (DESIGN: Tab leaves for the tier), however long.
+    assert.equal(l.grid.querySelector('.chat-model-rows').getAttribute('tabindex'), '-1');
     assert.equal(l.input.placeholder, 'Model or source');
     const rowNode = l.row(key(OTHER));
     assert.equal(rowNode.getAttribute('role'), 'row');
