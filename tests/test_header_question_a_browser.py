@@ -713,7 +713,7 @@ def test_files_navigation_and_actions_survive_sidebar_resizing(engine_ui, theme)
         # Reveal Paste through the real file menu, making the action group wider than the available column.
         page.locator('#files-list .files-entry').filter(has_text='notes.md').click(button='right')
         page.locator('#files-context-menu [data-action="copy"]').click()
-        controls = page.locator('#files-breadcrumb .files-crumb, .files-browser-actions button:visible, #files-refresh')
+        controls = page.locator('#files-breadcrumb .files-crumb, #page-files .app-page-toolbar button:visible')
         measured = []
         for index in range(controls.count()):
             control = controls.nth(index)

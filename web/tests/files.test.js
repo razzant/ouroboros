@@ -8,14 +8,17 @@ import { SHELL_ICONS } from '../modules/page_icons.js';
 import { Stub } from './helpers/settings_dom.js';
 import { toneOf } from './helpers/button_html.js';
 
-test('Files keeps location and actions in the band, with the filter first in its scrolling list', () => {
+test('Files keeps its location in the band and its actions in the header\'s row, with the filter first in its scrolling list', () => {
     const page = new Stub('div');
     page.innerHTML = filesPageTemplate();
     const band = page.querySelector('.files-band'), list = page.querySelector('.files-sidebar');
-    for (const id of ['files-breadcrumb', 'files-new-file', 'files-new-dir', 'files-paste']) {
-        assert.ok(band.contains(page.querySelector(`#${id}`)), id);
-        assert.equal(list.contains(page.querySelector(`#${id}`)), false, id);
-    }
+    const row = page.querySelector('.app-page-toolbar');
+    assert.ok(band.contains(page.querySelector('#files-breadcrumb')) && !list.contains(page.querySelector('#files-breadcrumb')));
+    // Owner decision 27.11.2026 (Files on a phone: two rows above the list): the actions stand in the header's row in
+    // every layout, before Refresh, one row that scrolls sideways under the shared fade where they do not fit.
+    assert.deepEqual(row.children.map((node) => node.id), ['files-paste', 'files-new-file', 'files-new-dir', 'files-refresh']);
+    assert.ok(row.classList.contains('scroll-fade-x'));
+    for (const id of ['files-new-file', 'files-new-dir', 'files-paste']) assert.equal(band.contains(page.querySelector(`#${id}`)), false, id);
     assert.ok(list.firstElementChild.contains(page.querySelector('#files-search')));
     assert.ok(list.contains(page.querySelector('#files-list')));
     assert.ok(list.classList.contains('scroll-fade-y'), 'the filter and entries fade together on their one scroller');
@@ -182,14 +185,20 @@ test('a file shown alone gives focus to its Back, unless the caller names a cont
         document: { activeElement: null, body: {} }, lastFocus: null, listScroll: 0, previewEl,
         layoutEl: { dataset: { filesView: 'list' }, contains: () => false }, sidebarEl: {},
         listEl: { querySelectorAll: () => [row] }, page: { querySelector: () => back, contains: () => false },
-        placeStatus() {}, singlePane: () => true, syncLayer() {},
+        placeStatus() {}, singlePane: () => true, syncLayer() {}, folderFilters: [{ hidden: false }, { hidden: false }],
     });
     vm.runInContext(source.match(/    function showPane\(view, focusTarget = null\) \{[\s\S]+?\n    \}/)[0], context);
+    const filters = () => context.folderFilters.map((control) => control.hidden);
     context.showPane('file', previewEl);
     assert.equal(context.document.activeElement, back, 'an opened file: Back, where it leads');
+    // No folder filter over a file shown alone (owner decision 27.11.2026: on a phone the filter and Hidden files stand
+    // in the band and the header's row, outside the list's pane): the filter and the switch go with the list.
+    assert.deepEqual(filters(), [true, true]);
     context.layoutEl.dataset.filesView = 'list';
     context.showPane('file', nameField);
     assert.equal(context.document.activeElement, nameField, '"+ File": its name field, where the owner types');
+    context.showPane('list');
+    assert.deepEqual(filters(), [false, false], 'the list again: its filter and switch with it');
 });
 
 test('focus on the round Back goes to the file\'s row when both panes come back and the Back goes with its layer', () => {
@@ -207,10 +216,12 @@ test('focus on the round Back goes to the file\'s row when both panes come back 
         placeStatus() {}, singlePane: () => false,
         // The wide layout owes no Back: its layer ends and the shell takes the button away.
         syncLayer(open) { if (!open) backShown = false; },
+        folderFilters: [{ hidden: true }, { hidden: true }],
     });
     vm.runInContext(source.match(/    function showPane\(view, focusTarget = null\) \{[\s\S]+?\n    \}/)[0], context);
     context.showPane('file');
     assert.equal(context.document.activeElement, row, 'focus lands on a shown control, never on the page\'s body');
+    assert.deepEqual(context.folderFilters.map((control) => control.hidden), [false, false], 'a file beside its list: the filter stays');
     // A control still in sight keeps its focus.
     context.document.activeElement = editor;
     context.showPane('file');

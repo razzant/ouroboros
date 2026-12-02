@@ -701,9 +701,11 @@ def test_files_opens_on_the_folders_own_entries_with_its_hidden_ones_after_them(
     seen = page.evaluate(FILES_ORDER)
     assert seen["names"] == ["..", ".git", ".env"] and seen["marked"] == [False, True, True] and seen["note"] is None, seen
 
-    # A phone's width: the filter and the switch share their row, nothing wider than the screen.
+    # A phone's width: the switch ends the header's row, which scrolls sideways to it (owner decision 27.11.2026, #4371
+    # item 3); nothing is wider than the screen.
     page.set_viewport_size({"width": 390, "height": 844})
     page.evaluate(FRAMES)
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).scroll_into_view_if_needed()
     seen = page.evaluate(FILES_ORDER)
     assert seen["fieldRight"] <= 390 and seen["wide"] <= 0, seen
     _capture(page, f"files-{engine}-hidden-switch-phone")
@@ -768,6 +770,131 @@ def test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filte
     assert not seen["coarse"] and seen["wrapped"] and seen["field"] < seen["minimum"], \
         ("under a mouse the switch takes the next line at its own height rather than cutting the filter's words", seen)
     assert seen["whole"], ("the filter's words stay whole", seen)
+
+
+# Files on a phone: where each control stands (the header's row, the band under it, the list's head, the desk's lead),
+# the rows' boxes, the row's sideways travel and fade, and the filter's node, words and focus.
+PHONE_ROWS = """() => {
+    const page = document.querySelector('#page-files'), header = page.querySelector('.app-page-header');
+    const row = header.querySelector('.app-page-toolbar'), band = page.querySelector('.files-band');
+    const filter = document.querySelector('#files-search'), field = document.querySelector('#files-hidden').closest('label');
+    const location = document.querySelector('#files-breadcrumb'), first = document.querySelector('#files-list .files-entry');
+    const where = (el) => el.closest('.app-page-toolbar') ? 'row' : el.closest('.files-band') ? 'band'
+        : el.closest('.files-toolbar') ? 'list' : el.closest('.app-page-lead') ? 'lead' : null;
+    const box = (el) => el.getBoundingClientRect(), middle = (el) => (box(el).top + box(el).bottom) / 2;
+    const ids = ['files-paste', 'files-new-file', 'files-new-dir', 'files-refresh', 'files-breadcrumb'];
+    return {layout: document.documentElement.dataset.layout,
+        places: {...Object.fromEntries(ids.map((id) => [id, where(document.getElementById(id))])), filter: where(filter), switch: where(field)},
+        title: box(header.querySelector('.app-page-title')).width, bandBottom: box(band).bottom, firstTop: first ? box(first).top : null,
+        inset: parseFloat(getComputedStyle(document.querySelector('#files-list')).paddingTop), line: Math.abs(middle(filter) - middle(location)),
+        scrolls: row.scrollWidth > row.clientWidth + 1, fade: ['data-scroll-start', 'data-scroll-end'].filter((n) => row.hasAttribute(n)),
+        shown: [filter, field].map((el) => el.getClientRects().length > 0), focus: document.activeElement?.id || null,
+        words: filter.value, same: window.__filter === filter, wide: document.scrollingElement.scrollWidth - innerWidth};
+}"""
+# A control brought into its scroller's view, whole on the screen and the one a press there lands on.
+PRESSABLE = """(el) => { el.scrollIntoView({block: 'nearest', inline: 'nearest'}); const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return r.width > 0 && r.left >= 0 && r.right <= innerWidth && (hit === el || el.contains(hit)); }"""
+
+
+def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
+    """Files on a phone (owner decision 27.11.2026, #4371 item 3: two rows above the list instead of three): + File,
+    + Folder and Refresh stand in the header's row beside the name Files with the Hidden files switch after them, the
+    location and the filter share the band under it, and the first folder starts right under those two rows. Where the
+    row's controls do not fit it scrolls sideways (the owner's accepted cost), so Paste (a copy waiting), Refresh and the
+    switch are each reached in it and take a press there; a turned phone keeps the filter's node, words and focus;
+    Telegram's fullscreen row keeps its own placement; a file shown alone has no filter over it."""
+    ui, engine = files_ui, files_ui["engine"]
+    page = ui["new_page"](viewport={"width": 390, "height": 844}, has_touch=True)
+    _files_gateway(page)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.evaluate("() => document.querySelector('[data-nav-page=\"files\"]').click()")
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
+    page.evaluate("() => { window.__filter = document.querySelector('#files-search'); }")
+    page.evaluate(FRAMES)
+    seen = page.evaluate(PHONE_ROWS)
+    print(f"PHONE_ROWS {engine} open {json.dumps(seen)}")
+    phone = {"files-paste": "row", "files-new-file": "row", "files-new-dir": "row", "files-refresh": "row",
+             "files-breadcrumb": "band", "filter": "band", "switch": "row"}
+    assert seen["layout"] == "stack" and seen["places"] == phone, seen
+    assert seen["title"] > 0 and seen["line"] <= 1, ("the name keeps its room; the location and the filter share a line", seen)
+    assert abs(seen["firstTop"] - seen["bandBottom"] - seen["inset"]) <= 1, ("the list starts right under the band", seen)
+    assert seen["scrolls"] and seen["fade"] == ["data-scroll-end"] and seen["wide"] <= 0, seen
+    assert page.locator("#files-new-file").evaluate(PRESSABLE), "+ File is one press away"
+    # The header and the band pass their empty parts to the list under them; the filter's whole capsule (its magnifier
+    # too) takes a press.
+    assert page.locator("#page-files .files-band .ui-search > svg").evaluate(PRESSABLE), "a press on the magnifier is the filter's"
+    _capture(page, f"files-{engine}-phone-two-rows")
+
+    # A sideways swipe on either strip is the strip's own: the drawer's swipe leaves what declares it
+    # (drawer_drag.js SIDEWAYS_SELECTOR). With a real finger (CDP touch, Chromium) dragging the row back towards its
+    # start scrolls it and never opens the drawer.
+    sideways = page.evaluate("""async () => { const { SIDEWAYS_SELECTOR } = await import('/static/modules/drawer_drag.js');
+        return ['#page-files .app-page-toolbar', '#files-breadcrumb'].map((s) => document.querySelector(s).matches(SIDEWAYS_SELECTOR)); }""")
+    assert sideways == [True, True], sideways
+    if engine == "chromium":
+        bar = page.locator("#page-files .app-page-toolbar")
+        rest = bar.evaluate("el => { el.scrollLeft = el.scrollWidth; return el.scrollLeft; }")
+        box = bar.bounding_box()
+        x, y = box["x"] + box["width"] / 2 - 60, box["y"] + box["height"] / 2
+        finger = page.context.new_cdp_session(page)
+        for kind, dx in [("touchStart", 0), *(("touchMove", 10 * step) for step in range(1, 13)), ("touchEnd", 120)]:
+            finger.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [] if kind == "touchEnd" else [{"x": x + dx, "y": y, "id": 1}]})
+            page.wait_for_timeout(16)
+        finger.detach()
+        page.evaluate(FRAMES)
+        swiped = bar.evaluate("el => ({left: el.scrollLeft, drawer: document.querySelector('#primary-sidebar').classList.contains('open')})")
+        assert swiped["left"] < rest and not swiped["drawer"], (rest, swiped)
+        bar.evaluate("el => { el.scrollLeft = 0; }")
+
+    # A copy waiting: Paste joins the row's start; it, Refresh and the switch's words are each reached in the row.
+    page.locator('#files-list .files-entry[data-path="sample.txt"]').click(button="right")
+    page.locator('#files-context-menu [data-action="copy"]').click()
+    words = page.locator(".ui-switch-field > span:last-child", has_text="Hidden files")
+    for control in (page.locator("#files-paste"), page.locator("#files-refresh"), words):
+        assert control.evaluate(PRESSABLE), control
+    words.tap()
+    assert not page.is_checked("#files-hidden"), "a tap on the switch's words in the row turns it"
+    words.tap()
+    assert page.is_checked("#files-hidden") and page.evaluate(PHONE_ROWS)["wide"] <= 0
+
+    # A turned phone: the same filter keeps its words and focus, at the list's head on the landscape desk and back in
+    # the band.
+    page.locator("#files-search").focus()
+    page.keyboard.type("sam")
+    for width, height, layout, place in ((844, 390, "docked", "list"), (390, 844, "stack", "band")):
+        page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_function(f"() => document.documentElement.dataset.layout === '{layout}'")
+        page.evaluate(FRAMES)
+        seen = page.evaluate(PHONE_ROWS)
+        assert (seen["places"]["filter"], seen["focus"], seen["words"], seen["same"]) == (place, "files-search", "sam", True), seen
+
+    # Telegram's fullscreen row keeps its own placement: the location in the row, the filter and the switch at the
+    # list's head; leaving it gives the two rows back.
+    for mode, places in (("active", {**phone, "files-breadcrumb": "lead", "filter": "list", "switch": "list"}), ("expanded", phone)):
+        page.evaluate("mode => { document.documentElement.dataset.telegramFullscreen = mode; window.dispatchEvent(new Event('ouro:host-chrome')); }", mode)
+        page.evaluate(FRAMES)
+        assert page.evaluate(PHONE_ROWS)["places"] == places, mode
+
+    # A file shown alone has no folder filter over it; its folder again gives the filter and the switch back.
+    page.fill("#files-search", "")
+    page.locator('#files-list .files-entry[data-path="sample.txt"]').click()
+    page.wait_for_function("() => document.querySelector('.files-layout').dataset.filesView === 'file'")
+    assert page.evaluate(PHONE_ROWS)["shown"] == [False, False]
+    page.locator("#page-files [data-shell-back]").click()
+    page.wait_for_function("() => document.querySelector('.files-layout').dataset.filesView === 'list'")
+    assert page.evaluate(PHONE_ROWS)["shown"] == [True, True]
+
+    # Right to left: the name keeps its room, + File stays one press away and Refresh is reached in the row.
+    page.evaluate("() => { document.documentElement.dir = 'rtl'; }")  # as i18n.js writes it for an RTL language
+    page.evaluate(FRAMES)
+    seen = page.evaluate(PHONE_ROWS)
+    assert seen["title"] > 0 and seen["wide"] <= 0, seen
+    for control in (page.locator("#files-new-file"), page.locator("#files-refresh"), words):
+        assert control.evaluate(PRESSABLE), control
+    _capture(page, f"files-{engine}-phone-two-rows-rtl")
 
 
 SHOWN_ROWS = "() => [...document.querySelectorAll('#files-list .files-entry')].filter((row) => row.getClientRects().length).length"
