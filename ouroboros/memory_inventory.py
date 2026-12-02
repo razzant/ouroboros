@@ -76,7 +76,7 @@ VIEW_TRACE_KEY = "memory_view"
 # in the chain, read by address. Facts stored before a field joined this list keep their old form (the
 # stored prefix is never rewritten for it): a reader shows such a field as unknown.
 _META_FIELDS = ("chat_id", "ts", "type", "kind",  # ``kind``: the display stamp (``stamped_room_echo``)
-                "direction", "task_id", "parent_task_id", "root_task_id",
+                "direction", "role", "card_row", "task_id", "parent_task_id", "root_task_id",
                 "client_message_id", "subagent_task_id", "delegation_role", "subagent_role", "initiator",
                 "summary_kind", "sender_label", "username", "author", "source", "transport",
                 "declared_author",  # an agent's note keeps its recorded author: never the owner's words (#3873)
@@ -118,7 +118,8 @@ _TRANSPORT_NESTED = {
 # version is another source, read live until the maintenance job ``memory_tail`` refills it.
 # 13: an agent's note keeps its size and comparison facts on its literal body (``agent_note_text``), never the
 # neutral receipt fact, and is no owner source (``declared_author``).
-_META_VERSION = 13
+# 14: standalone host System rows keep ``role`` and ``card_row`` for lane placement.
+_META_VERSION = 14
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 
@@ -936,6 +937,7 @@ def room_facts(store: ChronicleStore, room: str, entries: List[Entry], lineage: 
     span = source_time_span(meta.get("ts") for _address, meta, _pos in entries)
     return {"rows": len(entries), "people": sum(1 for author in authors if recorded_person(author)),
             "mine": spoken.count("ouroboros"), "task_facts": len(entries) - len(spoken),
+            **({"host_notices": hosts} if (hosts := spoken.count("host")) else {}),
             **({"reactions": reactions} if (reactions := spoken.count("place_fact")) else {}),
             **({"unattributed": unattributed} if unattributed else {}),
             "chars": sum(int(meta.get("text_chars") or 0) for _address, meta, _pos in entries),

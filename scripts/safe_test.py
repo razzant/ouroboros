@@ -134,7 +134,7 @@ def main() -> int:
     # The boundary replaces OUROBOROS_DATA_DIR with scratch state. Carry only the
     # caller's data-root fact to stage two so the existing private-copy record can
     # select task-owned evidence; no task data or credentials cross the boundary.
-    owner_data_root = os.environ.get("OUROBOROS_DATA_DIR", "")
+    owner_data_root = os.environ.get("OUROBOROS_DATA_DIR", "") or os.environ.get("OUROBOROS_OWNER_DATA_ROOT", "")
     # Where stage two looks for the caller's prepared pinned Node, by record only: that value, else the
     # launchers' own default (``launch_roots.data_dir``), read before the boundary replaces HOME.
     node_data_root = owner_data_root or _default_data_root()

@@ -189,6 +189,26 @@ def test_ui_control_scan_lists_fixed_text_and_only_counts_the_rest():
     assert interpolated == 3
 
 
+def test_ui_control_scan_names_a_shared_glyph_control_by_its_fixed_name():
+    """A control holding one of the shell's shared glyphs alone (page_icons.js SHELL_ICONS: the way out ×, the reader's
+    − and +) is icon-only: listed by its fixed accessible name, or a translated name's English, like an inline SVG
+    (#4373 item 7 put several Close and zoom controls on these glyphs, and the inventory had lost them as run-time
+    text). A name that is built at run time, or a glyph chosen at run time, stays counted, never invented."""
+    from scripts.ui_control_inventory import scan_controls
+
+    rows, interpolated = scan_controls(
+        """
+        <button type="button" class="btn btn-default btn-glyph" data-zoom aria-label="Zoom out" title="Zoom out">${SHELL_ICONS.minus}</button>
+        <button type="button" class="btn btn-glyph" data-close aria-label="${escapeHtml(tr('places.close', 'Close'))}">${SHELL_ICONS.close}</button>
+        <button type="button" class="attach-remove" aria-label="Remove attachment ${escapeHtml(name)}">${SHELL_ICONS.close}</button>
+        <button type="button" class="btn">${SHELL_ICONS[glyph]}</button>
+        <button type="button" class="btn">${SHELL_ICONS.plus}</button>
+        """
+    )
+    assert rows == [("[icon] Zoom out", "btn btn-default btn-glyph"), ("[icon] Close", "btn btn-glyph")]
+    assert interpolated == 3, "a computed name, a computed glyph and a nameless glyph are counted, not invented"
+
+
 def test_ui_control_scan_lists_a_modules_own_button_factory_by_its_literal_calls():
     from scripts.ui_control_inventory import scan_controls
 

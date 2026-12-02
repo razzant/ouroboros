@@ -41,7 +41,7 @@ export function filesPageTemplate() {
         <div class="files-layout" data-files-view="list">
             <section class="files-sidebar scroll-fade-y">
                 <div class="files-toolbar">
-                    <input id="files-search" class="ui-control" name="files-filter" type="search" aria-label="Filter current folder" placeholder="Filter current folder...">
+                    <label class="ui-search">${SHELL_ICONS.search}<input id="files-search" name="files-filter" type="search" aria-label="Filter current folder" placeholder="Filter current folder..."></label>
                     <label class="ui-switch-field"><span class="ui-switch"><input type="checkbox" role="switch" id="files-hidden" checked><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></span><span>Hidden files</span></label>
                 </div>
                 <div id="files-list" class="files-list" tabindex="0" aria-label="Files in current folder"></div>

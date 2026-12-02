@@ -432,7 +432,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
                     <span class="settings-door-answer section-row-answer" data-overview-answer></span></span>
                 <span class="settings-door-end section-row-end" aria-hidden="true"></span></button>
         </div>
-        <label class="settings-search">${SHELL_ICONS.search}<input type="search" id="settings-search" placeholder="Search settings" autocomplete="off" spellcheck="false" aria-label="Search settings"></label>
+        <label class="settings-search ui-search">${SHELL_ICONS.search}<input type="search" id="settings-search" placeholder="Search settings" autocomplete="off" spellcheck="false" aria-label="Search settings"></label>
         <div class="settings-home-list section-list" data-settings-list>${homeGroupsHtml()}</div>
     </div>`;
     const find = (selector) => root.querySelector(selector);

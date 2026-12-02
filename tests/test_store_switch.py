@@ -336,6 +336,38 @@ def test_the_seam_exports_consumes_the_intent_retires_the_store_and_only_then_sw
     assert sorted(receipt(root)["retired"]) == sorted(str(d) for d in (root, *drives_of(root)))
 
 
+def test_switch_materializes_framed_checkpoint_before_entering_old_tree(switch_root, target_repo, monkeypatch):
+    from ouroboros import evidence_packer, evidence_packs
+    from ouroboros.artifacts import store_actor_source_bytes
+    from tests.test_evidence_packs import _handle_path, _loose, _task
+
+    root, (repo, old, new) = switch_root, target_repo
+    task, prefix, tail = "rollback-framed", b"p" * 1024, b"checkpoint for the old reader"
+    refs, first = _task(root, task, blobs=1, payloads=[b"blob"], handle=prefix)
+    second = store_actor_source_bytes(root, task, category="context_checkpoints", source_id="z-checkpoint",
+                                      data=tail, extension="md")
+    monkeypatch.setattr(evidence_packs, "XZ_FRAME_BYTES", 512)
+    assert evidence_packer.run_pass(root)["faults"] == 0
+    sidecar_path = evidence_packs.packs_dir(root) / f"{task}.members.json"
+    sidecar = evidence_packs.read_sidecar(sidecar_path)
+    assert sidecar["xz_frames"][1][0] == len(prefix)
+    assert [m["path"] for m in sidecar["members"][:2]] == [first["path"], second["path"]]
+    paths = [_handle_path(root, task, ref) for ref in (first, second)]
+    assert all(not path.exists() for path in paths) and not _loose(refs[0])
+    assert store_switch.switch_needs(repo, old)["handles"]
+    intent(root, old)
+
+    def owner(recorded):
+        assert git(repo, "rev-parse", "HEAD") == new
+        assert [path.read_bytes() for path in paths] == [prefix, tail]
+        assert not _loose(refs[0])
+        return Owner(repo)(recorded)
+
+    report = store_switch.run_switch_seam(root, repo_dir=repo, owner=owner)
+    assert report["status"] == "switched" and git(repo, "rev-parse", "HEAD") == old
+    assert receipt(root)["steps"]["handles"]["handles"] == 2
+
+
 def test_a_target_with_the_store_switches_without_an_export(switch_root, target_repo):
     root, (repo, _old, new) = switch_root, target_repo
     intent(root, new)

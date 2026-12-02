@@ -8,6 +8,11 @@ import { FLUENT } from './fluent_glyphs.js';
 // `strokeIcon` stays for the hand-drawn Lucide marks elsewhere (24×24 stroke geometry).
 export const strokeIcon = (body, size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
 
+/** The question waiting for the owner, drawn once (Lucide's bubble with "?"): Main's question pill (main_waiting.js)
+ *  and a narrow room bar's status (room_work.js). Decorative: the word or the control's name says it. */
+export const QUESTION_ICON = strokeIcon('<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>', 14)
+    .replace('<svg ', '<svg aria-hidden="true" ');
+
 /** Filled geometry on the 20×20 Fluent canvas; `data-glyph="fluent"` lets CSS keep it filled (ui.css). */
 export const fillIcon = (body, size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 20 20" fill="currentColor" data-glyph="fluent" aria-hidden="true" focusable="false">${body}</svg>`;
 
@@ -95,8 +100,9 @@ export function renderSkillIcon(spec, { size = 16, className = '' } = {}) {
 export const PIN_BODY = regular('pin');
 
 // The shell's control glyphs, each once: back (‹), the one close (×), the one more (⋯), the
-// chevron, the magnifier of Find a project, a Project row's Pin and its slashed Unpin, and the move grip (⠿) of a
-// Widgets card. Fluent Regular (actions inside controls); a control's accessible name says what the glyph does.
+// chevron, the magnifier of Find a project, the plus and the minus beside it (the reader's zoom), a Project row's Pin
+// and its slashed Unpin, and the move grip (⠿) of a Widgets card. Fluent Regular (actions inside controls); a control's
+// accessible name says what the glyph does.
 export const SHELL_ICONS = {
     search: fillIcon(regular('search'), 18),
     back: fillIcon(regular('chevron-left')),
@@ -104,6 +110,7 @@ export const SHELL_ICONS = {
     more: fillIcon(regular('more-horizontal')),
     chevron: fillIcon(regular('chevron-right'), 16),
     plus: fillIcon(regular('add'), 16),
+    minus: fillIcon(regular('subtract'), 16),
     pin: fillIcon(PIN_BODY, 16),
     unpin: fillIcon(regular('pin-off'), 16),
     grip: fillIcon(regular('re-order-dots-vertical'), 16),

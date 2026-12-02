@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import pytest
 
 from tests.ui_console_errors import PageErrors
+from tests.ui_way_out import assert_shared_close
 
 pytestmark = [pytest.mark.ui_browser]
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -1073,6 +1074,7 @@ def test_rich_horizontal_blocks_rtl_folded_and_render_only_edges(reading_ui):
     body = page.locator('.skills-detail-sheet [data-sheet-body]')
     body.evaluate('el => { el.scrollTop = el.scrollHeight; }')
     capture(page, f"skill-about-chart-end-phone390-{reading_ui['engine']}")
+    assert_shared_close(page.locator('.skills-detail-sheet'), '[data-sheet-close]', 'Close')  # its way out (#4373 item 7)
     page.locator('.skills-detail-sheet [data-sheet-close]').click()
     assert page.evaluate('() => !readingSkillAbout.isConnected && !readingSkillAbout.hasAttribute("data-md-rendered")')
 

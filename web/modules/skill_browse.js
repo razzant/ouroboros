@@ -9,6 +9,7 @@
 // the others. Install returns at once; the card follows the skill's real state.
 import { applyMasonry } from './masonry.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { skillSourcesApi } from './api_client.js';
 import { installedSkillModel } from './skill_card_renderer.js';
@@ -290,7 +291,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     let searchGeneration = 0;
     const disposers = [];
     chrome.innerHTML = `<div class="skills-browse-controls">
-            <input type="search" class="ui-control skills-search" data-browse-search placeholder="Search skills" aria-label="Search skills" autocomplete="off" enterkeyhint="search">
+            <label class="ui-search skills-search">${SHELL_ICONS.search}<input type="search" data-browse-search placeholder="Search skills" aria-label="Search skills" autocomplete="off" enterkeyhint="search"></label>
             <label class="ui-field-inline skills-browse-filter"><span>Source</span><select class="ui-control" data-browse-source aria-label="Source"><option value="all">All sources</option></select></label>
             <label class="ui-field-inline skills-browse-filter"><span>Sort</span><select class="ui-control" data-browse-sort aria-label="Sort"></select></label>
             <label class="ui-switch-field"><span class="ui-switch"><input type="checkbox" role="switch" data-browse-official aria-checked="false"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></span><span>Official only</span></label>
@@ -364,7 +365,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             ...categories.filter((cat) => counts.get(cat.id)).map((cat) => [cat.id, cat.label || cat.id, counts.get(cat.id)])];
         if (!chips.some(([id]) => id === state.category)) state.category = 'all';
         categoriesEl.hidden = chips.length < 2 || Boolean(browsedRegistry());  // the catalogs' categories say nothing about a registry's page
-        categoriesEl.innerHTML = chips.map(([id, label, count]) => `<button type="button" class="filter-chip skills-category${id === state.category ? ' active' : ''}" aria-pressed="${id === state.category ? 'true' : 'false'}" data-browse-category="${escapeHtml(id)}"><span class="filter-chip-label">${escapeHtml(label)}</span><span class="skills-category-count">${count}</span></button>`).join('');
+        categoriesEl.innerHTML = chips.map(([id, label, count]) => `<button type="button" class="filter-chip${id === state.category ? ' active' : ''}" aria-pressed="${id === state.category ? 'true' : 'false'}" data-browse-category="${escapeHtml(id)}"><span class="filter-chip-label">${escapeHtml(label)}</span><span class="filter-count">${count}</span></button>`).join('');
     }
 
     function visibleItems() {
