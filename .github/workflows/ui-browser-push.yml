@@ -15,7 +15,7 @@ permissions:
 
 env:
   # Bind to the final reviewed public product commit, NOT the QA workflow commit.
-  PRODUCT_SHA: '55c1868bd73ab5052c56b1ffa398c5151431b044'
+  PRODUCT_SHA: '72d1e6cf212ffde03e74f3a9060119ef231e17c9'
   DIAGNOSTIC: ${{ inputs.diagnostic }}
 
 jobs:
