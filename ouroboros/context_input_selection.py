@@ -444,24 +444,30 @@ EXACT_VIEW_KEY = "exact_view_tokens"
 SENT_POINTER_KEY = "input_pointer_at_send"
 
 
-def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any]) -> Any:
+def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any],
+                         metadata: Any = None) -> Any:
     """Owner-Nano's exact input pointer for a send its size refused (``loop_model_call._project_start_input``), while
-    ``message`` still carries the plan's whole input beside the minimum view a local exact count admitted at the start
-    (its receipt's ``EXACT_VIEW_KEY``): that count left out the round's own lines, so no view of the known window holds
-    the whole input beside them (#1527). ``(the pointer as the first user content, the plan whose view the start walks
-    for that pointer)``: the view the start-time rescue sends (``rescued_start``), the room the work leaves going back
-    to memory (BIBLE P1: an outline only where the window needs the room), marked ``SENT_POINTER_KEY``; the plan as it
-    is (the view its count admitted, r12) when even that walk is refused, or fails. ``None`` otherwise, or when the
-    source cannot be retained (``task_input_pointer``)."""
+    ``message`` still carries the plan's whole input, or the form of the task's own wake observation (``metadata``'s)
+    the round boundary delivered last (r17: as at the start, the pointer of the original task follows the wake's last
+    form), beside the minimum view a local exact count admitted at the start (its receipt's ``EXACT_VIEW_KEY``): that
+    count left out the round's own lines, so no view of the known window holds the whole input beside them (#1527).
+    ``(the pointer as the first user content, the plan whose view the start walks for that pointer)``: the view the
+    start-time rescue sends (``rescued_start``), the room the work leaves going back to memory (BIBLE P1: an outline
+    only where the window needs the room), marked ``SENT_POINTER_KEY``; the plan as it is (the view its count
+    admitted, r12) when even that walk is refused, or fails. ``None`` otherwise, or when the source cannot be retained
+    (``task_input_pointer``)."""
     from dataclasses import replace
 
+    from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY
     from ouroboros.context_fit import MinimumViewUnfit, _request_tokens
     from ouroboros.section_floor import projection_fields
 
     projection = plan.projection(mode) if drive_root and hasattr(plan, "projection") else None
     facts = getattr(projection, "memory_facts", None)
+    wake = metadata.get(WAKE_OBSERVATION_KEY) if isinstance(metadata, dict) else None
+    forms = _wake_forms(wake) if isinstance(wake, dict) else []
     if (not isinstance(facts, dict) or not facts.get(EXACT_VIEW_KEY) or projection.user_content_json is not None
-            or message.get("content") != json.loads(plan.user_content_json)):
+            or message.get("content") not in (json.loads(plan.user_content_json), *forms)):
         return None
     pointer = task_input_pointer(SimpleNamespace(drive_root=drive_root), {"id": task_id}, plan.user_content_json)
     if pointer is None:

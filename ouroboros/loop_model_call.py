@@ -1280,16 +1280,17 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
 
 
 def _project_start_input(ctx: _RoundModelCallContext) -> bool:
-    """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
-    beside the minimum view its start's local exact count admitted without the round's own lines, with the view the
-    start walks for that pointer (``context_input_selection.exact_input_delivery``, #1527): delivered like a wake's
-    source, then the passes, its reply following that view (``_recover_context_overflow``)."""
+    """Owner-Nano's exact input pointer in place of the whole input a size refusal met (or of the form an own wake's
+    observation went out in last, r17), before a response consumed it, beside the minimum view its start's local exact
+    count admitted without the round's own lines, with the view the start walks for that pointer
+    (``context_input_selection.exact_input_delivery``, #1527): delivered like a wake's source, then the passes, its
+    reply following that view (``_recover_context_overflow``)."""
     from ouroboros.context_input_selection import exact_input_delivery, unconsumed_input
     if (index := unconsumed_input(ctx.messages, ctx.context_fit_plan, ctx.accumulated_usage, ctx.tools._ctx)) is None:
         return False  # consumed history, never rewritten
     root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)
-    delivered = exact_input_delivery(root, getattr(ctx, "task_id", ""), getattr(ctx, "context_fit_plan", None),
-                                     ctx.active_context_mode, ctx.messages[index])
+    delivered = exact_input_delivery(root, ctx.task_id, ctx.context_fit_plan, ctx.active_context_mode,
+                                     ctx.messages[index], getattr(ctx.tools._ctx, "task_metadata", None))
     if delivered is None:
         return False
     content, plan = delivered

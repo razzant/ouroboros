@@ -852,7 +852,23 @@ def test_an_own_wakes_form_beside_a_source_gone_after_binding_never_goes_out(rou
     assert projection not in _flat(sent[0]["messages"]) and _pointer_source(env, task, pointer) == task["text"]
 
 
-CAPSULE ={"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
+def test_an_own_wakes_last_form_its_send_refused_steps_to_the_exact_input_pointer(routes, monkeypatch, tmp_path):
+    """Astra r17 (1): beside a start its exact count admitted whole, the round boundary delivers the wake's last form
+    (its projection, smaller than the whole observation by 40 finished tasks) and the send carrying it is refused too:
+    the exact input pointer accepted only the whole input, so the round ended in ``context_overflow`` with nothing sent.
+    The step from the observation's last checked form to the exact pointer of the original task is the start's own
+    order (``rescued_start``): the pointer goes out, and its reader returns the whole observation."""
+    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path, shape=_own_wake(40))
+    projection = task["metadata"]["wake_observation"]["projection_text"]
+    assert len(projection) < len(task["text"])  # the boundary's one form
+    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert passes[:2] == ["wake_input_by_source", "task_input_by_source"] and message["content"] == "Reply."
+    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
+    assert len(sent) == 1 and projection not in _flat(sent[0]["messages"])
+    assert _pointer_source(env, task, pointer) == task["text"]
+
+
+CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 
 @pytest.mark.parametrize("own", [[], [CAPSULE]], ids=["no-own-rows", "review-capsule"])
