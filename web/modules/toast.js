@@ -182,6 +182,10 @@ function placeStack() {
     watchComposers(areas);
     if (stack.scrollTop !== read) stack.scrollTop = read;
     hold(stack, pageCovered || roomless);
+    // Its cut is measured again where it now stands: a room that changed only in the shadow's padding (style.css caps
+    // it to the room) resizes no content box the stack's own watch sees, and a notice let go shows no edge of the
+    // column it waited in.
+    markCut(stack);
 }
 
 // Where a composer shown below the sheets (`top`, their bottom) begins for the column: its own top, or the top of a
@@ -306,7 +310,7 @@ function fadeCutWords(stack, scrolls) {
 // keyboard too, as a wide table is (docs/DESIGN.md). Cut means its notices run past the column's window: the padding
 // under the last one is its shadow's room, not words to scroll to. Only a cut column scrolls (style.css); one whose
 // notices fit again is brought back to its start. Measured when a notice comes or goes, when the column's box changes
-// size and while it scrolls; room stacks keep their place.
+// size, where it is placed below a sheet and while it scrolls; room stacks keep their place.
 function markCut(stack) {
     if (stack.id !== 'toast-stack') return;
     const last = [...(stack.children || [])].reverse().find((toast) => !toast.classList?.contains('is-hiding'));

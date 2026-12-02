@@ -2504,6 +2504,44 @@ def test_a_column_tighter_than_its_shadow_room_ends_where_the_composer_begins(to
     assert all(part['hit'] for part in last['parts']), ('its close takes its press', facts)
 
 
+# The first kept notice's words: the column's edge they wear (the shared fade), and whether the column is a scroll
+# region and a Tab stop, with its window and the notice's height.
+WORN = """() => { const stack = document.getElementById('toast-stack');
+    const words = stack.querySelector('.toast:not(.is-hiding) .toast-words');
+    return { waits: stack.hasAttribute('data-held'), above: words.hasAttribute('data-scroll-above'),
+        below: words.hasAttribute('data-scroll-below'), view: words.style.getPropertyValue('--toast-view-height'),
+        region: stack.getAttribute('role'), tab: stack.hasAttribute('tabindex'), room: stack.clientHeight,
+        first: words.closest('.toast').offsetHeight }; }"""
+
+
+def test_a_notice_let_go_below_an_open_search_reads_whole(toast_ui, tmp_path):
+    """A short phone screen leaves an open search no whole place below it for a notice: the notice waits. The window
+    grows and it fits, in a column tighter than its shadow room: it shows whole, its words wearing no edge of the column
+    it waited in, and a lone notice that fits is no scroll region or Tab stop (toast.js measures the cut where it places
+    the column)."""
+    page = _room(toast_ui, 375, 466, search=REEDS, touch=True)
+    name = f'toast-let-go-below-search-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        _search(page, 'reeds')
+        _notice(page, 'Saved.')
+        page.evaluate(FRAMES)
+        facts['held'] = page.evaluate(WORN)
+        page.set_viewport_size({'width': 375, 'height': 520})
+        page.wait_for_function('(h) => Math.round(visualViewport.height) === h', arg=520)
+        page.evaluate(FRAMES)
+        facts['shown'] = page.evaluate(WORN)
+        setup_browser.capture(page, name)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    held, shown = facts['held'], facts['shown']
+    assert held['waits'], ('the case: on the short screen it waits', facts)
+    assert not shown['waits'] and shown['first'] <= shown['room'] < 62, ('the case: let go in a tight column', facts)
+    assert not (shown['above'] or shown['below'] or shown['view']), ('its words wear no edge', facts)
+    assert not shown['region'] and not shown['tab'], ('a lone notice that fits is no scroll region', facts)
+
+
 # A search with older matches still to read ends in its "Search older messages" footer.
 REEDS_PAGED = {**REEDS, 'has_more': True, 'next_cursor': 'next-page',
                'searched': {'reached_ts': '2026-11-01T09:59:00+00:00', 'beginning': False}}
