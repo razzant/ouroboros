@@ -320,6 +320,62 @@ def test_finish_while_hub_is_reading_uses_defaults_only_if_ticks_untouched(start
     assert payload['skill_source_trust'] == {'ouroboros': 'trusted', 'ouroboros-community': 'review'}
 
 
+# Each text command of the step and of Summary: its box, and how far a press lands on it along each axis through its
+# centre (elementFromPoint in 1px steps), which counts a reach the command draws beyond its box.
+TEXT_COMMANDS = """() => [...document.querySelectorAll('[data-starter-all], [data-starter-trust-toggle], [data-starter-change]')]
+    .filter((el) => el.getClientRects().length).map((el) => {
+        el.scrollIntoView({block: 'center'});
+        const r = el.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+        const run = (dx, dy) => Array.from({length: 81}, (_, i) => document.elementFromPoint(x + dx * (i - 40), y + dy * (i - 40)))
+            .filter((hit) => hit === el || el.contains(hit)).length;
+        return {text: el.textContent.trim(), box: [r.width, r.height], reach: [run(1, 0), run(0, 1)]};
+    })"""
+ROOM = """() => { const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.background = 'var(--bg-primary)'; const room = getComputedStyle(probe).backgroundColor; probe.remove();
+    return [getComputedStyle(document.body).backgroundColor, room]; }"""
+
+
+@pytest.mark.parametrize('touch,theme', [(True, 'dark'), (True, 'light'), (False, 'dark')])
+def test_setup_stands_on_the_room_and_a_finger_reaches_every_text_command(starter_ui, touch, theme):
+    """Setup's page is the room the app opens on, in either theme, and under a finger Tick all, Untick all, Change and
+    Hide are each a target at least the touch minimum each way (#4371 item 8, owner 27.11.2026): the bulk pair as boxes
+    of their own that wrap under a long translation, the words inside a line through the shared reach, which keeps
+    the line. A mouse keeps them words of their own size."""
+    ui = starter_ui
+    options = {'viewport': {'width': 390, 'height': 900}, 'has_touch': touch}
+    if touch and ui['engine'] == 'chromium':
+        options['is_mobile'] = True
+    ui['page'] = ui['new_page'](**options)
+    ui['page'].add_init_script(f"localStorage.setItem('ouroboros.theme', '{theme}')")
+    page = _skills_step(ui, width=390)
+    page.wait_for_selector('[data-starter-skill]')
+    _settled(page)
+    assert page.evaluate("matchMedia('(pointer: coarse)').matches") is touch
+    body, room = page.evaluate(ROOM)
+    assert body == room, (theme, body, room)
+    minimum = page.evaluate("parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min'))")
+    page.locator('[data-starter-trust-toggle]').click()
+    commands = page.evaluate(TEXT_COMMANDS)
+    capture(page, f"setup-commands-{ui['engine']}-{'touch' if touch else 'mouse'}-{theme}")
+    if touch:  # a long translation wraps the pair inside the step instead of widening the page
+        wrapped = page.evaluate("""() => { const bulk = document.querySelector('.skills-starter-bulk');
+            bulk.querySelectorAll('button').forEach((button) => { button.textContent = 'Alle Skills dieser Liste auswählen'; });
+            const list = document.querySelector('.skills-starter-list').getBoundingClientRect(), r = bulk.getBoundingClientRect();
+            return {inside: r.left >= list.left - 0.5 && r.right <= list.right + 0.5,
+                    lines: new Set([...bulk.querySelectorAll('button')].map((b) => Math.round(b.getBoundingClientRect().top))).size,
+                    sideways: document.scrollingElement.scrollWidth > innerWidth}; }""")
+        assert wrapped == {'inside': True, 'lines': 2, 'sideways': False}, wrapped
+    page.click('#next-btn')
+    page.locator(ROW).wait_for()
+    commands += page.evaluate(TEXT_COMMANDS)
+    assert [command['text'] for command in commands] == ['Tick all', 'Untick all', 'Hide', 'Change'], commands
+    for command in commands:
+        if touch:
+            assert min(command['reach']) >= minimum - 1, (command, minimum)
+        else:
+            assert max(command['box'][1], command['reach'][1]) < minimum, (command, minimum)
+
+
 def test_the_step_still_polls_after_five_minutes_in_earlier_setup(starter_ui):
     ui = starter_ui
     page = ui['page']

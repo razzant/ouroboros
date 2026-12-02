@@ -179,10 +179,10 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         const sub = state.status === 'error' ? unreadText() : pendingText();
         const card = connection?.summary();
         return `<div class="summary-kv skills-starter-row"><strong>Skills</strong><span class="skills-starter-summary">
-            <span class="skills-starter-value">${value} · <button type="button" class="skills-starter-change" data-starter-change>Change</button></span>
+            <span class="skills-starter-value">${value} · <button type="button" class="skills-starter-change ui-hit-area" data-starter-change>Change</button></span>
             ${sub ? `<span class="skills-starter-sub" role="status">${escapeHtml(sub)}</span>` : ''}</span></div>${card ? `
             <div class="summary-kv skills-starter-row"><strong>${escapeHtml(card[0])}</strong><span class="skills-starter-summary">
-            <span class="skills-starter-value"><span${card[2] ? ' data-i18n-authored' : ''}>${escapeHtml(card[1])}</span> · <button type="button" class="skills-starter-change" data-starter-change>Change</button></span></span></div>` : ''}`;
+            <span class="skills-starter-value"><span${card[2] ? ' data-i18n-authored' : ''}>${escapeHtml(card[1])}</span> · <button type="button" class="skills-starter-change ui-hit-area" data-starter-change>Change</button></span></span></div>` : ''}`;
     }
 
     // Inside a group: recommended skills that work at once, then the rest that do, then those that need something first.
@@ -232,7 +232,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         const line = capital([say(true, 'install without a review'), say(false, 'are reviewed first')].filter(Boolean).join('; ')) + '.';
         const rows = state.rows.map((row) => `<span class="skills-starter-trust-row"><strong>${escapeHtml(sourceWords(row, false))}</strong>
             ${[['trusted', 'Install without review'], ['review', 'Review each skill']].map(([value, choice]) => `<button type="button" class="selection-pill${state.trust[row.id] === value ? ' active' : ''}" aria-pressed="${state.trust[row.id] === value ? 'true' : 'false'}" data-starter-trust="${escapeHtml(row.id)}" data-trust="${value}">${choice}</button>`).join('')}</span>`).join('');
-        return `<div class="skills-starter-trust"><p class="skills-starter-sub">${escapeHtml(line)} <button type="button" class="skills-starter-change" data-starter-trust-toggle aria-expanded="${state.trustOpen}">${state.trustOpen ? 'Hide' : 'Change'}</button></p>
+        return `<div class="skills-starter-trust"><p class="skills-starter-sub">${escapeHtml(line)} <button type="button" class="skills-starter-change ui-hit-area" data-starter-trust-toggle aria-expanded="${state.trustOpen}">${state.trustOpen ? 'Hide' : 'Change'}</button></p>
             ${state.trustOpen ? `${rows}<span class="skills-starter-sub">Suggested choices apply until you choose.</span>` : ''}</div>`;
     }
 
