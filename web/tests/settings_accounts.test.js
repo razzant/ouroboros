@@ -666,6 +666,13 @@ test('the list draws a head per key that exists and a row per provider that has 
     assert.equal(world.find('[data-more-rows]').children.length, 8, 'the providers that have no key yet wait under More providers');
     assert.equal(world.find('[data-settings-fold]').hidden, false);
     assert.doesNotMatch(world.container.textContent, /sk-or-real|sk-or-second|ghp_real/, 'no key is ever drawn');
+    // A head with a switch says where its press leads right after its name, before its chip, and its switch alone ends
+    // the row; a head without one (a program's) keeps that sign at its end (#4373 item 10).
+    const signs = (head) => ['.ui-row-title', '.ui-row-actions'].map((part) => Boolean(head.querySelector(part)?.querySelector('.ui-door-sign')));
+    assert.deepEqual(heads().map(signs), [[true, false], [true, false]]);
+    assert.deepEqual(heads().map((head) => head.querySelector('.ui-row-actions').children.map((node) => node.className)), [['ui-switch'], ['ui-switch']]);
+    const programs = world.find('[data-provider-rows]').children;
+    assert.ok(programs.length && programs.every((head) => signs(head).join() === 'false,true'), 'a head without a switch keeps its sign at the end');
 
     // Off for an added key: its one entry changes, with the token of the fresh read.
     const second = heads()[1].querySelector('[data-entry-switch]');
