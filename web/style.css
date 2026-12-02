@@ -10722,36 +10722,6 @@ html[data-layout="stack"] .project-panel {
     font-weight: 600;
     color: var(--text-primary);
 }
-/* Harness identity is one shared mark + visible-label primitive. Geometry
-   stays in harness_presentation.js; CSS owns only layout, inherited ink and
-   long-label behavior. The mark never steals width from the readable name. */
-.harness-identity {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    min-width: 0;
-    max-width: 100%;
-    vertical-align: middle;
-}
-.harness-identity-mark {
-    inline-size: 1em;
-    block-size: 1em;
-    flex: 0 0 1em;
-    color: currentColor;
-    fill: currentColor;
-}
-.harness-identity-label {
-    min-width: 0;
-    overflow-wrap: anywhere;
-}
-.available-subagent-route-identity-wrap {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    color: var(--text-meta);
-    font-size: var(--type-meta);
-    line-height: var(--line-meta);
-}
 .agent-family-rows { display: flex; flex-direction: column; gap: 8px; }
 .harness-maintenance-row {
     display: flex;
