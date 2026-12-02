@@ -87,6 +87,75 @@ def test_a_call_served_past_its_window_delivers_everything_owed_on_one_connectio
     asyncio.run(scenario())
 
 
+def at_estimate(run, held):
+    """Put the serving connection's next estimator receipt at `held`: the setup's raw estimate plus its text growth."""
+    host = run.host
+    for target in {id(host): host, id(host._connection_view): host._connection_view}.values():
+        target._selected_raw_estimate += held - target._held_input if target._held_input else held - target._selected_raw_estimate
+        target._held_input = held
+        target._history_at_receipt = target._history_estimate()
+        target._serving_history_at_receipt = target._serving_history_estimate()
+
+
+def test_a_grok_call_serves_its_whole_length_on_one_connection(host_world, monkeypatch):
+    """The owner's decision of 03.12.2026, on EM5's shape (paid: 10 renewal requests, 8 opens, 3 refused fits in 311 s):
+    admitted just inside its line, the call's own text grows across 70,000 and then 80,000 by real estimator receipts
+    while an owner row, an offer, a changed catalogue with a small result and a large exact-reader result arrive. No
+    renewal is requested, one socket serves, each result goes whole and once on its own call id, the catalogue goes
+    natively, nothing is saved as a range and no size refit is due; the crossing of 80,000 is recorded once and told
+    once, silently, after what was owed cleared."""
+    from ouroboros.live_context_view import renewal_due
+    large = 'Synthetic large reading line for the exact reader, with its facts in view.\n' * 700  # ~13k units
+    (host_world.env.repo_dir / 'em5-large.txt').write_text(large, encoding='utf-8')
+
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'grok') as run:
+            host, call, wire = run.host, run.call, run.wire
+            requests, real = [], call.request_renewal
+            monkeypatch.setattr(call, 'request_renewal', lambda *a, **k: requests.append(a or k) or real(*a, **k))
+            await run.quiet()
+            at_estimate(run, 69_950)  # admitted just inside its line (EM5: 68,994 with 1,006 of room)
+            words = 'Synthetic owner words past the line, typed in the room. ' * 20
+            run.provider.script.append(('say', 'An answer past the line.'))
+            run.mail.put({'text': words, 'msg_id': 'em5-words'})
+            await run.wait(lambda: times_written(wire, words) and 'An answer past the line.' in wire.spoken)
+            await run.quiet()
+            assert host._held_input > 70_000 and not renewal_due(host), host._held_input
+            run.page.share(True)
+            await run.wait(lambda: times_written(wire, 'started showing the screen'))
+            await run.quiet()
+            wire.tool('em5-enable', 'enable_tools', {'tools': 'read_file'})  # a changed catalogue and a small result
+            await run.wait(lambda: 'em5-enable' in wire.outputs)
+            await run.quiet()
+            assert any('read_file' in json.dumps(e.get('session', {}).get('tools', [])) for e in wire.sent
+                       if e.get('type') == 'session.update'), 'the catalogue goes natively on the serving socket'
+            wire.tool('em5-read', 'read_file', {'root': 'system_repo', 'path': 'em5-large.txt'})
+            await run.wait(lambda: 'em5-read' in wire.outputs)
+            await run.quiet()
+            run.provider.script.append(('say', 'An answer past the window.'))
+            await run.owner_says('What did the large reading say?')
+            await run.wait(lambda: 'An answer past the window.' in wire.spoken)
+            await run.quiet()
+            fact = "crossed this engine's declared window of 80,000"
+            await run.wait(lambda: times_written(wire, fact))
+            run.provider.script.append(('say', 'One more answer after the crossing.'))
+            await run.owner_says('And one more question.')
+            await run.wait(lambda: 'One more answer after the crossing.' in wire.spoken)
+            await run.quiet()
+            assert host._held_input > 80_000, host._held_input
+            assert (len(requests), len(run.provider.connections)) == (0, 1), (requests, len(run.provider.connections))
+            assert host.state.get('refit') is None and not getattr(host, '_tool_delivery_fallbacks', {})
+            assert list(wire.outputs) == ['em5-enable', 'em5-read']
+            assert 'RESULT_VIEW_JSON=' not in json.dumps(wire.outputs['em5-read']), 'the large result went whole'
+            assert times_written(wire, large.splitlines()[0]) >= 1
+            assert [times_written(wire, text) for text in (words, 'started showing the screen')] == [1, 1]
+            assert sum(fact in str(row.get('content')) for row in host.messages) == 1, 'recorded once'
+            [told] = [event for event in wire.sent if fact in json.dumps(event)]
+            assert told.get('type') == 'conversation.item.create', 'told once, silently, as a context item'
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())
+
+
 def test_the_engine_rejecting_a_required_write_past_the_window_ends_typed_with_its_reason(host_world, monkeypatch):
     """The negative: the serving engine itself refuses the owed write, so the call ends with the engine's reason,
     never the host's capacity sentence."""
@@ -111,12 +180,12 @@ def test_the_engine_rejecting_a_required_write_past_the_window_ends_typed_with_i
     asyncio.run(scenario())
 
 
-def planning_host(facts, *, record=None, held=0, growth=0, serving=True):
+def planning_host(facts, *, record=None, held=0, growth=0, serving=True, pending=0, session=None):
     from types import SimpleNamespace
     return SimpleNamespace(model=SimpleNamespace(facts=facts), state={'serving_policy': True} if serving else {},
         _renewal_window=record, _renewal_facts=facts if record is not None else None, _held_input=held,
         _selected_raw_estimate=held, _physical_context=SimpleNamespace(measurement_density=1.0), _growth=growth,
-        _history_estimate=lambda: 0, _history_at_receipt=0)
+        _history_estimate=lambda: pending, _history_at_receipt=0, _context_session=session)
 
 
 def test_a_provider_route_serves_its_window_and_asks_a_fresh_fit_one_past_it():
@@ -139,13 +208,28 @@ def test_a_provider_route_serves_its_window_and_asks_a_fresh_fit_one_past_it():
     assert (due(296_494, record=refused), due(296_495, record=refused)) == (False, True)
 
 
-def test_the_estimator_route_keeps_its_admission_line():
-    """Grok's held input counts no audio: its serving line stays the window less its working reserve, 70,000."""
+def test_an_estimator_route_that_serves_past_its_window_has_no_host_size_line():
+    """The owner's decision of 03.12.2026: a Grok call uses the engine's whole length. Its session declares
+    serves_past_window, so under the bundled call's serving policy it is never due by size and nothing is held back for
+    size, whatever the held input, pending history or growth; its public frame, and an otherwise identical estimator route
+    without the declaration, keep the admission line (due one past 70,000)."""
+    from types import SimpleNamespace
     from ouroboros.contracts.realtime import RouteFacts
-    from ouroboros.live_context_view import renewal_due
-    facts = RouteFacts(conversation_window_tokens=80_000, working_reserve_tokens=10_000, basis='estimator')
-    due = lambda held: renewal_due(planning_host(facts, held=held - 70, growth=70))
-    assert (due(70_000), due(70_001)) == (False, True)
+    from ouroboros.live_context_view import renewal_due, serving_delivery_room, serving_frame
+    from skills.grok_realtime.plugin import CATALOG, GrokSession
+    facts = CATALOG.models[0].facts
+    assert (facts.basis, facts.conversation_window_tokens, facts.working_reserve_tokens) == ('estimator', 80_000, 10_000)
+    grok = GrokSession.__new__(GrokSession)
+    assert grok.serves_past_window is True
+    for held, pending, growth in ((70_000, 0, 0), (69_930, 0, 71), (80_001, 0, 0), (10**9, 10**9, 10**9)):
+        host = planning_host(facts, held=held, pending=pending, growth=growth, session=grok)
+        assert serving_frame(host) == (None, 0) and not renewal_due(host), (held, pending, growth)
+        assert serving_delivery_room(host, [{'role': 'user', 'content': 'x' * 400_000}], []) is None
+    due = lambda held, **kw: renewal_due(planning_host(facts, held=held - 70, growth=70, **kw))
+    assert (due(70_000, session=grok, serving=False), due(70_001, session=grok, serving=False)) == (False, True)
+    plain = SimpleNamespace(serves_past_window=False)  # an estimator route that may refuse past its window
+    assert (due(70_000, session=plain), due(70_001, session=plain)) == (False, True)
+    assert (due(70_000), due(70_001)) == (False, True), 'no serving session declared: the admission line'
     unknown = RouteFacts(conversation_window_tokens=None, working_reserve_tokens=10_000, basis='provider')
     assert not renewal_due(planning_host(unknown, held=10**9)), 'an unknown window keeps its behaviour'
 
@@ -170,12 +254,17 @@ def full_serving_window(run):
 @pytest.mark.parametrize('engine', ['openai', 'grok', 'gemini'])
 def test_a_refused_refit_at_the_edge_leaves_everything_owed_to_the_serving_connection(host_world, monkeypatch, engine):
     """Every successor is refused at the line: a native tool result, a room row, the owner's typed words and an offer
-    each reach the one serving connection once, and the call stays up."""
+    each reach the one serving connection once, and the call stays up. Grok's session declares serves_past_window (no
+    size line at all), so its case runs as an estimator adapter without the declaration, the route that still renews."""
     from ouroboros.contracts.realtime import RealtimeSetupError
     async def scenario():
         async with stack(host_world, monkeypatch, engine) as run:
             host, wire = run.host, run.wire
+            if engine == 'grok':
+                monkeypatch.setattr(type(run.call.session), 'serves_past_window', False)
+            refused = []
             async def refuse(options):
+                refused.append(options)
                 error = RealtimeSetupError('context_capacity', 'protected remainder does not fit')
                 error.source_revision = host._history_version
                 raise error
@@ -194,7 +283,7 @@ def test_a_refused_refit_at_the_edge_leaves_everything_owed_to_the_serving_conne
             await run.quiet()
             assert len(run.provider.connections) == 1 and not run.running.done()
             assert [times_written(wire, text) for text in (room, words, 'started showing the screen')] == [1, 1, 1]
-            assert list(wire.outputs) == ['edge-lang']
+            assert list(wire.outputs) == ['edge-lang'] and refused, 'a successor was asked and refused at the line'
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 

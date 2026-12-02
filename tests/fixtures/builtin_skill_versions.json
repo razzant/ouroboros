@@ -16,8 +16,8 @@
   "version": "0.1.25"
  },
  "grok_realtime": {
-  "content_hash": "223d3aec54418c939163bb7022b75c1d4e4ec40dc9556c07b4109709acae789c",
-  "version": "0.1.19"
+  "content_hash": "9baf9a97b76ac0e27cd9382fc03702722e986897a23c9bd585b14c64408c9603",
+  "version": "0.1.20"
  },
  "live_conversation": {
   "content_hash": "914ea2de9bc11bddf3a5524c08f688acb0de3f559a29fc4fdb5e58c89b73c388",
