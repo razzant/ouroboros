@@ -175,7 +175,9 @@ item and whose rest sits inside the notice gets two ranges (`prepared_text`,
 `continued_text`), and the first turn the notice opened is located by that fact
 alone, never by text that reads like a notice. The person's own server is sent
 the system item as one string; the ranges its sender gave each block in it
-(`system_spans`, kept beside that fact) locate each block at its own range.
+(`system_spans`, kept beside that fact) locate each block at its own range, and
+the stable blocks that fact counts before C (`stable_blocks`) make C's head the
+range after them, at the end of the string.
 Ranges use Python Unicode positions before masking. They do not index the redacted
 body. Chapter identities attest the navigation's inputs, not delivery of whole
 chapter text. Conversation address samples are not a list of members or evidence

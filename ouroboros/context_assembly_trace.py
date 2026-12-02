@@ -293,8 +293,9 @@ def _local_carriers(messages, key, row, notice, spans=None):
     """C in a local server's send, where its insertion fact ``notice`` (``llm_messages.project_local_system_prefix``)
     put the notice: whole inside that notice, or its head ending the system item's last text (a block, or a lane's
     fold of them) and its rest inside that notice. Where the sender recorded the blocks of the one string it joined
-    (``spans``), C's head is its own block's whole range there, never a suffix a neighbour's moved boundary could
-    fill. Without the fact no item holds a notice: one in text is quoted."""
+    (``spans``) and how many stable blocks precede C there (the notice's ``stable_blocks``), C's head is the range
+    after them, ending the string, whatever index an earlier view gave C; with no range after them C moved whole.
+    Without the fact no item holds a notice: one in text is quoted."""
     from ouroboros.llm_messages import local_notice_body
 
     index = notice.get('message') if isinstance(notice, dict) else None
@@ -310,8 +311,9 @@ def _local_carriers(messages, key, row, notice, spans=None):
         head_chars = row['carrier_chars'] - len(_HEAD_JOIN) - (end - start)
         content = messages[0].get('content')
         if isinstance(content, str) and spans is not None:
-            head = _span(spans, row['block'], content)
-            if head is not None and 0 < head_chars == head[1] - head[0]:
+            stable = notice.get('stable_blocks')
+            head = _span(spans, stable, content) if type(stable) is int else None
+            if head is not None and head[1] == len(content) and 0 < head_chars == head[1] - head[0]:
                 yield f'$.{key}[0].content', content, *head, (rest_path, rest, start, end)
             continue
         last = len(content) - 1 if isinstance(content, list) else 0

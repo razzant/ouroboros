@@ -21,7 +21,7 @@ from ouroboros.llm_attempt import (
     _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
     openai_family_route, supports_message_cache_control,
 )
-from ouroboros.llm_messages import project_declared_system_prefix, project_local_system_prefix
+from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY, project_declared_system_prefix, project_local_system_prefix
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -163,7 +163,8 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
     that family. The person's own server is sent that system message as one string whatever moved
     (``_one_system_string``), each block's place in it stamped as ``wire_layout["system_spans"]`` for the readers
-    of the sent copy and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` for the send-time
+    of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the range after
+    them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` for the send-time
     finalizer; the built-in model's sender folds its own copy (``llm_local``)."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
@@ -174,6 +175,8 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
         projected, spans, marks = _one_system_string(projected)
         if spans:
             layout["system_spans"] = spans
+            if notice is not None:  # where C starts in the string: after the declared stable blocks
+                notice["stable_blocks"] = int(messages[0][STABLE_PREFIX_BLOCKS_KEY])
         if marks:
             layout["system_cache_marks"] = marks
     if layout:

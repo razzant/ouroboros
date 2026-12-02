@@ -111,7 +111,9 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
         routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
         v1 = project_route_system(routed, canonical)
         target, built = LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')
-        lanes = {'blocks': (local, notice, None), '/v1': (v1, notice, routed['wire_layout']['system_spans']),
+        stamped = routed['wire_layout']
+        assert stamped['notice'] == {**notice, 'stable_blocks': len(blocks) - 1}  # C's head is the range after them
+        lanes = {'blocks': (local, notice, None), '/v1': (v1, stamped['notice'], stamped['system_spans']),
                  'Ollama': (native_messages(local, notice=notice), notice, None),
                  'built-in': (built['messages'], target['wire_layout']['notice'], None)}
         assert isinstance(v1[0]['content'], str) and v1[1] == local[1]
@@ -405,7 +407,7 @@ def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monk
             facts, _request = context_attempt_reader.read_attempt(root, 'sealed-test', attempt['attempt_id'],
                                                                   report_facts=True)
             manifest = read_call_manifest_ref(root, attempt['candidate_manifest_ref'], task_id='sealed-test')
-            assert manifest.get('local_notice') == (notice if stamped else None)
+            assert manifest.get('local_notice') == (shape['notice'] if stamped else None)
             assert manifest.get('system_spans') == (shape.get('system_spans') if stamped else None)
             statuses = [block['status'] for block in facts['assembly_source_map']]
             unplaced = 'position_unverified' if messages is folded else 'located'  # the blocks before C, unstamped
@@ -414,6 +416,7 @@ def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monk
             if stamped:
                 assert facts['assembly_source_map'][-1]['continued_text']['path'] == '$.messages[1].content'
     assert isinstance(folded[0]['content'], str) and len(routed['wire_layout']['system_spans']) == len(blocks)
+    assert routed['wire_layout']['notice'] == {**notice, 'stable_blocks': len(blocks) - 1}
 
 
 def _boundary_view(stable, head, common='A'):
@@ -516,6 +519,33 @@ def test_the_first_block_of_the_joined_string_is_located_only_at_its_own_range()
     found = [_layout_of(lone, witness, {**layout, 'system_spans': spans})[0] for spans in ([[0, 1]], [[-1, 1]])]
     assert layout == {'system_spans': [[0, 1]]} and [row['status'] for row in found] == [
         'located', 'position_unverified'], found
+
+
+@pytest.mark.parametrize('case', ['changed', 'unchanged', 'all moved'])
+def test_c_is_located_only_at_this_sends_own_c(case):
+    """C's head lies at this send's own C: after the stable blocks its notice counts (``stable_blocks``), at the end of
+    the one string; C moved whole has no head there. A stable block added since an earlier view, reading like that
+    view's head, never becomes its C (Astra, sys-r3); the earlier C is located only where this send's C holds its very
+    bytes, as when the two sends are byte-identical. The current view locates every block."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    def joined(rows):
+        routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+        return project_route_system(routed, rows), routed['wire_layout']
+
+    head = {'changed': 'Q', 'unchanged': 'H', 'all moved': ''}[case]
+    rows, current = _boundary_view('H', head)
+    earlier_rows, earlier = _boundary_view('', 'H', common='A\n\nH' if case == 'unchanged' else 'A')
+    sent, layout = joined(rows)
+    assert sent[0]['content'] == 'A\n\nH' + (f'\n\n{head}' if head else '')
+    if case == 'unchanged':  # the earlier view's send is these very bytes
+        assert joined(earlier_rows)[0] == sent
+    found = {name: _layout_of(sent, witnesses, layout) for name, witnesses in (('current', current), ('earlier', earlier))}
+    assert [block['status'] for block in found['current']] == ['located'] * 3, found['current']
+    own = found['current'][-1]['prepared_text']
+    assert own['path'] == ('$.messages[1].content' if case == 'all moved' else '$.messages[0].content'), own
+    assert found['earlier'][-1].get('prepared_text') == (own if case == 'unchanged' else None), found['earlier']
+    assert layout['notice']['stable_blocks'] == 2
 
 
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():

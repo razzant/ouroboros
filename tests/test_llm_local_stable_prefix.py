@@ -177,6 +177,7 @@ def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tm
             if lane == "llama.cpp /v1":  # one system string, where each block lies in it and the marks they carried
                 blocks = split_local_system_prefix(rows)[0][0]["content"]
                 kept = [block["text"] for block in blocks]
+                notice["stable_blocks"] = rows[0][STABLE_PREFIX_BLOCKS_KEY]  # C's head is the range after them
                 layout["system_spans"] = spans = usage["wire_layout"].get("system_spans") or []
                 layout["system_cache_marks"] = sum("cache_control" in block for block in blocks)
                 assert wire[0]["content"] == "\n\n".join(kept) and len(kept) > 1 and layout["system_cache_marks"], lane
