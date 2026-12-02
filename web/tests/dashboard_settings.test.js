@@ -325,19 +325,24 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     assert.deepEqual(view.seen(), ['5', '120', 'min']);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 90 to 7200 s · Undo');
     // A blank, a zero, a word or less than a minute is refused in the row in the unit it reads; nothing is sent. So is
-    // a range upside down.
+    // a range upside down, and a number with more than one decimal separator.
     const sent = server.posts.length;
-    for (const typed of [['', '120'], ['0', '120'], ['x', '120'], ['0.5', '120']]) {
+    for (const typed of [['', '120'], ['0', '120'], ['x', '120'], ['0.5', '120'], ['1,5.0', '120'], ['1,,5', '120'], ['1.5,0', '120']]) {
         await view.type(...typed);
         assert.equal(view.line(), 'Not saved. Enter a number, 1 or more.', typed.join(' to '));
     }
     await view.type('120', '5');
     assert.equal(view.line(), 'Not saved. The shortest wait is above the longest.');
     assert.equal(server.posts.length, sent);
+    // A decimal comma, as a phone's decimal key types it in many languages, reads as the point in minutes.
+    await view.type('1,5', '120');
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 }, 'one and a half minutes, typed with a comma');
     // In seconds the seconds go out as typed, and the bound is said in seconds.
     view = await mount([301, 3600]);
-    await view.type('59', '3600');
-    assert.equal(view.line(), 'Not saved. Enter a number, 60 or more.');
+    for (const typed of [['59', '3600'], ['90,5', '3600']]) {
+        await view.type(...typed);
+        assert.equal(view.line(), 'Not saved. Enter a number, 60 or more.', `${typed.join(' to ')}: seconds read as before`);
+    }
     await view.type('301', '7200');
     assert.deepEqual(server.posts.at(-1), { [MIN]: 301, [MAX]: 7200 });
     assert.equal(view.line(), 'Saved · applies from the next wake · was 301 to 3600 s · Undo');

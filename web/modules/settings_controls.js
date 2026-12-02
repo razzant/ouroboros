@@ -704,8 +704,10 @@ function parseTyped(row, text, unit = null) {
     }
     if (control.kind !== 'number') return { value: text };
     const trimmed = String(text ?? '').trim();
-    const number = trimmed === '' ? NaN : Number(trimmed);
     const factor = unit?.factor || 1;
+    // In a larger unit one decimal comma reads as the point (a phone's decimal key types it in many languages), so
+    // every second stays reachable by its keypad; a field in its stored unit reads its text as before.
+    const number = trimmed === '' ? NaN : Number(factor !== 1 && /^[^.,]*,[^.,]*$/.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
     const [min, max] = [bound(control.min), bound(control.max)].map((limit) => (limit === null ? null : limit / factor));
     const unbounded = trimmed === '' || ['unlimited', 'inf', '\u221e'].includes(trimmed.toLowerCase());  // settings_scales.UNLIMITED_ALIASES
     if (control.noLimit && (unbounded || (min === null && max === null))) return { value: Number.isFinite(number) ? number : trimmed };
