@@ -224,6 +224,7 @@ test('a question in its host takes the host\'s cancel and Escape while it asks, 
     const inside = event('keydown', { key: 'Escape', target: question.querySelector('[data-confirm-cancel]') });
     host.dispatchEvent(inside);
     assert.deepEqual([inside.prevented, opened()], [false, question], 'an Escape inside the question is the question\'s own');
+    host.focus();  // the host really takes the focus (a press on the veil), then tells of it
     host.dispatchEvent(event('focusin', { target: host }));
     assert.ok(question.contains(document.activeElement), 'a focus the host took goes back into the question');
     const outside = event('keydown', { key: 'Escape', target: host });
