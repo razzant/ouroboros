@@ -55,14 +55,20 @@ def local_context_limits(max_tokens: int, evidence: Optional[Dict[str, Any]] = N
     return ctx_len, local_max
 
 
-def carry_template_effort(payload: Dict[str, Any], effort: Optional[str]) -> None:
-    """Add ``none``'s switch for a local chat template beside any effort field: Qwen-family templates reason unless
-    ``enable_thinking`` is false, and vLLM and SGLang hear it only in ``chat_template_kwargs`` (llama.cpp reads both;
-    the built-in server hands that field to its formatter, ``local_model_server``). Every other effort keeps the
-    template's own default. A server refusing the field loses it once
-    (``request_wire_contract.NESTED_TEMPLATE_FIELD``)."""
-    if str(effort or "").strip().lower() == "none":
-        payload.setdefault("extra_body", {})["chat_template_kwargs"] = {"enable_thinking": False}
+def carry_template_effort(payload: Dict[str, Any], effort: Optional[str], *, built_in: bool = False) -> None:
+    """Add a local chat template's reasoning switch beside any effort field. ``none`` sends ``enable_thinking: false``:
+    Qwen-family templates reason unless told not to, and vLLM and SGLang hear it only in ``chat_template_kwargs``
+    (llama.cpp reads both; a server refusing the field loses it once, ``request_wire_contract.NESTED_TEMPLATE_FIELD``).
+    On a person's own server every other effort keeps the template's own default.
+
+    The built-in server (``built_in``; ``local_model_server`` hands the field to its formatter) is told for every
+    effort, true for any but ``none``, as llama.cpp's own server tells a template that reads it (b12421
+    ``tools/server/server-context.cpp`` 1704-1716, ``common/chat.cpp`` 1077): its template is the GGUF's, and one whose
+    default is off (Gemma 4's ``enable_thinking | default(false)``) would otherwise never reason, an effort nobody chose
+    (council TC, 2026-12-02; the owner's 30.11 decision «Оставить рассуждение»)."""
+    off = str(effort or "").strip().lower() == "none"
+    if off or built_in:
+        payload.setdefault("extra_body", {})["chat_template_kwargs"] = {"enable_thinking": not off}
 
 
 def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
@@ -298,9 +304,8 @@ class _LocalLaneMixin:
         the inference lock like a generation, so it takes the server's slot first and opens no connection before it
         (``model_concurrency.measurement_slot``). The lookahead tries that slot once instead: while a generation
         holds it no connection opens and the candidate keeps its estimate, so a price that is advice never stands
-        in line behind the work it prices. Effort ``none`` carries its template switch, counted and sent alike
-        (``carry_template_effort``; ``local_model_server`` hands it to the formatter); any other effort keeps the
-        template's own default."""
+        in line behind the work it prices. Every effort carries its template switch, off for ``none`` and on for any
+        other, counted and sent alike (``carry_template_effort``; ``local_model_server`` hands it to the formatter)."""
         from ouroboros.send_clock import stamp_clock_note
 
         if base_url is None and not queued:
@@ -315,7 +320,7 @@ class _LocalLaneMixin:
                                                       processing_preference=processing_preference,
                                                       base_url=base_url)
         target["requested_reasoning_effort"] = reasoning_effort
-        carry_template_effort(payload, reasoning_effort)
+        carry_template_effort(payload, reasoning_effort, built_in=True)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with measurement_slot(target, wait=queued) as admitted:
             return target, self._finalize_local_candidate(target, stamp_clock_note(payload), measure=admitted)

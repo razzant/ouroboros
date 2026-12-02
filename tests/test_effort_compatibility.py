@@ -574,7 +574,9 @@ def test_native_omission_is_recorded_without_inventing_provider_effort(tmp_path,
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_local_driver_retains_known_intent_with_omitted_effort(tmp_path, monkeypatch, asynchronous):
+def test_local_driver_retains_known_intent_and_sends_only_its_template_switch(tmp_path, monkeypatch, asynchronous):
+    """The built-in server takes no effort field: the requested level stays the intent, and what is sent is its
+    template's switch, on for any effort but ``none`` (``llm_local.carry_template_effort``)."""
     from types import SimpleNamespace
     from ouroboros import llm_local, local_model
 
@@ -590,9 +592,11 @@ def test_local_driver_retains_known_intent_with_omitted_effort(tmp_path, monkeyp
                       reasoning_effort="ultra", max_tokens=32)
         _, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
     assert len(sent) == 1 and "reasoning_effort" not in sent[0] and "reasoning" not in sent[0]
+    switch = {"chat_template_kwargs": {"enable_thinking": True}}
+    assert sent[0]["extra_body"] == switch
     assert usage["effort"] == {
-        "requested": "ultra", "sent": {}, "sent_state": "omitted", "sent_source": "host_candidate",
-        "reported": None, "report_source": None,
+        "requested": "ultra", "sent": {"extra_body.chat_template_kwargs": switch["chat_template_kwargs"]},
+        "sent_state": "explicit", "sent_source": "host_candidate", "reported": None, "report_source": None,
     }
     rows = ledger_rows(tmp_path)
     assert rows[-1]["state"] == "settled" and rows[-1]["effort"] == usage["effort"]

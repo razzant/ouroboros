@@ -9,8 +9,9 @@ retry after a model change). Safety and the memory draft are not changed here.
 
 ``none`` reaches each local wire in the form that server reads: on a compatible server ``reasoning_effort`` (llama.cpp)
 with ``chat_template_kwargs.enable_thinking: false`` beside it (vLLM and SGLang with a Qwen template); on the built-in
-server the switch alone, handed to whichever formatter is selected, counted and sent alike; native Ollama's
-``think: false`` (``tests/test_llm_ollama_wire.py``). Each explicit refusal of a field costs one retry with the form the
+server the switch alone, handed to whichever formatter is selected, counted and sent alike, and there every other
+effort sends it true (council TC, 02.12: Gemma 4's template does not reason unless told, the owner's 30.11 «Оставить
+рассуждение»); native Ollama's ``think: false`` (``tests/test_llm_ollama_wire.py``). Each explicit refusal of a field costs one retry with the form the
 server takes, the attempt records the mode actually sent, evidence learned with the switch binds to that form, and a
 timeout never resends. A one-send rail gets exactly one more send when a local server refuses part of none's form,
 the host's own choice.
@@ -476,10 +477,10 @@ def _completion(content):
             "usage": {"prompt_tokens": 42, "completion_tokens": 3, "total_tokens": 45}}
 
 
-@pytest.mark.parametrize("effort", ["none", "low"])
+@pytest.mark.parametrize("effort", ["none", "low", "high"])
 def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkeypatch, tmp_path, effort):
     """The count (``/extras/measure_chat``) and the generation the SDK sends carry the same switch, and the
-    count's fingerprint names it; another effort keeps the template's own default on both."""
+    count's fingerprint names it: off for ``none``, on for every other effort."""
     from ouroboros import usage_accounting
     from ouroboros.local_model_server import input_fingerprint
 
@@ -505,12 +506,27 @@ def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkey
         message, usage = client.chat(messages=[{"role": "user", "content": "Name this"}], model="local",
                                      use_local=True, reasoning_effort=effort, max_tokens=64)
     sdk.close()
-    switch = SWITCH if effort == "none" else None
+    switch = {"enable_thinking": effort != "none"}
     assert message["content"] == "Weekly totals" and len(counted) == len(wire) == 1
     assert (counted[0].get("extra_body") or {}).get("chat_template_kwargs") == switch  # the counted candidate
     assert wire[0].get("chat_template_kwargs") == switch  # the SDK puts it at the top of the sent body
     assert input_fingerprint(counted[0]) == input_fingerprint(wire[0])
-    assert usage["effort"]["sent"] == ({"extra_body.chat_template_kwargs": switch} if switch else {})
+    assert usage["effort"]["sent"] == {"extra_body.chat_template_kwargs": switch}
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max", None])
+def test_the_built_in_model_is_told_to_reason_at_every_effort_but_none(effort):
+    """Gemma 4's template reasons only when told (``enable_thinking | default(false)``), Qwen's unless told not to;
+    llama.cpp's own server tells every template true unless asked otherwise (b12421 ``chat.h``). So the built-in
+    server, whose template is the GGUF's, is told for every effort; the person's own server keeps ``none``'s switch
+    alone, its default its own."""
+    from ouroboros.llm_local import carry_template_effort
+
+    built_in, own = {}, {}
+    carry_template_effort(built_in, effort, built_in=True)
+    carry_template_effort(own, effort)
+    assert built_in == {"extra_body": {"chat_template_kwargs": {"enable_thinking": effort != "none"}}}
+    assert own == ({"extra_body": {"chat_template_kwargs": SWITCH}} if effort == "none" else {})
 
 
 def test_the_input_fingerprint_names_the_template_switch_in_either_carrier():

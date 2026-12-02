@@ -328,9 +328,14 @@ def test_local_transport_timeout_is_separate_from_physical_candidate(
     expected_timeout = timeout if timeout is not None and timeout > 0 else 91.0
     assert transport_timeouts == [dict.fromkeys(("connect", "read", "write", "pool"), expected_timeout)]
     physical = sent[0]
-    assert measured == [physical] and "timeout" not in measured[0]
+    # The sealed candidate carries the built-in template's switch in ``extra_body`` (``carry_template_effort``); the
+    # SDK sends that field's members at the top of the body.
+    switch = {"chat_template_kwargs": {"enable_thinking": True}}
+    candidate = {**{key: value for key, value in physical.items() if key not in switch}, "extra_body": switch}
+    assert physical["chat_template_kwargs"] == switch["chat_template_kwargs"]
+    assert measured == [candidate] and "timeout" not in measured[0]
     assert not _has_capsule(physical) and messages == original
-    raw = _canonical_candidate_bytes(physical)
+    raw = _canonical_candidate_bytes(candidate)
     rows = _rows(data_root)
     assert [row["state"] for row in rows] == ["settled"]
     assert all(row["candidate_raw_sha256"] == hashlib.sha256(raw).hexdigest() for row in rows)
@@ -339,7 +344,7 @@ def test_local_transport_timeout_is_separate_from_physical_candidate(
     assert usage["cost"] == 0.0 and usage["cost_final"] is True
     assert usage["ledger_attempt_ids"] == [rows[-1]["attempt_id"]]
     manifest = _manifest(rows[-1]["candidate_manifest_ref"])
-    assert read_blob_ref(data_root, manifest["full_payload_ref"]) == physical
+    assert read_blob_ref(data_root, manifest["full_payload_ref"]) == candidate
 
 
 def test_local_read_timeout_after_dispatch_is_not_retried(data_root, monkeypatch):
