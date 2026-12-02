@@ -476,7 +476,7 @@ def test_a_view_from_before_a_moved_boundary_claims_none_of_its_neighbours_text(
     routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
     sent = project_route_system(routed, rows)
     assert sent[0]['content'] == 'A\n\nB\n\nX\n\nH'
-    assert routed['wire_layout']['system_spans'] == [[0, 1], [3, 7], [9, 10]]
+    assert routed['wire_layout']['system_spans'] == [[0, 1, 'A'], [3, 7, 'B'], [9, 10, 'C']]
     sealed = {}
     for name, witnesses in (('current', current), ('earlier', earlier)):
         fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False,
@@ -517,6 +517,7 @@ def test_the_first_block_of_the_joined_string_is_located_only_at_its_own_range()
     nowhere and leaves B and C their ranges, and a lone block's malformed range locates it nowhere; the whole string
     as a carrier located both (Astra, sys-r2). The current view locates every block, a lone block at its range."""
     from ouroboros.context_assembly_trace import source_rows
+    from ouroboros.llm_messages import BLOCK_ROLE_KEY
     from ouroboros.llm_openai_compatible import project_route_system
 
     def joined(rows):
@@ -525,17 +526,18 @@ def test_the_first_block_of_the_joined_string_is_located_only_at_its_own_range()
 
     rows, current = _boundary_view('B', 'H')
     sent, layout = joined(rows)
-    assert sent[0]['content'] == 'A\n\nB\n\nH' and layout['system_spans'] == [[0, 1], [3, 4], [6, 7]]
+    assert sent[0]['content'] == 'A\n\nB\n\nH' and layout['system_spans'] == [[0, 1, 'A'], [3, 4, 'B'], [6, 7, 'C']]
     _earlier_rows, earlier = _boundary_view('B', 'H', common=sent[0]['content'])
     found = {name: [block['status'] for block in _layout_of(sent, witnesses, layout)]
              for name, witnesses in (('current', current), ('earlier', earlier))}
     assert found == {'current': ['located'] * 3, 'earlier': ['position_unverified', 'located', 'located']}, found
-    lone, layout = joined([{'role': 'system', 'content': [{'type': 'text', 'text': 'A'}]},
+    lone, layout = joined([{'role': 'system', 'content': [{'type': 'text', 'text': 'A', BLOCK_ROLE_KEY: 'A'}]},
                            {'role': 'user', 'content': 'task'}])
-    witness = [source_rows('A', 0, [{'family': 'governance', 'form': 'rendered', 'start': 0, 'chars': 1}])]
-    found = [_layout_of(lone, witness, {**layout, 'system_spans': spans})[0] for spans in ([[0, 1]], [[-1, 1]])]
-    assert layout == {'system_spans': [[0, 1]]} and [row['status'] for row in found] == [
-        'located', 'position_unverified'], found
+    witness = [source_rows('A', 0, [{'family': 'governance', 'form': 'rendered', 'start': 0, 'chars': 1}], role='A')]
+    found = [_layout_of(lone, witness, {**layout, 'system_spans': spans})[0]
+             for spans in ([[0, 1, 'A']], [[-1, 1, 'A']], [[0, 1]])]  # a range with no recorded role locates nothing
+    assert layout == {'system_spans': [[0, 1, 'A']]} and [row['status'] for row in found] == [
+        'located', 'position_unverified', 'position_unverified'], found
 
 
 @pytest.mark.parametrize('case', ['changed', 'unchanged', 'all moved'])
@@ -603,6 +605,30 @@ def test_the_notice_holds_a_whole_c_only_where_c_moved_whole(case):
     assert [block['status'] for block in found['current']] == ['located'] * len(current), found['current']
     assert found['current'][-1]['continued_text']['path'] == '$.messages[1].content'
     assert found['earlier'][-1]['status'] == 'position_unverified', found['earlier']
+
+
+@pytest.mark.parametrize('case', ['identity to development', 'development to identity', 'nothing moved'])
+def test_a_block_is_located_only_in_the_role_this_send_records_beside_its_range(case):
+    """Each range of the one string carries the role its assembler gave the block there (``system_spans``: A, D, B or
+    C), and a witness is located at a range only in that same role: an earlier identity block (B) whose bytes and
+    index a required handbook (D) now holds, or the reverse, and an earlier C whose index names today's B where
+    nothing moved, are located nowhere (Astra, sys-r4). The current view locates every block in its own role."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    before, now, family, roles = {
+        'identity to development': (dict(identity='H', head='C'), dict(handbook='H', head='C'), 'identity', 'ADC'),
+        'development to identity': (dict(handbook='H', head='C'), dict(identity='H', head='C'), 'development', 'ABC'),
+        'nothing moved': (dict(head='H', room=''), dict(identity='H', room=''), 'knowledge_index', 'ABC')}[case]
+    rows, current = _view(**now)
+    _earlier_rows, earlier = _view(**before)
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    found = {name: _layout_of(sent, witnesses, routed['wire_layout'])
+             for name, witnesses in (('current', current), ('earlier', earlier))}
+    assert [block['status'] for block in found['current']] == ['located'] * len(current), found['current']
+    old = next(block for block in found['earlier'] if any(group['family'] == family for group in block['groups']))
+    assert old['status'] == 'position_unverified', found['earlier']
+    assert [span[2] for span in routed['wire_layout']['system_spans']] == list(roles)
 
 
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():

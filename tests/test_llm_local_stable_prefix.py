@@ -24,8 +24,8 @@ import pytest
 
 from ouroboros.llm import LLMClient
 from ouroboros.llm_messages import (
-    HOST_CONTEXT_NOTICE_LOCAL, LOCAL_NOTICE_END, STABLE_HEAD_KEY, STABLE_PREFIX_BLOCKS_KEY, local_notice,
-    split_leading_system_prefix, split_local_system_prefix,
+    BLOCK_ROLE_KEY, HOST_CONTEXT_NOTICE_LOCAL, LOCAL_NOTICE_END, STABLE_HEAD_KEY, STABLE_PREFIX_BLOCKS_KEY,
+    local_notice, split_leading_system_prefix, split_local_system_prefix,
 )
 from tests._ollama import LlamaCppHTTP, OllamaHTTP, TOOLS, _compatible_target, install_http as install_http
 from tests.test_nano_local_exact import _local_lane, _nano
@@ -181,7 +181,9 @@ def test_two_turns_keep_the_leading_system_byte_identical_on_every_local_lane(tm
                 layout["system_spans"] = spans = usage["wire_layout"].get("system_spans") or []
                 layout["system_cache_marks"] = sum("cache_control" in block for block in blocks)
                 assert wire[0]["content"] == "\n\n".join(kept) and len(kept) > 1 and layout["system_cache_marks"], lane
-                assert [wire[0]["content"][start:end] for start, end in spans] == kept, lane
+                assert [wire[0]["content"][start:end] for start, end, _role in spans] == kept, lane
+                assert [role for *_edges, role in spans] == [block[BLOCK_ROLE_KEY] for block in blocks], lane
+                assert spans[-1][2] == "C", lane  # the head kept in the string is still C's
             assert usage["wire_layout"] == layout, lane
         assert pairs[0][0][1] != pairs[1][0][1], lane  # the room and facts moved, they did not vanish
 

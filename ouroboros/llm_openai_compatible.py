@@ -21,7 +21,9 @@ from ouroboros.llm_attempt import (
     _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
     openai_family_route, supports_message_cache_control,
 )
-from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY, project_declared_system_prefix, project_local_system_prefix
+from ouroboros.llm_messages import (
+    BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, project_declared_system_prefix, project_local_system_prefix,
+)
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -162,11 +164,11 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
     OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
     that family. The person's own server is sent that system message as one string whatever moved
-    (``_one_system_string``), each block's place in it stamped as ``wire_layout["system_spans"]`` for the readers
-    of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the range after
-    them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first that asked for
-    an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender folds its own copy
-    (``llm_local``)."""
+    (``_one_system_string``), each block's place in it and its role stamped as ``wire_layout["system_spans"]`` for
+    the readers of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the
+    range after them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first
+    that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
+    folds its own copy (``llm_local``)."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
@@ -187,10 +189,12 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     return projected
 
 
-def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[List[int]], List[Dict]]:
-    """``messages`` with a leading system message of text blocks as one string, each block's ``[start, end]`` in it,
-    and the cache marks those blocks carried on non-empty text, in order (the marks the compatible lane's send copy
-    kept, ``_copy_messages_with_cache_policy``); any other shape comes back as it is, with no spans and no marks.
+def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[list], List[Dict]]:
+    """``messages`` with a leading system message of text blocks as one string, each block's ``[start, end]`` in it
+    (then the role its assembler gave the block, ``BLOCK_ROLE_KEY``, where it gave one, so a reader locates a block
+    only in its own role), and the cache marks those blocks carried on non-empty text, in order (the marks the
+    compatible lane's send copy kept, ``_copy_messages_with_cache_policy``); any other shape comes back as it is,
+    with no spans and no marks.
 
     llama.cpp hands a list of parts as it is to a template that iterates them, and a template that also takes a
     string may print only the first part (Mistral Small 3.2, Magistral, Devstral, Gemma 3: 18 of 110 templates
@@ -208,7 +212,7 @@ def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
         return messages, [], []
     spans, start = [], 0
     for block in blocks:
-        spans.append([start, start + len(block["text"])])
+        spans.append([start, start + len(block["text"]), *([block[BLOCK_ROLE_KEY]] if BLOCK_ROLE_KEY in block else [])])
         start = spans[-1][1] + 2  # the blank line before the next block
     marks = [block["cache_control"] for block in blocks
              if isinstance(block.get("cache_control"), dict) and block["text"].strip()]
@@ -223,7 +227,7 @@ def _joined_blocks_read_back(target: Dict[str, Any], messages: List[Dict[str, An
     content = messages[0].get("content") if messages and isinstance(messages[0], dict) else None
     if not spans or not isinstance(content, str):
         return messages
-    blocks = [{"type": "text", "text": content[start:end]} for start, end in spans]
+    blocks = [{"type": "text", "text": content[span[0]:span[1]]} for span in spans]
     return [{**messages[0], "content": blocks}, *messages[1:]]
 
 
