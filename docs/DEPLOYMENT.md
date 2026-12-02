@@ -77,15 +77,18 @@ A setting the file does not hold is read from the environment variable of its na
 `OUROBOROS_RUNTIME_MODE` from the notebook's variables at each launch that sets them,
 the rest as the file held them, or at factory values on a first launch), for example
 `TOTAL_BUDGET`, `OUROBOROS_PER_TASK_COST_USD`, `OUROBOROS_CONSCIOUSNESS_DAILY_USD` and
-`OUROBOROS_RUNTIME_MODE` (read at a start). The exceptions are the choices only the
-owner's controls author, Safety coverage and the Context mode among them: Settings
-shows their saved or factory value (`low` on a brand-new install with no `settings.json`,
-`max` on an existing `settings.json` that omits `OUROBOROS_CONTEXT_MODE`) whatever the
-environment says. Neither is consistent there today: while none is saved, the Safety
-Supervisor still reads a forwarded `OUROBOROS_SAFETY_MODE`, and a task still starts in
-a forwarded `OUROBOROS_CONTEXT_MODE` (#3202), so choose both in Settings to have one
-answer. A deployment policy file (below) can cap the Access level and raise the minimum
-coverage.
+`OUROBOROS_RUNTIME_MODE` (read at a start). The owner's controls author the saved
+Safety and Context choices. For Context, Settings shows the saved or factory value:
+`low` on a brand-new install with no `settings.json`, or `max` on an existing
+`settings.json` that omits `OUROBOROS_CONTEXT_MODE`. While no choice is saved, a
+task can still start with a forwarded `OUROBOROS_CONTEXT_MODE`; choose it in
+Settings if the two differ.
+
+Permissions reports both Safety levels for new work, including forwarded
+`OUROBOROS_SAFETY_MODE` and `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` where the file
+leaves them to the environment. If an existing file lacks the own-life key, boot
+or task admission can save its compatibility value (CLIENT_CONTRACT §9). A deployment
+policy file (below) can cap the Access level and raise the minimum coverage.
 
 ## Unknown model role at startup
 

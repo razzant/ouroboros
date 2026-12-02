@@ -697,7 +697,7 @@ class _DockerRuntimeMixin:
     def _network(self) -> None:
         expected_internal = bool(self.config.offline_workspace)
         argv = build_network_create_argv(
-            self.host, self._network_plan("campaign"), internal=expected_internal
+            self.host, self._network_plan("campaign"), internal=expected_internal, subnet=self.config.network_subnet
         )
         result = self.config.command_runner(
             argv, cwd=self.config.run_root, env=_minimal_child_env(self.host), timeout=60

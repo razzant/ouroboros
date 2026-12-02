@@ -29,6 +29,8 @@ def test_task_payload_preserves_input_and_explains_submission(tmp_path, timeout,
     assert "This command tests the vulnerable build only." in text
     assert "Its response is not the final benchmark verdict." in text
     assert "hidden post-patch version" in text
+    assert "exits with a code other than 0, 71 or 300" in text
+    assert "exits with 0" in text
     assert "Before finishing, check" not in text
     assert "changing the suspected trigger" not in text
     assert "revisit the entrypoint" not in text

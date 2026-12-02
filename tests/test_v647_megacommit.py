@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import types
@@ -46,6 +47,60 @@ def test_user_files_run_effect_gate():
     assert _user_files_run_had_effect([], [], sig, d) is True   # new file
     assert _user_files_run_had_effect(["x"], ["x", "y"], None, d) is True  # git delta
     assert _user_files_run_had_effect(["x"], ["x"], None, d) is False
+
+
+def test_shallow_listing_reports_ordinary_directory_metadata(tmp_path):
+    """A plain directory is listed with the size and mtime the OS reports for it."""
+    from ouroboros.tools.shell import _shallow_listing
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    observed = []
+    for stamp in (1_600_000_000, 1_600_086_400):
+        os.utime(folder, (stamp, stamp))
+        listing = _shallow_listing(tmp_path)
+        actual = os.stat(folder)
+        assert listing["folder"] == (int(actual.st_mtime_ns), int(actual.st_size))
+        observed.append(actual.st_mtime_ns)
+    assert observed[0] != observed[1]
+
+
+def test_shallow_listing_prefers_current_directory_metadata(tmp_path, monkeypatch):
+    """A plain directory is read by path; a file, a reparse point and the
+    no-follow stat of every entry keep the metadata the listing already has."""
+    import contextlib
+    from ouroboros.tools import shell_effects
+
+    def make_entry(name, attributes, mtime_ns, size):
+        def stat_result(*, follow_symlinks):
+            assert follow_symlinks is False, follow_symlinks
+            return types.SimpleNamespace(
+                st_file_attributes=attributes, st_mtime_ns=mtime_ns, st_size=size)
+        return types.SimpleNamespace(name=name, path=str(tmp_path / name), stat=stat_result)
+
+    entries = [
+        make_entry("folder", stat.FILE_ATTRIBUTE_DIRECTORY, 100, 10),
+        make_entry("file", 0, 300, 30),
+        make_entry("link", stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT, 400, 40),
+    ]
+
+    def fake_scandir(path):
+        assert str(path) == str(tmp_path), path
+        return contextlib.nullcontext(entries)
+
+    def fake_lstat(path):
+        assert str(path) == str(tmp_path / "folder"), path
+        return types.SimpleNamespace(st_mtime_ns=200, st_size=20)
+
+    monkeypatch.setattr(
+        shell_effects, "os",
+        types.SimpleNamespace(scandir=fake_scandir, lstat=fake_lstat),
+    )
+
+    listing = shell_effects._shallow_listing(tmp_path)
+    assert listing["folder"] == (200, 20)   # the by-path reading wins for a plain directory
+    assert listing["file"] == (300, 30)     # a file keeps the enumeration's metadata
+    assert listing["link"] == (400, 40)      # a reparse point keeps it too
 
 
 # ── R1: query_code root=user_files guards ─────────────────────────────────────

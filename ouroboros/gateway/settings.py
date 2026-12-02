@@ -135,7 +135,8 @@ def _build_network_meta(bind_host: str, bind_port: int) -> dict:
     }
 
 
-def _build_policy_state(settings: Dict[str, Any]) -> dict:
+def _build_policy_state(settings: Dict[str, Any], *, raw: dict | None, unreadable: bool,
+                        environ: dict | None = None) -> dict:
     """Project configured versus process-effective owner policy for Settings UI.
 
     Persisted values are the pending choices.  Runtime access is boot-bound;
@@ -146,13 +147,11 @@ def _build_policy_state(settings: Dict[str, Any]) -> dict:
     """
     from ouroboros import config as _config
     from ouroboros.deployment_policy import policy_state
+    from ouroboros.safety_config import supervisor_settings_view
 
     configured_access = _config.normalize_runtime_mode(
         settings.get("OUROBOROS_RUNTIME_MODE"))
     effective_access = _config.get_runtime_mode()
-    configured_supervisor = _config.normalize_safety_mode(
-        settings.get("OUROBOROS_SAFETY_MODE"))
-    effective_supervisor = _config.get_safety_mode()
     running_task_snapshot = bool(_has_started_agent_tasks())
     return {
         "access": {
@@ -163,15 +162,8 @@ def _build_policy_state(settings: Dict[str, Any]) -> dict:
             "restart_required": configured_access != effective_access,
             "applies": "restart",
         },
-        "supervisor": {
-            "configured": configured_supervisor,
-            "effective": effective_supervisor,
-            "current_process": effective_supervisor,
-            "next_task": configured_supervisor,
-            "pending": configured_supervisor != effective_supervisor or running_task_snapshot,
-            "applies": "next_task",
-            "active_task_snapshot": running_task_snapshot,
-        },
+        **supervisor_settings_view(settings, raw=raw, unreadable=unreadable,
+                                  running=running_task_snapshot, environ=environ),
         "running_task_snapshot": running_task_snapshot,
         **({"deployment": _with_requirement_states(deployment)} if (deployment := policy_state()) is not None else {}),
     }
@@ -853,7 +845,23 @@ async def api_review_pool(request: Request) -> JSONResponse:
 
 
 async def api_settings_get(request: Request) -> JSONResponse:
-    settings, document = settings_read_view()
+    from ouroboros.safety_config import SUPERVISOR_AXES, supervisor_process_inputs
+
+    preview = any(request.query_params.get(name) == "1" for name in ("websearch_preview", "response_limit_preview"))
+    snapshot = {}
+    coverage_inputs, coverage_stable = {}, False
+    if preview:
+        settings, document = settings_read_view()
+    else:
+        # Bracket the read; it can wait behind a file writer that itself needs the environment lock.
+        coverage_inputs = supervisor_process_inputs()
+        for _ in range(2):
+            settings, document = settings_read_view(snapshot_out=snapshot)
+            observed = supervisor_process_inputs()
+            coverage_stable = observed == coverage_inputs
+            coverage_inputs = observed
+            if coverage_stable:
+                break
     settings, _, _ = apply_runtime_provider_defaults(settings)
     if request.query_params.get("websearch_preview") == "1":
         from ouroboros.search_routes import resolve_web_search_route
@@ -900,20 +908,20 @@ async def api_settings_get(request: Request) -> JSONResponse:
     except (ValueError, OSError):
         port = _default_port(request)
     meta = _build_network_meta(_current_bind_host(request), port)
-    # Keep the three owner-facing policy axes honest after reload.  The values
-    # on the document are the pending/configured choices; process state is the
-    # effective value this server can currently report.  Runtime access is
-    # restart-bound, while Supervisor and Review are picked up for new tasks by
-    # the existing settings effect path.  This is presentation metadata only,
-    # not a second policy store.
+    coverage_unknown = snapshot.get("unreadable", False) or not coverage_stable
+
     try:
-        meta["policy_state"] = _build_policy_state(settings)
+        meta["policy_state"] = _build_policy_state(settings, raw=snapshot.get("raw"),
+                                                   unreadable=coverage_unknown, environ=coverage_inputs)
         meta["restart_state"] = _build_restart_state(settings)
     except Exception:
-        # A settings read must stay available even if an optional projection
-        # helper is unavailable during startup.  The persisted values remain
-        # the ordinary response fields and are still masked below.
+        # A failed projection leaves the ordinary fields readable but supplies no claim about new-work coverage.
         log.debug("Could not build settings policy-state projection", exc_info=True)
+    for key, name in SUPERVISOR_AXES.items():
+        if level := meta.get("policy_state", {}).get(name, {}).get("next_task"):
+            safe[key] = level
+        else:
+            safe.pop(key, None)
     meta["custom_secret_keys"] = sorted(
         key for key in settings
         if key not in SECRET_SETTING_KEYS
@@ -922,7 +930,8 @@ async def api_settings_get(request: Request) -> JSONResponse:
         and settings.get(key)
     )
     meta["effects"] = {key: setting_effect(key) for key in settings}
-    meta["tokens"] = setting_tokens(document, tuple(settings))
+    token_keys = tuple(key for key in settings if not (coverage_unknown and key in SUPERVISOR_AXES))
+    meta["tokens"] = setting_tokens(document, token_keys, raw=snapshot.get("raw"))
     meta["setup_contract"] = build_setup_contract("web")
     from ouroboros.configured_subagents import (
         configured_subagents_dict,
@@ -1253,7 +1262,6 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if effort_error:
             return unsaved_error(effort_error, 400)
         old_settings, document = settings_read_view(strict=True)
-        # The catalog is normalized here; its twins, then its review pool, are judged beside the placements below.
         subagents_key = "OUROBOROS_SUBAGENTS"
         catalog_saved = subagents_key in body and body.get(subagents_key) not in (None, "")
         if catalog_saved:
@@ -1297,12 +1305,11 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(str(exc), 400, code="MCP_CONFIG_ERROR")
         if (remote_error := placement_save_error(body, old_settings))[0]:  # computer rows and placements
             return unsaved_error(remote_error[0], 400, code=remote_error[1])
-        # Compare this roster, or the saved one if the new default/dedicated assignment changes where it would run.
+        # A placement change can judge the saved roster; only a valid roster asks to save with an empty review pool.
         judged_roster = (canonical_subagents if catalog_saved else old_settings.get(subagents_key)
                          if any(key in body for key in PLACEMENT_KEYS) else "")
         if judged_roster and (twin_error := settings_roster_error(judged_roster, old_settings, body)):
             return unsaved_error(twin_error, 400)
-        # Only a roster that can be saved at all asks the owner to confirm an empty review pool.
         if catalog_saved and (pool_error := review_pool_save_judgement(canonical_subagents, old_settings, allow_empty=allow_empty_pool)):
             return unsaved_error(pool_error, 400, code="empty_review_pool")
         if CONNECTIONS_KEY in body:
@@ -1338,7 +1345,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         unauthored = (repropose_unedited_slots(current, document, body, shown)
                       | repropose_unedited_catalog(current, document, body, shown))
         current, provider_defaults_changed, provider_default_keys = apply_runtime_provider_defaults(current)
-        from ouroboros.safety_config import safety_configuration_requires_owner
+        from ouroboros.safety_config import SUPERVISOR_AXES, safety_configuration_requires_owner
         if not runtime_mode_at_least(current_runtime_mode, "cyber_pro") and safety_configuration_requires_owner(document, {k: v for k, v in current.items() if k not in unauthored}, before=old_effective_settings, after=current):
             raise PermissionError("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model.")
         if str(current.get("LOCAL_MODEL_SOURCE", "") or "").strip() and not has_startup_ready_provider(current):
@@ -1385,8 +1392,10 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         authored_keys += tuple(key for key in body if key in SAVED_CHOICE_SETTINGS)
         if runtime_mode_at_least(current_runtime_mode, "cyber_pro") and "OUROBOROS_CONTEXT_MODE" in body:
             authored_keys += tuple(_CONTEXT_MODE_KEYS)
+        receipt_choices = tuple(key for key in SUPERVISOR_AXES if key in body) if current_runtime_mode == "cyber_pro" else ()
         changes = _owner_write_settings(settings_to_save, authored_keys=authored_keys, boundary=boundary,
-                                        expected_digest=digest, if_unchanged=body.get("if_unchanged"), unset=unset)
+                                        expected_digest=digest, if_unchanged=body.get("if_unchanged"), unset=unset,
+                                        **({"receipt_choices": receipt_choices} if receipt_choices else {}))
         record_settings_change(request, changes)
         from ouroboros.gateway.safety_settings import audit_safety_change
         audit_safety_change(request, old_effective_settings, current)

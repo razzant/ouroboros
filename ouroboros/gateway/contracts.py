@@ -875,16 +875,6 @@ class AvailableSubagentsSettingsMeta(TypedDict, total=False):
     automatic: bool
 
 
-class SettingsPolicyAxis(TypedDict, total=False):
-    """Configured/effective owner policy values shown by Settings."""
-
-    configured: str
-    effective: str
-    restart_required: bool
-    pending: bool
-    applies: Literal["restart", "next_task"]
-
-
 class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta` of `GET /api/settings`.
     custom_secret_keys: list[str]
     setup_contract: Dict[str, Any]
@@ -1482,7 +1472,7 @@ class OnboardingPresetFailureResponse(TypedDict):
 from ouroboros.gateway.endpoint_index import HTTP_ENDPOINTS
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
     ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, ServedUiState,
-    SettingsPolicyState,
+    SettingsPolicyAxis, SettingsPolicyState,
 )
 
 WS_MESSAGE_TYPES: tuple[str, ...] = (
