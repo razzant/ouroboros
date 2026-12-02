@@ -10,6 +10,7 @@ import functools
 import io
 import json
 import os
+import re
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -387,6 +388,106 @@ def test_phone_reader_keeps_every_action_in_sight_in_two_groups(component_url, t
         finally:
             (evidence / f"{engine}-groups.json").write_text(json.dumps(records, indent=2) + "\n")
             browser.close()
+
+
+# A picture that fills the stage under a picture's head: opened once to learn the stage's shape, then again with a
+# picture of exactly that shape in one flat tone, so whatever lies under the head's words is that picture.
+PICTURE = """async ({tone}) => {
+    const {createDocumentReader} = await import('/web/modules/document_reader.js');
+    const reader = window.pictureReader ||= createDocumentReader({actions: {open() {}, download() {}, copy() {}}});
+    const picture = (width, height) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = width; canvas.height = height;
+        const context = canvas.getContext('2d');
+        context.fillStyle = tone; context.fillRect(0, 0, width, height);
+        return canvas.toDataURL('image/png');
+    };
+    const open = (src) => reader.open({kind: 'image', src, filename: 'quarterly-chart.png', title: 'Quarterly chart',
+        meta: 'PNG · 48 KB', canOpen: true});
+    const loaded = () => new Promise((resolve) => { const wait = () => {
+        const image = document.querySelector('dialog.document-reader[open] .document-reader-image');
+        if (image?.complete && image.naturalWidth) resolve(); else requestAnimationFrame(wait); }; wait(); });
+    open(picture(16, 16));
+    await loaded();
+    const stage = document.querySelector('dialog.document-reader[open] .document-reader-image-stage').getBoundingClientRect();
+    open(picture(Math.round(stage.width * 2), Math.round(stage.height * 2)));
+    await loaded();
+    return true;
+}"""
+
+# The meta line's words (their glyphs' box), its ink and the picture's box; then the words are hidden, so a shot of
+# that box is what they stand on.
+WORDS = """() => {
+    const meta = document.querySelector('dialog.document-reader[open] .document-reader-meta');
+    const range = document.createRange();
+    range.selectNodeContents(meta);
+    const box = range.getBoundingClientRect(), image = document.querySelector('dialog.document-reader[open] .document-reader-image').getBoundingClientRect();
+    return {words: meta.textContent, ink: getComputedStyle(meta).color,
+        box: {x: Math.floor(box.left), y: Math.floor(box.top), width: Math.ceil(box.width), height: Math.ceil(box.height)},
+        under: image.left <= box.left && image.top <= box.top && image.right >= box.right && image.bottom >= box.bottom,
+        head: document.querySelector('dialog.document-reader[open] .document-reader-head').getBoundingClientRect().height};
+}"""
+
+
+def _luminance(rgb):
+    def channel(value):
+        value /= 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+    red, green, blue = (channel(value) for value in rgb)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _lowest_contrast(ink, backing):
+    """The lowest contrast of an ink (its CSS colour, translucent or not) laid over each pixel it stands on."""
+    values = [float(part) for part in re.findall(r"[\d.]+", ink)]
+    colour, alpha = values[:3], values[3] if len(values) > 3 else 1.0
+    lowest = None
+    for pixel in set(backing.getdata()):
+        laid = [alpha * part + (1 - alpha) * under for part, under in zip(colour, pixel)]
+        high, low = sorted((_luminance(laid), _luminance(pixel)), reverse=True)
+        ratio = (high + 0.05) / (low + 0.05)
+        lowest = ratio if lowest is None else min(lowest, ratio)
+    return lowest
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_pictures_head_keeps_its_words_readable_over_any_picture(component_url, tmp_path, engine):
+    """A picture's head stands over the picture (#4373 item 7 made its controls one row, so the head can be short): its
+    backing holds the words at the reading floor (docs/DESIGN.md "Dark-theme contrast": 4.5:1) whatever the head's height,
+    a bright picture under the dark room and a dark one under the light room, on a phone held either way and in the
+    owner's window."""
+    from playwright.sync_api import sync_playwright
+
+    evidence = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path / "evidence")))
+    evidence.mkdir(parents=True, exist_ok=True)
+    records, low = {}, {}
+    with sync_playwright() as playwright:
+        browser = getattr(playwright, engine).launch()
+        try:
+            for where, width, height, touch in (("owner", 1538, 1048, False), ("phone-landscape", 844, 390, True),
+                                                ("phone", 390, 844, True)):
+                for theme, tone in (("dark", "#ffffff"), ("light", "#000000")):
+                    key = f"{engine}-{where}-{theme}"
+                    page = browser.new_page(viewport={"width": width, "height": height}, has_touch=touch)
+                    try:
+                        page.goto(component_url)
+                        page.evaluate("theme => { document.documentElement.dataset.theme = theme; }", theme)
+                        assert page.evaluate(PICTURE, {"tone": tone})
+                        page.wait_for_function("() => document.getAnimations().every((animation) => animation.playState !== 'running')")
+                        state = records[key] = page.evaluate(WORDS)
+                        assert state["words"] == "PNG · 48 KB" and state["under"], ("the picture lies under the words", state)
+                        page.screenshot(path=str(evidence / f"{key}-picture-head.png"))
+                        page.add_style_tag(content=".document-reader-meta { visibility: hidden !important; }")
+                        backing = Image.open(io.BytesIO(page.screenshot(clip=state["box"]))).convert("RGB")
+                        state["lowest"] = round(_lowest_contrast(state["ink"], backing), 2)
+                        if state["lowest"] < 4.5:
+                            low[key] = state
+                    finally:
+                        page.close()
+        finally:
+            (evidence / f"{engine}-picture-head.json").write_text(json.dumps(records, indent=2) + "\n")
+            browser.close()
+    assert not low, low
 
 
 # The reader's body holds the keys inside an unmasked focus frame (ui.css .scroll-fade-focus-frame, style.css),

@@ -11647,16 +11647,24 @@ html[data-layout="stack"] .project-panel {
     inset: 0 0 auto;
     border-bottom: 0;
 }
-/* Its controls stand on the room's colour, which fades into the picture on the shared edge curve. */
+/* Its words and controls stand on the room's colour, whole under the head whatever its height (one row of controls or
+   three), and the colour fades into the picture below it over the one edge: the curve over its length beside a solid
+   part that overlaps it by a pixel, so no seam shows. */
 .document-reader.is-image-scene .document-reader-head::before {
     content: "";
     position: absolute;
-    inset: 0;
+    inset: 0 0 calc(-1 * var(--edge-length));
     z-index: -1;
     pointer-events: none;
     background: var(--bg-primary);
-    -webkit-mask-image: linear-gradient(var(--edge-curve));
-    mask-image: linear-gradient(var(--edge-curve));
+    -webkit-mask-image: linear-gradient(var(--edge-curve)), linear-gradient(#000, #000);
+    mask-image: linear-gradient(var(--edge-curve)), linear-gradient(#000, #000);
+    -webkit-mask-size: 100% var(--edge-length), 100% calc(100% - var(--edge-length) + 1px);
+    mask-size: 100% var(--edge-length), 100% calc(100% - var(--edge-length) + 1px);
+    -webkit-mask-position: bottom, top;
+    mask-position: bottom, top;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
 }
 
 .document-reader.is-image-scene .document-reader-body.is-image {
