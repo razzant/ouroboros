@@ -261,6 +261,13 @@ test('a press opens the Model sheet over the page, by the composer row; a second
     // stable id of the sheet's own that the field describes itself with.
     const help = sheet.children[1];
     assert.equal(help.textContent, 'You can enter a model ID your source supports.');
+    // The overlay's words (web/modules/i18n.js): nothing from the help up is marked for the overlay to leave alone, so
+    // they follow the interface language while the sheet is open.
+    const held = [];
+    for (let node = help; node; node = node.parentElement) {
+        for (const mark of ['i18nSkip', 'i18nAuthored', 'i18nFmt']) if (node.dataset && Object.hasOwn(node.dataset, mark)) held.push(mark);
+    }
+    assert.deepEqual(held, [], 'the help is the overlay\'s words');
     assert.match(help.id, /^model-sheet-\d+-help$/);
     assert.equal(r.input().getAttribute('aria-describedby'), help.id);
     assert.match(r.el.innerHTML, /^<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog">/,

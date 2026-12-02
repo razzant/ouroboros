@@ -18,7 +18,8 @@
  * leaves with it; the desktop's floating sheet is not modal and its answers stay the page's.
  */
 import { routeKey } from './chat_model_routes.js';
-import { modelIdHelp } from './model_chooser.js';
+import { translateNow } from './i18n.js';
+import { MODEL_ID_HELP } from './model_chooser.js';
 import { createModelList, modelSearchField } from './model_list.js';
 import { createTierStrip, pinDecides } from './processing_choice.js';
 import { disposeNotices } from './toast.js';
@@ -68,8 +69,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     const help = doc.createElement('span');
     help.className = 'ui-field-help';
     help.id = `${id}-help`;
-    help.dataset.i18nSkip = '';
-    help.textContent = modelIdHelp();
+    help.textContent = MODEL_ID_HELP;
     input.setAttribute('aria-describedby', help.id);
     const grid = doc.createElement('div');
     grid.className = 'model-sheet-list';
@@ -151,6 +151,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     };
     current = handle;
     paint();
+    translateNow(sheet);  // its words before it is measured against its anchor, not at the overlay's next frame
     position = bottom ? null : place(sheet, anchor);
     doc.addEventListener('pointerdown', onOutside, true);
     doc.addEventListener('keydown', onPageKey);

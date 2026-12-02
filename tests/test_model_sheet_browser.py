@@ -813,6 +813,46 @@ def _main_ultrafast_tabs(server, browser, extra: tuple = (), *, context_options=
     return path, context.new_page(), context.new_page()
 
 
+# Another interface language, then a later dictionary of it, arriving while the Model sheet is open (i18n.js
+# applyPayload, where the gateway's frames end): the help under its field is said again in place; the words typed into
+# the field, their caret, the row the arrows chose and the focus stay. English brings the English back (owner decision
+# 27.11.2026, #4375 item 1).
+MODEL_ID_HELP = "You can enter a model ID your source supports."
+_APPLY = """async (payload) => (await import('/static/modules/i18n.js')).applyPayload(payload)"""
+_SHEET_HELP = """() => { const sheet = document.querySelector('.ui-popup.model-sheet'), field = sheet.querySelector('.chat-model-query');
+    return {help: document.getElementById(field.getAttribute('aria-describedby'))?.textContent ?? null, value: field.value,
+            caret: [field.selectionStart, field.selectionEnd], active: field.getAttribute('aria-activedescendant'),
+            focused: document.activeElement === field}; }"""
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_the_sheets_help_follows_the_interface_language_while_it_is_open(direct_server_with_data, monkeypatch, engine):  # noqa: F811
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    server = direct_server_with_data
+    _serve(server, monkeypatch)
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport=DESK)
+        try:
+            _legacy_catalog(page)
+            _load(page, server["url"])
+            _open_sheet(page, MAIN_CAPSULE)
+            page.keyboard.type("mock")
+            page.keyboard.press("ArrowDown")
+            before = page.evaluate(_SHEET_HELP)
+            assert before["help"] == MODEL_ID_HELP and before["value"] == "mock" and before["active"] and before["focused"], before
+            for revision, words in ((1, "Ÿöü čåñ ëñţëř å ṁöðëł ÏÐ ÿöüř šöüřčë šüṗṗöřţš."),
+                                    (2, "Ýóú ćáń éńtéŕ á ḿódél ÍD ýóúŕ śóúŕćé śúṕṕóŕtś.")):
+                page.evaluate(_APPLY, {"language": "art-x-test", "english": False, "revision": revision,
+                                       "entries": {MODEL_ID_HELP: {"text": words}}})
+                assert page.evaluate(_SHEET_HELP) == {**before, "help": words}, revision
+            page.evaluate(_APPLY, {"language": "", "english": True, "revision": 3, "entries": {}})
+            assert page.evaluate(_SHEET_HELP) == before
+        finally:
+            browser.close()
+
+
 def test_reopening_model_sheet_reads_a_pin_changed_in_another_tab(direct_server_with_data):  # noqa: F811
     from playwright.sync_api import expect, sync_playwright
     from tests.settings_browser_helpers import open_settings, press_editor_save

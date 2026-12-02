@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { bindModelChooser, matchingModelOptions, modelChooserHtml, modelIdHelp, modelOptions } from '../modules/model_chooser.js';
+import { bindModelChooser, matchingModelOptions, modelChooserHtml, MODEL_ID_HELP, modelOptions } from '../modules/model_chooser.js';
 import { appendHtml, domDouble } from './dom_double.js';
 
 test('model suggestions filter values and labels without a result-count ceiling', () => {
@@ -34,11 +34,16 @@ test('the supplying-program footer closes the hidden popup outside the selectabl
     assert.equal((html.match(/data-model-footer/g) || []).length, 1);
 });
 
+// What the page's overlay leaves alone (web/modules/i18n.js): a node marked so, or inside one, never changes language.
+const OVERLAY_SKIPS = '[data-i18n-skip], [data-i18n-authored], [data-i18n-fmt]';
+
 test('a typed model id is invited, never refused: one sentence under an unlisted id and in its empty list', () => {
     // Owner decision 27.11.2026 (#4375 item 1): the words say that any id the source supports can be entered, and
-    // promise nothing about its availability; the Model sheet says the same sentence under its field.
+    // promise nothing about its availability; the Model sheet says the same sentence under its field. Plain words of
+    // the page, so its overlay says them in the interface language where they stand and again after a switch or a late
+    // dictionary (the words beside them, "No matching suggestions…", do the same).
     const HELP = 'You can enter a model ID your source supports.';
-    assert.equal(modelIdHelp(), HELP);
+    assert.equal(MODEL_ID_HELP, HELP);
     const html = modelChooserHtml('aria-label="Main"', '', 'models', ['vendor/listed']);
     assert.doesNotMatch(html, /Not in this list/);
     const { doc } = domDouble({ parseHtml: true });
@@ -52,6 +57,8 @@ test('a typed model id is invited, never refused: one sentence under an unlisted
     typed('owner/new-model');
     assert.deepEqual([status.hidden, status.textContent, empty()?.textContent], [false, HELP, HELP],
         'an unlisted id: the help under the field, and the same words where its suggestions would stand');
+    assert.deepEqual([status.closest(OVERLAY_SKIPS), empty().closest(OVERLAY_SKIPS)], [null, null],
+        'both are the overlay\'s words: never held in the language they were first drawn in');
     typed('vendor/listed');
     assert.deepEqual([status.hidden, empty()], [true, null], 'a listed id: its suggestion, no help');
     dispose();
