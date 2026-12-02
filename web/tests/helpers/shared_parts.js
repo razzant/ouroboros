@@ -30,17 +30,22 @@ export function moreTriggerFaults(root) {
     });
 }
 
-/** Each filter chip under `root` (`.filter-chip`) whose words are not its .filter-chip-label or whose number stands
- *  outside its .filter-count, as sentences; [] when every chip writes the shared parts. */
+/** Each filter chip under `root` (`.filter-chip`) whose words are not its .filter-chip-label, whose number stands
+ *  outside its .filter-count, or whose count comes before its words, as sentences; [] when every chip writes the shared
+ *  parts. The order read here is the document's: the shared chip lays its parts out in that order in the writing
+ *  direction, no page may restyle them (ui_primitives.test.js), and the browser module measures it in both directions. */
 export function countedFilterFaults(root) {
     return each(root, '.filter-chip').flatMap((chip) => {
         const label = chip.querySelector('.filter-chip-label');
         if (!label) return [`${chip.textContent.trim()}: its words are not its .filter-chip-label`];
+        const count = chip.querySelector('.filter-count');
         const outside = chip.textContent.replace(label.textContent, '').replace(/\s/g, '');
-        const number = (chip.querySelector('.filter-count')?.textContent || '').replace(/\s/g, '');
+        const number = (count?.textContent || '').replace(/\s/g, '');
+        const parts = each(chip, '.filter-chip-label, .filter-count');
         return [
             outside !== number && `${label.textContent}: "${outside}" stands outside its .filter-count`,
             !/^\d*$/.test(number) && `${label.textContent}: its .filter-count holds "${number}", not a number`,
+            count && parts.indexOf(count) < parts.indexOf(label) && `${label.textContent}: its count comes before its words`,
         ].filter(Boolean);
     });
 }

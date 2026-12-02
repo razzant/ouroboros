@@ -1,6 +1,7 @@
 """A counted filter in real engines (owner decision of 27.11.2026, #4374 item 4): its count is a small mark beside its
-words that draws no box of its own, so it takes no inset. The chosen chip's words and number stand at equal insets from
-its two ends in either writing direction, and the five filters of Extensions › Skills stand on one row in the owner's
+words that draws no box of its own, so it takes no inset. Each chip's words come first and its number after them, and
+the chosen chip's words and number stand at equal insets from its two ends, in either writing direction; the five
+filters of Extensions › Skills stand on one row in the owner's
 window (1230×838, the sidebar at the width the owner keeps) with two-digit counts. While the count kept a padding the
 chosen chip's ink sat 13 px from its start and 17 px from its end, and the fifth filter went to a second row (review of
 02.12.2026). A count not known is an empty mark that takes no room: Settings › Agents with its roster unread says All
@@ -26,15 +27,16 @@ pytestmark = [pytest.mark.ui_browser]
 
 CHIPS = f"{EXTENSIONS} #skills-installed-filters .filter-chip"
 SIDEBAR = 426
-# Each chip's row, its words and number, and the insets of its ink (the words' and the number's own text, not their
-# boxes) from the end its words start at and the end its number closes.
+# Each chip's row, its words and number, the insets of its ink (the words' and the number's own text, not their boxes)
+# from the end its words start at and the end its number closes, and whether its words come first in the writing
+# direction.
 MEASURE = """(selector) => [...document.querySelectorAll(selector)].map((chip) => {
     const ink = (node) => { const range = document.createRange(); range.selectNodeContents(node); return range.getBoundingClientRect(); };
     const box = chip.getBoundingClientRect(), words = ink(chip.querySelector('.filter-chip-label'));
     const count = chip.querySelector('.filter-count'), number = ink(count);
     const rtl = getComputedStyle(chip).direction === 'rtl';
     return { words: chip.querySelector('.filter-chip-label').textContent, count: count.textContent, top: Math.round(box.top),
-        active: chip.classList.contains('active'),
+        active: chip.classList.contains('active'), first: rtl ? words.left >= number.right - 0.5 : words.right <= number.left + 0.5,
         insets: rtl ? [box.right - words.right, number.left - box.left] : [words.left - box.left, box.right - number.right] };
 })"""
 
@@ -71,6 +73,7 @@ def _installed(ui, width, height):
     chips = page.evaluate(MEASURE, CHIPS)
     assert [(chip["words"], chip["count"]) for chip in chips] == [
         ("All", "40"), ("Needs you", "30"), ("Updates", "10"), ("Off", "20"), ("Made here", "30")], chips
+    assert all(chip["first"] for chip in chips), ("each chip's words come first, then its number", chips)
     return page, chips
 
 
@@ -81,7 +84,9 @@ def test_the_chosen_counted_filter_stands_at_equal_insets_in_either_direction(ui
     assert abs(chosen["insets"][0] - chosen["insets"][1]) <= 0.5, ("the chosen chip's words and number sit at equal insets", chosen)
     # Right to left the same chip mirrors: its words start at the right end, its number closes at the left one.
     page.evaluate("() => { document.documentElement.dir = 'rtl'; }")
-    chosen = next(chip for chip in page.evaluate(MEASURE, CHIPS) if chip["active"])
+    chips = page.evaluate(MEASURE, CHIPS)
+    assert all(chip["first"] for chip in chips), ("right to left the words come first too, at the right", chips)
+    chosen = next(chip for chip in chips if chip["active"])
     assert abs(chosen["insets"][0] - chosen["insets"][1]) <= 0.5, ("equal insets right to left too", chosen)
     setup_browser.capture(page, f"filter-counts-rtl-{width}x{height}")
 

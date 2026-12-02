@@ -579,8 +579,10 @@ test('a counted filter is read as its words and the one count mark, however its 
         + chip('<span class="filter-chip-label">Made here</span>\n    <span class="filter-count"></span>')
         + chip('<span class="filter-chip-label">Needs you</span>')), [],
     'the mark right after the words or after a space, a count not known yet, a filter that counts nothing');
-    // ...and what fails: a number written as words, a number in another page's class, words outside their label.
+    // ...and what fails: a number written as words, a number in another page's class, words outside their label, the
+    // count before the words.
     assert.deepEqual(read(chip('<span class="filter-chip-label">Off</span>39')), ['Off: "39" stands outside its .filter-count']);
+    assert.deepEqual(read(chip('<span class="filter-count">39</span> <span class="filter-chip-label">Off</span>')), ['Off: its count comes before its words']);
     assert.deepEqual(read(chip('<span class="filter-chip-label">Off</span><span class="skills-category-count">39</span>')),
         ['Off: "39" stands outside its .filter-count']);
     assert.deepEqual(read(chip('Off <span class="filter-count">39</span>')), ['Off 39: its words are not its .filter-chip-label']);
