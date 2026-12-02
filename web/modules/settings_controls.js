@@ -733,7 +733,7 @@ function controlHtml(row, control, ctx) {
         + `${label ? ` aria-label="${escapeHtmlAttr(label)}"` : ''} aria-describedby="${described}">`;
     const shown = control.units && unitOf(control, currentValue(row));  // the unit its fields read in (paintRow keeps it)
     const word = shown?.unit ?? control.unit;
-    const unit = word ? `<span class="settings-row-unit"${shown ? ' data-setting-unit' : ''}>${escapeHtmlAttr(word)}</span>` : '';
+    const unit = word ? `<span class="settings-row-unit"${shown ? ` data-setting-unit="${escapeHtmlAttr(shown.unit)}"` : ''}>${escapeHtmlAttr(word)}</span>` : '';
     const labels = shown?.labels || control.labels;
     const field = (body) => `<span class="settings-row-field">${control.unit === '$' ? unit + body : body + unit}</span>`;
     const named = `aria-labelledby="${id}-name" aria-describedby="${described}"`;
@@ -830,10 +830,15 @@ function paintRow(node, row, ctx) {
         const texts = state.typed !== null ? [].concat(state.typed) : [].concat(Array.isArray(shown) ? shown.map(text) : text(shown));
         controls.forEach((input, i) => {
             if (!held(input) && texts[i] !== undefined && input.value !== texts[i]) input.value = texts[i];
-            if (state.unit && input.getAttribute('aria-label') !== state.unit.labels[i]) input.setAttribute('aria-label', state.unit.labels[i]);
         });
+        // The fields' names and the unit word are written when the unit changes (the word keeps its English key), never
+        // compared as text: another language's overlay translates them in place, and a write would undo it every paint.
         const unitWord = node.querySelector('[data-setting-unit]');
-        if (unitWord && state.unit && unitWord.textContent !== state.unit.unit) unitWord.textContent = state.unit.unit;
+        if (unitWord && state.unit && unitWord.dataset.settingUnit !== state.unit.unit) {
+            unitWord.dataset.settingUnit = state.unit.unit;
+            unitWord.textContent = state.unit.unit;
+            controls.forEach((input, i) => input.setAttribute('aria-label', state.unit.labels[i]));
+        }
         const none = node.querySelector('[data-setting-no-limit]');
         if (none && shown !== undefined) {
             none.setAttribute('aria-pressed', String(isUnlimited(shown)));

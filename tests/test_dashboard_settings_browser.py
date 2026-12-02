@@ -277,6 +277,72 @@ def test_the_wake_range_is_typed_in_minutes_sent_in_seconds_and_keeps_its_unit_w
     assert shown() == ["2", "to", "120", "min"], "Undo put the exact seconds back"
 
 
+# Another language's overlay (i18n.js) for the wake range: its unit words and its fields' names.
+WAKE_RU = {"min": "мин", "s": "с", "Shortest wait, in minutes": "Самое короткое ожидание, в минутах",
+           "Longest wait, in minutes": "Самое долгое ожидание, в минутах",
+           "Shortest wait, in seconds": "Самое короткое ожидание, в секундах", "Longest wait, in seconds": "Самое долгое ожидание, в секундах"}
+# The overlay on, then a log of every English name or word the row writes (the overlay's own writes are translations,
+# and it changes a word's text node in place, never through the word's textContent).
+TRANSLATE_WAKE = """async ([row, words]) => {
+    const app = [...document.scripts].find((script) => /app\\.js/.test(script.src)).src;
+    const i18n = await import(new URL('modules/i18n.js', app).href);
+    i18n.applyPayload({ language: 'ru', english: false, revision: 1,
+        entries: Object.fromEntries(Object.entries(words).map(([english, text]) => [english, { text }])) });
+    const node = document.querySelector(row), word = node.querySelector('[data-setting-unit]');
+    window.wakeWrites = [];
+    node.querySelectorAll('[data-setting-control]').forEach((input) => {
+        const set = input.setAttribute;
+        input.setAttribute = function (key, value) { if (key === 'aria-label' && value in words) window.wakeWrites.push(value); return set.call(this, key, value); };
+    });
+    const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+    Object.defineProperty(word, 'textContent', { configurable: true, get() { return text.get.call(this); },
+        set(value) { window.wakeWrites.push(value); text.set.call(this, value); } });
+}"""
+WAKE_WORDS = """(row) => { const node = document.querySelector(row);
+    return [...node.querySelectorAll('[data-setting-control]')].map((input) => input.getAttribute('aria-label'))
+        .concat(node.querySelector('[data-setting-unit]').textContent); }"""
+
+
+def test_a_translated_wake_range_keeps_its_words_while_in_use_and_writes_them_once_when_its_unit_changes(ui):
+    """Under another language's overlay the wake range's unit word and its fields' names stay translated while it is
+    typed in, refreshed and read again; a change of unit writes each once, in English, and the overlay translates them.
+    Review of 02.12.2026: every keystroke and every refresh wrote the English back, a one-frame flash of "min" and a
+    screen reader's announcement each time."""
+    page, saves = _open(ui, tab="consciousness")
+    row = '#page-dashboard [data-setting-row="OUROBOROS_BG_WAKEUP"]'
+    shortest = f"{row} input >> nth=0"
+    word_is = lambda word: page.wait_for_function(
+        "([row, word]) => document.querySelector(row + ' [data-setting-unit]')?.textContent === word", arg=[row, word])
+    page.wait_for_function("(s) => document.querySelector(s)?.querySelector('input')?.value === '5'", arg=row)
+    page.evaluate(TRANSLATE_WAKE, [row, WAKE_RU])
+    word_is("мин")
+    in_minutes = [WAKE_RU["Shortest wait, in minutes"], WAKE_RU["Longest wait, in minutes"], "мин"]
+    assert page.evaluate(WAKE_WORDS, row) == in_minutes
+    # Typed in, refreshed by its tab and read again with its unit unchanged: nothing is written back.
+    page.locator(shortest).select_text()
+    page.keyboard.type("105")
+    with page.expect_response(_answers("/api/consciousness")) as refreshed:
+        page.clock.fast_forward(21_000)
+    _applied(page, refreshed)
+    with page.expect_response(_answers("/api/settings")) as reread:
+        page.evaluate(NOW)
+    _applied(page, reread)
+    assert page.evaluate("() => window.wakeWrites") == [], "typing, a refresh and a read write no name and no word"
+    assert page.evaluate(WAKE_WORDS, row) == in_minutes
+    # 1.5 minutes is 90 s, no whole minute: once saved and left the range reads in seconds, each word written once.
+    page.locator(shortest).select_text()
+    page.keyboard.type("1.5")
+    page.keyboard.press("Tab")
+    word_is("с")
+    assert saves == [{"OUROBOROS_BG_WAKEUP_MIN": 90, "OUROBOROS_BG_WAKEUP_MAX": 7200}], saves
+    assert sorted(page.evaluate("() => window.wakeWrites")) == ["Longest wait, in seconds", "Shortest wait, in seconds", "s"]
+    with page.expect_response(_answers("/api/settings")) as reread:
+        page.evaluate(NOW)
+    _applied(page, reread)
+    assert len(page.evaluate("() => window.wakeWrites")) == 3, "and nothing again"
+    assert page.evaluate(WAKE_WORDS, row) == [WAKE_RU["Shortest wait, in seconds"], WAKE_RU["Longest wait, in seconds"], "с"]
+
+
 def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(ui):
     # The Model door says the route the server publishes (an empty slot follows Main), never a guess from the slot.
     page, _ = _open(ui, tab="consciousness", consciousness={

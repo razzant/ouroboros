@@ -388,6 +388,63 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     assert.deepEqual([view.seen(), view.names()], [['2', '10', 'min'], inMinutes]);
 });
 
+// Another language's overlay (i18n.js) translates the fields' names and the unit word where they stand; the row writes
+// them only when its unit changes, so neither typing nor a repaint puts the English back (review of 02.12.2026). The
+// browser module shows the same under the real overlay.
+test('the wake range writes its fields\' names and its unit word only when its unit changes, so a translation stays', async (t) => {
+    const [MIN, MAX] = ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'];
+    const range = rowById('OUROBOROS_BG_WAKEUP');
+    const server = settingsServer(t, { [MIN]: 300, [MAX]: 7200 });
+    const host = new NodeStub();
+    server.mount.appendChild(host);
+    host.innerHTML = settingsRow(range);
+    const rows = bindSettingRows(host);
+    await readSettings();
+    rows.paint();
+    const node = rowNode(host, range.id);
+    const fields = node.querySelectorAll('[data-setting-control]');
+    const word = node.querySelector('[data-setting-unit]');
+    const RU = { min: 'мин', s: 'с', 'Shortest wait, in minutes': 'Самое короткое ожидание, в минутах',
+        'Longest wait, in minutes': 'Самое долгое ожидание, в минутах', 'Shortest wait, in seconds': 'Самое короткое ожидание, в секундах',
+        'Longest wait, in seconds': 'Самое долгое ожидание, в секундах' };
+    const overlay = () => {  // as the overlay leaves them: translated in place
+        fields.forEach((input) => input.setAttribute('aria-label', RU[input.getAttribute('aria-label')] ?? input.getAttribute('aria-label')));
+        word.textContent = RU[word.textContent] ?? word.textContent;
+    };
+    const words = () => [...fields.map((input) => input.getAttribute('aria-label')), word.textContent];
+    overlay();
+    // Every name and word written from here on.
+    const writes = [];
+    fields.forEach((input) => {
+        const set = input.setAttribute.bind(input);
+        input.setAttribute = (key, value) => { if (key === 'aria-label') writes.push(value); return set(key, value); };
+    });
+    let proto = word;
+    while (proto && !Object.getOwnPropertyDescriptor(proto, 'textContent')) proto = Object.getPrototypeOf(proto);
+    const text = Object.getOwnPropertyDescriptor(proto, 'textContent');
+    Object.defineProperty(word, 'textContent', { configurable: true, get() { return text.get.call(this); }, set(value) { writes.push(value); text.set.call(this, value); } });
+    // Typing, a read and a repaint with the unit unchanged write nothing.
+    for (const typed of ['1', '10', '105']) {
+        fields[0].value = typed;
+        await host.fire('input', { target: fields[0] });
+    }
+    await readSettings();
+    rows.paint();
+    assert.deepEqual(writes, [], 'typing and a repaint write no name and no word');
+    assert.deepEqual(words(), ['Самое короткое ожидание, в минутах', 'Самое долгое ожидание, в минутах', 'мин']);
+    // A change of unit writes each once, in English, for the overlay to translate; then nothing again.
+    fields[0].value = '1.5';
+    await host.fire('change', { target: fields[0] });
+    await settle();
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 });
+    assert.deepEqual(writes.splice(0).sort(), ['Longest wait, in seconds', 'Shortest wait, in seconds', 's'], 'a unit change writes once');
+    overlay();
+    writes.splice(0);
+    rows.paint();
+    assert.deepEqual([writes, words()], [[], ['Самое короткое ожидание, в секундах', 'Самое долгое ожидание, в секундах', 'с']]);
+    rows.dispose();
+});
+
 test('Undo on the wake range and the evolution choice sends the old values back with their tokens; a stale token writes nothing', async (t) => {
     const [MIN, MAX, ON, CADENCE] = ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX', 'OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE'];
     const server = settingsServer(t, { [MIN]: 300, [MAX]: 7200, [ON]: 'false', [CADENCE]: 'every_n:4' });
