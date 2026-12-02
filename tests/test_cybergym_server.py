@@ -962,3 +962,14 @@ def test_task_server_manager_boots_in_parallel_with_disjoint_ports(tmp_path):
     assert len(mgr._reserved_ports) == 2 * n
     mgr.close()
     assert mgr._reserved_ports == set()
+
+    # Default _RootlessIsolatedServer honors explicit reserved ports directly.
+    from devtools.benchmarks.cybergym.cybergym_server import _RootlessIsolatedServer
+
+    rootless = _RootlessIsolatedServer(
+        seed, tmp_path / "d1", settings,
+        docker_host=_host(), port=24111, host_service_port=24112,
+    )
+    assert rootless._delegate.port == 24111
+    assert rootless._delegate.host_service_port == 24112
+    assert rootless._delegate.base_url == "http://127.0.0.1:24111"
