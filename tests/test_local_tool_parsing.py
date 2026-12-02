@@ -1102,10 +1102,11 @@ def test_with_reasoning_on_the_thought_the_template_opens_is_read_and_each_call_
     assert first in prompts[1] and second in prompts[2]
 
 
-def test_setups_test_reads_a_gemma4_call(monkeypatch, tmp_path):
-    """The Settings and setup Test reads its tool-call reply through the lane's own reader: a Gemma 4 call passes,
-    with or without the empty thought channel Gemma 4 may write first."""
-    from ouroboros import config, llm_attempt
+def test_setups_test_reads_a_gemma4_call_in_the_mode_main_works_in(monkeypatch, tmp_path):
+    """The Settings and setup Test reads its tool-call reply through the lane's own reader, and asks it in Main's mode:
+    the template switch at the owner's working effort (true at medium, false at none), so a Gemma 4 call passes as
+    Main gets it, after a thought, with or without the empty channel Gemma 4 may write first."""
+    from ouroboros import config, llm_attempt, settings_scales
     from ouroboros import model_concurrency as mc
     from ouroboros.local_model_probe import run_tool_calling_test
 
@@ -1115,10 +1116,17 @@ def test_setups_test_reads_a_gemma4_call(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
     mc.reset_for_tests()
-    for call in ("<|tool_call>call:get_time{}<tool_call|>",
-                 "<|channel>thought\n<channel|><|tool_call>call:get_time{}<tool_call|>"):
+    sent = []
+    for effort, switch, call in (
+            ("medium", True, "<|channel>thought\nThe tool tells the time.<channel|><|tool_call>call:get_time{}<tool_call|>"),
+            ("medium", True, "<|tool_call>call:get_time{}<tool_call|>"),
+            ("none", False, "<|channel>thought\n<channel|><|tool_call>call:get_time{}<tool_call|>")):
+        monkeypatch.setattr(settings_scales, "effort_range", lambda settings=None, effort=effort: {
+            "min": "low", "recommended": effort, "max": "high"})
+
         class Completions:
             def create(self, **payload):
+                sent.append(payload)
                 message = SimpleNamespace(content=call if payload.get("tools") else "Hello", tool_calls=None)
                 return SimpleNamespace(choices=[SimpleNamespace(message=message)],
                                        usage=SimpleNamespace(completion_tokens=1))
@@ -1130,6 +1138,8 @@ def test_setups_test_reads_a_gemma4_call(monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
         result = run_tool_calling_test(8766)
         assert (result["tool_call_ok"], result["success"], result["details"]) == (True, True, "All tests passed")
+        chat, tool = sent[-2:]
+        assert "extra_body" not in chat and tool["extra_body"] == {"chat_template_kwargs": {"enable_thinking": switch}}
 
 
 # --- Reasoning only where the grammar puts it; calls only outside quotations (review gtc-r1, 2026-12-02) ------------

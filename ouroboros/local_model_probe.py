@@ -99,6 +99,9 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
         return result
 
     try:
+        from ouroboros.llm_local import carry_template_effort
+        from ouroboros.settings_scales import effort_range
+
         tools = [{
             "type": "function",
             "function": {
@@ -107,13 +110,17 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
                 "parameters": {"type": "object", "properties": {}},
             },
         }]
-        resp, _elapsed = _dispatch_probe({
+        payload = {
             "model": "local-model",
             "messages": [{"role": "user", "content": "What time is it? Use the get_time tool."}],
             "tools": tools,
             "tool_choice": "auto",
-            "max_tokens": 256,
-        })
+            "max_tokens": 1024,  # room for the thought a reasoning model writes before its call
+        }
+        # The tool check runs in the mode Main works in: Main's template switch at the owner's working effort
+        # (``llm_local.carry_template_effort``), so a model that reasons there writes its thought here too.
+        carry_template_effort(payload, effort_range()["recommended"], keeps_reasoning=True)
+        resp, _elapsed = _dispatch_probe(payload)
         msg = resp.choices[0].message if resp.choices else None
         tool_calls = list(getattr(msg, "tool_calls", None) or []) if msg else []
         if msg and not tool_calls and getattr(msg, "content", None):
