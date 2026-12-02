@@ -458,6 +458,19 @@ def test_a_local_server_is_the_built_in_model_or_the_persons_own_address(target,
     assert not private_host("http://100.100.10.20:8080/v1") and not private_host("https://gpu-box.tail1234.ts.net/v1")
 
 
+def test_the_persons_own_server_is_sent_one_string_when_nothing_moves():
+    """A review or safety prompt declares no stable prefix (``review_helpers.cached_prompt_blocks``), so nothing moves
+    into a notice; the person's own server is still sent its blocks as one string, with their ranges and the mark the
+    first carried, and no notice is named (Opus N5, sys-r1: Mistral Small 3.2 showed the review contract alone)."""
+    from ouroboros.llm_openai_compatible import project_route_system
+    from ouroboros.tools.review_helpers import cached_prompt_blocks
+
+    rows = [{"role": "system", "content": cached_prompt_blocks("a", "b")}, {"role": "user", "content": "x"}]
+    routed = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:8080/v1"}
+    assert project_route_system(routed, copy.deepcopy(rows)) == [{"role": "system", "content": "a\n\nb"}, rows[1]]
+    assert routed["wire_layout"] == {"system_spans": [[0, 1], [3, 4]], "system_cache_marks": 1}
+
+
 @pytest.mark.parametrize("provider,base_url,local", [
     ("deepseek", "", False),
     ("openai-compatible", "https://compat.invalid/v1", False),  # a public gateway: sent the canonical bytes
