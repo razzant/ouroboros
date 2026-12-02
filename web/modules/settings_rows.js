@@ -228,7 +228,7 @@ export const ROWS = [
         control: { kind: 'pair', min: 60, units: [
             { unit: 'min', factor: 60, labels: ['Shortest wait, in minutes', 'Longest wait, in minutes'] },
             { unit: 's', factor: 1, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] }] },
-        aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval'],
+        aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval', 'minutes'],
         writer: 'wakeRange', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', keys: ['OUROBOROS_CONSCIOUSNESS_MAX_TASKS'], page: 'dashboard:consciousness', fold: false,
         name: 'Own tasks at once', meta: 'Zero: it thinks and writes, and starts no tasks.', more: '',

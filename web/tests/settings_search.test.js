@@ -48,6 +48,8 @@ test('the tabs Settings had are aliases, and a row is found by its page\'s title
             ['home:computer', 'computer:about'], name);
     }
     for (const name of ['Evolves', 'Changes itself']) assert.ok(ids(name, entries).includes('OUROBOROS_CONSCIOUSNESS_AUTONOMY'), name);
+    // The wake range reads in minutes (owner 27.11.2026): it is found by the unit too, and still by its names in seconds.
+    for (const words of ['minutes', 'Shortest wake interval (s)', 'wake interval']) assert.ok(ids(words, entries).includes('OUROBOROS_BG_WAKEUP'), words);
     // A Costs row lives behind the door `dashboard:costs`; its page title is the home row that opens it.
     const costs = searchSettings('costs', entries);
     assert.ok(costs.some((entry) => entry.id === 'TOTAL_BUDGET' && entry.where === 'Costs'));
