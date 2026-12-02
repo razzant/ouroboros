@@ -223,8 +223,12 @@ export const ROWS = [
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_BG_WAKEUP', keys: ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], page: 'dashboard:consciousness', fold: false,
         name: 'Wakes every', meta: '', more: '',
-        control: { kind: 'pair', unit: 's', min: 60, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] },
-        aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval'],
+        // Read and typed in minutes while both bounds are whole minutes, else in seconds as stored (owner 27.11.2026); a
+        // minute may have decimals, so every second stays reachable. The value, its write, receipt and Undo are seconds.
+        control: { kind: 'pair', min: 60, units: [
+            { unit: 'min', factor: 60, labels: ['Shortest wait, in minutes', 'Longest wait, in minutes'] },
+            { unit: 's', factor: 1, labels: ['Shortest wait, in seconds', 'Longest wait, in seconds'] }] },
+        aliases: ['Shortest wake interval (s)', 'Longest wake interval (s)', 'wake interval', 'minutes'],
         writer: 'wakeRange', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', keys: ['OUROBOROS_CONSCIOUSNESS_MAX_TASKS'], page: 'dashboard:consciousness', fold: false,
         name: 'Own tasks at once', meta: 'Zero: it thinks and writes, and starts no tasks.', more: '',

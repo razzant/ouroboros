@@ -95,8 +95,9 @@ export function renderSkillIcon(spec, { size = 16, className = '' } = {}) {
 export const PIN_BODY = regular('pin');
 
 // The shell's control glyphs, each once: back (‹), the one close (×), the one more (⋯), the
-// chevron, the magnifier of Find a project, a Project row's Pin and its slashed Unpin, and the move grip (⠿) of a
-// Widgets card. Fluent Regular (actions inside controls); a control's accessible name says what the glyph does.
+// chevron, the magnifier of Find a project, the plus and the minus beside it (the reader's zoom), a Project row's Pin
+// and its slashed Unpin, and the move grip (⠿) of a Widgets card. Fluent Regular (actions inside controls); a control's
+// accessible name says what the glyph does.
 export const SHELL_ICONS = {
     search: fillIcon(regular('search'), 18),
     back: fillIcon(regular('chevron-left')),
@@ -104,6 +105,7 @@ export const SHELL_ICONS = {
     more: fillIcon(regular('more-horizontal')),
     chevron: fillIcon(regular('chevron-right'), 16),
     plus: fillIcon(regular('add'), 16),
+    minus: fillIcon(regular('subtract'), 16),
     pin: fillIcon(PIN_BODY, 16),
     unpin: fillIcon(regular('pin-off'), 16),
     grip: fillIcon(regular('re-order-dots-vertical'), 16),

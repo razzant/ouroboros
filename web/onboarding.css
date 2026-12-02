@@ -1,5 +1,4 @@
 :root {
-  --bg: rgb(var(--wizard-rgb));
   --panel: rgba(var(--wizard-panel-rgb), 0.92);
   --panel-2: rgba(var(--neutral-rgb), 0.04);
   --panel-3: rgba(var(--neutral-rgb), 0.03);
@@ -51,7 +50,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  background: var(--bg);
+  background: var(--bg-primary);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
@@ -578,7 +577,7 @@ textarea::placeholder {
   margin: auto calc(-1 * var(--wizard-content-pad)) calc(-1 * var(--wizard-content-pad));
   padding: 10px var(--wizard-content-pad) var(--wizard-content-pad);
   border-radius: 0 0 var(--radius-object) var(--radius-object);
-  background: linear-gradient(var(--surface-object), var(--surface-object)), var(--bg);
+  background: linear-gradient(var(--surface-object), var(--surface-object)), var(--bg-primary);
   /* Its own width decides whether the aside fits beside the buttons (a component follows its container). */
   container: wizardfooter / inline-size;
 }
@@ -1526,7 +1525,7 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio) {
   padding: 10px 12px;
   border-radius: var(--radius-inner);
   border: 1px solid var(--border);
-  background: rgba(var(--wizard-rgb), 0.72);
+  background: rgba(var(--shell-rgb), 0.72);
   color: var(--text);
   font-size: var(--type-body);
   outline: none;
@@ -1583,7 +1582,18 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio):focus {
 .skills-starter-list { display: grid; gap: var(--space-2); min-width: 0; padding-bottom: var(--space-3); }
 .skills-starter-bar { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-1) var(--space-3); }
 .skills-starter-count { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
-.skills-starter-bulk { display: inline-flex; align-items: baseline; gap: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); white-space: nowrap; }
+.skills-starter-bulk { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); white-space: nowrap; }
+/* Under a finger Tick all and Untick all, and Summary's Change at the end of a row, are targets of their own, the touch
+   minimum each way: the pair wraps under a long translation, and Summary's rows (Skills, a connection) can stand one
+   line apart, so a reach would cover its neighbour; a row's name keeps its command's line. How they install's Change
+   and Hide keep their sentence and take the shared reach (.ui-hit-area). That reach stands about 14px past the line,
+   so the sentence keeps the part its grid's gap does not hold below it: the reach never lies over the choices. */
+@media (pointer: coarse) {
+  .skills-starter-bulk button,
+  .skills-starter-value .skills-starter-change { display: inline-flex; align-items: center; justify-content: center; min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
+  .skills-starter-row { align-items: baseline; }
+  .skills-starter-trust > p { padding-block-end: var(--space-2); }
+}
 /* The groups flow down two columns where each keeps 400px (a row's words on about one line), else one: a list read
    down, each group whole in its column. */
 .skills-starter-groups { columns: 2 400px; column-gap: var(--space-5); }
