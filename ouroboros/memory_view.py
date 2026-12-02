@@ -723,9 +723,14 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
         if meta.get("type") in ("task_summary", "project_completion_summary") or (
                 not task and cls["author"].get("kind") == "host"):
             needed.append(entry)
+    from ouroboros.host_notice import coalesce_room_host_items
+
     texts = _row_texts(root, needed)
     notes = _working_notes(root, list(groups))
-    lane1 = [_spoken(entry, cls["author"], texts) for entry, cls in classed if cls["lane"] == 1]
+    lane1 = coalesce_room_host_items(
+        [(entry[0]["row_sha256"], _spoken(entry, cls["author"], texts)) for entry, cls in classed if cls["lane"] == 1],
+        texts,
+    )
     lane2 = []
     for pos, task, loose in order:
         rows = groups[task] if task else [loose]
@@ -1100,18 +1105,20 @@ def _row_opening(item: Mapping[str, Any], what: str) -> str:
 
 
 def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
-    """All a range line reads of its rows (``_rows_line``): how many, how many are my replies and reactions, and the
-    time and address of the first and the last by position; a price of the line is keyed by it. The times are the text
-    ``_minute`` reads: an imported row may keep a recorded timestamp that is an object, which no key can hold."""
+    """All a range line reads of its rows (``_rows_line``): how many, how many are my replies, reactions and host
+    notices, and the time and address of the first and the last by position; a price of the line is keyed by it."""
     first, last = min(items, key=lambda i: i['pos']), max(items, key=lambda i: i['pos'])
-    return (len(items), sum(item['kind'] == 'ouroboros' for item in items), sum(item['kind'] == 'place_fact' for item in items),
-            str(first['ts']), first['address'], str(last['ts']), last['address'])
+    total = sum(int(item.get('occurrences', 1)) for item in items)
+    hosts = sum(int(item.get('occurrences', 1)) for item in items if item['kind'] == 'host')
+    return (total, sum(item['kind'] == 'ouroboros' for item in items), sum(item['kind'] == 'place_fact' for item in items),
+            hosts, str(first['ts']), first['address'], str(last['ts']), last['address'])
 
 
 def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
-    count, mine, reactions, first_ts, first, last_ts, last = rows_span(items)
+    count, mine, reactions, hosts, first_ts, first, last_ts, last = rows_span(items)
     return (f"{count} earlier rows, oldest first, by address ({mine} my replies, "
-            f"{count - mine - reactions} people's words{f', {reactions} reactions' if reactions else ''}), "
+            f"{count - mine - reactions - hosts} people's words{f', {reactions} reactions' if reactions else ''}"
+            f"{f', {hosts} host notices' if hosts else ''}), "
             f"{_minute(first_ts)} → {_minute(last_ts)}; "
             f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}'). "
             "Verbatim rows within this range remain below in place.")
@@ -1148,6 +1155,7 @@ def _facts_text(facts: Mapping[str, Any], of: str = "this room") -> str:
     an earlier row can stay open, and the gap shows from the two facts without a frontier.
     """
     reactions = f"reactions {facts['reactions']}, " if facts.get("reactions") else ""
+    reactions += f"host notices {facts['host_notices']}, " if facts.get("host_notices") else ""
     reactions += f"author not recorded {facts['unattributed']}, " if facts.get("unattributed") else ""
     rows = (f"open {_minute(facts['earliest'])} → {_minute(facts['latest'])}; people {facts['people']}, "
             f"mine {facts['mine']}, {reactions}task facts {facts['task_facts']}, ~{facts['chars']} chars" if facts["rows"]
@@ -1164,7 +1172,7 @@ def _facts_text(facts: Mapping[str, Any], of: str = "this room") -> str:
 def _rooms_line(rooms: List[Dict[str, Any]]) -> str:
     """A bounded aggregate with a directory reader, regardless of the room count."""
     facts = [room["facts"] for room in rooms]
-    summed = {key: sum(item.get(key, 0) for item in facts) for key in ("rows", "people", "mine", "reactions", "task_facts", "chars", "notes", "pages")}
+    summed = {key: sum(item.get(key, 0) for item in facts) for key in ("rows", "people", "mine", "reactions", "host_notices", "task_facts", "chars", "notes", "pages")}
     summed.update(earliest=min((item["earliest"] for item in facts if item["earliest"]), default=""),
                   latest=max((item["latest"] for item in facts), default=""),
                   last_covered=max((item["last_covered"] for item in facts), default=""))

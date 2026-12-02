@@ -1304,3 +1304,141 @@ def test_the_floors_estimate_of_my_humans_addressed_words_is_the_line_it_draws(t
             assert lines == [forms.owner_pointer(word) for word in owners.values()]
         held = holding_room(snapshot, level)["tokens"]
         assert held["owner words in other rooms"] == view_tokens("\n".join(lines))
+
+
+def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and_honest_reading(tmp_path):
+    """End-to-end 1A invariant:
+    - Standalone System rows (including role-less stored rows like worker_readiness_notice, signed
+      reminder/safety/skill notices, standalone terminal_incident, and unknown future host types)
+      stay in chronological lane 1 under F1 instead of collapsing into 'earlier tasks'.
+    - Interleaved identical machine notices coalesce to one line anchored at the newest occurrence
+      with ×N, first..last timestamps/addresses; different Details/instruction, human repeats,
+      signed host words, and agent notes never coalesce.
+    - Other conversations show standalone host notices (coalesced) without creating page debt.
+    - memory_reading expands all coalesced positions into order but credits ONLY the shown newest
+      representative in whole_positions (BIBLE P1 whole-read rule); partial sealing recomputes cleanly.
+    """
+    from ouroboros import host_notice, memory_floor as mf, memory_reading as mr
+    from ouroboros import memory_view_conversation_forms as conv_forms
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    root = tmp_path / "data"
+    rooms = shared.projects(root)
+
+    def _sys(ts, kind, text, *, task_id="", notice=None, card_row=False, role=None, extra=None):
+        row = {"ts": ts, "direction": "system", "chat_id": 1, "type": kind, "task_id": task_id, "text": text}
+        if role is not None:
+            row["role"] = role
+        if notice is not None:
+            row["notice"] = notice
+        if card_row:
+            row["card_row"] = True
+        if extra:
+            row.update(extra)
+        return row
+
+    drift_a = host_notice.notice("worker_checkout_drift", step="restart", details="state baseline aaaa, observed cccc; missing")
+    drift_b = host_notice.notice("worker_checkout_drift", step="restart", details="state baseline bbbb, observed cccc; missing")
+    drift_b_other_instr = host_notice.notice("worker_checkout_drift", step="restart", instruction="git status", details="state baseline bbbb, observed cccc; missing")
+    rows = [
+        # Older completed tasks that F1 collapses into 'earlier tasks':
+        {"ts": _ts(1), "direction": "system", "chat_id": 1, "type": "task_summary", "summary_kind": "terminal_root_projection",
+         "task_id": "old-t1", "status": "completed", "text": "Old task 1 Done"},
+        {"ts": _ts(2), "direction": "system", "chat_id": 1, "type": "task_summary", "summary_kind": "terminal_root_projection",
+         "task_id": "old-t2", "status": "completed", "text": "Old task 2 Done"},
+        # Interleaved machine drift notices (no 'role' field, matching live dialog.sqlite):
+        _sys(_ts(3), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_a),
+        shared.msg(_ts(4), "ok", client_message_id="m1"),
+        _sys(_ts(5), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_a),
+        _sys(_ts(6), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_b),
+        shared.msg(_ts(7), "ok", client_message_id="m2"),
+        _sys(_ts(8), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_a),
+        _sys(_ts(9), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_b),
+        _sys(_ts(10), "worker_readiness_notice", "The checkout commit recorded in state could not be compared.", notice=drift_b_other_instr),
+        # Signed / authored rows that must NEVER coalesce even when identical:
+        _sys(_ts(11), "reminder", "Reminder · Ouroboros · check deploy", role="system"),
+        _sys(_ts(12), "reminder", "Reminder · Ouroboros · check deploy", role="system"),
+        _sys(_ts(13), "safety_notice", "Safety Supervisor · flagged push", role="system"),
+        _sys(_ts(14), "safety_notice", "Safety Supervisor · flagged push", role="system"),
+        _sys(_ts(15), "skill_notice", "Notice · monitor · disk 90%", role="system"),
+        _sys(_ts(16), "skill_notice", "Notice · monitor · disk 90%", role="system"),
+        # Standalone terminal_incident (keeps its text!) and unknown future standalone type:
+        _sys(_ts(17), "terminal_incident", "Delivery exhausted after 3 retries on task t-dead", task_id="t-dead"),
+        _sys(_ts(18), "future_host_alert", "Brand new future host condition without allowlist"),
+        # Card-placed row stays in lane 2:
+        _sys(_ts(19), "task_pause_notice", "Paused on card", task_id="t-card", card_row=True),
+        # Project room row so we can render from the Project's perspective and inspect Main in Other conversations:
+        shared.msg(_ts(20), "project opening", chat_id=rooms["alpha"], client_message_id="p1"),
+    ]
+    shared.append(root / "logs" / "chat.jsonl", *rows)
+    shared.import_all(root)
+    assert ChronicleStore(root).ensure_activated()["kind"] == "activation"
+
+    # 1) Main room under ordinary F1 collapse:
+    snap, _whole = _view(root, MAIN_TASK)
+    ordinary_text = mv.render_room(snap, mf.ordinary_level(snap))
+    assert "earlier tasks" in ordinary_text
+    # Drift A (3 interleaved rows) coalesced once with ×3; Drift B (2 rows) coalesced with ×2;
+    # Drift B with instruction stays separate and shows [Instruction: git status]:
+    assert "Repeated ×3," in ordinary_text
+    assert "Repeated ×2," in ordinary_text
+    assert "[Instruction: git status]" in ordinary_text
+    assert ordinary_text.count("Reminder · Ouroboros · check deploy") == 2
+    assert ordinary_text.count("Safety Supervisor · flagged push") == 2
+    assert ordinary_text.count("Notice · monitor · disk 90%") == 2
+    assert ordinary_text.count("] ok") == 2  # owner's identical "ok" rows never coalesce
+    assert "Delivery exhausted after 3 retries on task t-dead" in ordinary_text
+    assert "Brand new future host condition without allowlist" in ordinary_text
+    assert "Paused on card" not in ordinary_text  # card_row stays in lane 2 (folded by F1)
+    assert "host notices " in ordinary_text  # room_facts reports host notices separately
+
+    # 2) Other conversations (Project alpha looking at Main):
+    proj_task = {"id": "p-root", "chat_id": rooms["alpha"], "project_id": "alpha"}
+    proj_snap, proj_whole = _view(root, proj_task)
+    other_block = proj_whole[proj_whole.index("## Other conversations"):]
+    assert "Repeated ×3," in other_block
+    assert "Brand new future host condition without allowlist" in other_block
+    main_group = next(g for g in proj_snap.conversations if any(r["room_id"] == "1" for r in g["rooms"]))
+    main_data = conv_forms._sources(main_group)
+    # Host notices never create untold debt or emergency omissions in ordinary gist view (as_line=1):
+    assert main_data["rooms"]["1"]["host"]
+    as_line_1 = conv_forms.render_group(main_group, set(), set(), 1, data=main_data)
+    assert "Repeated ×3," in as_line_1
+    as_line_2 = conv_forms.render_group(main_group, set(), set(), 2, data=main_data)
+    assert "host notices; memory_read(room_id='1', rows=true)" in as_line_2
+
+    # 3) Honest memory_reading spans (BIBLE P1 whole-read rule):
+    drift_a_item = next(it for it in snap.room["lane1"] if it.get("occurrences") == 3)
+    assert len(drift_a_item["positions"]) == 3
+    assert drift_a_item["pos"] == drift_a_item["positions"][-1]
+    whole_pos = set(mr.whole_positions(snap.room, {}))
+    assert drift_a_item["pos"] in whole_pos
+    for earlier_pos in drift_a_item["positions"][:-1]:
+        assert earlier_pos not in whole_pos, "unshown coalesced members must not count as read whole"
+    raw_order = [p for it in snap.room["lane1"] for p in (it.get("positions") or (it["pos"],))]
+    spans = mr.runs(raw_order, whole_pos)
+    for earlier_pos in drift_a_item["positions"][:-1]:
+        assert not mr.inside(spans, earlier_pos), "runs() must break at unshown coalesced members"
+
+    # 4) Partial seal recomputes cleanly without bridging sealed boundary:
+    # Seal through the first owner row (ts 1..4), which covers the 1st of the 3 drift_a rows;
+    # the remaining 2 drift_a rows recompute honestly as ×2 (never ×3 across the sealed boundary).
+    first_owner = next(it for it in snap.room["lane1"] if it["ts"] == _ts(4))
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    registry = ToolRegistry(repo_dir=repo, drive_root=root)
+    registry.set_context(ToolContext(repo_dir=repo, drive_root=root, task_id="integrator-1", current_chat_id=1))
+    sealed = json.loads(registry.execute(
+        "chronicle_write",
+        {
+            "kind": "page", "room_id": "1",
+            "text": "Sealed early drift episode and first check-in.",
+            "covers": {"to": first_owner["address"]},
+        },
+    ))
+    assert sealed["ok"] is True
+    snap_after, text_after = _view(root, MAIN_TASK)
+    assert "Repeated ×3," not in text_after
+    assert text_after.count("Repeated ×2,") == 2  # surviving 2 drift_a + 2 drift_b
+    assert "Brand new future host condition without allowlist" in text_after
+

@@ -113,7 +113,11 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    touch and keyboard open, never hover alone. A host notice says what happened in one phrase of
    owner words, then the owner's next step when there is one (a control, a place in Settings, or that
    Ouroboros retries by itself once the retry is scheduled); its codes, raw errors, paths, worker slots
-   and commits are its details, behind Details for the owner and beside the phrase for the mind. A thing with an accepted name in the field keeps
+   and commits are its details, behind Details for the owner and beside the phrase for the mind
+   (together with any literal `instruction` command, `host_notice.mind_text`). Standalone System rows
+   stay visible to all integrating foci chronologically in open dialogue, in Other conversations and in
+   Background Consciousness wake deltas, coalescing only byte-identical pure-machine repeats (`×N`,
+   preserving signed/authored rows individually). A thing with an accepted name in the field keeps
    it (subagents, MCP servers, context window, max output tokens, worktrees, fallback models), the
    product's own things keep the product's names (rooms, places, wake-ups), and a plainer paraphrase
    replaces neither. Clarity comes from placement, never from

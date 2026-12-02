@@ -2190,3 +2190,62 @@ def test_the_export_for_an_older_body_writes_the_previous_form_it_reads_with_the
     _write(tmp_path, "late", status="completed", ts=_iso(T0 - 86400), updated_at=_iso(T0 - 86400))
     through_source, through_chain = _wake(tmp_path, older, T0 + 1200), _wake(tmp_path, accepted, T0 + 1200)
     assert through_source.full_text() == through_chain.full_text() and "- task late Done" in _lines(through_source)[0]
+
+
+def test_wake_observes_standalone_host_notices_coalesces_machine_repeats_and_keeps_source_lossless(tmp_path):
+    """Background Consciousness wakes observe standalone System rows (without requiring 'role' or a
+    hardcoded allowlist), coalesce identical machine repeats in full_text(), keep signed/distinct
+    rows individual, preserve every raw occurrence in source_bytes(), and never replay pre-boundary rows."""
+    from ouroboros import host_notice
+    from ouroboros.dialogue_store import append as ds_append
+
+    drift_1 = host_notice.notice("worker_checkout_drift", step="restart", details="state baseline 6fbb, observed cc93")
+    drift_2 = host_notice.notice("worker_checkout_drift", step="restart", details="state baseline 7f60, observed cc93")
+    # Pre-boundary notice must never replay after upgrade:
+    ds_append(tmp_path, "chat", {"ts": _iso(T0 - 300), "direction": "system", "chat_id": 1,
+                                 "type": "worker_readiness_notice", "task_id": "", "text": "Pre-boundary drift.",
+                                 "notice": drift_1})
+    first_obs = _wake(tmp_path, None, T0)
+    accepted, _task = _bind(tmp_path, first_obs, "wake-0")
+
+    # Post-boundary rows: 3 interleaved identical drift_1, 1 distinct drift_2, 2 identical reminders,
+    # 1 unknown future standalone host notice, and 1 card_row=True (excluded):
+    post_rows = [
+        {"ts": _iso(T0 + 10), "direction": "system", "chat_id": 1, "type": "worker_readiness_notice",
+         "task_id": "", "text": "Recorded commit could not be compared.", "notice": drift_1},
+        {"ts": _iso(T0 + 20), "direction": "in", "chat_id": 1, "text": "owner hello"},
+        {"ts": _iso(T0 + 30), "direction": "system", "chat_id": 1, "type": "worker_readiness_notice",
+         "task_id": "", "text": "Recorded commit could not be compared.", "notice": drift_1},
+        {"ts": _iso(T0 + 40), "direction": "system", "chat_id": 1, "type": "worker_readiness_notice",
+         "task_id": "", "text": "Recorded commit could not be compared.", "notice": drift_2},
+        {"ts": _iso(T0 + 50), "direction": "system", "chat_id": 1, "type": "worker_readiness_notice",
+         "task_id": "", "text": "Recorded commit could not be compared.", "notice": drift_1},
+        {"ts": _iso(T0 + 60), "direction": "system", "role": "system", "chat_id": 1, "type": "reminder",
+         "task_id": "", "text": "Reminder · Ouroboros · check status"},
+        {"ts": _iso(T0 + 70), "direction": "system", "role": "system", "chat_id": 1, "type": "reminder",
+         "task_id": "", "text": "Reminder · Ouroboros · check status"},
+        {"ts": _iso(T0 + 80), "direction": "system", "chat_id": 1, "type": "future_standalone_notice",
+         "task_id": "", "text": "Future host event visible automatically"},
+        {"ts": _iso(T0 + 90), "direction": "system", "chat_id": 1, "type": "task_pause_notice",
+         "task_id": "t-card", "card_row": True, "text": "Card row should stay out of host_notice"},
+    ]
+    for row in post_rows:
+        ds_append(tmp_path, "chat", row)
+
+    obs = _wake(tmp_path, accepted, T0 + 120)
+    full = obs.full_text()
+    assert "Pre-boundary drift." not in full
+    assert "Repeated ×3 in this wake window" in full
+    assert "state baseline 6fbb, observed cc93" in full
+    assert "state baseline 7f60, observed cc93" in full
+    assert full.count("Reminder · Ouroboros · check status") == 2
+    assert "Future host event visible automatically" in full
+    assert "Card row should stay out of host_notice" not in full
+    assert obs.counts()["host_notice"] == 7  # 3 drift_1 + 1 drift_2 + 2 reminders + 1 future
+
+    # Lossless source_bytes preserves all 7 raw host_notice occurrences individually:
+    source_rows = [json.loads(line) for line in obs.source_bytes().decode("utf-8").splitlines()]
+    host_source = [r for r in source_rows[1:] if r.get("kind") == "host_notice"]
+    assert len(host_source) == 7
+    assert all(isinstance(r.get("row"), dict) and isinstance(r.get("chat_offset"), int) for r in host_source)
+
