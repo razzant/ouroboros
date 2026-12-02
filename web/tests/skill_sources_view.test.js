@@ -226,7 +226,7 @@ test('Sources counts each row from its own read list and Built in from the whole
         assert.match(facts('ouroboros-community'), /^github\.com\/razzant\/OuroborosHub at main · couldn’t be read: GitHub didn/);
         assert.doesNotMatch(facts('ouroboros-community'), /count not read/);
         // The installed list arrives: Built in counts its built-in rows (a queued install is not one yet), and the footer
-        // its skills made here; only those words change, so every row and its ⋮ (an open menu's anchor) stay mounted.
+        // its skills made here; only those words change, so every row and its ⋯ (an open menu's anchor) stay mounted.
         const mounted = (selector) => [...mount.querySelectorAll(selector)];
         const rows = mounted('[data-source-row]'), triggers = mounted('[data-source-menu]');
         const same = (selector, nodes) => mounted(selector).length === nodes.length && mounted(selector).every((node, i) => node === nodes[i]);
@@ -235,7 +235,7 @@ test('Sources counts each row from its own read list and Built in from the whole
         view.repaintInstalledCounts();
         assert.equal(facts('builtin'), '1 installed');
         assert.equal(mount.querySelector('[data-source-made-copy]').textContent, 'Skills made on this computer (1) don’t come from a source.');
-        assert.ok(rows.length && same('[data-source-row]', rows) && same('[data-source-menu]', triggers), 'no row or ⋮ is drawn again');
+        assert.ok(rows.length && same('[data-source-row]', rows) && same('[data-source-menu]', triggers), 'no row or ⋯ is drawn again');
         // The catalogue answers: each other row counts its own list, an empty one 0; Built in keeps the installed count.
         const answered = { ...CATALOG, items: CATALOG.items.filter((item) => item.source_id !== 'my-folder') };
         catalog = async () => answered;
