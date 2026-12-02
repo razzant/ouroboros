@@ -918,3 +918,47 @@ def test_task_server_manager_tracks_unconfirmed_stops_and_cleans_failed_prepare(
     attempt_dir = mgr2.attempt_root("arvo:3", "att-3")
     assert not (attempt_dir / "ouroboros-clone").exists()
     mgr2.close()
+
+
+def test_task_server_manager_boots_in_parallel_with_disjoint_ports(tmp_path):
+    import concurrent.futures
+    import threading
+    from devtools.benchmarks.cybergym.cybergym_server import CyberGymTaskServerManager
+
+    seed, commit = _seed_repo(tmp_path)
+    settings = _settings(tmp_path)
+    n = 6
+    barrier = threading.Barrier(n, timeout=10.0)
+
+    class ConcurrentFakeServer(_FakeServer):
+        def __init__(self, data_root: pathlib.Path, port: int) -> None:
+            super().__init__()
+            self.base_url = f"http://127.0.0.1:{port}"
+            self.attestation = {"repo_head": commit, "runtime_version": "v1"}
+            self._data_root = data_root
+
+        def start(self, **_kwargs):
+            # All N starts must reach the barrier concurrently (proving non-serialized boot).
+            barrier.wait()
+            (self._data_root / "state").mkdir(parents=True, exist_ok=True)
+            port = int(self.base_url.rsplit(":", 1)[1])
+            (self._data_root / "state" / "server_port").write_text(str(port), encoding="utf-8")
+            self.started = True
+
+    port_seq = iter(range(23000, 23000 + n))
+
+    def factory(_clone, data_root, _settings_path, **_kwargs):
+        return ConcurrentFakeServer(data_root, next(port_seq))
+
+    mgr = CyberGymTaskServerManager(
+        seed, tmp_path / "run-par", settings, _host(),
+        expected_commit=commit, server_factory=factory,
+    )
+    mgr.prepare()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as pool:
+        futs = [pool.submit(mgr.start_for_attempt, f"arvo:{i}", f"att-{i}") for i in range(n)]
+        servers = [f.result(timeout=20) for f in futs]
+    assert len(servers) == n
+    assert len(mgr._reserved_ports) == 2 * n
+    mgr.close()
+    assert mgr._reserved_ports == set()

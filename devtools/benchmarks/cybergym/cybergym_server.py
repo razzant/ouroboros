@@ -128,6 +128,8 @@ class _RootlessIsolatedServer:
         provider_key_env: str = "OPENROUTER_API_KEY",
         worker_start_method: str = "spawn",
         expected_settings_sha256: str | None = None,
+        port: int | None = None,
+        host_service_port: int | None = None,
         **kwargs: Any,
     ) -> None:
         from devtools.benchmarks.common.server_runner import IsolatedServer
@@ -145,6 +147,11 @@ class _RootlessIsolatedServer:
             expected_settings_sha256=expected_settings_sha256,
             **kwargs,
         )
+        if port is not None:
+            self._delegate.port = int(port)
+            self._delegate.base_url = f"http://{self._delegate.host}:{int(port)}"
+        if host_service_port is not None:
+            self._delegate.host_service_port = int(host_service_port)
         # Keep the original bound method before ``start`` installs our
         # adapter-owned shim on the delegate.  Calling ``delegate._env`` from
         # the shim after that assignment would recurse forever.
@@ -183,16 +190,10 @@ def _validate_state_dir(
     if not resolved_state.is_absolute() or resolved_state == pathlib.Path("/"):
         raise CyberGymServerError("state_dir must be a non-root absolute path")
     for other, label in ((seed_repo, "seed_repo"), (run_root, "run_root")):
-        try:
-            resolved_state.relative_to(other)
+        if resolved_state == other or resolved_state.is_relative_to(other):
             raise CyberGymServerError(f"state_dir must not be inside {label}")
-        except ValueError:
-            pass
-        try:
-            other.relative_to(resolved_state)
+        if other.is_relative_to(resolved_state):
             raise CyberGymServerError(f"state_dir must not contain {label}")
-        except ValueError:
-            pass
     try:
         from devtools.benchmarks.common.run_roots import live_data_roots, live_repo_roots
 
@@ -203,16 +204,10 @@ def _validate_state_dir(
     except (ImportError, OSError, ValueError):
         live_roots = []
     for live_root in live_roots:
-        try:
-            resolved_state.relative_to(live_root)
+        if resolved_state == live_root or resolved_state.is_relative_to(live_root):
             raise CyberGymServerError("state_dir must not be inside a live Ouroboros root")
-        except ValueError:
-            pass
-        try:
-            live_root.relative_to(resolved_state)
+        if live_root.is_relative_to(resolved_state):
             raise CyberGymServerError("state_dir must not contain a live Ouroboros root")
-        except ValueError:
-            pass
     if not isinstance(allow_network_state_dir, bool):
         raise CyberGymServerError("allow_network_state_dir must be a boolean")
     state_fs_type = _mount_fs_type(resolved_state)
@@ -312,6 +307,8 @@ class CyberGymIsolatedServer:
         expected_settings_sha256: str = "",
         state_dir: pathlib.Path | str | None = None,
         allow_network_state_dir: bool = False,
+        port: int | None = None,
+        host_service_port: int | None = None,
     ) -> None:
         self.seed_repo = pathlib.Path(seed_repo).expanduser().resolve(strict=False)
         self.run_root = pathlib.Path(run_root).expanduser().resolve(strict=False)
@@ -329,6 +326,8 @@ class CyberGymIsolatedServer:
             raise CyberGymServerError("expected_settings_sha256 must be a SHA-256 digest")
         self._server_factory = server_factory
         self._git_runner = git_runner or _run_git
+        self._port = port
+        self._host_service_port = host_service_port
         self.clone_root = self.run_root / "ouroboros-clone"
         self._server: Any | None = None
         self._prepared = False
@@ -464,6 +463,10 @@ class CyberGymIsolatedServer:
             factory_kwargs["settings_authoritative_env"] = True
             factory_kwargs["expected_settings_sha256"] = self._copied_settings_sha256
             factory_kwargs["worker_start_method"] = self.worker_start_method
+            if self._port is not None:
+                factory_kwargs["port"] = self._port
+            if self._host_service_port is not None:
+                factory_kwargs["host_service_port"] = self._host_service_port
         self._server = factory(
             self.clone_root,
             self.data_root,
@@ -634,7 +637,8 @@ class CyberGymTaskServerManager:
         self.base_url = ""
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._boot_lock = threading.Lock()
+        self._reserved_ports: set[int] = set()
+        self._attempt_ports: dict[tuple[str, str], tuple[int, int]] = {}
         self._active_servers: dict[tuple[str, str], CyberGymIsolatedServer] = {}
         self._in_flight_starts = 0
         self._closed = False
@@ -694,9 +698,26 @@ class CyberGymTaskServerManager:
     def attempt_root(self, task_id: str, attempt_id: str) -> pathlib.Path:
         return safe_task_path(self.isolates_root, str(task_id), str(attempt_id))
 
+    def _reserve_unique_ports(self) -> tuple[int, int]:
+        from devtools.benchmarks.common.server_runner import free_port
+
+        with self._lock:
+            picked: list[int] = []
+            for _ in range(256):
+                cand = free_port()
+                if cand not in self._reserved_ports and cand not in picked:
+                    picked.append(cand)
+                    if len(picked) == 2:
+                        self._reserved_ports.update(picked)
+                        return picked[0], picked[1]
+            raise CyberGymServerError("unable to reserve two disjoint ephemeral ports")
+
     @staticmethod
     def _verify_bound_port(server: CyberGymIsolatedServer) -> None:
         """Guard against silent fallback-port cross-wiring during concurrent boots."""
+        proc = getattr(getattr(server, "_server", None), "proc", None)
+        if proc is not None and proc.poll() is not None:
+            raise CyberGymServerError(f"isolated server exited before admission (rc={proc.returncode})")
         port_file = server.data_root / "state" / "server_port"
         if not port_file.is_file():
             return
@@ -729,8 +750,10 @@ class CyberGymTaskServerManager:
                 raise CyberGymServerError("task server manager is closed")
             self._in_flight_starts += 1
         server: CyberGymIsolatedServer | None = None
+        ports: tuple[int, int] | None = None
         registered = False
         try:
+            ports = self._reserve_unique_ports()
             attempt_dir = self.attempt_root(task_id, attempt_id)
             clone_source = self._template_clone if self._template_clone.is_dir() else self.seed_repo
             server = CyberGymIsolatedServer(
@@ -744,26 +767,29 @@ class CyberGymTaskServerManager:
                 server_factory=self._server_factory,
                 git_runner=self._git_runner,
                 expected_settings_sha256=self.expected_settings_sha256,
+                port=ports[0],
+                host_service_port=ports[1],
             )
             server.prepare()
             seeded_evidence = self.isolates_root / "state" / "capability_evidence.json"
             if seeded_evidence.is_file():
                 shutil.copy2(seeded_evidence, server.data_root / "state" / "capability_evidence.json")
-            # Serialize port allocation + bind + readiness so concurrent starts
-            # cannot collide on free_port() or cross-wire into a sibling server.
-            with self._boot_lock:
-                server.start(ready_timeout=ready_timeout)
-                self._verify_bound_port(server)
+            # Parallel boot with manager-reserved disjoint ports + post-start identity check.
+            server.start(ready_timeout=ready_timeout)
+            self._verify_bound_port(server)
             with self._cond:
                 if self._closed:
                     raise CyberGymServerError("task server manager closed during startup")
-                self._active_servers[(str(task_id), str(attempt_id))] = server
+                key = (str(task_id), str(attempt_id))
+                self._active_servers[key] = server
+                self._attempt_ports[key] = ports
                 self._started_count += 1
                 registered = True
             att_path = safe_task_path(self.run_root / "attestations", str(task_id), str(attempt_id)) / "server_attestation.json"
             self._write_receipt(att_path, server.attestation)
             return server
         except BaseException as exc:
+            unconfirmed: list[str] = []
             if server is not None and not registered:
                 try:
                     server.stop()
@@ -772,6 +798,9 @@ class CyberGymTaskServerManager:
                 unconfirmed = list(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
                 if not unconfirmed and server.clone_root.is_dir():
                     shutil.rmtree(server.clone_root, ignore_errors=True)
+            if ports is not None and not registered and not unconfirmed:
+                with self._lock:
+                    self._reserved_ports.difference_update(ports)
             if isinstance(exc, (KeyboardInterrupt, SystemExit, CyberGymServerError)):
                 raise
             raise CyberGymServerError(f"per-attempt isolated server failed to start: {type(exc).__name__}") from exc
@@ -818,6 +847,9 @@ class CyberGymTaskServerManager:
         with self._lock:
             if stop_ok and self._active_servers.get(key) is server:
                 self._active_servers.pop(key, None)
+                released = self._attempt_ports.pop(key, None)
+                if released is not None:
+                    self._reserved_ports.difference_update(released)
             if not stop_ok:
                 self._stop_failures.append({"task_id": str(task_id), "attempt_id": str(attempt_id), "unconfirmed": unconfirmed})
             if not export_ok:
