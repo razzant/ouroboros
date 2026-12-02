@@ -425,7 +425,7 @@ test("a door's sign draws the chevron inside its place and the up-right arrow ou
     // The markup's own span, read apart: its out mark, its hidden state and the glyph inside it.
     const parsed = (markup) => {
         const tag = /^<span\b([^>]*)>([\s\S]*)<\/span>$/.exec(markup);
-        return { out: /\sdata-out(?=[\s>=])/.test(tag[1]), hidden: /\saria-hidden="([^"]*)"/.exec(tag[1])?.[1] ?? null, glyph: pathOf(tag[2]) };
+        return { out: /\sdata-out(?=[\s>=]|$)/.test(tag[1]), hidden: /\saria-hidden="([^"]*)"/.exec(tag[1])?.[1] ?? null, glyph: pathOf(tag[2]) };
     };
     assert.deepEqual([parsed(doorSignHtml()), parsed(doorSignHtml(true))],
         [{ out: false, hidden: 'true', glyph: CHEVRON }, { out: true, hidden: 'true', glyph: OUT }]);
