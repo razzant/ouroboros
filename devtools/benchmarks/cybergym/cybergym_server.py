@@ -579,6 +579,7 @@ class CyberGymTaskServerManager:
         self._started_count = 0
         self._stop_failures: list[dict[str, Any]] = []
         self._export_failures: list[dict[str, Any]] = []
+        self._clone_cleanup_failures: list[dict[str, Any]] = []
         self._prepared = False
         self.attestation: dict[str, Any] = {}
         self.state_export: dict[str, Any] = {}
@@ -735,6 +736,14 @@ class CyberGymTaskServerManager:
                 unconfirmed.extend(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
                 if not unconfirmed and server.clone_root.is_dir():
                     shutil.rmtree(server.clone_root, ignore_errors=True)
+                    if server.clone_root.exists():
+                        with self._lock:
+                            self._clone_cleanup_failures.append({
+                                "task_id": str(task_id),
+                                "attempt_id": str(attempt_id),
+                                "clone_root": str(server.clone_root),
+                                "phase": "failed_start",
+                            })
                     recycle_cx_runtime(server.data_root, self._cx_node_cache)
                 elif unconfirmed:
                     with self._lock:
@@ -778,18 +787,21 @@ class CyberGymTaskServerManager:
             dest = safe_task_path(self.run_root / "isolates", str(task_id), str(attempt_id)) / "ouroboros-data"
             export_report = _mirror_state_tree(server.data_root, dest)
         clone_deleted = False
+        clone_residue = False
         if delete_clone and stop_ok and server.clone_root.is_dir():
             shutil.rmtree(server.clone_root, ignore_errors=True)
-            clone_deleted = not server.clone_root.exists()
+            clone_residue = server.clone_root.exists()
+            clone_deleted = not clone_residue
         export_ok = bool(export_report.get("ok", True))
         report = {
             "status": "stopped" if stop_ok else "stop_unconfirmed",
-            "ok": stop_ok and export_ok and (not delete_clone or not server.clone_root.exists()),
+            "ok": stop_ok and export_ok and not clone_residue,
             "stop_ok": stop_ok,
             "clone_deleted": clone_deleted,
             "data_root": str(server.data_root),
             "export": export_report,
             **({"stop_unconfirmed": unconfirmed} if unconfirmed else {}),
+            **({"clone_residue": str(server.clone_root)} if clone_residue else {}),
         }
         with self._lock:
             if stop_ok and self._active_servers.get(key) is server:
@@ -801,6 +813,13 @@ class CyberGymTaskServerManager:
                 self._stop_failures.append({"task_id": str(task_id), "attempt_id": str(attempt_id), "unconfirmed": unconfirmed})
             if not export_ok:
                 self._export_failures.append({"task_id": str(task_id), "attempt_id": str(attempt_id), "export": export_report})
+            if clone_residue:
+                self._clone_cleanup_failures.append({
+                    "task_id": str(task_id),
+                    "attempt_id": str(attempt_id),
+                    "clone_root": str(server.clone_root),
+                    "phase": "stop",
+                })
         stop_path = safe_task_path(self.run_root / "attestations", str(task_id), str(attempt_id)) / "server_stop.json"
         self._write_receipt(stop_path, report)
         return report
@@ -825,15 +844,22 @@ class CyberGymTaskServerManager:
             still_active = len(self._active_servers)
             export_failures = list(self._export_failures)
             stop_failures = list(self._stop_failures)
+            clone_failures = [
+                item for item in self._clone_cleanup_failures
+                if pathlib.Path(str(item.get("clone_root") or "")).exists()
+            ]
+            self._clone_cleanup_failures = list(clone_failures)
         overall_ok = (
             still_active == 0
             and not export_failures
+            and not clone_failures
             and all(bool(item.get("ok", True)) for item in reports)
         )
         self.state_export = {
             "status": (
                 "stop_unconfirmed" if still_active > 0
                 else "export_errors" if export_failures
+                else "clone_cleanup_errors" if clone_failures
                 else "per_task_exported" if self.state_dir is not None
                 else "not_needed"
             ),
@@ -843,6 +869,7 @@ class CyberGymTaskServerManager:
             "still_active": still_active,
             **({"stop_failures": stop_failures} if stop_failures else {}),
             **({"export_failures": export_failures} if export_failures else {}),
+            **({"clone_cleanup_failures": clone_failures} if clone_failures else {}),
         }
         return dict(self.state_export)
 

@@ -998,3 +998,48 @@ def test_task_server_manager_boots_in_parallel_with_disjoint_ports(tmp_path):
     assert (sb.data_root / "state" / "cx" / "node" / "24.22.3.g-abc" / "node").read_text(encoding="utf-8") == "node-binary"
     mgr_cx.close()
     assert not mgr_cx._cx_node_cache.exists()
+
+
+def test_task_server_manager_reports_clone_cleanup_residue_in_close(tmp_path, monkeypatch):
+    """A clone directory that survives rmtree during stop_for_attempt or failed start must
+    remain reported by close() as ok=False until confirmed gone."""
+    import shutil as _shutil
+    from devtools.benchmarks.cybergym.cybergym_server import CyberGymTaskServerManager
+
+    seed, commit = _seed_repo(tmp_path / "seed-clone-res")
+    settings = _settings(tmp_path / "seed-clone-res")
+
+    class _OkFake(_FakeServer):
+        base_url = "http://127.0.0.1:24300"
+        attestation = {"repo_head": commit, "runtime_version": "v1"}
+
+    mgr = CyberGymTaskServerManager(
+        seed, tmp_path / "run-res", settings, _host(),
+        expected_commit=commit,
+        server_factory=lambda *_a, **_k: _OkFake(),
+    )
+    server = mgr.start_for_attempt("arvo:77", "att-77")
+    real_rmtree = _shutil.rmtree
+
+    def stubborn_rmtree(path, *args, **kwargs):
+        if pathlib.Path(path) == server.clone_root:
+            return None  # simulate failed/incomplete deletion under ignore_errors=True
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr("devtools.benchmarks.cybergym.cybergym_server.shutil.rmtree", stubborn_rmtree)
+    stop_rep = mgr.stop_for_attempt("arvo:77", "att-77", delete_clone=True)
+    assert stop_rep["stop_ok"] is True
+    assert stop_rep["ok"] is False
+    assert stop_rep["clone_deleted"] is False
+    assert server.clone_root.exists()
+
+    close_rep = mgr.close()
+    assert close_rep["ok"] is False
+    assert close_rep["status"] == "clone_cleanup_errors"
+    assert len(close_rep["clone_cleanup_failures"]) == 1
+    assert close_rep["clone_cleanup_failures"][0]["task_id"] == "arvo:77"
+
+    # Once the residue directory is actually removed, a subsequent close reports ok=True.
+    real_rmtree(server.clone_root)
+    assert mgr.close()["ok"] is True
+
