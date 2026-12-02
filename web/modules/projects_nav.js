@@ -208,7 +208,7 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
 
     // ---- the find field, the list's first control, always there: "+" (New project) ends its row ------------------
     const find = document.createElement('div');
-    find.className = 'nav-projects-find';
+    find.className = 'nav-projects-find ui-search';
     find.setAttribute('role', 'search');
     const glyph = document.createElement('span');
     glyph.className = 'nav-find-glyph';
@@ -216,7 +216,7 @@ export function createProjectsNav({ header, list, feed, feedOrder, nextOrder, re
     glyph.innerHTML = SHELL_ICONS.search;
     const input = document.createElement('input');
     input.type = 'search';
-    input.className = 'ui-control nav-find-input';
+    input.className = 'nav-find-input';
     input.addEventListener('focus', () => find.setAttribute('data-focused', ''));
     input.addEventListener('blur', () => find.removeAttribute('data-focused'));
     input.placeholder = 'Find a project';

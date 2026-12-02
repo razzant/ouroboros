@@ -1345,9 +1345,9 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-layout .files-sidebar { --scroll-fade-top-clear: var(--files-band-h, 0px); }
 .files-preview { padding-top: var(--files-band-h); }
 
-/* The filter and the Hidden files switch share a row while the filter keeps room for its words (12.5em of its own
-   type: the placeholder with a search field's padding); a narrower row, or a finger's larger type, puts the switch on
-   the next line rather than cutting the filter's words. */
+/* The filter (the one search capsule, ui.css .ui-search) and the Hidden files switch share a row while the filter keeps
+   room for its words (14.5em of its own type: the magnifier, the placeholder and the capsule's insets); a narrower row,
+   or a finger's larger type, puts the switch on the next line rather than cutting the filter's words. */
 .files-toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -1356,7 +1356,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     flex-shrink: 0;
 }
 
-.files-toolbar > input { flex: 1 1 12.5em; min-width: 0; }
+.files-toolbar > .ui-search { flex: 1 1 14.5em; }
 
 .files-browser-header {
     display: flex;
@@ -6154,15 +6154,17 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
     overflow: hidden;
 }
 .model-sheet[aria-busy="true"] :is(.model-sheet-list, .card-model-acts) { pointer-events: none; opacity: 0.6; }
-.model-sheet > .chat-model-search {
-    flex: 0 0 auto;
-    height: 36px;
-    margin-bottom: var(--space-1);
-    border-radius: var(--radius-inner);
-    background: var(--surface-tray);
-}
-.model-sheet > .chat-model-search:focus-within { box-shadow: inset 0 0 0 1px var(--focus-accent-border); }
+/* Its field is the one search capsule (ui.css .ui-search); the help under it says that a model ID can be typed. */
+.model-sheet > .chat-model-search { flex: 0 0 auto; }
+.model-sheet > .ui-field-help { flex: 0 0 auto; margin: var(--space-1) 0; padding-inline: var(--space-3); }
 .model-sheet-list { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+/* Under a finger the list keeps at least one row of a finger's height; where the sheet is shorter than its parts (a
+   phone held sideways, a help said in two lines in another language) the sheet scrolls, so a model brought into view
+   shows its whole name. */
+@media (pointer: coarse) {
+    .ui-popup.model-sheet { overflow-y: auto; }
+    .model-sheet-list { min-height: var(--touch-target-min); }
+}
 .model-sheet-scrim { position: fixed; inset: 0; z-index: calc(var(--z-popover) - 1); background: var(--scrim); }
 /* Unplaced, it names its own height bound, which an expanded quotation in its head takes a third of. */
 .model-sheet[data-sheet="bottom"] {
@@ -6187,35 +6189,6 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
     border-radius: 2px;
     background: rgba(var(--neutral-rgb), 0.22);
 }
-.chat-model-search {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    flex: 1 1 auto;
-    min-width: 0;
-    height: 100%;
-    padding: 0 var(--space-3) 0 var(--space-3);
-    color: var(--text-meta);
-    cursor: text;
-}
-.chat-model-search svg { flex: 0 0 auto; width: 14px; height: 14px; }
-.chat-model-query {
-    flex: 1 1 auto;
-    width: 100%;
-    min-width: 0;
-    height: 100%;
-    padding: 0;
-    border: 0;
-    outline: 0;
-    background: transparent;
-    color: var(--text-primary);
-    font: inherit;
-    letter-spacing: inherit;
-}
-@media (pointer: coarse) {
-    .chat-model-query { font-size: max(16px, 1em); }  /* a phone does not zoom the page into the field */
-}
-.chat-model-query::placeholder { color: var(--text-meta); opacity: 1; }
 /* The list: a grid the field drives. A row is one model through one source: its pick cell (the source's mark, the
    model, then its window when known, the source and how it is paid or its price) and its Pin. Where a row cannot hold
    both on one line (a narrow pane, a long model name) the facts go under the name; wrapped lines share its start, and
@@ -9660,31 +9633,18 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     display: none;
 }
 
-/* Find a project (owner 4.11, A1 refined; projects_nav.js): one floating capsule a Project row high (32 on the desk,
-   44 on touch) in the header pills' material, --chip-float standing on --elev-rest. It is built as the composer's
-   field is (DESIGN "The composer field"): the capsule is the object, the words' row has no surface, and focus is a
-   ring drawn as shadows, so no border adds to its height. The magnifier leads at the house glyph size, the words
-   follow it, and × (while there is a query) closes the field before +. --space-1 after the header row, --space-2 before the first row: the step the pins keep before the rest. */
+/* Find a project (owner 4.11, A1 refined; projects_nav.js): the one search capsule (ui.css .ui-search) a Project row
+   high (32 on the desk, 44 on touch, 28 in a short window). Its words' row is its own: the magnifier on the Project
+   names' line, the words, and × (while there is a query) closing the field flush at its end, before +; × wears its own
+   ring, so the capsule's comes from its words' focus ([data-focused]). --space-1 after the header row, --space-2 before
+   the first row: the step the pins keep before the rest. */
 .nav-projects-find {
-    display: flex;
-    align-items: center;
+    --search-h: var(--nav-item-h);
     flex: 0 0 auto;
     width: 100%;
-    min-height: var(--nav-item-h);
+    gap: 0;
     margin: var(--space-1) 0 var(--space-2);
-    border-radius: var(--pill-radius);
-    background: var(--chip-float);
-    box-shadow: var(--elev-rest);
-    outline: 1px solid transparent;
-    outline-offset: -1px;
-    transition: var(--motion-tone);
-}
-.nav-projects-find[hidden] { display: none; }
-.nav-projects-find, .nav-projects-find > .nav-find-glyph { cursor: text; }  /* the whole capsule is the field */
-.nav-projects-find[data-focused] {
-    outline-width: 2px;
-    outline-offset: -2px;
-    box-shadow: inset 0 0 0 1px var(--focus-accent-border), 0 0 0 3px var(--focus-accent-ring), var(--elev-rest);
+    padding-inline: 0;
 }
 
 .nav-find-glyph {
@@ -9693,25 +9653,13 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     align-items: center;
     justify-content: center;
     height: 18px;
-    margin-left: calc(var(--space-3) + 1px);  /* the Project names' line: a row's 1px border, then --space-3 */
-    color: var(--text-secondary);
+    margin-inline-start: calc(var(--space-3) + 1px);  /* the Project names' line: a row's 1px border, then --space-3 */
     pointer-events: none;
 }
 .nav-find-glyph > svg { width: 18px; height: 18px; }
-
-.nav-projects-find > .nav-find-input {
-    flex: 1 1 auto;
-    align-self: stretch;
-    min-width: 0;
-    padding: 0 var(--space-1) 0 var(--space-3);
-    border: 0;
-    border-radius: var(--pill-radius);
-    background: transparent;
-    box-shadow: none;
-}
-.nav-projects-find > .nav-find-input:focus { box-shadow: none; }
-.nav-find-input::-webkit-search-cancel-button,
-.nav-find-input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
+.nav-projects-find > .nav-find-input { padding-inline: var(--space-3) var(--space-1); }
+/* × closes the find at its end; the engine's own clear would stand beside it as a second one. */
+.nav-find-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; display: none; }
 
 .nav-projects-find > .nav-find-clear { flex: 0 0 auto; border-radius: var(--pill-radius); }
 .nav-projects-find > .nav-find-clear[hidden] { display: none; }

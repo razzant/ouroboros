@@ -405,16 +405,18 @@ const pageSheets = Object.fromEntries(fs.readdirSync(new URL('../', import.meta.
     .map((name) => [name, fs.readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')]));
 // Search fields still drawn as a bare hairline field, without the one look DESIGN §3 gives every search field (a
 // capsule with the search glyph at its start), each named by its own control, so another bare field in the same
-// module still fails. Owed to #3372; each leaves this list when it takes the look.
-const SEARCH_OWED = [
-    ['skills.js', 'id="skills-installed-search"'],
-    ['skill_browse.js', 'data-browse-search'],
-    ['files.js', 'id="files-search"'],
-];
+// module still fails. Empty: Files, Skills and Browse took the one search part (owner decision 27.11.2026); a debt
+// entry names its control and leaves the list when it takes the look.
+const SEARCH_OWED = [];
+// The one search field whose capsule is a floating sheet of its own (DESIGN "Search in a chat"): the room's find, its
+// field the sheet's first row. Every other glyph-led field stands in the .ui-search part.
+const SEARCH_SHEETS = [['chat_search.js', 'chat-find-input']];
 const SWITCH_ROLE = /(?<!\[)role="switch"|role:\s*'switch'|setAttribute\('role',\s*'switch'\)|\.role\s*=\s*'switch'/g;
 const SEARCH_INPUT = /(?<!\[)type="search"|type:\s*'search'|\.type\s*=\s*'search'/g;
 // How far before its field a search glyph stands: in the field's own label, or a sibling the code builds just above it.
 const GLYPH_REACH = 400;
+// The part a glyph-led field stands in, as markup (class="… ui-search …") or built by DOM calls (className = '…').
+const SEARCH_PART = /class(?:Name)?\s*=\s*["'`][^"'`]*(?<![\w-])ui-search(?![\w-])/;
 
 /** The markup tag that opens at `start` (`<…`), up to its `>`, skipping `${…}` expressions; null if none closes. */
 function tagFrom(source, start) {
@@ -455,7 +457,7 @@ function switchFault(source, index) {
 }
 
 /** Where a module draws a switch, Back or a search field in a raw form instead of its part; [] when none does. */
-function rawFormFaults(modules, sheets = {}, searchOwed = SEARCH_OWED) {
+function rawFormFaults(modules, sheets = {}, searchOwed = SEARCH_OWED, searchSheets = SEARCH_SHEETS) {
     const faults = [];
     for (const [name, source] of Object.entries(modules)) {
         for (const match of source.matchAll(SWITCH_ROLE)) {
@@ -477,7 +479,11 @@ function rawFormFaults(modules, sheets = {}, searchOwed = SEARCH_OWED) {
             if (debt) met.add(debt);
             if (glyph !== undefined) {
                 claimed.add(glyph);
+                const sheet = searchSheets.some(([module, marker]) => module === name
+                    && source.slice(Math.max(0, match.index - 200), match.index + 200).includes(marker));
                 if (debt) faults.push(`${name}: ${debt} has the one search look now; take it off SEARCH_OWED`);
+                else if (!sheet && !SEARCH_PART.test(source.slice(Math.max(0, glyph - GLYPH_REACH), glyph)))
+                    faults.push(`${name}: a search field outside the one search part (.ui-search)`);
             } else if (!debt) {
                 faults.push(`${name}: a search field without its glyph (DESIGN "A search field has one look")`);
             }
@@ -492,9 +498,46 @@ function rawFormFaults(modules, sheets = {}, searchOwed = SEARCH_OWED) {
     return faults;
 }
 
+// The one search capsule's paint and box are ui.css's (.ui-search, owner decision 27.11.2026): a page lays its capsule out
+// (flex, margins, the --search-h token on its scope) and never repaints or resizes it, by the part's class or by the
+// class its own capsule carries beside it (Find a project, Search settings, the skills searches, the Model sheet's).
+const SEARCH_HOSTS = /\.(?:ui-search|settings-search|nav-projects-find|chat-model-search|skills-search)(?![\w-])[^\s>+~]*$/;
+const SEARCH_PAINT = /(?:^|;)\s*(?:background(?:-color)?|box-shadow|border(?:-radius)?|outline|height|min-height)\s*:/;
+
+/** Where a page sheet repaints or resizes a search capsule itself; [] when none does. */
+function searchRepaintFaults(sheets) {
+    const faults = [];
+    for (const [name, css] of Object.entries(sheets)) {
+        for (const rule of cssRules(css)) {
+            const host = rule.selectors.find((selector) => SEARCH_HOSTS.test(selector));
+            if (host && SEARCH_PAINT.test(rule.body)) faults.push(`${name}: ${host} repaints the search capsule`);
+        }
+    }
+    return faults;
+}
+
+test('the search capsule is ui.css\'s one part: shown unless hidden, and no page sheet repaints or resizes it', () => {
+    assert.equal(displayOf(sharedCss, '.ui-search'), 'flex');
+    assert.equal(displayOf(sharedCss, '.ui-search[hidden]'), 'none', 'hidden where ui.css is the only sheet too');
+    // Its focus paint changes at once for a reader who asked for reduced motion, as the field it replaced did.
+    const still = [...sharedCss.matchAll(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/g)]
+        .flatMap(([, block]) => cssRules(block)).filter((rule) => /(?:^|;)\s*transition:\s*none/.test(rule.body))
+        .flatMap((rule) => rule.selectors);
+    assert.ok(still.includes('.ui-control'), 'the reader of the reduced-motion rules finds them');
+    assert.ok(still.includes('.ui-search'), 'the search capsule keeps still under reduced motion');
+    assert.deepEqual(searchRepaintFaults(pageSheets), []);
+    // Both ways, at the seam: a capsule's own paint, box or ring in a page sheet fails, its layout and token do not.
+    assert.deepEqual(searchRepaintFaults({ 'page.css': '.settings-search { height: 32px; }\n.a > .ui-search { background: red; }\n'
+        + '.nav-projects-find[data-focused] { box-shadow: none; }\n@media (pointer: coarse) { .skills-search { border-radius: 4px; } }\n'
+        + '.files-toolbar > .ui-search { flex: 1 1 14.5em; }\n.nav-projects-find > .nav-find-clear { border-radius: 50%; }\n'
+        + '.nav-projects-find { --search-h: var(--nav-item-h); gap: 0; margin: 0; }\n.skills-search-chrome .skills-search { min-width: 0; }' }), [
+        'page.css: .settings-search repaints the search capsule', 'page.css: .a > .ui-search repaints the search capsule',
+        'page.css: .nav-projects-find[data-focused] repaints the search capsule', 'page.css: .skills-search repaints the search capsule']);
+});
+
 test('a switch, Back and a search field are drawn only as their own part (S4)', () => {
     assert.deepEqual(rawFormFaults(moduleSources, pageSheets), []);
-    assert.equal(SEARCH_OWED.length <= 3, true, 'a debt list, not a second rule');
+    assert.deepEqual(SEARCH_OWED, [], 'every search field has the one look: no debt is left');
     const part = '<label class="ui-switch"><input type="checkbox" role="switch">'
         + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
     const builder = '`<label class="ui-switch"><input type="checkbox" role="switch" ${attrs} aria-checked="${on ? \'true\' : \'false\'}">`\n'
@@ -508,20 +551,26 @@ test('a switch, Back and a search field are drawn only as their own part (S4)', 
         'c.js': "input.setAttribute('role', 'switch'); input.className = 'toggle';",
         'd.js': '`<button type="button" class="back">${SHELL_ICONS.back}</button>`',
         'e.js': '<button class="shell-icon-control shell-back">‹</button>',
-        'f.js': `\`<label class="find">\${SHELL_ICONS.search}<input type="search"></label>\`${far}<input type="search" id="related">`,
-        'g.js': '`<label class="find">${SHELL_ICONS.search}<input type="search" id="one"><input type="search" id="two"></label>`',
+        'f.js': `\`<label class="ui-search">\${SHELL_ICONS.search}<input type="search"></label>\`${far}<input type="search" id="related">`,
+        'g.js': '`<label class="ui-search">${SHELL_ICONS.search}<input type="search" id="one"><input type="search" id="two"></label>`',
         'h.js': "input.type = 'search';",
+        // A glyph-led field in a capsule of its own, as markup or built: the one part is .ui-search.
+        'i.js': '`<label class="find ui-searching">${SHELL_ICONS.search}<input type="search"></label>`',
+        'j.js': "holder.className = 'find';\nglyph.innerHTML = SHELL_ICONS.search;\ninput.type = 'search';",
+        // The chat's find sheet keeps its own field only where it is: the same field in another module is a capsule.
+        'k.js': "glyph.innerHTML = SHELL_ICONS.search;\ninput = element('input', 'ui-control chat-find-input', { type: 'search' });",
     }, { 'page.css': '.my-row .ui-switch-track { background: red; }' }, []).map((fault) => fault.split(':')[0]),
-    ['a.js', 'b.js', 'c.js', 'd.js', 'e.js', 'f.js', 'g.js', 'h.js', 'page.css']);
+    ['a.js', 'b.js', 'c.js', 'd.js', 'e.js', 'f.js', 'g.js', 'h.js', 'i.js', 'j.js', 'k.js', 'page.css']);
     // ...and the forms that keep working: the part's markup (one string or a concatenated builder), the one Back's owner
     // and its readers, a glyph-led field (in its label or built just above it), selectors that only find a control.
     assert.deepEqual(rawFormFaults({
         'a.js': `${part}\n${builder}`,
         'page_header.js': '`<button class="shell-icon-control shell-back">${SHELL_ICONS.back}</button>`',
         'files.js': "page.querySelector('[data-shell-back]'); root.querySelector('.shell-back').focus();",
-        'e.js': '`<label class="find">${SHELL_ICONS.search}<input type="search"></label>`',
-        'f.js': "glyph.innerHTML = SHELL_ICONS.search;\nconst input = document.createElement('input');\ninput.type = 'search';",
+        'e.js': '`<label class="find ui-search">${SHELL_ICONS.search}<input type="search"></label>`',
+        'f.js': "find.className = 'nav-find ui-search';\nglyph.innerHTML = SHELL_ICONS.search;\nconst input = document.createElement('input');\ninput.type = 'search';",
         'g.js': "field.matches('input[type=\"search\"], [role=\"searchbox\"]'); el.querySelector('[role=\"switch\"]')",
+        'chat_search.js': "glyph.innerHTML = SHELL_ICONS.search;\ninput = element('input', 'ui-control chat-find-input', { type: 'search' });",
     }, { 'page.css': '.my-row > .ui-switch { margin-inline-start: auto; }' }, []), []);
     // A debt is one control: another bare field in an owed module fails, and an owed field that took the look, or that
     // is gone, must leave the list.
