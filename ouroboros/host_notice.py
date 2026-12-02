@@ -49,6 +49,11 @@ STEPS: Dict[str, str] = {
     "inspect_task": "Open the task's details before you start another run.",
     "open_calls": ("Calls (beta) in Extensions › Skills shows the selected model's window and lets you choose another "
                    "voice engine."),
+    "larger_window": ("Choose a model with a larger window and send the request again: in the app, the model button under "
+                      "the message box sets it for this chat, and Settings › Models sets the default for chats that "
+                      "follow Main."),
+    "required_book": ("Choose a route with a larger window, change the Context mode, or start a new task without this "
+                      "requirement."),
     "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),

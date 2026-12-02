@@ -538,6 +538,15 @@ def refusal_frame_facts(usage, round_idx):
                                        f"largest parts: {parts} by raw estimate of the current view" if parts else "") if fact)
 
 
+def deciding_size(usage, round_idx):
+    """The size refusal of the attempt that decided round ``round_idx``'s terminal, or ``None``: where a configured walk
+    restored the round's own failure, that failure's size (``None`` when it was no size refusal: a skipped
+    alternative's own refusal stays that alternative's); else the round's latest size refusal (``size_refusal``), never
+    an earlier round's. ``request_window_fact`` names this request, and ``required_book_row`` says it was not sent."""
+    unsent = usage.get(FALLBACK_PRESEND_SIZE_KEY)
+    return (unsent or {}).get("size") if unsent else size_refusal(usage, round_idx)
+
+
 def request_window_fact(usage, *, overflow=False, round_idx=None, earlier_only=False):
     """The size facts after a terminal's words: the round's latest size refusal (``size_refusal``) as its failure, or
     after a later failure of another kind as an earlier one; else a size or request failure's own stated request and the
@@ -547,7 +556,7 @@ def request_window_fact(usage, *, overflow=False, round_idx=None, earlier_only=F
     reads only its round's earlier refusal, even if the mutable last error still names a size failure."""
     kind, slot, walked = usage.get("_last_llm_error_kind"), size_refusal(usage, round_idx), usage.get("_acting_route_failure")
     unsent = usage.get(FALLBACK_PRESEND_SIZE_KEY)
-    deciding = (unsent or {}).get("size") if unsent else slot
+    deciding = deciding_size(usage, round_idx)
     own = deciding is not None and not earlier_only and (overflow or kind == "context_overflow")
     lines = []
     if own:
@@ -611,12 +620,34 @@ def required_book_fact(usage, slot=None):
     return f"{named}; without it the input is ~{max(0, int(slot['tokens']) - book):,} against {usable:,} usable. {choices}"
 
 
+def required_book_cause(usage, round_idx):
+    """Only the deciding round's own admission can say the request was never sent.
+    A skipped alternative, an older round or a size refusal received from the provider cannot."""
+    deciding = deciding_size(usage, round_idx) or {}
+    unsent = (deciding.get("round") == round_idx and deciding.get("basis") == "known_window_prediction"
+              and bool(deciding.get("capacity")))
+    return "required_book_unsent" if unsent else "required_book"
+
+
+def required_book_row(record, cause):
+    """Project the saved cause using only host words, including after recovery."""
+    from ouroboros.host_notice import fields
+
+    said = ("The next request, with the development handbook this task requires, does not fit this model's window"
+            + ("; it was not sent" if cause == "required_book_unsent" else "")
+            + ". The transcript and any files written so far are saved. "
+            + "If Continue is available, it starts a new episode of the saved work with this same requirement, and may still not fit.")
+    return {"text": said, "record": record,
+            **fields("context_capacity", step="required_book", details=record.removeprefix("⚠️ "))}
+
+
 def refusal_route(unfit, route, record):
     """Stamp on a start's refusal (``context_fit.MinimumViewUnfit``, raised by the fit or the early bound) what its
     notices name of the route: the serving program (``agent_dispatch``'s guidance) and the window in effect with its
     source, basis and date (``window_projection``; ``realtime_setup.capacity_notice`` credits it). Returns ``unfit``."""
+    unfit.route_model = str(route.get("model") or "")
     unfit.server_program = ((route.get("_resolved_target") or {}).get("ollama_record") or {}).get("protocol")
-    unfit.window = window_projection(record)
+    unfit.window = window_projection(record, book_bound=unfit.book_bound)
     return unfit
 
 
@@ -626,7 +657,7 @@ WINDOW_SOURCES = {"user_setting": "set in Settings", "owner_ack": "owner confirm
                   "server_metadata": "the server's own window", "accepted": "an accepted request of that size"}
 
 
-def window_projection(record, *, under_way: bool = False):
+def window_projection(record, *, under_way: bool = False, book_bound=None):
     """Pure sourced projection shared by Main, Settings and terminal failures. ``under_way``: the reader is a Main
     work, whose requests after its start are read at ``admitted``; a single-shot caller sizes by ``usable`` alone.
     A refusal's number names its basis (``WindowLimit.basis``): a stated number, a local instance's exact count before
@@ -634,7 +665,7 @@ def window_projection(record, *, under_way: bool = False):
     stored before bases were kept says so."""
     from dataclasses import asdict
 
-    limit = record.limiting
+    limit = record.limiting if book_bound is None else book_bound[1]
     observed = limit.observed_at if limit else ""
     source = limit.source if limit else "unknown"
     labels = WINDOW_SOURCES
@@ -642,6 +673,12 @@ def window_projection(record, *, under_way: bool = False):
     dated = f"{label} {observed.replace('T', ' ')[:16]}".strip()
     if source == "refusal":
         dated += f" ({_REFUSAL_BASES.get(limit.basis, 'basis not recorded')})"
+    if book_bound is not None:
+        admitted, _, charged = book_bound
+        credit = f"window {limit.tokens:,} {limit.kind}: {dated}" if limit else "window unknown"
+        return dict(tokens=limit.tokens if limit else None, kind=limit.kind if limit else "unknown",
+                    source=source, observed_at=observed, basis=limit.basis if limit else "", admitted=admitted,
+                    reserve=charged, text=f"{credit}; available input {admitted:,}; reserve charged {charged:,}")
     if limit:
         text = f"window {limit.tokens:,} {limit.kind}: {dated}; usable input {record.usable:,}"
         if under_way and (record.admitted or 0) > record.usable:  # read more favourably than a start is sized

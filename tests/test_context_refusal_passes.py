@@ -389,15 +389,18 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
             assert step > 0 and a2[0]["raw"] < a3[0]["raw"] <= a2[0]["raw"] + step + grown + 500, (a1, a2, a3, step, grown)
         keyed("synthetic-a-3896")
     print({"limit": server.limit, "A1": a1, "A2": a2, "B1": b1})
+    # A numberless refusal's first retry folds every page to its telling and holds every telling and the whole Map,
+    # whether that is held or not (#4321); in M the next refusal takes the Map's parts and memory's rest (below).
+    assert a1[0]["leads"] == a1[1]["leads"] == 16 and a1[1]["story"] == 0 < a1[0]["story"], a1
+    assert a1[1]["books"] and not a1[1]["parts"], a1
+    assert a1[1]["raw"] < a1[0]["raw"], a1
     if scenario == "none":
         assert a1 and a2 and b1 and all(row["status"] == 400 for row in a1 + a2 + b1), (a1, a2, b1)
         assert a2[0]["raw"] >= min(row["raw"] for row in a1) - 2_000, (a1, a2)
     else:
         assert [row["status"] for row in a1] == ([400, 400, 200] if scenario == "maps" else [400, 200]), a1
-        # M: the books rung's Body Map at its parts is what A1's round finally sent; memory's pass was refused.
-        # That first numberless pass of the running view takes every telling (a1[1]["leads"] == 0) while the Map is
-        # still whole: base behaviour, razzant/ouroboros#4321, pinned neither away nor as desired here.
-        assert scenario != "maps" or (a1[2]["parts"] and not a1[1]["parts"] and a1[2]["story"] == a1[1]["story"]), a1
+        # M: the tellings were refused too, so the last pass took the Body Map to its parts and memory's rest with it.
+        assert scenario != "maps" or (a1[2]["parts"] and a1[2]["leads"] == 0 and a1[2]["raw"] < a1[1]["raw"]), a1
         # M: one accepted send. My human's Max at its tellings still stood above the refused Max a parts send
         # followed, so A2 starts Low, temporarily, for the window: the Map at its parts, every telling, A1's tools.
         assert [row["status"] for row in a2] == [200], (a1, a2)
@@ -429,6 +432,8 @@ def test_the_target_is_measured_on_this_conversation_or_stays_unknown():
     for accepted in (160_000, 260_000):
         inside = _fit(240_000, anchor=160_000, accepted=accepted, stated_total=300_000)
         assert lmc._refusal_target(_ctx(), inside) == (240_000 + 65_536 - 300_000 + 37_500, 37_500)
+        # That total is the host's inference, not the refusal's: no number of its own sized it (#4321's first floor).
+        assert lmc._refusal_window(_ctx(), inside, own=True)[0] is None and lmc._refusal_window(_ctx(), inside)[0] == 300_000
     assert lmc._refusal_target(_ctx(), _fit(240_000, anchor=160_000, accepted=160_000)) == (
         240_000 - 160_000 + 20_000, 20_000)  # outside any reservation: E - A and the eighth of A, as before
     # Outside the reservation band, an anchored refusal can still measure E - A. Only THAT recovery uses the
@@ -441,12 +446,13 @@ def test_the_target_is_measured_on_this_conversation_or_stays_unknown():
     stated = _ctx("This model's maximum context length is 400,000 tokens.")
     assert _target(stated, _fit(390_000, accepted=None, reply=20_000)) == 10_000 + 50_000
     # Anthropic and Gemini wordings state both numbers; the provider's own count beats the estimate,
-    # and a reply the refused request reserved, where stated, is the one the retry reserves again.
+    # a reply the refused request reserved, where stated, is the one the retry reserves again, and a limit named as the
+    # input's own leaves the reply out (#3334); one that leaves its kind open is measured as a total.
     for message, size, reply, limit in (
-            ("prompt is too long: 215000 tokens > 200000 maximum", 215_000, 8_192, 200_000),
+            ("prompt is too long: 215000 tokens > 200000 maximum", 215_000, 0, 200_000),
             ("input length and `max_tokens` exceed context limit: 190000 + 65536 > 200000", 190_000, 65_536, 200_000),
             ("The input token count (1050000) exceeds the maximum number of tokens allowed (1048576).",
-             1_050_000, 8_192, 1_048_576),
+             1_050_000, 0, 1_048_576),
             ("This model's maximum context length is 128000 tokens. However, your messages resulted in "
              "131000 tokens.", 131_000, 8_192, 128_000)):
         refusal = _ctx(message)
@@ -461,6 +467,20 @@ def test_the_target_is_measured_on_this_conversation_or_stays_unknown():
     # A stated limit beside a COLD estimate measures nothing (chars/4 under-counts code and Cyrillic): unknown;
     # with the provider's own count of the refused request it measures even the first refusal (review r2, 18.10).
     assert _target(stated, _fit(390_000, anchor=None, accepted=None, reply=20_000)) is None
+
+
+def test_lmstudio_states_a_window_even_when_the_excess_is_unknown():
+    from pathlib import Path
+    from ouroboros import size_refusal
+    from tests._size_refusal import _sdk_error
+
+    body = Path(__file__).parent / "fixtures/size_refusals/bodies/lmstudio-546.body.json"
+    refusal = _ctx()
+    size_refusal.stamp(refusal.accumulated_usage, _sdk_error(400, body.read_bytes()))
+    cold = _fit(40_000, anchor=None, accepted=None, reply=8_192)
+    assert lmc._refusal_window(refusal, cold, own=True)[0] == 32_768
+    assert _target(refusal, cold) is None
+    assert _target(refusal, _fit(40_000, anchor=30_000, accepted=None, reply=8_192)) == 40_000 + 8_192 - 32_768 + 4_096
 
 
 def test_a_cited_limit_declared_for_the_route_recognises_size_sizes_the_pass_and_teaches_nothing(tmp_path, monkeypatch):
@@ -618,6 +638,12 @@ def test_a_providers_requested_total_holds_the_reply_once():
     bare = _ctx("This endpoint's maximum context length is 400000 tokens. However, you requested about 410000 tokens")
     assert _target(bare, _fit(300_000, anchor=None, accepted=None, reply=20_000)) == 10_000 + 50_000
     assert _refused_size(bare) == 390_000
+    # A total the number still holds (#3334: its kind left open) measures no excess, only the eighth; the floor is then
+    # asked that eighth at the refused request's own line, its facts row inside it (#4207, review r1's 250k + 8k).
+    held = _ctx("This model's maximum context length is 272000 tokens. However, you requested 258000 tokens "
+                "(250000 in the messages, 8000 in the completion).")
+    assert lmc._refusal_target(held, _fit(1, anchor=None, accepted=None, reply=8_000)) == (34_000, 34_000)
+    assert _refused_size(held) == 250_000
 
 
 def test_a_bare_requested_total_is_split_by_the_reply_its_own_request_sent():
@@ -798,42 +824,41 @@ def test_bodies_pay_the_excess_and_the_measured_floor_owns_the_books_decision(mo
     Unsized recovery and the second pass keep the ordinary ladder."""
     import ouroboros.loop as loop
 
-    calls, sizes = [], []
-    monkeypatch.setattr(lmc, "_coarsen_memory_view", lambda _ctx, _fit, *, saving=None, slack=0, telling_floor=False: (
-        calls.append(("floor", saving, slack, telling_floor)) or True))
+    calls = []
+    monkeypatch.setattr(lmc, "_coarsen_memory_view", lambda _ctx, _fit, *, saving=None, slack=0, telling_floor=False,
+                        measured=False: calls.append(("floor", saving, slack, telling_floor, measured)) or True)
     monkeypatch.setattr(lmc, "_reproject_actual_overflow_low",
                         lambda ctx, **_kw: calls.append(("books",)) or setattr(ctx, "active_context_mode", "low"))
-    monkeypatch.setattr(loop, "_measure_round_main_fit", lambda _ctx, **_kw: _fit(sizes.pop(0)))
+    monkeypatch.setattr(loop, "_measure_round_main_fit", lambda _ctx, **_kw: _fit(800_000))
     monkeypatch.setattr(lmc, "_run_emergency_address_pass", lambda _ctx, _fit, *, rung, goal_tokens=None: (
         calls.append((rung, goal_tokens)) or SimpleNamespace(status="applied", reclaimed_tokens=goal_tokens or 0)))
     first, second = lmc.REFUSAL_PASSES
     assert first == ("host_copies", "bodies", "floor") and second == ("books", "unseen_bodies")
     stated = _ctx("This model's maximum context length is 400,000 tokens.")  # slack 50,000
-    sizes[:] = [830_000]  # after memory narrowed
+    stated.messages = []
+    monkeypatch.setattr(lmc, "_measure_trial_candidate", lambda ctx, *_a, **_kw:
+                        _fit(850_000 if ctx.active_context_mode == "low" else 830_000))
     assert lmc._apply_refusal_pass(stated, first, _fit(900_000, accepted=None), 70_000, 50_000) is True
-    assert calls == [("host_copies", None), ("bodies", 20_000), ("floor", 0, 50_000, True)]
+    # A measured target also bounds the retry with its facts row at its own line, a window known or not (#4207).
+    assert calls == [("host_copies", None), ("bodies", 20_000), ("floor", 0, 50_000, True, True)]
     assert stated.active_context_mode == "max"  # the ordinary ladder didn't decide to replace its books
     calls.clear()
-    sizes[:] = [880_000, 830_000]  # before and after the books step
     assert lmc._apply_refusal_pass(stated, second, _fit(900_000, accepted=None), 70_000, 50_000) is True
     assert calls == [("books",), ("unseen_bodies", 20_000)]  # books first, then only what they left
     assert stated.active_context_mode == "low"
     unsized = _fit(900_000, accepted=None)  # no window reading anywhere: no slack, the whole target is excess
     calls.clear()
-    sizes[:] = [800_000]
     assert lmc._apply_refusal_pass(_ctx(), first, unsized, None) is True
     # Unknown: memory's detail pays all it can, a whole-or-outline section nothing without a measured excess.
-    assert calls == [("host_copies", None), ("bodies", None), ("floor", 0, lmc.WHOLE_CATEGORY, False)]
+    assert calls == [("host_copies", None), ("bodies", None), ("floor", 0, lmc.WHOLE_CATEGORY, False, False)]
     calls.clear()
-    sizes[:] = [800_000, 790_000, 780_000]  # the books step's before and after, then memory's rest
     assert lmc._apply_refusal_pass(_ctx(), second, unsized, None) is True
     # After a further refusal memory's rest may take everything, whole-or-outline sections included.
-    assert calls == [("books",), ("unseen_bodies", None), ("floor", lmc.WHOLE_CATEGORY, 0, False)]
+    assert calls == [("books",), ("unseen_bodies", None), ("floor", lmc.WHOLE_CATEGORY, 0, False, False)]
     calls.clear()
-    sizes[:] = [800_000]
     known = SimpleNamespace(measurement=SimpleNamespace(**{**vars(unsized.measurement), "capacity_deficit_tokens": 18_887}))
     assert lmc._apply_refusal_pass(_ctx(), first, known, None) is True
-    assert calls[-1] == ("floor", 18_887, 0, False)  # a capacity estimate alone doesn't change unsized refusal order
+    assert calls[-1] == ("floor", 18_887, 0, False, False)  # a capacity estimate alone doesn't change unsized refusal order
 
 
 @pytest.mark.parametrize("acting_refused", [False, True])
@@ -863,30 +888,53 @@ def test_a_local_pre_send_refusal_uses_the_reply_its_exact_request_reserved():
     assert _target(_ctx(), _fit(100_000, anchor=None, accepted=None, reply=14_688), local) == 2_120 + -(-131_072 // 8)
 
 
-def test_books_pay_remaining_room_before_any_unseen_body(monkeypatch):
-    """The owner's 22 October priority: memory and host books yield before chosen bodies; since 06.11 books
-    wait for the second pass, after a further refusal."""
-    import ouroboros.loop as loop
+@pytest.mark.parametrize("target,unseen,memory,expected", [
+    (160, 0, 0, []),
+    (200, 40, 0, [("unseen_bodies", 40)]),
+    (200, 0, 50, [("unseen_bodies", 40), ("memory", 40)]),
+    (200, 0, 5, [("unseen_bodies", 40), ("memory", 40), ("chosen_bodies", 45)]),
+])
+def test_books_pay_remaining_room_before_any_unseen_body(monkeypatch, target, unseen, memory, expected):
+    """The Map saves 200 before the next facts cost 40. After memory narrows, its own facts cost 50."""
+    from ouroboros import loop
 
-    calls, sizes, unseen = [], [], {}
-    monkeypatch.setattr(lmc, "_reproject_actual_overflow_low",
-                        lambda ctx, **_kw: calls.append(("books",)) or setattr(ctx, "active_context_mode", "low"))
-    monkeypatch.setattr(loop, "_measure_round_main_fit", lambda _ctx, **_kw: _fit(sizes.pop(0)))
-    monkeypatch.setattr(lmc, "_run_emergency_address_pass", lambda _ctx, _fit, *, rung, goal_tokens=None: (
-        calls.append((rung, goal_tokens)) or SimpleNamespace(status=unseen.get("status", "no_eligible"),
-                                                             reclaimed_tokens=unseen.get("shed", 0))))
-    stated = _ctx("This model's maximum context length is 400,000 tokens.")  # slack 50,000
-    second = lmc.REFUSAL_PASSES[1]
-    sizes[:] = [880_000, 810_000]  # before and after the books step
-    assert lmc._apply_refusal_pass(stated, second, _fit(900_000, accepted=None), 70_000) is True
-    assert calls == [("books",)]  # the books paid the whole goal: unseen bodies stay
-    assert stated.active_context_mode == "low"
-    calls.clear()
-    paid = _ctx("This model's maximum context length is 400,000 tokens.")
-    unseen.update(status="applied", shed=50_000)
-    sizes[:] = [880_000, 860_000]
-    assert lmc._apply_refusal_pass(paid, second, _fit(900_000, accepted=None), 70_000) is True
-    assert calls == [("books",), ("unseen_bodies", 50_000)]  # then only what the books left
+    ctx, calls = _ctx(), []
+    ctx.tools = SimpleNamespace(_ctx=SimpleNamespace())
+    ctx.messages = [{"role": "user", "content": "X" * 1_000}]
+
+    def measure(current, **_kw):
+        return _fit(sum(len(row["content"]) for row in current.messages))
+
+    def books(current, **_kw):
+        current.active_context_mode = "low"
+        current.messages[0]["content"] = "M" * 800
+
+    def refresh(trial):
+        cost = 50 if trial.messages[0]["content"].startswith("R") else 40
+        trial.messages.append({"role": "user", "content": "F" * cost})
+
+    def coarsen(current, fit, *, saving, slack, **_kw):
+        assert fit.measurement.estimated_input_tokens == 800
+        calls.append(("memory", saving + slack))
+        current.messages[0]["content"] = "R" * (800 - memory)
+        return True
+
+    def address(current, fit, *, rung, goal_tokens):
+        calls.append((rung, goal_tokens))
+        assert current.refusal_policy["facts_priced"]
+        assert fit.measurement.estimated_input_tokens == measure(current).measurement.estimated_input_tokens
+        if rung == "unseen_bodies" and unseen:
+            current.messages[0]["content"] = "U" * (800 - unseen)
+            return SimpleNamespace(status="applied", reclaimed_tokens=unseen)
+        return SimpleNamespace(status="no_eligible")
+
+    monkeypatch.setattr(loop, "_measure_round_main_fit", measure)
+    monkeypatch.setattr(lmc, "_reproject_actual_overflow_low", books)
+    monkeypatch.setattr("ouroboros.loop_messages.append_context_facts", refresh)
+    monkeypatch.setattr(lmc, "_coarsen_memory_view", coarsen)
+    monkeypatch.setattr(lmc, "_run_emergency_address_pass", address)
+    assert lmc._apply_refusal_pass(ctx, lmc.REFUSAL_PASSES[1], measure(ctx), target, 0, refused=True)
+    assert calls == expected and ctx.active_context_mode == "low" and len(ctx.messages) == 1
 
 
 @pytest.mark.parametrize("useful", [False, True], ids=["map-saves-nothing", "map-steps-to-parts"])
@@ -919,6 +967,8 @@ def test_a_measured_second_pass_cannot_hide_an_unhelpful_book_switch(tmp_path, m
 
     monkeypatch.setattr(loop, "_measure_round_main_fit", measure)
     monkeypatch.setattr(loop, "_emit_checkpoint_event", lambda *_a, **_kw: None)
+    monkeypatch.setattr("ouroboros.loop_messages.append_context_facts",
+                        lambda trial: trial.messages.append({"role": "user", "content": "Current facts"}))
     unseen = []
     def shed_unseen(current, _fit, *, rung, goal_tokens=None):
         unseen.append((rung, current.active_context_mode, goal_tokens))

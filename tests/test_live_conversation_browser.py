@@ -769,9 +769,10 @@ def test_settings_device_change_reaches_live_call_without_stealing_its_capture(s
 
 
 
-def seed_refused_call(root):
-    """A room after a call its context could not fit (path 1, memory not measured), stored as the host stores it: the
-    call's opening row and the one System line the refusal leaves, its notice built by the real producer."""
+def seed_refused_call(root, *, spoken=False):
+    """A room after a call its context could not fit, stored as the host stores it: the call's opening row and the one
+    System line the refusal leaves, its notice built by the real producer. A call that never spoke is path 1 (memory
+    not measured); a ``spoken`` one is path 2, its open session's next connection, measured whole."""
     from ouroboros import dialogue_store
     from ouroboros.chat_chain import row_address
     from ouroboros.realtime_setup import capacity_notice
@@ -779,14 +780,19 @@ def seed_refused_call(root):
 
     call, task = "c" * 32, "t-refused"
     said = capacity_notice("Grok · xAI", {"basis": "estimator", "source": "the engine's catalogue",
-                                          "observed": "2026-11-26"}, stage="task_preparation", need=93_857,
-                           measured=False, reserve=12_000, window=80_000, model="grok-voice-3.0",
-                           parts=(("marks", 37_935), ("constitution", 12_061), ("identity", 11_622)))
+                                          "observed": "2026-11-26"}, stage="session_renewal" if spoken else "task_preparation", need=93_857,
+                           measured=spoken, reserve=12_000, window=80_000, model="grok-voice-3.0",
+                           parts=() if spoken else (("marks", 37_935), ("constitution", 12_061), ("identity", 11_622)))
     _root, opening = _chat_record("in", 1, 0, "The owner opened this call. Engine: Grok · xAI, grok-voice-3.0; no screen vision.",
                                   ts="2026-11-26T09:00:00+00:00", client_message_id=f"call:{call}:open", task_id=task,
                                   drive_root=root, message_meta={"role": "system", "system_type": "call_open",
                                                                  "host_fact": {"kind": "call_open", "call_id": call}})
     dialogue_store.append(root, "chat", opening)
+    if spoken:
+        _root, word = _chat_record("in", 1, 0, "A synthetic owner word spoken on the call.",
+                                   ts="2026-11-26T09:00:02+00:00", client_message_id=f"call:{call}:item1", task_id=task,
+                                   drive_root=root, message_meta={"role": "user"})
+        dialogue_store.append(root, "chat", word)
     _root, refusal = _chat_record("out", 1, 0, said["text"], ts="2026-11-26T09:00:05+00:00", task_id=task,
                                   drive_root=root, message_meta={"role": "system", "system_type": "", **said,
                                                                  "reply_to": {"address": row_address(opening)}})
@@ -794,8 +800,46 @@ def seed_refused_call(root):
     return said
 
 
+@pytest.mark.parametrize("code,reason,words", [
+    pytest.param(1000, "call_closed", "The call ended; the room has the details", id="known-close"),
+    pytest.param(1006, "", "The call ended unexpectedly", id="unexpected-loss"),
+])
+def test_call_close_offers_retry_only_for_connection_loss(
+    subscription_ui, monkeypatch, record_property, code, reason, words,
+):
+    from playwright.sync_api import expect
+
+    page, posts = open_call_ui(subscription_ui, monkeypatch, width=390, scheme="light")
+    record_property("browser_engine", page.context.browser.browser_type.name)
+    start_call(page)
+    # Deliver the close on the fixture socket before any final state message.
+    page.evaluate("""init => {
+        const socket = window.__callFixture.sockets[0];
+        socket.close();
+        socket.onclose(new CloseEvent('close', init));
+    }""", {"code": code, "reason": reason, "wasClean": code == 1000})
+    sheet = page.locator("#page-chat .call-capsule")
+    state = sheet.locator(".call-state")
+    expect(state).to_be_visible()
+    expect(state).to_have_text(words)
+    expect(sheet.get_by_role("button", name="Close", exact=True)).to_be_visible()
+    assert len(posts) == 1
+    retry = sheet.get_by_role("button", name="Try again", exact=True)
+    if reason == "call_closed":
+        expect(retry).to_have_count(0)
+        browser.capture(page, "call-known-close")
+    else:
+        expect(retry).to_be_visible()
+        browser.capture(page, "call-unexpected-loss")
+        retry.click()
+        expect(state).to_have_text("Listening")
+        assert len(posts) == 2
+
+
 @pytest.mark.parametrize("width", [282, 581, 1280])
-def test_a_call_that_could_not_start_shows_one_line_whose_details_open(subscription_ui, monkeypatch, tmp_path, width):
+def test_a_call_that_could_not_start_shows_one_line_whose_details_open(
+    subscription_ui, monkeypatch, tmp_path, width, record_property,
+):
     """The room after a refused call reads as one System line, the folded call card, and the refusal's Details (stage,
     window, reserve, parts) open from that card: its own row, which carries them, is folded out of sight. The card's
     head is the refusal's phrase alone, in the body's weight (owner 27.10: one short system line with the reason);
@@ -809,6 +853,7 @@ def test_a_call_that_could_not_start_shows_one_line_whose_details_open(subscript
     (root / "state").mkdir(parents=True)
     said = seed_refused_call(root)
     page, _ = open_call_ui(subscription_ui, monkeypatch, width=width, scheme="light", engine="grok")
+    record_property("browser_engine", page.context.browser.browser_type.name)
     # The history endpoint answers for the data profile this document proves, as the host does.
     serve_chat_history(page, root, page.evaluate(
         "document.querySelector('meta[name=\"ouroboros-chat-preview-scope\"]')?.content || ''"))
@@ -844,4 +889,74 @@ def test_a_call_that_could_not_start_shows_one_line_whose_details_open(subscript
     }""")
     assert not hidden, hidden
     browser.capture(page, f"refused-call-details-{width}")
+    assert not subscription_ui["errors"].unexpected(), subscription_ui["errors"].report()
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_a_call_that_spoke_then_ended_opens_its_notice_details(
+    subscription_ui, monkeypatch, tmp_path, width, record_property,
+):
+    """A call that spoke one line and then ended for lack of room folds to an ended card. Opened, it reads the spoken
+    line and how the call ended: the closing notice's one line (its phrase, then its step) with that notice's own
+    Details (stage, window, reserve, model) under it, closed until the reader opens them. A rescan of the room keeps
+    them open and single; a reload reads the same card again, folded."""
+    from playwright.sync_api import expect
+    from ouroboros.host_notice import STEPS
+    from tests._room_browser_shared import serve_chat_history
+
+    root = tmp_path / "data"
+    (root / "state").mkdir(parents=True)
+    said = seed_refused_call(root, spoken=True)
+    page, _ = open_call_ui(subscription_ui, monkeypatch, width=width, scheme="light", engine="grok")
+    record_property("browser_engine", page.context.browser.browser_type.name)
+    # The history endpoint answers for the data profile this document proves, as the host does, on every load.
+    serve_chat_history(page, root, page.evaluate(
+        "document.querySelector('meta[name=\"ouroboros-chat-preview-scope\"]')?.content || ''"))
+    page.reload()
+    card = page.locator("#page-chat .call-card")
+    expect(card).to_have_count(1)
+    expect(card).to_have_attribute("data-call-card", "ended")
+    expect(card).to_have_attribute("data-call-open", "0")
+    notice = card.locator(".call-line.notice")
+    expect(notice).to_be_hidden()  # folded, the card is its head alone
+    card.locator(".call-card-head").click()
+    expect(card).to_have_attribute("data-call-open", "1")
+    expect(card.locator(".call-line.owner")).to_have_count(1)
+    spoken_line = card.locator(".call-line.owner .call-line-text")
+    expect(spoken_line).to_be_visible()
+    expect(spoken_line).to_have_text("A synthetic owner word spoken on the call.")
+    expect(notice).to_have_count(1)
+    expect(notice.locator(".call-line-text")).to_have_text(f"{said['text']} {STEPS['open_calls']}")
+    expect(card.locator("details.ui-disclosure")).to_have_count(1)  # the notice's own, never also under the head
+    details = notice.locator("details.ui-disclosure")
+    shown = details.locator("pre")
+    expect(shown).to_be_hidden()
+    details.locator("summary").click()
+    expect(shown).to_be_visible()
+    for fact in ("next connection", "80,000", "12,000", "grok-voice-3.0"):
+        expect(shown).to_contain_text(fact)
+    summary = details.locator("summary")
+    summary.focus()
+    expect(summary).to_be_focused()
+    browser.capture(page, f"ended-call-details-{width}")
+    # A rescan, as any row arriving in the room starts: the room's last row is put back where it stands, and the card
+    # folds its rows again into new lines. The reader's open Details stay open, once, under the new notice line.
+    page.evaluate("""() => {
+        document.querySelector('#page-chat .call-card .call-line.notice').dataset.scanned = 'before';
+        const feed = document.querySelector('#chat-messages');
+        feed.append(feed.lastElementChild);
+    }""")
+    expect(card.locator(".call-line.notice[data-scanned]")).to_have_count(0)
+    expect(notice).to_have_count(1)
+    expect(card.locator("details.ui-disclosure")).to_have_count(1)
+    expect(details).to_have_attribute("open", "")
+    expect(summary).to_be_focused()
+    expect(shown).to_be_visible()
+    page.reload()
+    card = page.locator("#page-chat .call-card")
+    expect(card).to_have_attribute("data-call-open", "0")
+    card.locator(".call-card-head").click()
+    expect(card.locator(".call-line.notice")).to_have_count(1)
+    expect(card.locator("details.ui-disclosure")).to_have_count(1)
+    expect(card.locator("details.ui-disclosure pre")).to_be_hidden()
     assert not subscription_ui["errors"].unexpected(), subscription_ui["errors"].report()

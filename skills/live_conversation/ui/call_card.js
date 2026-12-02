@@ -103,7 +103,7 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         // A card that is one notice line keeps that notice's Details (its folded row carries them) under the line.
         const details = element('div', 'call-card-details');
         node.append(head, details, lines);
-        const card = { id, task: '', call: '', node, head, title, facts, step, engineLine, lines, details, detailsOf: null,
+        const card = { id, task: '', call: '', node, head, title, facts, step, engineLine, lines, details, copies: new Map(),
             open: null, count: 0, span: 0, engine: '', silent: '', silentStep: '', hasNotice: false };
         head.addEventListener?.('click', () => {
             if (card.silent) return;  // one notice line has nothing to open
@@ -214,6 +214,8 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
     }
 
     function fold(card, members) {
+        const focused = doc.activeElement;
+        const summary = focused?.matches?.('.ui-disclosure summary') && card.node.contains(focused) ? focused : null;
         if (members[0].node.previousElementSibling !== card.node) feed.insertBefore(card.node, members[0].node);
         const spoken = [];
         let first = NaN;
@@ -251,15 +253,25 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         const phrase = card.silent ? String(noticeRows[0].dataset?.noticePhrase || '') : '';
         card.silentStep = phrase && card.silent.startsWith(phrase) ? card.silent.slice(phrase.length).trim() : '';
         if (card.silentStep) card.silent = phrase;
-        // Copied once per source row, so a rescan keeps the reader's open Details open.
-        const source = card.silent ? noticeRows[0].querySelector?.('.ui-disclosure') || null : null;
-        if (source !== card.detailsOf) {
-            card.detailsOf = source;
-            card.details.replaceChildren(...(source?.cloneNode ? [source.cloneNode(true)] : []));
-        }
+        // A notice's Details (its folded row carries them) are copied once per source row and kept, so a rescan keeps
+        // the reader's open Details open: under the head while the card is that one line, else under the notice's own
+        // line, where the opened card says how the call ended.
+        const copies = new Map();
+        noticeRows.forEach((row, index) => {
+            const source = row.querySelector?.('.ui-disclosure');
+            if (!source?.cloneNode) return;
+            const copy = card.copies.get(source) || source.cloneNode(true);
+            copies.set(source, copy);
+            if (!card.silent) notices[index].append(copy);
+        });
+        card.copies = copies;
+        const own = card.silent ? [...copies.values()] : [];
+        const held = card.details.children || [];
+        if (own.length !== held.length || own.some((node, i) => node !== held[i])) card.details.replaceChildren(...own);
         card.span = Number.isFinite(first) && Number.isFinite(last) ? last - first : 0;
         if (Number.isFinite(first)) card.node.dataset.ts = String(first);
         paint(card);
+        if (summary && doc.activeElement === doc.body && card.node.contains(summary)) summary.focus({ preventScroll: true });
     }
 
     function dropCaption(id) {

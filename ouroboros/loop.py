@@ -254,6 +254,13 @@ def _provider_unavailable_result(
                 text = notice  # a refusal round's host words, composed before a forced call that itself failed: now its facts too
                 if (published := _publish_model_forced_candidate(ctx, trace, text, str(usage["reason_code"]))) is not None:
                     trace.get("forced_finalization", {}).update(candidate_sha256=published.content_sha256, candidate_revision=published.revision)
+            if usage.get("reason_code") == "context_capacity" and (
+                    usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_SALVAGE or
+                    (usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE and text == notice)):
+                from ouroboros.context_view_facts import required_book_cause, required_book_row
+
+                usage["terminal_provider_cause"] = cause = required_book_cause(usage, ctx.round_idx)
+                usage["host_notice_row"] = required_book_row(notice, cause)
         usage.pop(ROUND_REFUSALS_KEY, None)  # the round ended: its record of content refusals goes with it
         return text, usage, trace
 

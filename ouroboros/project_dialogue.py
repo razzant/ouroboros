@@ -736,7 +736,7 @@ TASK_CAUSE_PHRASES = {
     "finalization_grace": "The task hit a time limit and had to wrap up before it could finish cleanly",
     "deadline_local": "The task reached its deadline before it could finish cleanly",
     "context_overflow": "The task outgrew its context before it could finish cleanly",
-    "context_capacity": "This model's window is too small for this work",
+    "context_capacity": "The next request did not fit this model's context window; the work saved so far is kept",
     "required_reference_unavailable": "The handbook this task requires could not be read",
     "output_recovery_exhausted": "Incomplete model replies exhausted recovery; saved work remains available",
     "children_unabsorbed": "Some sub-task results were never folded in, so the task had to wrap up",
@@ -1277,7 +1277,7 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
         from ouroboros.working_checkpoint import delivered_answer_cause
         key = configured_actor_cause_key(_plan_review_key(result, event, reason) if reason == "plan_review_advisory"
                                          else delivered_answer_cause({**event, **result}, reason) or reason, execution)
-        incident = provider_incident_line(result) if phase == "error" and reason == "provider_unavailable" else ""
+        incident = provider_incident_line(result) if phase == "error" and reason in {"provider_unavailable", "context_capacity"} else ""
         clause = (" ".join(strip_markdown(str(detail)).split()) if detail
                   else incident or _cause_phrase(key, undescribed))
         first_attempt = _cause_phrase(first_attempt_clause_key(reason, execution), undescribed)

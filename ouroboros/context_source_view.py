@@ -529,7 +529,9 @@ def emergency_address_view(
     replacements: Dict[int, tuple] = {}
     selected: List[_AtomicUnit] = []
     source_refs: List[Dict[str, Any]] = []
-    rebuilt, capsule_refs, reclaimed = messages, [], 0
+    # The gate starts at the unchanged view priced as a candidate: a row every candidate adds (its fresh facts) is
+    # paid once by the units together, never refused unit by unit (#4207); the receipt still counts from before_tokens.
+    rebuilt, capsule_refs, reclaimed = messages, [], min(0, before_tokens - measure(list(messages)))
     for unit in eligible:
         if groups and groups[-1] and groups[-1][-1].end + 1 == unit.start:
             groups[-1].append(unit)
@@ -563,11 +565,11 @@ def emergency_address_view(
         source_refs.append(member_refs[-1])
         if reclaimed >= request.reclaim_goal_tokens:
             break
-    selection = replace(selection, units=tuple(selected),
-                        predicted_reclaim_tokens=sum(u.predicted_reclaim_tokens for u in selected))
-    if reclaimed <= 0:
+    if reclaimed <= 0:  # no measurable shrink: the receipt names no unit, as none left the view
         return messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha, selection=selection,
                                   checkpoint_ref=checkpoint_ref)
+    selection = replace(selection, units=tuple(selected),
+                        predicted_reclaim_tokens=sum(u.predicted_reclaim_tokens for u in selected))
     return rebuilt, compaction._receipt(
         "applied", before_sha=before_sha, after_sha=compaction.context_reclaim_transcript_sha256(rebuilt),
         selection=selection, reclaimed_tokens=reclaimed, goal_reached=reclaimed >= int(request.reclaim_goal_tokens),
