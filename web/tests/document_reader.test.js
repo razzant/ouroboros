@@ -16,6 +16,7 @@ import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { syncQuestionMaterials } from '../modules/result_files.js';
 import { SHELL_ICONS } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
+import { sharedClose, wayOut } from './helpers/way_out.js';
 
 const encoder = new TextEncoder();
 const URL_SOURCE = { url: '/api/tasks/task-1/artifacts/report.md' };
@@ -641,8 +642,7 @@ test("owner uploads read beside the delivered reader, other files keep the dialo
         card(report.wrapper, 'report.pdf').click();
         assert.equal(title(), 'report.pdf');
         // Its head is the file's name and the way out, the shared × alone and named (#4373 item 7); its actions follow.
-        assert.deepEqual(glyphOf(dialog().querySelector('[data-file-action="close"]')),
-            { words: '', name: 'Close', tip: 'Close', glyph: glyphPath(SHELL_ICONS.close), round: true });
+        assert.deepEqual(wayOut(dialog().querySelector('[data-file-action="close"]')), sharedClose('Close'));
         assert.deepEqual(dialog().querySelector('.chat-file-dialog-actions').children.map((button) => button.dataset.fileAction),
             ['open', 'download']);
         const part = (node) => ['chat-file-dialog-title', 'chat-file-dialog-actions', 'chat-file-dialog-close'].find((name) => node.classList.contains(name));
@@ -798,8 +798,7 @@ test("the reader's head: the view is the shared strip, the way out and the zoom 
         assert.equal(fx.view().source, '# Notes');
         strip.querySelector('[data-reader-view="formatted"]').click();
         assert.deepEqual(views(), [['formatted', true, true, 'true'], ['source', true, false, 'false']], 'and back, on every paint');
-        assert.deepEqual(glyphOf(fx.dialog().querySelector('[data-reader-action="close"]')),
-            { words: '', name: 'Close document', tip: 'Close document', glyph: glyphPath(SHELL_ICONS.close), round: true });
+        assert.deepEqual(wayOut(fx.dialog().querySelector('[data-reader-action="close"]')), sharedClose('Close document'));
         fx.dialog().querySelector('[data-reader-action="close"]').click();
 
         const tile = fx.item('chart.png');
