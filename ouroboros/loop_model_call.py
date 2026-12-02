@@ -522,7 +522,8 @@ def _rebind_context_fit_plan(
     fit_rows = [*messages, *note] if note else messages
     ratio, carried = anchor.density if anchor is not None else _route_calibration_ratio(
         None,  # canonical evidence root (one observation store)
-        str(getattr(evidence, "route_fp", "") or ""), density_model(route.get("provider"), route.get("model") or model),
+        str(getattr(evidence, "route_fp", "") or ""),
+        density_model(route.get("provider"), route.get("model") or model, plan.view_kind),
         min(estimate_context_prompt_tokens(plan.reproject_transcript(fit_rows, mode), schemas, **shape), window.usable or math.inf),
         view_kind=plan.view_kind), None  # compared at the size that can be sent
     if anchor is not None and route_window_kwargs(evidence)["window_basis"] != "estimator":  # that stays raw, as in a round

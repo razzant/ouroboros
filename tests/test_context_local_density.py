@@ -909,6 +909,29 @@ def test_a_cold_own_wake_counts_no_sample_and_sends_its_whole_input_as_the_devel
     assert (plan.projection("nano").calibration_ratio == 1.0) == wake
 
 
+@pytest.mark.parametrize("wake", [True, False], ids=["own-wake", "ordinary"])
+def test_a_cold_own_wake_under_a_configured_claude_name_prices_its_start_as_the_development_branch_does(
+        routes, monkeypatch, tmp_path, wake):
+    """Owner 02.12 (r21, Astra r20): a local route carries the configured model's name (Main set to a Claude model,
+    local Main on, an empty Consciousness slot following it). With nothing measured, the development branch prices an
+    own wake by that name's family estimate (4 / 2.7), so the whole input does not fit, and the exact input pointer
+    goes out with a 20 000 reply; r20 priced it at the lane's 1.0, planned the whole input and sent nothing (two
+    attempts over the usable input). The start, the round and a rebind resolve an own wake's density under the
+    configured name, its route's measurements first; an ordinary start keeps the lane's bucket and its cold count."""
+    local = ce.route_fingerprint(provider="local", base_url="", model="anthropic/claude-opus-5.5")
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=220, work=12_000, shape=_own_wake() if wake else None)
+    _instance(monkeypatch, _exact(_uniform([], 1.45), window=80_000), window=80_000)
+    plan = _start(env, core, task, local, model="anthropic/claude-opus-5.5")()
+    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1 and message["content"] == "Reply."
+    if wake:  # the readable pointer with the reply #4662's round leaves it, as on the development branch
+        assert "[Exact task input source]" in _flat(sent[0]["messages"]) and sent[0]["max_tokens"] == 20_000
+    [sample] = _start_witnesses(tmp_path) or [None]
+    density = sample and sample["prompt_tokens"] / (sample["prompt_chars"] / 4)
+    assert (sample is None) == wake  # an ordinary start's cold count prices it; a wake's start takes none
+    assert plan.projection("nano").calibration_ratio == pytest.approx(4 / 2.7 if wake else density)
+
+
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 

@@ -121,9 +121,12 @@ def messages_carry_native_images(messages: Any) -> bool:
 LOCAL_DENSITY_MODEL = "local-model"
 
 
-def density_model(provider: Any, model: Any) -> str:
-    """The witness bucket a route's density is recorded and resolved in: the local lane's own, else the model's."""
-    return LOCAL_DENSITY_MODEL if str(provider or "") == "local" else str(model or "")
+def density_model(provider: Any, model: Any, view_kind: Any = "") -> str:
+    """The witness bucket a route's density is recorded and resolved in: the local lane's own, else the model's. An
+    own wake resolves under the configured model's name, as the development branch does: its route's measurements
+    under any name, else that model's family estimate (owner 02.12; Astra r20: a cold local wake under a Claude
+    name priced its start at 1.0 and sent nothing where 4 / 2.7 sends the pointer); it still records in the lane's."""
+    return LOCAL_DENSITY_MODEL if str(provider or "") == "local" and view_kind != "own_wake" else str(model or "")
 
 
 def local_twin_fps(model: Any) -> frozenset:
@@ -168,13 +171,11 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     limit of zero or less leaves no queue to wait in. The sample it renders and counts is advice beside the build,
     whose walk renders the same story and room again by design: its work stands in the build's receipt as
     calibration (``context_timing.calibration``), never read there as work done again (``context_health``). An own
-    wake asks nothing: it plans on the density its route has accumulated (owner 02.12; Astra r19: a sample's
-    density priced the wake's whole request of another make-up, and its pointer went out where the input fit)."""
+    wake asks nothing: it plans on the density its route has accumulated, else its model's estimate (``density_model``;
+    owner 02.12; Astra r19: a sample's density priced the wake's whole request of another make-up)."""
     route, forms, usable = local or ({}, None, None)
-    if str((route or {}).get("provider") or "") != "local":
-        return model
-    if view_kind == "own_wake":
-        return LOCAL_DENSITY_MODEL
+    if str((route or {}).get("provider") or "") != "local" or view_kind == "own_wake":
+        return density_model((route or {}).get("provider"), model, view_kind)
     try:
         with calibration():
             _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)
@@ -576,7 +577,7 @@ def measure_main_fit(
                       (float(refused_density), "refused_input") if refused_density else
                      (float(anchor.density), "fresh_route_usage") if anchor is not None else
                       resolve_main_token_density(canonical_evidence_root(), plan.route_fp,
-                                                 density_model(plan.provider, plan.model),
+                                                 density_model(plan.provider, plan.model, plan.view_kind),
                                                  estimate_tokens=raw_input, view_kind=plan.view_kind))
     # The anchor carries its accepted U: a send's image preparation stays counted, never priced twice.
     estimated_input = anchor.measure(raw_input) if anchored else int(math.ceil(raw_input * density))

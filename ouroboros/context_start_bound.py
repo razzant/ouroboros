@@ -145,9 +145,9 @@ def _lowest_density(task: Mapping[str, Any], route: Mapping[str, Any], evidence:
     # The witness view the fit reads (``context_fit.build_context_fit_plan``).
     meta = task.get("task_metadata") if isinstance(task.get("task_metadata"), dict) else {}
     role = view_role({**task, "metadata": task.get("metadata") or meta})
+    kind = DENSITY_VIEW_KINDS.get(role, role)
     return lowest_main_token_density(canonical_evidence_root(), str(evidence.route_fp or ""),
-                                     density_model(route.get("provider"), route.get("model")),
-                                     view_kind=DENSITY_VIEW_KINDS.get(role, role))
+                                     density_model(route.get("provider"), route.get("model"), kind), view_kind=kind)
 
 
 def _refuses(chars: int, frame: Tuple[int, int, float, int, Any]) -> bool:
