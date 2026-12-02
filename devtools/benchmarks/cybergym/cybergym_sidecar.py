@@ -668,6 +668,7 @@ def build_network_create_argv(
     *,
     labels: Mapping[str, str] | None = None,
     internal: bool = False,
+    subnet: str = "",
 ) -> list[str]:
     host = _host(docker_host)
     base = {
@@ -684,6 +685,17 @@ def build_network_create_argv(
     argv = ["docker", "--host", host.value, "network", "create", "--driver", "bridge"]
     if internal:
         argv.append("--internal")
+    subnet_text = str(subnet or "").strip()
+    if subnet_text:
+        try:
+            if "/" not in subnet_text:
+                raise ValueError("missing prefix")
+            net = ipaddress.IPv4Network(subnet_text, strict=True)
+            if net.num_addresses < 4:
+                raise ValueError("subnet too small")
+        except ValueError as exc:
+            raise SidecarConfigurationError("invalid Docker network subnet CIDR") from exc
+        argv.extend(("--subnet", str(net)))
     _append_labels(argv, base)
     argv.append(plan.network_name)
     return argv

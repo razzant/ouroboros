@@ -175,6 +175,7 @@ def test_cyber_generic_post_saves_controls_and_preserves_fact_provenance(cyber_s
     # An unrelated later save keeps the pending next-boot value and does not author facts.
     later = TestClient(app).post("/api/settings", json={"TOTAL_BUDGET": 25})
     assert later.status_code == 200, later.text
+    assert set(later.json()["changes"]) == {"TOTAL_BUDGET"}
     assert json.loads(cyber_settings.read_text())["OUROBOROS_RUNTIME_MODE"] == "pro"
     events = [json.loads(line) for line in (cyber_settings.parent / "logs/events.jsonl").read_text().splitlines()]
     change, later_change = (event for event in events if event.get("action") == "settings_changed")
@@ -1984,7 +1985,7 @@ def test_delayed_http_answer_keeps_its_own_token_and_cannot_undo_a_later_commit(
 def test_get_tokens_and_values_come_from_one_source_and_absence_has_an_inverse(row_client, monkeypatch):
     from ouroboros.gateway import owner_settings
     client, path, _ = row_client
-    real = owner_settings.read_settings_json_verified
+    real = owner_settings.read_settings_json_strict
     reads = []
 
     def interleave(*args, **kwargs):
@@ -1995,7 +1996,7 @@ def test_get_tokens_and_values_come_from_one_source_and_absence_has_an_inverse(r
         return document
 
     with monkeypatch.context() as patch:
-        patch.setattr(owner_settings, "read_settings_json_verified", interleave)
+        patch.setattr(owner_settings, "read_settings_json_strict", interleave)
         shown = client.get("/api/settings").json()
     assert len(reads) == 1 and shown["TOTAL_BUDGET"] == 200
     assert shown["_meta"]["tokens"]["TOTAL_BUDGET"] == owner_settings.setting_tokens(reads[0], ["TOTAL_BUDGET"])["TOTAL_BUDGET"]
@@ -2053,7 +2054,7 @@ def test_safety_projection_failure_is_saved_and_receipt_failure_is_unavailable(r
     assert result.json()["changes"]["OUROBOROS_SAFETY_OWNER_RULES"]["new"] == "Ask me."
     assert json.loads(path.read_text(encoding="utf-8"))["OUROBOROS_SAFETY_OWNER_RULES"] == "Ask me."
     with monkeypatch.context() as patch:
-        patch.setattr(owner_settings, "_committed_changes", lambda *_: (_ for _ in ()).throw(ValueError("receipt failed")))
+        patch.setattr(owner_settings, "_committed_changes", lambda *_, **_kw: (_ for _ in ()).throw(ValueError("receipt failed")))
         result = client.post("/api/settings", json={"TOTAL_BUDGET": 275})
     assert result.status_code == 200 and result.json()["receipt"] == "unavailable" and "changes" not in result.json()
     assert json.loads(path.read_text(encoding="utf-8"))["TOTAL_BUDGET"] == 275

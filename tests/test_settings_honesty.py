@@ -516,6 +516,276 @@ def test_worker_cap_applies_now_to_the_pool_without_changing_actor_snapshot_poli
             assert config.get_max_active_subagents_per_root() == number
 
 
+@pytest.mark.parametrize("edited", ["", 4], ids=["no-number", "four"])
+def test_undo_worker_caps_restores_launch_input_only_after_a_successful_write(isolated_settings, monkeypatch, edited):
+    import os
+
+    from ouroboros import config
+    from ouroboros.gateway import owner_settings, settings
+    from ouroboros.runtime_limits import get_max_active_subagents_per_root, get_max_workers
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
+    from ouroboros.settings_integrity import runtime_environ, settings_read_environ, task_settings_scope, task_settings_snapshot
+    from ouroboros.settings_scales import OWNER_CAP_KEY, SUBAGENT_CAP_KEY
+
+    keys = (OWNER_CAP_KEY, SUBAGENT_CAP_KEY)
+    for key in (*config.SETTINGS_DEFAULTS, PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    for key in keys:
+        monkeypatch.setenv(key, "3")
+    config.apply_settings_to_env(config.load_settings())
+    snapshot = task_settings_snapshot({}, dict(os.environ))
+    app = _settings_app(monkeypatch, isolated_settings)
+    app.routes.append(Route("/api/settings", settings.api_settings_get, methods=["GET"]))
+    monkeypatch.setattr(settings, "_apply_settings_to_env", config.apply_settings_to_env)
+    client = TestClient(app)
+
+    def read():
+        return client.get("/api/settings").json()
+
+    def actual():
+        return get_max_workers(), get_max_active_subagents_per_root()
+
+    def refuse(*_args, **_kwargs):
+        raise OSError("synthetic settings write failure")
+
+    before = read()
+    assert actual() == (3, 3) and all(before[key] == 3 for key in keys)
+    with monkeypatch.context() as fault:
+        fault.setattr(owner_settings, "write_text_atomic", refuse)
+        response = client.post("/api/settings", json=dict.fromkeys(keys, edited))
+        assert response.json()["saved"] is False and not isolated_settings.exists()
+        assert actual() == (3, 3)
+    saved = client.post("/api/settings", json=dict.fromkeys(keys, edited))
+    assert saved.status_code == 200
+    changed = saved.json()["changes"]
+    assert all(changed[key]["old_absent"] and changed[key]["old"] == 3 for key in keys)
+    assert all(read()[key] == edited for key in keys)
+    in_use = (None, None) if edited == "" else (4, 4)
+    assert actual() == in_use
+    with task_settings_scope(snapshot):
+        child_env = runtime_environ()
+
+    undo = {"unset": list(keys), "if_unchanged": {key: changed[key]["token"] for key in keys}}
+    stored = isolated_settings.read_bytes()
+    with monkeypatch.context() as fault:
+        fault.setattr(owner_settings, "write_text_atomic", refuse)
+        response = client.post("/api/settings", json=undo)
+        assert response.json()["saved"] is False and isolated_settings.read_bytes() == stored
+        assert actual() == in_use
+    response = client.post("/api/settings", json=undo)
+    assert response.status_code == 200 and actual() == (3, 3)
+    assert not set(keys) & json.loads(isolated_settings.read_bytes()).keys()
+    assert all(read()[key] == response.json()["changes"][key]["new"] == 3 for key in keys)
+    with settings_read_environ(child_env):
+        assert all(config.load_settings()[key] == 3 for key in keys)
+    if edited == "":  # the same visible row also has a genuinely saved blank, a different inverse
+        assert client.post("/api/settings", json=dict.fromkeys(keys, "")).status_code == 200
+        again = client.post("/api/settings", json=dict.fromkeys(keys, 4)).json()["changes"]
+        assert all(not again[key].get("old_absent") and again[key]["old"] == "" for key in keys)
+        back = {key: again[key]["old"] for key in keys}
+        back["if_unchanged"] = {key: again[key]["token"] for key in keys}
+        assert client.post("/api/settings", json=back).status_code == 200 and actual() == (None, None)
+        assert all(json.loads(isolated_settings.read_bytes())[key] == "" for key in keys)
+
+
+def test_legacy_equal_caps_are_mirrors_but_fresh_equal_inputs_survive(isolated_settings):
+    from ouroboros import config
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, drop_projection
+    from ouroboros.settings_scales import OWNER_CAP_KEY, SUBAGENT_CAP_KEY
+
+    env = {OWNER_CAP_KEY: "10", SUBAGENT_CAP_KEY: "6"}
+    isolated_settings.write_text(json.dumps({key: int(value) for key, value in env.items()}), encoding="utf-8")
+    for marker in ({}, {PROJECTED_SETTINGS_ENV: "{}"}):
+        projected = {**env, **marker}
+        config.apply_settings_to_env(config.load_settings(), environ=projected)
+        drop_projection(projected)
+        assert {key: projected[key] for key in env if key in projected} == (env if marker else {})
+
+
+def test_child_with_empty_live_projection_leaves_no_stale_cap_markers(monkeypatch):
+    from ouroboros.settings_integrity import (PROJECTED_SETTINGS_ENV, runtime_environ, task_settings_scope,
+                                              task_settings_snapshot)
+    from ouroboros.settings_scales import OWNER_CAP_KEY, SUBAGENT_CAP_KEY
+
+    unrelated = {"OUROBOROS_CONTEXT_MODE": "recorded-by-task"}
+    old = {**unrelated, OWNER_CAP_KEY: "old-first", SUBAGENT_CAP_KEY: "old-second", "_shadowed_cap_inputs": {OWNER_CAP_KEY: "2"}}
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    with task_settings_scope(task_settings_snapshot({}, {PROJECTED_SETTINGS_ENV: json.dumps(old)})):
+        assert json.loads(runtime_environ()[PROJECTED_SETTINGS_ENV]) == unrelated
+
+
+@pytest.mark.parametrize(("saved", "launch", "expected"), [
+    (None, ("light", "light"), (("light", "environment"), ("light", "environment"))),
+    (None, ("light", None), (("light", "environment"), ("full", "default"))),
+    (None, (None, None), (("full", "default"), ("full", "default"))),
+    (("full", "full"), ("light", "light"), (("full", "saved"), ("full", "saved"))),
+    (("off", None), ("light", "light"), (("off", "saved"), ("off", "unknown"))),
+    ((None, None), ("light", "light"), (("light", "environment"), ("full", "unknown"))),
+], ids=["forwarded-both", "forwarded-owner", "defaults", "explicit-full", "legacy-owner", "legacy-empty"])
+def test_settings_supervisor_rows_match_real_task_admission(isolated_settings, monkeypatch, saved, launch, expected):
+    import os
+
+    from ouroboros import config
+    from ouroboros.gateway import settings
+    from ouroboros.safety_config import OWN_LIFE_COVERAGE_KEY, OWNER_COVERAGE_KEY
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, task_settings_scope
+    from ouroboros.subagent_runtime import apply_task_start_settings
+
+    keys = (OWNER_COVERAGE_KEY, OWN_LIFE_COVERAGE_KEY)
+    for key in (*config.SETTINGS_DEFAULTS, PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+    for key, value in zip(keys, launch):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    if saved is not None:
+        isolated_settings.write_text(json.dumps({key: val for key, val in zip(keys, saved) if val is not None}), encoding="utf-8")
+    before = isolated_settings.read_bytes() if saved is not None else None
+    app = _settings_app(monkeypatch, isolated_settings)
+    app.routes.append(Route("/api/settings", settings.api_settings_get, methods=["GET"]))
+    response = TestClient(app).get("/api/settings")
+    assert response.status_code == 200
+    assert (isolated_settings.read_bytes() if isolated_settings.exists() else None) == before
+    shown = response.json()
+    policy = shown["_meta"]["policy_state"]
+    with task_settings_scope(apply_task_start_settings()):
+        actual = (config.get_safety_mode(), config.get_safety_mode("consciousness"))
+    for key, axis, value, (level, source) in zip(keys, ("supervisor", "consciousness_supervisor"), actual, expected):
+        if source == "unknown":
+            assert key not in shown and "next_task" not in policy[axis]
+            assert policy[axis]["after_legacy_upgrade"] == value == level
+            assert policy[axis]["without_legacy_upgrade"] == "light"
+        else:
+            assert shown[key] == policy[axis]["next_task"] == value == level
+        assert policy[axis]["source"] == source
+    client = TestClient(app)
+    after = client.get("/api/settings").json()
+    assert all(after[key] == value for key, value in zip(keys, actual))
+    if expected[1][1] == "unknown":
+        token = shown["_meta"]["tokens"][OWN_LIFE_COVERAGE_KEY]
+        assert after["_meta"]["tokens"][OWN_LIFE_COVERAGE_KEY] != token
+        stored = isolated_settings.read_bytes()
+        response = client.post("/api/settings", json={
+            "TOTAL_BUDGET": 275, "if_unchanged": {OWN_LIFE_COVERAGE_KEY: token},
+        })
+        assert response.status_code == 409 and response.json()["code"] == "settings_changed_elsewhere"
+        assert response.json()["saved"] is False and isolated_settings.read_bytes() == stored
+
+
+def test_settings_supervisor_levels_unavailable_without_a_readable_document(isolated_settings, monkeypatch):
+    from ouroboros.gateway import settings
+    from ouroboros.safety_config import OWN_LIFE_COVERAGE_KEY, OWNER_COVERAGE_KEY
+
+    isolated_settings.write_text("not JSON", encoding="utf-8")
+    app = _settings_app(monkeypatch, isolated_settings)
+    app.routes.append(Route("/api/settings", settings.api_settings_get, methods=["GET"]))
+    response = TestClient(app).get("/api/settings")
+    assert response.status_code == 200
+    data = response.json()
+    assert OWNER_COVERAGE_KEY not in data and OWN_LIFE_COVERAGE_KEY not in data
+    for name in ("supervisor", "consciousness_supervisor"):
+        axis = data["_meta"]["policy_state"][name]
+        assert axis["source"] == "unknown" and "next_task" not in axis and "configured" not in axis
+    assert not {OWNER_COVERAGE_KEY, OWN_LIFE_COVERAGE_KEY} & data["_meta"]["tokens"].keys()
+    assert isolated_settings.read_text(encoding="utf-8") == "not JSON"
+
+
+def test_settings_safety_flat_axes_and_tokens_use_the_captured_document(isolated_settings, monkeypatch):
+    from ouroboros.gateway import settings
+    from ouroboros.gateway.owner_settings import setting_tokens
+    from ouroboros.safety_config import SUPERVISOR_AXES, OWNER_COVERAGE_KEY, OWN_LIFE_COVERAGE_KEY
+
+    old = {OWNER_COVERAGE_KEY: "full", OWN_LIFE_COVERAGE_KEY: "light"}
+    new = {OWNER_COVERAGE_KEY: "light", OWN_LIFE_COVERAGE_KEY: "full"}
+    isolated_settings.write_text(json.dumps(old), encoding="utf-8")
+    app = _settings_app(monkeypatch, isolated_settings)
+    app.routes.append(Route("/api/settings", settings.api_settings_get, methods=["GET"]))
+    project = settings._build_policy_state
+
+    def before_projection(*args, **kwargs):
+        isolated_settings.write_text(json.dumps(new), encoding="utf-8")
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(settings, "_build_policy_state", before_projection)
+    response = TestClient(app).get("/api/settings")
+    assert response.status_code == 200, response.text
+    data = response.json()
+    for key, name in SUPERVISOR_AXES.items():
+        axis = data["_meta"]["policy_state"][name]
+        assert axis["configured"] == axis["next_task"] == data[key] == old[key]
+        assert axis["source"] == "saved"
+        assert data["_meta"]["tokens"][key] == setting_tokens(old, (key,))[key]
+
+
+def test_settings_get_reobserves_document_when_safety_projection_changes(isolated_settings, monkeypatch):
+    from ouroboros.gateway import owner_settings, settings
+    from ouroboros.safety_config import OWNER_COVERAGE_KEY as key
+
+    isolated_settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv(key, "light")
+    app = _settings_app(monkeypatch, isolated_settings)
+    app.routes.append(Route("/api/settings", settings.api_settings_get, methods=["GET"]))
+    read = owner_settings.read_settings_json_strict
+    seen = []
+
+    def interleave(*args, **kwargs):
+        raw = read(*args, **kwargs)
+        seen.append(raw)
+        if len(seen) == 1:
+            isolated_settings.write_text(json.dumps({key: "full"}), encoding="utf-8")
+            monkeypatch.setenv(key, "full")
+        return raw
+
+    monkeypatch.setattr(owner_settings, "read_settings_json_strict", interleave)
+    shown = TestClient(app).get("/api/settings").json()
+    assert seen == [{}, {key: "full"}]
+    axis = shown["_meta"]["policy_state"]["supervisor"]
+    assert shown[key] == axis["next_task"] == axis["current_process"] == "full"
+    assert axis["source"] == "saved"
+    assert shown["_meta"]["tokens"][key] == owner_settings.setting_tokens(seen[-1], (key,))[key]
+
+
+@pytest.mark.parametrize(("kind", "conditional"), [
+    ("your_work", False), ("consciousness", False), ("consciousness", True),
+])
+def test_owner_safety_save_receipt_matches_get_before_and_after(isolated_settings, monkeypatch, kind, conditional):
+    import os
+
+    from ouroboros import config
+    from ouroboros.gateway import safety_settings, settings
+    from ouroboros.safety_config import OWN_LIFE_COVERAGE_KEY, OWNER_COVERAGE_KEY
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
+
+    key = OWN_LIFE_COVERAGE_KEY if kind == "consciousness" else OWNER_COVERAGE_KEY
+    for name in (*config.SETTINGS_DEFAULTS, PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV):
+        monkeypatch.setenv(name, os.environ.get(name, ""))
+    monkeypatch.setenv(key, "light")
+    if conditional:
+        isolated_settings.write_text(json.dumps({OWNER_COVERAGE_KEY: "full"}), encoding="utf-8")
+    app = _settings_app(monkeypatch, isolated_settings)
+    app.routes.extend([Route("/api/settings", settings.api_settings_get, methods=["GET"]),
+                       Route("/api/owner/safety-mode", safety_settings.api_owner_safety_mode, methods=["POST"])])
+    client = TestClient(app)
+    before = client.get("/api/settings").json()
+    assert before.get(key) == (None if conditional else "light")
+    response = client.post("/api/owner/safety-mode", json={"kind": kind, "mode": "full"})
+    assert response.status_code == 200, response.text
+    after = client.get("/api/settings").json()
+    change = response.json()["changes"][key]
+    assert change == {
+        **({} if conditional else {"old": before[key]}), "new": after[key], "old_absent": True,
+        "token": after["_meta"]["tokens"][key],
+    }
+    if conditional:
+        from ouroboros.gateway.owner_settings import settings_change_text
+
+        assert f"{key}: unknown → full." in settings_change_text({key: change}, {"actor": "owner"})
+        assert before["_meta"]["tokens"][key] != change["token"]
+    assert after[key] == "full" and json.loads(isolated_settings.read_bytes())[key] == "full"
+
+
 def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_settings, monkeypatch):
     from ouroboros import config
     from ouroboros.gateway import settings
@@ -581,6 +851,41 @@ def test_now_labels_read_the_new_value_even_with_an_old_actor_snapshot(isolated_
     assert (server_auth.get_configured_network_password() == old if key == "OUROBOROS_NETWORK_PASSWORD" else
             queue.FINALIZATION_GRACE_SEC == old if key == "OUROBOROS_FINALIZATION_GRACE_SEC" else config.get_auto_grant_enabled())
 
+
+
+def test_unreadable_settings_keep_the_two_worker_caps_in_force(isolated_settings, monkeypatch):
+    import os
+
+    from ouroboros import config
+    from ouroboros.gateway import settings
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
+    from ouroboros.settings_scales import OWNER_CAP_KEY, SUBAGENT_CAP_KEY
+
+    for name in (*config.SETTINGS_DEFAULTS, PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV):
+        monkeypatch.setenv(name, os.environ.get(name, ""))
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    monkeypatch.setenv(OWNER_CAP_KEY, "7")
+    monkeypatch.setenv(SUBAGENT_CAP_KEY, "4")
+    absent = config.load_settings()
+    assert (absent[OWNER_CAP_KEY], absent[SUBAGENT_CAP_KEY]) == (7, 4)
+    isolated_settings.write_text("{}", encoding="utf-8")
+    empty = config.load_settings()
+    assert (empty[OWNER_CAP_KEY], empty[SUBAGENT_CAP_KEY]) == (7, 4)
+    isolated_settings.write_text(json.dumps({OWNER_CAP_KEY: 5, SUBAGENT_CAP_KEY: 2}), encoding="utf-8")
+    config.apply_settings_to_env(config.load_settings())
+    assert (os.environ[OWNER_CAP_KEY], os.environ[SUBAGENT_CAP_KEY]) == ("5", "2")
+    isolated_settings.write_text("not JSON", encoding="utf-8")
+
+    app = _settings_app(monkeypatch, isolated_settings)
+    app.routes.append(Route("/api/settings", settings.api_settings_get, methods=["GET"]))
+    response = TestClient(app).get("/api/settings")
+    assert response.status_code == 200, response.text
+    assert (response.json()[OWNER_CAP_KEY], response.json()[SUBAGENT_CAP_KEY]) == (5, 2)
+    loaded = config.load_settings()
+    assert (loaded[OWNER_CAP_KEY], loaded[SUBAGENT_CAP_KEY]) == (5, 2)
+    config.apply_settings_to_env(loaded)
+    assert (os.environ[OWNER_CAP_KEY], os.environ[SUBAGENT_CAP_KEY]) == ("5", "2")
+    assert isolated_settings.read_text(encoding="utf-8") == "not JSON"
 
 
 def test_settings_ui_save_flow_pins():

@@ -259,12 +259,29 @@ class SettingsReadResponse(TypedDict, total=False):
     _meta: _contracts.SettingsMeta
 
 
+class SettingsPolicyAxis(TypedDict, total=False):
+    """Configured/effective owner policy values shown by Settings."""
+
+    configured: str
+    effective: str
+    current_process: str
+    next_task: str
+    source: Literal["saved", "environment", "default", "legacy", "deployment_policy", "unknown"]
+    after_legacy_upgrade: str
+    without_legacy_upgrade: str
+    active_task_snapshot: bool
+    restart_required: bool
+    pending: bool
+    applies: Literal["restart", "next_task"]
+
+
 class SettingsPolicyState(TypedDict):
     """``_meta.policy_state`` of ``GET /api/settings``: configured versus effective Access and Supervisor
     (``gateway.settings._build_policy_state``), plus what a managed deployment's policy fixes."""
 
-    access: _contracts.SettingsPolicyAxis
-    supervisor: _contracts.SettingsPolicyAxis
+    access: SettingsPolicyAxis
+    supervisor: SettingsPolicyAxis
+    consciousness_supervisor: NotRequired[SettingsPolicyAxis]
     running_task_snapshot: bool
     deployment: NotRequired[SettingsDeploymentPolicy]  # absent outside a managed deployment
 
@@ -1002,7 +1019,7 @@ __all__ = [
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
     "SetupLocalPreset", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
-    "SettingsReadResponse", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
+    "SettingsReadResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
     "AuthLoginRequest", "AuthLoginResponse",
     "ContractBody", "ContractHttpEntry", "ContractWsEntry", "ContractWs", "GatewayContractResponse",
