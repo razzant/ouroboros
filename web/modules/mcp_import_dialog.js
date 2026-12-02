@@ -2,6 +2,7 @@
 import { previewMcpImport } from './api_client.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { SHELL_ICONS } from './page_icons.js';
 
 const TRANSPORT_LABELS = { streamable_http: 'Streamable HTTP', sse: 'SSE', stdio: 'Local process (stdio)' };
 
@@ -94,7 +95,7 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
             <div class="ui-modal mcp-import-dialog" role="dialog" aria-modal="true" aria-labelledby="mcp-import-title">
                 <div class="ui-modal-head">
                     <h3 id="mcp-import-title">Import mcp.json</h3>
-                    <button type="button" class="btn btn-default btn-sm" data-mcp-import-cancel aria-label="Close">Close</button>
+                    <button type="button" class="btn btn-default btn-sm btn-glyph" data-mcp-import-cancel aria-label="Close" title="Close">${SHELL_ICONS.close}</button>
                 </div>
                 <div class="ui-modal-body">
                     <p class="settings-section-copy">Paste a document with a top-level <code>mcpServers</code> or <code>servers</code> object.

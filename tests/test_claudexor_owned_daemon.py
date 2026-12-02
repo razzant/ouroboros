@@ -3182,6 +3182,152 @@ def test_spawn_env_never_leaves_an_empty_path_component(monkeypatch, tmp_path):
     assert components[0] == str(pathlib.Path(sys.executable).parent)
 
 
+def test_daemon_env_strips_serving_ouroboros_roots_and_preserves_host_and_locators(monkeypatch, tmp_path):
+    """Managed claudexord and its delegated children must not inherit serving
+    OUROBOROS_* roots/launcher authority or live REPO_DIR PYTHONPATH, while
+    preserving install custody scope, host/auth vars, NODE_OPTIONS and narrow
+    read-only locators for test evidence and client port discovery."""
+    import os as os_mod
+    import sys
+
+    from ouroboros import config as cfg
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.launch_roots import data_dir as resolve_launch_data_dir
+
+    data_dir = tmp_path / "live_data"
+    repo_dir = tmp_path / "live_repo"
+    user_py = tmp_path / "user_libs"
+    user_cache = tmp_path / "user_pycache"
+    config_dir = data_dir / "claudexor"
+    for folder in (config_dir, repo_dir, user_py, user_cache):
+        folder.mkdir(parents=True, exist_ok=True)
+    port_file = tmp_path / "custom_server_port"
+    port_file.write_text("9876\n", encoding="utf-8")
+
+    _point_owned_home(monkeypatch, config_dir, data_dir)
+    monkeypatch.setattr(cfg, "REPO_DIR", repo_dir)
+    monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", sys.executable)
+    monkeypatch.setattr(owned, "_SPAWN_WAIT_SEC", 0.05)
+    monkeypatch.setattr(owned, "_SPAWN_POLL_SEC", 0.01)
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo_dir))
+    monkeypatch.setenv("OUROBOROS_APP_ROOT", str(tmp_path))
+    monkeypatch.setenv("OUROBOROS_PORT_FILE", str(port_file))
+    monkeypatch.setenv("OUROBOROS_MANAGED_BY_LAUNCHER", "1")
+    monkeypatch.setenv("OUROBOROS_MANAGED_REPO_DIR", str(repo_dir))
+    monkeypatch.setenv("OUROBOROS_IN_WORKER", "1")
+    monkeypatch.setenv("OUROBOROS_SERVER_PROCESS_PID", "99999")
+    monkeypatch.setenv("OUROBOROS_MODEL", "synthetic/model")
+    monkeypatch.setenv("PYTHONPATH", f"{repo_dir}{os_mod.pathsep}{user_py}")
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(data_dir / "state" / "pycache.noindex"))
+    monkeypatch.setenv("PYTHONUSERBASE", str(data_dir / "state" / "python-userbase"))
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", str(tmp_path / "pyi"))
+    install_scope = "OURO_INSTALL_SCOPE_" + "a" * 32
+    task_scope = "OURO_TASK_SCOPE_" + "b" * 32
+    monkeypatch.setenv(install_scope, "1")
+    monkeypatch.setenv(task_scope, "1")
+    monkeypatch.setenv("NODE_OPTIONS", "--max-old-space-size=4096")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/fake-ssh.sock")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8080")
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-gh-token")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "synthetic-compat-key")
+    monkeypatch.setenv("PLAYWRIGHT_NODEJS_PATH", "/opt/operator/node")
+    monkeypatch.delenv("OUROBOROS_PLAYWRIGHT_NODE_SELECTED", raising=False)
+
+    captured = {}
+
+    def _capture_spawn(command, **kwargs):
+        captured["spawn_env"] = kwargs["env"]
+        return _UnpublishedChild(424246)
+
+    import ouroboros.platform_layer as platform_layer
+    import ouroboros.process_custody as custody_mod
+
+    monkeypatch.setattr(platform_layer, "kill_process_tree", lambda proc: proc.terminate())
+    monkeypatch.setattr(custody_mod, "spawn_supervised", _capture_spawn)
+
+    manager = owned.OwnedClaudexorDaemon()
+    with pytest.raises(ClaudexorUnavailable):
+        manager.ensure_running()
+
+    env = captured["spawn_env"]
+    # Blocked serving vars are gone:
+    for forbidden in (
+        "OUROBOROS_DATA_DIR", "OUROBOROS_REPO_DIR", "OUROBOROS_APP_ROOT", "OUROBOROS_PORT_FILE",
+        "OUROBOROS_MANAGED_BY_LAUNCHER", "OUROBOROS_MANAGED_REPO_DIR", "OUROBOROS_IN_WORKER",
+        "OUROBOROS_SERVER_PROCESS_PID", "OUROBOROS_MODEL", "PYTHONPYCACHEPREFIX", "PYTHONUSERBASE",
+        "_PYI_APPLICATION_HOME_DIR", task_scope,
+    ):
+        assert forbidden not in env, f"{forbidden} leaked into claudexord env"
+    assert str(repo_dir) not in env.get("PYTHONPATH", "").split(os_mod.pathsep)
+    assert str(user_py) in env.get("PYTHONPATH", "").split(os_mod.pathsep)
+    # With isolated HOME under this scrubbed env, launch_roots resolves away from live_data:
+    isolated_home = tmp_path / "harness_home"
+    monkeypatch.setenv("HOME", str(isolated_home))
+    assert resolve_launch_data_dir(env) == isolated_home / "Ouroboros" / "data"
+    # Positive capability preservation:
+    assert env["OUROBOROS_OWNER_DATA_ROOT"] == str(data_dir)
+    assert env["OUROBOROS_CLIENT_PORT_FILE"] == str(port_file)
+    assert env["CLAUDEXOR_CONFIG_DIR"] == str(config_dir)
+    assert env[install_scope] == "1"
+    assert env["NODE_OPTIONS"] == "--max-old-space-size=4096"
+    assert env["SSH_AUTH_SOCK"] == "/tmp/fake-ssh.sock"
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:8080"
+    assert env["GITHUB_TOKEN"] == "synthetic-gh-token"
+    assert env["OPENAI_COMPATIBLE_API_KEY"] == "synthetic-compat-key"
+    assert env["PLAYWRIGHT_NODEJS_PATH"] == "/opt/operator/node"
+    # Client discovery uses OUROBOROS_CLIENT_PORT_FILE without needing OUROBOROS_DATA_DIR:
+    from ouroboros import cli as ouro_cli
+    monkeypatch.delenv("OUROBOROS_URL", raising=False)
+    monkeypatch.delenv("OUROBOROS_PORT_FILE", raising=False)
+    monkeypatch.delenv("OUROBOROS_DATA_DIR", raising=False)
+    monkeypatch.delenv("OUROBOROS_APP_ROOT", raising=False)
+    monkeypatch.setenv("OUROBOROS_CLIENT_PORT_FILE", str(port_file))
+    assert ouro_cli._default_base_url().endswith(":9876")
+    # Explicit OUROBOROS_PORT_FILE still outranks OUROBOROS_CLIENT_PORT_FILE:
+    other_port = tmp_path / "explicit_port"
+    other_port.write_text("9991\n", encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_PORT_FILE", str(other_port))
+    assert ouro_cli._default_base_url().endswith(":9991")
+    # Explicit OUROBOROS_APP_ROOT outranks inherited OUROBOROS_CLIENT_PORT_FILE in both CLI and live_stand:
+    iso_app = tmp_path / "iso_app"
+    (iso_app / "data" / "state").mkdir(parents=True, exist_ok=True)
+    (iso_app / "data" / "state" / "server_port").write_text("9456\n", encoding="utf-8")
+    monkeypatch.delenv("OUROBOROS_PORT_FILE", raising=False)
+    monkeypatch.setenv("OUROBOROS_APP_ROOT", str(iso_app))
+    assert ouro_cli._default_base_url().endswith(":9456")
+    import importlib.util
+    stand_path = pathlib.Path(__file__).resolve().parents[1] / "skills" / "ui_design" / "references" / "live_stand.py"
+    spec = importlib.util.spec_from_file_location("test_live_stand_mod", stand_path)
+    stand_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stand_mod)
+    assert stand_mod.live_url() == "http://127.0.0.1:9456"
+    # Explicit OUROBOROS_DATA_DIR also outranks inherited OUROBOROS_CLIENT_PORT_FILE in live_stand:
+    iso_data = tmp_path / "iso_data_only"
+    (iso_data / "state").mkdir(parents=True, exist_ok=True)
+    (iso_data / "state" / "server_port").write_text("9123\n", encoding="utf-8")
+    monkeypatch.delenv("OUROBOROS_APP_ROOT", raising=False)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(iso_data))
+    assert stand_mod.live_url() == "http://127.0.0.1:9123"
+    # Clean delegated shell (no explicit root/port) uses OUROBOROS_CLIENT_PORT_FILE:
+    monkeypatch.delenv("OUROBOROS_DATA_DIR", raising=False)
+    assert stand_mod.live_url() == "http://127.0.0.1:9876"
+    # Nested carried pinned Node survives when data_root has no local prepared node, and restores auto driver:
+    monkeypatch.delenv("PLAYWRIGHT_NODEJS_PATH", raising=False)
+    monkeypatch.setenv("OUROBOROS_PINNED_NODE_CARRIED", "/opt/carried/node")
+    # Operator-defined PYTHONPYCACHEPREFIX outside DATA_DIR survives:
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(user_cache))
+    stop_env = owned._daemon_env(config_dir, shed_run_scopes=False)
+    assert stop_env["PYTHONPYCACHEPREFIX"] == str(user_cache)
+    assert "OUROBOROS_DATA_DIR" not in stop_env
+    assert stop_env["OUROBOROS_OWNER_DATA_ROOT"] == str(data_dir)
+    assert stop_env["OUROBOROS_CLIENT_PORT_FILE"] == str(data_dir / "state" / "server_port")
+    assert stop_env["OUROBOROS_PINNED_NODE_CARRIED"] == "/opt/carried/node"
+    assert stop_env["PLAYWRIGHT_NODEJS_PATH"] == "/opt/carried/node"
+    assert stop_env["OUROBOROS_PLAYWRIGHT_NODE_SELECTED"] == "/opt/carried/node"
+
+
 def test_status_payload_fans_out_the_independent_daemon_reads(monkeypatch, tmp_path):
     """The catalog, profile and quota GETs run CONCURRENTLY, and a current
     catalog spares the read the manifest sweep altogether.

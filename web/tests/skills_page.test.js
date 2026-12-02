@@ -11,6 +11,7 @@ import { installedSkillModel, installedSkillRowKey, patchInstalledSkillEnrichmen
 import { ResizeObserverStub } from './helpers/resize_observer.js';
 import { settle, Stub, world } from './helpers/settings_dom.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
+import { sharedClose, wayOut } from './helpers/way_out.js';
 
 import {
     buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, initSkills, installedFilterCounts, lifecycleEventsFromQueue,
@@ -1237,6 +1238,8 @@ test('Compare… promises no review and no absence of one: the replacement insta
         assert.equal(note, 'Keeping yours changes nothing. Using the other one replaces yours and keeps a backup of it; '
             + 'its source’s setting in Sources decides whether it is reviewed first.');
         assert.doesNotMatch(dialog.textContent, /reviewed before it runs|without review/, 'the entry’s setting as read is no promise of the install');
+        // The dialog's head closes it with the shared ×, named, the name also its tooltip (#4373 item 7).
+        assert.deepEqual(wayOut(dialog.querySelector('.ui-modal-head').querySelector('[data-dialog-cancel]')), sharedClose('Close'));
         await press(dialog.querySelector('[data-dialog-cancel]'));
         assert.equal(document.body.querySelector('.skills-dialog'), null);
     } finally {

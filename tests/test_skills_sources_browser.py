@@ -786,7 +786,7 @@ def test_clawhub_that_cannot_be_read_says_so_and_can_be_retried(skills_browser, 
         _card(page, "clawhub/third").wait_for()
 
         # Official only hides unmarked registry skills and says so, instead of an unexplained blank.
-        page.locator(".skills-official-toggle").click()
+        page.locator(".ui-switch-field:has([data-browse-official])").click()
         page.wait_for_function("document.querySelector('[data-browse-board]').textContent.includes('Official only hides')")
         assert "Nothing to show" not in page.locator("[data-browse-board]").inner_text()
         assert not more.is_visible()

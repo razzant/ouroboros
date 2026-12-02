@@ -66,7 +66,8 @@ PREVIEW_STATE = """() => {
         status: body.querySelector('.document-reader-status')?.textContent || '',
         retry: Boolean(body.querySelector('[data-reader-action="retry"]')),
         views: views.hidden ? [] : [...views.querySelectorAll('[data-reader-view]')].map((b) => [b.textContent, b.getAttribute('aria-pressed')]),
-        zoom: zoom.hidden ? [] : [...zoom.querySelectorAll('[data-reader-zoom]')].map((b) => [b.textContent, b.getAttribute('aria-label')]),
+        zoom: zoom.hidden ? [] : [...zoom.querySelectorAll('[data-reader-zoom]')].map((b) => [b.textContent, b.getAttribute('aria-label'),
+            Boolean(b.querySelector(':scope > svg[data-glyph="fluent"]'))]),
         src: image?.getAttribute('src') ?? null,
         natural: image ? [image.naturalWidth, image.naturalHeight] : null,
         shown: box ? [box.width, box.height] : null,
@@ -132,7 +133,7 @@ def _tab_to_region(page, limit=12):
 def _check_fit(state, natural):
     assert state["natural"] == list(natural) and state["label"] == "Image" and state["busy"] == "false", state
     assert state["views"] == [], state["views"]
-    assert state["zoom"] == [["−", "Zoom out"], ["Reset", None], ["+", "Zoom in"]], state["zoom"]
+    assert state["zoom"] == [["", "Zoom out", True], ["Reset", None, False], ["", "Zoom in", True]], state["zoom"]
     assert state["inside"] and state["overflow"][0] <= 1 and state["overflow"][1] <= 1, state
     width, height = state["shown"]
     assert width <= natural[0] + 0.5 and height <= natural[1] + 0.5, "Fit never enlarges"
@@ -508,7 +509,7 @@ HEAD_STATE = """() => {
         cut: title.scrollWidth > title.clientWidth + 1 || title.scrollHeight > title.clientHeight + 1,
         wrap: getComputedStyle(title).whiteSpace,
         buttons: buttons.map((node) => { const [l, t, r, b] = rect(node);
-            return { label: node.textContent.trim(), box: [l, t, r, b],
+            return { label: node.getAttribute('aria-label') || node.textContent.trim(), box: [l, t, r, b],
                 hit: node.contains(document.elementFromPoint((l + r) / 2, (t + b) / 2)) }; }),
     };
 }"""
@@ -623,7 +624,7 @@ def test_owner_files_and_photos_read_in_place_with_a_head_that_wraps(direct_serv
                     where = f"{engine}-{viewport['width']}-{scheme}-owner-md"
                     state = page.evaluate(HEAD_STATE)
                     record[where] = state
-                    _check_head(state, LONG_MD, ["Formatted", "Source", "Open", "Download", "Close"], where)
+                    _check_head(state, LONG_MD, ["Formatted", "Source", "Open", "Download", "Close document"], where)
                     page.screenshot(path=str(evidence / f"{where}-head.png"))
             _escape(page)
             assert page.evaluate("name => document.activeElement?.closest('.chat-file-card')?.textContent.includes(name)", LONG_MD)
@@ -645,7 +646,7 @@ def test_owner_files_and_photos_read_in_place_with_a_head_that_wraps(direct_serv
                     where = f"{engine}-{viewport['width']}-{scheme}-owner-photo"
                     state = page.evaluate(HEAD_STATE)
                     record[where] = state
-                    _check_head(state, PORTRAIT, ["−", "Reset", "+", "Copy", "Open", "Download", "Close"], where)
+                    _check_head(state, PORTRAIT, ["Zoom out", "Reset", "Zoom in", "Copy", "Open", "Download", "Close document"], where)
                     page.screenshot(path=str(evidence / f"{where}-head.png"))
             _escape(page)
 
