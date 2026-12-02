@@ -285,6 +285,44 @@ def test_every_root_token_has_a_reader() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The code face: one token for the reader, the editor and Files
+# ---------------------------------------------------------------------------
+
+CODE_FACE_SPELLED = re.compile(r"""['"]SF Mono['"]""")
+
+
+def _code_face_faults(sheets: dict[str, str]) -> list[str]:
+    """Each line of ``sheets`` (comments blanked) that spells the code face's stack instead of reading ``--font-mono``,
+    whose one declaration in web/ui.css is the only place the stack is written."""
+    return [
+        f"{label}:{lineno}: {line.strip()}"
+        for label, source in sheets.items()
+        for lineno, line in enumerate(source.splitlines(), 1)
+        if CODE_FACE_SPELLED.search(line) and not re.match(r"\s*--font-mono\s*:", line)
+    ]
+
+
+def test_files_reads_a_file_in_the_chat_readers_code_face() -> None:
+    """Owner decision 27.11.2026 (#4375 item 3): in reading mode Files shows a file's text as Source does in the chat
+    reader, in the same face, measure and spacing (files.js renders the reader's own part), and the editor writes in
+    that face. The face is one token, --font-mono in web/ui.css: no sheet spells its stack again, and the Files preview
+    gives its content no type of its own (its 12px code face in a light grey of its own was a second reader)."""
+    ui, style = _decommented(_read("web/ui.css")), _decommented(_read("web/style.css"))
+    assert len(re.findall(r"^\s*--font-mono\s*:", ui, re.MULTILINE)) == 1, "one --font-mono, in web/ui.css"
+    assert "--font-mono" in _root_declarations("web/ui.css")
+    for source, selector in ((style, ".document-reader-source"), (ui, ".ui-control-code")):
+        assert _declarations(source, selector).get("font-family") == "var(--font-mono)", selector
+    preview = _declarations(style, ".files-preview-content")
+    typed = sorted(name for name in preview if name.startswith("font") or name in {"color", "line-height", "white-space"})
+    assert not typed, ("the preview's text is the reader's own part, not a second recipe", typed)
+    assert _code_face_faults(_sheet_sources()) == []
+    # Both directions of the reader: a spelled stack fails; the token and its one declaration pass.
+    assert _code_face_faults({"web/x.css": ".a { font-family: 'SF Mono', monospace; }"}) == [
+        "web/x.css:1: .a { font-family: 'SF Mono', monospace; }"]
+    assert _code_face_faults({"web/x.css": ":root {\n    --font-mono: 'SF Mono', monospace;\n}\n.a { font: 12px var(--font-mono); }"}) == []
+
+
+# ---------------------------------------------------------------------------
 # Focus canon: one ring vocabulary across the whole app (docs/DESIGN.md "Focus")
 # ---------------------------------------------------------------------------
 

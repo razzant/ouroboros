@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
 import * as portable from '../modules/ui_primitives.js';
 import * as existing from '../modules/ui_helpers.js';
 import { escapeHtmlAttr } from '../modules/utils.js';
@@ -393,6 +394,55 @@ test('a hidden or closed shared dialog, and a hidden round button, stay hidden w
     const sheet = '.x { display: flex; }\n.x[hidden], dialog.x:not([open]) { display: none; }\n.y .x { display: grid; }\n.x { color: red; }';
     assert.deepEqual([displayOf(sheet, '.x'), displayOf(sheet, '.x[hidden]'), displayOf(sheet, 'dialog.x:not([open])'),
         displayOf(sheet, '.z')], ['flex', 'none', 'none', '']);
+});
+
+// ---- the empty state ------------------------------------------------------------------------------------------------
+
+// What the part gives (owner decision 27.11.2026, #4374 item 3): the body type in the meta ink, wrapped, and no inset.
+const EMPTY_RECIPE = [['color', 'var(--text-meta)'], ['font-family', 'var(--font-sans)'], ['font-size', 'var(--type-body)'],
+    ['line-height', 'var(--line-body)'], ['overflow-wrap', 'anywhere']];
+
+/** Where `shared` (ui.css) and the page `sheets` break the one empty state: its recipe, its inset, or a page's own
+ *  type or ink on it; [] when they keep it. */
+function emptyStateFaults(shared, sheets) {
+    const own = cssRules(shared).filter((rule) => rule.selectors.includes('.ui-empty'));
+    const last = (property) => own.map((rule) => rule.body.match(new RegExp(`(?:^|;)\\s*${property}:\\s*([^;]+)`))?.[1].trim())
+        .filter(Boolean).at(-1);
+    const faults = EMPTY_RECIPE.filter(([property, value]) => last(property) !== value)
+        .map(([property, value]) => `.ui-empty: ${property} is not ${value}`);
+    if (own.some((rule) => /(?:^|;)\s*padding/.test(rule.body))) faults.push('.ui-empty pads itself; its container gives the inset');
+    for (const [name, css] of Object.entries(sheets)) {
+        for (const rule of cssRules(css)) {
+            if (!rule.selectors.some((selector) => /\.ui-empty(?![\w-])[^\s>+~]*$/.test(selector))) continue;
+            const typed = rule.body.match(/(?:^|;)\s*(color|font[\w-]*|line-height|letter-spacing)\s*:/);
+            if (typed) faults.push(`${name}: gives the empty state its own ${typed[1]}`);
+        }
+    }
+    return faults;
+}
+
+test('an empty state is one part: ui.css types and inks it, its container places it, Widgets and Files write it', () => {
+    assert.deepEqual(emptyStateFaults(sharedCss, pageSheets), []);
+    // It sets no display of its own, so a hidden one stays hidden where ui.css is the only sheet.
+    assert.equal(displayOf(sharedCss, '.ui-empty'), '');
+    // Both directions of the reader: a page that places the part passes; a recipe off the part, an inset inside it, and
+    // a page's own size or ink each fail.
+    const part = '.ui-empty { margin: 0; color: var(--text-meta); font-family: var(--font-sans); font-size: var(--type-body);'
+        + ' line-height: var(--line-body); overflow-wrap: anywhere; }';
+    assert.deepEqual(emptyStateFaults(part, { 'page.css': '.list > .ui-empty { padding: 18px 12px; }\n.pane > .ui-empty.mid { text-align: center; }' }), []);
+    assert.deepEqual(emptyStateFaults(part.replace('var(--text-meta)', 'var(--text-secondary)').replace('margin: 0', 'padding: 12px'),
+        { 'page.css': '.list > .ui-empty { font-size: 12px; }\n#board .ui-empty:first-child { color: red; }\n.ui-empty > b { color: red; }' }), [
+        '.ui-empty: color is not var(--text-meta)', '.ui-empty pads itself; its container gives the inset',
+        'page.css: gives the empty state its own font-size', 'page.css: gives the empty state its own color']);
+    // The writers: Widgets' board says its sentences with the part (nothing here yet, still loading), and Files keeps no
+    // sentence class or recipe of its own (files.test.js opens its notes).
+    const widgets = moduleSources['widgets.js'];
+    const host = { innerHTML: '' };
+    vm.runInContext(`${widgets.match(/^function renderShell\([\s\S]+?\n\}/m)[0]}\nrenderShell(host, []);`, vm.createContext({ host }));
+    assert.match(host.innerHTML, /^<p class="ui-empty">No optional widgets yet\.[^<]+<\/p>$/);
+    const board = [...widgets.matchAll(/(?:list|host)\.innerHTML = '<\w+ class="([^"]*)">/g)].map((match) => match[1]);
+    assert.deepEqual(board, ['ui-empty', 'ui-empty']);
+    assert.doesNotMatch([moduleSources['files.js'], ...Object.values(pageSheets)].join('\n'), /\bfiles-empty\b/);
 });
 
 const moduleSources = Object.fromEntries(fs.readdirSync(new URL('../modules/', import.meta.url))

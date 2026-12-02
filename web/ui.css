@@ -12,6 +12,8 @@
     --wizard-rgb: 9, 9, 10;
     --code-bg: #0b0b0c;
     --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    /* The one code face: a file's text in the chat reader and in Files, the editor, code and raw records. */
+    --font-mono: 'SF Mono', 'Fira Code', Consolas, monospace;
     --control-disabled-opacity: 0.55;
     --bg-primary: #0f0f11;
     --bg-secondary: #1a1b1c;
@@ -1007,6 +1009,9 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      lines, one meta line, the actions at the end, under the words when the row itself is narrow. The caller gives the
      words; a page never re-lays it by the viewport.
    - .ui-list-more — a list's one length control, "Show all (N)": a quiet small capsule at the list's start.
+   - .ui-empty — what a list or a pane says in place of its content (nothing here, nothing matches, no preview of this
+     kind, still loading), in the place's own words with what can be done next: the body type in the meta ink. Its
+     container gives the inset; a page places it and never resizes or re-inks it.
    - .ui-section-actions .app-page-actions [data-primary] — with an action row and a dialog's foot, the slots of a
      place's one primary action: the first [data-primary] in a slot is crimson, a second neutral, so two crimsons in
      one place cannot be expressed.
@@ -1182,7 +1187,7 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
     border-radius: var(--radius-inner);
     background: var(--surface-tray);
     color: var(--text-secondary);
-    font-family: 'SF Mono', 'Fira Code', Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
     white-space: pre-wrap;
@@ -1287,6 +1292,17 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
 /* The list's one length control: "Show all (N)" is a quiet small capsule at the list's start edge; the label and its
    count come from the caller. */
 .ui-list-more { align-self: flex-start; justify-self: start; margin-top: var(--space-2); }
+
+/* What a list or a pane says in place of its content, in the place's own words: the body type in the meta ink,
+   wrapped. Its container gives the inset, so the words start where the content does. */
+.ui-empty {
+    margin: 0;
+    color: var(--text-meta);
+    font-family: var(--font-sans);
+    font-size: var(--type-body);
+    line-height: var(--line-body);
+    overflow-wrap: anywhere;
+}
 
 /* === The section list: a place's own pages (Settings, Dashboard, Extensions) ========================================
    A place that has pages draws one list of them, and the place's box decides the layout. The place element is
@@ -2056,7 +2072,7 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 .ui-field-help[data-tone="error"] { color: var(--status-error-fg); }
 
 .ui-control-code {
-    font-family: 'SF Mono', 'Fira Code', Consolas, monospace;
+    font-family: var(--font-mono);
     white-space: pre;
     tab-size: 4;
 }
