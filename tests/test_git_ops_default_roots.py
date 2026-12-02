@@ -98,3 +98,43 @@ def test_pre_isolation_import_still_writes_isolated_root(tmp_path):
     leaked = [str(p) for p in live_shaped.rglob("*") if p.is_file()] if live_shaped.exists() else []
     assert not leaked, f"write leaked into the live-shaped root: {leaked}"
     assert (iso / "data" / "logs" / "supervisor.jsonl").is_file()
+
+
+def test_record_checkout_facts_and_state_respect_split_git_ops_drive_root(monkeypatch, tmp_path):
+    """Regression for the 2026-12-01 roll_check incident: when git_ops.DRIVE_ROOT points at
+    root B while supervisor.state remains bound to root A, checkout facts and state locks must
+    operate strictly on root B and never mutate root A's state.json or state.last_good.json."""
+    import json
+    from supervisor import git_ops_reset, state as sup_state
+
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    root_uninit = tmp_path / "root_uninit"
+    for r in (root_a, root_b, root_uninit):
+        r.mkdir(parents=True, exist_ok=True)
+
+    # Initialize A and B independently; bind module-global state to A.
+    sup_state.init(root_b)
+    sup_state.save_state({"current_branch": "ouroboros", "current_sha": "b" * 40})
+    sup_state.init(root_a)
+    sup_state.save_state({"current_branch": "ouroboros", "current_sha": "a" * 40})
+    before_a_primary = (root_a / "state" / "state.json").read_bytes()
+    before_a_backup = (root_a / "state" / "state.last_good.json").read_bytes()
+
+    # Rebind ONLY git_ops.DRIVE_ROOT to B (the exact roll_check.py split):
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", root_b)
+    git_ops_reset._record_checkout_facts({"current_branch": "master", "current_sha": "6" * 40},
+                                         invalidate_bootstrap=False)
+
+    assert (root_a / "state" / "state.json").read_bytes() == before_a_primary
+    assert (root_a / "state" / "state.last_good.json").read_bytes() == before_a_backup
+    saved_b = json.loads((root_b / "state" / "state.json").read_text(encoding="utf-8"))
+    assert saved_b["current_branch"] == "master"
+    assert saved_b["current_sha"] == "6" * 40
+    # Uninitialized foreign root B must fail closed cleanly (logged, never mutates A or creates state in uninit):
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", root_uninit)
+    git_ops_reset._record_checkout_facts({"current_branch": "master", "current_sha": "7" * 40},
+                                         invalidate_bootstrap=False)
+    assert (root_a / "state" / "state.json").read_bytes() == before_a_primary
+    assert not (root_uninit / "state" / "state.json").exists()
+

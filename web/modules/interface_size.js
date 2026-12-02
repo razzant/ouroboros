@@ -243,12 +243,14 @@ export function mountInterfaceSize(root, controller = getInterfaceSize(), { win 
     const output = block.querySelector('[data-interface-size-value]');
     const resetButton = block.querySelector('[data-interface-size-reset]');
     const note = block.querySelector('[data-interface-size-note]');
+    const sizeRow = row?.closest?.('.ui-row');  // with no slider here the row keeps no end column (settings.css)
     const mac = isMac(win);
     let dragging = false;
 
     const paint = (current = controller.state()) => {
         const adjustable = current.route === 'app' || current.route === 'screen';
         if (row) row.hidden = !adjustable;
+        sizeRow?.toggleAttribute('data-no-actions', !adjustable);
         if (input && adjustable) {
             input.min = String(current.min);
             input.max = String(current.max);

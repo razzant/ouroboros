@@ -504,7 +504,8 @@ class Reader:
             return False, 'no row read was recorded before this event (a stand error)'
         if not now:
             return False, f'the row read ({place["id"]}) is gone from the feed'
-        # On the screen: when the bar enters the flow under a phone keyboard the band's top moves, the text must not.
+        # On the screen: when a phone keyboard rises or falls the room's height and its composer's air change, the text
+        # read must not move.
         moved = now['y'] - place['y']
         return abs(moved) <= TOLERANCE, f'the row read ({place["id"]}) moved {moved:+.1f}px on the screen'
 

@@ -113,7 +113,9 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    touch and keyboard open, never hover alone. A host notice says what happened in one phrase of
    owner words, then the owner's next step when there is one (a control, a place in Settings, or that
    Ouroboros retries by itself once the retry is scheduled); its codes, raw errors, paths, worker slots
-   and commits are its details, behind Details for the owner and beside the phrase for the mind. A thing with an accepted name in the field keeps
+   and commits are its details, behind Details for the owner and beside the phrase for the mind
+   (together with any literal `instruction` command). Standalone System rows stay visible to all
+   integrating foci per owner decision 1A (mechanics: `docs/architecture/06-5-planning-memory-and-skills.md`). A thing with an accepted name in the field keeps
    it (subagents, MCP servers, context window, max output tokens, worktrees, fallback models), the
    product's own things keep the product's names (rooms, places, wake-ups), and a plainer paraphrase
    replaces neither. Clarity comes from placement, never from
@@ -542,9 +544,16 @@ breaks the line; Ctrl, Cmd or Alt with Enter send like Enter. Enter sends
 nothing when it commits an input-method composition or the field is empty,
 disabled, read-only or settled, and once when held; a rejected answer keeps
 its draft. A message field grows with its text or placeholder to one cap, then
-scrolls; touch keyboards are asked for a Send label (support varies). Under a phone
-keyboard the composer caps at a quarter of the visible height, keeps a line and 60 px of
-feed; a shorter room sheds air and the capsule row, then feed. Reading back puts the keyboard
+scrolls; touch keyboards are asked for a Send label (support varies). Under a touch
+keyboard the room gets shorter in either layout, and docked the sidebar stays beside it: the
+composer caps at a quarter of the visible height, keeps a line and 60 px of
+feed; a shorter room sheds air and the capsule row, then feed. A docked room too short for its bar
+and one line of its field stays as tall as the window and leaves the typed line to the browser. The composer never rises over the
+bar: its staged files give way and scroll, in one sideways row in a short room, where a staged
+reply scrolls with them above the field's line. A taller room whose composer cannot hold a staged
+reply and staged files with a line and those 60 px is short for them while they stay, and keeps the
+60 px, so what floats above the composer stays clear. A short room whose bar and composer leave no band
+for what floats above the composer shows none of it until the band returns or the keyboard goes down. Reading back puts the keyboard
 away; it asks for prose (capitals, autocorrection, spelling), which may correct code too. Every
 other multiline field — file editors, JSON, settings and widget forms — keeps
 Enter as a line break.
@@ -727,7 +736,8 @@ reply (Replies) is its first line, and the text row with "+", the words, the mic
 Send its last. Its corner is the sheet radius, half its one-line height, and stays as
 the words grow from a capsule to a card. "+", mic and Send ride on the last line.
 The reply panel is concentric (sheet radius less 8 px), without a hairline; the text
-row has no surface. Float and focus shadows add no height (owner 20.10, 1C).
+row has no surface of its own (where a staged reply scrolls under it, it wears the field's).
+Float and focus shadows add no height (owner 20.10, 1C).
 After Quit, the same room, profile and origin restore saved draft text only;
 refused writes keep the field. Restoring never sends.
 
@@ -2488,8 +2498,9 @@ last check failed. Channel reports transport, not permission or a Stop receipt; 
 says its letters door is listening. Pause holds letters and new work; a confirmed channel stays, opening at
 launch or by Reconnect unless Panic holds, for Stop of accepted work and its state-only read-back. Then one
 card: circles in the owner's order, one open, then “Not in a circle” (open while
-no circle exists). An open circle shows its words whole in their author's voice (owner tint for
-the owner's only), Edit (name, words, model, Delete), Add a place and its rows; Delete names how many
+no circle exists). An open circle shows its words in their author's voice (owner tint for
+the owner's only), three lines fading on the shared edge while they run longer, with More beside them to read them
+whole in place; then Edit (name, the whole words, model, Delete), Add a place and its rows; Delete names how many
 places keep their connection and lose its words. No feed, summary or wake list: Main holds attention.
 A circle may have a model, in the place sheet's own chooser: its places think with it unless one has
 its own, and without one they use the consciousness model; the head names it only when it has one
@@ -3946,8 +3957,9 @@ column) a name still cut leaves the consciousness chip its brain and mark, its a
 state; a desk's panel beside Main keeps the chip's word. Panic and ×
 never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the navigation decision).
 In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
-Files keeps location and actions in the band, its divider at the window top; the filter heads the list, which
-scrolls under the shared fade. Circles ends the band with New circle; Widgets' band holds its name alone, as low as the name needs without the macOS band.
+Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
+head the list, which scrolls under the shared fade. The list gives the folder's own entries first and its hidden (dot)
+ones after them in the meta ink; the switch starts on, and off it leaves those out. Circles ends the band with New circle while its creation form is closed; Widgets' band holds its name alone, as low as the name needs without the macOS band.
 Files shows the folder's list and the chosen file side by side while its own width holds both (the `files`
 container, 700 px); narrower, the list comes first and a chosen file replaces it with a round Back to its folder, which
 keeps an unsaved draft: the file's row says `unsaved` (a new file's draft has its own row at the top) and reopens
@@ -3992,9 +4004,9 @@ the capsule row's upper side, whatever the composer holds above that row (a stag
 read yet. The top edge is separate from the desktop
 title-band strip. A note or the search sheet floats above it as the capsules do (a Project's status note, in its flow,
 stands below it). The blur belongs to the edge, not to a chip, so it applies in both themes; without backdrop blur,
-or with reduced transparency, a stronger room-colour tint alone fades the edge. While typing in Telegram the feed still passes
+or with reduced transparency, a stronger room-colour tint alone fades the edge. While typing, the feed still passes
 under both. The newest line and time rest just above the measured composer. Reading history holds the passage in place, as it does in a shorter window, and the feed still scrolls.
-Other phone keyboards keep the bar and composer in flow. In a dark room the bar's capsules are the composer
+In a dark room the bar's capsules are the composer
 chips' glass (the capsule's veil over a blur of what passes under it), on the desk as on a phone; light keeps white
 capsules at the top as at the bottom. Panic keeps its ink above 4.5:1 on that glass over the reddest card: a lighter
 ink over a light veil, still glass beside its neighbours.
@@ -4104,9 +4116,10 @@ Inside Telegram the page announces readiness, fills the screen (fullscreen if gr
 and disables swipe-down so lists scroll. Telegram owns Back while a layer is open, Close otherwise; the page
 then draws no Back. Its bars take the room's colour; System appearance follows Telegram's theme. Safe areas apply
 on all sides (`web/modules/host_telegram.js`). Fullscreen sections share one title baseline beside the drawer
-picture and one action, 12px clear of both host buttons (108px, 100px safe sides). Below 416px that row cannot hold
-the name beside the action, so the action takes the line under it and the name stays whole, ending in an ellipsis
-only at the host's buttons. The rail stays below. A room's bar is Telegram's row itself ("Telegram's shared row").
+picture and one action, 12px clear of both host buttons (108px, 100px safe sides); the name ends a gap before the
+action as it is drawn, whatever its label's length. Where that row cannot hold the name (at least 4rem) beside the
+action, the action takes the line under it and the name stays whole, ending in an ellipsis only at the host's buttons.
+The rail stays below. A room's bar is Telegram's row itself ("Telegram's shared row").
 
 Enforcement: `tests/test_design_system_gate_browser.py` visits every registered
 page and Settings' home and pages in WebKit and Chromium at 320, 360, 390, a Telegram-like

@@ -442,7 +442,7 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
 .rw-back {
     position: absolute;
     z-index: 6;
-    inset-inline-start: 0;
+    inset-inline-start: 0;  /* the composer's start, as ↓ stands at its end, in either writing direction */
     bottom: calc(100% + var(--space-2));
     display: inline-flex;
     align-items: center;
