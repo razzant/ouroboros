@@ -894,6 +894,10 @@ test('Appearance: how size works on this surface is said once, in the Size row a
     assert.equal(size.hasAttribute('data-no-actions'), true);
     assert.match(notes[0].textContent, /^This browser sets the size of the page/);
     assert.equal(page.row('appearance:theme').hasAttribute('data-no-actions'), false, 'the strip beside Theme keeps its place');
+    // Where the slider stands, it is described by the row's caption and this note, as Language's select by its own.
+    const described = (size.querySelector('[data-interface-size-input]').getAttribute('aria-describedby') || '').split(/\s+/);
+    assert.deepEqual(described.map((id) => page.container.querySelector(`[id="${id}"]`)),
+        [size.querySelector('[data-setting-meta]'), notes[0]]);
 });
 
 test('a switch a page draws by hand is stamped as a switch, so a narrow row keeps it at its end', async (t) => {
