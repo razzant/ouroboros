@@ -220,7 +220,12 @@ test('a Files dialog takes its tone from its caller, never from its words', asyn
         vm.runInContext(source.match(new RegExp(`    async function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
     await context.showModal({ title: 'Delete the note?', message: 'This cannot be undone.', confirmLabel: 'Delete' });
     await context.showModal({ title: 'Remove the note?', message: 'This cannot be undone.', confirmLabel: 'Remove', danger: true });
-    assert.deepEqual(asked.splice(0).map((options) => options.danger), [false, true], 'the word Delete is not red and Remove is when the caller says so');
+    // Without a label of its own a Files dialog passes none (the shared dialog names its button), never an unasked "OK"
+    // (the fallback no caller used went with the owner's decision of 27.11.2026, #4373 item 2; review N3).
+    await context.showModal({ title: 'Proceed?', message: 'Check.' });
+    assert.deepEqual(asked.map((options) => options.confirmLabel), ['Delete', 'Remove', undefined], 'the caller\'s label, or none');
+    assert.deepEqual(asked.splice(0, 2).map((options) => options.danger), [false, true], 'the word Delete is not red and Remove is when the caller says so');
+    asked.splice(0);
     // Each of the page's three dialogs, opened by its own action, says its tone: leaving unsaved edits and deleting are
     // destructive, a new folder is not (whatever their words).
     context.state.editorDirty = true;
