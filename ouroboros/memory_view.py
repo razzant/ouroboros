@@ -1095,8 +1095,8 @@ def _repeat_tag(item: Mapping[str, Any]) -> str:
     n = int(item.get("occurrences") or 1)
     if n <= 1:
         return ""
-    first = item.get("first") or item.get("address") or ""
-    return f", repeated ×{n}, {first}..{item['address']}"
+    lo, hi = item.get("stored_bounds") or (item.get("first") or item["address"], item.get("last") or item["address"])
+    return f", repeated ×{n}, {lo}..{hi}"
 
 
 def _row_pointer(item: Mapping[str, Any], what: str) -> str:
@@ -1116,13 +1116,15 @@ def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
     """All a range line reads of its rows (``_rows_line``): how many, how many are my replies, reactions and host
     notices, and the time and address of the first and the last by position; a price of the line is keyed by it."""
     first = min(items, key=lambda i: i.get("first_pos", i["pos"]))
-    last = max(items, key=lambda i: i["pos"])
+    last = max(items, key=lambda i: i.get("last_pos", i["pos"]))
     total = sum(int(item.get('occurrences', 1)) for item in items)
     hosts = sum(int(item.get('occurrences', 1)) for item in items if item['kind'] == 'host')
     first_ts = str(first.get("first_ts") or first["ts"])
-    first_addr = str(first.get("first") or first["address"])
+    last_ts = str(last.get("last_ts") or last["ts"])
+    first_addr = str((first.get("stored_bounds") or (first.get("first") or first["address"],))[0])
+    last_addr = str((last.get("stored_bounds") or (None, last.get("last") or last["address"]))[1])
     return (total, sum(item['kind'] == 'ouroboros' for item in items), sum(item['kind'] == 'place_fact' for item in items),
-            hosts, first_ts, first_addr, str(last['ts']), last['address'])
+            hosts, first_ts, first_addr, last_ts, last_addr)
 
 
 def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:

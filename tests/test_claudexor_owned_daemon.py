@@ -3313,7 +3313,8 @@ def test_daemon_env_strips_serving_ouroboros_roots_and_preserves_host_and_locato
     # Clean delegated shell (no explicit root/port) uses OUROBOROS_CLIENT_PORT_FILE:
     monkeypatch.delenv("OUROBOROS_DATA_DIR", raising=False)
     assert stand_mod.live_url() == "http://127.0.0.1:9876"
-    # Nested carried pinned Node survives when data_root has no local prepared node:
+    # Nested carried pinned Node survives when data_root has no local prepared node, and restores auto driver:
+    monkeypatch.delenv("PLAYWRIGHT_NODEJS_PATH", raising=False)
     monkeypatch.setenv("OUROBOROS_PINNED_NODE_CARRIED", "/opt/carried/node")
     # Operator-defined PYTHONPYCACHEPREFIX outside DATA_DIR survives:
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(user_cache))
@@ -3323,6 +3324,8 @@ def test_daemon_env_strips_serving_ouroboros_roots_and_preserves_host_and_locato
     assert stop_env["OUROBOROS_OWNER_DATA_ROOT"] == str(data_dir)
     assert stop_env["OUROBOROS_CLIENT_PORT_FILE"] == str(data_dir / "state" / "server_port")
     assert stop_env["OUROBOROS_PINNED_NODE_CARRIED"] == "/opt/carried/node"
+    assert stop_env["PLAYWRIGHT_NODEJS_PATH"] == "/opt/carried/node"
+    assert stop_env["OUROBOROS_PLAYWRIGHT_NODE_SELECTED"] == "/opt/carried/node"
 
 
 def test_status_payload_fans_out_the_independent_daemon_reads(monkeypatch, tmp_path):

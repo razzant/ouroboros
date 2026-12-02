@@ -545,7 +545,7 @@ def folded_rooms(groups: Iterable[Mapping[str, Any]], gone: Mapping[str, Iterabl
     words = {ident.removeprefix("bare:") for ident in gone.get("F6w", ())}
     lined = {g["key"] for g in groups if group_form(g, gone) or g["key"] in gone.get("F6a", ())}
     def needs_telling(group, room):
-        if not any(_kind(word) in ("owner", "told", "untold") for word in room["words"]):
+        if not any(_kind(word) in ("owner", "told", "untold") for word in room["words"]) and not any(_fold_owing(f) for f in folds(room)):
             return False
         counted = group["key"] in gone.get("F6a", ()) and "unread" in gone.get("F6a", ())
         if group["key"] in lined and not counted:
@@ -554,7 +554,7 @@ def folded_rooms(groups: Iterable[Mapping[str, Any]], gone: Mapping[str, Iterabl
                    for word in room["words"])
     return [room for _first, room in sorted(
         (item["first"], item["room_id"]) for group in groups for item in group["rooms"]
-        if item["engaged"] and not item.get("overheard") and item["words"] and needs_telling(group, item))]
+        if item["engaged"] and not item.get("overheard") and (item["words"] or folds(item)) and needs_telling(group, item))]
 
 
 def owner_items(groups: Iterable[Mapping[str, Any]]) -> Dict[str, Mapping[str, Any]]:

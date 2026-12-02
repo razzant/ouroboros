@@ -696,6 +696,14 @@ def _holding_room(snapshot, level):
 
 
 def _rows_reader(room_id, rows):
+    with_pos = [r for r in rows if isinstance(r.get("pos"), int)]
+    if with_pos:
+        low = min(with_pos, key=lambda r: r.get("first_pos", r["pos"]))
+        high = max(with_pos, key=lambda r: r.get("last_pos", r["pos"]))
+        lo = (low.get("stored_bounds") or (low.get("first") or low.get("address"),))[0]
+        hi = (high.get("stored_bounds") or (None, high.get("last") or high.get("address")))[1]
+        if lo and hi:
+            return f"memory_read(room_id='{room_id}', rows=true, from='{lo}', to='{hi}')"
     addresses = [r["address"] for r in rows if r.get("address")]
     span = f", from='{addresses[0]}', to='{addresses[-1]}'" if addresses else ""
     return f"memory_read(room_id='{room_id}', rows=true{span})"

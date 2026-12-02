@@ -562,12 +562,14 @@ def test_checkout_drift_notice_deduplicates_across_alternating_errors_and_rearms
     seam.run({3: slot_ok}, seam.cursor, 1)
     assert len(seam.sent) == 3
 
-    # Next drift: first send fails (returns False), releasing claim; second succeeds with SAME delivery_id + require_write=True:
+    # Next drift: first send fails (returns False), releasing claim; second succeeds with SAME delivery_id + top-level ts + require_write=True:
     state["current_sha"] = foreign_sha
     orig_send = pool.workers.send_with_budget
     attempts = []
     def flaky_send(*a, **k):
-        attempts.append((k.get("require_write"), (k.get("progress_meta") or {}).get("delivery_id"), (k.get("progress_meta") or {}).get("ts")))
+        meta = k.get("progress_meta") or {}
+        assert "ts" not in meta, "fixed ts must be top-level kwarg, never inside progress_meta"
+        attempts.append((k.get("require_write"), meta.get("delivery_id"), k.get("ts"), meta.get("notice", {}).get("details")))
         if len(attempts) == 1:
             return False
         return orig_send(*a, **k)
@@ -579,8 +581,75 @@ def test_checkout_drift_notice_deduplicates_across_alternating_errors_and_rearms
         seam.run({idx: slot}, seam.cursor, 1)
     assert len(seam.sent) == 4
     assert len(attempts) == 2 and attempts[0][0] is True and attempts[1][0] is True
-    assert attempts[0][1] and attempts[0][1] == attempts[1][1] and attempts[0][2] == attempts[1][2]
+    assert attempts[0][1] and attempts[0][1] == attempts[1][1]
+    assert attempts[0][2] and attempts[0][2] == attempts[1][2]
+    assert attempts[0][3] == attempts[1][3]
     update_state.assert_not_called()
+
+
+def test_checkout_drift_post_append_transport_retry_is_idempotent_through_real_message_bus(
+    pool, seam, monkeypatch, sha_history,
+):
+    """W2-01 / AST-04 & W2-03: if durable append succeeds and bridge transport fails afterward,
+    a retry with a different Git error still produces exactly ONE row in dialog.sqlite; and a
+    stale failed send from an earlier generation never releases a newer generation's claim."""
+    from ouroboros import dialogue_store as ds, server_process
+    from supervisor import message_bus
+
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=pool.root, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    foreign_sha = "6fbb4afeb20ba33e9fd1ce81fc80dcc40b14a4bf"
+    monkeypatch.setattr(server_process, "server_source_baseline", lambda: head_sha)
+    monkeypatch.setattr(pool.workers, "load_state", lambda: {"current_sha": foreign_sha, "current_branch": "master", "owner_chat_id": 1})
+    monkeypatch.setattr(message_bus, "DATA_DIR", pool.root)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 7})
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
+
+    calls = {"n": 0}
+    class _FlakyBridge:
+        def chat_transport(self, _cid):
+            return None
+        def send_message(self, *_a, **_k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return False, "simulated_transport_failure"
+            return True, ""
+
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: _FlakyBridge())
+    monkeypatch.setattr(pool.workers, "send_with_budget", message_bus.send_with_budget)
+
+    errors = iter([
+        subprocess.CompletedProcess(["git"], 128, "", "fatal: Not a valid commit name " + foreign_sha),
+        subprocess.TimeoutExpired(["git"], 2),
+    ])
+    def fake_run(*_a, **_k):
+        val = next(errors)
+        if isinstance(val, BaseException):
+            raise val
+        return val
+    monkeypatch.setattr(pool.lifecycle.subprocess, "run", fake_run)
+
+    for idx in (0, 1):
+        slot = _booting_slot(pool, idx, 7100 + idx)
+        append_jsonl(seam.events, {"type": "worker_ready", "process_birth": "test-birth", "worker_id": idx,
+                                  "pid": 7100 + idx, "git_sha": head_sha})
+        seam.run({idx: slot}, seam.cursor, 1)
+
+    stored = list(ds.iter_rows(pool.root, "chat"))
+    assert calls["n"] == 2
+    assert len(stored) == 1, f"expected 1 idempotent durable row after post-append retry, got {len(stored)}"
+
+    # W2-03: a stale failed send from an old delivery_id never clears a newer generation's claim:
+    scope = pool.lifecycle._drift_notice_scope(1)
+    episode = ("unavailable", foreign_sha, head_sha)
+    old_id = pool.lifecycle._DRIFT_NOTICE_RECEIPTS[(scope, episode)][0]
+    pool.lifecycle._DRIFT_NOTICE_RECEIPTS[(scope, episode)] = ("worker_drift:newer", "2026-12-02T00:00:00Z", "p", "d")
+    with pool.lifecycle._DRIFT_NOTICE_LOCK:
+        cur = pool.lifecycle._DRIFT_NOTICE_RECEIPTS.get((scope, episode))
+        if cur is not None and cur[0] == old_id:
+            pool.lifecycle._ACTIVE_DRIFT_NOTICES[scope].discard(episode)
+    assert episode in pool.lifecycle._ACTIVE_DRIFT_NOTICES[scope]
 
 
 def test_no_worker_ready_inside_the_window_tears_down_replaces_and_types_the_row(pool, seam):

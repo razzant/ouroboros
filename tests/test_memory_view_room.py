@@ -1412,6 +1412,29 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
     assert comp_src["read"]["arguments"]["to"] == drift_a_item["address"]
     f7p_counts = mff.form_counts(snap, mv.FloorLevel((("F7p", (drift_a_item["address"],)),)))
     assert f7p_counts["emergency"]["room openings"]["sources"] == 3
+    # W2-02 / W2-2: _rows_reader and holding_room["largest"] cover full stored_bounds (first..last, incl. imported order):
+    assert f"from='{drift_a_item['first']}', to='{drift_a_item['last']}'" in mff._rows_reader("1", [drift_a_item])
+    imported_item = {
+        **drift_a_item,
+        "pos": 10, "first_pos": 10, "last_pos": 40,
+        "address": "row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa",
+        "first": "row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa",
+        "last": "row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb",
+        "stored_bounds": ("row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa", "row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb"),
+        "occurrences": 2,
+    }
+    assert "from='row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa', to='row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb'" in mv._rows_line(snap.room, [imported_item])
+    assert "from='row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa', to='row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb'" in mff._rows_reader("1", [imported_item])
+    assert "repeated ×2, row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa..row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb" in mv._row_pointer(imported_item, "words")
+    # W2-04: folded_rooms still preserves an engaged room holding owed folds + unread even without owner/told/untold words:
+    folded_only_group = {
+        "key": "proj:foldonly", "label": "FoldOnly", "latest": _ts(25), "running": [], "place": False,
+        "rooms": [{"room_id": "9999", "label": "FoldOnly", "engaged": True, "overheard": False, "first": 1,
+                   "words": [{"id": "9999:r1", "kind": "human", "owner_side": False, "rank": 2, "pos": 5, "ts": _ts(25), "address": "row:9999@1#aa"}],
+                   "folds": [{"count": 2, "owing": 2, "from": "a", "to": "b", "sentence": "folded"}],
+                   "notes": [], "tasks": [], "facts": {}}],
+    }
+    assert "9999" in conv_forms.folded_rooms([folded_only_group], {"F6a": ("proj:foldonly",)})
 
     # 2) Other conversations (Project alpha looking at Main & host-only beta):
     proj_task = {"id": "p-root", "chat_id": rooms["alpha"], "project_id": "alpha"}

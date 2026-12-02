@@ -406,7 +406,11 @@ def _daemon_env(
     env["OUROBOROS_OWNER_DATA_ROOT"] = str(data_root)
     env["OUROBOROS_CLIENT_PORT_FILE"] = str(port_file)
     if not carry_pinned_node(env, str(data_root)) and prior_carried:
+        from ouroboros.node_runtime import _explicit_driver_node, _write_driver_node
+
         env["OUROBOROS_PINNED_NODE_CARRIED"] = prior_carried
+        if not _explicit_driver_node(env):
+            _write_driver_node(env, prior_carried, selected=True)
     env["CLAUDEXOR_CONFIG_DIR"] = str(config_dir)
     # Loopback-only ephemeral port is the engine default; scrub operator-level overrides that cross homes.
     for crossing in ("CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT"):
