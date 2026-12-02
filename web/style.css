@@ -13322,9 +13322,11 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .
    One action ends that row; rails and further actions keep their nodes below. Rooms keep their placement. */
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header {
     position: relative;
-    container: tgrow / inline-size;
     --telegram-header-start: 108px;
     --telegram-header-end: 100px;
+    /* The row's one action is as wide as its label, which a translation sets: host_telegram.js measures it as drawn
+       (--telegram-row-action, absent while the row holds none) and the name's track ends a gap before it. */
+    --telegram-title-end: calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2));
     --touch-target-min: 44px;
     --control-h-float: var(--touch-target-min);
     --telegram-row-top: calc(var(--inset-top) - var(--tg-content-safe-area-inset-top));
@@ -13355,21 +13357,15 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-
     clip-path: none;
     grid-area: auto;
 }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:is(:has(> .app-page-toolbar), [data-controls]) {
-    --telegram-title-end: calc(var(--telegram-header-end) + 96px);
-}
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) {
     position: absolute; top: var(--telegram-row-top); right: var(--telegram-header-end); grid-area: auto;
 }
-/* The row keeps the name at least 4rem beside that action: 156px before it (the host's 108px, ☰ and its gap), 196px
-   after (the host's 100px and the action's 96px), less the row's 24px of padding. Narrower, the action keeps its node
-   below with the others and the name takes the row up to the host's buttons, ellipsizing there. The action stays the
-   box its finger's reach is measured from (ui.css .ui-hit-area): unpositioned, that reach spread over the header and
-   took the presses of the tabs beside it. */
-@container tgrow (max-width: calc(328px + 4rem - 0.02px)) {
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) { position: relative; inset: auto; }
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
-}
+/* Where the row cannot keep the name its least width beside the action as drawn, host_telegram.js says so
+   (data-telegram-row-full): the action keeps its node below with the others and the name takes the row up to the host's
+   buttons, ellipsizing there. The action stays the box its finger's reach is measured from (ui.css .ui-hit-area):
+   unpositioned, that reach spread over the header and took the presses of the tabs beside it. */
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) { position: relative; inset: auto; }
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
 /* Below the host's row a rail and the actions that left the row share lines in flow: an action that does not fit
    beside the tabs starts the next line, so no action, the last or another (Skills' Update), stands over a tab. */
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:has(> .app-page-toolbar):has(> .app-page-title-block .app-tab-strip) {
@@ -13382,9 +13378,6 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section
    it is the list alone: the page's name and controls are not shown over it (the row shows the place). */
 @container sectionplace (min-width: 40rem) {
     html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-title { display: none; }
-    /* Two panes hold the action in the row at any width, so their header is no size container: the lead over the
-       rail reads the place's box there (ui.css --section-rail-w), as the shell's columns do. */
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place > .app-page-header { container-type: normal; }
 }
 @container sectionplace (max-width: calc(40rem - 0.02px)) {
     html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-lead { display: none; }

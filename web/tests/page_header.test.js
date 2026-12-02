@@ -82,53 +82,72 @@ test('Back is the shell\'s round control; its words are written only for a retur
     assert.doesNotMatch(html, /shell-back-label/);
 });
 
+// The rules of a stylesheet's section, flat (a query's rules too): each selector with its `:is()` alternatives as a set
+// and its declarations by property, so neither the order of alternatives nor the spacing is read as a fact.
+function rulesOf(css) {
+    return [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selector, body]) => ({
+        selector: selector.trim().replace(/\s+/g, ' '),
+        is: new Set([...selector.matchAll(/:is\(((?:[^()]|\([^()]*\))*)\)/g)].flatMap(([, list]) => list.split(',').map((part) => part.trim()))),
+        body: Object.fromEntries(body.split(';').map((line) => line.split(':')).filter(([name, ...value]) => name.trim() && value.length)
+            .map(([name, ...value]) => [name.trim(), value.join(':').trim().replace(/\s+/g, ' ')])),
+    }));
+}
+
 test('Telegram sections keep a visible drawer control and one title baseline inside both host buttons', () => {
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
     const telegram = css.slice(css.indexOf('/* A section shares Telegram'));
-    assert.match(telegram, /--telegram-header-start: 108px/);
-    assert.match(telegram, /--telegram-header-end: 100px/);
-    assert.match(telegram, /> \.app-page-leading \{[^}]*display: flex;/);
-    assert.match(telegram, /:is\(\.app-page-title, \.app-page-lead-title\) \{/);
-    assert.doesNotMatch(telegram, /> \.app-page-leading \{ display: none;/);
-    // Below the width that holds the name (4rem) beside the row's last action, the action leaves the row and the name
-    // keeps its place to the host's buttons (at 320 and 350 px it was 0px wide); the row's own width decides, in CSS.
-    assert.match(telegram, /> \.app-page-header \{\n    position: relative;\n    container: tgrow \/ inline-size;/);
-    const narrow = telegram.slice(telegram.indexOf('@container tgrow (max-width: calc(328px + 4rem - 0.02px)) {'));
-    assert.ok(telegram.includes('@container tgrow (max-width: calc(328px + 4rem - 0.02px)) {'), 'the row\'s own query');
-    // Out of the row the action stays positioned: its finger's reach (ui.css .ui-hit-area) is measured from its own
-    // box, never the header's (a static Refresh took the presses of every Skills tab at 320 and 350 px).
-    // The row's action is a toolbar's last button, Logs' Clear or Costs' Refresh (each a page's own band command).
-    assert.match(narrow.slice(0, narrow.indexOf('\n}')), /:is\(\.app-page-toolbar > button:last-child, \.logs-clear-list, \.costs-refresh\) \{ position: relative; inset: auto; \}[\s\S]*:is\(\.app-page-title, \.app-page-lead-title\) \{ right: var\(--telegram-header-end\); \}/);
-    assert.doesNotMatch(telegram, /button:last-child, \.logs-clear-list, \.costs-refresh\) \{ position: static/);
-    // The name ends in an ellipsis: a block whose line is the row's height (a flex box cut "Consciousne" mid-letter).
-    assert.match(telegram, /:is\(\.app-page-title, \.app-page-lead-title\) \{[^}]*display: block;\n    line-height: var\(--touch-target-min\);/);
-    assert.doesNotMatch(telegram.slice(telegram.indexOf(':is(.app-page-title, .app-page-lead-title) {'), telegram.indexOf('grid-area: auto;\n}', telegram.indexOf(':is(.app-page-title, .app-page-lead-title) {'))), /display: flex/);
-    assert.match(telegram, /:is\(\.app-page-toolbar > button:last-child, \.logs-clear-list, \.costs-refresh\) \{\n    position: absolute;/, 'a wide row keeps the action in it');
+    const rules = rulesOf(telegram);
+    const header = rules.filter(({ selector }) => selector.endsWith('> .app-page-header'));
+    assert.ok(header.some(({ body }) => body['--telegram-header-start'] === '108px' && body['--telegram-header-end'] === '100px'));
+    assert.ok(rules.some(({ selector, body }) => selector.endsWith('> .app-page-header > .app-page-leading') && body.display === 'flex'));
+    assert.ok(!rules.some(({ selector, body }) => selector.endsWith('> .app-page-leading') && body.display === 'none'));
+    // The name is a block whose line is the row's height: centred, and a long name ends in an ellipsis (a flex box cut
+    // "Consciousne" mid-letter).
+    const names = rules.filter(({ is, body }) => is.has('.app-page-title') && is.has('.app-page-lead-title') && body.position === 'absolute');
+    assert.deepEqual(names.map(({ body }) => [body.display, body['line-height']]), [['block', 'var(--touch-target-min)']]);
+    // The row's one action (a toolbar's last button, Logs' Clear, Costs' Refresh) is as wide as its label, which a
+    // translation sets: host_telegram.js measures it as drawn and the name's track ends a gap before it, never a fixed
+    // allowance (a translated Refresh covered the name's end at 416 and 430 px when the row reserved 96 px); and where
+    // the name would keep less than its least width beside it, the action leaves the row (data-telegram-row-full) and
+    // the name keeps its place to the host's buttons. No width of the row stands in for the action's.
+    const action = ['.app-page-toolbar > button:last-child', '.logs-clear-list', '.costs-refresh'];
+    const actions = rules.filter(({ is }) => action.every((alternative) => is.has(alternative)));
+    const full = ({ selector }) => selector.includes('[data-telegram-row-full]');
+    assert.deepEqual(actions.filter((rule) => !full(rule)).map(({ body }) => [body.position, body.right]), [['absolute', 'var(--telegram-header-end)']],
+        'a row that holds both keeps the action in it');
+    // Out of the row the action stays positioned: its finger's reach (ui.css .ui-hit-area) is measured from its own box,
+    // never the header's (a static Refresh took the presses of every Skills tab at 320 and 350 px).
+    assert.deepEqual(actions.filter(full).map(({ body }) => [body.position, body.inset]), [['relative', 'auto']], 'out of the row');
+    assert.deepEqual(names.length && rules.filter((rule) => full(rule) && rule.is.has('.app-page-title') && rule.is.has('.app-page-lead-title'))
+        .map(({ body }) => body.right), ['var(--telegram-header-end)'], 'the name takes the row up to the host\'s buttons');
+    const ends = rules.filter(({ body }) => '--telegram-title-end' in body).map(({ body }) => body['--telegram-title-end']);
+    assert.ok(header.some(({ body }) => body['--telegram-title-end'] === 'calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2))'), ends);
+    assert.ok(ends.every((end) => !/\+ \d+px/.test(end)), `no fixed allowance for the action: ${ends}`);
+    assert.doesNotMatch(telegram, /@container tgrow/);
+    // The header is no size container: the lead over the rail reads the place's box (ui.css --section-rail-w), as the
+    // shell's columns do; as one, Logs' chips stood 24 px left of the rail's end at 1200 px.
+    assert.ok(!header.some(({ body }) => 'container' in body || 'container-type' in body), 'the header measures nothing');
     // A page's name takes the host row's one title slot: a page alone, and two panes of an automatic view; a list
     // alone (the automatic view in one column) keeps the place's name.
-    const hide = (view) => `.section-place[data-section-view="${view}"] > .app-page-header .app-page-title { display: none; }`;
-    const two = telegram.slice(telegram.indexOf('@container sectionplace (min-width: 40rem) {'));
-    assert.ok(telegram.indexOf('@container sectionplace (min-width: 40rem) {') > 0 && two.slice(0, two.indexOf('\n}')).includes(hide('auto')),
+    const hidden = (view, part) => rules.filter(({ selector, body }) => selector.endsWith(`.section-place[data-section-view="${view}"] > .app-page-header ${part}`)
+        && body.display === 'none');
+    const two = rulesOf(telegram.slice(telegram.indexOf('@container sectionplace (min-width: 40rem) {')).split('\n}')[0]);
+    assert.ok(two.some(({ selector, body }) => selector.endsWith('.section-place[data-section-view="auto"] > .app-page-header .app-page-title') && body.display === 'none'),
         'two panes of the automatic view hide the place\'s title under the page\'s name');
-    assert.ok(telegram.includes(hide('page')));
-    assert.equal(telegram.split(hide('auto')).length, 2, 'only inside the two-pane query');
-    // Two panes: the header is no size container, so the lead over the rail reads the place's box for 100cqi
-    // (ui.css --section-rail-w); as one, Logs' chips stood 24 px left of the rail's end at 1200 px.
-    const unsized = '.section-place > .app-page-header { container-type: normal; }';
-    assert.ok(two.slice(0, two.indexOf('\n}')).includes(unsized), 'two panes keep the place\'s box');
-    assert.equal(telegram.split(unsized).length, 2, 'only inside the two-pane query');
+    assert.equal(hidden('auto', '.app-page-title').length, 1, 'only inside the two-pane query');
+    assert.equal(hidden('page', '.app-page-title').length, 1);
     // One column of the automatic view is the list alone: neither the page's name nor its controls (Logs' chips and
     // Clear) stand in the host row over it; a page alone keeps its lead.
-    const lead = (view) => `.section-place[data-section-view="${view}"] > .app-page-header .app-page-lead { display: none; }`;
-    const one = telegram.slice(telegram.indexOf('@container sectionplace (max-width: calc(40rem - 0.02px)) {'));
-    assert.ok(telegram.includes('@container sectionplace (max-width: calc(40rem - 0.02px)) {') && one.slice(0, one.indexOf('\n}')).includes(lead('auto')),
+    const one = rulesOf(telegram.slice(telegram.indexOf('@container sectionplace (max-width: calc(40rem - 0.02px)) {')).split('\n}')[0]);
+    assert.ok(one.some(({ selector, body }) => selector.endsWith('.section-place[data-section-view="auto"] > .app-page-header .app-page-lead') && body.display === 'none'),
         'the list alone shows no lead in the host row');
-    assert.equal(telegram.split(lead('auto')).length, 2, 'only below the two-pane query');
-    assert.ok(!telegram.includes(lead('page')), 'a page alone keeps its name and controls');
+    assert.equal(hidden('auto', '.app-page-lead').length, 1, 'only below the two-pane query');
+    assert.equal(hidden('page', '.app-page-lead').length, 0, 'a page alone keeps its name and controls');
     // The controls it does not show keep no room from the place's name (Clear's 96px clipped "Dashboard").
-    const room = (view) => `.section-place[data-section-view="${view}"] > .app-page-header { --telegram-title-end: var(--telegram-header-end); }`;
-    assert.ok(one.slice(0, one.indexOf('\n}')).includes(room('auto')), 'the list alone gives its name the whole slot');
-    assert.ok(!telegram.includes(room('page')), 'a page alone keeps the room its controls take');
+    const room = (view) => ({ selector, body }) => selector.endsWith(`.section-place[data-section-view="${view}"] > .app-page-header`)
+        && body['--telegram-title-end'] === 'var(--telegram-header-end)';
+    assert.ok(one.some(room('auto')), 'the list alone gives its name the whole slot');
+    assert.ok(!rules.some(room('page')), 'a page alone keeps the room its controls take');
 });
 
 test('page headers retain their toolbar contract with an optional chrome recipe', () => {

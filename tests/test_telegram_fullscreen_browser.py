@@ -490,3 +490,57 @@ def test_a_telegram_tablet_band_shows_one_title_and_telegrams_back_alone(shell_u
     assert len(wide['titles']) == 1 and wide['backs'] == 0 and wide['below']['twoColumns'], wide
     # Each column's first visible row starts within a step or two of the band, never under it, never after a void.
     assert -0.5 <= wide['below']['row'] <= 40 and -0.5 <= wide['below']['content'] <= 40, wide
+
+
+# Telegram's shared row holding a page's name and its one action, as drawn: the name's ink (clipped at its box, where an
+# ellipsis ends it), the action's box, whether the action stands in the host's row or on the line under it, and whether
+# a press at the action's centre reaches it.
+ROW_FIT = """(page) => {
+    const header = document.querySelector(`#page-${page} > .app-page-header`);
+    const drawn = (el) => { const r = el.getBoundingClientRect(); return el.getClientRects().length && r.width > 0 && r.height > 0; };
+    const name = [...header.querySelectorAll('.app-page-title, .app-page-lead-title')].find(drawn);
+    const action = [...header.querySelectorAll(':scope > .app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh')].find(drawn);
+    if (!name || !action) return {name: name?.textContent || null, action: action?.textContent || null};
+    const n = name.getBoundingClientRect(), a = action.getBoundingClientRect(), range = document.createRange();
+    range.selectNodeContents(name);
+    const at = document.elementFromPoint(a.left + a.width / 2, a.top + a.height / 2);
+    return {name: name.textContent.trim(), label: action.textContent.trim(), width: innerWidth,
+        ink: Math.min(range.getBoundingClientRect().right, n.right), nameBox: [n.left, n.top, n.right, n.bottom],
+        actionBox: [a.left, a.top, a.right, a.bottom], gap: parseFloat(getComputedStyle(header).columnGap),
+        pressable: action === at || action.contains(at)};
+}"""
+# The interface in another language, as an install's translation memory paints it (web/modules/i18n.js applyPayload).
+GERMAN = """async () => { (await import('/static/modules/i18n.js')).applyPayload({language: 'de', english: false, revision: 1, entries: {
+    Costs: {text: 'Ausgaben'}, Refresh: {text: 'Aktualisieren'}, Logs: {text: 'Protokolle'}, Clear: {text: 'Leeren'}}}); }"""
+
+
+@pytest.mark.parametrize('width', [390, 416, 430])
+def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_takes_the_line_under_it(shell_ui, width):
+    """Owner decision 27.11.2026 (#4373 item 3) put Costs' Refresh in its header, Telegram's shared row on a phone, where
+    a translated "Aktualisieren" covered the end of "Ausgaben" at 416 and 430 px while the row reserved a fixed 96 px for
+    any page's action (review A1). The row is fitted to its action as drawn: the name's ink ends a gap before the action,
+    or, where the row cannot hold the name beside it, the action takes the line under the name. Logs' Clear shares the
+    row. English and translated, at 390, 416 and 430 px: a press at the action's centre reaches it."""
+    page = telegram_page(shell_ui, width, 844, telegram_sdk(fullscreen='grant', insets={'top': 47}, content={'top': 46}))
+    boot(page, shell_ui)
+    page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
+    seen = {}
+    for language in ('en', 'de'):
+        if language == 'de':
+            page.evaluate(GERMAN)
+        for tab in ('costs', 'logs'):
+            open_nav(page, 'dashboard')
+            page.locator(f'#page-dashboard [data-dashboard-tab="{tab}"]').click()
+            rest(page)
+            settle(page)  # the row is fitted on the frame after its action is drawn
+            seen[f'{tab}-{language}'] = fit = page.evaluate(ROW_FIT, 'dashboard')
+            shot(page, f'telegram-row-{tab}-{language}-{width}-{shell_ui["engine"]}', clip={'x': 0, 'y': 0, 'width': width, 'height': 200})
+    facts(f'telegram-row-fit-{width}-{shell_ui["engine"]}', seen)
+    for key, fit in seen.items():
+        assert fit.get('ink') is not None, (key, fit)
+        name_top, name_bottom, (_, top, _, bottom) = fit['nameBox'][1], fit['nameBox'][3], fit['actionBox']
+        if top < name_bottom - 0.5:  # beside the name, in the host's row
+            assert abs((top + bottom) / 2 - (name_top + name_bottom) / 2) < 1, (key, fit)
+            assert fit['ink'] <= fit['actionBox'][0] - fit['gap'] + 0.5, (key, 'the name ends a gap before the action', fit)
+        assert fit['pressable'], (key, fit)
+    assert seen['costs-de']['label'] == 'Aktualisieren' and seen['costs-de']['name'] == 'Ausgaben', seen
