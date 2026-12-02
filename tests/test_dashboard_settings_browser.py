@@ -317,7 +317,9 @@ def test_costs_shows_subscriptions_from_the_passive_view_alone_and_its_doors_ope
     page, _ = _open(ui, tab="costs")
     door = page.locator('#page-costs .costs-subscriptions [data-costs-account="accounts/codex"]')
     door.wait_for()
-    assert " ".join(door.inner_text().split()) == "Codex 2 in rotation · 1 at the limit · next reset in 5h · 1 out of rotation 1 of 2 have room ›"
+    assert " ".join(door.inner_text().split()) == "Codex 2 in rotation · 1 at the limit · next reset in 5h · 1 out of rotation 1 of 2 have room"
+    # It leaves for Settings: its words end, and the drawn ↗ follows them, never read aloud (#4373 item 8).
+    assert door.locator('.ui-door-sign[data-out][aria-hidden="true"] > svg').count() == 1
     assert door.locator(".dashboard-settings-glyph svg").count() == 1
     assert page.quota_reads and all(urlparse(url).query == "view=quota" for url in page.quota_reads)
     assert not [url for url in ui["reads"] if "/api/claudexor/" in url and "view=quota" not in url], "no other account read from this tab"
