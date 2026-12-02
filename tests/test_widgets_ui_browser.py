@@ -10,6 +10,7 @@ import urllib.parse
 
 import pytest
 
+from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401  pytest fixture: the real SPA over a static server
 from tests.test_ui_smoke_playwright import direct_server_with_data as _direct_server_with_data
 
 direct_server_with_data = _direct_server_with_data
@@ -984,6 +985,47 @@ def test_ui_smoke_widgets_page_has_a_typed_address_and_one_nav_landmark(
             pytest.skip(str(exc))
         raise
 
+
+# What the board says in place of its cards, as drawn: each sentence's part and its words.
+_BOARD_SAYS = """() => [...document.querySelectorAll('#widgets-list > *')].map((node) =>
+    ({part: node.classList.contains('ui-empty'), words: node.textContent.trim()}))"""
+
+
+@pytest.mark.ui_browser
+@pytest.mark.parametrize("engine", ("chromium", "webkit"))
+def test_the_board_says_it_is_loading_then_empty_in_the_shared_empty_part(request, monkeypatch, engine):
+    """Owner decision 27.11.2026 (#4374 item 3): in Widgets the explanation is set in normal type, aligned with the
+    content, as the shared empty part (ui.css). Read as the page draws it: while the board's read is pending it says
+    it is loading, and a settled read with no cards says why the board is empty and what can be done, each sentence
+    the part with its words, however its markup is spelled."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    page = ui["new_page"](viewport={"width": 1280, "height": 800})
+    held, settled = [], []
+
+    def widgets(route):  # held until the board's loading sentence is read, then answered with no cards
+        if settled:
+            route.fulfill(json={"ui_tabs": []})
+        else:
+            held.append(route)
+
+    page.route("**/api/widgets", widgets)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.click('[data-nav-page="widgets"]')
+    for _ in range(200):
+        if held:
+            break
+        page.wait_for_timeout(50)
+    assert held, "the board's read reached the network"
+    loading = page.evaluate(_BOARD_SAYS)
+    settled.append(True)
+    for route in held:
+        route.fulfill(json={"ui_tabs": []})
+    page.wait_for_function("() => document.querySelector('#widgets-list').textContent.includes('No optional widgets yet')")
+    empty = page.evaluate(_BOARD_SAYS)
+    assert loading == [{"part": True, "words": "Loading widgets…"}], loading
+    assert empty == [{"part": True, "words": "No optional widgets yet. Enable a skill with a widget in Extensions to add one."}], empty
 
 
 # In the top window only: every message the Beautiful Context frame posts to it (none is expected; a probe proves

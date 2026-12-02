@@ -6,7 +6,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import vm from 'node:vm';
 import * as portable from '../modules/ui_primitives.js';
 import * as existing from '../modules/ui_helpers.js';
 import { escapeHtmlAttr } from '../modules/utils.js';
@@ -421,7 +420,7 @@ function emptyStateFaults(shared, sheets) {
     return faults;
 }
 
-test('an empty state is one part: ui.css types and inks it, its container places it, Widgets and Files write it', () => {
+test('an empty state is one part: ui.css types and inks it, its container places it, a page never re-types it', () => {
     assert.deepEqual(emptyStateFaults(sharedCss, pageSheets), []);
     // It sets no display of its own, so a hidden one stays hidden where ui.css is the only sheet.
     assert.equal(displayOf(sharedCss, '.ui-empty'), '');
@@ -434,15 +433,9 @@ test('an empty state is one part: ui.css types and inks it, its container places
         { 'page.css': '.list > .ui-empty { font-size: 12px; }\n#board .ui-empty:first-child { color: red; }\n.ui-empty > b { color: red; }' }), [
         '.ui-empty: color is not var(--text-meta)', '.ui-empty pads itself; its container gives the inset',
         'page.css: gives the empty state its own font-size', 'page.css: gives the empty state its own color']);
-    // The writers: Widgets' board says its sentences with the part (nothing here yet, still loading), and Files keeps no
-    // sentence class or recipe of its own (files.test.js opens its notes).
-    const widgets = moduleSources['widgets.js'];
-    const host = { innerHTML: '' };
-    vm.runInContext(`${widgets.match(/^function renderShell\([\s\S]+?\n\}/m)[0]}\nrenderShell(host, []);`, vm.createContext({ host }));
-    assert.match(host.innerHTML, /^<p class="ui-empty">No optional widgets yet\.[^<]+<\/p>$/);
-    const board = [...widgets.matchAll(/(?:list|host)\.innerHTML = '<\w+ class="([^"]*)">/g)].map((match) => match[1]);
-    assert.deepEqual(board, ['ui-empty', 'ui-empty']);
-    assert.doesNotMatch([moduleSources['files.js'], ...Object.values(pageSheets)].join('\n'), /\bfiles-empty\b/);
+    // Files' own recipe for its sentences is gone. The writers are checked where they draw: files.test.js opens Files'
+    // notes; tests/test_widgets_ui_browser.py reads the board's loading and empty sentences in the page.
+    assert.doesNotMatch(Object.values(pageSheets).join('\n'), /\.files-empty\b/);
 });
 
 const moduleSources = Object.fromEntries(fs.readdirSync(new URL('../modules/', import.meta.url))
