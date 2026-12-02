@@ -6711,8 +6711,35 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     .evo-campaign-actions { --control-h: var(--touch-target-min); --control-pad-y: 0px; }
 }
 .evo-campaign :is(.evo-meta, .ui-status) { overflow-wrap: anywhere; }
-@container (max-width: 420px) {
-    .evo-campaign-actions { margin-inline-start: 0; }
+/* A narrow tab body (a phone, a tablet's side column: the Dashboard's narrow width, as its tables have it): the main
+   action takes its own row and Pause and Run review share the next, half each, so none is left alone on a row; Pause
+   keeps its place while it waits. Wider, as the pane beside a desk window's sidebar, the three keep one row. Under
+   the history the count (the line's first part) keeps its own line and the check starts the next, whatever it says
+   (checking, saved, failed); the dot that led to it goes with the line it would have ended, while a failure keeps
+   the dot before Try again. */
+@container dashboard (max-width: 26rem) {
+    .evo-campaign-actions { flex: 1 1 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-inline-start: 0; }
+    .evo-campaign-actions > .btn-primary { grid-column: 1 / -1; }
+    .evo-story-status > .evo-meta:first-child { flex-basis: 100%; }
+    .evo-story-status > .evo-meta:first-child + [aria-hidden] { display: none; }
+}
+/* Wider, the line under the history fits on its own terms, not the verbs': while the check ends it (checking, saved)
+   the count, its dot and the check keep one line, the count and the dot at their width and the check's words wrapping
+   in their own place when the line runs short, so the check never starts the next line and leaves the dot at the end
+   of this one; the check's mark keeps to its first line. A line that goes on to Try again wraps as before. */
+@container dashboard (width > 26rem) {
+    .evo-story-status:not(:has(> [data-retry])) { flex-wrap: nowrap; align-items: flex-start; }
+    .evo-story-status > :is(.evo-meta:first-child, [aria-hidden]) { flex-shrink: 0; }
+    .evo-story-status > .evo-progress > .status-mark { align-self: flex-start;
+        margin-top: calc((var(--type-meta) * var(--line-meta) - var(--mark-fact)) / 2); }
+}
+/* There, under a finger, each row of verbs keeps the touch minimum as its least height and grows with a long
+   translation instead of cutting it: the box comes from its tokens, a line's inset as with a mouse. */
+@media (pointer: coarse) {
+    @container dashboard (max-width: 26rem) {
+        .evo-campaign-actions { --control-h: auto; --control-pad-y: var(--space-2);
+            grid-auto-rows: minmax(var(--touch-target-min), auto); }
+    }
 }
 
 /* How Ouroboros changed: the head, one measure at a time (the shared segments, wrapping on a narrow card so none

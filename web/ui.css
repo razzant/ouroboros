@@ -1653,6 +1653,10 @@ label.ui-field-inline > :not(input) { grid-column: 2; }  /* placed only where th
 }
 /* A field's example is quiet but readable: the meta ink, never the disabled ink (and at full strength in every engine). */
 .ui-control::placeholder { color: var(--text-meta); opacity: 1; }
+/* A one-line field cut by its width ends its example or its words in an ellipsis, never mid-letter, a field of its own
+   and the text entry inside a composite control (a search capsule, the model list's combobox) alike; a multiline field
+   wraps. */
+input:is(.ui-control, [type="text"], [type="search"]) { text-overflow: ellipsis; }
 .ui-control:focus {
     border-color: var(--focus-accent-border);
     box-shadow: 0 0 0 3px var(--focus-accent-ring);
