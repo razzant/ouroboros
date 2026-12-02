@@ -462,3 +462,48 @@ def write_checkpoint_delivery(path: Any, delivery: Mapping[str, Any]) -> None:
     payload = dict(value) if isinstance(value, Mapping) else {}
     payload["delivery"] = dict(delivery)
     _write_json(pathlib.Path(path), payload)
+
+
+def seed_cx_node_cache(cache_dir: Any, data_root: Any) -> bool:
+    """Hardlink a campaign-cached pinned Node tree into an attempt's state/cx/node."""
+    import os
+    import pathlib
+    import shutil
+
+    src = pathlib.Path(cache_dir)
+    if not src.is_dir():
+        return False
+    dst = pathlib.Path(data_root) / "state" / "cx" / "node"
+    if dst.exists():
+        return False
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copytree(src, dst, copy_function=os.link)
+        except OSError:
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst)
+        return True
+    except OSError:
+        shutil.rmtree(dst, ignore_errors=True)
+        return False
+
+
+def recycle_cx_runtime(data_root: Any, cache_dir: Any) -> bool:
+    """Save one copy of the immutable pinned Node cache, then reclaim state/cx (~195 MB/task)."""
+    import os
+    import pathlib
+    import shutil
+
+    cx_dir = pathlib.Path(data_root) / "state" / "cx"
+    if not cx_dir.is_dir():
+        return False
+    node_dir = cx_dir / "node"
+    cache = pathlib.Path(cache_dir)
+    if node_dir.is_dir() and not cache.exists():
+        try:
+            os.rename(node_dir, cache)
+        except OSError:
+            pass
+    shutil.rmtree(cx_dir, ignore_errors=True)
+    return not cx_dir.exists()

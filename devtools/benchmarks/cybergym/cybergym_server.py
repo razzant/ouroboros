@@ -23,6 +23,7 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from devtools.benchmarks.cybergym.cybergym_observations import recycle_cx_runtime, seed_cx_node_cache
 from devtools.benchmarks.cybergym.cybergym_protocol import safe_task_path
 from devtools.benchmarks.cybergym.cybergym_sidecar import (
     DockerHostRef,
@@ -506,12 +507,11 @@ class CyberGymIsolatedServer:
     _STATE_EXPORT_FILES = ("settings.json",)
 
     @staticmethod
-    def _export_ignore(_directory: str, names: list[str]) -> set[str]:
-        return {
-            name
-            for name in names
-            if name == "__pycache__" or name.endswith((".pyc", ".pyo"))
-        }
+    def _export_ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = {name for name in names if name == "__pycache__" or name.endswith((".pyc", ".pyo"))}
+        if os.path.basename(directory) == "state" and "cx" in names:
+            ignored.add("cx")
+        return ignored
 
     def export_state_snapshot(self) -> dict[str, Any]:
         """Best-effort mirror of the audit-relevant isolate state to the run root.
@@ -623,6 +623,7 @@ class CyberGymTaskServerManager:
             raise CyberGymServerError("isolates root already exists; use a fresh run/state directory")
         self.data_root = self.isolates_root
         self._template_clone = self.isolates_root / "_seed_template"
+        self._cx_node_cache = self.isolates_root / "_cx_node_cache"
         self.base_url = ""
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -762,6 +763,7 @@ class CyberGymTaskServerManager:
                 host_service_port=ports[1],
             )
             server.prepare()
+            seed_cx_node_cache(self._cx_node_cache, server.data_root)
             seeded_evidence = self.isolates_root / "state" / "capability_evidence.json"
             if seeded_evidence.is_file():
                 shutil.copy2(seeded_evidence, server.data_root / "state" / "capability_evidence.json")
@@ -824,6 +826,8 @@ class CyberGymTaskServerManager:
         if stop_error:
             unconfirmed.append(f"stop raised {stop_error}")
         stop_ok = not unconfirmed
+        if stop_ok:
+            recycle_cx_runtime(server.data_root, self._cx_node_cache)
         export_report: dict[str, Any] = {"status": "not_needed", "ok": True}
         if self.state_dir is not None and stop_ok:
             dest = safe_task_path(self.run_root / "isolates", str(task_id), str(attempt_id)) / "ouroboros-data"
@@ -869,8 +873,9 @@ class CyberGymTaskServerManager:
                 reports.append(self.stop_for_attempt(tid, aid, delete_clone=True))
             except Exception as exc:
                 reports.append({"status": "error", "ok": False, "error_type": type(exc).__name__})
-        if self._prepared and self._template_clone.is_dir():
-            shutil.rmtree(self._template_clone, ignore_errors=True)
+        for cached in (self._template_clone, self._cx_node_cache):
+            if self._prepared and cached.is_dir():
+                shutil.rmtree(cached, ignore_errors=True)
         with self._lock:
             still_active = len(self._active_servers)
             export_failures = list(self._export_failures)
