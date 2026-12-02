@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createLayerStack } from '../modules/layers.js';
 import { filesPageTemplate } from '../modules/files.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 import { Stub } from './helpers/settings_dom.js';
 import { toneOf } from './helpers/button_html.js';
 
@@ -113,14 +114,18 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     const page = new Stub('div');
     page.innerHTML = filesPageTemplate();
     const toolbar = page.querySelector('.files-toolbar');
-    // The filter is the one search capsule (ui.css .ui-search): the shared magnifier, then the field itself.
-    assert.deepEqual(toolbar.children.map((node) => node.id || node.className), ['ui-search', 'ui-switch-field']);
-    assert.ok(toolbar.children[0].contains(page.querySelector('#files-search')));
-    assert.match(filesPageTemplate(), /<label class="ui-search"><svg [^>]*data-glyph="fluent"[\s\S]*?<\/svg><input id="files-search"/);
+    // The filter is the one search capsule (ui.css .ui-search): the shared magnifier, then the field itself; beside it
+    // the Hidden files switch with its words. Read from the page's DOM.
+    const [capsule, switchField] = toolbar.children;
+    assert.equal(toolbar.children.length, 2);
+    assert.ok(capsule.classList.contains('ui-search') && switchField.classList.contains('ui-switch-field'));
+    const [glyph, filter] = capsule.children;
+    assert.equal(filter, page.querySelector('#files-search'));
+    assert.equal(glyph.querySelector('path')?.getAttribute('d'), / d="([^"]+)"/.exec(SHELL_ICONS.search)[1], 'the shared magnifier');
     const hidden = page.querySelector('#files-hidden');
     assert.equal(hidden.getAttribute('role'), 'switch');
     assert.ok(hidden.hasAttribute('checked'), 'on by default: the hidden entries are listed, after the folder\'s own');
-    assert.equal(toolbar.children[1].textContent, 'Hidden files');
+    assert.equal(switchField.textContent, 'Hidden files');
     assert.ok(page.querySelector('#files-preview-content').querySelector('.files-choose'), 'nothing chosen: the centred note');
     // The sheet read for what it says, spacing aside (the Files browser case measures the rows, the row and the centre).
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');

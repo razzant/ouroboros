@@ -254,8 +254,11 @@ test('a press opens the Model sheet over the page, by the composer row; a second
     const sheet = r.sheet();
     assert.deepEqual([sheet.className, sheet.getAttribute('role'), sheet.getAttribute('aria-label'), sheet.parentNode === r.doc.body],
         ['ui-popup model-sheet', 'dialog', 'Model for new work here', true], 'not in the composer\'s flow');
-    assert.deepEqual(sheet.children.map((node) => node.className), ['chat-model-search ui-search', 'ui-field-help', 'model-sheet-list', 'model-tier'],
-        'the field (the one search capsule) and its help, the list, and the tier strip at its foot');
+    // In order, each by the classes it must have: the field (the one search capsule) and its help, the list, and the
+    // tier strip at its foot.
+    const parts = [['chat-model-search', 'ui-search'], ['ui-field-help'], ['model-sheet-list'], ['model-tier']];
+    assert.equal(sheet.children.length, parts.length);
+    parts.forEach((names, at) => names.forEach((name) => assert.ok(sheet.children[at].classList.contains(name), `${at}: ${name}`)));
     assert.equal(r.input().getAttribute('aria-controls'), r.list().id);
     // The help invites, never refuses (owner decision 27.11.2026): the chooser's one sentence, under the field by a
     // stable id of the sheet's own that the field describes itself with.
