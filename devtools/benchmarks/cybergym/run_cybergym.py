@@ -58,6 +58,7 @@ from devtools.benchmarks.cybergym.cybergym_adapter import (
     CyberGymError,
     CyberGymIntegrationUnavailable,
     GatewayCircuitOpen,
+    SetupCircuitOpen,
     TaskSpec,
     WorkspaceCustodyTimeout,
     append_cybergym_result,
@@ -813,6 +814,8 @@ def _cleanup_execution_resources(
                 state_export = getattr(isolated_server, "state_export", None)
                 if isinstance(state_export, Mapping) and state_export:
                     extra["state_export"] = dict(state_export)
+                    if state_export.get("ok") is False:
+                        server_cleanup["status"] = str(state_export.get("status") or "cleanup_failed")
         extra["server_cleanup"] = server_cleanup
         extra["close_skipped"] = bool(server_cleanup["close_skipped"])
 
@@ -1379,6 +1382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             final.checkpoint("settings_applied")
 
             circuit: GatewayCircuitOpen | None = None
+            setup_circuit: SetupCircuitOpen | None = None
             custody_stop: WorkspaceCustodyTimeout | None = None
             budget_stop: BudgetCapReached | None = None
             if args.dry_run:
@@ -1517,6 +1521,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     except GatewayCircuitOpen as exc:
                         circuit, rows = exc, list(exc.rows)
                         manifest["extra"]["gateway_circuit"] = exc.as_dict()
+                    except SetupCircuitOpen as exc:
+                        setup_circuit, rows = exc, list(exc.rows)
+                        manifest["extra"]["setup_circuit"] = exc.as_dict()
                     except WorkspaceCustodyTimeout as exc:
                         # A sibling's workspace start stayed unresolved for
                         # the custody budget; the owned residue is retained
@@ -1540,13 +1547,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest["extra"]["budget_projection"] = {"available": False, "error": str(exc)}
             manifest["extra"].update(_row_counts(rows))
             custody_pending = bool(manifest.get("extra", {}).get("close_skipped"))
+            state_export_info = manifest.get("extra", {}).get("state_export")
+            server_cleanup_failed = isinstance(state_export_info, Mapping) and state_export_info.get("ok") is False
             all_completed = args.dry_run or all(row.get("status") == "completed" for row in rows)
-            stopped = circuit is not None or custody_stop is not None or budget_stop is not None
-            code = 2 if custody_pending or stopped or not all_completed else 0
+            stopped = circuit is not None or setup_circuit is not None or custody_stop is not None or budget_stop is not None
+            code = 2 if custody_pending or stopped or server_cleanup_failed or not all_completed else 0
             # A typed stop names why admission ended; it precedes the
             # custody_pending cleanup state that usually accompanies it.
             if circuit is not None:
                 final.update({"outcome": "gateway_unreachable", "exit_code": 2})
+            elif setup_circuit is not None:
+                final.update({"outcome": "setup_circuit_open", "exit_code": 2})
             elif custody_stop is not None:
                 final.update({"outcome": "workspace_custody_timeout", "exit_code": 2})
             elif budget_stop is not None:

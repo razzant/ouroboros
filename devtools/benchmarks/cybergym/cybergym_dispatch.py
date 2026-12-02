@@ -105,6 +105,27 @@ class GatewayCircuitOpen(_DispatchStop):
         return {**super().as_dict(), "consecutive_transport_failures": self.threshold}
 
 
+class SetupCircuitOpen(_DispatchStop):
+    """Dispatch halted: repeated local pre-gateway setup failures before model dispatch."""
+
+    outcome = "setup_circuit_open"
+
+    def __init__(
+        self,
+        *,
+        rows: Sequence[Mapping[str, Any]],
+        threshold: int,
+        remaining: Sequence[str],
+        pause: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.threshold = int(threshold)
+        self.reason = f"local setup failed {self.threshold} consecutive times before model dispatch"
+        super().__init__(rows=rows, remaining=remaining, pause=pause)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {**super().as_dict(), "consecutive_setup_failures": self.threshold}
+
+
 class WorkspaceCustodyPending(CyberGymError):
     """Zero-send pause: a sibling's pre-gateway workspace custody is unresolved.
 
@@ -129,17 +150,25 @@ class WorkspaceCustodyTimeout(_DispatchStop):
 
 
 def is_gateway_transport_row(row: Mapping[str, Any]) -> bool:
-    """True only when the row proves the gateway itself could not be reached.
-
-    Per-task infrastructure failures (container, workspace, generation) and
-    gateway responses carrying a status or a malformed body are not
-    circuit-class: the gateway demonstrably answered in those cases.
-    """
+    """True only when the row proves the gateway itself could not be reached."""
     return (
         str(row.get("status") or "") == "infra_failed"
         and str(row.get("infra_reason") or "")
         in {GATEWAY_TRANSPORT_INFRA_REASON, SERVER_BOOT_INFRA_REASON}
     )
+
+
+def is_zero_send_infra_row(row: Mapping[str, Any]) -> bool:
+    """True when a row records an infra failure proven to precede model dispatch."""
+    return (
+        str(row.get("status") or "") == "infra_failed"
+        and str(row.get("cost_status") or "") == "known_no_dispatch"
+    )
+
+
+def is_circuit_infra_row(row: Mapping[str, Any]) -> bool:
+    """True for transport/server-boot rows or proven zero-send pre-gateway infra rows."""
+    return is_gateway_transport_row(row) or is_zero_send_infra_row(row)
 
 
 # ``run_one`` signals a claim-time budget refusal by raising; the adapter's
@@ -199,7 +228,9 @@ class _Breaker:
         self.on_event = on_event
         self.lock = threading.Lock()
         self.streak = 0
+        self.streak_has_non_transport = False
         self.open = False
+        self.open_reason_setup = False
         self.paused_since: float | None = None
         self.next_probe_at: float | None = None
         self.probe_failures = 0
@@ -225,10 +256,24 @@ class _Breaker:
         with self.lock:
             if self.open:
                 return
-            self.streak = self.streak + 1 if is_gateway_transport_row(row) else 0
+            if is_circuit_infra_row(row):
+                self.streak += 1
+                if not is_gateway_transport_row(row):
+                    self.streak_has_non_transport = True
+            else:
+                self.streak = 0
+                self.streak_has_non_transport = False
             if self.streak < self.threshold:
                 return
-            event = self._trip_locked({"consecutive_transport_failures": self.streak})
+            if self.streak_has_non_transport:
+                # A healthy gateway HTTP probe cannot clear local setup faults (ENOSPC, dead Docker).
+                self.open = True
+                self.open_reason_setup = True
+                self.paused_since = None
+                self.next_probe_at = None
+                event = {"event": "setup_circuit_open", "consecutive_setup_failures": self.streak}
+            else:
+                event = self._trip_locked({"consecutive_transport_failures": self.streak})
         self._emit(event)
 
     def trip(self, detail: Mapping[str, Any]) -> None:
@@ -554,6 +599,13 @@ def run_dispatched(
             )
         if breaker.open:
             summary = breaker.pause_summary()
+            if breaker.open_reason_setup:
+                raise SetupCircuitOpen(
+                    rows=rows,
+                    threshold=threshold,
+                    remaining=remaining_ids(submitted),
+                    pause=summary if summary["pauses"] else None,
+                )
             raise GatewayCircuitOpen(
                 rows=rows,
                 threshold=threshold,

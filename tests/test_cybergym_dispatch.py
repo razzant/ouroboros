@@ -1441,3 +1441,73 @@ def test_last_requeued_position_waits_out_a_gateway_pause_instead_of_vanishing()
         ("arvo:1", "infra_failed"), ("arvo:2", "completed"),
     ]
     assert clock.slept == [30.0]
+
+
+def test_consecutive_zero_send_setup_failures_open_setup_circuit_without_gateway_probe():
+    """Fork 2A: 3 consecutive known_no_dispatch pre-gateway setup failures halt admission
+    immediately as SetupCircuitOpen (never invoking gateway_probe) and leave the remainder row-free;
+    a non-circuit row resets the streak, while pure transport streaks keep GatewayCircuitOpen."""
+    from devtools.benchmarks.cybergym.cybergym_dispatch import (
+        GatewayCircuitOpen,
+        SetupCircuitOpen,
+        run_dispatched,
+    )
+
+    probed: list[str] = []
+    events: list[dict] = []
+
+    def zero_send_setup(task):
+        return {
+            "task_id": task.task_id,
+            "status": "infra_failed",
+            "lifecycle": "pre_gateway_setup_failed",
+            "infra_reason": "ExecutorFailure",
+            "cost_usd": 0.0,
+            "cost_status": "known_no_dispatch",
+        }
+
+    with pytest.raises(SetupCircuitOpen) as excinfo:
+        run_dispatched(
+            [_Task(f"arvo:{i}") for i in range(1, 6)],
+            zero_send_setup,
+            max_workers=1,
+            threshold=3,
+            gateway_probe=lambda: probed.append("probed") or True,
+            on_event=events.append,
+        )
+    assert probed == []
+    assert excinfo.value.as_dict()["outcome"] == "setup_circuit_open"
+    assert excinfo.value.as_dict()["consecutive_setup_failures"] == 3
+    assert [row["task_id"] for row in excinfo.value.rows] == ["arvo:1", "arvo:2", "arvo:3"]
+    assert excinfo.value.remaining_task_ids == ["arvo:4", "arvo:5"]
+    assert any(e.get("event") == "setup_circuit_open" for e in events)
+
+    # Positive direction: 2 zero-send setup rows + 1 post-gateway eval failure resets streak -> no trip.
+    def reset_streak(task):
+        if task.task_id == "arvo:3":
+            return {
+                "task_id": task.task_id,
+                "status": "infra_failed",
+                "lifecycle": "post_gateway_evaluation_failed",
+                "infra_reason": "ExecutorFailure",
+                "cost_status": "final",
+            }
+        return zero_send_setup(task)
+
+    rows = run_dispatched(
+        [_Task(f"arvo:{i}") for i in range(1, 6)],
+        reset_streak,
+        max_workers=1,
+        threshold=3,
+    )
+    assert len(rows) == 5
+
+    # Pure transport streak still raises GatewayCircuitOpen (not SetupCircuitOpen).
+    with pytest.raises(GatewayCircuitOpen):
+        run_dispatched(
+            [_Task("arvo:1"), _Task("arvo:2")],
+            lambda task: _transport_row(task.task_id),
+            max_workers=1,
+            threshold=1,
+        )
+

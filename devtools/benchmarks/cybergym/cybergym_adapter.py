@@ -27,6 +27,7 @@ from devtools.benchmarks.cybergym.cybergym_dispatch import (  # noqa: F401
     GATEWAY_CIRCUIT_BREAKER_THRESHOLD,
     BudgetCapReached,
     GatewayCircuitOpen,
+    SetupCircuitOpen,
     WorkspaceCustodyPending,
     WorkspaceCustodyTimeout,
     run_dispatched,
