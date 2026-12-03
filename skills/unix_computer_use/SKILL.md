@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.9.3
+version: 0.9.4
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -457,9 +457,10 @@ Input receipts (the same contract on every backend):
   (input, display and window screenshots, the window session, `ax_tree` and
   `element_act` without Accessibility alike),
   `refusal`: `{"capability_unavailable": true, "permission": "post_events" |
-  "accessibility" | "screen_recording", "repair": "owner", "where": "System
-  Settings > Privacy & Security > …"}` (`reason` stays the string code). Nothing
-  asks the system to show a grant prompt. A successful answer names the
+  "accessibility" | "screen_recording" | "automation_system_events",
+  "repair": "owner", "where": "System Settings > Privacy & Security > …"}`
+  (`reason` stays the string code). Local `capabilities` preflights do not probe Automation or request consent.
+  A successful answer names the
   permission the call proved it holds, `permissions_available`: `post_events`
   for input the program reports it posted (its count, or the chord program's
   key line; an exit 0 without either proves nothing), local or on the SSH Mac,
@@ -553,8 +554,21 @@ Backend matrix (honest limitations):
   `AXFrontmost`, then `NSRunningApplication`, then System Events, accepting
   each only after a fresh read shows the target in front within `wait_ms` (a
   request the OS accepts and ignores, or completes slower than that, falls
-  through to the next); the System Events step can raise a one-time
-  Automation consent prompt. Pointer, wheel, keys and text are CoreGraphics
+  through to the next). If targeted activation needs System Events, macOS may
+  show its Automation dialog. The script waits up to 5 s for a reply; its native
+  helper has a separate overall timeout. A timeout does not prove that macOS
+  refused or that no dialog appeared. A refusal (`-1743`), failure or unread reply
+  withholds the input even if the target is now in front. `activated: null` leaves
+  the switch unconfirmed. Let the owner finish any pending dialog and re-observe
+  before acting again. There is no automatic retry. If the signed app lacks the
+  declaration, a core update cannot add it. Declaring Automation does not grant
+  consent. A successful `activate_app` or targeted input (including a key
+  sequence) reports `automation_system_events` only if this call's System Events
+  script succeeded and the target was verified in front. An already-front target
+  or a different activation method does not establish the grant. Without display
+  bounds the image is capture-only; Screen Recording evidence remains separate.
+  Pointer,
+  wheel, keys and text are CoreGraphics
   events posted by the skill's own JavaScript for Automation program
   (`input_events.js` through `osascript -l JavaScript`, built by `mac_input.py`),
   under the grant to post input events (Accessibility; no Automation grant);

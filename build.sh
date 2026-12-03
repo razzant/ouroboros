@@ -287,13 +287,27 @@ if [ "$SIGN_MODE" != "0" ]; then
     codesign -s "$SIGN_IDENTITY" --timestamp --force --options runtime --deep \
         --entitlements "$ENTITLEMENTS" "$APP_PATH"
 
-    # --deep overwrites a helper's explicit identifier. Restore the app identity
-    # on the source entry, then seal the outer bundle without walking its code.
+    # Only the two final app signatures declare Automation. The recursive
+    # pass above must not give that entitlement to libraries or bundled tools.
+    APP_ENTITLEMENTS="build/macos/app-entitlements.plist"
+    "$BUILD_PYTHON" - "$ENTITLEMENTS" "$APP_ENTITLEMENTS" <<'PY'
+import pathlib
+import plistlib
+import sys
+
+base, app = map(pathlib.Path, sys.argv[1:])
+with base.open("rb") as source:
+    entitlements = plistlib.load(source)
+entitlements["com.apple.security.automation.apple-events"] = True
+with app.open("wb") as destination:
+    plistlib.dump(entitlements, destination)
+PY
+    # --deep overwrites the source entry's identifier. Restore it before the outer seal.
     codesign -s "$SIGN_IDENTITY" --timestamp --force --options runtime \
-        --identifier com.ouroboros.agent --entitlements "$ENTITLEMENTS" \
+        --identifier com.ouroboros.agent --entitlements "$APP_ENTITLEMENTS" \
         "$APP_PATH/Contents/MacOS/ouroboros-shell"
     codesign -s "$SIGN_IDENTITY" --timestamp --force --options runtime \
-        --entitlements "$ENTITLEMENTS" "$APP_PATH"
+        --entitlements "$APP_ENTITLEMENTS" "$APP_PATH"
     SHELL_SIGN_ID="$(codesign -dv "$APP_PATH/Contents/MacOS/ouroboros-shell" 2>&1 | sed -n 's/^Identifier=//p')"
     if [ "$SHELL_SIGN_ID" != "com.ouroboros.agent" ]; then
         echo "ERROR: source entry lost its application signing identity: $SHELL_SIGN_ID" >&2

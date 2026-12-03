@@ -311,10 +311,10 @@ def test_macos_multi_display_clean_ratio_is_capture_only(tmp_path, monkeypatch):
         lambda name: "/usr/sbin/screencapture" if name == "screencapture" else "",
     )
     # Capture 2560px wide (one Retina display), logical union 5120pt (two).
-    monkeypatch.setattr(module, "_macos_logical_size", lambda: (5120, 1440))
     monkeypatch.setattr(module, "_png_dimensions", lambda _p: (2560, 1440))
 
     def fake_run(cmd, **_kwargs):
+        assert str(cmd[0]).rsplit('/', 1)[-1] != 'osascript', 'capture-only must not request Automation'
         if cmd[0] == "screencapture":  # only the capture writes a file; the native helper answers nothing here
             Path(cmd[-1]).write_bytes(b"png")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -325,8 +325,8 @@ def test_macos_multi_display_clean_ratio_is_capture_only(tmp_path, monkeypatch):
     assert result["ok"] is True
     assert result["mapped_input_available"] is False
     assert "observation_id" not in result and "coord_transform" not in result
-    assert result["input_geometry_evidence"] == "finder_desktop_union"
-    assert "Finder bounds may span multiple displays" in result["coordinate_note"]
+    assert result["input_geometry_evidence"] == "unavailable" and result["input_width"] is result["input_height"] is None
+    assert "Capture only" in result["coordinate_note"]
 
 
 def test_linux_type_text_terminates_option_parsing(tmp_path, monkeypatch):
@@ -358,10 +358,10 @@ def test_macos_screenshot_without_logical_size_is_capture_only(tmp_path, monkeyp
         module, "_which",
         lambda name: "/usr/sbin/screencapture" if name == "screencapture" else "",
     )
-    monkeypatch.setattr(module, "_macos_logical_size", lambda: (0, 0))
     monkeypatch.setattr(module, "_png_dimensions", lambda _p: (800, 600))
 
     def fake_run(cmd, **_kwargs):
+        assert str(cmd[0]).rsplit('/', 1)[-1] != 'osascript', 'capture-only must not request Automation'
         if cmd[0] == "screencapture":  # only the capture writes a file; the native helper answers nothing here
             Path(cmd[-1]).write_bytes(b"png")
         return SimpleNamespace(returncode=0, stdout="", stderr="")

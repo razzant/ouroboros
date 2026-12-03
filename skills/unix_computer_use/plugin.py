@@ -102,29 +102,6 @@ def _png_intact(path: pathlib.Path) -> bool:
         return False
 
 
-def _macos_logical_size() -> tuple[int, int]:
-    """Logical (point) DESKTOP size via AppleScript; (0, 0) on failure.
-
-    macOS input consumes logical points while ``screencapture`` writes physical
-    pixels; exposing both recovers the Retina scale. On a MULTI-DISPLAY Mac
-    this is the union of all displays while a no-argument ``screencapture``
-    captures only the main display — the derived scale is then approximate.
-    """
-    try:
-        rc, out, _ = _run([
-            "osascript", "-e",
-            'tell application "Finder" to get bounds of window of desktop',
-        ])
-        if rc == 0:
-            parts = [p.strip() for p in out.replace(",", " ").split()]
-            nums = [int(p) for p in parts if p.lstrip("-").isdigit()]
-            if len(nums) >= 4:
-                return nums[2] - nums[0], nums[3] - nums[1]
-    except Exception:
-        pass
-    return 0, 0
-
-
 def _helper_python() -> str:
     """Interpreter for the native helper process: the host's agent python when it names one, else this one."""
     return os.environ.get("OUROBOROS_AGENT_PYTHON") or sys.executable
@@ -507,8 +484,8 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                 "ALL actions are for supervised, low-risk local workflows under human observation.",
                 "macOS requires Screen Recording for screenshot and Accessibility (post_events) for input; "
                 "input is posted as CoreGraphics events by the skill's own JavaScript for Automation program.",
-                "macOS grants are read by prompt-free preflights (see permissions); without one the tool refuses "
-                "before capturing or posting (refusal says which grant). Nothing here prompts for a grant.",
+                "Local macOS preflights for Accessibility, Screen Recording and input-event access do not prompt (see permissions). "
+                "This report does not check Automation; a targeted activation that needs System Events may ask for consent.",
                 "Linux X11 needs xdotool (input) + gnome-screenshot/scrot (capture).",
                 "Linux Wayland needs ydotool (input; ydotoold running) or wtype (typing only) "
                 "+ grim or gnome-screenshot (capture). xdotool does NOT work on Wayland.",
@@ -820,37 +797,14 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
         scale_note = ("Wayland bounds come from the capture; live input geometry is unverified. "
                       if session == "wayland" else "")
         approx = False
-        if plat == "macos":
-            from_display = bool(display.get("width"))
-            log_w, log_h = (int(display["width"]), int(display["height"])) if from_display else _macos_logical_size()
-            if log_w > 0 and log_h > 0:
-                input_w, input_h = log_w, log_h
-                scale = round(px_w / log_w, 4) if log_w else 0.0
-                if scale and abs(scale - round(scale)) > 0.02 and abs(scale * 2 - round(scale * 2)) > 0.02:
-                    approx = True
-                # A real device scale is >=1.0; a sub-1 ratio means the logical
-                # bounds span MULTIPLE displays while screencapture grabbed only
-                # the main one — the transform is wrong even if the ratio looks
-                # "clean" (e.g. two identical Retinas give exactly 0.5).
-                if scale and scale < 0.95:
-                    approx = True
-                if not from_display:
-                    # The Finder desktop size is the union of all displays, not the captured one: approximate by provenance.
-                    approx = True
-                scale_note = (
-                    "macOS input uses LOGICAL points; this transform already maps "
-                    "image pixels to logical points."
-                )
-            else:
-                # Logical size unavailable (e.g. Automation TCC denied): the pixel-based
-                # transform would be 2x off for logical-point input on Retina. Say so.
-                approx = True
-                scale_note = (
-                    "WARNING: macOS logical desktop size unavailable — the "
-                    "transform maps to PIXELS, but macOS input consumes LOGICAL "
-                    "points (2x off on Retina). Grant Automation access or "
-                    "prefer ax_tree marks with raw=true."
-                )
+        if plat == "macos" and display.get("index") is not None:
+            input_w, input_h = int(display.get("width") or 0), int(display.get("height") or 0)
+            scale = round(px_w / input_w, 4) if input_w > 0 else 0.0
+            # Sub-1 or unexpected fractional scale can signal uncertain geometry.
+            approx = bool(scale and (scale < 0.95 or (
+                abs(scale - round(scale)) > 0.02 and abs(scale * 2 - round(scale * 2)) > 0.02
+            )))
+            scale_note = "macOS input uses LOGICAL points; this transform already maps image pixels to logical points."
         result: dict[str, Any] = {
             "ok": True,
             "path": str(img_path),
@@ -870,7 +824,14 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                                  or (f"app= is not applied to {plat} captures" if plat != "macos" else "no display list from the native helper")}
         if img_path != out_path:
             result["full_resolution_path"] = str(out_path)
-        if img_w > 0 and img_h > 0 and input_w > 0 and input_h > 0:
+        if plat == "macos" and display.get("index") is None:
+            result.update(input_width=None, input_height=None, mapped_input_available=False,
+                          input_geometry_evidence="unavailable")
+            reason = display.get("display_unread") or "no indexed display"
+            result["coordinate_note"] = (
+                f"Mapped input unavailable: the macOS display geometry could not be read ({reason}). Capture only."
+            )
+        elif img_w > 0 and img_h > 0 and input_w > 0 and input_h > 0:
             sx = round(input_w / img_w, 6)
             sy = round(input_h / img_h, 6)
             transform = {
@@ -887,17 +848,7 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                 "observation_id": uuid.uuid4().hex,
                 "connection_identity": self._connection_identity(connection=connection), "backend": backend,
             }
-            if plat == "macos" and display.get("index") is None:
-                result["input_geometry_evidence"] = "finder_desktop_union" if log_w > 0 and log_h > 0 else "unavailable"
-                if result["input_geometry_evidence"] == "unavailable":
-                    result["input_width"] = result["input_height"] = None
-                result["mapped_input_available"] = False
-                result["coordinate_note"] = (
-                    "Mapped input unavailable: the macOS display geometry could not be read "
-                    f"({display.get('display_unread') or 'no indexed display'}); Finder bounds may span multiple displays. "
-                    "Capture only; use ax_tree marks or raw=true with verified native coordinates."
-                )
-            elif self._persist_transform(result, transform):
+            if self._persist_transform(result, transform):
                 result["coord_transform"] = transform
                 result["observation_id"] = transform["observation_id"]
                 result["coordinate_note"] = (
@@ -1562,7 +1513,7 @@ def register(api: Any) -> None:
     api.register_tool("test_connection", impl.test_connection, description="Run a safe non-mutating health check for a configured connection (default: the active one).", schema={"type": "object", "properties": {"name": {"type": "string", "default": ""}}}, timeout_sec=30)
     api.register_tool("activate_connection", impl.activate_connection, description="Select a configured connection as the active target for screenshot/input tools.", schema={"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}, timeout_sec=5)
     api.register_tool("use_local", lambda: impl.use_local(), description="Return computer-use tools to the local desktop backend.", schema={"type": "object", "properties": {}}, timeout_sec=5)
-    api.register_tool("capabilities", lambda: impl.capabilities(), description="Who is in front, which OS grants this process holds (prompt-free preflights on macOS), whether app= targeting works here, and the installed backends.", schema={"type": "object", "properties": {}}, timeout_sec=45)
+    api.register_tool("capabilities", lambda: impl.capabilities(), description="Who is in front, OS grants measured by prompt-free macOS preflights (not Automation), whether app= targeting works here, and the installed backends.", schema={"type": "object", "properties": {}}, timeout_sec=45)
     api.register_tool("screenshot", impl.screenshot, description="Capture the main display (or, with app=, the display holding that app's window on macOS; display.selected_by says which was captured), downscale to <=WXGA. mapped_input_available=true supplies an observation_id for coordinate input; otherwise capture-only, without a mapping. window= with app= (local macOS 14+) captures that one window even when covered, capture-only, never a display. The image is attached automatically; an engine without vision gets its path.", schema={"type": "object", "properties": {"job_id": {"type": "string", "default": "manual"}, "max_width": {"type": "integer", "default": _MAX_IMAGE_W}, "max_height": {"type": "integer", "default": _MAX_IMAGE_H}, **_app, "window": {"type": ["integer", "string"], "description": "Positive integer window ID or exact title string. Omit for a display capture."}}}, timeout_sec=90)
     # y is deliberately NOT in `required` for click/move: models recurringly emit the
     # whole point inside x ("663, 500") with y omitted, and a required-field rejection

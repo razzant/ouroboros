@@ -279,6 +279,9 @@ if _is_macos:
             'NSHighResolutionCapable': True,
             'NSMicrophoneUsageDescription': 'Ouroboros uses your microphone for dictation and voice when you start them.',
             'NSCameraUsageDescription': 'Ouroboros uses your camera when you turn it on during a live call.',
+            'NSAppleEventsUsageDescription': (
+                'Ouroboros uses Automation for actions you request in other apps, such as bringing an app to the front.'
+            ),
             # WebKit refuses webkitSpeechRecognition (Browser speech) in an app without this string.
             'NSSpeechRecognitionUsageDescription': 'Ouroboros uses speech recognition when you dictate with Browser speech.',
             'LSMinimumSystemVersion': '12.0',
