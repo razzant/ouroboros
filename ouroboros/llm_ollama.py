@@ -849,6 +849,7 @@ def _stamp_refusal(error, target, window, previous_load, loaded, sequence):
     loaded, sequence = _post_load(target, window, previous_load, loaded, sequence)
     error.nominal_context_window = _refusal_window(loaded, previous_load, window)
     error.ollama_load_statement = (_identity(target).removeprefix("ollama:"), sequence)
+    error.route_caution, error.route_caution_key = target.get("tools_refused") or (None, "")  # ``payload_for``
 
 
 def _completed(response, payload, window, statement):

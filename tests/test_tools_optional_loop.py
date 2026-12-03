@@ -1,0 +1,215 @@
+"""The loop side of the per-call leave to send without the tool catalogue (S5 V2, owner 04.12: keep what works).
+
+A native Ollama model that Ollama itself says takes no tools gets its request exactly as before while another
+configured route can take the round: the catalogue goes, Ollama refuses it with a real 400, the Fallback list takes the
+round with the full catalogue, and the chat is told once that the model's turns go there. Only where no other route
+remains (no list, a duplicate of Main, a fixed route, the last candidate of a walk, a forced rail's one call) does the
+send go without the catalogue, so the model converses. The round's send, its fit, the forced rail and its priced copy
+read one value; a display fact never changes a send. Real round loop and Ollama wire; sockets are transport fakes.
+"""
+from __future__ import annotations
+
+import copy
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from ouroboros import capability_evidence as ce, local_role_order, task_pacing, usage_accounting as ua
+from ouroboros.llm_ollama_policy import native_target_key
+from tests._ollama import TARGET, TOOLS, chat, completed
+from tests._ollama import install_http as install_http  # noqa: F401 - fixture
+from tests.test_llm_local_role_order import _offline_and_unlearned  # noqa: F401 - autouse: no pricing, no verdicts
+from tests.test_local_template_tools import _Ollama
+from tests.test_unknown_fallback_first import PRIMARY, _run, data_root as _data_root
+
+data_root = _data_root
+OLLAMA_MODEL = "local/mock-model"
+ROUTED = "so its turns go to the Fallback models while they are set"
+WITHHELD = "so Ouroboros sent this turn without tools"
+
+
+def _refusing(body):
+    """Ollama 0.40.16 refuses a request with tools to a model whose capabilities list none (routes.go)."""
+    if body.get("tools"):
+        return httpx.Response(400, json={"error": "registry.ollama.ai/library/mock-model:latest does not support tools"})
+    return completed()
+
+
+class _Routes:
+    """Every ``chat`` is a physical attempt: Ollama's model through the real native wire (its leave as the loop passed
+    it), any other model by its script (an exception to raise, else an answer)."""
+
+    def __init__(self, root, ollama, **scripts):
+        self.root, self.ollama, self.sent = root, ollama, []
+        self.scripts = {model: list(steps) for model, steps in scripts.items()}
+
+    def default_model(self):
+        return PRIMARY
+
+    def chat(self, **kwargs):
+        model = kwargs["model"]
+        self.sent.append((model, copy.deepcopy(kwargs.get("tools")), kwargs.get("tools_optional", False)))
+        if model == self.ollama:
+            return chat(messages=copy.deepcopy(kwargs["messages"]), tools=kwargs.get("tools"),
+                        tools_optional=kwargs.get("tools_optional", False))
+        steps = self.scripts.get(model) or []
+        step = steps.pop(0) if steps else None
+
+        def send():
+            if step is not None:
+                raise step()
+            return {"content": "ok"}
+
+        request = ua.AttemptRequest(model=model, provider="openrouter", reservation_usd=1.0, drive_root=self.root,
+                                    task_id="t-1a", root_task_id="t-1a", source="test.tools_optional_loop")
+        ua.execute_physical_attempt(request, send, extractor=lambda _r: ({"prompt_tokens": 1, "completion_tokens": 1}, 0.01, True))
+        return {"role": "assistant", "content": f"answer from {model}"}, {"prompt_tokens": 1, "completion_tokens": 1}
+
+
+def _refused():
+    return RuntimeError("HTTP 400 bad request")
+
+
+def _seed_display_fact():
+    """A Models line fact that says the route takes no tools: display only, never a send's decision."""
+    local_role_order._keep_fact({**TARGET, "ollama_record": {"protocol": "ollama"}}, "tools", {"source": "refusal"})
+
+
+def test_an_available_fallback_gets_the_full_catalogue_after_ollamas_own_refusal(data_root, tmp_path, monkeypatch,
+                                                                                install_http):  # noqa: F811
+    """Today's request, today's outcome: the catalogue goes to the tool-less model, Ollama refuses it (400), the
+    Fallback list takes the round with the same full catalogue and answers. The chat is told once that this model's
+    turns go to the Fallback models, never that a turn went without tools; a display fact changes nothing."""
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    server = install_http(_Ollama(["completion"], reply=_refusing))
+    _seed_display_fact()
+    llm, notes = _Routes(data_root, PRIMARY), []
+    text, _usage, _trace, _registry = _run(tmp_path, llm, notes=notes)
+
+    assert text == "answer from fb/one"
+    (first, offered, leave), (second, carried, _leave) = llm.sent
+    assert (first, second, leave) == (PRIMARY, "fb/one", False)
+    assert offered and carried == offered, "the Fallback receives the full catalogue the refused send carried"
+    assert all(post.get("tools") for post in server.posts), "the request to Ollama went as before"
+    assert sum(ROUTED in note for note in notes) == 1 and not any(WITHHELD in note for note in notes)
+
+
+@pytest.mark.parametrize("routes", ["none", "duplicate of Main", "fixed route"])
+def test_with_no_other_route_the_model_converses_without_the_catalogue(data_root, tmp_path, monkeypatch,
+                                                                       install_http, routes):  # noqa: F811
+    """No list, a list that only repeats Main's binding, or a fixed route: nothing else can take the round, so the
+    send goes without the catalogue and the model answers instead of failing every message."""
+    if routes != "none":
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", PRIMARY if routes == "duplicate of Main" else "fb/one")
+    server = install_http(_Ollama(["completion"], reply=_refusing))
+    llm, notes = _Routes(data_root, PRIMARY), []
+    if routes == "fixed route":
+        from ouroboros.tools.registry import ToolRegistry
+
+        original = ToolRegistry.__init__
+
+        def fixed(self, *args, **kwargs):
+            original(self, *args, **kwargs)
+            self._ctx.exact_model_route = True
+
+        monkeypatch.setattr(ToolRegistry, "__init__", fixed)
+    text, _usage, _trace, _registry = _run(tmp_path, llm, notes=notes)
+
+    assert text == "391"
+    assert [(model, leave) for model, _tools, leave in llm.sent] == [(PRIMARY, True)]
+    assert len(server.posts) == 1 and "tools" not in server.posts[0]
+    assert sum(WITHHELD in note for note in notes) == 1 and not any(ROUTED in note for note in notes)
+
+
+@pytest.mark.parametrize("position", ["middle", "last"])
+def test_a_tool_less_candidate_refuses_mid_walk_and_converses_only_as_the_last(data_root, tmp_path, monkeypatch,
+                                                                             install_http, position):  # noqa: F811
+    """On a walk the leave is read from the rows after the candidate: in the middle of the chain the Ollama model gets
+    the catalogue, refuses it and the next candidate takes the round; as the last one it converses."""
+    chain = [OLLAMA_MODEL, "fb/two"] if position == "middle" else ["fb/one", OLLAMA_MODEL]
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", ",".join(chain))
+    server = install_http(_Ollama(["completion"], reply=_refusing))
+    llm, notes = _Routes(data_root, OLLAMA_MODEL, **{PRIMARY: [_refused], "fb/one": [_refused]}), []
+    text, _usage, _trace, _registry = _run(tmp_path, llm, notes=notes)
+
+    leaves = {model: leave for model, _tools, leave in llm.sent}
+    assert [model for model, _tools, _leave in llm.sent] == [PRIMARY, *chain]
+    if position == "middle":
+        assert (text, leaves[OLLAMA_MODEL], leaves["fb/two"]) == ("answer from fb/two", False, True)
+        assert server.posts[0]["tools"] and sum(ROUTED in note for note in notes) == 1
+    else:
+        assert (text, leaves[OLLAMA_MODEL]) == ("391", True)
+        assert "tools" not in server.posts[0] and sum(WITHHELD in note for note in notes) == 1
+
+
+def _ctx(schemas, **fields):
+    return SimpleNamespace(**{"tool_schemas": schemas, "active_use_local": False, "active_model": "openai-compatible::mock-model",
+                              "llm": SimpleNamespace(_resolve_remote_target=lambda _model: dict(TARGET)), **fields})
+
+
+def test_the_round_reads_one_value_and_its_fit_prices_what_the_send_sends(install_http, monkeypatch):  # noqa: F811
+    """One value per call (computed once, then read by the fit, the send and its retries); the fit prices no catalogue
+    only where the send may go without it and the route's own native record says no tools. A display fact never does."""
+    from ouroboros import loop_model_call
+    from ouroboros.loop_routes import catalogue_optional, priced_schemas
+
+    calls = []
+    monkeypatch.setattr(loop_model_call, "_fallback_route_follows", lambda ctx, *, refused: calls.append(refused) or False)
+    ctx = _ctx(TOOLS, tools_optional=None)
+    assert catalogue_optional(ctx) is True and catalogue_optional(ctx) is True and calls == [True]
+    assert catalogue_optional(_ctx(TOOLS, tools_optional=False)) is False and calls == [True], "a walk's own value"
+    assert priced_schemas(ctx) == TOOLS, "no native record says no tools"
+    _seed_display_fact()
+    assert priced_schemas(ctx) == TOOLS, "a display fact prices nothing away"
+    root = ce.canonical_evidence_root()
+    ce._store_evidence(root, "native_protocols", native_target_key(dict(TARGET)), {"protocol": "ollama", "tools": False})
+    assert priced_schemas(ctx) is None and priced_schemas(_ctx(TOOLS, tools_optional=False)) == TOOLS
+    assert priced_schemas(_ctx(TOOLS, tools_optional=False), True) is None, "a forced rail's own leave"
+    assert priced_schemas(_ctx(TOOLS, tools_optional=True, active_use_local=True)) == TOOLS
+    assert priced_schemas(_ctx([], tools_optional=True)) == []
+
+
+@pytest.mark.parametrize("state,walks", [
+    ({}, True), ({"exact_model_route": True}, False), ({"route_wait_on_primary": True}, True),
+    ({"restored": True}, False), ({"cooling": True}, False), ({"duplicate": True}, False)],
+    ids=["a route follows", "fixed route", "declared primary wait", "restored round", "all cooling", "duplicate of Main"])
+def test_the_leave_is_the_walks_own_admission_of_a_refused_request(monkeypatch, state, walks):
+    """Off exactly where a refused request (``bad_request``) would walk to a route that is not cooling down."""
+    from ouroboros import fallback_cooldown, loop_transport
+    from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
+    from ouroboros.loop_routes import catalogue_optional
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", PRIMARY if state.get("duplicate") else "fb/one")
+    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
+    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: bool(state.get("cooling")))
+    slot = SimpleNamespace(exact_model_route=bool(state.get("exact_model_route")),
+                           route_wait_on_primary=bool(state.get("route_wait_on_primary")), primary_route=None)
+    usage = {RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "r"}} if state.get("restored") else {}
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=slot), accumulated_usage=usage, active_model=PRIMARY,
+                          active_use_local=False, context_fit_plan=None, model_role="main", tools_optional=None)
+    admitted = loop_transport.fallback_chain_allowed(slot, "bad_request", None, usage)
+    assert catalogue_optional(ctx) is (not walks)
+    assert admitted or not walks
+
+
+def test_the_forced_rail_its_priced_copy_and_its_send_take_one_leave(install_http, monkeypatch):  # noqa: F811
+    """A forced rail makes one call no other route takes: its options (the send's and both priced copies') carry the
+    leave, and the copy priced with it is the native request without the catalogue Ollama says the model takes none of."""
+    from ouroboros.llm import LLMClient
+    from tests._ollama import _compatible_target
+
+    owner = SimpleNamespace(task_metadata={}, context_fit_plan=None, model_turn_state=None)
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner), model_role="", active_model="openai-compatible::mock-model",
+                          active_use_local=False)
+    options = task_pacing.wrapup_model_options(ctx)
+    assert options["tools_optional"] is True
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, "http://127.0.0.1:11434/v1")
+    priced = {leave: task_pacing.prospective_wrapup_attempt_request(
+        llm=LLMClient(), messages=[{"role": "user", "content": "Сколько будет 17 × 23?"}],
+        model="openai-compatible::mock-model", reasoning_effort="high", tools=TOOLS, tools_optional=leave)
+        for leave in (False, True)}
+    assert priced[True].candidate_raw_sha256 != priced[False].candidate_raw_sha256
+    assert priced[True].prompt_tokens_bounded_estimate < priced[False].prompt_tokens_bounded_estimate
+    assert not server.posts, "pricing sends nothing"

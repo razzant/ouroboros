@@ -811,13 +811,14 @@ def prospective_wrapup_attempt_request(
     cache_affinity: Optional[str] = None,
     processing_preference: Optional[str] = None,
     task_id: str = "",
-    processing_connection: tuple[str, str] | None = None, work_role: str = "",
+    processing_connection: tuple[str, str] | None = None, work_role: str = "", tools_optional: bool = False,
 ) -> Any:
     """Build the conservative request facts from the prospective wire payload.
 
     ``model_turn_state`` is the caller's active-turn transport slot. A candidate
     that a forced send is admitted against must be priced from the SAME slot
-    value the send will carry, or the two payloads differ by that field alone.
+    value the send will carry, or the two payloads differ by that field alone; so must
+    ``tools_optional`` (``wrapup_model_options``), which native Ollama's copy prices alike.
     Under a bound Main clock (``send_clock``) the copy carries a line of its own
     sample, so its price is advice: the send seals a fresh line and is admitted
     again at its own price (``loop_forced_finalization._forced_admission_predicate``)."""
@@ -882,7 +883,8 @@ def prospective_wrapup_attempt_request(
             try:
                 native = prospective_request(target, llm._normalize_system_message_placement(messages),
                                              tools, reasoning_effort, MAIN_LOOP_MAX_TOKENS,
-                                             wire_options["stream"], requested=configured_window(target))
+                                             wire_options["stream"], requested=configured_window(target),
+                                             tools_optional=tools_optional)
             except OllamaRouteUnsettledError:
                 # Pricing is not generation: a metadata read that unsettles or withholds the send prices the
                 # wrap-up as an unknown reservation instead of failing it; the send itself re-decides its
@@ -922,7 +924,9 @@ def wrapup_model_options(ctx: Any) -> Dict[str, Any]:
     waiter = current_model_wait()
     overrides = waiter.overrides if waiter else None
     role, account = task_model_binding(task, context_fit_plan=getattr(owner, "context_fit_plan", None), overrides=overrides)
-    return {"model_role": role, "model_account_override": account,
+    # A forced rail makes one call that no other route takes: its send may go without the catalogue
+    # (``loop_routes.catalogue_optional``), and its priced copy and fit say the same.
+    return {"model_role": role, "model_account_override": account, "tools_optional": True,
             "model_turn_state": getattr(owner, "model_turn_state", None),
             **send_processing_options(task["task_metadata"], getattr(ctx, "active_model", ""),
                                       getattr(ctx, "active_use_local", False), role, overrides=overrides)}

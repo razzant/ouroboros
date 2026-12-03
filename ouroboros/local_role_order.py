@@ -65,6 +65,8 @@ _OTHER_CAUSE_TYPES = frozenset({"rate_limit_error", "rate_limit_exceeded", "insu
 #: goes when its route disproves it, past the GC retention and past the row cap, at this namespace's own write.
 ROUTE_FACTS = "template_routes"
 REFUSAL, SERVER, OLLAMA, COUNT = "refusal", "server", "ollama", "count"
+#: Words only: a refused catalogue that the Fallback list takes (``template_caution``); never a fact source.
+ROUTED = "ollama_routed"
 _FACT_ROWS = 64
 #: What the chat is told once per route and served model of a template that takes no tools, by its evidence: the words
 #: name what the server stated or what Ouroboros measured, then the step that exists on that kind of server.
@@ -75,6 +77,9 @@ _CAUTIONS = {
              "tools. For tools on this route, choose an Ollama model or tag that lists tool support."),
     COUNT: ("Adding tools did not change the prompt for the request Ouroboros checked with this model file. For tasks "
             "that need tools, choose a file with a tool-capable chat template."),
+    # The catalogue went as before (other configured routes take the round, ``loop_routes.catalogue_optional``).
+    ROUTED: ("Ollama at {address} reports that {model} supports chat without tools, so its turns go to the Fallback "
+             "models while they are set. For tools on this route, choose an Ollama model or tag that lists tool support."),
 }
 #: Added once to the words of a catalogue withheld from a send that carries earlier tool calls or results.
 _HISTORY = " This template may skip earlier tool calls and their results."

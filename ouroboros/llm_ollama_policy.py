@@ -64,6 +64,16 @@ def shown_manifest(shown):
     return picked[0] if len(picked) == 1 else ""
 
 
+def held_without_tools(target):
+    """Whether the route's saved native record states its model takes no tools (``tools_from_show``), read without the
+    network: what a fit estimate prices for a call that may go without its catalogue (``loop_routes.priced_schemas``).
+    The send itself withholds only by its own fresh ``/api/show`` (``llm_ollama._load_window``)."""
+    from ouroboros import capability_evidence as ce
+
+    record = (ce._read(ce.canonical_evidence_root()).get("native_protocols") or {}).get(native_target_key(target))
+    return isinstance(record, dict) and record.get("protocol") == "ollama" and record.get("tools") is False
+
+
 def _window_route(target):
     """Use the capability address captured when this endpoint was resolved, as the planner does."""
     from ouroboros.capability_evidence import route_fingerprint
