@@ -45,6 +45,7 @@ from ouroboros.tools.registry import (
 )
 from ouroboros.tools import shell_audit as _shell_audit
 from ouroboros.tools.deliverables_shell import lexical_user_files_block_reason  # noqa: F401
+from ouroboros.tools.shell_guards import interpreter_family
 from ouroboros.tools.shell_audit import (
     _disclose_output_audit_failure,
     _masked_green_disclosure,
@@ -571,6 +572,20 @@ def _run_script(
     body = str(script or "")
     if not body.strip():
         return script_refusal_with_source(ctx, _pre_spawn_refusal(ctx, "⚠️ TOOL_ARG_ERROR (run_script): script is required.", tool="run_script"))
+    # One call may force the Node module format of the staged file. Omit it and the
+    # project's own rules apply; the value is a closed choice, never an extension
+    # parsed out of free text.
+    module_format = str(kwargs.get("module_format") or "").strip().lower()
+    if module_format not in ("", "esm", "commonjs"):
+        return script_refusal_with_source(ctx, _pre_spawn_refusal(
+            ctx, f"⚠️ TOOL_ARG_ERROR (run_script): module_format must be 'esm' or 'commonjs' (got {module_format!r}).",
+            tool="run_script"))
+    family = interpreter_family(interp)
+    if module_format and family != "node":
+        return script_refusal_with_source(ctx, _pre_spawn_refusal(
+            ctx, f"⚠️ TOOL_ARG_ERROR (run_script): module_format chooses the Node module format of the staged "
+                 f"script; {interp!r} is not a Node interpreter. Drop module_format to keep this interpreter's own "
+                 "script suffix.", tool="run_script"))
     if refusal := command_start_refusal(ctx, "run_script", timeout_sec if timeout_sec is not None else timeout):
         return script_refusal_with_source(ctx, _pre_spawn_refusal(ctx, refusal, tool="run_script"))
     try:
@@ -604,6 +619,12 @@ def _run_script(
         except Exception:
             root = pathlib.Path(ctx.drive_root) / "tmp_scripts"
     suffix = ".py" if "python" in pathlib.PurePath(interp).name else ".sh"
+    if family == "node":
+        # Node reads the module format from the staged file's extension: .mjs is always an
+        # ES module, .cjs always CommonJS, and .js lets Node apply the package scope of the
+        # actual entry file. Only the FORMAT is forced here — the package scope (and its
+        # "imports") stays the one the staged file's nearest package.json declares.
+        suffix = {"": ".js", "esm": ".mjs", "commonjs": ".cjs"}[module_format]
     run_dir = None
     script_path = root / f"script_{uuid.uuid4().hex}{suffix}"
     shell_entered = False
@@ -738,6 +759,9 @@ def get_tools() -> List[ToolEntry]:
             "description": (
                 "Run an inline script with a declared interpreter from a temporary script file in a private run directory inside the mapped workspace or the task drive. "
                 "For Python, this tool does not add the selected cwd to the import path. "
+                "Node stages .js: module format and imports follow the staging file's package, not cwd outside the workspace. "
+                "Pass module_format to force that one call's Node module format — 'esm' stages an ES module (.mjs), 'commonjs' stages CommonJS (.cjs) — when the project's own rules would reject the script. "
+                "Omit it and the project's rules apply; the package scope and its '#imports' stay the same either way. "
                 "Keep reusable scripts in a skill payload and invoke those files with run_command. "
                 "The underlying command result echoes the resolved cwd."
             ),
@@ -745,6 +769,7 @@ def get_tools() -> List[ToolEntry]:
                 "script": {"type": "string"},
 	                "interpreter": {"type": "string", "default": "python3", "description": "Installed executable name or path that accepts a script filename, such as python3, node, perl, zsh or lua. Receives the temporary script path followed by args. Use run_command for compiler or launcher subcommands."},
 	                "args": {"type": "array", "items": {"type": "string"}, "default": []},
+                "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node only: 'esm' stages the script as an ES module (.mjs), 'commonjs' as CommonJS (.cjs). Omit to keep the project's own rules — a staged .js follows the nearest package.json, and the package scope with its '#imports' is unchanged either way."},
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. Docker backend aliases inside active_workspace are accepted."},
 	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Explicit environment variable → saved setting key mapping. Uses existing Settings-selection authority; secret values are masked in diagnostics."},
 	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},

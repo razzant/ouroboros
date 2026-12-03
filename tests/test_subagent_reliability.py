@@ -54,7 +54,7 @@ def test_replay_learns_subagent_lineage_before_merging_card_rows():
     src = _read("web/modules/chat.js")
     # One helper learns lineage from both replay rows and live final frames.
     assert "function learnSubagentLineage(msg)" in src
-    lineage_pass = "for (const msg of messages) {\n                    learnSubagentLineage(msg);"
+    lineage_pass = "messages.forEach(learnSubagentLineage);"
     assert lineage_pass in src
     history = src[src.index("function applyHistoryMessages"):src.index("async function syncHistory")]
     assert history.index(lineage_pass) < history.index("admitCardMetadata(msg)")
@@ -72,9 +72,14 @@ def test_replay_learns_subagent_lineage_before_merging_card_rows():
     assert fanout.index("learnSubagentLineage(msg);") < fanout.index("routeSubagentFinalMessageToCard(explicitTaskId, msg)")
     # A lineage-known child is minted as its parent's nested card by whichever
     # path reaches it first (#636) — no sticky force writer: the parent's anchor
-    # follows the child's frame (when this room holds the parent's own card, A5)
-    # and the predicate always admits a child block.
-    assert "if (rawTs) reanchorTaskCard(liveCardRecords.get(parentId), rawTs);" in src
+    # follows the child's frame (when this room holds the parent's own card, A5;
+    # a child alone anchors at its own rows) and the predicate always admits a child block.
+    minting = src[src.index("function getSubagentCardRecord("):]
+    minting = minting[:minting.index("\n    }\n")]
+    assert "if (rawTs) reanchorTaskCard(record, rawTs);" in minting
+    reanchor = src[src.index("function reanchorTaskCard("):src.index("function blockVisible(")]
+    assert "const parent = record.isSubagent && liveCardRecords.get(record.parentGroupId);" in reanchor
+    assert "if (parent) return reanchorTaskCard(parent, rawTs, { suppressDomInsert }, seen);" in reanchor
     assert "const record = getSubagentCardRecord(childId, parentId, role, rawTs);" in src
     assert "if (!record || record.isSubagent) return true;" in src
     # A child is locked terminal from EITHER a terminal subagent event OR a

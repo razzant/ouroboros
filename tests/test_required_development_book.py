@@ -421,6 +421,55 @@ def test_a_low_start_line_does_not_call_the_required_book_a_map(tmp_path, fixed_
     assert "stays whole" not in low_start_line(plain, "low", "t") and "runs in Low for now, not in your Max:" in low_start_line(plain, "low", "t")
 
 
+@pytest.mark.parametrize('delta', [-120, 120])
+def test_low_rebind_prices_the_selected_request_without_its_book_note(tmp_path, fixed_density, delta):
+    from ouroboros.context_measurement import BOOK_NOTE_KEY, rebind_request_sizes
+    from ouroboros.section_floor import reheaded
+
+    book = 40_000
+    core = replace(_core(tmp_path, book_tokens=book),
+                   dynamic_head_text='Stable knowledge.', dynamic_text='Runtime clock: 16:28Z.')
+    window = _tight_window(tmp_path, 'low', headroom=math.ceil(book * RATIO) - 40_000 + 5_000)
+    plain = _plan(tmp_path, core, 'low', window)
+    held = replace(_plan(tmp_path, replace(core, development_required=True), 'low', window),
+                   provider='local', route_base_url='http://127.0.0.1:8123/v1')
+    shown = held.low_projection
+    placement = shown.book_placement
+    assert plain.initial_mode == held.initial_mode == 'low'
+    assert shown.memory_facts[BOOK_NOTE_KEY] > 0 and placement is not None and placement.note_span is not None
+    blocks = _blocks(held, 'low')
+    begin, end = placement.note_span
+    note = blocks[-1]['text'][begin:end]
+    assert note.startswith('Start room at planning was smaller')
+    assert placement.ordinary_system(blocks) == _blocks(plain, 'low')
+
+    # A book map can yield and a first-send note can follow the original carrier.
+    # An equal string in that later part or in the exact owner tail is not the book note.
+    def changed(system):
+        tail = {**system[-1], 'text': system[-1]['text'] + '\n\n' + note}
+        return [*system[:-1], reheaded(tail, 'Stable knowledge.', 'Map at its parts.')]
+
+    expected, physical = changed(_blocks(plain, 'low')), changed(blocks)
+    shifted = placement.after_rehead(len(physical[-1]['text']) - len(blocks[-1]['text']) - len(note) - 2)
+    assert shifted.ordinary_system(physical) == expected
+    shown = replace(shown, book_placement=shifted)
+    tail = [*held.messages_for('low'), {'role': 'user', 'content': note}]
+
+    def rows(system):
+        return [*fit._request_rows(system, held.user_content_json, current_messages=tail,
+                                   room_data=shown.room_data), {'role': 'user', 'content': 'Tool-frame notice.'}]
+
+    physical_rows = rows(physical)
+    full = fit.estimate_context_prompt_tokens(physical_rows, SCHEMAS, provider='local', base_url=held.route_base_url)
+    ordinary = fit.estimate_context_prompt_tokens(rows(expected), SCHEMAS, provider='local', base_url=held.route_base_url)
+    assert full > ordinary
+    assert rebind_request_sizes(held, shown, 'low', physical_rows, SCHEMAS,
+                                measured_input_tokens=full + delta, reasoning_effort='') == (ordinary + delta, delta, 0)
+    assert rebind_request_sizes(held, replace(shown, book_placement=None), 'low', physical_rows, SCHEMAS,
+                                measured_input_tokens=full + delta, reasoning_effort='') == (
+                                    full + delta, delta, required_book_addition(held, 'low'))
+
+
 def test_reprojection_keeps_the_book_and_asks_nothing_of_memory_for_it(tmp_path, fixed_density):
     ordinary = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
     required = _plan(tmp_path, _core(tmp_path, required=True, book_tokens=30_000), "low", 1_000_000)
@@ -1915,7 +1964,8 @@ def test_a_real_round_refuses_only_the_books_own_excess_and_keeps_the_view(main_
     room = 20_000
     window = (math.ceil((plain.low_projection.estimated_tokens + fit.tool_schema_tokens(SCHEMAS) + book) * RATIO)
               + RESERVE + room)
-    plan = _plan(tmp_path, _core(tmp_path, required=required, book_tokens=book), "low", window)
+    plain, plan = (_plan(tmp_path, _core(tmp_path, required=flag, book_tokens=book), "low", window)
+                   for flag in (False, required))
     plan = replace(plan, model=MODEL, provider="claudexor", model_role="main", model_route=ROUTE)
     grown = [*plan.messages_for("low"),
              {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
@@ -1948,7 +1998,12 @@ def test_a_real_round_refuses_only_the_books_own_excess_and_keeps_the_view(main_
     assert not any(row.get("checkpoint_kind") in {"context_memory_coarsened", "context_fit_low_retry"} for row in rows)
     usage = ctx.accumulated_usage
     assert required_book_addition(plan, "low") > plan.core.required_book_tokens()  # its start note rides with it
-    assert usage["_context_required_book_tokens"] == math.ceil(required_book_addition(plan, "low") * RATIO)
+    final_plain = [plain.messages_for("low")[0], *ctx.messages[1:]]
+    estimate = lambda rows: fit.estimate_context_prompt_tokens(
+        rows, ctx.tool_schemas, provider=plan.provider, reasoning_effort=ctx.active_effort,
+        base_url=plan.route_base_url)
+    assert usage["_context_required_book_tokens"] == (
+        math.ceil(estimate(ctx.messages) * RATIO) - math.ceil(estimate(final_plain) * RATIO))
     # The loop's own end of this path (Opus's counterexample: context_overflow, a promised Continue, none offered).
     limit = SimpleNamespace(messages=ctx.messages, drive_root=tmp_path, drive_logs=ctx.drive_logs, task_id="grown",
                             round_idx=ctx.round_idx, event_queue=None, tool_schemas=SCHEMAS, accumulated_usage=usage)
@@ -2450,3 +2505,133 @@ def test_a_starts_answer_review_requirement_rides_its_contract_through_promotion
     assert ack["ok"] is True, ack
     successor = next(row for row in workers.PENDING if row["id"] == ack["successor_task_id"])
     assert successor["task_contract"]["review_answer"] is True
+
+
+def test_round_uses_the_two_complete_prices_at_a_one_token_book_wall(tmp_path, fixed_density, monkeypatch):
+    from ouroboros.context_anchor import InputAnchor
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.section_floor import RequiredBookPlacement
+
+    p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
+    lead = {"type": "text", "text": "rules"}
+    tail = {"type": "text", "text": "room"}
+    body = {"type": "text", "text": ""}
+    words = {"role": "user", "content": "exact "}
+    def envelope(parts):
+        return [{"role": "system", "content": parts, STABLE_PREFIX_BLOCKS_KEY: len(parts) - 1}, words]
+
+    estimate = fit.estimate_context_prompt_tokens
+    plain = envelope([lead, tail])
+    words["content"] += "a" * (320004 - estimate(plain, [], chars=True))
+    whole = envelope([lead, body, tail])
+    body["text"] += "b" * (492212 - estimate(whole, [], chars=True))
+    assert estimate(plain, []) == 80001 and estimate(whole, []) == 123053
+    shown = replace(p.low_projection, system_content_json=json.dumps(whole[0]["content"]),
+                    book_placement=RequiredBookPlacement(1, None))
+    p = replace(p, low_projection=shown)
+    for anchor in (None, InputAnchor(120000, 100000, 7, transcript_tokens=99997),
+                   InputAnchor(120000, 100000, 7, transcript_tokens=100003)):
+        kwargs = {"refused_density": 1.2} if anchor is None else {"anchor": anchor}
+        m = measure_main_fit(p, whole, [], profile="owner_low", rendered_mode="low",
+                             round_id="r", **kwargs).measurement
+        price = anchor.measure if anchor else lambda n: math.ceil(n * 1.2)
+        assert m.estimated_input_tokens == price(123053)
+        assert m.estimated_input_tokens - m.required_book_tokens == price(80001)
+        assert m.reprojection_input_tokens == (anchor.view_terms(123053)[1] if anchor else None)
+        from ouroboros import context_anchor, context_renewal
+        import copy
+
+        seen = []
+        def observe(rows, **_kwargs):
+            seen.append(True)
+            return rows, None
+        monkeypatch.setattr(context_renewal, "renewal_view", observe)
+        if anchor:
+            monkeypatch.setattr(context_anchor, "main_input_anchor", lambda *_a: (anchor, None))
+        for capacity, calls in ((price(80001), 0), (price(80001) - 1, 1)):
+            rows = copy.deepcopy(whole)
+            ctx = _renewal_context(tmp_path, rows, _context_fit_mode="low", _context_measurement_density=1.2,
+                _context_measurement_basis=m.measurement_basis, _context_anchor_input_tokens=m.anchor_input_tokens,
+                _context_required_book_tokens=m.required_book_tokens, _context_capacity_total_tokens=capacity)
+            # Keep the physical cut inert: this test observes the renewal decision, not archival I/O.
+            monkeypatch.setattr(context_renewal, "physical_window_cut", lambda seed, **_kw: (seed, None))
+            assert not context_renewal.renew_after_refusal(ctx, SimpleNamespace(_ctx=SimpleNamespace(context_fit_plan=p, messages=rows)))
+            assert len(seen) == calls
+
+
+def test_reprojection_is_the_exact_prepared_estimate_at_the_one_token_boundary(tmp_path, fixed_density):
+    from ouroboros.context_anchor import InputAnchor
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.section_floor import RequiredBookPlacement
+
+    p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
+    lead, tail, book = [{"type": "text", "text": text} for text in ("rules", "room", "")]
+    words = {"role": "user", "content": "exact "}
+    def envelope(parts):
+        return [{"role": "system", "content": parts, STABLE_PREFIX_BLOCKS_KEY: len(parts) - 1}, words]
+
+    estimate = fit.estimate_context_prompt_tokens
+    plain = envelope([lead, tail])
+    words["content"] += "a" * (320004 - estimate(plain, [], chars=True))
+    whole = envelope([lead, book, tail])
+    book["text"] += "b" * (492212 - estimate(whole, [], chars=True))
+    assert estimate(plain, []) == 80_001 and estimate(whole, []) == 123_053
+
+    anchor = InputAnchor(120_000, 100_000, round=1, transcript_tokens=100_000)
+    opts = dict(profile="owner_low", rendered_mode="low", round_id="r", anchor=anchor)
+    plain_fit = measure_main_fit(p, plain, [], **opts).measurement
+    assert plain_fit.reprojection_input_tokens == 80_001  # old ceil(96_002 / 1.2) gave 80_002
+    assert anchor.measure_prepared(plain_fit.reprojection_input_tokens) == plain_fit.estimated_input_tokens == 96_002
+    shown = replace(p.low_projection, system_content_json=json.dumps(whole[0]["content"]),
+                    book_placement=RequiredBookPlacement(1, None))
+    whole_fit = measure_main_fit(replace(p, low_projection=shown), whole, [], **opts).measurement
+    assert whole_fit.reprojection_input_tokens == 123_053
+    assert whole_fit.estimated_input_tokens - whole_fit.required_book_tokens == plain_fit.estimated_input_tokens
+
+    at_integer = InputAnchor(110_000, 100_000, round=1)
+    assert at_integer.measure_prepared(100) == 110 < math.ceil(100 * at_integer.density)
+
+
+@pytest.mark.parametrize("capacity,cuts", [(105_000, 0), (104_999, 1)],
+                         ids=["anchor_carries_the_seed", "one_token_below_the_anchored_seed"])
+def test_a_renewal_without_a_book_prices_the_seed_at_the_requests_own_anchor(
+        tmp_path, fixed_density, monkeypatch, capacity, cuts):
+    """Renewal uses the recorded round basis even when there is no handbook to remove."""
+    from ouroboros import context_anchor, context_renewal
+    from ouroboros.context_anchor import InputAnchor
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+
+    p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
+    words = {"role": "user", "content": "exact "}
+    rows = [{"role": "system", "content": [{"type": "text", "text": "rules"}],
+             STABLE_PREFIX_BLOCKS_KEY: 0}, words]
+    estimate = fit.estimate_context_prompt_tokens
+    words["content"] += "a" * (440_000 - estimate(rows, [], chars=True))
+    assert estimate(rows, []) == 110_000
+    anchor = InputAnchor(100_000, 100_000, round=7, transcript_tokens=105_000)
+    m = measure_main_fit(p, rows, [], profile="owner_low", rendered_mode="low", round_id="r",
+                         anchor=anchor).measurement
+    assert m.measurement_basis == "fresh_route_usage" and m.required_book_tokens == 0
+    assert m.anchor_input_tokens == 100_000 and m.estimated_input_tokens == anchor.measure(110_000) == 105_000
+    seen = []
+
+    def observe(rows, **_kwargs):
+        seen.append("renewed")
+        return rows, None  # observe the cut decision without archival I/O
+
+    def cut(seed, **_kwargs):
+        seen.append("cut")
+        return seed, None
+
+    monkeypatch.setattr(context_renewal, "renewal_view", observe)
+    monkeypatch.setattr(context_renewal, "physical_window_cut", cut)
+    monkeypatch.setattr(context_anchor, "main_input_anchor", lambda *_a: (anchor, None))
+    ctx = _renewal_context(tmp_path, rows, _context_fit_mode="low",
+                           _context_measurement_density=m.measurement_density,
+                           _context_measurement_basis=m.measurement_basis,
+                           _context_anchor_input_tokens=m.anchor_input_tokens,
+                           _context_required_book_tokens=m.required_book_tokens,
+                           _context_capacity_total_tokens=capacity)
+    assert not context_renewal.renew_after_refusal(ctx, SimpleNamespace(_ctx=SimpleNamespace(
+        context_fit_plan=p, messages=rows)))
+    assert seen == ["renewed"] + ["cut"] * cuts

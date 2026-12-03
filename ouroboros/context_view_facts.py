@@ -132,7 +132,8 @@ def largest_parts(view, *, measured):
                     else _producer_kind(messages, i, first_user))
             parts.append((kind, kind, (i,), int(estimate_context_prompt_tokens([chunk]) * density)))
     parts.append(("tool schemas", "tool schemas", (), int(tool_schema_tokens(view.tool_schemas,
-        provider=getattr(plan, "provider", ""), reasoning_effort=getattr(view, "active_effort", "")) * density)))
+        provider=getattr(plan, "provider", ""), reasoning_effort=getattr(view, "active_effort", ""),
+        api_surface=getattr(plan, "route_api_surface", "")) * density)))
     kinds: Dict[str, list] = {}
     for kind, _name, rows, tokens in parts:  # each kind's tokens, transcript rows and parts
         total = kinds.setdefault(kind, [0, set(), 0])
@@ -657,6 +658,11 @@ WINDOW_SOURCES = {"user_setting": "set in Settings", "owner_ack": "owner confirm
                   "server_metadata": "the server's own window", "accepted": "an accepted request of that size"}
 
 
+def window_observation_minute(value: str) -> str:
+    """Keep a catalogue date as a date; keep the UTC marker on a known instant."""
+    return value if len(value) <= 10 else mv._minute(value)[:17]
+
+
 def window_projection(record, *, under_way: bool = False, book_bound=None):
     """Pure sourced projection shared by Main, Settings and terminal failures. ``under_way``: the reader is a Main
     work, whose requests after its start are read at ``admitted``; a single-shot caller sizes by ``usable`` alone.
@@ -670,7 +676,7 @@ def window_projection(record, *, under_way: bool = False, book_bound=None):
     source = limit.source if limit else "unknown"
     labels = WINDOW_SOURCES
     label = labels.get(source, source)
-    dated = f"{label} {observed.replace('T', ' ')[:16]}".strip()
+    dated = f"{label} {window_observation_minute(observed)}".strip()
     if source == "refusal":
         dated += f" ({_REFUSAL_BASES.get(limit.basis, 'basis not recorded')})"
     if book_bound is not None:
@@ -687,7 +693,7 @@ def window_projection(record, *, under_way: bool = False, book_bound=None):
     else:
         text = "window unknown"
         if record.accepted:
-            text += f"; accepted input ≥ {record.accepted:,} ({record.accepted_at.replace('T', ' ')[:16]})"
+            text += f"; accepted input ≥ {record.accepted:,} ({window_observation_minute(record.accepted_at)})"
     text += f"; reply reserve {record.reserve:,}"
     contradiction = asdict(record.contradicted_by) if record.contradicted_by else None
     if contradiction and record.limiting == record.contradicted_by:
@@ -697,9 +703,9 @@ def window_projection(record, *, under_way: bool = False, book_bound=None):
     elif contradiction:
         label = labels.get(contradiction["source"], contradiction["source"])
         text += (f"; {label} says {contradiction['tokens']:,} {contradiction['kind']}"
-                 f" ({contradiction['observed_at'].replace('T', ' ')[:16]})")
+                 f" ({window_observation_minute(contradiction['observed_at'])})")
     if record.retired_ack:
-        stamp = str(record.retired_ack.get("ts") or "date unknown").replace("T", " ")[:16]
+        stamp = window_observation_minute(str(record.retired_ack.get("ts") or "date unknown"))
         text += f"; old confirmation {record.retired_ack['window_tokens']:,}, {stamp} — not used"
     return dict(tokens=limit.tokens if limit else None, kind=limit.kind if limit else "unknown",
                 reserve=record.reserve, source=source, observed_at=observed, contradiction=contradiction,
@@ -853,7 +859,7 @@ def _largest_first(parts: Iterable[Tuple[str, int]]) -> Tuple[Tuple[str, int], .
 
 def refusal_parts(core: Any, sections: Iterable[Any], receipts: Iterable[Mapping[str, Any]], schemas: Iterable[Any],
                   shown: Any, user_content_json: str, *, mode: str, provider: str,
-                  reasoning_effort: str) -> Tuple[Tuple[str, int], ...]:
+                  reasoning_effort: str, api_surface: str = "") -> Tuple[Tuple[str, int], ...]:
     """Named sizes, in estimator tokens and largest first, of what a request the fitter refused holds.
 
     Host sections by their producer's name (governance as ``system prompt`` and ``constitution``, a report by its
@@ -877,7 +883,7 @@ def refusal_parts(core: Any, sections: Iterable[Any], receipts: Iterable[Mapping
             sizes["other host sections"] = sizes.get("other host sections", 0) + mv.json_chars(text) // 4
     sizes["connections"] = mv.json_chars(core.connections[mode == "nano"]) // 4
     sizes["assignment"] = len(user_content_json) // 4
-    sizes["tool schemas"] = tool_schema_tokens(list(schemas), provider=provider, reasoning_effort=reasoning_effort)
+    sizes["tool schemas"] = tool_schema_tokens(list(schemas), provider=provider, reasoning_effort=reasoning_effort, api_surface=api_surface)
     if shown is not floor.NO_VIEW:
         sizes["story"], sizes["room"] = floor.tokens_of(shown.story_chars), floor.tokens_of(shown.room_chars)
     return _largest_first(sizes.items())

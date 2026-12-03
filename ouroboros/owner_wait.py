@@ -196,6 +196,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
     identities, owner directives — so a second serializer could only drift from this one.
     """
     from ouroboros.context_window import native_load_window_binding
+    from ouroboros.continuation_tools import capture_schema_choices
     from ouroboros.model_slots import acting_model_role
 
     role = acting_model_role(ctx)
@@ -249,8 +250,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_capability_breakage_told",  # what this work was told of broken capabilities: a resume tells the rest
         ) if getattr(ctx, key, None) is not None},
         "round_idx": round_idx, "tool_schemas": tool_schemas,
-        **({"actor_loaded_tool_names": sorted(ctx._actor_loaded_tool_names)}
-           if hasattr(ctx, "_actor_loaded_tool_names") else {}),
+        **capture_schema_choices(ctx),
         "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []),
         "sleep_interaction_seen": dict(getattr(ctx, "_sleep_interaction_seen", None) or {}),
         "held_dependencies_seen": dict(getattr(ctx, "_held_dependencies_seen", None) or {}),
@@ -1244,6 +1244,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     """Rebind the saved cognition onto the live loop objects (shared by every
     same-ID continuation). Python handles (browser, executors, services) are
     NOT restored: they died with the previous process and stay invalidated."""
+    from ouroboros.continuation_tools import restore_schema_choices
     from ouroboros.loop_delivery import FRESH_ANSWER_CONTROLS, DeliveryCandidate
     from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY  # a round's refusal record: this process's only
     from ouroboros.context_view_facts import FRESH_FACTS_KEY  # so is a facts row's freshness: a cold return keeps the row
@@ -1261,10 +1262,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
                    "_pending_owner_dialogue", "_mark_changes_since", "_capability_breakage_told", *_SEND_OBSERVER_KEYS}:
             setattr(ctx, key, value)
     messages[:] = state["messages"]
-    # This set is also bound into enable_tools; never replace the closure's object.
-    loaded = getattr(ctx, "_actor_loaded_tool_names", None)
-    if loaded is not None:
-        loaded.update(state.get("actor_loaded_tool_names") or ())
+    restore_schema_choices(ctx, state)
     trace.update(state["trace"])
     usage.update({key: value for key, value in state["usage"].items() if key not in (ROUND_REFUSALS_KEY, FRESH_FACTS_KEY)})
     restore_transport_round(usage)  # suppress the obsolete retry flag for rollback readers
@@ -1461,9 +1459,8 @@ def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
     from ouroboros.held_notes import CAPTURE_KEY
     from ouroboros.memory_floor import MODES
     from functools import cache
-    from ouroboros.continuation_tools import frozen_tools_intact, reconcile_restored_tools, restore_omissions
+    from ouroboros.continuation_tools import frozen_tool_frame, frozen_tools_intact, reconcile_restored_tools, restore_omissions
     from ouroboros.provider_models import tool_schema_limit
-    from ouroboros.window_learning import RouteSchemas
     from ouroboros.context_fit import restored_start
     from ouroboros.context_timing import timed
     from ouroboros.loop_round_limits import COLD_RETURN_ATTR
@@ -1485,13 +1482,13 @@ def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
     from ouroboros.context_sections import refresh_runtime_for_resume
     frozen, shown = state["tool_schemas"], messages[0] if messages else None
     basis, _ = refresh_runtime_for_resume(ctx, messages, ctx.context_fit_plan)
-    source, start, held = [*messages, *restore_omissions(tools)], restore_mode or owner, RouteSchemas(frozen, [])
+    source, start, held = [*messages, *restore_omissions(tools)], restore_mode or owner, frozen_tool_frame(tools, frozen)
     limit = tool_schema_limit(route["model"], use_local=route["use_local"])
 
     @cache
     def trial(mode):
         return timed("restore.tools", reconcile_restored_tools, tools, state, source, mode,
-                     saved_mode=ran, model=route["model"], limit=limit)
+                     saved_mode=ran, model=route["model"], limit=limit, held=held)
 
     preview = list(source)
     plan, mode = _rebind_context_fit_plan(basis, tools, preview, start_mode=restore_mode, publish=False,
@@ -1505,6 +1502,8 @@ def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
                 schema_trials=trial, **{**route, "tool_schemas": initial.fitted.schemas,
                                         "model_route": getattr(plan, "model_route", {})})
         trial(mode).adopt(tools, frozen, preview)
+    else:
+        held.adopt(ctx, frozen, preview, by="continuation_restored")
     messages[:] = preview
     if plan is not None:
         publish_rebound_view(tools, plan, mode, messages, frozen, restore_mode, shown)
