@@ -445,7 +445,7 @@ SENT_POINTER_KEY = "input_pointer_at_send"
 
 
 def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any]) -> Any:
-    """Owner-Nano's exact input pointer for a send its size refused (``loop_model_call._project_start_input``), while
+    """Owner-Nano's exact input pointer for a send its size refused (``project_start_input``), while
     ``message`` still carries the plan's whole input beside the minimum view a local exact count admitted at the start
     (its receipt's ``EXACT_VIEW_KEY``): that count left out the round's own lines, so no view of the known window holds
     the whole input beside them (#1527). ``(the pointer as the first user content, the plan whose view the start walks
@@ -505,7 +505,7 @@ def start_view(plan: Any, user_content_json: str, *, core: Any = None, governanc
 
 def unconsumed_input(messages: List[Dict[str, Any]], plan: Any, usage: Any, slot: Any) -> Optional[int]:
     """The first user input's index while no response consumed it, else ``None``: only then may the round boundary
-    deliver it by a source (``loop_model_call._project_wake_input``, ``_project_start_input``). A response consumed
+    deliver it by a source (``loop_model_call._project_wake_input``, ``project_start_input``). A response consumed
     it when a reply read it (``transcript_prefix.note_prefix_answer``, an empty or output-limited one included), the
     work came back cold (``slot``), or an assistant row follows it beyond the start's own rows
     (``plan.core.supplementary_messages_json``: a review history's applied capsules, never a reply)."""
@@ -519,6 +519,40 @@ def unconsumed_input(messages: List[Dict[str, Any]], plan: Any, usage: Any, slot
     own = sum(row.get("role") == "assistant" for row in json.loads(getattr(core, "supplementary_messages_json", "[]")))
     replies = sum(isinstance(row, dict) and row.get("role") == "assistant" for row in messages[index + 1:])
     return None if _answer(usage)[0] or getattr(slot, COLD_RETURN_ATTR, False) or replies > own else index
+
+
+def project_start_input(ctx: Any) -> bool:
+    """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
+    beside the minimum view its start's local exact count admitted without the round's own lines, with the view the
+    start walks for that pointer (``exact_input_delivery``, #1527): delivered like a wake's source
+    (``loop_model_call._project_wake_input``), then the passes, its reply following that view
+    (``loop_model_call._recover_context_overflow``). The round's call context ``ctx`` is changed in place."""
+    from ouroboros import loop
+    from ouroboros.loop_model_call import _adopt_view_facts
+    from ouroboros.transcript_prefix import rewrite_view
+    from ouroboros.usage_accounting import invalidate_task_cache_splits
+
+    if (index := unconsumed_input(ctx.messages, ctx.context_fit_plan, ctx.accumulated_usage, ctx.tools._ctx)) is None:
+        return False  # consumed history, never rewritten
+    root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)
+    delivered = exact_input_delivery(root, getattr(ctx, "task_id", ""), getattr(ctx, "context_fit_plan", None),
+                                     ctx.active_context_mode, ctx.messages[index])
+    if delivered is None:
+        return False
+    content, plan = delivered
+    ctx.messages[index] = {"role": "user", "content": content}
+    if plan is not ctx.context_fit_plan:  # the view the start walks for the pointer: its system rows and room data
+        ctx.messages[:] = plan.reproject_transcript(ctx.messages, ctx.active_context_mode)
+        ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = plan
+        _adopt_view_facts(ctx.tools._ctx, plan, ctx.active_context_mode)
+        rewrite_view(ctx.tools._ctx, ctx.task_id, "input_pointer")  # its cached splits go with the old view
+    else:
+        invalidate_task_cache_splits(ctx.task_id)
+    loop.seal_task_transcript(ctx.messages)
+    ctx.tools._ctx.messages = ctx.messages
+    loop._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
+        "checkpoint_kind": "task_input_by_source", "round": ctx.round_idx, "after_overflow": True})
+    return True
 
 
 def _wake_forms(wake: Dict[str, Any], *, exact_start: Optional[str] = None) -> List[str]:

@@ -992,7 +992,7 @@ def test_only_an_unread_start_input_is_replaced_by_its_pointer(routes, monkeypat
     """Astra 3 r12: whether the input was read is the read-reply receipt's (``transcript_prefix.note_prefix_answer``),
     an empty reply at its output limit included, which leaves no assistant row: after one, a later grown request had
     the pointer put in place of the task it had already read."""
-    from ouroboros.loop_model_call import _project_start_input
+    from ouroboros.context_input_selection import project_start_input
     from ouroboros.transcript_prefix import note_prefix_answer
 
     local, _remote, _foreign = routes
@@ -1003,7 +1003,7 @@ def test_only_an_unread_start_input_is_replaced_by_its_pointer(routes, monkeypat
     if read:  # an empty reply at its output limit: it read the input, and left no row
         note_prefix_answer(call.accumulated_usage, {"prompt_tokens": usable - 20, "completion_tokens": 8_192}, MODEL, True)
     assert not any(row["role"] == "assistant" for row in call.messages)
-    assert _project_start_input(call) is not read
+    assert project_start_input(call) is not read
     task_row = next(row for row in call.messages if row["role"] == "user")
     assert (task_row["content"] == json.loads(core.user_content_json)) is read
 

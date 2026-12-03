@@ -1274,35 +1274,6 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     return True
 
 
-def _project_start_input(ctx: _RoundModelCallContext) -> bool:
-    """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
-    beside the minimum view its start's local exact count admitted without the round's own lines, with the view the
-    start walks for that pointer (``context_input_selection.exact_input_delivery``, #1527): delivered like a wake's
-    source, then the passes, its reply following that view (``_recover_context_overflow``)."""
-    from ouroboros.context_input_selection import exact_input_delivery, unconsumed_input
-    if (index := unconsumed_input(ctx.messages, ctx.context_fit_plan, ctx.accumulated_usage, ctx.tools._ctx)) is None:
-        return False  # consumed history, never rewritten
-    root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)
-    delivered = exact_input_delivery(root, getattr(ctx, "task_id", ""), getattr(ctx, "context_fit_plan", None),
-                                     ctx.active_context_mode, ctx.messages[index])
-    if delivered is None:
-        return False
-    content, plan = delivered
-    ctx.messages[index] = {"role": "user", "content": content}
-    if plan is not ctx.context_fit_plan:  # the view the start walks for the pointer: its system rows and room data
-        ctx.messages[:] = plan.reproject_transcript(ctx.messages, ctx.active_context_mode)
-        ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = plan
-        _adopt_view_facts(ctx.tools._ctx, plan, ctx.active_context_mode)
-        rewrite_view(ctx.tools._ctx, ctx.task_id, "input_pointer")  # its cached splits go with the old view
-    else:
-        invalidate_task_cache_splits(ctx.task_id)
-    _loop().seal_task_transcript(ctx.messages)
-    ctx.tools._ctx.messages = ctx.messages
-    _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
-        "checkpoint_kind": "task_input_by_source", "round": ctx.round_idx, "after_overflow": True})
-    return True
-
-
 def _call_round_model(ctx: _RoundModelCallContext) -> Tuple[Any, float, str]:
     from ouroboros.presence_continuation import covered_send  # only an answered send covers (``reply_anchor``)
     return covered_send(ctx.tools._ctx, lambda: output_recovery.call(ctx, _call_round_model_once))
@@ -1375,8 +1346,9 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
         learn_window_from_refusal(ctx, _loop(), failed_capture, _context_fit_round_id(ctx))
     # The model-free change already made (the steps below) earns the first retry; memory keeps that view's unless refused.
     rebound = ctx.active_context_mode != mode or (bool(ctx.messages) and ctx.messages[0] != shown)
+    from ouroboros.context_input_selection import project_start_input
     prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else
-                INPUT_POINTER_STEP if _project_start_input(ctx) else REBOUND_VIEW_STEP if rebound else
+                INPUT_POINTER_STEP if project_start_input(ctx) else REBOUND_VIEW_STEP if rebound else
                 RESERVE_REPLY_STEP if sent_reply_tokens(failed_capture) > MAIN_REPLY_RESERVE_TOKENS else "")
     return _recover_context_overflow(ctx, failed_capture, cost, prepared=prepared, sized=sized)
 
