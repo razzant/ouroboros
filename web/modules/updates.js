@@ -172,10 +172,9 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
             action: { id: 'check', label: 'Check again' } };
     }
     if (phase === 'restart_required') return { ...base, state: 'restart_required', tone: 'warn', headline: 'The update needs a restart that could not be requested automatically.', hint: 'Restart Ouroboros to finish.', action: { id: 'restart', label: 'Restart now' } };
-    // Distinct from restart_required (the update is applied, or recorded for the restart exit when
-    // its target lacks the store, and only its restart is missing): here the operation did NOT
-    // complete — the runtime just cannot continue without a restart (failed writer fence, failed
-    // rollback, rollback landed without its restart).
+    // Distinct from restart_required (the update is applied, or recorded for the restart exit when its target lacks the
+    // store, and only its restart is missing): here the operation did NOT complete — the runtime just cannot continue
+    // without a restart (failed writer fence, failed rollback, rollback landed without its restart).
     if (phase === 'restart_needed') return { ...base, state: 'restart_needed', tone: 'warn', headline: 'Ouroboros needs a restart before updates can continue.', hint: 'The last operation could not complete cleanly; restart, then retry.', action: { id: 'restart', label: 'Restart now' } };
 
     const unmanaged = data.managed === false
@@ -193,11 +192,9 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
         const txPhase = String(data.update_tx.phase || '');
         const task = data.update_tx.task_id ? ` (task ${data.update_tx.task_id})` : '';
         if (txPhase === 'corrupt') {
-            // Boot recovery quarantines readable corruption when no live merge
-            // is present. It deliberately leaves unreadable/rename-failed or
-            // merge-owned markers fail-closed. The in-app restart is itself
-            // deferred while the marker is corrupt, so do not offer a control
-            // that cannot reach that boot recovery path.
+            // Boot recovery quarantines readable corruption when no live merge is present. It deliberately leaves
+            // unreadable/rename-failed or merge-owned markers fail-closed. The in-app restart is itself deferred while
+            // the marker is corrupt, so do not offer a control that cannot reach that boot recovery path.
             return {
                 ...base,
                 state: 'resolving', tone: 'error', recoveryInstruction: true,
@@ -598,32 +595,28 @@ export function updateLetterView(data = {}, phase = '', operation = {}) {
     };
 }
 
-/** Content identity of a rendered description: re-render only when this changes.
- *  The markdown itself, never a length proxy — two different texts of equal length
- *  are a different description. */
+/** Content identity of a rendered description: re-render only when this changes. The markdown itself, never a
+ *  length proxy — two different texts of equal length are a different description. */
 function letterContentKey(view) {
     // Status and provenance updates must not replace the text being read.
     return view.markdown;
 }
 
-// Mirrors the two boot-recovery phases admitted by server.py's serialized
-// restart path. A later backend phase remains safe: the UI falls through to
-// its durable verdict instead of inventing another transient hold.
+// Mirrors the two boot-recovery phases admitted by server.py's serialized restart path. A later backend phase remains
+// safe: the UI falls through to its durable verdict instead of inventing another transient hold.
 const RESTART_BOOT_PHASES = new Set(['pending_boot_smoke', 'applying_replace']);
 
-// A reconnect proves that the browser reached a server generation after the
-// restart request, but the managed-update boot finalizer can still own the
-// durable transaction. Keep the synthetic phase until that boot-only state is
-// gone; every other durable status is more truthful than "Restarting…".
+// A reconnect proves that the browser reached a server generation after the restart request, but the managed-update
+// boot finalizer can still own the durable transaction. Keep the synthetic phase until that boot-only state is gone;
+// every other durable status is more truthful than "Restarting…".
 export function restartStatusCanSettle(data, { afterBootNotice = false } = {}) {
     if (!data || typeof data !== 'object') return false;
     if (statusReadFailed(data)) return false;
     if (!data.update_tx?.active) return true;
     const txPhase = String(data.update_tx.phase || '');
-    // update_status_ready is emitted after the boot finalizer returns. If it
-    // deliberately leaves a boot phase durable (for example, a retry is still
-    // required), that verdict now owns the UI instead of synthetic restarting.
-    return afterBootNotice || !RESTART_BOOT_PHASES.has(txPhase);
+    // update_status_ready follows the boot finalizer; status boot_deferred says a serving boot left Update alone.
+    // Either way a boot phase left durable (e.g. a retry still required) now owns the UI, not synthetic restarting.
+    return afterBootNotice || data.boot_deferred === true || !RESTART_BOOT_PHASES.has(txPhase);
 }
 
 // The live `log` frames of a task's own lifecycle: its start (agent.py), its end and a pause after it parked
@@ -632,30 +625,43 @@ export function restartStatusCanSettle(data, { afterBootNotice = false } = {}) {
 const REQUEST_CUES = new Set(['task_started', 'task_done', 'budget_scope_paused', 'owner_pause_requested',
     'owner_pause_settled', 'owner_pause_released', 'owner_pause_resumed', 'cancel_intent']);
 
-// Updates is mounted for the SPA lifetime. Keep its reconnect episode local:
-// update_status_ready is transient and can arrive from the old generation, so
-// it may reconcile a restart only after the socket has actually reopened.
+// Updates is mounted for the SPA lifetime. update_status_ready is transient and can come from the old generation: it
+// counts only after the socket reopened, for the answers applied while that socket stays open (a new one may be another
+// boot). A read that proved nothing (reconcileRestart resolves true) is read again, status only, with ws.js's growing
+// post-open pause, until one answers or the phase or restart episode ends; a cue's read replaces the pending one.
 export function bindUpdateRefreshEvents({ ws, getPhase, reconcileRestart, loadStatus, getRequestTaskIds = () => [] }) {
-    let restartReconnected = false;
+    let restartReconnected = false, bootNoticed = false, reread = null, rereadDelay = 2000;
     let continuedTaskId = ''; // Event correlation only; the status response owns liveness.
-    const disposers = [];
+    const disposers = [() => clearTimeout(reread)];
     const listen = (event, handler) => {
         const dispose = ws?.on?.(event, handler);
         if (typeof dispose === 'function') disposers.push(dispose);
+    };
+    const reconcile = (afterBootNotice) => {
+        clearTimeout(reread);
+        bootNoticed ||= afterBootNotice;
+        Promise.resolve(reconcileRestart({ afterBootNotice: bootNoticed })).then((unread) => {
+            if (unread !== true) return void (rereadDelay = 2000);
+            if (!restartReconnected || getPhase() !== 'restarting') return;
+            clearTimeout(reread);
+            reread = setTimeout(() => getPhase() === 'restarting' && reconcile(false), rereadDelay);
+            rereadDelay = Math.min(Math.round(rereadDelay * 1.5), 30000);
+        }, () => {});
     };
 
     listen('open', (event = {}) => {
         if (event.previouslyConnected !== true) return;
         if (getPhase() === 'restarting') {
             restartReconnected = true;
-            reconcileRestart({ afterBootNotice: false });
+            bootNoticed = false;
+            reconcile(false);
         } else {
             loadStatus({ fetchRemote: false, preservePhase: ['preflighting', 'updating'].includes(getPhase()) });
         }
     });
     listen('update_progress_changed', () => {
         if (getPhase() === 'restarting') {
-            if (restartReconnected) reconcileRestart({ afterBootNotice: false });
+            if (restartReconnected) reconcile(false);
         } else {
             loadStatus({ fetchRemote: false, preservePhase: true });
         }
@@ -679,15 +685,15 @@ export function bindUpdateRefreshEvents({ ws, getPhase, reconcileRestart, loadSt
     listen('update_status_ready', () => {
         const phase = getPhase();
         if (phase === 'restarting') {
-            if (restartReconnected) reconcileRestart({ afterBootNotice: true });
+            if (restartReconnected) reconcile(true);
             return;
         }
         if (phase === '' || phase === 'loading') loadStatus({ fetchRemote: false });
     });
 
     return {
-        beginRestarting() { restartReconnected = false; },
-        dispose() { disposers.splice(0).forEach((dispose) => dispose()); },
+        beginRestarting() { clearTimeout(reread); restartReconnected = bootNoticed = false; rereadDelay = 2000; },
+        dispose() { restartReconnected = false; disposers.splice(0).forEach((dispose) => dispose()); },
     };
 }
 
@@ -1037,11 +1043,9 @@ export function initUpdates({ mount, state, ws }) {
         if (!view.markdown) return;
         observeLetterSize();
         scheduleLetterMeasure();
-        // No anchored scroll to protect on this page, so markdown's deferred
-        // writes (highlight, latex, mermaid, charts) run directly.
-        // The authored body keeps no controls of its own. The shared
-        // markdown pipeline adds controls to some blocks (a Copy button on a
-        // fenced one, and another when a mermaid block DEGRADES asynchronously), so the
+        // No anchored scroll to protect on this page, so markdown's deferred writes (highlight, latex, mermaid, charts)
+        // run directly. The authored body keeps no controls of its own. The shared markdown pipeline adds controls to
+        // some blocks (a Copy button on a fenced one, and another when a mermaid block DEGRADES asynchronously), so the
         // scrub runs after every write it makes, not once. The text stays untouched.
         stripLetterControls();
         letterDisposer = enhanceChatMarkdown(letterBody, {
@@ -1271,39 +1275,39 @@ export function initUpdates({ mount, state, ws }) {
         if (phase !== 'restarting') return;
         if (restartReconcileInFlight) {
             restartReconcileQueued = true;
-            restartReconcileAfterBootNotice ||= afterBootNotice;
+            restartReconcileAfterBootNotice = afterBootNotice; // the latest call's: after a reopen, never the last socket's
             return;
         }
         restartReconcileInFlight = true;
-        let currentAfterBootNotice = afterBootNotice;
+        restartReconcileAfterBootNotice = afterBootNotice;
+        let unread = false;
         try {
             do {
+                const noticed = restartReconcileAfterBootNotice;
                 restartReconcileQueued = false;
-                restartReconcileAfterBootNotice = false;
                 let data;
                 try {
                     data = await apiClient.updateStatus();
                 } catch {
-                    // A failed read proves nothing. Stay in the honest
-                    // restarting state and let the next reconnect/ready event
-                    // provide another bounded chance to reconcile.
-                    currentAfterBootNotice = restartReconcileAfterBootNotice;
+                    unread = true;
                     continue;
                 }
                 if (phase !== 'restarting') return;
+                if (restartReconcileQueued) continue; // A newer call owns the next read: this answer may predate its socket.
+                unread = statusReadFailed(data);
                 latestStatus = retainUnreadLetter(data, latestStatus, unrefreshedReceipt);
                 if (!data.letter_unavailable) unrefreshedReceipt = null;
-                if (restartStatusCanSettle(data, { afterBootNotice: currentAfterBootNotice })) {
+                if (restartStatusCanSettle(data, { afterBootNotice: noticed && ws?.isConnected?.() !== false })) { // now, as it applies
                     restartNeeded = false;
                     setPhase('');
                     return;
                 }
                 render();
-                currentAfterBootNotice = restartReconcileAfterBootNotice;
             } while (restartReconcileQueued && phase === 'restarting');
         } finally {
             restartReconcileInFlight = false;
         }
+        return unread && phase === 'restarting'; // A read that failed proves nothing: the binding reads again.
     }
 
     let statusRefreshPromise = null;
@@ -1455,11 +1459,9 @@ export function initUpdates({ mount, state, ws }) {
             }
         } catch (err) {
             showToast('Update request did not complete: ' + applyFailureText(err), 'error');
-            // An error carrying restart_required does NOT mean the update
-            // landed (a failed writer fence or a failed rollback also sets
-            // it): re-read the durable transaction state, and when no marker
-            // survived (writer-fence refusals leave none) keep an honest
-            // restart continuation instead of restoring the ordinary action.
+            // An error carrying restart_required does NOT mean the update landed (a failed writer fence or a failed
+            // rollback also sets it): re-read the durable transaction state, and when no marker survived (writer-fence
+            // refusals leave none) keep an honest restart continuation instead of restoring the ordinary action.
             if (err?.body?.restart_required) restartNeeded = true;
             await loadStatus({ preservePhase: false });
         }
@@ -1467,10 +1469,8 @@ export function initUpdates({ mount, state, ws }) {
 
     async function replaceWithOfficial() {
         if (replaceBtn.disabled) return;
-        // In-flight latch, not a bare .disabled: a tab reopen re-renders the
-        // panel mid-request, and render() would otherwise re-enable Replace
-        // while this destructive recovery is still pending (final-review
-        // finding, round 3).
+        // In-flight latch, not a bare .disabled: a tab reopen re-renders the panel mid-request, and render() would
+        // otherwise re-enable Replace while this destructive recovery is still pending (final-review finding, round 3).
         replaceInFlight = true;
         render();
         try {

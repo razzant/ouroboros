@@ -694,9 +694,23 @@ const NUMBER_RULE = (min, max) => (min !== null && max !== null ? `Enter a numbe
     : min !== null ? `Enter a number, ${min} or more.` : max !== null ? `Enter a number, ${max} or less.` : 'Enter a number.');
 const bound = (value) => (value === undefined || value === null || value === '' || !Number.isFinite(Number(value)) ? null : Number(value));
 
+/** A decimal literal's exact value when that is an integer a double holds exactly, else null: digits, a zero-only
+ *  fraction (`8888.0`) or an exponent (`8.888e3`). Hex, words and a fraction a double rounds away
+ *  (`65535.000000000001e0`) are none. The local model's port reads this way, in its row and in Start's body. */
+export function exactInteger(text) {
+    const literal = /^[+-]?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+    if (!literal) return null;
+    const [, whole, fraction = '', exponent = '0'] = literal;
+    // An integer exactly when the point, moved by the exponent, stands at or after the last non-zero digit (or none is).
+    const significant = (whole + fraction).replace(/0+$/, '');
+    const n = Number(text);
+    return (!significant || Number(exponent) + whole.length >= significant.length) && Number.isSafeInteger(n) ? n : null;
+}
+
 /** Typed text as the value to send, or the sentence that refuses it here. A bound that may be `unlimited` goes to
  *  the server as typed: it refuses a blank, a zero or a word and says why; one with declared bounds refuses here.
- *  Text typed in a larger `unit` (minutes) is read in it, its bounds too, and goes as a whole number of the stored one. */
+ *  Text typed in a larger `unit` (minutes) is read in it, its bounds too, and goes as a whole number of the stored one.
+ *  `integer: 'exact'` reads the text by `exactInteger`, so no other text becomes a number it does not name. */
 function parseTyped(row, text, unit = null) {
     const control = controlOf(row);
     if (control.kind === 'pair') {
@@ -708,7 +722,8 @@ function parseTyped(row, text, unit = null) {
     const factor = unit?.factor || 1;
     // In a larger unit one decimal comma reads as the point (a phone's decimal key types it in many languages), so
     // every second stays reachable by its keypad; a field in its stored unit reads its text as before.
-    const number = trimmed === '' ? NaN : Number(factor !== 1 && /^[^.,]*,[^.,]*$/.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
+    const number = trimmed === '' ? NaN : control.integer === 'exact' ? exactInteger(trimmed) ?? NaN
+        : Number(factor !== 1 && /^[^.,]*,[^.,]*$/.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
     const [min, max] = [bound(control.min), bound(control.max)].map((limit) => (limit === null ? null : limit / factor));
     const unbounded = trimmed === '' || ['unlimited', 'inf', '\u221e'].includes(trimmed.toLowerCase());  // settings_scales.UNLIMITED_ALIASES
     if (control.noLimit && (unbounded || (min === null && max === null))) return { value: Number.isFinite(number) ? number : trimmed };

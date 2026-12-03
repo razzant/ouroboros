@@ -1,5 +1,5 @@
 import { bindPageHeader, renderPageHeader, revealStripChoice } from './page_header.js';
-import { PAGE_ICONS, SHELL_ICONS, strokeIcon } from './page_icons.js';
+import { PAGE_ICONS, SHELL_ICONS, fileIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { fetchJson, jsonPost } from './api_client.js';
@@ -8,10 +8,9 @@ import { downloadViaHostBridge, setInlineStatus } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
 import { formatBytes } from './storage_format.js';
 
-// A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon; page_icons.js
-// has no file glyph), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
-const FILE_ICON = strokeIcon('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>');
-const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">${type === 'dir' ? PAGE_ICONS.files : FILE_ICON}</span>`;
+// A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon, the file the one
+// every attachment wears), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
+const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">${type === 'dir' ? PAGE_ICONS.files : fileIcon(16)}</span>`;
 const metaLine = (...parts) => parts.filter(Boolean).join(' · ');
 const CHOOSE_A_FILE = 'Choose a file to preview it.';
 // A hidden (dot) entry follows the folder's own ones, in the meta ink (style.css), and Hidden files off leaves it out.
@@ -31,17 +30,14 @@ export function filesPageTemplate() {
     return `
         ${renderPageHeader({
             page: 'files',
-            actionsHtml: '<button class="btn btn-default" id="files-refresh">Refresh</button>',
+            toolbarClass: 'scroll-fade-x',
+            actionsHtml: `<button class="btn btn-default" id="files-paste" title="Paste copied or moved item" hidden>Paste</button>
+                <button class="btn btn-default" id="files-new-file" title="Create file">+ File</button>
+                <button class="btn btn-default" id="files-new-dir" title="Create folder">+ Folder</button>
+                <button class="btn btn-default" id="files-refresh">Refresh</button>`,
         })}
         <div class="app-page-tabs files-band">
-                <div class="files-browser-header">
-                    <div id="files-breadcrumb" class="files-breadcrumb scroll-fade-x"></div>
-                    <div class="files-browser-actions">
-                        <button class="btn btn-default" id="files-paste" title="Paste copied or moved item" hidden>Paste</button>
-                        <button class="btn btn-default" id="files-new-file" title="Create file">+ File</button>
-                        <button class="btn btn-default" id="files-new-dir" title="Create folder">+ Folder</button>
-                    </div>
-                </div>
+                <div class="files-browser-header"><div id="files-breadcrumb" class="files-breadcrumb scroll-fade-x"></div></div>
         </div>
         <div class="files-layout" data-files-view="list">
             <section class="files-sidebar scroll-fade-y">
@@ -113,21 +109,25 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     const refreshBtn = page.querySelector('#files-refresh');
     const sidebarEl = page.querySelector('.files-sidebar');
     const previewEl = page.querySelector('.files-preview');
-    // The location and actions share the page's band; the filter scrolls with the folder list. Moving the same
-    // controls keeps their listeners and focus. A long location reveals its current folder inside the strip alone.
-    bindPageHeader(page.querySelector('.app-page-header'), {
-        lead: breadcrumbEl, actions: page.querySelector('.files-browser-actions') });
+    const header = page.querySelector('.app-page-header'), band = page.querySelector('.files-band');
+    const toolbar = header.querySelector('.app-page-toolbar');
+    const folderFilters = [searchEl.closest('.ui-search'), page.querySelector('#files-hidden').closest('.ui-switch-field')];
+    // A desk's bar starts with the location and ends with the actions; the filter and Hidden files head the list. On a
+    // phone the actions and the switch end the header's row (scrolling sideways), the location and the filter share the
+    // band (owner decision 27.11.2026). The same nodes move, keeping listeners, words and focus; a location shows its end.
+    bindPageHeader(header, { lead: breadcrumbEl, stack: [[folderFilters[0], breadcrumbEl.parentElement], [folderFilters[1], toolbar]] });
+    bindScrollFade(toolbar, { axis: 'x', sideways: true });  // a drawer's drag leaves it only while it scrolls
     const revealFolder = (crumb) => revealStripChoice(breadcrumbEl, crumb);
     const revealCurrentFolder = () => {
-        const band = page.querySelector('.app-page-header').offsetHeight + page.querySelector('.files-band').offsetHeight;
-        page.style.setProperty('--files-band-h', `${band}px`);
+        page.style.setProperty('--files-band-h', `${header.offsetHeight + band.offsetHeight}px`);
         revealFolder(breadcrumbEl.lastElementChild);
     };
-    bindScrollFade(breadcrumbEl, { axis: 'x' });
+    bindScrollFade(breadcrumbEl, { axis: 'x', sideways: true });
     if (typeof ResizeObserver === 'function') {
         const bandSize = new ResizeObserver(revealCurrentFolder);
-        for (const node of [breadcrumbEl, page.querySelector('.app-page-header'), page.querySelector('.files-band')]) bandSize.observe(node);
+        for (const node of [breadcrumbEl, header, band]) bandSize.observe(node);
     }
+    window.addEventListener('ouro:language-changed', revealCurrentFolder);  // another direction puts its end elsewhere
     breadcrumbEl.addEventListener('focusin', (event) => revealFolder(event.target.closest?.('.files-crumb')));
 
     const state = {
@@ -193,6 +193,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         placeStatus();
         const single = singlePane();
         syncLayer(single && view === 'file');
+        for (const control of folderFilters) control.hidden = single && view === 'file';  // no folder filter over a file
         if (single && changed && view === 'list') sidebarEl.scrollTop = listScroll;
         // Focus never stays on what just left the screen (the pane put away, or Back once both panes fit): it goes
         // to Back on a file shown alone, otherwise to the file's row. A control the caller names (a new file's name)
@@ -388,6 +389,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         items.forEach((item, idx) => {
             const btn = document.createElement('button');
             btn.className = 'files-crumb ui-hit-area';
+            btn.dir = 'auto';  // a name runs as its letters do, whichever way the interface reads
             btn.textContent = item.name;
             btn.addEventListener('click', () => {
                 loadDirectory(item.path).catch(showError);
@@ -886,37 +888,28 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         downloadFile(state.selectedPath, { openExternal: true }).catch(showError);
     });
 
-    layoutEl.addEventListener('dragenter', (event) => {
+    // A drag that carries files uploads here, the band's filter and location included, the overlay on the layout; any
+    // other drag (words, a link) stays the browser's, so words dropped on the filter edit it as in any field.
+    const onFileDrag = (type, take) => page.addEventListener(type, (event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes('Files')) return;
         event.preventDefault();
-        state.dragDepth += 1;
-        layoutEl.classList.add('drag-active');
+        take(event);
     });
 
-    layoutEl.addEventListener('dragover', (event) => {
-        event.preventDefault();
-        if (event.dataTransfer) {
-            event.dataTransfer.dropEffect = 'copy';
-        }
+    // The overlay shows exactly while a file drag is over the page: the count of its enters not yet left.
+    const dragDepth = (depth) => {
+        state.dragDepth = Math.max(0, depth);
+        layoutEl.classList.toggle('drag-active', state.dragDepth > 0);
+    };
+    onFileDrag('dragenter', () => dragDepth(state.dragDepth + 1));
+    onFileDrag('dragover', (event) => {
+        event.dataTransfer.dropEffect = 'copy';
     });
-
-    layoutEl.addEventListener('dragleave', (event) => {
-        event.preventDefault();
-        state.dragDepth = Math.max(0, state.dragDepth - 1);
-        if (state.dragDepth === 0) {
-            layoutEl.classList.remove('drag-active');
-        }
-    });
-
-    layoutEl.addEventListener('drop', async (event) => {
-        event.preventDefault();
-        state.dragDepth = 0;
-        layoutEl.classList.remove('drag-active');
+    onFileDrag('dragleave', () => dragDepth(state.dragDepth - 1));
+    onFileDrag('drop', (event) => {
+        dragDepth(0);
         hideContextMenu();
-        try {
-            await uploadFiles(event.dataTransfer && event.dataTransfer.files);
-        } catch (err) {
-            showError(err);
-        }
+        uploadFiles(event.dataTransfer.files).catch(showError);
     });
 
     contextMenuEl.addEventListener('click', (event) => {

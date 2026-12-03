@@ -7,6 +7,7 @@ import { clampWithToggle, createRelayQuote, createReplyQuote, normalizeReplyRef,
     replySnippet } from '../modules/chat_reply_quote.js';
 import { applyPayload, CODE_PREFIX, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { fluentIcon } from '../modules/page_icons.js';
 
 function withDom(run) {
     const env = installDom();
@@ -56,7 +57,7 @@ test('a quoted row in another room names that room and ends its head with the ar
     assert.deepEqual([...head.children].map((part) => part.className),
         ['chat-quote-author', 'chat-quote-room', 'chat-quote-when', 'chat-quote-away']);
     assert.equal(head.children[1].textContent, '· Main');
-    assert.equal(head.children[3].textContent, '↗');
+    assert.equal(head.children[3].innerHTML, fluentIcon('arrow-up-right', 14, 'regular'), 'the set\'s ↗, as every place that leaves draws it');
     assert.equal(head.children[3].getAttribute('aria-hidden'), 'true');
     assert.equal(main.getAttribute('aria-label'), 'Reply to Ouroboros, opens in Main, 00:37: Which report format?');
     main.click();

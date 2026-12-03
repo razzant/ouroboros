@@ -16,7 +16,7 @@ import {
 } from './mcp_header_fields.js';
 import { endpointChange, openMcpImportDialog } from './mcp_import_dialog.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { controlIcon, doorNameHtml } from './page_icons.js';
+import { EXTERNAL_LINK_MARK, controlIcon, doorNameHtml } from './page_icons.js';
 import { CODECS, CONFIRMS, bindSettingRows, commitSetting, outcomeLine, setButtonBusy, settingsRow, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { rowsOf } from './settings_rows.js';
@@ -307,7 +307,7 @@ function signInRow(server) {
             <button type="button" class="btn btn-default" data-mcp-sign-in-action="sign_out">Sign out</button>`;
     }
     const link = signInLinks.get(server);
-    const opener = link ? `<a href="${escapeHtml(safeExternalUrl(link))}" target="_blank" rel="noopener noreferrer" data-mcp-sign-in-link>Open the sign-in page ↗</a>` : '';
+    const opener = link ? `<a href="${escapeHtml(safeExternalUrl(link))}" target="_blank" rel="noopener noreferrer" data-mcp-sign-in-link>Open the sign-in page ${EXTERNAL_LINK_MARK}</a>` : '';
     const details = `<details class="mcp-sign-in-details"><summary>Details</summary>
             <label class="ui-field-help">If your browser did not come back here after signing in, paste the address it stopped on:
                 <input type="text" class="ui-control" data-mcp-sign-in-returned autocomplete="off" spellcheck="false"></label>

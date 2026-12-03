@@ -1373,7 +1373,7 @@ preference when it opens and on every reconnect; there is no file watcher.
   (List editors, below). A heading that floats equidistant between two groups
   belongs to neither.
 - **A disclosure shows that it opens.** Its trigger carries a visible open/closed
-  marker — the native triangle, the `▸`/`▾` pair, a caret or button/card chrome —
+  marker — the native triangle, the shared caret (§10 "Icons") or button/card chrome —
   and reads as a control: a summary beside a help line at the same size takes
   control ink (`--text-primary`) and its own line; one that already reads as a
   control may stay in meta ink. Overriding `display` on a summary drops the
@@ -2640,8 +2640,10 @@ accept images.” A hidden room's mark names and reopens it; docked, it clears t
 
 Calls (beta) settings default to Gemini, with calls off independently of keys.
 Engine, model and voice choices come from loaded catalogs; an unavailable choice
-is named, never replaced silently. Pause, interruptions, thinking and search
-appear only where the selected model honours them, otherwise its catalog note
+is named, never replaced silently. A conflict with the selected engine's key source
+gets an inline explanation here, even with calls off, and clears when resolved.
+Pause, interruptions, thinking and search appear only where the selected model
+honours them, otherwise its catalog note
 explains why. Instructions apply to the next call. The selected catalog names
 where audio goes and its memory window per session, including the source and
 whether it has been measured. Microphone, speaker, camera and echo/noise/gain
@@ -2666,9 +2668,10 @@ successful Settings saves refresh it. There is no call time cap or separate
 per-call reserve; the ordinary shared spending limit applies. The feature's
 instructions keep the ordinary identity, memory and tools. It greets once per
 call, never on reconnect. `set_call_languages` records recognition languages for
-the owner or Presence binding; an engine that can takes them in place (a refusal
-renews at the next quiet moment; a written update never acknowledged switches to a
-fresh connection at once), one that sets them only at setup takes them from
+the owner or Presence binding; an engine that can takes them in place (a code it
+does not take leaves the call detecting each utterance, the list kept for later calls;
+another refusal renews at the next quiet moment; a written update never acknowledged
+switches to a fresh connection at once), one that sets them only at setup takes them from
 its next fresh connection or call, never through a resume;
 `end_call` is silent and ends only after the goodbye has played.
 
@@ -3963,7 +3966,10 @@ state; a desk's panel beside Main keeps the chip's word. Panic and ×
 never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the navigation decision).
 In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
 Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
-head the list, which scrolls under the shared fade. The list gives the folder's own entries first and its hidden (dot)
+head the list, which scrolls under the shared fade. In the stack layout, outside Telegram's fullscreen row, two rows
+stand above the list: the actions and the Hidden files switch end the header's row after its name and scroll sideways
+when they do not fit, and the location and the filter share the line under it; a file shown alone has no filter over
+it. The list gives the folder's own entries first and its hidden (dot)
 ones after them in the meta ink; the switch starts on, and off it leaves those out. Circles ends the band with New circle while its creation form is closed; Widgets' band holds its name alone, as low as the name needs without the macOS band.
 Files shows the folder's list and the chosen file side by side while its own width holds both (the `files`
 container, 700 px); narrower, the list comes first and a chosen file replaces it with a round Back to its folder, which
@@ -4081,6 +4087,7 @@ filled style for destinations and things (a section, a page's row, a file, a key
 its own: Ouroboros's picture, the Talk wave, the Subagents network, the Context and Effort rings, and the marks of
 the sources and harnesses a model is reached through (Reviews inside task cards); a skill keeps the glyph it names
 from the published catalog (§5 "Skills in the page").
+The shared disclosure caret (`.ui-caret` and `details.ui-disclosure`) uses Fluent `chevron-right`, pointing toward the end of the line when closed (mirrored in RTL) and down when open.
 
 ### Touch and containment
 

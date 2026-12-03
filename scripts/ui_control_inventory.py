@@ -17,6 +17,7 @@ that raise it. Interpolated text is counted, not listed; it never judges what a 
 """
 from __future__ import annotations
 
+import functools
 import html
 import pathlib
 import re
@@ -29,13 +30,26 @@ UI_CONTROLS_OUT = REPO_ROOT / "docs" / "inventories" / "UI_CONTROL_TEXT_INVENTOR
 _BUTTON = re.compile(r"<(?:button|summary)\b((?:\$\{[^}]*\}|[^>])*)>(.*?)</(?:button|summary)>", re.S)
 _ATTR = {name: re.compile(name + r'="([^"]*)"') for name in ("class", "aria-label", "title")}
 # Literal tr fallbacks are fixed host words even though the language is selected at runtime.
-_TRANSLATED = re.compile(r"\$\{(?:escapeHtml\()?tr\((['\"])[^'\"]+\1,\s*(['\"])([^'\"]+)\2\)\)?\}")
-# One of the shell's shared glyphs (page_icons.js SHELL_ICONS: the ×, the plus and minus, …) is a picture, not words: a
-# control that holds one alone is icon-only, named by its fixed accessible name as an inline SVG control is.
-_SHARED_GLYPH = re.compile(r"\$\{SHELL_ICONS\.\w+\}")
+_TRANSLATED = re.compile(r"\$\{(?:escapeHtml(?:Attr)?\()?tr\((['\"])[^'\"]+\1,\s*(['\"])([^'\"]+)\2\)\)?\}")
 # A door's drawn sign (page_icons.js doorSignHtml) is a picture after its words, not words: a door whose words are
 # fixed is listed by them, as a control holding a shared glyph alone is named by its fixed accessible name.
 _DOOR_SIGN = re.compile(r"\$\{doorSignHtml\((?:true|false)?\)\}")
+# The recognized builders return only decorative SVG. A bare interpolation is not
+# evidence of a glyph: require a call, an exact const initializer, a member of a
+# literal name-to-glyph map (the player builds one with Object.fromEntries), or a
+# member of the shell's shared map (SHELL_ICONS in page_icons.js) in a source importing it.
+_GLYPH_CALL = r"(?:fluentIcon|controlIcon|fileIcon)\([^(){}]*\)"
+_GLYPH_CONST = re.compile(r"^\s*(?:export )?const (\w+)\s*=\s*" + _GLYPH_CALL + r";", re.M)
+_GLYPH_MAP = re.compile(
+    r"^\s*const (\w+)\s*=\s*Object\.fromEntries\(Object\.entries\(\{([^{}]*)\}\)"
+    r"\.map\(\(\[(\w+), (\w+)\]\) => \[\3, fluentIcon\(\4, \d+, ['\"]regular['\"]\)\]\)\);",
+    re.M,
+)
+_GLYPH_MAP_ENTRY = re.compile(r"\s*(\w+): '[\w-]+'\s*,?")
+_GLYPH_EXPR = re.compile(r"\$\{\s*(" + _GLYPH_CALL + r"|\w+(?:\.\w+)?)\s*\}")
+# The shared map as page_icons.js writes it, every member one fillIcon(…), and an import of it.
+_SHELL_ICONS = re.compile(r"^export const SHELL_ICONS = \{\n((?:[ \t]+\w+: fillIcon\([^\n]*\),\n)+)\};", re.M)
+_SHELL_ICONS_IMPORT = re.compile(r"^import \{[^}]*\bSHELL_ICONS\b[^}]*\} from '\./(?:modules/)?page_icons\.js';", re.M)
 _TAG = re.compile(r"<[^>]+>", re.S)
 _CREATED = re.compile(r"(?<![\w.])(\w+)\s*=\s*(?:document|doc)\.createElement\('button'\)")
 _TR_LABEL = r"""tr\(['"][\w.-]+['"],\s*(?P<quote>['"])(?P<label>[^'"\n]+)(?P=quote)\)"""
@@ -112,20 +126,41 @@ def _factories(text: str) -> list[tuple[str, list[tuple[str, str | None]], int, 
     return found
 
 
+@functools.cache
+def _shell_icon_names(page_icons: pathlib.Path) -> frozenset[str]:
+    found = _SHELL_ICONS.search(page_icons.read_text(encoding="utf-8").replace("\r\n", "\n"))
+    return frozenset(f"SHELL_ICONS.{name}" for name in re.findall(r"^[ \t]+(\w+):", found[1], re.M)) if found else frozenset()
+
+
+def _glyph_names(text: str) -> set[str]:
+    names = set(_GLYPH_CONST.findall(text))
+    if _SHELL_ICONS_IMPORT.search(text):
+        names |= _shell_icon_names(REPO_ROOT / "web" / "modules" / "page_icons.js")
+    for table, body, *_ in _GLYPH_MAP.findall(text):
+        entries = re.sub(r"(?m)^\s*//[^\n]*", "", body).strip().rstrip(",").split(",")
+        matches = [_GLYPH_MAP_ENTRY.fullmatch(entry) for entry in entries]
+        if all(matches):
+            names.update(f"{table}.{match[1]}" for match in matches if match)
+    return names
+
+
 def scan_controls(text: str) -> tuple[list[tuple[str, str]], int]:
     """``([(label, classes)], interpolated)`` for one source text."""
     rows: list[tuple[str, str]] = []
     interpolated = 0
     factories = _factories(text)
+    glyph_names = _glyph_names(text)
     for match in _BUTTON.finditer(text):
         if any(start <= match.start() < end for *_rest, (start, end) in factories):
             continue  # a factory's template: its calls are the controls
         attrs, inner = match.group(1), match.group(2)
         found = {name: (rx.search(attrs) or [None, ""])[1] for name, rx in _ATTR.items()}
         words = _DOOR_SIGN.sub("", inner)
-        label = "" if _SHARED_GLYPH.fullmatch(inner.strip()) else _clean(_TRANSLATED.sub(lambda match: match[3], words))
-        if not label:  # an icon-only control is named by its fixed accessible name (a translated one's English)
-            spoken = _TRANSLATED.sub(lambda match: match[3], found["aria-label"] or found["title"])
+        label = _clean(_TRANSLATED.sub(lambda match: match[3], words))
+        glyph = _GLYPH_EXPR.fullmatch(inner.strip())
+        if not label or (glyph and (glyph[1] in glyph_names or "(" in glyph[1])):
+            # An empty or decorative body is named by its fixed accessible words.
+            spoken = _clean(_TRANSLATED.sub(lambda match: match[3], found["aria-label"] or found["title"]))
             label = f"[icon] {spoken}" if spoken else ""
         if not label or "${" in label:
             interpolated += 1
