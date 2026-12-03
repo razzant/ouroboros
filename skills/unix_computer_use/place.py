@@ -516,7 +516,8 @@ class PlaceMixin:
             payload.pop("observed_effect", None)
             payload["ok"] = False
             method = payload.get("method")
-            chord = method == "command_chord"
+            # A held Command chord uses the input program for timed release. Its refusal names the same search as a tap.
+            command_plane = method == "command_chord" or (method == "cg_events" and " under Command or Command+Shift); nothing was sent" in text)
             what = {"paste": "paste chord", "command_chord": "shortcut"}.get(method, "input")
             if method in REFUSES_BEFORE_POSTING:
                 # These programs refuse before they make an event: nothing was posted, a known fact.
@@ -531,8 +532,8 @@ class PlaceMixin:
                 payload.update({"reason": "untypable_characters", "untyped": untyped[:20], "error": error})
             elif untyped:
                 error = (f"no key of the active keyboard layout gives {untyped[0]} under Command, with or without Shift, so "
-                         "the shortcut was not sent: name it by its Command-plane character (cmd+g, not the layout's own "
-                         "letter), switch the layout or use the app's own commands" if chord else
+                         f"the {what} was not sent: name it by its Command-plane character (cmd+g, not the layout's own "
+                         "letter), switch the layout or use the app's own commands" if command_plane else
                          f"no key of the active keyboard layout gives {untyped[0]} alone or with Shift, so the keys were "
                          "not sent: switch the keyboard layout (a Latin one for Latin keys), type the text with "
                          "type_text, or use the app's own commands")
