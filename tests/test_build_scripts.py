@@ -12,10 +12,13 @@ In v5.15.x this module also absorbed packaging-asset completeness checks
 contract checks (formerly tests/test_release_workflow.py) so packaging
 contracts evolve in one place.
 """
+import ast
 import json
 import os
 import pathlib
+import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -105,15 +108,59 @@ class TestBuildSh:
         assert (result.returncode == 0) is matching, result.stderr
         assert (app / "Contents/MacOS/ouroboros-shell").read_bytes() == compiled.read_bytes()
 
+    @staticmethod
+    def _app_entitlements_derivation(source):
+        derive = re.search(r"(?m)^ *APP_ENTITLEMENTS=\"build/macos/app-entitlements\.plist\"\n"
+                           r" *(\"\$BUILD_PYTHON\"[^\n]*<<'PY')\n([\s\S]*?)^PY$", source)
+        assert derive is not None
+        return derive
+
     def test_source_entry_identity_is_restored_after_deep_sign_then_outer_seal_verified(self):
-        src = _read("build.sh").replace("\\\n", " ")
-        commands = [line.strip() for line in src.splitlines() if line.strip().startswith("codesign -s")]
-        deep = next(i for i, line in enumerate(commands) if "--deep" in line)
-        assert '--identifier com.ouroboros.agent' in commands[deep + 1]
-        assert 'Contents/MacOS/ouroboros-shell' in commands[deep + 1]
-        assert '--deep' not in commands[deep + 2] and '"$APP_PATH"' in commands[deep + 2]
-        assert '"$SHELL_SIGN_ID" != "com.ouroboros.agent"' in src
-        assert src.index('"$SHELL_SIGN_ID" !=') < src.index('codesign --verify --strict --deep')
+        src = _read('build.sh').replace('\\\n', ' ')
+        guard = 'if [ "$SIGN_MODE" != "0" ]; then\n'
+        _, found, rest = src.partition(guard)
+        signed, otherwise, rest = rest.partition('\nelse\n')
+        unsigned, closed, _ = rest.partition('\nfi\n')
+        assert found and otherwise and closed and 'Skipping signing' in unsigned
+        assert 'APP_ENTITLEMENTS' not in unsigned and 'codesign ' not in unsigned
+        assert 'ENTITLEMENTS="entitlements.plist"' in src.splitlines()
+        assert 'APP_PATH="dist/Ouroboros.app"' in src.splitlines()
+
+        commands = [(pos, shlex.split(line)) for pos, line in enumerate(signed.splitlines())
+                    if line.lstrip().startswith(('codesign -s ', 'codesign --verify '))]
+        common = ['codesign', '-s', '$SIGN_IDENTITY', '--timestamp', '--force', '--options', 'runtime']
+        shell = '$APP_PATH/Contents/MacOS/ouroboros-shell'
+        assert [argv for _, argv in commands] == [
+            [*common, '--entitlements', '$ENTITLEMENTS', '$f', '2>&1', '||', 'true'],
+            [*common, '--deep', '--entitlements', '$ENTITLEMENTS', '$APP_PATH'],
+            [*common, '--identifier', 'com.ouroboros.agent', '--entitlements', '$APP_ENTITLEMENTS', shell],
+            [*common, '--entitlements', '$APP_ENTITLEMENTS', '$APP_PATH'],
+            ['codesign', '--verify', '--strict', '--deep', '$APP_PATH'],
+        ]
+        lines = signed.splitlines()
+        assert 'find "$APP_PATH" -type f | while read -r f; do' in lines[commands[0][0] - 2]
+        assert lines[commands[0][0] - 1].strip() == 'if file "$f" | grep -q "Mach-O"; then'
+        derive = self._app_entitlements_derivation(signed)
+        derive_start = signed.count('\n', 0, derive.start())
+        derive_end = signed.count('\n', 0, derive.end())
+        assert commands[1][0] < derive_start <= derive_end < commands[2][0]
+        assert shlex.split(derive[1]) == ['$BUILD_PYTHON', '-', '$ENTITLEMENTS', '$APP_ENTITLEMENTS', '<<PY']
+        identity_check = lines.index('    if [ "$SHELL_SIGN_ID" != "com.ouroboros.agent" ]; then')
+        assert commands[3][0] < identity_check < commands[4][0]
+
+    def test_automation_plist_keeps_shared_entitlements_and_source_bytes(self, tmp_path, monkeypatch):
+        derive = self._app_entitlements_derivation(_read('build.sh'))
+        base, app = tmp_path / 'entitlements.plist', tmp_path / 'app-entitlements.plist'
+        original = {'com.apple.security.device.audio-input': True, 'com.apple.security.device.camera': True,
+                    'test.keep': {'values': [1, 'unchanged'], 'flag': False}}
+        source = plistlib.dumps(original)
+        base.write_bytes(source)
+        monkeypatch.setattr(sys, 'argv', ['-', str(base), str(app)])
+        # Execute only the plist transformation, never the build/signing shell.
+        exec(compile(derive[2], 'build.sh:app-entitlements', 'exec'), {'__name__': '__main__'})
+        expected = {**original, 'com.apple.security.automation.apple-events': True}
+        assert plistlib.loads(app.read_bytes()) == expected
+        assert base.read_bytes() == source
 
     def test_pinned_chromium_install_present(self):
         src = _read("build.sh")

@@ -149,12 +149,18 @@ def test_macos_bundle_declares_microphone_camera_and_signed_entitlements():
                   and isinstance(n.func, ast.Name) and n.func.id == "BUNDLE")
     info = next(k.value for k in bundle.keywords if k.arg == "info_plist")
     fields = {ast.literal_eval(k): v for k, v in zip(info.keys, info.values)}
+    metadata = {k.arg: k.value for k in bundle.keywords}
+    assert ast.literal_eval(metadata['name']) == 'Ouroboros.app'
+    assert ast.literal_eval(metadata['bundle_identifier']) == 'com.ouroboros.agent'
+    purpose = ast.literal_eval(fields['NSAppleEventsUsageDescription'])
+    assert 'actions you request in other apps' in purpose and 'bringing an app to the front' in purpose
     assert "microphone" in ast.literal_eval(fields["NSMicrophoneUsageDescription"]).lower()
     assert "speech recognition" in ast.literal_eval(fields["NSSpeechRecognitionUsageDescription"]).lower()
     assert "camera" in ast.literal_eval(fields["NSCameraUsageDescription"]).lower()
     entitlements = plistlib.loads((ROOT / "entitlements.plist").read_bytes())
     assert entitlements["com.apple.security.device.audio-input"] is True
     assert entitlements["com.apple.security.device.camera"] is True
+    assert 'com.apple.security.automation.apple-events' not in entitlements
 
 
 def test_launcher_keeps_display_probe_alias_and_origin_bound_hook():

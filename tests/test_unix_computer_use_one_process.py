@@ -514,46 +514,51 @@ def test_screenshot_of_an_app_the_helper_did_not_resolve_captures_nothing(tmp_pa
     assert receipt(api.tools["screenshot"](job_id="plain"))["ok"] is True, "a screenshot without app= is unaffected"
 
 
-def test_screenshot_with_unreadable_displays_has_no_mapped_input(tmp_path, monkeypatch):
-    module, api, state = mac(tmp_path, monkeypatch, helper=lambda args, st: {"ok": False, "error": "locked"})
-    monkeypatch.setattr(module, "_png_dimensions", lambda _p: (800, 600))
-    monkeypatch.setattr(module, "_macos_logical_size", lambda: (0, 0))
-    out = receipt(api.tools["screenshot"](job_id="fallback"))
-    assert out["ok"] is True and "display" not in out and out["mapped_input_available"] is False
-    assert "observation_id" not in out and "coord_transform" not in out
-    assert out["input_geometry_evidence"] == "unavailable" and out["input_width"] is None
-    assert "locked" in out["coordinate_note"] and "Capture only" in out["coordinate_note"]
-    assert out["screen_recording"] == "unknown" and "permissions_available" not in out
-    assert "wallpaper" in out["note"]
-    assert receipt(api.tools["click"](x=10, y=10, observation_id=""))["dispatched"] is False
-    assert inputs(state) == []
-    # A clean-looking Finder ratio still cannot prove which display was captured.
-    monkeypatch.setattr(module, "_macos_logical_size", lambda: (400, 300))
-    out = receipt(api.tools["screenshot"](job_id="finder"))
-    assert out["input_width"] == 400 and out["mapped_input_available"] is False
-    assert out["input_geometry_evidence"] == "finder_desktop_union"
-    assert "observation_id" not in out and "coord_transform" not in out
-    # app= on this inherited path: the list comes first, so the application is not looked up and no selection is
-    # established; the default capture stays capture-only and says so.
-    state["helper"].clear()
-    named = receipt(api.tools["screenshot"](job_id="named", app="Keynote"))
-    assert named["ok"] is True and named["display"] == {"selected_by": "default", "app_display_unread": "locked"} and "app" not in named
-    assert named["mapped_input_available"] is False and "observation_id" not in named and "coord_transform" not in named
-    assert "locked" in named["coordinate_note"] and "Capture only" in named["coordinate_note"]
-    assert [args[0] for args in state["helper"]] == ["displays"], "no resolution is attempted without a display list"
-    assert [argv for argv in state["calls"] if argv[0] == "screencapture"][-1][1:-1] == ["-x"], "the default capture: no -D"
+@pytest.mark.parametrize('app', ['', 'Keynote'])
+def test_screenshot_with_unreadable_displays_has_no_mapped_input(tmp_path, monkeypatch, app):
+    from pathlib import Path
 
+    from PIL import Image
 
-@pytest.mark.parametrize("recording", ["granted", "unknown"])
-def test_an_empty_display_list_keeps_the_helpers_permission_evidence(tmp_path, monkeypatch, recording):
-    module, api, _ = mac(tmp_path, monkeypatch, helper=lambda *_: {"ok": True, "displays": [], "screen_recording": recording})
-    monkeypatch.setattr(module, "_macos_logical_size", lambda: (0, 0))
-    out = receipt(api.tools["screenshot"](job_id="empty"))
-    assert out["ok"] is True and out["mapped_input_available"] is False
-    if recording == "granted":
-        assert out["permissions_available"] == ["screen_recording"]
+    _, api, state = mac(tmp_path, monkeypatch, helper=lambda *_: {'ok': False, 'error': 'locked'})
+    out = receipt(api.tools['screenshot'](job_id='unread-displays', app=app))
+    assert out['ok'] is True and out['auto_attach_image'] == out['path']
+    assert (out['image_width'], out['image_height']) == (64, 40)
+    with Image.open(out['path']) as saved:
+        assert saved.format == 'PNG' and saved.size == (64, 40) and saved.getpixel((0, 0)) == (1, 2, 3)
+    assert out['mapped_input_available'] is False and out['input_width'] is out['input_height'] is None
+    assert out['input_geometry_evidence'] == 'unavailable' and 'locked' in out['coordinate_note']
+    assert out['screen_recording'] == 'unknown' and 'wallpaper' in out['note']
+    assert not {'observation_id', 'coord_transform', 'refusal', 'permissions_available', 'app'}.intersection(out)
+    if app:
+        assert out['display'] == {'selected_by': 'default', 'app_display_unread': 'locked'}
     else:
-        assert out["screen_recording"] == "unknown" and "permissions_available" not in out and "wallpaper" in out["note"]
+        assert 'display' not in out
+    blocked = receipt(api.tools['click'](x=10, y=10, observation_id=''))
+    assert blocked['reason'] == 'invalid_observation' and blocked['dispatched'] is False
+    assert [args[0] for args in state['helper']] == ['displays']
+    assert [cmd for cmd in state['calls'] if cmd[0] == 'screencapture'] == [['screencapture', '-x', out['path']]]
+    assert not any(Path(cmd[0]).name == 'osascript' for cmd in state['calls']) and not inputs(state)
+
+
+@pytest.mark.parametrize('recording', ['granted', 'unknown', 'denied'])
+def test_an_empty_display_list_keeps_the_helpers_permission_evidence(tmp_path, monkeypatch, recording):
+    from pathlib import Path
+
+    _, api, state = mac(tmp_path, monkeypatch, helper=lambda *_: {'ok': True, 'displays': [], 'screen_recording': recording})
+    out = receipt(api.tools['screenshot'](job_id='empty'))
+    assert not any(Path(cmd[0]).name == 'osascript' for cmd in state['calls'])
+    if recording == 'denied':
+        assert out['ok'] is False and out['reason'] == 'permission_denied' and out['note'] == 'nothing was captured'
+        assert out['refusal']['permission'] == 'screen_recording' and 'auto_attach_image' not in out
+        assert not any(cmd[0] == 'screencapture' for cmd in state['calls'])
+        return
+    assert out['ok'] is True and out['mapped_input_available'] is False
+    assert not {'observation_id', 'coord_transform', 'refusal'}.intersection(out)
+    if recording == 'granted':
+        assert out['permissions_available'] == ['screen_recording']
+    else:
+        assert out['screen_recording'] == 'unknown' and 'permissions_available' not in out and 'wallpaper' in out['note']
 
 
 # --- optional retained-window observation wait ---
