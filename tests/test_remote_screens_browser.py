@@ -20,14 +20,13 @@ from urllib.parse import urlparse
 
 import pytest
 from starlette.applications import Starlette
-from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from ouroboros.gateway.history import make_chat_history_endpoint
-from tests._remote_engine_stand import INSTALLATION, STORE, TOKEN
+from tests._remote_engine_stand import INSTALLATION, PRINCIPAL, STORE, TOKEN
+from tests._room_browser_shared import history_client
 from tests.test_delegated_activity import Daemon, _gateway, _harness
 from tests.test_delegated_activity_browser import ROOT, Producer
-from tests.test_subscription_setup_browser import capture, subscription_ui as subscription_ui  # noqa: F401
+from tests.test_subscription_setup_browser import PREVIEW_SCOPE, PROFILE_FRAME, capture, subscription_ui as subscription_ui  # noqa: F401
 
 pytest_plugins = ("tests._remote_engine_stand",)
 pytestmark = [pytest.mark.ui_browser]
@@ -76,7 +75,7 @@ def _record(**extra):
     confirmed by the engine."""
     now = time.time()
     return {"invocation_id": INVOCATION, "run_id": REMOTE_RUN, "connection": "vps",
-            "engine_ref": {"kind": "remote", "connection": "vps", "store": STORE}, "installation_id": INSTALLATION,
+            "installation_id": INSTALLATION,
             "policy": "stop", "finish_until": None, "period_sec": 900, "bound_at": now + 3600,
             "requested_at": "", "requested_local": now + 840, "grace": 5.0, "state": "confirmed", "boundary": "cgroup",
             "confirmed": {"at": "", "local": now + 835, "revision": 3, "read": now, "margin": 5.0, "grace": 5.0},
@@ -100,7 +99,17 @@ def screens(subscription_ui, host, tmp_path, monkeypatch):  # noqa: F811
     ui["settings"]["OUROBOROS_MODEL"] = "claudexor::codex=gpt-6-astra"
     data = tmp_path / "data"
     producer = Producer(data, monkeypatch)
-    history = TestClient(Starlette(routes=[Route("/api/chat/history", endpoint=make_chat_history_endpoint(data))]))
+    # Custody, the sessions' index and history all read this test's own data root: a run id an earlier test ended
+    # (settled, its copy released) never stands for this one's.
+    from ouroboros import config
+    monkeypatch.setattr(config, "DATA_DIR", data)
+    # The real history endpoint answering as the host does, naming the profile the page's document proves (a page
+    # that proves one reads only such answers, web/modules/api_client.js chatHistory).
+    history = history_client(data, PREVIEW_SCOPE)
+    # The stand's engine named whole, as a real start records it (remote_deadline.proven_ref): its connection, SSH
+    # address, engine home, store and SSH principal. A partial binding is history, never a card's session (#4583).
+    engine_ref = {"kind": "remote", "connection": "vps", "ssh_host": host.rows[0]["ssh_host"],
+                  "engine_home": host.rows[0]["engine_home"], "store": STORE, "principal": PRINCIPAL}
     answers = []
     with TestClient(Starlette(routes=engine_connection_routes())) as engines:
         def forward(route):
@@ -127,8 +136,10 @@ def screens(subscription_ui, host, tmp_path, monkeypatch):  # noqa: F811
         page.route("**/api/state", state_route)
         page.route("**/api/chat/history*", history_route)
         page.route("**/api/engine-connections**", forward)
+        # The serving socket proves the same profile first (gateway/ws.py), as every room's page hears it.
+        page.route_web_socket("**/ws", lambda ws: (ws.send(PROFILE_FRAME), ws.send(json.dumps({"type": "heartbeat"}))))
         page.set_viewport_size(MAC)
-        yield {**ui, "host": host, "producer": producer, "records": folder, "answers": answers}
+        yield {**ui, "host": host, "producer": producer, "records": folder, "answers": answers, "engine_ref": engine_ref}
         assert not [text for text in answers if TOKEN in text], "no answer ever carries the engine's token"
 
 
@@ -195,7 +206,7 @@ def _card_with_two_sessions(screens, *, more=()):
     from ouroboros import config
     from ouroboros import delegate_custody as custody
 
-    remote = {"kind": "remote", "connection": "vps", "store": STORE}
+    remote = dict(screens["engine_ref"])
     for run_id, invocation, engine in ((REMOTE_RUN, INVOCATION, remote), (LOCAL_RUN, "inv-local-1", {}),
                                        *((run, inv, remote) for run, inv, _words in more)):
         assert custody.record_started(config.DATA_DIR, custody.RunCustody(
@@ -211,9 +222,14 @@ def _card_with_two_sessions(screens, *, more=()):
 
 
 def _write(screens, record):
+    """One scene's permission record, written whole on the stand's engine. A record once terminal stays terminal
+    (``remote_deadline._write``), so a scene after an ended one starts from no record and no live marker."""
     from ouroboros import remote_deadline
 
-    remote_deadline._write(record)
+    path = remote_deadline._path(record["invocation_id"])
+    path.unlink(missing_ok=True)
+    remote_deadline._marker(None, path.stem).unlink(missing_ok=True)
+    remote_deadline._write({**record, "engine_ref": dict(screens["engine_ref"])})
 
 
 def _show_card(screens, *, expand=True):
