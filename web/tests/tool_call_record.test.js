@@ -77,6 +77,19 @@ test('a recorded admission failure counts one error and zero executions live and
     assert.deepEqual([mixed.calls, mixed.errors], [1, 1]);
 });
 
+test('a replayed settlement that superseded a provisional host error counts no error, as it did live', () => {
+    const key = 'tool:t:i';
+    const live = {};
+    for (const observation of [{ key, tool: 'read_file', fact: 'settled', status: 'error', hostError: true },
+        { key, tool: 'read_file', fact: 'settled', status: 'ok' }]) noteToolCall(live, observation);
+    const replay = {};
+    noteToolCall(replay, { key, tool: 'read_file', fact: 'settled', status: 'ok', hostError: false, hadHostError: true });
+    const admission = {};  // nothing superseded: the frozen error is a separate admission error and stays
+    noteToolCall(admission, { key, tool: 'read_file', fact: 'settled', status: 'ok', hostError: false });
+    for (const record of [live, replay, admission]) record.toolFold.host = { calls: 1, errors: 1 };
+    assert.deepEqual([live, replay, admission].map((record) => toolEvidenceView(record.toolFold).errors), [0, 0, 1]);
+});
+
 test('historical starts are unknown and event aliases retain their actual phase', () => {
     const record = {};
     noteToolCall(record, summarizeChatLiveEvent({ event: 'tool_call_started', task_id: 't', invocation_id: 'i' }).toolCall);

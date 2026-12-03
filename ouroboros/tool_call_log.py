@@ -287,6 +287,8 @@ def logical_calls(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
                                            "args": row.get("args")}
             calls.append(call)
         key = slot.get(str(row.get("type") or ""), "settled")
+        if key == "settled" and row.get("status") == "host_error":
+            call["host_error_seen"] = True  # a provisional error a real settlement may supersede, as the live card saw
         held = call.get(key)
         if held is None or (key == "settled" and held.get("status") in HOST_SETTLED_STATUSES
                             and row.get("status") not in HOST_SETTLED_STATUSES):
@@ -329,6 +331,8 @@ def replay_evidence(drive_root: pathlib.Path, task_id: str, want: int = 200, *, 
                     "receipt": base["receipt"] or row.get("completion_control") is True,
                     "hostError": row.get("status") == "host_error",
                     **({"notStarted": True} if slot == "settled" and row.get("invocation_not_started") is True else {}),
+                    **({"hadHostError": True} if slot == "settled" and call.get("host_error_seen")
+                       and row.get("status") != "host_error" else {}),
                     # The row's own recorded host time, as written; a row without one stays without
                     # (never reconstructed), so a reader can order a call by its first observation.
                     **({"ts": row["ts"]} if isinstance(row.get("ts"), str) and row["ts"] else {}),

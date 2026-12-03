@@ -251,7 +251,8 @@ export function noteToolCall(record, observation) {
     };
     if (fact === 'settled') {
         const provisional = (settled) => settled.hostError || settled.status === 'interrupted';  // tool_call_log.HOST_SETTLED_STATUSES
-        if (observation.hostError) next.hadHostError = true;
+        // A replayed settlement names the provisional host error it superseded, as the live rows showed it.
+        if (observation.hostError || observation.hadHostError === true) next.hadHostError = true;
         if (!next.settlement || (provisional(next.settlement) && !provisional(observation))) {
             next.settlement = { status: observation.status, hostError: Boolean(observation.hostError),
                 ...(observation.notStarted === true ? {notStarted: true} : {}) };
