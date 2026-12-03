@@ -1415,6 +1415,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
         "round": ctx.round_idx, "route_fp": measurement.route_fp, "round_id": measurement.round_id,
         "status": receipt.status, "reclaimed_tokens": receipt.reclaimed_tokens,
         "checkpoint_ref": receipt.checkpoint_ref, "selected_unit_ids": list(receipt.selected_unit_ids),
+        **({"fit": receipt.fit} if receipt.fit else {}),
     })
     return receipt
 

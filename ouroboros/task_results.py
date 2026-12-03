@@ -651,14 +651,17 @@ def write_task_result(
         transition["admitted"] = (existing_status in {"", STATUS_REQUESTED}
                                   and projected_status in {STATUS_SCHEDULED, STATUS_RUNNING})
         # ABI-3: shared deep cost normalization handles both rows/nested planes; incoming values win.
-        return stamp_task_result_schema(normalize_task_result_cost_planes({
+        merged_doc = {
             **normalize_task_result_cost_planes(existing),
             **projected_fields,
             "task_id": task_id,
             "status": projected_status,
             "ts": explicit_ts or str(existing.get("ts") or now),
             "updated_at": now,
-        }))
+        }
+        if projected_status in _TRULY_TERMINAL_STATUSES:
+            merged_doc.pop("park_task", None)
+        return stamp_task_result_schema(normalize_task_result_cost_planes(merged_doc))
 
     stored = prepared_write(_write)
     if transition.get("admitted") and stored.get("project_id"):

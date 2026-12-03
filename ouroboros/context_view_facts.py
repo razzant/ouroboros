@@ -881,3 +881,42 @@ def refusal_parts(core: Any, sections: Iterable[Any], receipts: Iterable[Mapping
     if shown is not floor.NO_VIEW:
         sizes["story"], sizes["room"] = floor.tokens_of(shown.story_chars), floor.tokens_of(shown.room_chars)
     return _largest_first(sizes.items())
+
+
+def context_fit_event_fields(usage: Dict[str, Any], reply_usage: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Observability fields for ``llm_round`` and empty-response events, including estimate-vs-actual delta."""
+    from ouroboros.event_usage import event_token_counts
+
+    est = int(usage.get("_context_prompt_estimate") or 0)
+    actual = event_token_counts(reply_usage).get("prompt_tokens") if isinstance(reply_usage, dict) else None
+    known_actual = isinstance(actual, int) and not isinstance(actual, bool)
+    delta = ({"actual_prompt_tokens": actual, **({"prompt_tokens_estimate_delta": actual - est} if est > 0 else {})}
+             if known_actual else {})
+    return {
+        "context_route_fp": str(usage.get("_context_route_fp") or ""),
+        "estimated_prompt_tokens": est, **delta,
+        "context_fit_mode": str(usage.get("_context_fit_mode") or ""),
+        "context_profile": str(usage.get("_context_profile") or ""),
+        "context_measurement_basis": str(usage.get("_context_measurement_basis") or ""),
+        "context_measurement_density": float(usage.get("_context_measurement_density") or 0.0),
+        "context_raw_input_tokens": int(usage.get("_context_raw_input_tokens") or 0),
+        "context_reply_allowance_tokens": int(usage.get("_context_reply_allowance_tokens") or 0),
+        "context_target_total_tokens": usage.get("_context_target_total_tokens"),
+        "context_capacity_total_tokens": usage.get("_context_capacity_total_tokens"),
+        "context_target_deficit_tokens": usage.get("_context_target_deficit_tokens"),
+        "context_capacity_deficit_tokens": usage.get("_context_capacity_deficit_tokens"),
+        "context_reclaim_goal_tokens": int(usage.get("_context_reclaim_goal_tokens") or 0),
+        "context_target_miss": bool(usage.get("_context_target_miss")),
+        "context_automatic_pass_used": bool(usage.get("_context_automatic_pass_used")),
+        "context_predicted_capacity_miss": bool(usage.get("_context_predicted_capacity_miss")),
+    }
+
+
+def emit_overflow_retry_skipped(emit_checkpoint, ctx: Any, reason: str, *, rung: Optional[str] = None) -> None:
+    emit_checkpoint(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
+        "type": "context_overflow_retry_skipped",
+        "round": ctx.round_idx,
+        "route_fp": str(getattr(ctx.context_fit_plan, "route_fp", "") or ""),
+        "reason": reason,
+        **({"rung": rung} if rung else {}),
+    })

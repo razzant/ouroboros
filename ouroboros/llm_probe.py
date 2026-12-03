@@ -523,7 +523,7 @@ __all__ = [
 ]
 
 
-def upstream_transport_reachable(llm: Any, model: str, *, timeout: float,
+def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_local: bool = False,
                                  model_role: str = "main", account_override: Optional[str] = None,
                                  observed_after: Optional[float] = None, expected_route: Optional[dict] = None) -> dict:
     """Non-generating observation of the selected upstream, never a paid probe."""
@@ -534,6 +534,12 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float,
     from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, provider_for_model
     from ouroboros.transport_custody import is_loopback_base_url
     try:
+        if use_local:
+            from ouroboros.server_window import owned_local_server_ready
+            if owned_local_server_ready(timeout=min(float(timeout), float(llm._no_proxy_timeout(timeout).connect))):
+                return {"kind": "local_model_server", "program": "llama-cpp-python",
+                        "model": "local-model", "observed_at": utc_now_iso()}
+            return {}
         if provider_for_model(model) == "claudexor":
             from ouroboros.llm_claudexor import catalog_admits_model, model_catalog
             from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
@@ -580,12 +586,21 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float,
         from ouroboros.opencode_go import go_client_headers
         with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=False, **verify_kwargs()) as client:
             from ouroboros.llm_ollama import _gate
-            if loopback or _gate(target, before_send=False) is True:
-                from ouroboros.server_window import ollama_server_ready
-                ready = ollama_server_ready(target, client)
+            known_ollama = _gate(target, before_send=False) is True
+            if loopback or known_ollama:
+                from ouroboros.server_window import compatible_local_server_ready, ollama_server_ready
+                allow_other = loopback and not known_ollama
+                until = time.monotonic() + timeout
+                ready = ollama_server_ready(target, client, unnamed_on_absence=allow_other)
                 if ready:
-                    return {"kind": "local_model_server", "program": "ollama",
-                            "model": target["resolved_model"], "observed_at": utc_now_iso()}
+                    program = "ollama"
+                elif ready is None and allow_other:
+                    program = compatible_local_server_ready(target, client, until=until)
+                else:
+                    program = ""
+                if program:
+                    return {"kind": "local_model_server", "program": program, "model": target["resolved_model"],
+                            "observed_at": utc_now_iso()}
                 if ready is False or loopback:
                     return {}
             response = client.head(url, headers=go_client_headers(target.get("provider"), url))

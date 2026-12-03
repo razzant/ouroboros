@@ -506,7 +506,8 @@ def test_a_cited_limit_declared_for_the_route_recognises_size_sizes_the_pass_and
     monkeypatch.setattr(pricing, "get_pricing", lambda **route: reads.append(route) or dict(catalogue))
 
     def stamped(sentence, *, speaker="Alibaba", untyped=True):
-        return {"_last_llm_error_kind": "bad_request", "_last_llm_provider_message": sentence, "_last_llm_provider_answer": {
+        return {"_last_llm_error_kind": "bad_request", "_last_llm_provider_call_id": "catalogue-case",
+                "_last_llm_provider_message": sentence, "_last_llm_provider_answer": {
             "speaker": speaker, "sentence": sentence, "untyped": untyped,
             "said": [["", "Provider returned error", False], [speaker, sentence, False]]}}
 
@@ -526,7 +527,7 @@ def test_a_cited_limit_declared_for_the_route_recognises_size_sizes_the_pass_and
     from ouroboros.loop_transport import provider_terminal_fallback_text
     from ouroboros.primary_route_observation import failed_attempt_facts
 
-    row = {"model": plan.model, "failure_code": "bad_request", "status_code": 400}
+    row = {"model": plan.model, "llm_call_id": "catalogue-case", "failure_code": "bad_request", "status_code": 400}
     unread = failed_attempt_facts({**stamped(bracket), "_last_llm_failure": row}, plan.model, False)
     assert "established no size cause" in unread and "size refusal" not in unread
     told = failed_attempt_facts({**usage, "_last_llm_error_kind": "context_overflow", "_last_llm_failure": row}, plan.model, False)

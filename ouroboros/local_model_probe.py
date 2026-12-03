@@ -22,6 +22,7 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
     calls from the queue it holds onto.
     """
     from openai import OpenAI
+    from ouroboros.local_model_server import LOCAL_WIRE_API_KEY
     from ouroboros.model_concurrency import built_in_route, limit_physical_send
     from ouroboros.usage_accounting import (
         AttemptRequest,
@@ -34,7 +35,7 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
 
     client = OpenAI(
         base_url=f"http://127.0.0.1:{port}/v1",
-        api_key="local",
+        api_key=LOCAL_WIRE_API_KEY,
         max_retries=0,
     )
     # The queue this server's generations and its own count share, at the endpoint the client below reaches.
