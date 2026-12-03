@@ -1,0 +1,49 @@
+name: Verify worker-pool test clocks on Windows
+on:
+  push:
+    branches: [verify/worker-pool-clocks-b0c14713]
+    paths: [.github/workflows/verify-worker-pool-clocks.yml]
+permissions:
+  contents: read
+jobs:
+  worker-pool-windows:
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PRODUCT_SHA: '4aa7fe0b7e42bdf5451cc634cd3886db298da612'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: '4aa7fe0b7e42bdf5451cc634cd3886db298da612'
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Put test temp on the runner work disk
+        shell: pwsh
+        run: |
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: setup-python
+          install-project: 'false'
+      - name: Test exact product snapshot
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:PRODUCT_SHA) { throw "Wrong product commit: $actual" }
+          Write-Host "Checking product $actual"
+          $python = Join-Path $env:GITHUB_WORKSPACE '.venv\Scripts\python.exe'
+          & $python -c "import sys, time; assert sys.platform == 'win32' and sys.version_info[:2] == (3, 10), sys.version; print(sys.version); print(time.get_clock_info('monotonic')); print(time.get_clock_info('time')); xs = [time.monotonic() for _ in range(32)]; print('consecutive monotonic ties:', sum(a == b for a, b in zip(xs, xs[1:])))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pytest -o addopts= -p no:cacheprovider -v --tb=short tests/test_pool_admission.py tests/test_conversation_lane_vitals.py
+          exit $LASTEXITCODE
+      - name: Check size ratchet against product parent
+        shell: pwsh
+        run: |
+          $env:OURO_SIZE_RATCHET_BASE_REF = git rev-parse 'HEAD^'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $env:GITHUB_WORKSPACE '.venv\Scripts\python.exe'
+          & $python -m pytest -o addopts= -p no:cacheprovider -q -m size_ratchet tests/test_smoke.py tests/test_size_headroom.py
+          exit $LASTEXITCODE
