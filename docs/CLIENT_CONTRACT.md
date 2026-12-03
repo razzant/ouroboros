@@ -380,8 +380,11 @@ Caption text has no byte cutoff. Append a partial caption's text to its item
 unless `replace:true` marks cumulative/revised text that replaces it; a final
 caption carries the item's whole text. `flush.epoch` invalidates older
 playback. A closed state carries its reason,
-detail and optional next action. The ordinary chat socket also publishes
-`conversation_finished` with `chat_id`, `call_id`, `task_id` and `reason`.
+detail and optional next action. A socket the server closes with reason
+`call_closed` (the call ended, possibly before the peer's hello) may never receive
+that state; the room's System row says how the call ended. The ordinary chat
+socket also publishes `conversation_finished` with `chat_id`, `call_id`,
+`task_id` and `reason`.
 
 The host executes native model tool calls through ordinary policy, checkpoints
 and effect custody; final captions enter canonical history with provenance and

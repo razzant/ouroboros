@@ -348,9 +348,9 @@ def test_server_error_then_withheld_ollama_then_unsent_fallback(main_call, monke
     first, details = notice.split("\n", 1)
     assert "returned a server error" in first and "The last alternative was not sent" in first
     assert words in details and "rejected request" not in notice
-    from ouroboros.task_finalization import server_incident_view
+    from ouroboros.task_finalization import terminal_incident_view
 
-    phrase, meta = server_incident_view(usage["terminal_provider_cause"], notice)  # the card/Main line and its Details
+    phrase, meta = terminal_incident_view(usage["terminal_provider_cause"], notice)  # the card/Main line and its Details
     assert phrase == first.removeprefix("⚠️ ") and words not in phrase and words in json.dumps(meta, ensure_ascii=False)
 
 

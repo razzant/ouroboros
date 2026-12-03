@@ -13,7 +13,7 @@ import socket
 from typing import Any, Dict, Mapping
 from urllib.parse import urlsplit
 
-from ouroboros.openrouter_attribution import is_public_openrouter_api
+from ouroboros.openrouter_attribution import CONTEXT_COMPRESSION_OFF, is_public_openrouter_api
 
 log = logging.getLogger(__name__)
 
@@ -571,7 +571,8 @@ def carries_add_on_charge(payload: Mapping[str, Any]) -> bool:
     bounds that charge; reading one more carrier as an add-on only leaves a price unknown, never narrows a request."""
     extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
     tools = payload.get("tools")
-    return (any(payload.get(key) or extra.get(key) for key in ("plugins", "web_search_options"))
+    return (any(value and value != list(CONTEXT_COMPRESSION_OFF) for carrier in (payload, extra)
+                for value in (carrier.get("plugins"), carrier.get("web_search_options")))
             or str(payload.get("model") or "").endswith(":online")
             or any(isinstance(tool, dict) and str(tool.get("type") or "").startswith("openrouter:")
                    for tool in (tools if isinstance(tools, list) else ())))

@@ -1252,7 +1252,7 @@ def preserve_salvaged_output(preserve_root: pathlib.Path, task_id: str, text: st
     _chmod_private_dir(path.parent)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     try:
-        tmp.write_text(str(text), encoding="utf-8")
+        tmp.write_bytes(str(text).encode("utf-8"))  # bytes: text mode would write each "\n" as "\r\n" on Windows
         _chmod_private(tmp)
         replace_atomic(tmp, path)
         _chmod_private(path)
