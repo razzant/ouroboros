@@ -693,6 +693,28 @@ def _sanitize_works_lines_block(block: str) -> tuple[str, bool]:
     return "\n".join(out_lines), changed
 
 
+def _is_compact_runtime(runtime_data: dict, has_lines: bool) -> bool:
+    """Detect whether a baked ``Runtime context`` payload was rendered in its compact/operative form."""
+    if has_lines:
+        return True
+    live = runtime_data.get("live_works_present")
+    if isinstance(live, dict):
+        other = live.get("other_live_work")
+        if isinstance(other, dict) and "counted_root_statuses" in other:
+            return True
+    for paths in (_RUNTIME_COUNTED_LISTS, _RUNTIME_SIZED_TEXTS):
+        for path in paths:
+            node = runtime_data
+            for key in path[:-1]:
+                node = node.get(key) if isinstance(node, dict) else None
+            val = node.get(path[-1]) if isinstance(node, dict) else None
+            if isinstance(val, dict) and val.get("details") == "retained full runtime section":
+                return True
+    letter = (runtime_data.get("official_update") or {}).get("letter") if isinstance(runtime_data.get("official_update"), dict) else None
+    qual = letter.get("qualification") if isinstance(letter, dict) else None
+    return isinstance(qual, dict) and "by_verdict" in qual
+
+
 def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smaller: bool,
                           operative: Optional[bool] = None) -> tuple[str, bool]:
     """Re-render the ``## Runtime context`` payload inside one system block from live or sanitized facts."""
@@ -701,7 +723,8 @@ def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smal
     marker = "## Runtime context\n\n"
     if marker not in text:
         return text, False
-    start = text.index(marker)
+    # Use the last occurrence so a quoted Runtime block inside a workpad/knowledge block is never rewritten.
+    start = text.rindex(marker)
     json_start = start + len(marker)
     try:
         runtime_data, json_end = json.JSONDecoder().raw_decode(text, json_start)
@@ -720,8 +743,7 @@ def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smal
         payload_end = json_end
     old_slice = text[start:payload_end]
     baked_live = runtime_data.get("live_works_present")
-    compacted_other = isinstance(baked_live, dict) and isinstance(baked_live.get("other_live_work"), dict) and "counted_root_statuses" in baked_live["other_live_work"]
-    shorter = has_lines or (operative is True) or (operative is None and compacted_other)
+    shorter = operative if operative is not None else _is_compact_runtime(runtime_data, has_lines)
     sanitized_live, baked_dirty = _sanitize_live_works_dict(baked_live)
     lines_dirty = False
     sanitized_slice = old_slice
@@ -739,7 +761,8 @@ def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smal
         same_live = (not baked_dirty and not lines_dirty and isinstance(baked_live, dict)
                      and isinstance(baked_live.get("works"), list)
                      and baked_live.get("works") == fresh_live.get("works")
-                     and baked_live.get("other_live_work") == fresh_live.get("other_live_work"))
+                     and baked_live.get("other_live_work") == fresh_live.get("other_live_work")
+                     and bool(baked_live.get("incomplete")) == bool(fresh_live.get("incomplete")))
         if not same_live:
             rendered = runtime_host_section({**runtime_data, "live_works_present": fresh_live})
             live_slice = rendered.operative_view if shorter and rendered.operative_view else rendered.full_text
@@ -801,8 +824,8 @@ def _refresh_projection(proj: Any, *, fresh_live: Optional[dict], only_if_smalle
         content = json.loads(proj.system_content_json)
     except (ValueError, TypeError):
         return proj, False
-    operative = str(getattr(proj, "mode", "") or "") == "nano"
-    new_content, hit = _refresh_content(content, fresh_live=fresh_live, only_if_smaller=only_if_smaller, operative=operative)
+    # Preserve whatever form (whole vs compact) the fitter actually selected for this projection (Opus W2 B1).
+    new_content, hit = _refresh_content(content, fresh_live=fresh_live, only_if_smaller=only_if_smaller, operative=None)
     if not hit:
         return proj, False
     new_json = json.dumps(new_content, ensure_ascii=False, sort_keys=True)
@@ -881,18 +904,20 @@ def refresh_runtime_for_overflow(ctx: Any) -> bool:
     """Overflow-recovery boundary refresh: shrinks stale/bloated ``Runtime context`` before cutting dialogue/memory."""
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     root = getattr(tool_ctx, "budget_drive_root", None) or getattr(tool_ctx, "drive_root", None)
+    before_sys = ctx.messages[0] if ctx.messages else None
     plan, changed = refresh_runtime_section_in_messages(
         ctx.messages, ctx.context_fit_plan, root=root, exclude=str(getattr(ctx, "task_id", "") or ""),
         only_if_smaller=True)
     if changed:
-        from ouroboros.transcript_prefix import rewrite_view
-
         ctx.context_fit_plan = plan
         if tool_ctx is not None:
             tool_ctx.context_fit_plan = plan
             tool_ctx.messages = ctx.messages
-            rewrite_view(tool_ctx, str(getattr(ctx, "task_id", "") or ""), "runtime_refresh", scope="system")
-    return changed
+    msg_changed = bool(changed and ctx.messages and ctx.messages[0] != before_sys)
+    if msg_changed and tool_ctx is not None:
+        from ouroboros.transcript_prefix import rewrite_view
+        rewrite_view(tool_ctx, str(getattr(ctx, "task_id", "") or ""), "runtime_refresh", scope="system")
+    return msg_changed
 
 
 # The review-continuity host section (moved from review_state, which keeps its extraction bound).

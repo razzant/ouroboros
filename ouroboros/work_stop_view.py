@@ -143,14 +143,22 @@ def refusal_view(record: Any) -> dict:
 
 
 def pause_by_text(fence: Any) -> str:
-    """Format who declared a Pause plus any distinct additional press words on the same fence."""
+    """Format who declared the current Pause plus any distinct additional press words on the same fence generation."""
     from ouroboros.control_actor import pause_author
 
     author = pause_author(fence)
     head = "Ouroboros" if author["actor"] == "ouroboros" else author["actor"]
     parts = [f"{head}: {author['text']}" if head and author["text"] else head] if head else []
+    cur_fence = fence.get("fence_id") if isinstance(fence, dict) else None
+    cur_gen = fence.get("generation") if isinstance(fence, dict) else None
     for press in (fence.get("other_presses") if isinstance(fence, dict) else None) or ():
-        extra = pause_author(press) if isinstance(press, dict) else {}
+        if not isinstance(press, dict):
+            continue
+        if cur_fence not in (None, "") and press.get("fence_id") not in (None, "", cur_fence):
+            continue
+        if cur_gen not in (None, "") and press.get("generation") not in (None, "", cur_gen):
+            continue
+        extra = pause_author(press)
         if extra.get("actor"):
             ehead = "Ouroboros" if extra["actor"] == "ouroboros" else extra["actor"]
             label = f"{ehead}: {extra['text']}" if extra.get("text") else ehead

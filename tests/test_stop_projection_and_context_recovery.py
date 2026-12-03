@@ -327,3 +327,41 @@ def test_runtime_context_refresh_heals_bloated_resume_and_preserves_clean_prefix
     assert "park_task" not in work_line({"task_id": "ef5e", "state": "pending", "title": "Own time",
                                          "room": {"chat_id": 1, "project_id": "", "project_name": ""},
                                          "open_questions": [], "waiting": []})
+
+    # Opus W2 B1: a roomy Nano projection holding Runtime WHOLE (with owner dialogue) must NEVER be shortened.
+    from ouroboros.work_stop_view import pause_by_text
+    from tests._shared import write_queue_document
+    from ouroboros.utils import utc_now_iso
+
+    whole_runtime = {
+        "live_works_present": {"works": [{"task_id": "old", "state": "running", "title": "Old",
+                                          "room": {"chat_id": 1, "project_id": "", "project_name": ""},
+                                          "open_questions": [], "waiting": []}], "incomplete": False},
+        "main_routing_manifest": {"recent_canonical_dialogue": [{"text": "owner words kept whole"}]},
+    }
+    whole_sec = runtime_host_section(whole_runtime)
+    workpad_quote = '## Project workpad\nQuoted old snapshot:\n## Runtime context\n\n{"live_works_present":{"works":[]}}\n\n'
+    nano_whole_sys = json.dumps([{"type": "text", "text": workpad_quote + whole_sec.full_text}])
+    nano_whole_proj = ContextFitProjection(mode="nano", system_content_json=nano_whole_sys, user_content_json='"hi"',
+                                           estimated_tokens=2000, calibrated_tokens=2000, calibration_ratio=1.0)
+    nano_plan = ContextFitPlan(core_sha256="sha2", preferred_mode="nano", initial_mode="nano", model="m", provider="p",
+                               route_fp="fp", status="ok", stale=False, window_tokens=200000, output_reserve_tokens=8192,
+                               user_content_json='"hi"', max_projection=nano_whole_proj, low_projection=nano_whole_proj,
+                               nano_projection=nano_whole_proj, core=None)
+    nano_msgs = [nano_whole_proj.system_message(), {"role": "user", "content": "hi"}]
+    write_queue_document(tmp_path / "state/queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": []})
+    refreshed_nano_plan, did_refresh = refresh_runtime_section_in_messages(nano_msgs, nano_plan, root=tmp_path, only_if_smaller=False)
+    assert did_refresh is True
+    refreshed_nano_text = json.loads(refreshed_nano_plan.nano_projection.system_content_json)[0]["text"]
+    assert "owner words kept whole" in refreshed_nano_text
+    assert "retained full runtime section" not in refreshed_nano_text
+    assert 'Quoted old snapshot:\n## Runtime context\n\n{"live_works_present":{"works":[]}}' in refreshed_nano_text
+
+    # Astra W2 #7: pause_by_text keeps same-generation press words and excludes released prior generations.
+    f = {"fence_id": "f2", "generation": 2, "by": {"actor": "ouroboros", "text": "run checks", "at": "t2"},
+         "other_presses": [
+             {"request_id": "r1", "fence_id": "f1", "generation": 1, "by": {"actor": "owner", "text": "old deploy", "at": "t1"}},
+             {"request_id": "r3", "fence_id": "f2", "generation": 2, "by": {"actor": "owner", "text": "confirm now", "at": "t3"}},
+         ]}
+    by_line = pause_by_text(f)
+    assert "Ouroboros: run checks" in by_line and "owner: confirm now" in by_line and "old deploy" not in by_line

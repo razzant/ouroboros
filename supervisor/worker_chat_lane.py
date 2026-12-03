@@ -835,14 +835,16 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
             own_stop = exhausted and is_own_clock_wake(metadata)
             notice = {} if stopped else _budget_spent_notice()
             text = "⏹ The owner stopped this chat turn before it started; no work was done." if stopped else notice["text"]
+            axes = infra_failed_axes(control, lifecycle="cancelled" if (stopped or own_stop) else "failed",
+                                     review_trigger="before_task_start")
+            if own_stop:
+                axes = {**axes, "execution": {**axes["execution"], "status": "cancelled"}}
             write_task_result(
                 agent.env.drive_root, task_id, STATUS_CANCELLED if (stopped or own_stop) else STATUS_FAILED,
                 _field_projector=lambda current, incoming: (None if current.get("status") in _TRULY_TERMINAL_STATUSES
                                                             else incoming),
                 _terminal_observed=True, result=notice.get("record") or text, reason_code=control, metadata=metadata,
-                outcome_axes=infra_failed_axes(control, lifecycle="cancelled" if (stopped or own_stop) else "failed",
-                                               review_trigger="before_task_start"),
-                **({"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE} if own_stop else {}),
+                outcome_axes=axes, **({"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE} if own_stop else {}),
                 **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
                 **origin, **effort_result_fields(task))
         else:

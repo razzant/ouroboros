@@ -65,6 +65,7 @@ _BULK_METADATA_KEYS = frozenset({
     "late_answer",
     "image_base64",
     "input_manifest",
+    "chat_attachment_uploads",
 })
 
 # Operational keys needed by web/modules/activity.js, chat.js, work_status.js, and CLI on queue rows.

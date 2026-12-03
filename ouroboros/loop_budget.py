@@ -566,9 +566,6 @@ def _handle_budget_exceeded(
         resource_limit["exact_pause_unavailable"] = str(ctx.accumulated_usage.get("exact_pause_unavailable") or "")
     ctx.accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
     ctx.accumulated_usage["reason_code"] = "budget_exhausted"
-    if own_stop:
-        from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
-        ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
     ctx.accumulated_usage["resource_limit"] = resource_limit
     ctx.llm_trace["resource_limit"] = resource_limit
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
@@ -667,7 +664,11 @@ def _handle_budget_exceeded(
             message,
             "budget_exhausted",
             source="budget_host_fallback",
+            **({"host_words": True} if own_stop else {}),
         )
+    if own_stop:
+        from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
+        ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
     return message, ctx.accumulated_usage, ctx.llm_trace
 
 
