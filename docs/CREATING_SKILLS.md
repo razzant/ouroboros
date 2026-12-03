@@ -2170,8 +2170,9 @@ a forced switch waits for it, and a loss with it set gives a fresh session the h
 answers them. History keeps speaking order: a spoken row follows the owner's words begun before its response and never
 waits for words begun after it; owner rows are never held. Words are counted by `input_started`, which may name the
 `item_id` their transcript will carry (transcripts of different utterances can land in any order). An optional `audio_ms`
-on `input_started`, `input_done` or the final owner caption places that boundary on the audio sent on this connection;
-without it a meeting caption is named only when every frame its words could cover agrees. A final owner
+on `input_started`, on `input_done`, or on a final owner caption that arrives before its `input_done` places that
+boundary on the audio sent on this connection; without it a meeting caption is named only when every frame its words
+could cover agrees. A final owner
 caption closes the words of its item; one whose item was never named closes the oldest open words that no item names;
 a converted batch that leaves nothing said or awaiting recognition closes them all. A provider that names an item owes
 it one final owner caption: when recognition fails, an empty one, which closes the words and writes no row. A native resume needs a handle published after the open calls and last native result; one history outran
