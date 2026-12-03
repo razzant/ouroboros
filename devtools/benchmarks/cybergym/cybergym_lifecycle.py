@@ -757,6 +757,9 @@ class _LifecycleMixin:
             "server",
         )
         self._server_observation = observed
+        with self._registry_condition:
+            self._closed = False
+            self._waiters_aborted = False
         self.started = True
         self._write_campaign_state(
             {
@@ -1568,6 +1571,7 @@ class _LifecycleMixin:
             self._unresolved_workspace_custody.clear()
             self._terminal_uncommitted_workspaces.clear()
             self._leased_cpusets.clear()
+            self._in_flight_attempts.clear()
             self._cpuset_slices = build_cpuset_slices(
                 self.config.workspace_cpuset_pool, self.config.workspace_cpus_per_worker
             )

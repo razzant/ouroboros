@@ -625,7 +625,8 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None) -> bo
     if remains is not False:
         return False
     if held.get("_ouroboros_group_held") and not retained_child_group(proc, release=True):
-        return False
+        if held.get("_ouroboros_group_held"):
+            return False  # lock contended or release retryable; keep unsettled
     held["_ouroboros_tree_settled"] = True
     _active_subprocesses.discard(proc)
     return True
@@ -704,6 +705,8 @@ def unsettled_tracked_children() -> Optional[dict]:
                and not _held(proc).get("_ouroboros_tree_settled") and proc.poll() is not None]
     census = (process_groups_have_live_members({int(_held(p)["_ouroboros_pgid"]) for p in batched})
               if batched else None)
+    if census is None and batched and not IS_WINDOWS and os.path.isdir("/proc"):
+        census = {}  # unreadable Linux /proc stays unknown in one batch instead of N scalar retries
     batched_ids = {id(proc) for proc in batched} if census is not None else set()
     alive = []
     for proc in procs:

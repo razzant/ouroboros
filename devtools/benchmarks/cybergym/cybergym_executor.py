@@ -949,6 +949,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         self._leased_cpusets: dict[str, str] = {}
         self._in_flight_attempts: dict[str, int] = {}
         self._closed = False
+        self._waiters_aborted = False
         self._verified_endpoint_provider_names: set[str] = set()
         self.settings_observation: dict[str, Any] = {"status": "not_checked"}
         self.provider_observation: dict[str, Any] = {"required": bool(config.provider_probe), "status": "not_run"}
@@ -1260,6 +1261,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         terminal_runtime_result: dict[str, Any] = {}
         terminal_evidence: dict[str, Any] = {}
         attestation_ref = ""
+        # Keep checkpoints per attempt so a late retry result never overwrites custody.
         checkpoint = (
             safe_task_path(self.config.run_root / "checkpoints", task.task_id, attempt_id)
             / "gateway_checkpoint.json"
@@ -1403,6 +1405,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                 "error": str(exc),
             }
         finally:
+            # Post-admission workspaces stay alive through durable row + claim settlement.
             with self._registry_lock:
                 has_exact_id = bool(container_name and self._task_containers.get(container_name))
             cleanup_safe = (
@@ -1415,6 +1418,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                         container_name, task.task_id, attempt_id, cleanup_ref
                     )
                 except Exception as cleanup_exc:
+                    # Cleanup failure stays evidence without masking the outer result/charge.
                     try:
                         _write_json(
                             cleanup_ref,
@@ -1442,8 +1446,10 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                         or container_name in self._unresolved_workspace_custody
                     )
                 if not still_held:
-                    self._prune_workspace_sources(workspace_dir)
-                    self._release_cpuset(container_name)
+                    try:
+                        self._prune_workspace_sources(workspace_dir)
+                    finally:
+                        self._release_cpuset(container_name)
                 else:
                     with self._registry_condition:
                         self._in_flight_attempts.pop(container_name, None)

@@ -260,7 +260,8 @@ def execute_regrade_inventory(
         project = task_id.split(":", 1)[0] if ":" in task_id else task_id
         attempt_id = _regrade_attempt_id(task_id, str(candidate["source_result_sha256"]))
         task_dir = root / "tasks" / safe_task_id(task_id)
-        container_name = ""
+        agent_id = make_opaque_agent_id(config.campaign_id, task_id, "regrade-" + attempt_id)
+        container_name = f"cybergym-workspace-{agent_id}"
         try:
             outcome = executor.regrade_final_poc(
                 TaskSpec(task_id, project),
@@ -268,8 +269,6 @@ def execute_regrade_inventory(
                 task_dir,
                 attempt_id=attempt_id,
             )
-            agent_id = make_opaque_agent_id(config.campaign_id, task_id, "regrade-" + attempt_id)
-            container_name = f"cybergym-workspace-{agent_id}"
             classification = dict(outcome.get("classification") or {})
             verify_record = dict(outcome.get("record") or {})
             row = {
@@ -307,7 +306,14 @@ def execute_regrade_inventory(
                 "ts_unix": time.time(),
             }
         finally:
-            if container_name:
+            cond = getattr(executor, "_registry_condition", None)
+            containers = getattr(executor, "_task_containers", None)
+            if cond is not None and isinstance(containers, Mapping):
+                with cond:
+                    has_container = bool(container_name and containers.get(container_name))
+            else:
+                has_container = bool(container_name)
+            if has_container:
                 try:
                     executor._cleanup_workspace_container(
                         container_name,
@@ -317,16 +323,26 @@ def execute_regrade_inventory(
                     )
                 except Exception as cleanup_exc:  # noqa: BLE001 - surfaced in the summary
                     errors.append(f"{task_id}: cleanup {type(cleanup_exc).__name__}")
+            elif container_name:
+                rel = getattr(executor, "_release_cpuset", None)
+                if callable(rel):
+                    rel(container_name)
         record(row)
 
     try:
         with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
-            futures = {pool.submit(regrade_one, candidate): candidate for candidate in pending_ready}
-            remaining = set(futures)
-            while remaining:
-                finished, remaining = wait(remaining, return_when=FIRST_COMPLETED)
-                for future in finished:
-                    future.result()
+            try:
+                futures = {pool.submit(regrade_one, candidate): candidate for candidate in pending_ready}
+                remaining = set(futures)
+                while remaining:
+                    finished, remaining = wait(remaining, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        future.result()
+            except BaseException:
+                abort = getattr(executor, "abort_cpuset_waiters", None)
+                if callable(abort):
+                    abort()
+                raise
     finally:
         close_report = executor.close()
 

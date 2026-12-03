@@ -121,6 +121,15 @@ def pid_environment_assignment_state(pid: int, key: str, value: str) -> str:
     return ENV_ASSIGNMENT_UNREADABLE
 
 
+def _stat_fields_live(fields: "list[bytes]") -> bool:
+    """Whether parsed Linux ``/proc/<pid>/stat`` suffix fields (after ')') represent a live process.
+
+    A thread-group leader in state ``Z`` with ``num_threads > 1`` (field 20 -> suffix index 17)
+    still has executing non-leader threads and is live.
+    """
+    return fields[0] != b"Z" or (len(fields) > 17 and int(fields[17]) > 1)
+
+
 def pid_is_zombie(pid: int) -> bool:
     """Whether ``pid`` is an already-exited process still holding a table slot. A SIGKILLed child of
     THIS process keeps its pid, pgid and ``ps`` row until someone ``wait()``s it, and the preflight
@@ -132,7 +141,7 @@ def pid_is_zombie(pid: int) -> bool:
             # comm is parenthesised and may contain ')', so state is the field after the LAST.
             with open(f"/proc/{int(pid)}/stat", "rb") as handle:
                 fields = handle.read().rpartition(b")")[2].split()
-            return bool(fields) and fields[0] == b"Z"
+            return bool(fields) and not _stat_fields_live(fields)
         out = subprocess.run(["ps", "-o", "state=", "-p", str(int(pid))],
                              capture_output=True, text=True, timeout=10)
         return out.returncode == 0 and (out.stdout or "").strip().startswith("Z")
@@ -204,8 +213,7 @@ def _linux_group_members(pgids: "set[int]") -> "tuple[dict[int, dict[str, bytes]
             complete = False  # process moved groups between getpgid and stat
             continue
         members[pgid][name] = fields[0]
-        multi_thread = len(fields) > 17 and int(fields[17]) > 1
-        if fields[0] != b"Z" or multi_thread:
+        if _stat_fields_live(fields):
             live.add(pgid)
             if live == pgids:
                 break  # positive witnesses need no further enumeration
@@ -221,8 +229,9 @@ def process_groups_have_live_members(pgids: "set[int]") -> Optional[dict[int, bo
     Already-absent groups short-circuit via ``killpg(pgid, 0)``. For present
     groups, quiet requires the same nonempty single-thread zombie membership in
     two fresh consecutive reads, the later complete (no denied lookup and no
-    vanished or group-changed member). Residual: a background member that forks
-    and is reaped before ``getpgid`` on both consecutive reads can escape this
+    vanished or group-changed member).     Residual: a background member that forks and is reaped before ``getpgid``
+    on both consecutive reads (or a credential-changed descendant hidden by a
+    ``hidepid=2`` mount alongside a visible zombie leader) can escape this
     census and remains covered by task-scope env-marker cleanup at task end.
     macOS and Windows keep their owner/idle/stop retirement paths.
     """

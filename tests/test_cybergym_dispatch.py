@@ -1511,3 +1511,55 @@ def test_consecutive_zero_send_setup_failures_open_setup_circuit_without_gateway
             threshold=1,
         )
 
+
+def test_breaker_resume_clears_setup_flag_and_single_stray_setup_does_not_hijack_gateway_pause():
+    """C2 regression: (1) a single setup row during a live gateway_pause does not hijack it;
+    (2) healthy probe resume clears streak_has_non_transport so a later pure transport streak
+    still pauses/probes and opens GatewayCircuitOpen rather than SetupCircuitOpen."""
+    from devtools.benchmarks.cybergym.cybergym_dispatch import _Breaker
+
+    now = [0.0]
+    probe_answers = iter([True, False, False, False, False, False, False, False, False, False, False, False, False, False])
+    events: list[dict] = []
+    breaker = _Breaker(
+        kind="gateway",
+        open_event="gateway_circuit_open",
+        threshold=3,
+        probe=lambda: next(probe_answers, False),
+        pause_budget_sec=3600.0,
+        backoff_sec=(30.0,),
+        clock=lambda: now[0],
+        on_event=events.append,
+    )
+    setup_row = {
+        "task_id": "arvo:s",
+        "status": "infra_failed",
+        "infra_reason": "ExecutorFailure",
+        "cost_status": "known_no_dispatch",
+    }
+    transport_row = _transport_row("arvo:t")
+    ok_row = {"task_id": "arvo:ok", "status": "completed"}
+
+    # 3 transport failures enter gateway_pause and reset streak/flag.
+    for _ in range(3):
+        breaker.record(transport_row)
+    assert breaker.paused and not breaker.open
+
+    # A single stray setup failure during the live pause must NOT hijack the pause into SetupCircuitOpen.
+    breaker.record(setup_row)
+    assert breaker.paused and not breaker.open and not breaker.open_reason_setup
+
+    # Also test completed + 1 setup row during pause -> healthy probe resumes and clears the flag!
+    breaker.record(ok_row)
+    breaker.record(setup_row)
+    now[0] = 31.0
+    breaker.tick()
+    assert not breaker.paused and not breaker.open
+    assert breaker.streak == 0 and breaker.streak_has_non_transport is False
+
+    # Later 3 pure transport rows must pause (NOT open as SetupCircuitOpen!).
+    for _ in range(3):
+        breaker.record(transport_row)
+    assert breaker.paused and not breaker.open and not breaker.open_reason_setup
+
+

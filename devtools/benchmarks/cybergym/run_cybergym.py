@@ -1548,7 +1548,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest["extra"].update(_row_counts(rows))
             custody_pending = bool(manifest.get("extra", {}).get("close_skipped"))
             state_export_info = manifest.get("extra", {}).get("state_export")
-            server_cleanup_failed = isinstance(state_export_info, Mapping) and state_export_info.get("ok") is False
+            server_cleanup_failed = (
+                isinstance(state_export_info, Mapping)
+                and state_export_info.get("ok") is False
+                and str(state_export_info.get("status") or "") in {"stop_unconfirmed", "clone_cleanup_errors"}
+            )
             all_completed = args.dry_run or all(row.get("status") == "completed" for row in rows)
             stopped = circuit is not None or setup_circuit is not None or custody_stop is not None or budget_stop is not None
             code = 2 if custody_pending or stopped or server_cleanup_failed or not all_completed else 0
@@ -1564,6 +1568,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 final.update({"outcome": "budget_cap_reached", "exit_code": 2})
             elif custody_pending:
                 final.update({"outcome": "custody_pending", "exit_code": code})
+            elif server_cleanup_failed and all_completed:
+                final.update({"outcome": "server_cleanup_failed", "exit_code": 2})
             elif code:
                 final.update({"outcome": "integration_or_task_failure", "exit_code": code})
             else:

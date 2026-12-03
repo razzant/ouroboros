@@ -1412,6 +1412,8 @@ class _DockerRuntimeMixin:
         task_id: str,
         attempt_id: str,
         report_path: pathlib.Path,
+        *,
+        release_cpuset: bool = True,
     ) -> dict[str, Any]:
         """Reap one settled workspace by immutable id and verify its absence.
 
@@ -1444,7 +1446,8 @@ class _DockerRuntimeMixin:
             with self._registry_lock:
                 self._task_containers.pop(container_name, None)
                 self._workspace_observations.pop(container_name, None)
-            self._release_cpuset(container_name)
+            if release_cpuset:
+                self._release_cpuset(container_name)
             return report
         actual_id = str(observed.get("Id") or "").strip()
         actual_name = str(observed.get("Name") or "").lstrip("/")
@@ -1483,7 +1486,8 @@ class _DockerRuntimeMixin:
         with self._registry_lock:
             self._task_containers.pop(container_name, None)
             self._workspace_observations.pop(container_name, None)
-        self._release_cpuset(container_name)
+        if release_cpuset:
+            self._release_cpuset(container_name)
         return report
 
     def _cleanup_owned_resources(self) -> dict[str, Any]:

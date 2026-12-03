@@ -359,10 +359,40 @@ def test_unsettled_tracked_children_batches_linux_and_keeps_macos_fallback(regis
 
     # macOS / non-/proc returns None from process_groups_have_live_members -> uses per-handle fallback
     scalar = []
+    monkeypatch.setattr(shell_process.os.path, "isdir", lambda path: False if path == "/proc" else os.path.isdir(path))
     monkeypatch.setattr(pc, "process_groups_have_live_members", lambda _groups: None)
     monkeypatch.setattr(pc, "process_group_has_live_members", lambda pgid: scalar.append(pgid) or False)
     assert shell_process.unsettled_tracked_children() is None
     assert sorted(scalar) == [101, 102]
+
+
+def test_platform_process_group_id_distinguishes_gone_denied_and_pid_is_zombie_threads(monkeypatch):
+    import io
+    from ouroboros import process_containment as pc
+
+    gone, denied = object(), object()
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: 4242)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) == 4242
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(ProcessLookupError()))
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) is gone
+    assert platform_layer.process_group_id(7) == 0
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(PermissionError()))
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) is denied
+    assert platform_layer.process_group_id(7) == 0
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) is gone
+
+    # pid_is_zombie shares multi-thread zombie interpretation with the Linux group census
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(pc.os.path, "isdir", lambda path: True if path == "/proc" else os.path.isdir(path))
+    middle = " ".join(["0"] * 13)
+    two_threads = f"101 (t) Z 1 101 101 {middle} 2".encode()
+    one_thread = f"101 (t) Z 1 101 101 {middle} 1".encode()
+    monkeypatch.setattr(pc, "open", lambda *_a, **_k: io.BytesIO(two_threads), raising=False)
+    assert pc.pid_is_zombie(101) is False
+    monkeypatch.setattr(pc, "open", lambda *_a, **_k: io.BytesIO(one_thread), raising=False)
+    assert pc.pid_is_zombie(101) is True
 
 
 def test_retire_tracked_keeps_unsettled_when_release_fails(registry, monkeypatch):
@@ -377,6 +407,17 @@ def test_retire_tracked_keeps_unsettled_when_release_fails(registry, monkeypatch
     assert not shell_process.retire_tracked(child)
     assert not getattr(child, "_ouroboros_tree_settled", False)
     assert child in shell_process._active_subprocesses
+
+    # If release clears _ouroboros_group_held (already reaped out-of-band after empty census), settle cleanly.
+    def cleared_release(proc, *, release=False):
+        if release:
+            proc._ouroboros_group_held = False
+            return False
+        return True
+
+    monkeypatch.setattr(shell_process, "retained_child_group", cleared_release)
+    assert shell_process.retire_tracked(child)
+    assert child not in shell_process._active_subprocesses
 
 
 def test_maintenance_live_witnesses_end_census_early(monkeypatch):

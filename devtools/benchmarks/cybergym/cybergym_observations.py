@@ -393,7 +393,7 @@ def fetch_provider_endpoints(
 
 
 def prune_workspace_src_vul(workspace_dir: Any) -> bool:
-    """Best-effort opt-in pruning of reproducible ``src-vul/`` after container reap."""
+    """Best-effort pruning of reproducible ``src-vul/`` (automatic on zero-send exits, opt-in after terminal reap)."""
     import pathlib
     import shutil
     import stat

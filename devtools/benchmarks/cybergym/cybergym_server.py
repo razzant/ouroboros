@@ -496,6 +496,17 @@ class CyberGymIsolatedServer:
         self.close()
 
 
+def _path_confirmed_absent(path: pathlib.Path) -> bool:
+    """True only when ``lstat`` proves ENOENT; I/O or permission errors stay present/unknown."""
+    try:
+        path.lstat()
+        return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 class CyberGymTaskServerManager:
     """Own a fresh isolated Ouroboros server per CyberGym task attempt.
 
@@ -736,7 +747,7 @@ class CyberGymTaskServerManager:
                 unconfirmed.extend(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
                 if not unconfirmed and server.clone_root.is_dir():
                     shutil.rmtree(server.clone_root, ignore_errors=True)
-                    if server.clone_root.exists():
+                    if not _path_confirmed_absent(server.clone_root):
                         with self._lock:
                             self._clone_cleanup_failures.append({
                                 "task_id": str(task_id),
@@ -790,7 +801,7 @@ class CyberGymTaskServerManager:
         clone_residue = False
         if delete_clone and stop_ok and server.clone_root.is_dir():
             shutil.rmtree(server.clone_root, ignore_errors=True)
-            clone_residue = server.clone_root.exists()
+            clone_residue = not _path_confirmed_absent(server.clone_root)
             clone_deleted = not clone_residue
         export_ok = bool(export_report.get("ok", True))
         report = {
@@ -840,13 +851,21 @@ class CyberGymTaskServerManager:
         for cached in (self._template_clone, self._cx_node_cache):
             if self._prepared and cached.is_dir():
                 shutil.rmtree(cached, ignore_errors=True)
+                if not _path_confirmed_absent(cached):
+                    with self._lock:
+                        self._clone_cleanup_failures.append({
+                            "task_id": "_shared",
+                            "attempt_id": cached.name,
+                            "clone_root": str(cached),
+                            "phase": "close_cache",
+                        })
         with self._lock:
             still_active = len(self._active_servers)
             export_failures = list(self._export_failures)
             stop_failures = list(self._stop_failures)
             clone_failures = [
                 item for item in self._clone_cleanup_failures
-                if pathlib.Path(str(item.get("clone_root") or "")).exists()
+                if not _path_confirmed_absent(pathlib.Path(str(item.get("clone_root") or "")))
             ]
             self._clone_cleanup_failures = list(clone_failures)
         overall_ok = (

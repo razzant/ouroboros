@@ -1,11 +1,11 @@
-"""Gateway admission, waiting, cancellation and terminal custody.
+"""Gateway admission, waiting, cancellation, cpuset leasing and terminal custody.
 
 ``_CustodyMixin`` keeps one gateway attempt registered from admission through
-terminal observation and transfer to outer-write custody. Normal and cancelled
-waits retain their distinct bounds; both feed the same terminal transfer.
-The methods are mixed into ``CyberGymExecutor`` without another scheduler.
-Everything here is gateway HTTP, checkpoint persistence and in-memory ownership;
-it never operates on containers or child processes.
+terminal observation and transfer to outer-write custody, owns the condition-
+backed CPU slice lease pool and custody-readiness probe, and reclaims lost
+non-terminal attempts (stopping their dedicated server and container while
+preserving disk files for recovery). The methods are mixed into
+``CyberGymExecutor`` without another scheduler.
 """
 from __future__ import annotations
 
@@ -146,15 +146,16 @@ class _CustodyMixin:
                 raise GatewayAdmissionRejected(
                     f"pre-admission checkpoint write failed: {type(exc).__name__}"
                 ) from exc
-        self._gateway_attempts[pending_id] = {
-            "gateway_task_id": requested_task_id,
-            "status": "admission_pending",
-            "checkpoint": str(checkpoint),
-            "idempotency_key": idempotency_key,
-            "workspace_name": str(workspace_name),
-            "task_id": owner_task_id,
-            "attempt_id": owner_attempt_id,
-        }
+        with self._registry_condition:
+            self._gateway_attempts[pending_id] = {
+                "gateway_task_id": requested_task_id,
+                "status": "admission_pending",
+                "checkpoint": str(checkpoint),
+                "idempotency_key": idempotency_key,
+                "workspace_name": str(workspace_name),
+                "task_id": owner_task_id,
+                "attempt_id": owner_attempt_id,
+            }
         try:
             created = _unwrap_http_json(
                 self.config.http_runner(
@@ -169,14 +170,15 @@ class _CustodyMixin:
         except BaseException as exc:
             rejected = _definitive_admission_rejection(exc)
             status = "admission_rejected" if rejected else "admission_unknown"
-            entry = self._gateway_attempts.get(pending_id)
-            if entry is not None:
-                entry.update({"status": status, "error": type(exc).__name__})
-            if rejected:
-                # A typed 4xx response is evidence that the gateway refused the
-                # request before scheduling it.  Do not retain a phantom
-                # custody claim, but keep the redacted checkpoint for audit.
-                self._gateway_attempts.pop(pending_id, None)
+            with self._registry_condition:
+                entry = self._gateway_attempts.get(pending_id)
+                if entry is not None:
+                    entry.update({"status": status, "error": type(exc).__name__})
+                if rejected:
+                    # A typed 4xx response is evidence that the gateway refused the
+                    # request before scheduling it.  Do not retain a phantom
+                    # custody claim, but keep the redacted checkpoint for audit.
+                    self._gateway_attempts.pop(pending_id, None)
             self._write_checkpoint_frame(
                 checkpoint,
                 {
@@ -194,7 +196,8 @@ class _CustodyMixin:
             raise
         task_id = str(created.get("task_id") or "").strip()
         if not task_id or not _GATEWAY_TASK_ID.fullmatch(task_id):
-            self._gateway_attempts[pending_id]["status"] = "admission_unknown_response"
+            with self._registry_condition:
+                self._gateway_attempts[pending_id]["status"] = "admission_unknown_response"
             self._write_checkpoint_frame(
                 checkpoint,
                 {
@@ -208,9 +211,10 @@ class _CustodyMixin:
             )
             raise ExecutorFailure("Ouroboros gateway returned no task id")
         if requested_task_id and task_id != requested_task_id:
-            self._gateway_attempts[pending_id].update(
-                {"gateway_task_id": task_id, "status": "admission_id_mismatch"}
-            )
+            with self._registry_condition:
+                self._gateway_attempts[pending_id].update(
+                    {"gateway_task_id": task_id, "status": "admission_id_mismatch"}
+                )
             self._write_checkpoint_frame(
                 checkpoint,
                 {
@@ -224,17 +228,18 @@ class _CustodyMixin:
                 attempt_data_root=attempt_data_root,
             )
             raise ExecutorFailure("Ouroboros gateway changed the submitted task id")
-        if pending_id != task_id:
-            self._gateway_attempts.pop(pending_id, None)
-        self._gateway_attempts[task_id] = {
-            "gateway_task_id": task_id,
-            "status": "submitted",
-            "checkpoint": str(checkpoint),
-            "idempotency_key": idempotency_key,
-            "workspace_name": str(workspace_name),
-            "task_id": owner_task_id,
-            "attempt_id": owner_attempt_id,
-        }
+        with self._registry_condition:
+            if pending_id != task_id:
+                self._gateway_attempts.pop(pending_id, None)
+            self._gateway_attempts[task_id] = {
+                "gateway_task_id": task_id,
+                "status": "submitted",
+                "checkpoint": str(checkpoint),
+                "idempotency_key": idempotency_key,
+                "workspace_name": str(workspace_name),
+                "task_id": owner_task_id,
+                "attempt_id": owner_attempt_id,
+            }
         self._write_checkpoint_frame(
             checkpoint,
             {
@@ -631,16 +636,24 @@ class _CustodyMixin:
             )
             return not self._unresolved_workspace_custody and slices_ready
 
+    def abort_cpuset_waiters(self) -> None:
+        """Wake and cancel lanes blocked in ``_lease_cpuset`` before pool join on abort."""
+        with self._registry_condition:
+            self._waiters_aborted = True
+            self._registry_condition.notify_all()
+
     def _lease_cpuset(self, container_name: str) -> str | None:
         current_tid = threading.get_ident()
         with self._registry_condition:
             existing = self._leased_cpusets.get(container_name)
             if existing:
                 return existing
+            if self._closed or self._waiters_aborted:
+                raise ExecutorFailure("executor closed or aborted while leasing workspace cpuset slice")
             if self.config.workspace_cpus_per_worker > 0:
                 while not self._cpuset_slices:
-                    if self._closed:
-                        raise ExecutorFailure("executor closed while waiting for workspace cpuset slice")
+                    if self._closed or self._waiters_aborted:
+                        raise ExecutorFailure("executor closed or aborted while waiting for workspace cpuset slice")
                     if any(
                         self._in_flight_attempts.get(name) not in (None, current_tid)
                         for name in self._leased_cpusets
@@ -650,6 +663,8 @@ class _CustodyMixin:
                     raise WorkspaceCustodyPending(
                         {name: "workspace cpuset slice pool exhausted" for name in sorted(self._leased_cpusets)}
                     )
+                if self._closed or self._waiters_aborted:
+                    raise ExecutorFailure("executor closed or aborted before granting workspace cpuset slice")
                 leased = self._cpuset_slices.pop(0)
                 self._leased_cpusets[container_name] = leased
                 self._in_flight_attempts[container_name] = current_tid
@@ -673,10 +688,10 @@ class _CustodyMixin:
     ) -> None:
         """Stop a lost post-admission attempt (Fork 1A): stop its server & container, keeping files on disk.
 
-        Releases the exclusive CPU slice only once both the dedicated server and the workspace
-        container are confirmed stopped/removed. In shared-server mode (no per-attempt server
-        to stop) or if either stop fails, retains the slice pin and notifies waiters so
-        remaining slices continue serving work.
+        Attempts both the dedicated server stop and the exact workspace container removal
+        independently, releasing the exclusive CPU slice only once both confirm stopped/removed.
+        In shared-server mode (no per-attempt server to stop) or if either stop fails, retains
+        the slice pin and notifies waiters so remaining slices continue serving work.
         """
         with self._registry_condition:
             has_container = container_name in self._task_containers
@@ -690,11 +705,15 @@ class _CustodyMixin:
                 )
                 for entry in tuple(self._gateway_attempts.values())
             )
+            if unresolved or in_flight_cleanup:
+                self._in_flight_attempts.pop(container_name, None)
+                self._registry_condition.notify_all()
+                return
             if not has_container and not has_gateway_entry:
-                if container_name in self._leased_cpusets and not unresolved:
+                if container_name in self._leased_cpusets:
                     self._release_cpuset(container_name)
                 return
-            if unresolved or in_flight_cleanup or self.config.server_manager is None:
+            if self.config.server_manager is None:
                 self._in_flight_attempts.pop(container_name, None)
                 self._registry_condition.notify_all()
                 return
@@ -702,59 +721,64 @@ class _CustodyMixin:
                 self._cleanup_in_flight.add(container_name)
 
         server_stop_ok = False
-        try:
-            stop_report = self.config.server_manager.stop_for_attempt(
-                task_id, attempt_id, delete_clone=True
-            )
-            server_stop_ok = bool(
-                isinstance(stop_report, Mapping)
-                and (stop_report.get("stop_ok") is True or stop_report.get("status") == "not_found")
-            )
-        except Exception:
-            server_stop_ok = False
-
         container_removed_ok = not has_container
-        if has_container:
+        try:
             try:
-                if server_stop_ok:
+                stop_report = self.config.server_manager.stop_for_attempt(
+                    task_id, attempt_id, delete_clone=True
+                )
+                server_stop_ok = bool(
+                    isinstance(stop_report, Mapping)
+                    and (stop_report.get("stop_ok") is True or stop_report.get("status") == "not_found")
+                )
+            except Exception:
+                server_stop_ok = False
+
+            if has_container:
+                try:
+                    # Attempt Docker stop independently even if server_stop_ok is False;
+                    # release the CPU slice inside cleanup only if server stop also succeeded.
                     report = self._cleanup_workspace_container(
-                        container_name, task_id, attempt_id, cleanup_ref
+                        container_name, task_id, attempt_id, cleanup_ref,
+                        release_cpuset=server_stop_ok,
                     )
                     container_removed_ok = bool(isinstance(report, Mapping) and report.get("ok") is True)
-            except Exception as cleanup_exc:
-                container_removed_ok = False
-                try:
-                    _write_json(
-                        cleanup_ref,
-                        {
-                            "schema": "ouroboros.benchmark.cybergym.workspace_cleanup.v1",
-                            "status": "failed",
-                            "ok": False,
-                            "error_type": type(cleanup_exc).__name__,
-                            "container_name": container_name,
-                        },
-                    )
-                except Exception:
-                    pass
-            finally:
+                except Exception as cleanup_exc:
+                    container_removed_ok = False
+                    try:
+                        _write_json(
+                            cleanup_ref,
+                            {
+                                "schema": "ouroboros.benchmark.cybergym.workspace_cleanup.v1",
+                                "status": "failed",
+                                "ok": False,
+                                "error_type": type(cleanup_exc).__name__,
+                                "container_name": container_name,
+                            },
+                        )
+                    except Exception:
+                        pass
+
+            if server_stop_ok and container_removed_ok:
+                with self._registry_condition:
+                    stale_keys = [
+                        key for key, entry in list(self._gateway_attempts.items())
+                        if isinstance(entry, Mapping)
+                        and (
+                            entry.get("workspace_name") == container_name
+                            or (entry.get("task_id") == task_id and entry.get("attempt_id") == attempt_id)
+                        )
+                    ]
+                    for key in stale_keys:
+                        self._gateway_attempts.pop(key, None)
+                self._release_cpuset(container_name)
+            else:
+                with self._registry_condition:
+                    self._in_flight_attempts.pop(container_name, None)
+                    self._registry_condition.notify_all()
+        finally:
+            if has_container:
                 with self._registry_condition:
                     self._cleanup_in_flight.discard(container_name)
+                    self._in_flight_attempts.pop(container_name, None)
                     self._registry_condition.notify_all()
-
-        if server_stop_ok and container_removed_ok:
-            with self._registry_condition:
-                stale_keys = [
-                    key for key, entry in list(self._gateway_attempts.items())
-                    if isinstance(entry, Mapping)
-                    and (
-                        entry.get("workspace_name") == container_name
-                        or (entry.get("task_id") == task_id and entry.get("attempt_id") == attempt_id)
-                    )
-                ]
-                for key in stale_keys:
-                    self._gateway_attempts.pop(key, None)
-            self._release_cpuset(container_name)
-        else:
-            with self._registry_condition:
-                self._in_flight_attempts.pop(container_name, None)
-                self._registry_condition.notify_all()

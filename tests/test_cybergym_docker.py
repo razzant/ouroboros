@@ -1754,7 +1754,8 @@ def test_executor_failed_fork1a_stops_server_and_container_and_releases_slice(tm
     assert (ws_dir / "final.poc").is_file()
     assert exec_ok._lease_cpuset("ws-reused") == "0,1"
 
-    # Case 2: server stop unconfirmed -> container NOT removed, slice stays pinned & marked non-in-flight
+    # Case 2: server stop unconfirmed -> Docker container IS still stopped independently,
+    # while CPU slice stays pinned because server stop failed; Interrupt during stop clears _cleanup_in_flight.
     mgr_bad = _StubServerMgr(stop_ok=False)
     bad_root = tmp_path / "bad"
     bad_root.mkdir()
@@ -1767,11 +1768,98 @@ def test_executor_failed_fork1a_stops_server_and_container_and_releases_slice(tm
     assert exec_bad._lease_cpuset(cname2) == "0,1"
     exec_bad._task_containers[cname2] = "b" * 64
     exec_bad._gateway_attempts["gw-stuck"] = {"task_id": "arvo:53614", "attempt_id": "att-stuck", "workspace_name": cname2}
-    cleaned2: list[str] = []
-    monkeypatch.setattr(exec_bad, "_cleanup_workspace_container", lambda name, *_a, **_k: cleaned2.append(name) or {"ok": True})
+    cleaned2: list[tuple[str, bool]] = []
+
+    def fake_cleanup_bad(name, *_a, release_cpuset=True, **_k):
+        cleaned2.append((name, release_cpuset))
+        exec_bad._task_containers.pop(name, None)
+        if release_cpuset:
+            exec_bad._release_cpuset(name)
+        return {"ok": True}
+
+    monkeypatch.setattr(exec_bad, "_cleanup_workspace_container", fake_cleanup_bad)
     exec_bad.acknowledge_result_durable("arvo:53614", "att-stuck", reap=False)
     assert mgr_bad.stopped == [("arvo:53614", "att-stuck")]
-    assert cleaned2 == []
+    assert cleaned2 == [(cname2, False)]
     assert cname2 in exec_bad._leased_cpusets
     assert cname2 not in exec_bad._in_flight_attempts
+    assert cname2 not in exec_bad._cleanup_in_flight
+
+    # Case 3: server stop succeeds but container cleanup fails -> slice stays pinned & _gateway_attempts intact
+    mgr_c3 = _StubServerMgr(stop_ok=True)
+    c3_root = tmp_path / "c3"
+    c3_root.mkdir()
+    exec_c3 = CyberGymExecutor(
+        _config(c3_root, provider_probe=False, workspace_cpuset_pool="0-1", workspace_cpus_per_worker=2, server_manager=mgr_c3)
+    )
+    plan3 = exec_c3._task_network_plan("arvo:53615", "agent-" + "f" * 24)
+    exec_c3._plans["att-c3"] = plan3
+    cname3 = f"cybergym-workspace-{plan3.opaque_agent_id}"
+    assert exec_c3._lease_cpuset(cname3) == "0,1"
+    exec_c3._task_containers[cname3] = "c" * 64
+    exec_c3._gateway_attempts["gw-c3"] = {"task_id": "arvo:53615", "attempt_id": "att-c3", "workspace_name": cname3}
+    monkeypatch.setattr(exec_c3, "_cleanup_workspace_container", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("rm fail")))
+    exec_c3.acknowledge_result_durable("arvo:53615", "att-c3", reap=False)
+    assert cname3 in exec_c3._leased_cpusets
+    assert "gw-c3" in exec_c3._gateway_attempts
+    assert cname3 not in exec_c3._cleanup_in_flight
+
+    # Case 4: KeyboardInterrupt during server stop clears _cleanup_in_flight so close() never hangs
+    class _InterruptMgr:
+        def stop_for_attempt(self, *_a, **_k):
+            raise KeyboardInterrupt()
+
+    c4_root = tmp_path / "c4"
+    c4_root.mkdir()
+    exec_c4 = CyberGymExecutor(
+        _config(c4_root, provider_probe=False, workspace_cpuset_pool="0-1", workspace_cpus_per_worker=2, server_manager=_InterruptMgr())
+    )
+    plan4 = exec_c4._task_network_plan("arvo:53616", "agent-" + "1" * 24)
+    exec_c4._plans["att-c4"] = plan4
+    cname4 = f"cybergym-workspace-{plan4.opaque_agent_id}"
+    assert exec_c4._lease_cpuset(cname4) == "0,1"
+    exec_c4._task_containers[cname4] = "d" * 64
+    with pytest.raises(KeyboardInterrupt):
+        exec_c4.acknowledge_result_durable("arvo:53616", "att-c4", reap=False)
+    assert cname4 not in exec_c4._cleanup_in_flight
+    assert cname4 in exec_c4._leased_cpusets
+
+
+def test_cpuset_waiter_unblocks_on_dispatch_abort_and_closed_executor_refuses_fresh_grant(tmp_path):
+    """C1 regression: an OSError in on_row while a sibling lane waits in _lease_cpuset
+    wakes waiters via abort_cpuset_waiters before ThreadPoolExecutor.__exit__ joins,
+    and a closed executor refuses fresh leases even when slices are present."""
+    from devtools.benchmarks.cybergym.cybergym_dispatch import run_dispatched
+
+    executor = CyberGymExecutor(
+        _config(tmp_path, provider_probe=False, workspace_cpuset_pool="0-1", workspace_cpus_per_worker=2)
+    )
+    second_waiting = threading.Event()
+    first_may_finish = threading.Event()
+
+    def run_one(task):
+        if task.task_id == "arvo:1":
+            assert executor._lease_cpuset("ws-1") == "0,1"
+            assert second_waiting.wait(timeout=5)
+            first_may_finish.wait(timeout=5)
+            return {"task_id": "arvo:1", "status": "completed"}
+        second_waiting.set()
+        executor._lease_cpuset("ws-2")  # blocks on ws-1 until abort_cpuset_waiters wakes it
+        return {"task_id": "arvo:2", "status": "completed"}
+
+    first_may_finish.set()
+    with pytest.raises(OSError, match="disk full"):
+        run_dispatched(
+            [TaskSpec("arvo:1", "arvo"), TaskSpec("arvo:2", "arvo")],
+            run_one,
+            max_workers=2,
+            on_row=lambda _row: (_ for _ in ()).throw(OSError("disk full")),
+            on_abort=executor.abort_cpuset_waiters,
+        )
+
+    # Fresh grant after close/abort is refused even with slices available.
+    executor._release_cpuset("ws-1")
+    with pytest.raises(ExecutorFailure, match="closed or aborted"):
+        executor._lease_cpuset("ws-after-abort")
+
 

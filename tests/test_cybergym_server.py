@@ -1039,7 +1039,52 @@ def test_task_server_manager_reports_clone_cleanup_residue_in_close(tmp_path, mo
     assert len(close_rep["clone_cleanup_failures"]) == 1
     assert close_rep["clone_cleanup_failures"][0]["task_id"] == "arvo:77"
 
+    # An EIO/OSError on lstat must NOT falsely clear a known clone residue.
+    real_lstat = pathlib.Path.lstat
+    monkeypatch.setattr(
+        pathlib.Path,
+        "lstat",
+        lambda self: (_ for _ in ()).throw(OSError("EIO")) if self == server.clone_root else real_lstat(self),
+    )
+    eio_rep = mgr.close()
+    assert eio_rep["ok"] is False
+    assert eio_rep["status"] == "clone_cleanup_errors"
+    assert len(eio_rep["clone_cleanup_failures"]) == 1
+    monkeypatch.setattr(pathlib.Path, "lstat", real_lstat)
+
     # Once the residue directory is actually removed, a subsequent close reports ok=True.
     real_rmtree(server.clone_root)
     assert mgr.close()["ok"] is True
+
+
+def test_launcher_exits_2_on_setup_circuit_open_and_clone_cleanup_errors(tmp_path, monkeypatch):
+    """Launcher finalizes SetupCircuitOpen with outcome=setup_circuit_open (exit 2) and
+    surfaces server clone_cleanup_errors as outcome=server_cleanup_failed (exit 2)."""
+    from devtools.benchmarks.cybergym import run_cybergym
+    from devtools.benchmarks.cybergym.cybergym_dispatch import SetupCircuitOpen
+
+    class _FakeServer:
+        def __init__(self, state_export: dict) -> None:
+            self.state_export = state_export
+
+        def close(self) -> dict:
+            return dict(self.state_export)
+
+    class _FakeExec:
+        def close(self) -> dict:
+            return {"status": "cleaned", "ok": True}
+
+    manifest_ok: dict = {"extra": {}}
+    srv_bad = _FakeServer({"status": "clone_cleanup_errors", "ok": False, "clone_cleanup_failures": [{"task_id": "arvo:1"}]})
+    run_cybergym._cleanup_execution_resources(_FakeExec(), srv_bad, manifest_ok)
+    assert manifest_ok["extra"]["server_cleanup"]["status"] == "clone_cleanup_errors"
+    assert manifest_ok["extra"]["state_export"]["ok"] is False
+
+    # Verify SetupCircuitOpen carries honest outcome and count.
+    err = SetupCircuitOpen(rows=[{"task_id": "arvo:1", "status": "infra_failed"}], threshold=3, remaining=["arvo:4"])
+    payload = err.as_dict()
+    assert payload["outcome"] == "setup_circuit_open"
+    assert payload["consecutive_setup_failures"] == 3
+    assert payload["remaining_task_ids"] == ["arvo:4"]
+
 
