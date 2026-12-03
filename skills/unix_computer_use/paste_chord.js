@@ -8,18 +8,23 @@
    Command), and a fixed US-V key missed it on Dvorak ("k"); this key pasted on ABC, the three Russian layouts and
    both Dvorak ones. key() sends a Command shortcut of one character the same way (8.11.2026, desktop Slack
    under a Cyrillic layout: cliclick, typing the layout's own "g" under Command, refused cmd+g with "Unable to
-   get key code for g"): the character arrives as the program's own argument (osascript hands the words after
-   the program to run), never written into this source; without one it is "v" and the words are the paste
-   chord's. Its refusals use the words the receipt composer (place._finish) reads: no such key -> "Unable to get
+   get key code for g"): the program receives keypad codes and the character as two arguments, never written
+   into this source. Without arguments it is the paste chord and looks for "v" under Command only.
+   Its refusals use the words the receipt composer (place._finish) reads: no such key -> "Unable to get
    key code for <character>" (untypable_characters), no right to post -> "Accessibility privileges not enabled"
    (permission_denied); nothing is posted either way. A posted chord names its key on stderr; shlex quoting
    preserves this source as one shell word. */
 ObjC.import("Foundation"); ObjC.import("Carbon"); ObjC.import("CoreServices"); ObjC.import("CoreGraphics");
 function run(argv) {
-  var named = Boolean(argv && argv.length), wanted = named ? String(argv[0]) : "v";
+  var named = Boolean(argv && argv.length), wanted = named ? String(argv[argv.length - 1]) : "v", keypad = [];
   var what = named ? "Command chord" : "paste chord";
-  if (named && (argv.length !== 1 || !/^[^\s\p{C}]$/u.test(wanted))) { /* one code point, neither space nor control */
-    throw new Error("the Command chord takes one printable character, not " + JSON.stringify(argv) + "; nothing was sent");
+  if (named) {
+    try { keypad = argv.length === 2 ? JSON.parse(String(argv[0])) : null; }
+    catch (ignored) { keypad = null; }
+    if (!Array.isArray(keypad) || !/^[^\s\p{C}]$/u.test(wanted)) { /* one code point, neither space nor control */
+      throw new Error("the Command chord takes one printable character with its keypad codes, not " +
+                      JSON.stringify(argv) + "; nothing was sent");
+    }
   }
   [["TISCopyCurrentKeyboardLayoutInputSource", ["void*", []]], ["TISGetInputSourceProperty", ["void*", ["void*", "id"]]],
    ["CFDataGetBytePtr", ["void*", ["void*"]]], ["CFRelease", ["void", ["void*"]]], ["LMGetKbdType", ["unsigned char", []]],
@@ -46,19 +51,28 @@ function run(argv) {
     return $.UCKeyTranslate(layout, code, 0, state, $.LMGetKbdType(), 1, dead.mutableBytes, 4, count.mutableBytes, text.mutableBytes) === 0 ?
       ObjC.unwrap($.NSString.alloc.initWithDataEncoding(text, $.NSUTF16LittleEndianStringEncoding)).replace(/\u0000+$/, "") : null;
   }
-  function find(reads) { /* the first key that reads as the character, else -1 */
-    for (var code = 0; layout && code < 128; code++) { if (reads(code) === wanted) { return code; } }
-    return -1;
+  function find(reads) { /* first ordinary match, else first keypad match, else -1 */
+    var fallback = -1;
+    for (var code = 0; layout && code < 128; code++) {
+      if (reads(code) !== wanted) { continue; }
+      if (keypad.indexOf(code) < 0) { return code; }
+      if (fallback < 0) { fallback = code; }
+    }
+    return fallback;
   }
   /* Modifier state cmdKey >> 8 = 1, Command alone. A named character no key gives so is looked for once more as an app
      reads Command+Shift (12.11.2026 guest matrix): its characters (state 3), or where the layout ignores Shift under
      Command (state 3 the same as 1: ABC, Dvorak) the Shift plane's (2), which AppKit's key equivalents matched then
      (cmd+} on ABC is Command, Shift and ]). Never the typing plane alone, so cmd+п is refused; paste is Command-V only. */
   key = find(function (code) { return typed(code, 1); });
-  var shift = named && key < 0 && (key = find(function (code) {
+  /* An ordinary Command+Shift key beats a Command-only keypad key, but not an ordinary Command key. */
+  var alternate = named && (key < 0 || keypad.indexOf(key) >= 0) ? find(function (code) {
     var both = typed(code, 3);
     return both !== null && both === typed(code, 1) ? typed(code, 2) : both;
-  })) >= 0, held = shift ? "Command+Shift" : "Command";
+  }) : -1;
+  var shift = alternate >= 0 && (key < 0 || keypad.indexOf(alternate) < 0);
+  if (shift) { key = alternate; }
+  var held = shift ? "Command+Shift" : "Command";
   if (source) { $.CFRelease(source); }
   if (key < 0) {
     console.log("Unable to get key code for " + wanted + " (" + (layout ? "no key of " + id + " gives " + wanted + " under Command" +

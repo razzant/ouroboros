@@ -445,6 +445,9 @@ def test_a_display_capture_without_the_screen_recording_grant_is_refused_and_one
     module, api, state = mac(tmp_path, monkeypatch, helper=helper("unknown"))
     unproved = receipt(api.tools["screenshot"](job_id="unknown"))
     assert unproved["ok"] is True and "permissions_available" not in unproved, unproved
+    assert unproved["screen_recording"] == "unknown" and "wallpaper" in unproved["note"], unproved
+    assert unproved["display"]["selected_by"] == "default" and unproved["mapped_input_available"] is True
+    assert [argv[0] for argv in state["calls"]].count("screencapture") == 1
 
 
 # --- registration -------------------------------------------------------------------------------
