@@ -28,10 +28,12 @@ const SPACES = new RegExp(`${SPACE.source}+`, 'g');
 // What of a row is its message's words: the text, the names an owner's attachments show and a question card's
 // question, stake, offered answers and the owner's own answer, never its author, time, controls, a quote of another
 // message, a code block's language, a player, a photo's menu, a card's labels and status, a closed disclosure's body, what is hidden, a
-// formula's TeX source (`annotation`) or what assistive technology does not read (a formula's drawn glyphs).
+// formula's TeX source (`annotation`) or what assistive technology does not read (a formula's drawn glyphs). A card
+// that settled while shown holds its answer in the box its answer field left (chat_decision.js `holdSlot`).
 const QUIZ_CARD = '.chat-quiz-card:not(.chat-routing-card)';
+const ANSWER = ':is(.chat-quiz-answer, .chat-quiz-answer-files)';
 const WORDS = `.message, .chat-quiz-question, ${QUIZ_CARD} > :is(.chat-quiz-stake:not(.chat-quiz-details-unavailable), `
-    + '.chat-quiz-options, .chat-quiz-answer), .chat-attachments';
+    + `.chat-quiz-options, ${ANSWER}), ${QUIZ_CARD} > .chat-settle-slot > ${ANSWER}, .chat-attachments`;
 const CHROME = '.sender, .msg-time, .chat-message-actions, .chat-quote, .md-code-language, button, .chat-media-player, '
     + '.chat-photo-actions, .chat-quiz-stake-label, .chat-quiz-answer-label, [hidden], [aria-hidden="true"], '
     + 'details:not([open]) > :not(summary), annotation';
@@ -98,7 +100,7 @@ export function candidateBox(candidate, doc) {
             }
         }
         // The owner's own words on a card settled as answered (the host sends `comment` for that state only).
-        renderOwnerAnswer(card, quiz.comment);
+        renderOwnerAnswer(card, quiz.comment, quiz.attachments);
         renderLatexIn(card);
         return box;
     }

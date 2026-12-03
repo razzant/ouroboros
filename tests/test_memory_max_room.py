@@ -1,7 +1,8 @@
-"""The Max room of a start: one fact beside whole books, its cause and the words that carry it."""
+"""The Max room of a start: one fact beside the resident Body Map, its cause and the words that carry it."""
 import dataclasses
 import json
 import math
+import re
 
 from types import SimpleNamespace
 
@@ -14,11 +15,17 @@ from ouroboros.tool_policy import select_tool_schemas
 from tests import _memory_view_synthetic as syn
 
 
-def _core(*, pages=40, page_chars=4_000, books=40_000):
+PARTS = "## Body map (parts and addresses)\n" + "- A chapter: `docs/architecture/01-chapter.md`\n" * 30
+
+
+def _core(*, pages=40, page_chars=4_000, map_chars=40_000, root=None):
+    """``map_chars``: the Body Map's characters. With ``root`` the core has a reader of the Map's full text (the
+    retained capture), so a lowered frame stands it at its parts and addresses."""
     snap = syn.snapshot(role="consciousness", story=syn.pages(pages, page_chars), room_facts=syn.room(lane2=3))
     snap = dataclasses.replace(snap, spec=dataclasses.replace(snap.spec, work_room_levels=2))
-    return cf.ContextCore("Required core", "Constitution", "b" * books, "", "Identity", "f" * 1_000, '"Assignment"',
-                          False, memory_view_json=mv.snapshot_json(snap))
+    return cf.ContextCore("Required core", "Constitution", "b" * map_chars, "", "Identity",
+                          "f" * 1_000, '"Assignment"', body_map_parts=PARTS, memory_view_json=mv.snapshot_json(snap),
+                          section_root=str(root or ""), section_task_id="room01" if root else "")
 
 
 def _start(core, window, monkeypatch):
@@ -33,7 +40,7 @@ def _fact(plan):
 
 
 def _crowded_window(held):
-    """A window whose Max frame leaves half of my memory's ordinary forms: the books fit, the memory does not."""
+    """A window whose Max frame leaves half of my memory's ordinary forms: the Body Map fits, the memory does not."""
     fixed = sum(tokens for _name, tokens in held["parts"]) + held["schemas"]
     return math.ceil(((held["story"] + held["room"]) / 2 + held["reserve"] + fixed) / (1 - held["levels"] / 8))
 
@@ -45,13 +52,14 @@ def test_a_roomy_window_holds_max_and_names_the_measured_parts(monkeypatch):
     assert fact["headroom"] == fact["window"] - fact["need"] > 0 and "short" not in fact
     assert fact["levels"] == 2 and fact["window"] == 2_000_000 and fact["floor_need"] <= fact["zero_need"] < fact["need"]
     assert fact["unfolded"] and fact["unfolded"] <= fact["story"]  # 40 pages, none in a part or account yet
-    assert dict(fact["parts"])["books"] > dict(fact["parts"])["runtime facts"] and "tool schemas" not in dict(fact["parts"])
+    assert dict(fact["parts"])["body map"] > dict(fact["parts"])["runtime facts"] and "tool schemas" not in dict(fact["parts"])
+    assert "books" not in dict(fact["parts"])
     line = memory_facts(plan, "max")  # every start, Max held too: the measure part by part, no advice
     assert line.startswith(f"Max room in this captured build: window 2,000,000; the gate's need {fact['need']:,}, headroom "
                            f"{2_000_000 - fact['need']:,}; the ordinary need {fact['need']:,}; with no memory ")  # no telling priced
     assert (f"; mine: my memory at the gate's level {fact['story'] + fact['room']:,}; what the request itself carries: tool "
-            f"schemas {fact['schemas']:,}, runtime facts {dict(fact['parts'])['runtime facts']:,}; my human's: books "
-            f"{dict(fact['parts'])['books']:,}, reply reserve {fact['reserve']:,}, work room {fact['work']:,}; core ") in line
+            f"schemas {fact['schemas']:,}, runtime facts {dict(fact['parts'])['runtime facts']:,}; my human's: body map "
+            f"{dict(fact['parts'])['body map']:,}, reply reserve {fact['reserve']:,}, work room {fact['work']:,}; core ") in line
     assert f"story {fact['story']:,} (40 pages no part or account holds yet, {fact['unfolded']:,} tokens, most in " in line
     assert f"beside a Max room of {fact['allowance']:,}; Max held;" in line
     assert "; marks in view 0" in line and "drafts awaiting" not in line and "shown only by address" not in line
@@ -60,7 +68,7 @@ def test_a_roomy_window_holds_max_and_names_the_measured_parts(monkeypatch):
 def test_the_measure_reads_each_host_section_by_whose_part_and_adds_up(monkeypatch):
     """The split by whose part reads the host's sections by id (``memory_floor.max_room_fact``): knowledge, the source
     registry, scratchpad and held note heads are mine; runtime facts, skills (their lines and always-in-context bodies,
-    review round 1, Astra 2) and subagents what the request itself carries; the books my human's; core and the
+    review round 1, Astra 2) and subagents what the request itself carries; the body map my human's; core and the
     assignment alone. With the tool schemas and memory they are the start's
     whole need at density 1, and a calibrated density is named beside them: the needs apply it, the parts do not."""
     from ouroboros.section_floor import HostSection
@@ -98,8 +106,46 @@ def test_the_measure_reads_each_host_section_by_whose_part_and_adds_up(monkeypat
         memory_facts(dense, "max"))
 
 
-def test_memory_or_schemas_that_take_the_books_room_are_measured_without_advice(monkeypatch):
-    core = _core()
+def test_the_design_bible_is_charged_by_its_served_form_never_as_my_knowledge():
+    """The DESIGN slice riding the changing block's head (``design_bible``, C13) is my human's book: charged by the
+    form the request carries — its whole excerpt, its shorter address form when the start relocated it, nothing when
+    no book rides the head — never as my knowledge, and the split keeps the start's numbers exactly as they were."""
+    from ouroboros.section_floor import HostSection, rendered_texts
+
+    design = HostSection("design_bible", "## Design bible\n\n" + "d" * 2_400)
+    index = HostSection("knowledge_index", "k" * 1_200)
+
+    def core(head):
+        return dataclasses.replace(_core(), dynamic_head_text="\n\n".join(head), dynamic_head_sections=head)
+
+    def measure(c, addressed):
+        return mf.max_room_fact(None, rendered_texts(c, addressed), (), story=100, fixed=4_000, schemas=500,
+                                window=100_000, reserve=1_000, work=2_000, ratio=1.0, allowance=5_000,
+                                addressed=addressed)
+
+    tok, short = mf.view_tokens, "## Design bible\n\nDESIGN.md (navigation map) only."
+    whole = core((index, design))
+    full, relocated, absent = (measure(whole, {}), measure(whole, {"design_bible": short}),
+                               measure(core((index,)), {}))
+    parts = [dict(fact["parts"]) for fact in (full, relocated, absent)]
+    # The whole excerpt is its own part beside knowledge: the split moves its tokens, it never mints or drops them
+    assert parts[0]["design bible"] == tok(design) and parts[0]["knowledge"] == tok(whole.dynamic_head_text) - tok(design)
+    assert parts[0]["knowledge"] + parts[0]["design bible"] == tok(whole.dynamic_head_text)
+    # The served form is what is charged: a start that relocated the slice charges the address form's tokens
+    assert parts[1]["design bible"] == tok(short)
+    assert parts[1]["knowledge"] + parts[1]["design bible"] == tok(rendered_texts(whole, {"design_bible": short}).dynamic_head_text)
+    # No book riding the head: no part, no charge; knowledge keeps the head's whole price
+    assert "design bible" not in parts[2] and parts[2]["knowledge"] == tok("\n\n".join((index,)))
+    # The split moves nothing: the start's needs are the same numbers they were without it
+    assert full["zero_need"] == relocated["zero_need"] == absent["zero_need"]
+    assert full["need"] == full["zero_need"] + 100 == relocated["need"]
+    # And it is named as my human's, never mine: the measure's own whose-grouping carries it
+    line = mf.measure_text(full, parts=True)
+    assert "design bible" in line.split("my human's")[1].split(";")[0] and "design bible" not in line.split("my human's")[0].split("mine:")[-1]
+
+
+def test_memory_or_schemas_that_take_the_max_room_are_measured_without_advice(tmp_path, monkeypatch):
+    core = _core(root=tmp_path)
     held = _fact(_start(core, 2_000_000, monkeypatch))
     plan = _start(core, _crowded_window(held), monkeypatch)
     fact = _fact(plan)
@@ -108,10 +154,13 @@ def test_memory_or_schemas_that_take_the_books_room_are_measured_without_advice(
     gate = fact["telling_need"]  # the gate's need, printed beside the ordinary one (owner 21.11.2026)
     assert fact["zero_need"] <= fact["window"] < gate <= fact["need"] and 0 < fact["telling"] <= fact["story"] + fact["room"]
     shown = plan.low_projection.system_content_json
-    assert (f"Low, temporarily, for the window; my human's mode is Max. Whole books, my memory at the gate's level and the "
+    assert (f"Low, temporarily, for the window; my human's mode is Max. The body map, my memory at the gate's level and the "
             f"work's room need {gate:,}; the window holds {fact['window']:,}; short by {gate - fact['window']:,}. Only the "
             "window cuts my memory here; Low's own target does not bind. The host's measure of this start: window "
             f"{fact['window']:,}; the gate's need {gate:,}, short by ") in shown and "b" * 40_000 not in shown
+    # The lowered frame stands the Map at its parts and addresses before any of my memory goes below a telling.
+    assert "- A chapter: `docs/architecture/01-chapter.md`" in shown
+    assert any(row["section_id"] == "body_map" for row in plan.low_projection.memory_facts["host_sections_addressed"])
     assert f"; the ordinary need {fact['need']:,}; with no memory {fact['zero_need']:,}; mine: " in shown
     assert f"; mine: my memory at the gate's level {fact['telling']:,}; what the request itself carries: " in shown
     assert not any(words in shown for words in ("may bring the books back", "Folding memory", "Max with chapter maps"))
@@ -131,7 +180,7 @@ def test_memory_or_schemas_that_take_the_books_room_are_measured_without_advice(
 
 
 def test_a_max_start_the_window_took_to_nano_is_named_nano_in_its_facts(tmp_path, monkeypatch):
-    """Review round 1 (Astra 4): the owner's shape at 92K leaves even the maps frame no room, so its Max start runs in
+    """Review round 1 (Astra 4): the owner's shape at 92K leaves even the Low frame no room, so its Max start runs in
     Nano; its captured facts name Nano, temporarily, for the window, never the Low words, while a start the window took
     to Low keeps them."""
     from tests import _memory_scale_fixture as scale
@@ -169,14 +218,16 @@ def test_reprojected_restore_names_its_captured_build_not_an_unknown_original_st
     assert "Max room at the start" not in text
 
 
-def test_a_route_whose_window_cannot_hold_the_books_floor_is_a_disclosed_fact(monkeypatch):
-    plan = _start(_core(pages=1, page_chars=100, books=900_000), 200_000, monkeypatch)
+def test_a_route_whose_window_cannot_hold_the_max_floor_is_a_disclosed_fact(tmp_path, monkeypatch):
+    # A Body Map larger than this route's window beside my core: Max cannot be sent, the lowered frame (the Map at
+    # its parts) can, so the start runs in the named temporary Low and the shortfall is the route's fact.
+    plan = _start(_core(pages=1, page_chars=100, map_chars=900_000, root=tmp_path), 200_000, monkeypatch)
     fact = _fact(plan)
     assert plan.initial_mode == "low" and fact["cause"] == "route" and fact["floor_need"] > fact["window"]
-    assert fact["parts"][0][0] == "books"  # largest first
+    assert fact["parts"][0][0] == "body map"  # largest first
     assert fact["telling_need"] >= fact["zero_need"] >= fact["floor_need"]  # the gate's need is printed for every cause
     shown = plan.low_projection.system_content_json
-    assert ("Low, temporarily, for the window; my human's mode is Max. With no memory and no tool schemas, whole books beside "
+    assert ("Low, temporarily, for the window; my human's mode is Max. With no memory and no tool schemas, the body map beside "
             f"the rest of this start (my core, the host's sections and the assignment) and the work's room need "
             f"{fact['floor_need']:,}; the window holds 200,000; short by "
             f"{fact['floor_need'] - 200_000:,}, a disclosed fact of this route: folding my memory or dropping tool schemas "
@@ -204,7 +255,10 @@ def test_a_directly_required_book_at_the_max_boundary_never_lowers_the_start(mon
     assert held.max_projection.memory_facts["floor"] == plain.max_projection.memory_facts["floor"]
     blocks = [block["text"] for block in json.loads(held.max_projection.system_content_json)]
     assert any(text.startswith("## DEVELOPMENT.md\n") for text in blocks)
-    assert "Start room is smaller than requested: this task's directly required handbook takes" in blocks[-1]
+    book = math.ceil(held.core.required_book_tokens() * held.max_projection.calibration_ratio)
+    assert book > 0 and (f"Start room at planning was smaller than the {_fact(held)['work']:,} tokens requested: "
+                         f"this task's directly required handbook takes {book:,} tokens.") in blocks[-1]
+    assert "requested remain." not in blocks[-1]
 
 
 WIDE = [{"type": "function", "function": {"name": "read_file", "description": "Read a fixture.", "parameters": {
@@ -220,7 +274,7 @@ def _wide_start(window, monkeypatch, *, provider="test", effort="", tools=WIDE):
     snap = syn.snapshot(room_facts=syn.room("1"), conversations=[], story=syn.pages(1, 300))
     snap = dataclasses.replace(snap, spec=dataclasses.replace(snap.spec, work_room_levels=2))
     core = cf.ContextCore("Core", "BIBLE", "# Architecture\n\n" + "Full book. " * 2000, "", "Identity", "Facts",
-                          '"Assignment"', False, memory_view_json=mv.snapshot_json(snap))
+                          '"Assignment"', memory_view_json=mv.snapshot_json(snap))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     return cf.build_context_fit_plan(None, core, {"id": "wide01", "chat_id": 1}, preferred_mode="max", tool_schemas=tools,
         reasoning_effort=effort, route_resolver=lambda *_a, **_kw: (
@@ -296,13 +350,13 @@ def test_the_settled_fact_names_cause_cuts_and_gap(mode, floor_need, cause):
     # floor_need <= window < zero_need: tool schemas tipped this start, which is crowded, never the route's fact
     fact = {"window": 1_000, "allowance": 0, "floor_need": floor_need, "schemas": 200, "zero_need": 1_100,
             "need": 1_230, "story": 60, "room": 70, "unfolded": 20, "levels": 1, "room_id": "1", "reserve": 10,
-            "work": 125, "folds": 0, "parts": [["books", 600], ["core", 40]]}
+            "work": 125, "folds": 0, "parts": [["books", 600], ["core", 40]]}  # a measure recorded before 26.11.2026
     facts = {"floor": {"steps": {"F1": 2, "F6w": 5, "F6a": 1, "F2": 4}}}
     settled = mf.with_max_room(facts, fact, mode)["max_room"]
     assert settled["cause"] == cause and settled["short"] == 230 and "headroom" not in settled
     assert settled["cuts"] == (["F6w", "F2", "F6a"] if cause == "held" else [])  # the ladder's order, F6a last
     assert mf.with_max_room(facts, None, mode) == facts
-    # Memory took the books' room only when everything else fits: here the tool schemas tip it (zero_need > window).
+    # Memory took the Max room only when everything else fits: here the tool schemas tip it (zero_need > window).
     assert not mf.crowded_by_memory(settled) and not mf.crowded_by_memory(None)
     assert mf.crowded_by_memory({**settled, "zero_need": 1_000}) is (cause == "crowded")
     words = mf.lowered_line("low", "max", fact) + mf.measure_text(fact, parts=True)
@@ -312,13 +366,13 @@ def test_the_settled_fact_names_cause_cuts_and_gap(mode, floor_need, cause):
     assert not any(word in words for word in ("must", "should", "please", "failure", "may bring"))  # measures only
 
 
-def test_three_causes_name_what_took_the_whole_books(monkeypatch):
+def test_three_causes_name_what_took_the_max_room(tmp_path, monkeypatch):
     """Owner 21.11.2026 and the consilium of 22.11 (P7): a measure, not blame. ``memory`` when the request would fit
-    with no memory, ``request`` when the books fit without the tool schemas but not with them (F1 #7-#9), ``route``
-    when even that does not fit; each start records its own, and ``window`` stays for other narrowings."""
+    with no memory, ``request`` when the Body Map fits without the tool schemas but not with them (F1 #7-#9),
+    ``route`` when even that does not fit; each start records its own, and ``window`` stays for other narrowings."""
     core = _core()
     memory = _start(core, _crowded_window(_fact(_start(core, 2_000_000, monkeypatch))), monkeypatch)
-    route = _start(_core(pages=1, page_chars=100, books=900_000), 200_000, monkeypatch)
+    route = _start(_core(pages=1, page_chars=100, map_chars=900_000, root=tmp_path), 200_000, monkeypatch)
     roomy = _fact(_wide_start(2_000_000, monkeypatch))  # two eighths of work room: the request band's middle
     request = _wide_start((4 * (roomy["floor_need"] - roomy["work"]) + 2 * roomy["schemas"]) // 3, monkeypatch)
     from ouroboros.context_view_facts import mode_words
@@ -327,7 +381,7 @@ def test_three_causes_name_what_took_the_whole_books(monkeypatch):
         assert plan.start == ("low", cause) and mf.start_cause(plan.low_projection.memory_facts) == cause
         assert mf.lowered_cause(fact) == cause and fact["telling_need"] > fact["window"]
         # Review round 1 (Astra 5, Carbon 2): the facts row's shortfall names its basis, and only beside its own cause:
-        # a cold restore's capture that lost the books for another cause than the recorded one names none.
+        # a cold restore's capture that lost its Max for another cause than the recorded one names none.
         basis = {"memory": "", "request": " with no memory", "route": " with no memory and no tool schemas"}[cause]
         said = f"low, temporarily, for the window (my human's mode: max); cause {cause}"
         assert mode_words(plan, "low") == f"{said}; short {mf.lowered_need(fact)[1] - fact['window']:,}{basis}"
@@ -335,7 +389,7 @@ def test_three_causes_name_what_took_the_whole_books(monkeypatch):
         assert mode_words(dataclasses.replace(plan, start=("low", other)), "low") == said.replace(cause, other)
     fact = _fact(request)
     assert fact["floor_need"] <= fact["window"] < fact["zero_need"]
-    assert (f"With no memory, whole books, what the request itself carries and the work's room need {fact['zero_need']:,}; "
+    assert (f"With no memory, the body map, what the request itself carries and the work's room need {fact['zero_need']:,}; "
             f"the window holds {fact['window']:,}; short by {fact['zero_need'] - fact['window']:,}.") in (
         request.low_projection.system_content_json)
     assert cf.carried_start(["low", "request"]) == ("low", "request") and cf.carried_start(["max", "unmeasured"]) == (
@@ -441,3 +495,109 @@ def test_an_unknown_window_whose_read_failed_is_read_anew_not_from_its_record(mo
         route = resolver if ask == "direct" else cf.RouteQuestion(task, resolver)
         plan = cf.build_context_fit_plan(None, _core(), task, preferred_mode="max", route_resolver=route)
         assert plan.start == ("max", "unmeasured") and asked == [False, again], (status, read)
+
+
+_VERDICTS = re.compile(r"\b(too|should|must|consider|warning|critical|huge|tiny|enough|healthy|bad|good|over budget|"
+                       r"needs folding|fold more)\b", re.IGNORECASE)
+
+
+def test_the_gate_s_shortest_telling_by_kind_sums_to_its_figure_and_rides_the_facts_row_alone(monkeypatch):
+    """What keeps Max out, by kind: the gate's telling split over the drawn parts sums to the figure the gate
+    priced; the facts row (the changing tail) names it, the floor note in the room block stays as it was, and the
+    start's Max room fact keeps its fields (no new field rides the event)."""
+    from ouroboros.context_view_facts import telling_parts
+
+    core = _core()
+    held = _fact(_start(core, 2_000_000, monkeypatch))
+    plan = _start(core, _crowded_window(held), monkeypatch)
+    fact = _fact(plan)
+    parts = telling_parts(mv.snapshot_from_json(core.memory_view_json), fact["telling"])
+    assert sum(tokens for _kind, tokens in parts) == fact["telling"] and all(tokens > 0 for _kind, tokens in parts)
+    assert {"pages whole", "the floor note"} <= {kind for kind, _tokens in parts}  # named as drawn, no assumed reason
+    assert "telling_parts" not in fact and "telling_parts" not in held
+    kinds = ", ".join(f"{kind} {tokens:,}" for kind, tokens in parts)
+    line = memory_facts(plan, "low")
+    assert f"; mine: my memory at the gate's level {fact['telling']:,} ({kinds}); what the request " in line
+    assert f"; mine: my memory at the gate's level {held['story'] + held['room']:,}; what" in memory_facts(
+        _start(core, 2_000_000, monkeypatch), "max")  # a held Max priced no telling: nothing itemized
+    shown = plan.low_projection.system_content_json
+    assert f"my memory at the gate's level {fact['telling']:,}; what the request" in shown and kinds not in shown
+    assert not _VERDICTS.search(line.split(" | ")[0])
+    inactive = dataclasses.replace(mv.snapshot_from_json(core.memory_view_json), store_status={"state": "importing"})
+    assert telling_parts(inactive, fact["telling"]) == []  # an inactive memory prints no composition
+
+
+def test_the_telling_by_kind_names_each_drawn_part_once_as_the_renderer_drew_it():
+    """Against the renderer's own composition: every part of both blocks lands in exactly one kind (each block's kinds
+    sum to its characters, nothing clamped), my human's immune and governing words in this room are named as theirs,
+    a wordless reaction is no one's words, and a work's line and a task's gist line are each counted once."""
+    from ouroboros.memory_form_facts import memory_composition
+    from ouroboros.context_view_facts import kind_chars
+
+    room = syn.work_room()
+    room["lane1"] = [*room["lane1"], {**syn.spoken(90, "human", 0), "kind": "place_fact", "owner_side": False},
+                     {**syn.spoken(91, "human", 300), "owner_side": False}]  # a row whose speaker is not recorded as mine
+    snap = syn.snapshot(room_facts=room, story=syn.told_story(), mark_count=2,
+                        conversations=[syn.conversation(i, words=3, owner=i == 1) for i in range(2)])
+    level = mf.telling_level(snap)
+    blocks = memory_composition(snap, level)["blocks"]
+    story, room_kinds = kind_chars(snap)
+    assert sum(story.values()) == blocks["story"]["json_chars"] == mv.story_chars(snap, level)
+    assert sum(room_kinds.values()) == blocks["room"]["json_chars"]
+
+    def drawn(kind, test=lambda _row: True):
+        return sum(row["json_chars"] for row in blocks["room"]["parts"] if row["kind"] == kind and test(row))
+    owner = drawn("room_row", lambda row: any(src.get("owner_side") for src in row["sources"]))
+    immune = [row for row in syn.work_room()["lane1"] if row.get("immune")]
+    assert immune and owner >= len(immune[0]["line"])  # an immune row of my human is drawn whole and named as theirs
+    assert room_kinds["my human's words in this room"] >= owner  # plus the blank line each joins with, never another kind
+    assert room_kinds["reactions in this room"] >= drawn("room_row", lambda row: all(
+        src.get("kind") == "place_fact" for src in row["sources"])) > 0
+    assert room_kinds.get("finished works standing as lines", 0) >= drawn("work")
+    assert room_kinds.get("task gist lines", 0) >= drawn("task_gist")  # counted once: the kinds sum to the block
+    assert not any("other rows" in kind for kind in room_kinds) and room_kinds["my replies"] > 0
+    assert room_kinds["words here not recorded as mine or my human's"] > 0 and not any("people" in kind for kind in room_kinds)
+
+
+def test_the_composition_rides_the_facts_row_drawn_once_per_core_and_never_the_prefix(monkeypatch):
+    """The composition is part of the integrating focus's memory facts, a host row of the changing tail: drawn once
+    per captured core, the projection's system content byte-identical; a failed draw drops the composition alone."""
+    import ouroboros.context_view_facts as facts
+
+    core = _core()
+    plan = _start(core, _crowded_window(_fact(_start(core, 2_000_000, monkeypatch))), monkeypatch)
+    before = plan.low_projection.system_content_json
+    built = []
+    real = facts.kind_chars
+    monkeypatch.setattr(facts, "kind_chars", lambda *a, **k: (built.append(1), real(*a, **k))[1])
+    line = memory_facts(plan, "low")
+    assert "my memory at the gate's level " in line and "pages whole " in line and " | " not in line
+    assert memory_facts(plan, "low") == line and built == [1]  # once per core
+    assert plan.low_projection.system_content_json == before and "pages whole " not in before
+    failed = []
+    monkeypatch.setattr(facts, "kind_chars", lambda *a, **k: (failed.append(1), (_ for _ in ()).throw(KeyError("draw"))))
+    other = _start(_core(), _crowded_window(_fact(_start(core, 2_000_000, monkeypatch))), monkeypatch)
+    bare = memory_facts(other, "low")  # another core keeps nothing of the first; its failed draw drops only the kinds
+    assert bare.startswith("Max room in this captured build: ") and "pages whole " not in bare
+    assert memory_facts(other, "low") == bare and failed == [1]  # the failure is remembered for its core
+
+
+def test_two_windows_over_one_core_draw_its_telling_once_and_each_splits_its_own_figure(monkeypatch):
+    """The view's own characters by kind are kept on the captured core: two starts and a real rebind over one core draw
+    the telling level once (``view_compositions``), while each line splits its own projection's telling figure."""
+    from ouroboros.context_timing import measured_sections, section_spans
+
+    core = _core()
+    held = _fact(_start(core, 2_000_000, monkeypatch))
+    wide, narrow = _crowded_window(held), _crowded_window(held) - 3_000
+    with measured_sections():
+        plans = [_start(core, window, monkeypatch) for window in (wide, narrow)]
+        plans.append(plans[0].reproject_for_route(window_tokens=narrow - 1_000, known_window=True, ratio=1.0,
+                                                  output_reserve=plans[0].output_reserve_tokens, tool_schemas=None))
+        lines = [memory_facts(plan, plan.initial_mode) for plan in plans]
+        work = section_spans()["work"]
+    assert work.get("view_compositions") == 1 and not work.get("view_compositions_again")
+    for line, plan in zip(lines, plans):
+        telling = _fact(plan)["telling"]
+        kinds = line.split(f"my memory at the gate's level {telling:,} (")[1].split(")")[0]
+        assert sum(int(n.replace(",", "")) for n in re.findall(r" (\d[\d,]*)(?=, [a-z]|$)", kinds)) == telling

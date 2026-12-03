@@ -56,6 +56,28 @@ def _install_fake_response(monkeypatch, data: dict[str, Any]) -> dict[str, int]:
 
 
 class TestSupportedParametersFilter:
+    @pytest.mark.parametrize("skip_fetch", [False, True])
+    def test_only_public_api_namespace_can_use_public_parameter_evidence(self, monkeypatch, skip_fetch):
+        from ouroboros import llm_openai_compatible as compatible
+        from ouroboros.llm import LLMClient
+        from ouroboros.llm_routing import openrouter_transport
+
+        client = LLMClient(api_key="fixture")
+        model = "vendor/same-model"
+        seen, drops = [], []
+        monkeypatch.setattr(client, "_get_supported_parameters", lambda model: seen.append(model) or {"tools"})
+        monkeypatch.setattr(compatible, "note_provider_metadata_drop_fields", drops.append)
+        monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", True)
+        LLMClient._SUPPORTED_PARAMS_CACHE[model] = {"tools"}
+
+        for url in ("https://gateway.invalid/v1", "https://openrouter.ai/other/v1", "https://openrouter.ai/api/v1/"):
+            target = {"provider": "openrouter", "resolved_model": model, **openrouter_transport(url)}
+            payload = client._build_remote_kwargs(target, [{"role": "user", "content": "test"}], "high",
+                                                  512, "auto", 0.5, [], skip_capability_fetch=skip_fetch)
+            assert payload["temperature"] == 0.5  # projection first; physical admission handles recorded drops
+        assert drops == [["temperature"]]
+        assert seen == ([] if skip_fetch else [model])
+
     @pytest.mark.parametrize("model", ["anthropic/claude-fable-5.1", "vendor/future-model"])
     @pytest.mark.parametrize("no_proxy", [False, True])
     @pytest.mark.parametrize("known_metadata", [False, True])
@@ -447,7 +469,13 @@ class TestSupportedParametersFilter:
                 captured["client"] = kwargs
                 self.chat = types.SimpleNamespace(completions=_Completions())
 
-        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_OpenAI))
+        def _http_client(**kwargs):
+            captured["http_options"] = kwargs
+            return object()
+
+        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(
+            OpenAI=_OpenAI, DefaultHttpxClient=_http_client,
+        ))
 
         openrouter_web_search_server_tool(
             api_key="key",
@@ -464,6 +492,7 @@ class TestSupportedParametersFilter:
 
         assert captured["client"]["default_headers"] == OPENROUTER_APP_HEADERS
         assert captured["client"]["max_retries"] == 0
+        assert captured["http_options"]["follow_redirects"] is False
 
     def test_historical_model_global_rows_never_mutate_dispatch(self, monkeypatch, tmp_path):
         from ouroboros.llm import LLMClient

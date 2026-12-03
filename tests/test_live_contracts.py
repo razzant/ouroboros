@@ -122,10 +122,21 @@ def _plugin_catalog(skill):
     return module.CATALOG
 
 
+def test_openai_states_its_measured_accepted_input_reserve_and_raise():
+    """27.11.2026: the window is a whole spoken call's size; the larger accepted input, the working reserve and the
+    route's ability to raise its record on a larger accepted input are their own facts."""
+    facts = _plugin_catalog("openai_realtime").model("gpt-realtime-2.1").facts
+    assert facts.accepted_input_tokens == 493_554
+    assert facts.working_reserve_tokens == 10_000 and facts.acceptance_can_raise is True and facts.basis == "provider"
+    # Calls settings show the source: the vendor's figure, the measuring account, and the clock the latency used.
+    assert "vendor documents a 128,000" in facts.source and "measuring account" in facts.source
+    assert "end of the probe's sent audio" in facts.source and "typically 1-3 s" in facts.source
+
+
 @pytest.mark.parametrize("skill,window,credential", [
     ("gemini_live", 92_000, "GEMINI_API_KEY"),
     ("grok_realtime", 80_000, "XAI_API_KEY"),
-    ("openai_realtime", 133_554, "OPENAI_API_KEY"),  # the measured acceptance of 20.10, not the documented 128,000
+    ("openai_realtime", 290_666, "OPENAI_API_KEY"),  # a whole spoken call measured 27.11, not the documented 128,000
 ])
 def test_built_in_engines_declare_labelled_dated_windows(skill, window, credential):
     catalog = _plugin_catalog(skill)
@@ -144,8 +155,9 @@ def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
                                                 VALID_EXTENSION_PERMISSIONS, negotiate_plugin_api, plugin_api_surface_fingerprint)
 
     # 2.3 united the memory reader and voice; 2.4 added settings state and a companion refresh beside them; 2.5 added
-    # no method (the minimum a connector's target groups, ``touches``, declare); 2.6 adds the running call's Stop.
-    assert PLUGIN_API_VERSION == "2.6"
+    # no method (the minimum a connector's target groups, ``touches``, declare); 2.6 added the running call's Stop; 2.7
+    # adds no method (the minimum a connector that stops following work for finals declares, owner 21.11 1A).
+    assert PLUGIN_API_VERSION == "2.7"
     assert PLUGIN_API_SURFACE_FINGERPRINTS == {
         "2.0": "03fabdf4334e6b2bde217b4cb83a80faaebc773ddce870546dd2108b75de17ca",
         "2.1": "7e288212fd5bcaaa5de961bde9180ca8669e45c00bbfa8d59ffbccccf9442cdb",
@@ -153,8 +165,11 @@ def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
         "2.3": "bd1062f96b99607b4651ba319e74f9620a5bae08ad1aa0d5dcb106d8ad542d12",
         "2.4": "c472950639f4467a21f4407d9416871e8f744f27392f1a8d5f711ade39579d7c",
         "2.5": "b1539cbdb03a6b4d05111f645c94f9de32c3113b36be68d21fd6cc8d809a5a52",
-        "2.6": plugin_api_surface_fingerprint(),
+        "2.6": "0f47e50817ed993991d5cf163af8bbc4de737d454fdb8f09eb962ed6bf2cf8fa",
+        "2.7": plugin_api_surface_fingerprint(),
     }
+    monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.6")  # the same surface under 2.6's name: no method was added
+    assert plugin_api_surface_fingerprint() == PLUGIN_API_SURFACE_FINGERPRINTS["2.6"]
     # 2.6's one new method is the whole difference from 2.5: without it, under 2.5's name, the live surface is 2.5's.
     monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.5")
     monkeypatch.setattr(papi, "ALWAYS_AVAILABLE_CAPABILITIES", papi.ALWAYS_AVAILABLE_CAPABILITIES - {"get_stop_state"})
@@ -164,11 +179,11 @@ def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):
     assert {"realtime_provider", "live_conversation", "call_peer"} <= VALID_EXTENSION_PERMISSIONS
 
     from types import SimpleNamespace
-    for minimum in ("2.0", "2.1", "2.2", "2.3", "2.4", "2.5", "2.6"):
+    for minimum in ("2.0", "2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7"):
         for capabilities in (["read_memory"], ["register_realtime_provider", "register_live_conversation"],
                              ["get_stop_state"]):
             result = negotiate_plugin_api(SimpleNamespace(plugin_api={"version": minimum, "capabilities": capabilities}))
-            assert result.ok and result.generation == "2.6", result
+            assert result.ok and result.generation == "2.7", result
 
 
 def test_new_fit_ports_keep_old_host_defaults():

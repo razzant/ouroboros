@@ -6,7 +6,9 @@ The inline payload then carries bounded ``*_preview`` heads of the bulk fields w
 the file carries the full bytes. D7's acknowledgement records which authorized reader
 received every character of which content: it binds the reader, the content sha256 and
 delivered coverage of every character to EOF. ``tools.delegate`` re-exports this
-delivery surface.
+delivery surface. A successful terminal's earlier assistant output, read once through
+the engine's opt-in beside the unchanged final answer, resolves here too
+(``resolve_terminal_primary``).
 """
 
 from __future__ import annotations
@@ -771,12 +773,14 @@ def _preview_payload(full: Dict[str, Any], text: str, artifact: Optional[Dict[st
               "it via start_char. A review or research result is NOT consumed, and must not "
               "be reported as its verdict, until the whole artifact has been read.")
              if full_ok else
-             "PARTIAL and INCOMPLETE AT THE SOURCE: the engine reported its primary output "
-             "as a bounded preview and the full artifact could not be matched to the size "
-             "or the preview the run itself reported (see primary_output_full; the engine "
-             "publishes no content hash for it, so that match is the whole of the check). "
-             "Treat this result as incomplete evidence, not as "
-             "the verdict; it can never be acknowledged as fully read.")
+             (str(full_note.get("note") or "") if isinstance(full_note, dict)
+              and full_note.get("status") == "content_withheld" else
+              "PARTIAL and INCOMPLETE AT THE SOURCE: the engine reported its primary output "
+              "as a bounded preview and the full artifact could not be matched to the size "
+              "or the preview the run itself reported (see primary_output_full; the engine "
+              "publishes no content hash for it, so that match is the whole of the check). "
+              "Treat this result as incomplete evidence, not as "
+              "the verdict; it can never be acknowledged as fully read."))
             if artifact else
             "PARTIAL and UNRECOVERABLE INLINE: the full payload could not be retained. "
             "Treat this result as incomplete evidence, not as the verdict."
@@ -809,10 +813,170 @@ def _preview_payload(full: Dict[str, Any], text: str, artifact: Optional[Dict[st
 # preview over a bounded prefix window with a 1 KiB overlap, so a secret spanning the
 # preview boundary may redact differently in the full serve than in the preview tail.
 _PREVIEW_PREFIX_SLACK = 2_048
+_EARLIER_PATH = "final/earlier-assistant-output.md"
+_EARLIER_FIELDS = ("earlierAssistantOutput", "earlierAssistantOutputUnavailable")  # the engine's own wire fields
+_EARLIER_READ = "earlierAssistantOutputRead"  # this host's disclosure of its own read that failed
 
 
-def _resolve_full_primary_output(gateway: Any, run_id: str,
-                                 primary: Any) -> Tuple[Any, bool, Optional[Dict[str, Any]]]:
+def _terminal_answer_stamp(detail: dict) -> Optional[tuple]:
+    from ouroboros.delegate_custody_usage import run_names, summary_of
+
+    summary = summary_of(detail)
+    if summary.get("state") != "succeeded" or summary.get("contentWithheld"):
+        return None
+    attempts = detail.get("attemptExecution")
+    if attempts is not None and (not isinstance(attempts, list) or any(not isinstance(row, dict) for row in attempts)):
+        return None
+    ids = tuple(row.get("attemptId") for row in attempts or [])
+    finished, seq = summary.get("finishedAt"), detail.get("lastSeq")
+    if (any(i is not None and not isinstance(i, str) for i in ids)
+            or (seq is not None and (type(seq) is not int or seq < 0))
+            or (finished is not None and not isinstance(finished, str))):
+        return None
+    if not (seq or any(i and i.strip() for i in ids) or (finished or "").strip()):
+        return None
+    return run_names(detail), finished, seq, ids
+
+
+def _without_earlier_output(primary: dict) -> dict:
+    return {key: value for key, value in primary.items() if key not in (*_EARLIER_FIELDS, _EARLIER_READ)}
+
+
+def earlier_read_retry(primary: Any) -> str:
+    """The retry class of this host's own failed read of the earlier assistant output: ``transient`` while a later
+    read may still deliver it (or the engine's own answer about it), ``changed_input`` when none can; "" otherwise."""
+    note = primary.get(_EARLIER_READ) if isinstance(primary, dict) else None
+    return str(note.get("retry") or "") if isinstance(note, dict) else ""
+
+
+def resolve_terminal_primary(gateway: Any, run_id: str, detail: dict, *, timeout_sec: Optional[float] = None) -> tuple:
+    """The terminal's final answer (B) resolved by its own check, with the earlier assistant output (A) read once beside
+    it: ``(primary_output, full_ok, disclosure)`` of ``_resolve_full_primary_output`` for B, A's fields added.
+
+    A is attested only by the opt-in read of THIS terminal (``_earlier_addon``); a bare observation's own earlier fields
+    are never trusted and never sent on. B keeps the size-or-preview-prefix check of an engine that announces no opt-in
+    (or none yet known); an engine that announces it states the contract of both files, so its B is read with strict
+    UTF-8 and its preview as a prefix (``check="prefix"``). ``timeout_sec`` bounds the catalog and the opt-in read like
+    the caller's own observation."""
+    observed = detail.get("primaryOutput")
+    if not isinstance(observed, dict):
+        return _resolve_full_primary_output(gateway, run_id, observed)
+    observed = _without_earlier_output(observed)
+    addon, announced = _earlier_addon(gateway, run_id, detail, observed, timeout_sec=timeout_sec)
+    primary, ok, disclosure = _resolve_full_primary_output(gateway, run_id, observed,
+                                                           check="prefix" if announced else "size_or_prefix")
+    return ({**primary, **addon} if addon else primary), ok, disclosure
+
+
+def refresh_terminal_primary(gateway: Any, run_id: str, detail: dict, retained: Any, *,
+                             timeout_sec: Optional[float] = None, disclosure: Optional[dict] = None) -> tuple:
+    """A retained resolution retried for what it still owes, and only that: B while it is a preview, and A while a read
+    of ours failed for now (``earlier_read_retry``: a refusal, a timeout, or no transport at all), bound again to the
+    original observation ``detail``. B keeps the check its first read negotiated: an engine that announced the opt-in
+    (named in the kept ``disclosure`` even where it reported no earlier turn, or proven by an engine field kept)
+    states its final's contract. A read of A that fails for now again keeps what was kept, so a retry that brings
+    nothing changes no byte."""
+    if not isinstance(retained, dict):
+        return _resolve_full_primary_output(gateway, run_id, retained)
+    kept = {key: retained[key] for key in (*_EARLIER_FIELDS, _EARLIER_READ) if key in retained}
+    announced = any(key in retained for key in _EARLIER_FIELDS) or (disclosure or {}).get("check") == "prefix"
+    observed = detail.get("primaryOutput")
+    if earlier_read_retry(retained) == "transient" and isinstance(observed, dict):
+        fresh, read = _earlier_addon(gateway, run_id, detail, _without_earlier_output(observed),
+                                     timeout_sec=timeout_sec)
+        announced = announced or read
+        if earlier_read_retry(fresh) != "transient":  # settled: A's text, a lasting gap, or no A on this engine
+            kept = fresh
+    primary, ok, disclosure = _resolve_full_primary_output(gateway, run_id, _without_earlier_output(retained),
+                                                           check="prefix" if announced else "size_or_prefix")
+    return ({**primary, **kept} if kept else primary), ok, disclosure
+
+
+def earlier_output_read(gateway: Any, run_id: str, detail: dict, *, timeout_sec: Optional[float] = None) -> dict:
+    """Only A's fields, read through the opt-in for the observation ``detail`` (a reader that already holds B whole)."""
+    observed = detail.get("primaryOutput")
+    if not isinstance(observed, dict):
+        return {}
+    return _earlier_addon(gateway, run_id, detail, _without_earlier_output(observed), timeout_sec=timeout_sec)[0]
+
+
+def _earlier_read_failure(stage: str, exc: Exception) -> Dict[str, Any]:
+    from ouroboros.delegate_capture_attempt import failure_retry
+
+    return {"stage": stage, "retry": failure_retry(exc),
+            "reason": truncate_review_artifact(f"{getattr(exc, 'code', type(exc).__name__)}: {exc}", 300)}
+
+
+def _earlier_addon(gateway: Any, run_id: str, detail: dict, observed: dict, *,
+                   timeout_sec: Optional[float] = None) -> Tuple[Dict[str, Any], bool]:
+    """``(A's fields, whether this engine announces the opt-in)`` for a successful terminal with an answer; ``({},
+    False)`` where no earlier answer applies to the observation or the transport has no opt-in.
+
+    The catalog decides support (``earlier_output_supported``): an engine that does not announce the parameter has no
+    A. Support no read could establish (no transport yet, a catalog that cannot be read) is unknown: only the failed
+    read is disclosed, owed to a later read where it may heal, never a gap. The opt-in answer must carry this
+    observation's stamp and the same B, else ``terminal_identity_mismatch``."""
+    from inspect import getattr_static
+
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.gateways.claudexor_observation import earlier_output_supported
+
+    stamp = _terminal_answer_stamp(detail)
+    if (stamp is None or run_id not in stamp[0] or not isinstance(observed.get("text"), str)
+            or not observed["text"].strip()):
+        return {}, False
+    if gateway is None:
+        return {_EARLIER_READ: {"stage": "transport", "retry": "transient", "reason": "no_transport"}}, False
+    if (getattr_static(gateway, "get_run_with_earlier_output", None) is None
+            or getattr_static(gateway, "operations", None) is None):
+        return {}, False  # a transport without the opt-in, such as a linked Ouroboros
+    try:
+        if not earlier_output_supported(gateway.operations(timeout_sec=timeout_sec)):
+            return {}, False
+    except ClaudexorUnavailable as exc:
+        return {_EARLIER_READ: _earlier_read_failure("catalog", exc)}, False
+    try:
+        extra = gateway.get_run_with_earlier_output(run_id, timeout_sec=timeout_sec)
+    except ClaudexorUnavailable as exc:
+        return {_EARLIER_FIELDS[1]: "terminal_read_unavailable",
+                _EARLIER_READ: _earlier_read_failure("detail", exc)}, True
+    updated = extra.get("primaryOutput") if isinstance(extra, dict) else None
+    if (not isinstance(updated, dict) or _terminal_answer_stamp(extra) != stamp
+            or observed != {key: value for key, value in updated.items() if key not in _EARLIER_FIELDS}):
+        return {_EARLIER_FIELDS[1]: "terminal_identity_mismatch"}, True
+    return _earlier_output_fields(gateway, run_id, updated, timeout_sec=timeout_sec), True
+
+
+def _earlier_output_fields(gateway: Any, run_id: str, primary: dict, *, timeout_sec: Optional[float] = None) -> dict:
+    """The opt-in answer's A, checked against the engine's own report of it: ``bytes`` is the file's whole size and
+    the engine masks neither the inline text nor the served artifact (claudexor control-api ``primary-output.ts``,
+    ``artifact-read.ts``), so an untruncated text matches it byte for byte and a preview's artifact is read exactly
+    (``check="exact"``). The engine's own reason for a missing A is kept in its words."""
+    field, unavailable = _EARLIER_FIELDS
+    if not any(key in primary for key in _EARLIER_FIELDS):
+        return {}  # this answer has no earlier turn
+    earlier, reason = primary.get(field), primary.get(unavailable)
+    if field not in primary:
+        return {unavailable: reason.strip() if isinstance(reason, str) and reason.strip() else "malformed_earlier_output"}
+    if (unavailable in primary or not isinstance(earlier, dict) or earlier.get("path") != _EARLIER_PATH
+            or not isinstance(earlier.get("text"), str) or not earlier["text"].strip()
+            or type(earlier.get("truncated")) is not bool
+            or type(earlier.get("bytes")) is not int or earlier["bytes"] <= 0):
+        return {unavailable: "malformed_earlier_output"}
+    if not earlier["truncated"]:
+        try:
+            exact = len(earlier["text"].encode("utf-8")) == earlier["bytes"]
+        except UnicodeEncodeError:
+            exact = False
+        if not exact:
+            return {unavailable: "malformed_earlier_output"}
+    earlier = {key: earlier[key] for key in ("path", "text", "bytes", "truncated")}
+    complete, ok, disclosure = _resolve_full_primary_output(gateway, run_id, earlier, check="exact", timeout_sec=timeout_sec)
+    return {field: complete} if ok else {unavailable: "artifact_unavailable", _EARLIER_READ: {"stage": "artifact", **disclosure}}
+
+
+def _resolve_full_primary_output(gateway: Any, run_id: str, primary: Any, *, check: str = "size_or_prefix",
+                                 timeout_sec: Optional[float] = None) -> Tuple[Any, bool, Optional[Dict[str, Any]]]:
     """Resolve the engine's bounded primary-output preview to the verified FULL text.
 
     ``primaryOutput.text`` on the run detail is a 256 KiB PREVIEW (control-api
@@ -829,6 +993,19 @@ def _resolve_full_primary_output(gateway: Any, run_id: str,
     redaction overlap can differ). Anything less keeps the preview, marked incomplete,
     with a typed disclosure — never a partial result wearing a full one's name.
 
+    ``check`` names the contract the report is read under. ``size_or_prefix`` is the
+    one above, for an engine that announces no earlier-output opt-in (or none known yet).
+    An engine that announces it describes both files of the pair (claudexor control-api
+    ``primary-output.ts``, ``artifact-read.ts``: ``bytes`` is the whole file's size and
+    nothing is masked), so ``prefix`` (its final) decodes strict UTF-8, begins with the
+    preview (the slack only at a long preview's boundary) and must be longer than it: a
+    served repeat of the truncated preview is no whole file, a length that masking changed
+    still passes. ``exact`` (the earlier output, whose preview is only 16 KiB, so a prefix
+    alone would be a guess) needs strict UTF-8, ``bytes`` exactly and the whole preview.
+    A stricter check is named in the disclosure (``check``), which the output keeps, so a
+    later retry of the same file reads it under the same contract. ``timeout_sec``, when
+    given, bounds the artifact read like its caller's own; otherwise the client default.
+
     Returns ``(primary_output, full_ok, disclosure)``; ``disclosure`` is None when the
     engine never reported a truncation.
     """
@@ -838,13 +1015,14 @@ def _resolve_full_primary_output(gateway: Any, run_id: str,
     reported_bytes = primary.get("bytes")
     preview_text = primary.get("text") if isinstance(primary.get("text"), str) else ""
     disclosure: Dict[str, Any] = {"requested": True, "fetched": False, "verified": "",
-                                  "path": path, "reported_bytes": reported_bytes}
+                                  "path": path, "reported_bytes": reported_bytes,
+                                  **({"check": check} if check != "size_or_prefix" else {})}
     if not path or gateway is None:
         disclosure["reason"] = "no_artifact_path" if not path else "no_transport"
         disclosure["retry"] = "changed_input" if not path else "transient"
         return primary, False, disclosure
     try:
-        raw = gateway.get_run_artifact(run_id, path)
+        raw = gateway.get_run_artifact(run_id, path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {}))
     except Exception as exc:
         from ouroboros.delegate_capture_attempt import failure_retry
 
@@ -854,17 +1032,23 @@ def _resolve_full_primary_output(gateway: Any, run_id: str,
         return primary, False, disclosure
     disclosure["fetched"] = True
     disclosure["fetched_bytes"] = len(raw)
-    full_text = raw.decode("utf-8", errors="replace")
-    if isinstance(reported_bytes, int) and not isinstance(reported_bytes, bool) \
-            and len(raw) == reported_bytes:
-        disclosure["verified"] = "size"
+    try:
+        full_text = raw.decode("utf-8", errors="replace" if check == "size_or_prefix" else "strict")
+    except UnicodeDecodeError:
+        return primary, False, {**disclosure, "reason": "invalid_utf8", "retry": "changed_input"}
+    prefix = preview_text[:max(0, len(preview_text) - _PREVIEW_PREFIX_SLACK)]
+    sized = isinstance(reported_bytes, int) and not isinstance(reported_bytes, bool) and len(raw) == reported_bytes
+    if check == "exact":
+        whole = sized and bool(preview_text) and full_text.startswith(preview_text)
+    elif check == "prefix":
+        whole = bool(preview_text) and full_text.startswith(prefix or preview_text) and len(full_text) > len(preview_text)
     else:
-        prefix = preview_text[:max(0, len(preview_text) - _PREVIEW_PREFIX_SLACK)]
-        if prefix and full_text.startswith(prefix) and len(full_text) >= len(preview_text):
-            disclosure["verified"] = "preview_prefix"
-        else:
-            disclosure["reason"] = "verification_failed_size_and_prefix"
-            return primary, False, disclosure
+        whole = sized or (bool(prefix) and full_text.startswith(prefix) and len(full_text) >= len(preview_text))
+    if not whole:
+        if check == "size_or_prefix":
+            return primary, False, {**disclosure, "reason": "verification_failed_size_and_prefix"}
+        return primary, False, {**disclosure, "reason": "verification_failed_size_or_prefix", "retry": "changed_input"}
+    disclosure["verified"] = "size" if sized else "preview_prefix"
     resolved = {**primary, "text": full_text, "truncated": False,
                 "full_fetched": True, "verified_by": disclosure["verified"]}
     return resolved, True, disclosure

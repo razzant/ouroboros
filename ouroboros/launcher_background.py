@@ -38,6 +38,7 @@ import re
 import signal
 import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -432,6 +433,7 @@ class Background:
         self._sealed = False  # the terminal exit made its last Quit decision: no exit is admitted after it
         self._admitted = False  # an exit reached the close body, which decides Quit (``ended_before_main``)
         self._closer_lock = threading.Lock()
+        self._setup_notice = None  # exact two-404 window and its readiness-bound close request
         self._terminal = threading.Lock()  # orders the ordinary exit against an accepted Panic; held for no I/O
         self.read_port = read_port
         self.panic_child = panic_child  # snapshot of this launcher's Popen and optional Job, not a PID scan
@@ -507,6 +509,41 @@ class Background:
             window.events.before_show += self._attach_app
         return window
 
+    def register_setup_notice(self, create):
+        """Bind the two-404 notice to Quit before native startup can show it.
+
+        On the launcher thread create only registers the Python window. Quit's close body
+        may finish before the native window is shown; do not use destroy's finite wait to
+        carry that request. Neither path calls native code while holding the lock.
+        """
+        with self._closer_lock:
+            if self.shutdown.is_set():
+                return None
+            notice = create()
+            requested_windows, dispatched = None, False
+
+            def close_when_ready(*, live_windows=None):
+                nonlocal requested_windows, dispatched
+                if live_windows is None:
+                    # pywebview 5.4 starts the shown handler's thread just before setting the bit.
+                    notice.events.shown.wait()
+                with self._closer_lock:
+                    if dispatched:
+                        return
+                    if live_windows is not None:
+                        requested_windows = live_windows
+                    if requested_windows is None or not notice.events.shown.is_set():
+                        return
+                    dispatched = True
+                    still_registered = notice in requested_windows
+                    requested_windows = None
+                if still_registered:
+                    notice.destroy()
+
+            notice.events.shown += close_when_ready
+            self._setup_notice = notice, close_when_ready
+            return notice
+
     def quit_app(self) -> None:
         """AppKit's terminate before the main window (Cmd+Q, Dock Quit, logout), answered ``NSTerminateLater``: the
         owner's Quit, whose startup close body ends the process (``end_setup``); that exit answers AppKit, so a
@@ -521,8 +558,12 @@ class Background:
         their ``webview.start`` returns to main."""
         if self.app_quit.is_set():
             self.leave(release_lock)  # returns only when an accepted Panic owns the exit
+        notice = self._setup_notice
         for window in list(windows):
-            window.destroy()
+            if notice is not None and notice[0] is window:
+                notice[1](live_windows=windows)
+            else:
+                window.destroy()
 
     def _attach_app(self) -> None:
         try:
@@ -820,6 +861,34 @@ class Background:
                 return
 
 
+def request_panic_consciousness_start(port: int, confirm_fn, send_stdin) -> dict:
+    """Read the server's passive post-Panic switch preview, ask one native OS confirmation dialog, and write
+    ``panic_start <basis>`` to the private launcher->server stdin pipe. Reports pipe submission, not outcome."""
+    if not port:
+        return {"submitted": False, "error": "The local server is restarting; try again in a moment."}
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/consciousness?switch=on", timeout=15) as resp:
+            preview = json.loads(resp.read().decode("utf-8") or "{}")
+    except (OSError, ValueError) as exc:
+        return {"submitted": False, "error": f"Could not read the consciousness preview from the local server: {exc}"}
+    lines = ([str(line) for line in (preview.get("lines") or ()) if isinstance(line, str) and line.strip()]
+             if isinstance(preview, dict) else [])
+    after_panic = preview.get("after_panic") if isinstance(preview, dict) else None
+    why = after_panic.get("why") if isinstance(after_panic, dict) else None
+    if why not in ("panic", "unknown", "held"):
+        return {"submitted": False, "reason": "not_after_panic", "error": "No post-Panic consciousness action is pending."}
+    basis = str(after_panic.get("basis") or "")
+    if not lines or len(basis) != 32 or any(ch not in "0123456789abcdef" for ch in basis):
+        return {"submitted": False, "error": "Consciousness state could not be read; nothing was sent."}
+    title = "Allow wakes to resume Panic-stopped tasks?" if why == "held" else "Turn on consciousness?"
+    if not confirm_fn(title, "\n\n".join(lines)):
+        return {"submitted": False, "cancelled": True}
+    if not send_stdin(f"panic_start {basis}\n".encode("ascii")):
+        return {"submitted": False, "error": "The desktop shell could not send the confirmation to the local server; "
+                                             "nothing was sent."}
+    return {"submitted": True, "confirmed": False}
+
+
 class DesktopApi:
     """The page's alerts, shell facts and emergency stop. A page feature-detects each method per call: a launcher
     built before one of them simply lacks it (the page then falls back and says so, DESIGN §9)."""
@@ -848,8 +917,19 @@ class DesktopApi:
 
     def shell_info(self) -> dict:
         """Installed bundle and loaded shell are separate facts; capabilities are read from this process."""
+        from ouroboros.launcher_context_report import webview2_renderer
+
         return {"shell_version": _SHELL_VERSION, **self._shell_facts, "persistent_storage": PERSISTENT_WEBVIEW_STORAGE,
-                "native_notifications": self._notifier_answer("status"), "interface_size": self._zoom_info()}
+                "native_notifications": self._notifier_answer("status"), "interface_size": self._zoom_info(),
+                "panic_consciousness_confirm": callable(getattr(self, "request_panic_consciousness_start", None)),
+                "local_context_archive": webview2_renderer(sys.modules.get("webview"))}
+
+    def open_local_context_report(self) -> dict:
+        """Open the separate offline viewer; the ordinary page gets only its window status."""
+        from ouroboros.config import DATA_DIR, REPO_DIR
+        from ouroboros.launcher_context_report import open_local_report
+
+        return open_local_report(sys.modules.get("webview"), DATA_DIR, REPO_DIR / "web" / "context-report.html")
 
     def _zoom_info(self) -> dict:
         zoom = getattr(self._background, "zoom", None)

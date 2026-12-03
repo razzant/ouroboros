@@ -53,6 +53,27 @@ def test_each_boundary_replaces_one_attempt_file_with_the_one_serializer(tmp_pat
     assert not list(_file(tmp_path).parent.glob("working_checkpoint-a*"))
 
 
+def test_checkpoint_for_fallback_exhaustion_keeps_one_selected_frame(tmp_path):
+    ctx, limit = _loop_ctx(tmp_path)
+    ctx.route_wait_on_primary = True
+    ctx.route_choice = {'kind': 'following', 'source': 'main'}
+    limit.tool_schemas = [{'function': {'name': 'primary_only'}}]
+    rows = [{'role': 'system', 'content': 'nano'}, {'role': 'user', 'content': 'Reply was length limited.'}]
+    schemas = [{'function': {'name': 'nano_only'}}]
+    call = SimpleNamespace(messages=rows, tool_schemas=schemas, model_role='fallback:0', active_model='alternate',
+        active_use_local=False, active_context_mode='nano', fallback_is_primary=False,
+        fallback_entry_failure={'failure_code': 'quota_exhausted'})
+    with wc.model_call_scope(limit):
+        wc.save_model_call(model_call=call)
+    saved = wc.read_working(tmp_path, 'pause-task', 1)[1]
+    route = saved['route']
+    assert saved['messages'] == rows and saved['tool_schemas'] == schemas
+    assert saved['context_model_role'] == route['_lead_role'] == 'fallback:0'
+    assert route['active_context_mode'] == 'nano' and route['active_model'] == 'alternate'
+    assert not route['route_wait_on_primary'] and route['route_choice']['source'] == 'fallback'
+    assert ctx.route_wait_on_primary and limit.tool_schemas == [{'function': {'name': 'primary_only'}}]
+
+
 def test_a_failed_pre_effect_write_holds_visibly_and_only_the_task_controls_end_it(tmp_path, monkeypatch):
     _ctx, limit_ctx = _loop_ctx(tmp_path)
     monkeypatch.setattr(budget_pause, "_HOLD_POLL_SEC", 0.01)
@@ -86,6 +107,71 @@ def test_a_failed_pre_effect_write_holds_visibly_and_only_the_task_controls_end_
     with pytest.raises(ModelWaitInterrupted) as stopped:
         wc.save_before_effects(limit_ctx)
     assert stopped.value.control_reason == "cancelled", "Stop ends the hold; no tool of the batch ran"
+
+
+def test_a_disappeared_saved_root_holds_the_cut_batch_until_write_or_control(tmp_path, monkeypatch):
+    from ouroboros.loop_output_exhaustion import intermediate_reply
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    finish = {"finish_reason_present": True, "finish_reason": "length"}
+    reply = {"role": "assistant", "content": "Saving a note.", "tool_calls": [
+        {"id": "fixture-call", "function": {"name": "note_fixture", "arguments": "{}"}}]}
+    real_write = wc._write
+    for outcome in ("restored", "cancelled", "deadline"):
+        root = tmp_path / outcome
+        root.mkdir()
+        moved = tmp_path / f"{outcome}-away"
+        ctx, limit = _loop_ctx(root)
+        ctx._round_response_facts = finish
+        limit.messages = [{"role": "user", "content": "Save a note."}]
+        limit.llm_trace = {"reasoning_notes": []}
+        assert wc.save_round(limit, "ready")
+        controls, updates = [], []
+
+        def fail_then_disappear(ctx, limit, boundary):
+            if not controls:
+                root.rename(moved)
+                raise OSError("fixture write failed as the root disappeared")
+            return real_write(ctx, limit, boundary)
+
+        def control(_ctx):
+            assert not updates and not root.exists()
+            controls.append(True)
+            if len(controls) == 2:
+                if outcome != "restored":
+                    return outcome
+                moved.rename(root)
+            return ""
+
+        def progress(_text, **_meta):
+            updates.append(wc.read_working(root, ctx.task_id, 1)[1])
+
+        with monkeypatch.context() as held:
+            held.setattr(wc, "_write", fail_then_disappear)
+            held.setattr(budget_pause, "_HOLD_POLL_SEC", 0)
+            held.setattr(budget_pause, "_publish_hold", lambda *_: None)
+            held.setattr(budget_pause, "_hold_control_reason", control)
+            if outcome == "restored":
+                assert intermediate_reply(limit, reply, progress)
+                [state] = updates
+                assert state["working"]["boundary"] == "post_batch"
+                assert state["working"]["pending_tool_call_ids"] == []
+                assert state["messages"][-1]["content"].startswith("[HOST NOTICE] NOT STARTED:")
+            else:
+                with pytest.raises(ModelWaitInterrupted) as stopped:
+                    intermediate_reply(limit, reply, progress)
+                assert stopped.value.control_reason == outcome and not updates
+                assert wc.read_working(moved, ctx.task_id, 1)[1]["working"]["boundary"] == "ready"
+        assert len(controls) == 2
+
+    # A named task that never had a durable directory does not inherit this hold.
+    root = tmp_path / "never-provisioned"
+    ctx, limit = _loop_ctx(root)
+    ctx._round_response_facts = finish
+    limit.llm_trace = {"reasoning_notes": []}
+    emitted = []
+    assert intermediate_reply(limit, reply, lambda text, **_meta: emitted.append(text))
+    assert emitted == ["Saving a note."] and not root.exists()
 
 
 def test_content_mail_is_acknowledged_only_after_the_ready_state_that_holds_it(tmp_path):
@@ -238,6 +324,22 @@ def _registry(tmp_path, monkeypatch, task_id, attempt):
     return registry
 
 
+def _mail_sources(call):
+    """The send seam's own reading of this request's task-mail facts: each fact's source hash, beside the text of
+    the one prepared row it located ("" where it located none)."""
+    from ouroboros.context_assembly_trace import bind_contribution_input, verified_contributions
+    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.loop_messages import _extract_plain_text_from_content
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    fit = PhysicalAttemptContext("owner_max", "max", "cold_estimate", "", "", None, None, False, False)
+    wire = {"messages": project_wire_messages(call.messages)}
+    bound = bind_contribution_input(fit, wire, call.messages, call.tools._ctx)
+    rows = [_extract_plain_text_from_content(row.get("content")) for row in wire["messages"]]
+    return [(fact["source_id_sha256"], rows[int(fact["path"][11:-1])] if "path" in fact else "")
+            for fact in verified_contributions(wire, bound.contribution_input)["entries"] if fact["family"] == "task_mail"]
+
+
 def _saved_working_state(tmp_path, monkeypatch, task_id):
     """The dead attempt 1: a batch accepted, one call answered, one not."""
     from types import SimpleNamespace
@@ -300,23 +402,91 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
     assert not wc.checkpoint_path(tmp_path, "t-wait", 1).exists(), "the consumer retired the captured file"
 
 
-def test_an_unusable_frozen_source_starts_over_disclosed_never_silently(tmp_path, monkeypatch):
+@pytest.mark.parametrize("start", ["first", "restored", "unfrozen", "unusable"])
+def test_same_task_retry_rebuilds_acknowledged_ordinary_mail_without_redelivery(tmp_path, monkeypatch, start):
     from ouroboros import loop
+    from ouroboros.context_assembly_trace import digest
+    from ouroboros.owner_mailbox import _ack_path, PROVENANCE_INDEPENDENT_TASK, write_task_message
     from tests.test_loop_transport_wait import _loop_kwargs
 
-    monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *a, **k: pytest.fail("no provider call"))
-    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait")
-    registry = _registry(tmp_path, monkeypatch, "t-wait", 2)
-    registry._ctx.working_recovery = {**handoff, "from_attempt": 9}  # identity mismatch
-    seen = []
+    task_id = "t-wait"  # the existing loop fixture supplies this same admitted id
+    write_task_result(tmp_path, task_id, "running")
+    assert write_task_message(tmp_path, "exact ordinary note", task_id,
+                              source_task_id="parent-task", msg_id="ordinary")
+    assert write_task_message(tmp_path, "exact relayed note", task_id, source_task_id="parent-task",
+                              provenance="peer_via_ancestor", relayed_from_task_id="peer-task", msg_id="relayed")
+    assert write_task_message(tmp_path, "exact independent note", task_id, source_task_id="other-root",
+                              provenance=PROVENANCE_INDEPENDENT_TASK, msg_id="independent")
+    task = {"id": task_id}
+    ack_path = _ack_path(tmp_path, task_id)
+    if start != "first":
+        dead = _registry(tmp_path, monkeypatch, task_id, 1)
+        messages, ids = _loop_kwargs(tmp_path, dead, [])["messages"], set()
+        loop._drain_incoming_messages(messages, queue.Queue(), tmp_path, task_id, None, ids,
+                                      owner_ctx=dead._ctx, defer_content_ack=True)
+        wc.save_ready(SimpleNamespace(tools=dead, messages=messages, llm_trace={"tool_calls": []},
+                                     accumulated_usage={}, round_idx=1, tool_schemas=[], owner_msg_seen=ids,
+                                     budget_tail="no_tool"))
+        assert {json.loads(line)["msg_id"] for line in ack_path.read_bytes().splitlines()} == {
+            "ordinary", "relayed", "independent"}
+        if start == "unfrozen":
+            wc.checkpoint_path(tmp_path, task_id, 1).unlink()
+        assert wc.attach_recovery(tmp_path, task, source_task_id=task_id, from_attempt=1,
+                                  cause="worker_crash") is (start != "unfrozen")
+        if start == "unusable":
+            task["_working_recovery"]["from_attempt"] = 9  # identity mismatch
+    before = ack_path.read_bytes() if ack_path.exists() else b""
+    registry = _registry(tmp_path, monkeypatch, task_id, 1 if start == "first" else 2)
+    registry._ctx.working_recovery = task.get("_working_recovery")
+    seen, events, mail_sources = [], queue.Queue(), []
 
     def dispatch(call, disposition, *, candidate_predicate=None, **kwargs):
-        seen.extend(call.messages)
-        return {"role": "assistant", "content": "fresh", "tool_calls": []}, 0.0
+        seen.append("\n".join(loop._extract_plain_text_from_content(row.get("content"))
+                              for row in call.messages if row.get("role") == "user"))
+        mail_sources.append(_mail_sources(call))
+        call.tools._ctx._round_response_facts = {
+            "finish_reason_present": True, "finish_reason": "commentary" if len(seen) == 1 else "stop",
+        }
+        return {"role": "assistant", "content": "working" if len(seen) == 1 else "done"}, 0.0
 
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *a, **k: pytest.fail("no provider call"))
     monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
-    loop.run_llm_loop(**_loop_kwargs(tmp_path, registry, []))
-    assert any("could not be restored" in str(row.get("content")) for row in seen)
+    # The real emitter (OuroborosAgent._emit_progress) also takes narration=; the borrowed fixture's lambda takes incident= only.
+    shown = []
+    loop_kwargs = dict(_loop_kwargs(tmp_path, registry, []),
+                       emit_progress=lambda text, **meta: shown.append((text, meta.get("narration"))))
+    result, _usage, _trace = loop.run_llm_loop(**loop_kwargs, task_type="task", event_queue=events)
+    assert result == "done"
+    assert ("working", True) in shown, "the commentary round is shown as the model's own words"
+    ordinary = "[Message from ancestor task parent-task]\nexact ordinary note"
+    relayed = "[Message from task peer-task, relayed by ancestor parent-task]\nexact relayed note"
+    history = "[Previous-attempt mailbox history; not a new delivery]\n"
+    assert len(seen) == 2
+    for text in seen:
+        assert text.count(ordinary) == text.count(relayed) == 1
+        assert text.index(ordinary) < text.index(relayed)
+        assert text.count(history) == 2 * int(start in {"unfrozen", "unusable"})
+        if start in {"unfrozen", "unusable"}:
+            assert history + ordinary in text and history + relayed in text
+    independent = "[Message from independent task other-root]\nexact independent note"
+    assert [text.count(independent) for text in seen] == [int(start in {"first", "restored"})] * 2
+    # Each delivery this run made, live or recovered, is one producer fact on the exact row that carries the letter;
+    # the restored checkpoint's rows carry no receipt of the dead attempt's deliveries, so none is invented.
+    letters = {"ordinary": ordinary, "relayed": relayed, "independent": independent}
+    delivered = {"first": ("ordinary", "relayed", "independent"), "restored": ()}.get(start, ("ordinary", "relayed"))
+    for sources in mail_sources:
+        assert sorted(source for source, _row in sources) == sorted(digest(msg_id) for msg_id in delivered)
+        for msg_id in delivered:
+            (row,) = [row for source, row in sources if source == digest(msg_id)]
+            assert letters[msg_id] in row and row.startswith(history) is (start != "first")
+    assert ("could not be restored" in seen[0]) is (start == "unusable")
+    assert ("continued from its working checkpoint" in seen[0]) is (start == "restored")
+    injections = [row["source_task_id"] for row in events.queue if row.get("type") == "task_message_injected"]
+    if start == "first":
+        assert injections == ["parent-task", "parent-task", "other-root"]
+        assert len(ack_path.read_bytes().splitlines()) == 3
+    else:
+        assert injections == [] and ack_path.read_bytes() == before
 
 
 def test_representative_checkpoint_io_is_measured_not_promised(tmp_path):
@@ -331,6 +501,633 @@ def test_representative_checkpoint_io_is_measured_not_promised(tmp_path):
     assert stats["last_whole_bytes"] > 11_000_000, "the state is representative; its file is a skeleton over CAS parts"
     print(f"WORKING_CHECKPOINT_IO whole_bytes={stats['last_whole_bytes']} file_bytes={stats['last_bytes']} "
           f"parts={stats['parts_written']} encode_ms={stats['encode_ms']} write_ms={stats['write_ms']} total_s={elapsed:.3f}")
+
+
+@pytest.mark.parametrize("start", ["first", "restored", "emptied", "unfrozen", "unusable", "busy",
+                                  "helper_saved", "helper_empty", "helper_busy"])
+def test_a_retry_that_restores_nothing_starts_from_the_rows_its_own_record_holds(tmp_path, monkeypatch, start):
+    """#3555: attempt 2 that restores nothing builds its held rows and open relays from its own record before its first
+    send; a first start and a root restore with a parked map read nothing extra. A cold helper had no preceding room
+    build: join just its own held rows even with a valid parked map. The held-only read never takes its reply map."""
+    from ouroboros import loop, owner_relay
+
+    task_id, kept, relay = "t-held", {"row:1@a": {"text": "Please keep the report short."}}, {"relay-1": {"note": "inert"}}
+    parked = ({"row:1@b": {"text": "Use the second draft."}}, {"relay-2": {"note": "inert too"}}) if start in (
+        "restored", "helper_saved") else ({}, {})
+    write_task_result(tmp_path, task_id, "running")
+    previous = _registry(tmp_path, monkeypatch, task_id, 1)
+    previous._ctx._held_owner_messages, previous._ctx._open_relays = dict(kept), dict(relay)
+    if start == "busy":
+        previous._ctx._open_relays = {}  # attempt 1 closed the inherited relay's return address
+    owner_relay.persist_held_state(previous._ctx)  # the record keeps what attempt 1 retained
+    task = {"id": task_id}
+    if start not in {"first", "busy"}:
+        previous._ctx._held_owner_messages, previous._ctx._open_relays = map(dict, parked)  # its checkpoint parks another view
+        wc.save_ready(SimpleNamespace(tools=previous, messages=[{"role": "user", "content": "go"}], llm_trace={"tool_calls": []},
+                                     accumulated_usage={}, round_idx=1, tool_schemas=[], owner_msg_seen=set(), budget_tail="no_tool"))
+        if start == "unfrozen":
+            wc.checkpoint_path(tmp_path, task_id, 1).unlink()
+        assert wc.attach_recovery(tmp_path, task, source_task_id=task_id, from_attempt=1,
+                                  cause="worker_crash") is (start != "unfrozen")
+        if start == "unusable":
+            task["_working_recovery"]["from_attempt"] = 9  # identity mismatch
+    registry = _registry(tmp_path, monkeypatch, task_id, 1 if start == "first" else 2)
+    registry._ctx.working_recovery = task.get("_working_recovery")
+    inherited = {"row:1@b": {"text": "Use the second draft."}}
+    if start.startswith("helper_"):
+        registry._ctx.task_metadata = {"delegation_role": "subagent"}
+        assert getattr(registry._ctx, "_held_owner_messages", None) is None
+    if start == "busy":
+        registry._ctx.task_metadata = dict(getattr(registry._ctx, "task_metadata", None) or {},
+                                           continuation={"owner_sources": {
+                                               "held_owner_messages": inherited, "open_relays": dict(relay)}})
+    reads, first = [], {}
+    own_state = owner_relay.owner_held_state.read_held_state
+
+    def _read(ctx):
+        reads.append(1)
+        if start in ("busy", "helper_busy") and len(reads) == 1:
+            return None  # the first read is unavailable, not an empty record
+        return own_state(ctx)
+
+    monkeypatch.setattr(owner_relay.owner_held_state, "read_held_state", _read)
+    persists, real_persist = [], owner_relay.persist_held_state
+    monkeypatch.setattr(owner_relay, "persist_held_state",  # leave the writer real; witness its invocation
+                        lambda ctx: persists.append(ctx) or real_persist(ctx))
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *a, **k: pytest.fail("no provider call"))
+
+    def dispatch(call, disposition, *, candidate_predicate=None, **kwargs):
+        ctx = call.tools._ctx  # raw attributes: asking the seeder would build the very state under test
+        if not first:
+            snap = lambda value: None if value is None else dict(value)
+            first.update(maps=(snap(getattr(ctx, "_held_owner_messages", None)), snap(getattr(ctx, "_open_relays", None))),
+                         reads=len(reads))
+            assert not persists, "restoring the maps must not invoke the held-map writer before the first send"
+            # The real loop's pre-send save already ran. Read exactly what it parked.
+            first["parked"] = tuple(map(wc.read_working(tmp_path, task_id, ctx.task_attempt)[1].get, ("held_owner_messages", "open_relays")))
+        ctx._round_response_facts = {"finish_reason_present": True, "finish_reason": "stop"}
+        return {"role": "assistant", "content": "done"}, 0.0
+
+    monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
+    result, _usage, _trace = loop.run_llm_loop(
+        messages=[{"role": "user", "content": "go"}], tools=registry, llm=SimpleNamespace(default_model=lambda: "test-model"),
+        drive_logs=tmp_path, emit_progress=lambda text, **meta: None, incoming_messages=queue.Queue(), task_id=task_id,
+        drive_root=tmp_path, task_type="task", event_queue=queue.Queue())
+    assert result == "done"
+    held, relays = first["maps"]
+    if start in {"unfrozen", "unusable"}:
+        assert (held, relays) == first["parked"] == (kept, relay) and held is not kept and first["reads"]
+    elif start == "first":
+        assert held is None and relays is None and first["reads"] == 0  # a healthy first start builds and reads nothing
+    elif start == "busy":
+        assert (held, relays) == first["parked"] == ({**kept, **inherited}, {})
+        assert first["reads"] == 2  # the retry settled the inherited view against its own record
+    elif start.startswith("helper_"):
+        assert (held, relays) == first["parked"] == ({**parked[0], **kept}, parked[1])
+        assert first["reads"] == (2 if start == "helper_busy" else 1)
+    else:
+        assert (held, relays) == first["parked"] == parked and first["reads"] == 0  # the checkpoint's own maps, empty ones too
+
+
+def test_an_unreadable_record_keeps_a_retry_view_and_no_return_address(tmp_path, monkeypatch):
+    """The inherited view stays provisional until the task's own record can be read."""
+    from ouroboros import owner_relay, task_store
+    from ouroboros.store import StoreError
+
+    def unreadable(*args, **kwargs):
+        raise StoreError("reader convoy")
+
+    ctx = _registry(tmp_path, monkeypatch, "t-blind", 2)._ctx
+    ctx.task_metadata = {"continuation": {"owner_sources": {
+        "held_owner_messages": {"row:1@a": {"text": "the inherited row"}},
+        "open_relays": {"r1": {"relay_id": "r1", "source": {"chat_id": 1}}}}}}
+    monkeypatch.setattr(task_store, "read_document", unreadable)
+    held = owner_relay.held_owner_messages(ctx, defer_persist=True)
+    assert held == {"row:1@a": {"text": "the inherited row"}} and list(ctx._open_relays) == ["r1"]
+    assert ctx._held_state_seed == {"r1"} and ctx._held_state_dirty is True
+    assert owner_relay.select_return(ctx, "") == (
+        {}, "RELAY_RETURN_UNRESOLVED: this start's own record could not be read; no return address is confirmed")
+
+
+@pytest.mark.parametrize("saved", ["settled", "unsettled", "unbuilt_held"])
+def test_a_restored_checkpoint_keeps_its_return_addresses_after_a_busy_build(tmp_path, monkeypatch, saved):
+    """#3869 changes held owner rows only: a checkpoint's open relays, seed and paired flush come back exactly as
+    before, also after this start's own first build could not read its record and where an unbuilt held map was left
+    out. That build's seed does not follow the restore, so the record cannot reopen a relay the checkpoint had closed;
+    a seed the checkpoint saved still settles against the record (one only the record held comes back)."""
+    from ouroboros import owner_relay, owner_wait, task_store
+    from ouroboros.store import StoreError
+    from ouroboros.task_results import load_task_result
+
+    ident = "t-returns"
+    closed, kept = {"relay_id": "r1", "source": {"chat_id": 1}}, {"relay_id": "r2", "source": {"chat_id": 1}}
+    write_task_result(tmp_path, ident, "running")
+    previous = _registry(tmp_path, monkeypatch, ident, 1)
+    if saved != "unbuilt_held":
+        previous._ctx._held_owner_messages = {}
+    previous._ctx._open_relays = {"r1": closed}
+    owner_relay.persist_held_state(previous._ctx)  # its record still holds r1, answered before the checkpoint
+    previous._ctx._open_relays = {"r2": kept}
+    if saved == "unsettled":
+        previous._ctx._held_state_seed = {"r2"}  # inherited while its record could not be read, never settled
+    wc.save_ready(SimpleNamespace(tools=previous, messages=[{"role": "user", "content": "go"}], llm_trace={"tool_calls": []},
+                                 accumulated_usage={}, round_idx=1, tool_schemas=[], owner_msg_seen=set(), budget_tail="no_tool"))
+    state = wc.read_working(tmp_path, ident, 1)[1]
+    assert ("held_owner_messages" in state) is (saved != "unbuilt_held") and state["open_relays"] == {"r2": kept}
+
+    resumed = _registry(tmp_path, monkeypatch, ident, 2)
+    ctx, real_read, busy = resumed._ctx, task_store.read_document, [True]
+
+    def read_document(*args, **kwargs):
+        if busy[0]:
+            raise StoreError("reader convoy")
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(task_store, "read_document", read_document)
+    owner_relay.held_owner_messages(ctx)  # the room's first build precedes the restore; its record is unreadable
+    assert ctx._held_state_seed == set() and ctx._held_state_dirty is True
+    busy[0] = False
+    owner_wait.restore_continuation_state(resumed, state, [], {}, {}, set())
+    assert ctx._open_relays == {"r2": kept} and ctx._held_state_dirty is True
+    assert ctx._held_state_seed == ({"r2"} if saved == "unsettled" else None)
+    answer = closed if saved == "unsettled" else kept
+    assert owner_relay.select_return(ctx, "") == (answer, "")  # a first reply after the busy read, as before
+    owner_relay.flush_held_state(ctx)
+    assert load_task_result(tmp_path, ident)["open_relays"] == {answer["relay_id"]: answer}
+
+
+@pytest.mark.parametrize("saved", ["settled", "unsettled"])
+@pytest.mark.parametrize("late_read", ["available", "unavailable"])
+def test_a_cold_helper_s_late_held_map_keeps_its_restored_return_addresses(tmp_path, monkeypatch, saved, late_read):
+    """A native child builds no held map with its room, and its checkpoint omits an unbuilt one. After a restore whose
+    own read found no held rows, the first ordinary reader builds that map late: its rows join, while the checkpoint's
+    open relays, seed and flush stay as restored, with no settle or write of its own. The next persist and the first
+    reply then follow the restored seed exactly as a restore that installed a map did."""
+    from ouroboros import owner_held_state, owner_relay, owner_wait, task_store
+    from ouroboros.store import StoreError
+    from ouroboros.task_results import load_task_result
+
+    ident = "t-cold-returns"
+    closed, kept = {"relay_id": "r1", "source": {"chat_id": 1}}, {"relay_id": "r2", "source": {"chat_id": 1}}
+    inherited = {"row:1@2026-11-28T08:00:00+00:00#0123456789ab": {"text": "Keep the legend short."}}
+    write_task_result(tmp_path, ident, "running")
+    previous = _registry(tmp_path, monkeypatch, ident, 1)
+    previous._ctx.task_metadata = {"delegation_role": "subagent"}
+    previous._ctx._open_relays = {"r1": closed}
+    owner_relay.persist_held_state(previous._ctx)  # its record holds r1 and no held rows: this helper built none
+    previous._ctx._open_relays = {"r2": kept}
+    if saved == "unsettled":
+        previous._ctx._held_state_seed = {"r2"}
+    wc.save_ready(SimpleNamespace(tools=previous, messages=[{"role": "user", "content": "go"}], llm_trace={"tool_calls": []},
+                                 accumulated_usage={}, round_idx=1, tool_schemas=[], owner_msg_seen=set(), budget_tail="no_tool"))
+    state = wc.read_working(tmp_path, ident, 1)[1]
+    assert "held_owner_messages" not in state and state["open_relays"] == {"r2": kept}
+
+    resumed = _registry(tmp_path, monkeypatch, ident, 2)
+    ctx, real_read, busy = resumed._ctx, task_store.read_document, [False]
+    ctx.task_metadata = {"delegation_role": "subagent", "held_owner_messages": inherited}
+
+    def read_document(*args, **kwargs):
+        if busy[0]:
+            raise StoreError("reader convoy")
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(task_store, "read_document", read_document)
+    owner_wait.restore_continuation_state(resumed, state, [], {}, {}, set())
+    seed = {"r2"} if saved == "unsettled" else None
+    assert owner_held_state.capture_held_rows(ctx) == {} and (ctx._held_state_seed, ctx._held_state_dirty) == (seed, True)
+    busy[0] = late_read == "unavailable"
+    assert owner_relay.held_owner_messages(ctx) == inherited  # the later ordinary reader builds the map
+    busy[0] = False
+    assert ctx._open_relays == {"r2": kept} and (ctx._held_state_seed, ctx._held_state_dirty) == (seed, True)
+    record = load_task_result(tmp_path, ident)
+    assert record["open_relays"] == {"r1": closed} and "held_owner_messages" not in record  # nothing settled or written
+    answer = closed if saved == "unsettled" else kept
+    assert owner_relay.select_return(ctx, "") == (answer, "")  # the first reply, by the restored seed
+    owner_relay.flush_held_state(ctx)
+    record = load_task_result(tmp_path, ident)
+    assert record["open_relays"] == {answer["relay_id"]: answer} and record["held_owner_messages"] == inherited
+
+
+@pytest.mark.parametrize("answer", ["older", "revised", "none"])
+def test_an_elapsed_deadline_names_the_recovered_clarification_only_for_an_older_answer(tmp_path, monkeypatch, answer):
+    """No request follows an elapsed deadline either way. An answer prepared after recovered owner input, stale since
+    for other evidence, is not reported as unrevised, nor is a recovery that found no prepared answer at all: the
+    ordinary deadline notice ends those runs."""
+    from datetime import datetime, timedelta, timezone
+
+    from ouroboros.loop_completion_schema import drain_before_completion
+    from ouroboros.loop_round_limits import _maybe_deadline_local_finalize
+    from tests.test_delivery_forced_finalization import _arm_latch_with_candidate, _forced_test_context
+
+    loop, registry, limit_ctx, trace = _forced_test_context(tmp_path)
+    ctx = registry._ctx
+    if answer == "none":
+        def drain(*_args, owner_ctx, **_kwargs):  # the restored drain's own facts: newer owner input, nothing prepared
+            owner_ctx._delivery_evidence_revision = owner_ctx._restored_owner_revision = 1
+            return {"restored_owner_input_changed": True}
+
+        drain_before_completion(registry, limit_ctx, pending_candidate=False, drain=drain)
+        assert ctx._restored_owner_revision is None and ctx._delivery_evidence_revision == 1
+    else:
+        if answer == "revised":
+            ctx._delivery_evidence_revision = ctx._restored_owner_revision = 1
+        candidate = _arm_latch_with_candidate(loop, registry, limit_ctx, trace, text="The chart title is blue.")
+        if answer == "older":
+            ctx._restored_owner_revision = candidate.evidence_revision + 1
+        ctx._delivery_evidence_revision = candidate.evidence_revision + 1  # newer evidence: the answer is stale
+    ctx.task_metadata["deadline_at"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_a, **_k: pytest.fail("no request after the deadline"))
+    text, usage, _trace = _maybe_deadline_local_finalize(limit_ctx, registry)
+    assert usage["reason_code"] == "deadline_local"
+    if answer == "older":
+        assert text == "⚠️ The task stopped before it could revise its answer using your recovered clarification."
+        assert usage["terminal_origin"] == "host_notice"
+    else:
+        assert text == "⚠️ Task reached its deadline; local finalization produced no answer."
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_a_forced_draft_repeating_a_stale_answer_is_its_own_only_after_recovered_input(tmp_path, monkeypatch, recovered):
+    """An ordinary forced reply whose words repeat a stale retained answer keeps the existing stale-evidence disposition.
+    After recovered owner input the same unfinished reply is this rail's own draft, kept byte for byte as nonfinal."""
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    words = "The chart title is blue."
+    loop, registry, limit_ctx, trace = _forced_test_context(tmp_path)
+    ctx = registry._ctx
+    candidate = loop._replace_delivery_candidate(registry, limit_ctx, trace, words, control="replace")
+    if recovered:
+        ctx._restored_owner_revision = candidate.evidence_revision + 1
+    ctx._delivery_evidence_revision = candidate.evidence_revision + 1  # newer evidence: the retained answer is stale
+    reply = {"role": "assistant", "content": words, "tool_calls": [
+        {"id": "more", "type": "function", "function": {"name": "chat_history", "arguments": "{}"}}]}
+    monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_a, **_k: (reply, 0.0))
+    text, usage, returned = loop._forced_final_answer(limit_ctx, prompt="finalize", fallback_text="fallback",
+                                                      reason_code="round_limit")
+    assert text == words and usage.get("terminal_origin") != "model_final"
+    if recovered:
+        assert returned["forced_finalization"]["source"] == "forced_model_incomplete"
+        assert "STALE" not in usage.get("terminal_host_notice", "")
+    else:
+        assert returned["forced_finalization"]["source"] == "forced_model_incomplete_stale_evidence_resume_required"
+        assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+        assert ctx._delivery_candidate.acceptance_binding["stale_evidence"] is True
+
+
+@pytest.mark.parametrize("tail", ["candidate", "post_batch"])
+@pytest.mark.parametrize(("mail", "mode"), [
+    ("carried", "prebuilt"), ("carried", "prebuilt_busy"), ("direct_reply", "prebuilt"),
+    ("carried", "cold_helper"), ("carried", "elapsed"),
+    ("carried", "mixed_presence"), ("carried", "reserve_draft"), ("carried", "reserve_same_words"),
+    ("carried", "healthy_then_elapsed"), ("carried", "ordinary_draft"), ("carried", "ordinary_same_words"),
+    ("carried", "ordinary_block_draft"),
+    ("carried", "ordinary_supervisor"), ("carried", "ordinary_then_textless"),
+    ("carried", "ordinary_then_cut"), ("carried", "ordinary_then_visible_cut"), ("carried", "ordinary_then_new_owner"),
+])
+def test_restored_answer_observes_new_owner_clarification(tmp_path, monkeypatch, tail, mail, mode):
+    """A newer exact held source and its typed mail stand apart from an older prepared answer. At the deadline a reply
+    written after that input stays the unfinished draft it is, word for word even where it repeats the older answer,
+    and a deadline that passes during a later round buys no further request."""
+    from copy import deepcopy
+    from hashlib import sha256
+
+    from ouroboros import chat_chain, dialogue_store, loop, owner_held_state, owner_relay, task_store, usage_accounting
+    from ouroboros.chat_uploads import store_upload
+    from ouroboros.llm_attempt import _physical_candidate
+    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.loop_delivery import DeliveryCandidate
+    from ouroboros.loop_messages import _extract_plain_text_from_content, prepare_acceptance_observation
+    from ouroboros.owner_mailbox import acknowledged_task_message_ids
+    from ouroboros.store import StoreError
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools.control_runtime import stage_completion_request
+    from supervisor.task_reaper import request_finalization_grace
+    from tests.test_context_fit_v664 import _plan
+
+    ident, original, revised = "chart-draft", "The title is violet.", "The title is blue."
+    words = "Use «Синяя таблица» as the title.\nKeep the rows in their current order."
+    first = _registry(tmp_path, monkeypatch, ident, 1)
+    write_task_result(tmp_path, ident, "running")
+    messages = _plan().messages_for("max") + [{"role": "user", "content": "Prepare a compact chart."}]
+    trace = {"tool_calls": []}
+    if tail == "candidate":
+        messages.append({"role": "assistant", "content": original})
+        first._ctx._delivery_candidate = DeliveryCandidate(original, sha256(original.encode()).hexdigest(), 1, 0, "", {})
+    else:
+        prepare_acceptance_observation(first._ctx, trace, queue.Queue(), messages)
+        arguments = {"action": "finish", "answer": original}
+        receipt = stage_completion_request(first._ctx, arguments)
+        assert json.loads(receipt)["status"] == "completion_requested"
+        messages += [{"role": "assistant", "tool_calls": [{"id": "finish-chart", "type": "function", "function": {
+            "name": "finish_task", "arguments": json.dumps(arguments)}}]},
+            {"role": "tool", "tool_call_id": "finish-chart", "content": receipt}]
+    if mode == "mixed_presence":
+        first._ctx._presence_completion = {"outcome": "message", "message": original}
+    first._ctx._held_owner_messages, first._ctx._open_relays = {}, {}
+    assert wc.save_round(SimpleNamespace(tools=first, messages=messages, llm_trace=trace, accumulated_usage={},
+        round_idx=1, tool_schemas=[], owner_msg_seen=set(), budget_tail="tool" if tail == "post_batch" else "no_tool"), tail)
+
+    # An actual local ingress and host carriage. The first worker retained the source but stopped before a ready save.
+    _path, document = store_upload(b"item,count\nblue,3\n", "chart-values.csv", data_dir=tmp_path)
+    selected_text = "the chart title"
+    target = {"chat_id": 1, "direction": "out", "ts": "2026-11-28T08:01:00+00:00",
+              "text": "Choose the chart title before export."}
+    dialogue_store.append(tmp_path, "chat", target)
+    target_address = owner_relay.owner_row_address(target)
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-11-28T08:02:00+00:00", "text": words,
+           "client_message_id": "chart-title-update", "attachments": [document],
+           "reply_to": {"address": target_address, "excerpt": {"text": selected_text, "start_utf16": 7}}}
+    dialogue_store.append(tmp_path, "chat", row)
+    address = owner_relay.owner_row_address(row)
+    direct = mail == "direct_reply"
+    relay_id = f"work-reply:{address}" if direct else f"carry:{address}"
+    entry, fresh = owner_relay.write_relay(tmp_path, ident, relay_id=relay_id, note="", chat_id=1,
+        teller_task_id="" if direct else "fixture-parent", quotes=[owner_relay.owner_quote(tmp_path, row, address=address)],
+        canonical_root=tmp_path, **({"work_reply": True} if direct else {"host_carried": {"went_to": ""}}))
+    assert fresh
+    controls = loop._drain_incoming_messages(deepcopy(messages), queue.Queue(), tmp_path, ident, None, set(),
+        owner_ctx=first._ctx, defer_content_ack=True)
+    assert controls.get("owner_carried_addressed", []) == ([] if direct else [address])
+    captured_only = not direct and mode in {"prebuilt", "prebuilt_busy"}
+    if captured_only:
+        captured = owner_relay.captured_selection(tmp_path, row)
+        assert captured["text"] == target["text"] and "_owner_reply_target" not in entry["owner_rows"][0]
+        owner_relay.retain_owner_message(first._ctx, {**row, "_owner_reply_target": captured}, source_root=tmp_path)
+    held = load_task_result(tmp_path, ident)["held_owner_messages"][address]
+    if captured_only:
+        assert held["_owner_reply_target"] == captured
+    assert entry["msg_id"] not in acknowledged_task_message_ids(tmp_path, ident, attempt_key=1)
+    if mode == "mixed_presence":
+        from ouroboros.dialogue_provenance import recorded_author
+        from ouroboros.owner_mailbox import PROVENANCE_AGENT_NOTE, write_task_message
+
+        assert write_task_message(tmp_path, "The legend is ready.", ident, source_task_id="",
+                                  provenance=PROVENANCE_AGENT_NOTE, agent_note={"author": recorded_author("Chart agent"),
+                                  "row_address": "row:1@2026-11-28T08:03:00+00:00#0123456789ab"})
+        monkeypatch.setattr("ouroboros.presence_context.presence_send_record", lambda *_: {
+            "sent": ["The draft chart was sent."], "uncertain": 1, "partial": False, "actions": [],
+        })
+    retry = {"id": ident}
+    assert wc.attach_recovery(tmp_path, retry, source_task_id=ident, from_attempt=1, cause="worker_crash")
+    resumed = _registry(tmp_path, monkeypatch, ident, 2)
+    resumed._ctx.working_recovery = retry["_working_recovery"]
+    if mode == "cold_helper":
+        resumed._ctx.task_metadata = {"delegation_role": "subagent"}
+        assert owner_held_state.capture_held_rows(resumed._ctx) == {}
+    elif captured_only:
+        reads, read_held_state = [], owner_held_state.read_held_state
+
+        def read_own(ctx):
+            assert ctx is resumed._ctx
+            reads.append(ctx.task_id)
+            return read_held_state(ctx)
+
+        def busy_record(root, task_id):
+            assert root == tmp_path and task_id == ident
+            raise StoreError("fixture: the task record is busy during prebuild")
+
+        monkeypatch.setattr(owner_held_state, "read_held_state", read_own)
+        with monkeypatch.context() as prebuild:
+            if mode == "prebuilt_busy":
+                prebuild.setattr(task_store, "read_document", busy_record)
+            live_held = owner_relay.held_owner_messages(resumed._ctx)  # the root's pre-loop builder
+        assert live_held == ({} if mode == "prebuilt_busy" else {address: held})
+        assert reads == [ident] * (2 if mode == "prebuilt_busy" else 1)
+        resolve_row = chat_chain.resolve_row
+        # The original reply target isn't available when building the recovery request. The pending frame names
+        # the selection, but only the same work's own read can supply the whole captured source.
+        monkeypatch.setattr(chat_chain, "resolve_row", lambda root, address, **kwargs: (
+            (None, {}) if address == target_address else resolve_row(root, address, **kwargs)))
+    else:
+        assert owner_relay.held_owner_messages(resumed._ctx, defer_persist=True) == {address: held}
+    from datetime import datetime, timedelta, timezone
+
+    clock = [datetime.now(timezone.utc)]
+    ordinary_drafts = {
+        "ordinary_draft": "  Заголовок — «Синяя таблица».\nПорядок строк ещё проверяю.\n",
+        "ordinary_block_draft": "  Заголовок — «Синяя таблица».\nПорядок строк ещё проверяю.\n",
+        "ordinary_same_words": original,
+        "ordinary_supervisor": "  Заголовок изменён.\nЭкспорт CSV ещё не готов.\n",
+    }
+    followup = mode.startswith("ordinary_then_")
+    ordinary = mode in ordinary_drafts or followup
+    cut = mode in {"ordinary_then_cut", "ordinary_then_visible_cut"}
+    elapsed_during_round = mode == "healthy_then_elapsed" or ordinary
+    if mode == "elapsed":
+        resumed._ctx.task_metadata = {"deadline_at": "2026-11-28T08:10:00Z"}
+        monkeypatch.setattr(loop, "utc_now", lambda: datetime(2026, 11, 28, 8, 11, tzinfo=timezone.utc))
+    elif mode.startswith("reserve") or elapsed_during_round:
+        resumed._ctx.task_metadata = {"deadline_at": (clock[0] + timedelta(
+            seconds=90 if mode.startswith("reserve") else 900)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        monkeypatch.setattr(loop, "utc_now", lambda: clock[0])
+    reserve_drafts = {"reserve_draft": "The title is blue; the row order still needs a check.", "reserve_same_words": original}
+    draft = {**reserve_drafts, **ordinary_drafts}.get("ordinary_draft" if followup else mode, revised)
+    if direct:
+        # An isolated author with no outbound tool can read the Reply and finish its local result.
+        # The open return stays as the existing Reply path put it; no test answer is transmitted.
+        resumed._ctx.task_contract = {"disabled_tools": ["send_user_message"]}
+
+    sent, events, incoming = [], queue.Queue(), queue.Queue()
+    later_words = "Use a green title instead."
+    reasoning = "Fixture: hidden chart reasoning."
+    cut_draft = "  Синие строки готовы.\nПроверяю CSV…\n"
+    expected_calls = 2 if followup else 1
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *_a, **_kw: pytest.fail("no real provider call"))
+
+    class Provider:
+        def default_model(self):
+            return "same-model"
+
+        def chat(self, **kwargs):
+            assert mode != "elapsed", "an elapsed deadline must not buy another model request"
+            usage_accounting.adopt_physical_attempt_capture(None)
+            sent.append(deepcopy(kwargs["messages"]))
+            assert len(sent) <= expected_calls, "expiry buys no further request"
+            assert resumed._ctx._completion_request is None and resumed._ctx._completion_selected is None
+            if captured_only:
+                assert resumed._ctx._held_owner_messages is live_held
+                assert reads == [ident] * (3 if mode == "prebuilt_busy" else 1)
+            second = len(sent) == 2
+            reply = {"content": "" if second or mode == "healthy_then_elapsed" else draft}
+            if mode == "ordinary_block_draft":
+                title, rows = draft.split("\n", 1)
+                reply["content"] = [
+                    {"type": "text", "text": title + "\n"},
+                    {"thought": True, "text": "FINAL ANSWER: internal chart reasoning\n"},
+                    {"text": rows},
+                ]
+            usage = {"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.0, "provider": "openai"}
+            if mode in reserve_drafts or elapsed_during_round:  # still asking for a tool: not a finished answer
+                reply["tool_calls"] = [{"id": "last-read" if second else "more", "type": "function",
+                                        "function": {"name": "chat_history", "arguments": "{}"}}]
+            if second:
+                reply["reasoning"] = reasoning
+                if cut:
+                    usage["response_finish_reason"] = "length"
+                if mode == "ordinary_then_visible_cut":
+                    reply["content"] = [{"type": "thinking", "text": reasoning}, {"type": "text", "text": cut_draft}]
+                if mode == "ordinary_then_new_owner":
+                    incoming.put(later_words)
+            if elapsed_during_round and (second or not followup):
+                clock[0] += timedelta(seconds=960)  # the ordinary call answers just before its loop next checks expiry
+            if mode == "ordinary_supervisor":
+                assert request_finalization_grace(tmp_path, ident, "deadline", chat_id=1,
+                                                  stamp=int(clock[0].timestamp()), quiet=True)
+            return reply, usage
+
+    result, usage, trace = loop.run_llm_loop(messages=_plan().messages_for("max"), tools=resumed, llm=Provider(),
+        drive_logs=tmp_path, emit_progress=lambda _text, **_meta: None, incoming_messages=incoming,
+        task_id=ident, drive_root=tmp_path, task_type="task", event_queue=events)
+    assert resumed._ctx._held_owner_messages[address] == held
+    if mode in {"elapsed", "healthy_then_elapsed"}:
+        assert len(sent) == (mode != "elapsed") and original not in result and "recovered clarification" in result
+        assert usage["reason_code"] == "deadline_local" and usage["terminal_origin"] == "host_notice"
+        assert not any(record.get("type") == "send_message" for record in events.queue)
+        return
+    if followup:
+        assert reasoning not in result
+        replies = {row["tool_call_id"]: row["content"] for row in resumed._ctx.messages if row.get("role") == "tool"}
+        assert words in replies["more"]
+        assert ("NOT STARTED" if cut else words) in replies["last-read"]
+        if cut:
+            from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
+
+            refusal = next(row for row in resumed._ctx.messages if row.get("tool_call_id") == "last-read")
+            assert refusal[TOOL_RESULT_RECORD_KEY]["facts"]["code"] == "output_limit_cut"
+            assert len(trace["tool_calls"]) == 1  # the first read ran; the cut batch never reached the executor
+    if ordinary:
+        supervisor_expired = mode == "ordinary_supervisor"
+        assert usage["reason_code"] == ("finalization_grace" if supervisor_expired else "deadline_local")
+        assert usage["execution_status"] == "failed"
+        if mode == "ordinary_then_new_owner":
+            assert any(row.get("role") == "user" and later_words in str(row.get("content")) for row in resumed._ctx.messages)
+            assert usage["terminal_origin"] == "host_notice" and "recovered clarification" in result
+            assert draft not in result and original not in result
+        else:
+            expected_draft = cut_draft if mode == "ordinary_then_visible_cut" else draft
+            assert result == expected_draft and usage["terminal_origin"] == "host_salvage"
+            final = trace["forced_finalization"]
+            assert final["source"] == ("finalization_grace_window_elapsed" if supervisor_expired else "model_wait_control")
+            assert final["degraded"] is True
+            assert final["candidate_sha256"] == sha256(expected_draft.encode()).hexdigest()
+            binding = trace["delivery_candidate"]["acceptance_binding"]
+            assert binding["acceptance_status"] == "unaccepted" and binding["authoritative"] is False
+            if mode == "ordinary_block_draft":
+                assert "best_valid_final_answer" not in trace
+    elif mode in reserve_drafts:
+        assert result == reserve_drafts[mode] and trace["forced_finalization"]["source"] == "forced_model_incomplete"
+        assert usage.get("terminal_origin") != "model_final" and "STALE" not in usage.get("terminal_host_notice", "")
+    else:
+        assert result == revised
+    assert len(sent) == expected_calls
+    # The request kept my human's input stamp on its canonical rows; the send copies built from it carry none.
+    assert any(owner_held_state.OWNER_INPUT_STAMP_KEY in row for row in sent[0])
+    projected = project_wire_messages(sent[0])
+    for send_copy in (projected, _physical_candidate({"messages": sent[0]})["messages"]):
+        assert all(owner_held_state.OWNER_INPUT_STAMP_KEY not in row for row in send_copy)
+    rendered = "\n".join(_extract_plain_text_from_content(message.get("content")) for message in projected)
+    assert rendered.count(words) == 1
+    if mode == "mixed_presence":
+        assert rendered.count("The legend is ready.") == rendered.count("[PRESENCE_FINISH_NOT_ACCEPTED]") == 1
+        assert 'Sends confirmed for this task so far: "The draft chart was sent."' in rendered
+        assert "1 more part(s) have an uncertain outcome" in rendered
+        holds = [event["data"] for event in events.queue if event.get("type") == "log_event"
+                 and event["data"].get("checkpoint_kind") == "completion_held"
+                 and event["data"].get("reason") == "owner_input_changed"]
+        assert [hold["origin"] for hold in holds] == ["resume" if tail == "candidate" else "selection"]
+    assert f"handle {address}]\n{words}" in rendered
+    assert target_address in rendered and selected_text in rendered and "chart-values.csv" in rendered
+    if captured_only:
+        assert target["text"] in rendered
+    from ouroboros.artifacts import task_artifact_dir_path
+
+    staged = task_artifact_dir_path(tmp_path, ident, create=False) / "attachments"
+    assert any(file.read_bytes() == b"item,count\nblue,3\n" for file in staged.glob("*chart-values.csv"))
+    assert load_task_result(tmp_path, ident)["held_owner_messages"][address] == held
+    assert set(resumed._ctx._open_relays) == ({relay_id} if direct else set())
+    if direct:
+        assert [row["content"] for row in resumed._ctx._owner_directives if row.get("msg_id") == address] == [words]
+    assert not any(record.get("type") == "send_message" for record in events.queue)
+
+
+@pytest.mark.parametrize("card", [False, True])
+def test_context_carriage_does_not_void_the_restored_completion_selection(tmp_path, monkeypatch, card):
+    from ouroboros import dialogue_store, owner_held_state, owner_relay
+    from ouroboros.loop_completion_schema import drain_before_completion
+    from ouroboros.loop_messages import prepare_acceptance_observation
+    from ouroboros.owner_quiz import quiz_answer_frame
+    from ouroboros.tools.control_runtime import stage_completion_request
+
+    ident = "chart-reader"
+    registry = _registry(tmp_path, monkeypatch, ident, 2)
+    write_task_result(tmp_path, ident, "running")
+    messages, incoming, trace = [], queue.Queue(), {"tool_calls": []}
+    ctx = registry._ctx
+    ctx._open_relays = {}
+    prepare_acceptance_observation(ctx, trace, incoming, messages)
+    stage_completion_request(ctx, {"action": "finish", "answer": "The chart is ready."})
+    staged = ctx._completion_request
+    assert staged
+
+    words = "I prefer the dark theme."
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-11-28T08:00:00Z", "text": words}
+    if card:
+        quiz = {"quiz_id": "palette", "task_id": "chart-asker", "question": "Which theme should the chart use?",
+                "state": "answered", "answered_index": 0, "options": ["Dark"], "comment": words}
+        row.update(direction="system", source="owner_quiz_answer", type="quiz_answer", task_id="chart-asker",
+                   client_message_id="quiz_answer:chart-asker:palette", quiz=quiz, text=quiz_answer_frame(quiz, 0, words))
+    dialogue_store.append(tmp_path, "chat", row)
+    address = owner_relay.owner_row_address(row)
+    held = {**row, "carried": {"went_to": "", "handled_by_source_room": True}}
+    owner_held_state.restore_held_rows(ctx, {"task_id": ident, "held_owner_messages": {address: held}})
+    assert owner_relay.write_relay(tmp_path, ident, relay_id=f"carry-context:{address}", note="", chat_id=1,
+        teller_task_id="fixture-parent", quotes=[owner_relay.owner_quote(tmp_path, row, address=address)],
+        canonical_root=tmp_path, host_carried={"went_to": "", "handled_by_source_room": True})[1]
+    controls = drain_before_completion(registry, SimpleNamespace(messages=messages, incoming_messages=incoming,
+        drive_root=tmp_path, task_id=ident, event_queue=None, owner_msg_seen=set(), llm_trace=trace), pending_candidate=False)
+    assert ctx._completion_request is staged and not controls.get("owner_carried_addressed")
+    frame = "\n".join(str(item.get("content") or "") for item in messages)
+    delivered = [item for item in messages if owner_held_state.OWNER_INPUT_STAMP_KEY in item]
+    assert len(delivered) == 1 and delivered[0][owner_held_state.OWNER_INPUT_STAMP_KEY][1] is False
+    assert "the source room handles the answer; context only" in frame
+    assert frame.partition("\n[Host question frame]")[0].count(words) == 1
+    if card:
+        assert "Which theme should the chart use?" in frame and "chart-asker" in frame
+    assert owner_held_state.standing(ctx._held_owner_messages[address]) == 0
+
+
+def test_restored_own_chat_mail_is_not_replaced_by_its_context_copy(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store, loop, owner_held_state, owner_relay
+    from ouroboros.owner_mailbox import write_owner_message
+
+    ident = "chart-writer"
+    registry = _registry(tmp_path, monkeypatch, ident, 2)
+    write_task_result(tmp_path, ident, "running")
+    ctx = registry._ctx
+    ctx._open_relays = {}
+    owner_held_state.restore_held_rows(ctx, {"task_id": ident, "held_owner_messages": {}})
+    target = {"chat_id": 1, "ts": "2026-11-28T08:00:01Z", "direction": "out", "text": "Keep the chart labels."}
+    dialogue_store.append(tmp_path, "chat", target)
+    reply = {"address": owner_relay.owner_row_address(target), "excerpt": {"text": "the chart labels", "start_utf16": 5}}
+    words = "Use full month names."
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-11-28T08:00:02Z", "text": words,
+           "client_message_id": "chart-own-accepted", "reply_to": reply}
+    dialogue_store.append(tmp_path, "chat", row)
+    source, _ = owner_relay.owner_row_source(row)
+    address = owner_relay.owner_row_address(row)
+    assert write_owner_message(tmp_path, words, ident, client_message_id=row["client_message_id"],
+                              origin_message_ref=source, reply_reference=reply)
+    assert owner_relay.write_relay(tmp_path, ident, relay_id=f"carry-context:{address}", note="", chat_id=1,
+        teller_task_id="fixture-parent", quotes=[owner_relay.owner_quote(tmp_path, row, address=address)],
+        canonical_root=tmp_path, host_carried={"went_to": "source-room", "context_only": True})[1]
+    messages = []
+    controls = loop._drain_incoming_messages(messages, queue.Queue(), tmp_path, ident, None, set(), owner_ctx=ctx)
+    held = ctx._held_owner_messages[address]
+    assert held[owner_held_state.DIRECT] is True and "carried" not in held
+    assert held["_owner_reply_target"]["text"] == target["text"]
+    assert controls["restored_owner_input_changed"] and not controls.get("owner_carried_addressed")
+    assert sum(str(m["content"]).count(words) for m in messages) == 1 and not ctx._open_relays
 
 
 def test_a_held_question_wait_continues_through_its_own_reader_after_quit_and_resume(tmp_path, monkeypatch):

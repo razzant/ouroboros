@@ -16,7 +16,7 @@ import { harnessIdentityMarkup, identityPartsHtml } from './harness_presentation
 import {
     EFFORT_CHOICES, ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL,
     compoundSessionEffort, compoundSessionEffortConflict, apiConnections, configuredApiProviders, changeRouteChoice, routeModelFields,
-    routeModelInputHtml, routeTargetFromModel, routeSupportsAccount, effortSelectHtml,
+    routeModelInputHtml, routeCatalogPick, routeTargetFromModel, routeSupportsAccount, effortSelectHtml,
     encodeRouteChoice, indexProfilesByHarness, mintStableId, profileOptionsFor,
     routeChoiceGroups, sameEngineAs, selectHtml, serializeRouteSpec, sessionModelOptions, subagentHandle, updateRouteControlOptions,
     PROCESSING_CHOICES, PROCESSING_PREFERENCE_KEY, processingDetailsHtml, processingIntentLabel, accountScopedModelCatalog,
@@ -493,7 +493,7 @@ function rowDetailsHtml(row, state, rowKey) {
 }
 
 // An on/off that writes at once is the shared switch; one that is a field of a form with its own Save is a checkbox.
-function toggleHtml(field, label, checked, live, recheckId = '') {
+export function toggleHtml(field, label, checked, live, recheckId = '') {
     const attrs = `type="checkbox" data-subagent-field="${field}"${recheckId ? ` data-recheck-mark="${escapeHtml(recheckId)}"` : ''} aria-label="${escapeHtml(label)}"${checked ? ' checked' : ''}`;
     return live ? `<label class="ui-switch"><input ${attrs} role="switch" aria-checked="${checked}"${field === 'enabled' ? ' data-entry-switch' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>`
         : `<input class="ui-checkbox" ${attrs}>`;
@@ -567,7 +567,7 @@ function subagentFormParts(row, state, index) {
     const catalog = catalogForRow(row, state), items = catalog?.items ?? state.apiModels;
     const routeGroups = routeChoiceGroups({
         harnesses: state.catalogKnown ? (state.snapshot?.harnesses || []) : [],
-        modelSources: state.modelSources, providers: state.providers, connections: state.connections,
+        modelSources: state.modelSources, sourceDescriptors: state.sourceDescriptors, providers: state.providers, connections: state.connections,
         providerProfiles: state.providerProfiles, currentChoice: encodeRouteChoice(row),
         catalogKnown: state.catalogKnown, accountsKnown: state.accountsKnown,
         sourcesKnown: state.sourcesKnown, hasConfiguredAccounts: accountRows(state.snapshot || {}).length > 0,
@@ -661,7 +661,7 @@ export function availableSubagentsRenderSignature(state, nowMs = Date.now()) {
         state.snapshot?.subagent_last_delegation || null,
         (state.setting?.items || []).map((row) => row?.route?.kind === ROUTE_KIND_AGENT_SESSION
             ? sessionRouteVerdict(row, state, nowMs).text : ''),
-        state.apiModels, state.modelSources, state.modelCatalog, state.modelCatalogNote, state.processingPreference,
+        state.apiModels, state.sourceDescriptors, state.modelSources, state.modelCatalog, state.modelCatalogNote, state.processingPreference,
         state.providers, state.connections, state.providerProfiles, state.reviewPool, state.allowEmptyReviewPool,
         state.filter, state.tickCaption, state.unsavedId,
         currentLanguage(), dictionaryRevision(),  // prices and tariffs are composed words: another language, or its dictionary arriving, is another paint
@@ -730,6 +730,7 @@ export function createAvailableSubagentsEditor({
     function adoptSources(data) {
         state.sourcesKnown = data.sources_read_state === 'ok';
         state.modelSources = data.model_sources || [];
+        state.sourceDescriptors = data.sourceDescriptors;
         state.sourceProblem = ['failed', 'transport'].includes(data.sources_read_state) ? 'Subscription sources could not be read.' : '';
         state.signature = ''; paint({ discoveryOnly: true });
     }
@@ -1025,8 +1026,11 @@ export function createAvailableSubagentsEditor({
                 paint();
             });
             rowElement.querySelector('[data-subagent-field="model"]')?.addEventListener('input', (event) => {
+                const saved = state.loadedItems.find((item) => item.subagent_id === row.subagent_id);
+                const picked = routeCatalogPick(event, row.route.target_id, undefined, saved?.route.target_id);
+                if (picked === null) return;
                 const previous = encodeRouteChoice(row);
-                row.route.target_id = routeTargetFromModel(row.route, event.target.value);
+                row.route.target_id = picked ?? routeTargetFromModel(row.route, event.target.value);
                 if (namedRowEffort(row)) delete row.effort;  // the owner's pick of a named model retires the pin
                 const structural = previous !== encodeRouteChoice(row);
                 if (structural) delete row.route.credential_profile_id;

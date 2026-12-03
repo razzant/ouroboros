@@ -97,6 +97,9 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "supervisor.events_budget", "ouroboros/agent.py", idle_input=True),
     "mind_task_control": _handled(
         "supervisor.events_mind_controls", "ouroboros/tools/control_mind.py", "ouroboros/tools/control_models.py", idle_input=True),
+    "peer_link_wake": _handled(
+        "supervisor.events", "ouroboros/peer_channel_queue.py",
+        note="a worker hands peer-link flush wakes to the server's single per-link coordinator"),
     "budget_resume_child": _handled(
         # #1196 (owner Q9): the resumed root's model selects one paused child.
         "supervisor.events_budget", "ouroboros/tools/join_ledger.py", idle_input=True),
@@ -189,7 +192,7 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         note="a carrier's start phase lands on its RUNNING row for the census"),
     "direct_turn_bound": _handled(
         "supervisor.conversation_lane", "supervisor/worker_chat_lane.py",
-        note="the Project basis and admitted tier the carrier bound land on its RUNNING row (snapshot, park, restore)"),
+        note="the Project basis, admitted model and tier the carrier bound land on its RUNNING row (snapshot, park, restore)"),
     "task_named": _handled(
         "supervisor.conversation_lane", "supervisor/worker_chat_lane.py",
         note="a carrier coined a title: the bridge broadcasts it as the server's own namer did"),

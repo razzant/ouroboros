@@ -1389,8 +1389,18 @@ def _suite_facts(
     return f"tests: {items_fact}, new modules {created}, {serial_fact}, {seconds_fact}", [row[3] for row in sorted(sized)]
 
 
+def _sizable_module_path(path: str) -> bool:
+    """A gated module the pulse can size; a name the inventory rejects (a literal backslash in a POSIX file
+    name) is counted in the change but not sized, as the worktree reader treats it, never an exception."""
+    try:
+        return _is_gated_module_path(_exact_repo_relative_path(path))
+    except ValueError:
+        return False
+
+
 def diff_pulse(
     repo_dir: pathlib.Path, paths: Iterable[str] | None = None, *, staged: bool = False, limit: int = 5,
+    subject_parent: str = "",
 ) -> str:
     """A change's size since its contribution base as one fact line, the touched books'
     balance, then one fixed question; ``""`` when Git cannot measure the checkout.
@@ -1399,42 +1409,58 @@ def diff_pulse(
     earlier commits stay in the totals and the files they created stay listed as new;
     without a cached official ref the line says so and measures from HEAD; it measures from
     HEAD too, naming the base, when the base's side cannot be read here (a partial clone never
-    fetches it). With no diff readable at all, the touched books' balance stands alone. ``staged``
-    reads the index (what a commit or a review subject holds), otherwise the worktree and
-    its untracked files. ``paths`` names the modules and books shown (an edit's files);
-    omitted, every changed path is. A shown test source adds the suite's facts (declared
-    items, new test modules, ``serial`` marks, recorded test-seconds, its lines); a shown
-    Python source adds the code-shape line (``code_shape_facts``: module handles and the
-    calls through them, re-exported names, a test's patched product-module names and ``git init``
-    call sites). A fact for the mind, never a gate: one shape and one question for any size, and
-    the list bounds are presentation only, counting the rest.
+    fetches it). ``subject_parent`` (a frozen review subject's parent) replaces both: every line but the
+    books' balance, which names its own base, speaks of that subject's two sides. With no diff readable
+    at all, the touched books' balance stands alone. ``staged`` reads the index (what a commit or a review
+    subject holds) for the diff, the module sizes and the books' balance, otherwise the worktree and its
+    untracked files. The staged change of a contribution that already has commits is one subject inside
+    it: its owning manuals, directory fact and removed prose are read against HEAD under their own heading
+    (``code_shape_facts.contact_notes``), so an earlier commit's manual or deletion is never called this
+    change's, while the totals and the books' balance stay the contribution's and name its base. ``paths`` names the modules and books shown (an edit's files); omitted, every
+    changed path is. A shown test source adds the suite's facts (declared items, new test modules,
+    ``serial`` marks, recorded test-seconds, its lines); a shown Python source adds the code-shape line
+    (``code_shape_facts``: module handles and the calls through them, re-exported names, a test's patched
+    product-module names and ``git init`` call sites). A fact for the mind, never a gate: one shape and
+    one question for any size; the list bounds are presentation only, counting the rest, every
+    shown file's owning manuals are named, and a change that adds a runtime module says whether the
+    hand-kept module directory is in it (``code_shape_facts.directory_note``).
     """
     from ouroboros.reference_books import _git_bytes, book_balance_note, contribution_base
+    from ouroboros.tools.governance_context import BODY_INVARIANTS_CHAPTER as INVARIANTS
 
     root = pathlib.Path(repo_dir)
-    upstream, merge_base = contribution_base(root)
+    upstream, merge_base = ("", "") if subject_parent else contribution_base(root)
 
     def diff(base: str, *options: str) -> bytes | None:
         return _git_bytes(root, "--no-optional-locks", "diff", *(("--cached",) if staged else ()),
                           "--no-renames", "-z", *options, base)
 
-    for base in ((merge_base, "HEAD") if merge_base else ("HEAD",)):
+    def sides(base: str) -> tuple[dict[str, tuple[int, int]], list[str], set[str]] | None:
         numstat = diff(base, "--numstat")
         status = diff(base, "--name-status") if numstat is not None else None
-        if status is not None:
+        if status is None:
+            return None
+        counts: dict[str, tuple[int, int]] = {}
+        for row in numstat.decode("utf-8", "replace").split("\0"):
+            plus, _, rest = row.partition("\t")
+            minus, _, path = rest.partition("\t")
+            if path:  # a binary file's "-" counts no lines
+                counts[path] = (int(plus) if plus.isdigit() else 0, int(minus) if minus.isdigit() else 0)
+        fields = status.decode("utf-8", "replace").split("\0")  # `<A|D|M|T>\0<path>\0` per changed path
+        states = dict(zip(fields[1::2], fields[0::2]))
+        return (counts, [path for path, state in states.items() if state == "A"],
+                {path for path, state in states.items() if state == "D"})
+
+    for base in ((subject_parent,) if subject_parent else (merge_base, "HEAD") if merge_base else ("HEAD",)):
+        if (read := sides(base)) is not None:
             break
     else:  # nothing to diff against here; the touched books keep whatever balance they have
-        return book_balance_note(root, [str(path) for path in paths or ()])
-    changed: dict[str, tuple[int, int]] = {}
-    for row in numstat.decode("utf-8", "replace").split("\0"):
-        plus, _, rest = row.partition("\t")
-        minus, _, path = rest.partition("\t")
-        if path:  # a binary file's "-" counts no lines
-            changed[path] = (int(plus) if plus.isdigit() else 0, int(minus) if minus.isdigit() else 0)
-    fields = status.decode("utf-8", "replace").split("\0")  # `<A|D|M|T>\0<path>\0` per changed path
-    states = dict(zip(fields[1::2], fields[0::2]))
-    new = [path for path, state in states.items() if state == "A"]
-    gone = {path for path, state in states.items() if state == "D"}
+        return book_balance_note(root, [str(path) for path in paths or ()], staged=staged)
+    changed, new, gone = read
+    # The staged change itself, where the contribution already has commits behind it (the gate's own subject).
+    head = ((_git_bytes(root, "--no-optional-locks", "rev-parse", "--verify", "HEAD") or b"").decode().strip()
+            if staged and base == merge_base else "")
+    own = sides(head) if head and head != base else None
     if not staged:
         untracked = _git_bytes(root, "--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z")
         for path in (untracked or b"").decode("utf-8", "replace").split("\0"):
@@ -1442,15 +1468,6 @@ def diff_pulse(
                 changed[path] = (_untracked_lines(root / path), 0)
                 new.append(path)
     shown = list(dict.fromkeys(str(path) for path in paths)) if paths is not None else list(changed)
-    modules: list[tuple[GatedModule, int, int]] = []
-    for path in shown:
-        try:
-            modules.extend((module, *changed.get(module.path, (0, 0)))
-                           for module in iter_gated_modules(root, repo_paths=[path]))
-        except (OSError, ValueError):  # deleted, outside the checkout or not UTF-8 text: no size to show
-            continue
-    # Most grown first, then the largest: where the change put its weight.
-    modules.sort(key=lambda row: (row[2] - row[1], -row[0].line_count, row[0].path))
 
     def listed(items: list[str]) -> str:
         more = f" (+{len(items) - limit} more)" if len(items) > limit else ""
@@ -1460,7 +1477,29 @@ def diff_pulse(
     rows = {path: changed[path] for path in shown if path in changed and path.endswith((".py", ".js"))
             and "tests" in pathlib.PurePosixPath(path).parts[:-1]}
     python = [path for path in shown if path in changed and path.endswith(".py")]
-    at_base, current = _change_texts(root, base, staged, python, list(dict.fromkeys([*rows, *python])))
+    # Staged, a module's size is the index's (read in the same batch), never the worktree's later edits.
+    gated = [path for path in shown if _sizable_module_path(path)] if staged else []
+    from ouroboros import code_shape_facts as shapes
+
+    # Every changed governed text (a move between them is quiet); the staged change reads its own below.
+    governed = [] if own else [path for path in changed if shapes.governed_text(path)]
+    at_base, current = _change_texts(root, base, staged, [*python, *governed, shapes.MANIFEST_PATH], list(
+        dict.fromkeys([*rows, *python, *gated, *governed, shapes.MANIFEST_PATH, INVARIANTS])))
+    modules: list[tuple[GatedModule, int, int]] = []
+    for path in shown:
+        if staged:
+            if (text := current.get(path)) is not None and path in gated:
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
+                modules.append((GatedModule(path, len(text.splitlines()), len(text.encode())),
+                                *changed.get(path, (0, 0))))
+            continue
+        try:
+            modules.extend((module, *changed.get(module.path, (0, 0)))
+                           for module in iter_gated_modules(root, repo_paths=[path]))
+        except (OSError, ValueError):  # deleted, outside the checkout or not UTF-8 text: no size to show
+            continue
+    # Most grown first, then the largest: where the change put its weight.
+    modules.sort(key=lambda row: (row[2] - row[1], -row[0].line_count, row[0].path))
     created = set(new)
     # A side the file has but that was not read is unknown to both readers, never an addition or a deletion.
     unread = [path for path in python if at_base[path] is None and path not in created
@@ -1479,13 +1518,33 @@ def diff_pulse(
 
     added, deleted = sum(plus for plus, _ in changed.values()), sum(minus for _, minus in changed.values())
     named = f"{upstream.removeprefix('refs/remotes/')} merge-base {merge_base[:12]}"
-    since = (named if base == merge_base else f"HEAD (contribution diff from {named} unavailable)" if merge_base
-             else "HEAD (contribution base unavailable)")
+    since = (f"the subject's parent {base[:12]}" if subject_parent else named if base == merge_base else
+             f"HEAD (contribution diff from {named} unavailable)" if merge_base else "HEAD (contribution base unavailable)")
     sizes = [f"{module.path} {module.line_count} (+{plus}/-{minus})" for module, plus, minus in modules]
     fact = (f"Diff pulse since {since}: files {len(changed)}, lines +{added}/-{deleted} (net {added - deleted:+d}); "
-            f"new files: {listed(new)}; module lines (target {TARGET_MODULE_LINES}, cap {MAX_MODULE_LINES}): "
+            f"added paths: {listed(new)}; module lines (target {TARGET_MODULE_LINES}, cap {MAX_MODULE_LINES}): "
             f"{listed(sizes)}{suite}.")
-    return "\n".join(part for part in (fact, shape, book_balance_note(root, shown), DIFF_PULSE_QUESTION) if part)
+    # Where the body is touched the host names its manuals (BIBLE P1): owners per file, the directory fact (it
+    # follows the shown files like its siblings; Git's own rename detection tells a move), then the prose that left.
+    def contacts(base, changed, created, gone, shown, at_base, current):
+        moved = {}
+        if any(shapes.runtime_module(path) for path in gone) and any(
+                path in created and shapes.runtime_module(path) for path in shown):
+            pairs = (diff(base, "--name-status", "-M", "--diff-filter=R") or b"").decode("utf-8", "replace").split("\0")
+            moved = dict(zip(pairs[2::3], pairs[1::3]))
+        return shapes.contact_notes(shown, changed, created, gone, at_base, current, current[INVARIANTS], moved=moved,
+                                    locator=f"git diff {'--cached ' if staged else ''}{base[:12]} --")
+
+    if own:
+        prose = [path for path in own[0] if shapes.governed_text(path)]
+        notes = contacts(head, own[0], set(own[1]), own[2], list(own[0]) if paths is None else shown, *_change_texts(
+            root, head, staged, [*prose, shapes.MANIFEST_PATH], [*prose, shapes.MANIFEST_PATH, INVARIANTS]))
+        notes = [f"Of the staged change alone, since HEAD {head[:12]} (the totals above and the books' balance below "
+                 "are the contribution's):", *notes] if any(notes) else []
+    else:
+        notes = contacts(base, changed, created, gone, shown, at_base, current)
+    return "\n".join(part for part in (fact, shape, *notes, book_balance_note(root, shown, staged=staged),
+                                       DIFF_PULSE_QUESTION) if part)
 
 
 def compute_complexity_metrics(sections: List[Tuple[str, str]]) -> Dict[str, Any]:

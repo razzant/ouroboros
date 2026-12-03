@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import ouroboros.capability_evidence as ce
+from tests._ollama import install_http as install_http
 
 
 def test_route_fingerprint_stable_and_route_sensitive():
@@ -209,18 +210,24 @@ def test_provider_metadata_window_routes_openai_compatible(monkeypatch):
     assert ce._provider_metadata_window("gigachat", "GigaChat", "", allow_fetch=True) == (0, "")
 
 
-def test_probe_threads_api_key_through_metadata(tmp_path, monkeypatch):
-    """Onboarding's unsaved API key reaches metadata discovery."""
+def test_probe_threads_api_key_through_metadata(tmp_path, monkeypatch, install_http):
+    """Onboarding's unsaved API key reaches metadata discovery: the private server's program check (a synthetic
+    gateway that names none) and then its listing."""
+    from tests._ollama import GatewayHTTP
+
     seen = {}
 
     def metadata(model, base_url, allow_fetch, api_key=None, provider=""):
         seen["key"] = api_key
         return 0
 
+    gateway = install_http(GatewayHTTP())
     monkeypatch.setattr(ce, "_openai_compatible_metadata_window", metadata)
     ce.probe(tmp_path, provider="openai-compatible", model="m", base_url="http://x/v1",
              allow_fetch=True, force=True, api_key="THEKEY")
     assert seen["key"] == "THEKEY"
+    assert gateway.requests and {request.headers.get("authorization") for request in gateway.requests} == {
+        "Bearer THEKEY"} and gateway.chats == []
 
 
 def test_active_main_route_sets_cloudru_base_url():
@@ -637,10 +644,9 @@ def test_no_observation_non_claude_main_route_keeps_todays_initial_mode(tmp_path
     _DENSITY_MEMO.clear()
     (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
     core = context_fit.ContextCore(
-        base_prompt="p", bible_md="b", architecture_md="a", development_md="d",
+        base_prompt="p", bible_md="b", body_map="a", development_md="d",
         semi_stable_text="s", dynamic_text="y", user_content_json='"u"',
-        docs_need_development=False,
-    )
+        )
     env = SimpleNamespace(drive_root=str(tmp_path))
     monkeypatch.setattr(context_fit, "reference_doc_sections", lambda *a, **k: ([], ""))
 
@@ -697,10 +703,9 @@ def test_first_successful_call_seeds_density_so_the_next_projection_is_measured(
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     model = "anthropic/claude-fable-5"  # Claude-family, routed through OpenRouter
     core = context_fit.ContextCore(
-        base_prompt="p", bible_md="b", architecture_md="a", development_md="d",
+        base_prompt="p", bible_md="b", body_map="a", development_md="d",
         semi_stable_text="s", dynamic_text="y", user_content_json=json.dumps("u" * 200_000),  # comparable to the 50k send
-        docs_need_development=False,
-    )
+        )
     env = SimpleNamespace(drive_root=str(tmp_path))
     monkeypatch.setattr(context_fit, "reference_doc_sections", lambda *a, **k: ([], ""))
 
@@ -933,8 +938,8 @@ def test_a_cold_child_probes_its_own_route_and_a_failed_probe_stays_an_unknown(t
     monkeypatch.setattr(context, "_context_fit_route", resolver)
     monkeypatch.setattr(context_fit, "reference_doc_sections", lambda *a, **k: ([], ""))
     core = context_fit.ContextCore(
-        base_prompt="p", bible_md="b", architecture_md="a", development_md="d",
-        semi_stable_text="s", dynamic_text="y", user_content_json='"u"', docs_need_development=False)
+        base_prompt="p", bible_md="b", body_map="a", development_md="d",
+        semi_stable_text="s", dynamic_text="y", user_content_json='"u"')
     env, child = SimpleNamespace(drive_root=str(tmp_path)), {"delegation_role": "subagent",
                                                              "task_metadata": {"delegation_role": "subagent"}}
 

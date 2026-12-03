@@ -577,6 +577,28 @@ class TestBuildWindowsPs1:
             assert r"%ROOT%\_internal\repo.bundle" in src
             assert 'set "ROOT=%ROOT%\\_internal"' in src
 
+    def test_windows_cli_wrappers_isolate_module_search_from_caller_folder(self):
+        """``python -m`` prepends the caller's folder to ``sys.path``, so with a bare
+        ``-m`` an ``ouroboros`` package in the caller's folder (an extracted older
+        checkout) shadows the bundled modules. Both official wrappers run the bundle
+        interpreter with ``-P`` (safe path; the bundled Python is 3.12) so
+        ``PYTHONPATH=%ROOT%`` alone selects the bundle; ``%*`` and the caller's cwd
+        pass through unchanged (neither wrapper ``cd``s anywhere)."""
+        for name in ("packaging/cli/ouroboros.cmd", "packaging/cli/install-ouroboros-cli.cmd"):
+            src = _read(name)
+            module = "packaged_cli_install" if name.endswith("install-ouroboros-cli.cmd") else "packaged_cli"
+            assert re.search(rf'^"%PY%" -P -m ouroboros\.{module} %\*$',
+                             src, re.MULTILINE), f"{name} lost its -P module isolation"
+            assert not re.search(r"^\s*cd\b", src, re.MULTILINE | re.IGNORECASE), f"{name} must keep the caller's cwd"
+
+    def test_windows_install_cmd_pins_the_shipped_sibling_wrapper(self):
+        """``build_windows.ps1`` ships both wrappers beside each other in ``bin\\`` while
+        the cmd's ROOT resolves into ``_internal``: the recorded wrapper path must be
+        the installer's own folder, not ``%ROOT%\\bin`` (no such file ships there)."""
+        src = _read("packaging/cli/install-ouroboros-cli.cmd")
+        assert 'set "OUROBOROS_PACKAGED_CLI_WRAPPER=%~dp0ouroboros.cmd"' in src
+        assert r"%ROOT%\bin" not in src
+
     def test_source_handoff_interpreter_receives_the_desktop_extra(self):
         """The source launcher prepares pythonnet from python-standalone before importing webview."""
         runtime = _read("ouroboros/launcher_windows_runtime.py")
@@ -586,6 +608,23 @@ class TestBuildWindowsPs1:
         assert "desktop" in extras, f"python-standalone receives only extras {sorted(extras)}"
         assert "build" not in extras, "build tooling must stay out of the packaged interpreter"
         assert all(match.start() < _find_pyinstaller_cmd_pos(src) for match in installs)
+
+
+@pytest.mark.parametrize(("script", "proof"), [
+    ("build.sh", 'download_git_standalone.py --check "$APP_PATH/Contents/Frameworks/git-standalone"'),
+    ("build_linux.sh", "download_git_standalone.py --check dist/Ouroboros/_internal/git-standalone"),
+    ("build_windows.ps1", "download_git_standalone.py --check dist\\Ouroboros\\_internal\\git-standalone"),
+])
+def test_builds_stage_the_pinned_git_before_pyinstaller_and_prove_the_collected_copy(script, proof):
+    source = _read(script)
+    staging = re.search(r"scripts/download_git_standalone\.py\r?\n", source).start()
+    assert staging < _find_pyinstaller_cmd_pos(source) < source.index(proof)
+    if script == "build.sh":
+        signed = source[source.index('if [ "$SIGN_MODE" != "0" ]; then'):source.index("Skipping signing")]
+        assert signed.index('codesign --verify --strict --deep "$APP_PATH"') < signed.index(proof)
+    if script == "build_windows.ps1":  # Windows PowerShell 5 does not stop on a native failure by itself
+        for step in ("Git runtime staging", "Collected Git proof"):
+            assert f'Invoke-NativeChecked "{step}"' in source
 
 
 def test_python_standalone_pin_is_the_fixed_sqlite_release():
@@ -939,7 +978,7 @@ class TestMacOSSigning:
         # the Docker lane keeps its own container spelling here.
         shared = _read(".github/workflows/ui-browser.yml")
         assert "OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit" in shared
-        assert "tests/test_browser_tools_smoke.py -m browser" in shared
+        assert "tests/test_browser_tools_smoke.py tests/test_browser_download.py -m browser" in shared
         assert "Run Docker browser tools Chromium/WebKit smoke" in src
         assert "tests/test_browser_tools_smoke.py -m browser" in src
         assert "-e OUROBOROS_EXPECT_BROWSER_ENGINES=chromium,webkit" in src
@@ -1351,14 +1390,6 @@ def test_launcher_retains_cross_platform_runtime_hooks():
     reaper = _pkg_read("ouroboros/launcher_server_reaper.py")
     assert "kill_process_on_port(int(companion_port))" in reaper
     assert "force_kill_pid(child.pid)" in reaper
-
-
-@pytest.mark.skipif(not _BUNDLE_FILES_PRESENT, reason=_PACKAGING_SKIP_REASON)
-def test_launcher_preserves_macos_git_setup_path():
-    launcher_source = _pkg_read("launcher.py")
-    assert '_hidden_popen(["xcode-select", "--install"], bootstrap=True)' in launcher_source  # owned, no window flag off Windows
-    assert "Install Git (Xcode CLI Tools)" in launcher_source
-    assert "Installing... A system dialog may appear." in launcher_source
 
 
 def test_cross_platform_build_scripts_are_present():

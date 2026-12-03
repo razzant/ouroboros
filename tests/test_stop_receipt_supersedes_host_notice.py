@@ -500,7 +500,7 @@ def test_a_send_landing_after_its_row_left_the_owed_set_gets_its_receipt_without
         if receipt is not None:
             assert delivery._handle_send_message(dict(receipt), chat.ctx)  # the Stop receipt lands
         else:
-            for n in range(td._PENDING_CAP):  # newer owed messages take its slot
+            for n in range(td.PENDING_CAP):  # newer owed messages take its slot
                 notice(chat, task=f"n{n}", text=f"Newer answer {n}.", origin=TERMINAL_ORIGIN_MODEL_FINAL)
 
     chat.during[did] = meanwhile

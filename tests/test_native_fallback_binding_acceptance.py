@@ -20,37 +20,13 @@ from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.model_wait import ModelWaitInterrupted
 from ouroboros.tools.control_runtime import _switch_model
 from tests._usage_store_testing import attempt_rows_in_start_order
-from tests.test_llm_claudexor import MODEL, ROUTE, ledger, result
-from tests.test_llm_claudexor import setup as gateway_fixture
-from tests.test_model_wait import live_wait as wait_fixture
-from tests.test_model_wait_controls import _loop_tools
-from tests.test_subscription_main_wait import main_call as main_call_fixture
 from tests._cases import case_folders, chosen_rows
-
-setup = gateway_fixture
-live_wait = wait_fixture
-main_call = main_call_fixture
-ROUTE_B = {**ROUTE, "credentialProfileId": "account-b", "accountFingerprint": "fingerprint-b"}
-ROUTE_C = {**ROUTE, "credentialProfileId": "account-c", "accountFingerprint": "fingerprint-c"}
-
-
-def _reply(route, message):
-    row = result(route=route)
-    row["message"] = message
-    return row
-
-
-def _bounded_creates(monkeypatch, gateway, maximum):
-    create = gateway.create_model_operation
-
-    def checked(*args, **kwargs):
-        if len(gateway.creates) >= maximum:
-            pytest.fail("unexpected extra model operation; the test must not retry into success")
-        return create(*args, **kwargs)
-
-    monkeypatch.setattr(gateway, "create_model_operation", checked)
-
-
+from tests._native_model_testing import (
+    MODEL, ROUTE, ROUTE_B, ROUTE_C, _bounded_creates, _capacity_main, _loop_tools, _reply, _run_denial_loop,
+    live_wait as live_wait, main_call as main_call, result, setup as setup,
+)
+from tests.test_llm_claudexor import ledger
+from tests.test_nano_local_exact import _local_lane
 @pytest.mark.parametrize(("primary_account", "role", "direct"), [
     pytest.param("account-a", "main", False, id='pinned-A-main-False'),
     pytest.param("account-a", "consciousness", True, id='pinned-A-consciousness-True'),
@@ -384,7 +360,7 @@ def test_transient_cooldown_keeps_other_native_account_available(main_call, monk
 
 @pytest.mark.parametrize(("primary_account", "choice"), [("account-a", "return"), ("", "wait")])
 def test_primary_choice_survives_shared_cold_continuation(main_call, monkeypatch, choice, primary_account):
-    from ouroboros import budget_pause, loop_model_call, owner_wait
+    from ouroboros import budget_pause, loop_routes, owner_wait
     from ouroboros.model_slots import route_binding
 
     ctx, _gateway, owner, _events, _decide, _observations = main_call
@@ -414,7 +390,7 @@ def test_primary_choice_survives_shared_cold_continuation(main_call, monkeypatch
         ctx.tools, state, ctx.messages, {}, {}, set(), budget_remaining_usd=5.0)
     assert budget_pause.budget_pause_row(ctx.drive_root, inner.task_id)["state"] == budget_pause.STATE_RESUMED
     assert any("after an explicit Resume (" in str(row.get("content")) for row in ctx.messages)  # a grant naming nobody
-    model, local, effort, plan, _mode = loop_model_call._apply_round_route_overrides(
+    model, local, effort, plan, _mode = loop_routes._apply_round_route_overrides(
         inner, ctx.tools, ctx.messages, (model, local, effort), restored_plan, mode, "max", [])
     assert plan.model_role == "main" and inner.route_wait_on_primary is (choice == "wait")
     assert route_binding(model, local, plan.model_role, overrides=owner.overrides) == (MODEL, False, primary_account)
@@ -674,11 +650,6 @@ def _denial_main(monkeypatch, ctx, owner, *, fallbacks):
     return tools
 
 
-def _run_denial_loop(ctx, tools, events):
-    return loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda *_a, **_k: None, queue.Queue(),
-                             task_id="task-one", drive_root=ctx.drive_root, event_queue=events, initial_effort="high")
-
-
 def _decoys(count=4):
     return [_reply(ROUTE_B, {"role": "assistant", "content": "A re-send or alternative answered."}) for _ in range(count)]
 
@@ -713,3 +684,138 @@ def test_denial_from_the_first_alternative_sends_nothing_after_it(main_call, mon
     assert attempt_rows_in_start_order(ctx.drive_root)[-1]["state"] == "settled"
     assert "A re-send or alternative answered." not in text
     assert _WORDS in usage.get("terminal_provider_notice", text)
+
+
+@pytest.mark.parametrize(("vendor_code", "spare", "kind", "reason", "notice"), [
+    ("server_is_overloaded", "small", "provider_transient", "provider_unavailable", "reported overload"),
+    ("", "small", "provider_transient", "provider_unavailable", "returned a server error"),
+    ("server_is_overloaded", "fits", None, "final_message", ""),
+    ("context_length_exceeded", "small", "context_overflow", "context_capacity", "Context-size recovery ended"),
+    ("server_is_overloaded", "later-failure", "bad_request", "provider_unavailable", "a rejected request"),
+    ("server_is_overloaded", "fitting-400", "bad_request", "provider_unavailable", "a rejected request"),
+    ("invalid_value", "later-503", "provider_transient", "provider_unavailable", "returned a server error"),
+    ("invalid_value", "small", "bad_request", "provider_unavailable", "a rejected request"),
+    ("rate_limit_exceeded", "small", "provider_transient", "provider_unavailable", "a rate limit"),
+    ("rate_limit_exceeded", "fitting-400", "bad_request", "provider_unavailable", "a rejected request"),
+    ("server_is_overloaded", "sse-small", "provider_transient", "provider_unavailable", "reported overload"),
+    ("server_error", "sse-small", "provider_transient", "provider_unavailable", "returned a server error"),
+    ("server_is_overloaded", "sse-none", "provider_transient", "provider_unavailable", "reported overload"),
+    ("server_error", "sse-none", "provider_transient", "provider_unavailable", "returned a server error"),
+])
+def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call, monkeypatch, vendor_code,
+                                                                      spare, kind, reason, notice):
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, SIZE_REFUSAL_KEY
+    from ouroboros.outcomes import derive_loop_outcome
+
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=400_000 if spare in {"fits", "fitting-400"} else 150_000,
+                           third=spare in {"later-failure", "later-503"})
+    if spare == "sse-none":
+        monkeypatch.delenv("OUROBOROS_MODEL_FALLBACKS")
+    size = vendor_code == "context_length_exceeded"
+    primary_bad = size or vendor_code == "invalid_value"
+    primary_rate_limited = vendor_code == "rate_limit_exceeded"
+    sse = spare.startswith("sse-")
+    first_count = 1 if primary_bad else 6
+    if size:  # this control supplies no successful reduction; refusal passes have their own tests
+        monkeypatch.setattr("ouroboros.loop_model_call._apply_refusal_pass", lambda *_a, **_kw: False)
+    gateway.results = [result(outcome="failed", route=ROUTE, problem={
+        "code": "invalid_request" if primary_bad else "provider_failed", "message": "Synthetic provider reply",
+        "retryable": not (primary_bad or sse), "context": ({"httpStatus": 400 if primary_bad else 429 if primary_rate_limited else 503} if vendor_code
+            not in {"server_is_overloaded", "server_error"} else {}) | ({"vendorCode": vendor_code} if vendor_code else {})
+            | ({"stage": "event"} if sse else {}),
+    })] * first_count
+    if spare == "fits":
+        gateway.results.append(_reply(ROUTE_B, {"role": "assistant", "content": "Spare answered"}))
+    if spare in {"later-failure", "fitting-400"}:
+        gateway.results.append(result(outcome="failed", route=ROUTE_B, problem={
+            "code": "unsupported_parameter", "message": "Synthetic unsupported parameter", "retryable": False,
+            "context": {"httpStatus": 400},
+        }))
+    if spare == "later-503":
+        gateway.results.extend([result(outcome="failed", route=ROUTE_B, problem={
+            "code": "provider_failed", "message": "Synthetic service unavailable", "retryable": True,
+            "context": {"httpStatus": 503},
+        })] * fallback_cooldown.attempts_per_model())
+    gateway.dispatch = ["response_received"] * len(gateway.results)
+    _bounded_creates(monkeypatch, gateway, len(gateway.results))
+
+    notes = []
+    text, usage, trace = loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda text, **_kw: notes.append(text),
+                                         queue.Queue(), task_id="task-one", drive_root=ctx.drive_root,
+                                         event_queue=events, initial_effort="high")
+    accounts = [payload["account"]["profileId"] for payload, _key in gateway.uploads]
+    assert accounts == ["account-a"] * first_count + ["account-b"] * (len(gateway.results) - first_count)
+    assert len(gateway.creates) == len(accounts)
+    assert derive_loop_outcome(text, usage, trace)["reason_code"] == reason
+    assert usage.get("_last_llm_error_kind") == kind
+    if spare == "fits":
+        assert text == "Spare answered" and SIZE_REFUSAL_KEY not in usage
+        return
+    terminal = usage["terminal_provider_notice"]
+    assert notice in terminal
+    if spare in {"sse-none", "fitting-400"}:
+        assert "not sent" not in terminal and FALLBACK_PRESEND_SIZE_KEY not in usage
+        if spare == "fitting-400":
+            assert usage["_last_llm_failure"]["status_code"] == 400
+            assert usage["_last_llm_failure"]["requested_profile"] == "account-b"
+            assert any(note.startswith("⚡ Fallback: the last attempt, on ") and
+                       "ended without a usable reply after a rejected request" in note for note in notes)
+    else:
+        assert any(note.startswith("⚡ Fallback: the request to ") and
+                   note.endswith(" was not sent because it did not fit that context window.") for note in notes)
+        assert not any(note.startswith("⚡ Fallback: the last attempt, on ") for note in notes)
+        slot = usage[SIZE_REFUSAL_KEY]
+        assert slot["route_fp"] == f"capacity-account-{'c' if spare in {'later-failure', 'later-503'} else 'b'}"
+        assert slot["basis"] == "known_window_prediction" and "The last alternative was not sent" in terminal
+        assert usage["_last_llm_failure"]["failure_code"] == "context_overflow"
+        deciding = usage[FALLBACK_PRESEND_SIZE_KEY]
+        assert deciding["failure"]["requested_profile"] == ("account-b" if spare in {"later-failure", "later-503"} else "account-a")
+        if size:
+            assert deciding["size"]["route_fp"] == "capacity-account-a"
+        elif kind == "provider_transient" and not primary_rate_limited:
+            cause = "server_is_overloaded" if vendor_code == "server_is_overloaded" else "server_error"
+            assert usage["terminal_provider_cause"] == cause
+            assert "The model provider" in terminal.splitlines()[0]
+            assert "claudexor::" not in terminal.splitlines()[0]
+            assert "task's Logs" in terminal.split("\n", 1)[1]
+            assert "The last alternative was not sent because the request did not fit its context window." in terminal
+            if vendor_code not in {"server_is_overloaded", "server_error"}:
+                assert deciding["failure"]["status_code"] == 503
+                assert deciding["failure"]["provider_code"] not in {"server_is_overloaded", "server_error"}
+        else:
+            assert "terminal_provider_cause" not in usage
+            assert deciding["failure"]["status_code"] == (429 if primary_rate_limited else 400)
+    if not size and spare != "later-503":
+        assert CONTEXT_REFUSAL_ROUND_KEY not in usage
+        assert "context_view_renewed" not in (ctx.drive_logs / "events.jsonl").read_text()
+
+
+def test_native_fallback_exact_local_nano_refusal_preserves_server_reply(main_call, monkeypatch):
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, SIZE_REFUSAL_KEY
+    from ouroboros.outcomes import derive_loop_outcome
+
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=400_000)
+    local_lane = _local_lane(ctx.drive_root, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "nano")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "synthetic-local")
+    monkeypatch.setenv("USE_LOCAL_FALLBACK", "true")
+    local_lane["window"], local_lane["count"] = 400_000, lambda _payload: 399_000
+    monkeypatch.setattr(ctx.llm, "_get_local_client", local_lane["client"]._get_local_client)
+    gateway.results = [result(outcome="failed", route=ROUTE, problem={
+        "code": "provider_failed", "message": "Synthetic overload", "retryable": True,
+        "context": {"vendorCode": "server_is_overloaded"},
+    })] * 6
+    gateway.dispatch = ["response_received"] * 6
+    _bounded_creates(monkeypatch, gateway, 6)
+    text, usage, trace = _run_denial_loop(ctx, tools, events)
+    assert len(gateway.creates) == 6 and not local_lane["sent"]
+    assert local_lane["measured"] and usage[SIZE_REFUSAL_KEY]["basis"] == "exact_local_count"
+    rows = attempt_rows_in_start_order(ctx.drive_root)
+    assert len(rows) == 6 and all(row["state"] == "settled" for row in rows)
+    assert not usage["_last_llm_failure"].get("attempt_custody_state")
+    assert derive_loop_outcome(text, usage, trace)["reason_code"] == "provider_unavailable"
+    assert usage[FALLBACK_PRESEND_SIZE_KEY]["failure"]["requested_profile"] == "account-a"
+    assert "reported overload" in usage["terminal_provider_notice"]

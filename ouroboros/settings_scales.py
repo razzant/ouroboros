@@ -393,10 +393,11 @@ def optional_bound_value(key: str, raw: Any) -> Optional[int]:
 def defaults_for_settings_document(document_present: bool) -> dict:
     """The defaults a reader merges under the settings document: the shipped values, with each
     optional bound's finite legacy value while a document exists (``OPTIONAL_BOUND_LEGACY``).
-    Every writer that creates a document persists a defaults-merged one (the context-mode
-    compatibility pass only rewrites an existing document), so only a document an earlier
-    release or a harness wrote without the key falls to the legacy value. Every view carries
-    the owner cap's format marker, so the first save of a fresh install keeps a cap it sets."""
+    A writer that creates a document keeps each bound in force: a whole document carries its
+    merged value, an owner's partial write saves it where its absence would turn finite
+    (``gateway.owner_authorship``), and the context-mode compatibility pass only rewrites an
+    existing document. Every view carries the owner cap's format marker, so the first save of
+    a fresh install keeps a cap it sets."""
     defaults = {**SETTINGS_DEFAULTS, **{marker: 1 for _key, _saved, marker in _UNCHOSEN_SAVED}}
     if document_present:
         defaults.update(OPTIONAL_BOUND_LEGACY)

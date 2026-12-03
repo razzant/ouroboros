@@ -47,14 +47,15 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from ouroboros import chat_chain, memory_inventory, memory_view_events
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, LEGACY_ROOM_LABEL, legacy_frontier, row_lineage
 from ouroboros.chronicle_store import (CHILD_DRAFT_RIGHT, DELEGATED_FOCUS_ROLES, ChronicleStore, capture, draft_signer,
-                                       is_late_review_mark, source_time_span)
+                                       source_time_span)
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (RoomLabelResolver, is_presence_task, render_memory_row, render_row_text, stamp_summary,
                                            row_class, warm_lineage)
-from ouroboros.mark_anchors import describe as describe_anchor
 from ouroboros.memory_view_account import (account_entries, account_lines, accounts_line, fix_map, quote_line as quote_line,
                                          page_quote_lines, story_quote_rows as story_quote_rows, told_here, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status, retold_lines
+from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _marks_text, _portable_ref, source_reader
+from ouroboros.memory_view_parts import mapping as _mapping, rendered as _rendered
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 
@@ -78,17 +79,8 @@ _HOST_FACTS, _KINDLESS = frozenset({"host_task_facts"}), frozenset({"", None})
 CHILD_ROLE_TEXT = "Read memory or sources whenever they could change what you do, and name what you read in your answer. " + CHILD_DRAFT_RIGHT
 
 
-def _mapping(value: Any) -> Mapping[str, Any]:
-    return value if isinstance(value, Mapping) else {}
-
-
 # One display of a stored moment for every reader (``memory_inventory.minute``); the old names stay for callers.
 _minute, _period = memory_inventory.minute, memory_inventory.period_text
-
-
-def _rendered(lines, kind="framing", sources=(), form="whole", room_id=None):
-    """An optional inspection sink observes these exact lines, without choosing their form."""
-    return lines
 
 
 def room_labeler(root: pathlib.Path) -> Callable[..., str]:
@@ -283,14 +275,22 @@ class MemoryViewSnapshot:
     def active(self) -> bool:
         return self.store_status.get("state") == "active"
 
-    def piece(self, key: Any, make: Callable[[], str]) -> int:
+    def __getstate__(self) -> Dict[str, Any]:
+        """Its declared fields only: a pickled or copied snapshot starts without the prices a walk stored on this object
+        (some keyed by its rows' identities), as ``dataclasses.replace`` and ``snapshot_json`` already do."""
+        return {field.name: getattr(self, field.name) for field in dataclasses.fields(self)}
+
+    def piece(self, key: Any, make: Callable[[], str], count: Optional[Callable[[], int]] = None) -> int:
         """The characters one local form of this view adds to a request's JSON, made once for this snapshot by building
-        its text (``view_pieces``); a whole text's price is their sum (``room_chars``). Only the count stays, as the
+        its text (``view_pieces``), or by ``count`` where that form has its own exact price (this room's block,
+        ``room_block_chars``); a whole text's price is their sum (``room_chars``). Only the count stays, as the
         floor prices far more forms than it delivers: delivery builds its texts again (``render_story`` and
         ``render_room``). A non-field attribute like the floor's element table: ``snapshot_json``, equality and
         ``dataclasses.replace`` never see it, and it lives as long as the snapshot object."""
         pieces = self.__dict__.setdefault("_pieces", {})
-        if key not in pieces:
+        if key not in pieces and count is not None:
+            pieces[key] = count()
+        elif key not in pieces:
             counted("view_pieces", key=(id(self), key))
             pieces[key] = json_chars(make())
         return pieces[key]
@@ -594,7 +594,7 @@ def _row_line(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[
     row = texts.get(entry[0]["row_sha256"])
     if row is None:
         return _row_head(entry, author) + " (row unreadable by its address)"
-    return render_memory_row(entry[0], row, author=author, indent=INDENT)
+    return render_memory_row(entry[0], row, author=author, indent=INDENT, model_reply=True)
 
 
 def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]]) -> Dict[str, Any]:
@@ -604,12 +604,13 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     from ouroboros.memory_view_work import speech_facts
 
     row = texts.get(entry[0]["row_sha256"])
-    return {**speech_facts(row or entry[1], author), "owner_side": owner_speech(entry[1], author),
+    facts = speech_facts(row or entry[1], author)
+    return {**facts, "owner_side": owner_speech(entry[1], author),
             "ref": f"chat {entry[0]['chat_id']} / {entry[1].get('client_message_id') or ''}",
             "text_sha256": sha256_text(str(row.get("text") or "")) if row else "",
             "line": _row_line(entry, author, texts), "head": _row_head(entry, author), "kind": author.get("kind"),
-            "address": chat_chain.format_address(entry[0]), "ts": entry[1].get("ts"),
-            "chars": entry[1].get("text_chars", 0), "pos": entry[2]}
+            "address": chat_chain.format_address(entry[0]), "ts": entry[1].get("ts"), "pos": entry[2],
+            "chars": len(facts["program_words"]) if "program_words" in facts else entry[1].get("text_chars", 0)}
 
 
 def _typed_fact(meta: Mapping[str, Any]) -> str:
@@ -856,91 +857,6 @@ def _room_legacy(store: ChronicleStore, record: Mapping[str, Any], units: Mappin
             "period": _legacy_period(period, _mapping(record.get("metadata")).get("legacy_range_text"))}
 
 
-def _mark_target(target: Any) -> str:
-    target = _mapping(target)
-    if target.get("kind") == "chronicle":
-        return f"node {target.get('id')}"
-    if target.get("kind") == "chat_row" and target.get("row_sha256"):
-        return chat_chain.format_address(dict(target))
-    if target.get("kind") == "task":
-        return f"task {target.get('task_id')}"
-    location = f" at {target['location']}" if target.get("location") else ""
-    return f"source {target.get('path') or target.get('kind') or 'not recorded'}{location}"
-
-
-def _portable_ref(target: Mapping[str, Any]) -> dict:
-    return {key: target[key] for key in ("kind", "root", "path", "size", "sha256", "task_id") if key in target}
-
-
-def source_reader(target: Mapping[str, Any], source_read: Any = None) -> str:
-    """The reader a retained-source target names to every focus: the writer's explicit reader, else
-    ``memory_read`` over the compact ref, verified on read. An author's own ``read`` recipe resolves in
-    the author's drive only, so it never travels (BIBLE P1: a source this actor can actually resolve)."""
-    if isinstance(source_read, Mapping):
-        return f"{source_read.get('tool')}({json.dumps(source_read.get('arguments') or {}, ensure_ascii=False, sort_keys=True)})"
-    ref = _portable_ref(target)
-    return f"memory_read(source_ref={json.dumps(ref, ensure_ascii=False, sort_keys=True)})"
-
-
-def _late_review_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dict[str, Any]:
-    """A host-kept late review of this room (``late_review_marks``): its words, when it settled, its full source and
-    its release. Other rooms' late reviews are no entries: the waiting facts count them (``memory_waiting.measure``)
-    and ``memory_read(room_id='late_reviews')`` lists them by room and work."""
-    review, target = _mapping(mark.get("review")), _mapping(mark.get("target_ref"))
-    return {"id": mark["id"], "scope": "room", "room": label(mark.get("room_id")),
-            "text": str(mark.get("text") or ""),
-            "by": "host", "date": _minute(mark.get("ts")).split(" ")[0], "target": _mark_target(target), "quote": "",
-            "late_review": {"task_id": str(review.get("task_id") or ""),
-                            **({"source_ref": _portable_ref(target)} if target.get("kind") == "task_source"
-                               and not review.get("source_read") else {}),
-                            "source": source_reader(target, review.get("source_read")),
-                            "sha256": str(target.get("sha256") or "")}}
-
-
-def mark_in_view(mark: Mapping[str, Any], spec: ViewSpec, *, running: bool = False) -> bool:
-    """Whether a role keeps a mark in view by its scope: none, every room's, or this room's and the global ones.
-    A focus already running meets later changes of its room's (``spec.room_id``: the room it is in now) and the
-    global ones only, whatever its start view holds (``mark_anchors.append_mark_changes``)."""
-    if spec.marks == "none":
-        return False
-    return (spec.marks == "all" and not running) or mark.get("scope") == "global" or str(mark.get("room_id")) == spec.room_id
-
-
-def mark_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dict[str, Any]:
-    """A mark as every view names it: its words, who marked it and when, its target, its quote while visibility
-    is full, and the action it is tied to."""
-    author = _mapping(mark.get("author"))
-    by = _mapping(author.get("focus")).get("role") or (
-        "the old dialogue writer" if author.get("kind") == "legacy_helper" else author.get("kind") or "not recorded")
-    return {"id": mark["id"], "scope": str(mark.get("scope") or "room"),
-            "room": label(mark.get("room_id")), "text": str(mark.get("text") or ""), "by": str(by),
-            "date": _minute(mark.get("ts")).split(" ")[0], "target": _mark_target(mark.get("target_ref")),
-            "quote": str(mark.get("quote") or "") if mark.get("visibility", "full") == "full" else "",
-            "anchor": describe_anchor(mark["anchor"]) if isinstance(mark.get("anchor"), dict) else ""}
-
-
-def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], marks=None) -> List[Dict[str, Any]]:
-    """The acting marks a role keeps in view (``mark_in_view``).
-
-    Late review feedback the host keeps in view belongs to the room of its work whatever the role's
-    mark scope: that room holds its words, every role alike. Other rooms' late reviews are counted in the
-    waiting facts and listed by room and work on request, never enumerated here: a wake once drew one
-    pointer per foreign mark, hundreds of addresses on every start, beside the waiting line that already
-    counted them (one source delivered twice; BIBLE P1).
-    """
-    if spec.marks == "none":
-        return []
-    marks = store.active_marks(None) if marks is None else marks
-    entries = []
-    for mark in (mark for mark in marks if mark_in_view(mark, spec)):
-        if is_late_review_mark(mark):
-            if str(mark.get("room_id")) == spec.room_id:
-                entries.append(_late_review_entry(mark, label))
-            continue
-        entries.append(mark_entry(mark, label))
-    return sorted(entries, key=lambda entry: (entry["scope"] == "global", "" if entry["scope"] == "global" else entry["room"]))
-
-
 def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, label: Callable[..., str],
                   story: List[Dict[str, Any]] = ()) -> tuple:
     """``(this room, my other conversations, marks, waiting, acting)`` from the same captured rows, notes and active
@@ -985,7 +901,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         from ouroboros.memory_waiting import measure
 
         waiting = measure(marks, notes, [p for p in projects if "closed" not in p] if projects is not None else None,
-                          groups)
+                          groups, store.waiting_drafts())
     return room, groups, _capture_marks(store, spec, label, marks), waiting, marks
 
 
@@ -1175,14 +1091,21 @@ def _row_opening(item: Mapping[str, Any], what: str) -> str:
     return f"{item['head']} ({what}, {item['chars']} chars; opening, no retelling): " + " ".join(opening)[:160]
 
 
-def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
+def rows_span(items: List[Dict[str, Any]]) -> Tuple[Any, ...]:
+    """All a range line reads of its rows (``_rows_line``): how many, how many are my replies and reactions, and the
+    time and address of the first and the last by position; a price of the line is keyed by it. The times are the text
+    ``_minute`` reads: an imported row may keep a recorded timestamp that is an object, which no key can hold."""
     first, last = min(items, key=lambda i: i['pos']), max(items, key=lambda i: i['pos'])
-    mine = sum(item['kind'] == 'ouroboros' for item in items)
-    reactions = sum(item['kind'] == 'place_fact' for item in items)
-    return (f"{len(items)} earlier rows, oldest first, by address ({mine} my replies, "
-            f"{len(items) - mine - reactions} people's words{f', {reactions} reactions' if reactions else ''}), "
-            f"{_minute(first['ts'])} → {_minute(last['ts'])}; "
-            f"memory_read(room_id='{room['room_id']}', rows=true, from='{first['address']}', to='{last['address']}'). "
+    return (len(items), sum(item['kind'] == 'ouroboros' for item in items), sum(item['kind'] == 'place_fact' for item in items),
+            str(first['ts']), first['address'], str(last['ts']), last['address'])
+
+
+def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
+    count, mine, reactions, first_ts, first, last_ts, last = rows_span(items)
+    return (f"{count} earlier rows, oldest first, by address ({mine} my replies, "
+            f"{count - mine - reactions} people's words{f', {reactions} reactions' if reactions else ''}), "
+            f"{_minute(first_ts)} → {_minute(last_ts)}; "
+            f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}'). "
             "Verbatim rows within this range remain below in place.")
 
 
@@ -1250,7 +1173,7 @@ def _pages_line(status: Mapping[str, Any]) -> str:
 STORY_STEPS = ("F3", "F5l", "F5", "F5a", "F7")  # F7 affects only the story's human quotes
 
 
-def render_story(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW) -> str:
+def render_story(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, part=_rendered) -> str:
     """Block B's tail, ``## My story``: the settled retellings, then the pages not yet folded, then the status.
 
     Every unfolded retold record is whole, then my parts and selected accounts, then the pages no
@@ -1263,7 +1186,7 @@ def render_story(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW) ->
     """
     key = _story_key(level)
     counted("view_renders", key=("story", id(snapshot), key))
-    return _story_text(snapshot, dict(key))
+    return _story_text(snapshot, dict(key), part=part)
 
 
 def _story_key(level: FloorLevel) -> Tuple[Any, ...]:
@@ -1350,51 +1273,22 @@ def _notes_line(notes: List[Dict[str, Any]]) -> str:
             f"ids: {', '.join(note['id'] for note in notes)} (memory_read(node_id=…))")
 
 
-def _room_note_lines(notes: List[Dict[str, Any]], gone: Mapping[str, Any], part=_rendered) -> List[str]:
+def _room_note_lines(notes: List[Dict[str, Any]], gone: Mapping[str, Any], part=_rendered, put=None) -> List[str]:
+    """This room's unsealed notes; ``put``: each run goes through it instead (``_room_runs``), keyed by what it reads."""
+    lines: List[str] = []
+    put = put or (lambda _key, make, *how: lines.extend(part(make(), *how)))
     addressed = set(gone.get('F8', ()))
-    aggregate = [note for note in notes if note['id'] in addressed] if gone.get('F8a') else []
-    lines = []
-    for note in notes:
+    members = [n for n, note in enumerate(notes) if note['id'] in addressed] if gone.get('F8a') else []
+    aggregate = [notes[n] for n in members]
+    for n, note in enumerate(notes):
         if aggregate and note is aggregate[0]:
-            lines += part([_notes_line(aggregate)], "notes", aggregate, "count")
+            put(("note list", tuple(members)), lambda: [_notes_line(aggregate)], "notes", aggregate, "count")
         if note['id'] not in addressed:
-            lines += part(_note_lines([note]), "note", [note])
+            put(("note", n, "whole"), lambda: _note_lines([note]), "note", [note])
         elif not aggregate:
-            lines += part([_note_pointer(note)], "note", [note],
-                          "lead" if "lead_rule" in note else "opening")
+            put(("note", n, "label"), lambda: [_note_pointer(note)], "note", [note],
+                "lead" if "lead_rule" in note else "opening")
     return lines
-
-
-_LATE_REVIEW_INTRO = ("Reviewer feedback that settled after its work ended, kept here by the host for this room "
-                      "until {who}. It is advice, not a decision or a veto; releasing it says it was dealt with, "
-                      "not that it was agreed with.")
-
-
-def _late_reviews_text(marks: List[Dict[str, Any]], role: str, part=_rendered) -> str:
-    """This room's late reviews; a delegated helper reads who releases them (``chronicle_store``), not a call it cannot make."""
-    helper = role in DELEGATED_FOCUS_ROLES
-    who = ("the integrating mind releases it; as a delegated helper I report what matters in it" if helper
-           else "I release it with my reason")
-    lines = part(["## Late review feedback (host)", "", _LATE_REVIEW_INTRO.format(who=who)])
-    for mark in marks:
-        late = mark["late_review"]
-        release = "" if helper else f"; memory_mark(release_ids=['{mark['id']}'], reason=…)"
-        lines += part([f"- [{mark['room']}; kept since {mark['date']}] " + _indented(mark["text"]).lstrip(),
-                  f"{INDENT}full source (sha256 {late['sha256'][:12]}): {late['source']}{release}"], "late_review", [mark])
-    return "\n".join(lines)
-
-
-def _marks_text(marks: List[Dict[str, Any]], part=_rendered) -> str:
-    lines = part(["## Marks I keep in view", ""])
-    for mark in marks:
-        entry = [f"- [{mark['scope']}; {mark['room']}] " + _indented(mark["text"]).lstrip()
-                     + f" — marked by {mark['by']} on {mark['date']}; target {mark['target']}; "
-                     + (f"also shown after a task's first call matching {mark['anchor']}; " if mark.get("anchor") else "")
-                     + f"memory_mark(release_ids=['{mark['id']}'], reason=…)"]
-        if mark.get("quote"):
-            entry.append(f"{INDENT}quote: " + _indented(mark["quote"]).lstrip())
-        lines += part(entry, "mark", [mark])
-    return "\n".join(lines)
 
 
 def _room_heading(room: Mapping[str, Any]) -> str:
@@ -1408,100 +1302,139 @@ def _room_text(room: Mapping[str, Any], gone: Mapping[str, List[str]], part=_ren
     root's sealed rows of its human (``project_words``; folded by F7 into dated addresses), notes, two lanes, and last
     the standing facts that change with every row (so the room's earlier bytes stay a reusable prefix). The heading
     names the chat id its rows read in, which a ``row:`` address need not carry (``memory_view_work.row_reader``)."""
-    from ouroboros.owner_words import _FRAMES, _HEADINGS
-    from ouroboros.memory_view_work import folded_work_rows, task_line, works, task_gist_line, task_gists_before_work_lines, row_reader
+    lines: List[str] = []
+    _room_runs(room, gone, lambda _key, make, *how: lines.extend(part(make(), *how)), lambda: len(lines))
+    return "\n".join(lines)
 
+
+def room_block_chars(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]]) -> int:
+    """``json_chars(_room_text(snapshot.room, gone))`` from its runs (``_room_runs``): each run's escaped characters and
+    lines are taken once per key on this snapshot, and lines join by a newline, two escaped characters (the escape is
+    per character). A new level so prices only the runs whose form it changed; delivery still draws the room whole."""
+    from ouroboros.memory_view_work import snapshot_works
+
+    runs, total = snapshot.__dict__.setdefault("_room_runs", {}), [0, 0]
+
+    def put(key, make, *_how):
+        if key not in runs:
+            counted("view_pieces", key=(id(snapshot), ("room run", key)))
+            drawn = make()
+            runs[key] = sum(map(json_chars, drawn)), len(drawn)
+        total[0], total[1] = total[0] + runs[key][0], total[1] + runs[key][1]
+    _room_runs(snapshot.room, gone, put, lambda: total[1], snapshot_works(snapshot))
+    return total[0] + 2 * (total[1] - 1)
+
+
+def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[..., None], drawn: Callable[[], int],
+               works: Optional[List[Any]] = None) -> None:
+    """The room block's runs of lines, in order, each through ``put(key, make, kind, sources, form)``: ``make()`` draws
+    the run and ``key`` names it (its source by position in the captured room) with every fact of ``gone`` ``make``
+    reads, so equal keys draw equal lines on one snapshot. ``drawn()``: the lines so far. ``works``: the room's works."""
+    from ouroboros.owner_words import _FRAMES, _HEADINGS
+    from ouroboros.memory_view_work import (task_line, task_gist_line, task_gists_before_work_lines, row_reader,
+                                            work_folds, work_line, works as works_of)
+
+    works = works_of(room) if works is None else works
     retold, mine, people, facts = (set(gone.get(step, ())) for step in ("F4", "F2", "F7", "F1"))
+    owners = set(gone.get("F7", ()))
     people |= set(gone.get("F7p", ()))
     bare = {ident[5:] for ident in mine | people if ident.startswith("bare:")}
     mine |= {ident[5:] for ident in mine if ident.startswith("bare:")}
     people |= {ident[5:] for ident in people if ident.startswith("bare:")}
-    lines = part([f"{_room_heading(room)} — head {room['head']}"])
+    put(("heading",), lambda: [f"{_room_heading(room)} — head {room['head']}"])
     for moved, heading in ((False, "### Retold before the update (helper retelling, not lived)"),
                            (True, "### Transferred memory (author and transfer named per record)")):
         if items := [item for item in room["legacy"] if item.get("transfer", False) is moved]:
-            lines += part(["", heading])
-            for item in items:
-                lines += part([_retold(item, item["id"] in retold)], "room_record", [item],
-                              "address" if item["id"] in retold else "whole")
+            put(("legacy", moved), lambda: ["", heading])
+            for n, item in enumerate(items):
+                short = item["id"] in retold
+                put(("legacy", moved, n, short), lambda: [_retold(item, short)], "room_record", [item],
+                    "address" if short else "whole")
     if room["under_parts"]:
-        lines += part(["", "### Pages under my parts" if all(i["part"] for i in room["under_parts"])
-                      else "### Pages of this room"])
-        for item in room["under_parts"]:
+        put(("under",), lambda: ["", "### Pages under my parts" if all(i["part"] for i in room["under_parts"])
+                                 else "### Pages of this room"])
+        for n, item in enumerate(room["under_parts"]):
             short = item["id"] in retold or item.get("standing", False)
-            lines += part([_retold(item, short)], "room_record", [item], "address" if short else "whole")
+            put(("under", n, short), lambda: [_retold(item, short)], "room_record", [item], "address" if short else "whole")
     if room.get("told"):
-        lines += part(["", "### Records of this room my accounts tell"])
-        for item in room["told"]:
-            lines += part([_told_here_line(item)], "told_records", [item], "count")
+        put(("told",), lambda: ["", "### Records of this room my accounts tell"])
+        for n, item in enumerate(room["told"]):
+            put(("told", n), lambda: [_told_here_line(item)], "told_records", [item], "count")
     if room["origins"]:
-        lines += part(["", "### Words that started this work (retention-proof)"])
-        for item in room["origins"]:
-            lines += part([f"[{item['ts'] or 'time not recorded'}; owner; {item['ref']}] " + _indented(item["text"]).lstrip(),
-                           *item.get("host_lines", ())], "origin", [item])  # the host's lines stand apart from the words
+        put(("origins",), lambda: ["", "### Words that started this work (retention-proof)"])
+        for n, item in enumerate(room["origins"]):
+            put(("origins", n), lambda: [f"[{item['ts'] or 'time not recorded'}; owner; {item['ref']}] "
+                                         + _indented(item["text"]).lstrip(), *item.get("host_lines", ())],
+                "origin", [item])  # the host's lines stand apart from the words
     if room.get("origin_gaps"):
-        lines += part([f"[Host fact: {gap}]" for gap in room["origin_gaps"]])
+        put(("origin gaps",), lambda: [f"[Host fact: {gap}]" for gap in room["origin_gaps"]])
     if room.get("project_words"):  # a project root: its human's rows that left the open conversation, whole and dated
-        lines += part(["", _HEADINGS["root"], _FRAMES["root"]])
+        put(("project words",), lambda: ["", _HEADINGS["root"], _FRAMES["root"]])
         for index, item in enumerate(room["project_words"]):  # same blank-line join; a gap has no address
             short = item.get("address") in people
-            lines += part(([""] if index else []) + [item["short"] if short else item["line"]],
-                          "project_words", [item], "address" if short else "whole")
+            put(("project words", index, short), lambda: ([""] if index else []) + [item["short"] if short else item["line"]],
+                "project_words", [item], "address" if short else "whole")
     if room["notes"]:
-        lines += part(["", "### My notes not yet sealed"]) + _room_note_lines(room["notes"], gone, part=part)
+        put(("notes",), lambda: ["", "### My notes not yet sealed"])
+        _room_note_lines(room["notes"], gone, put=put)
     if room["lane1"]:
-        work_rows, work_lines = folded_work_rows(room, gone)
+        work_rows, folds = work_folds(works, gone)
         addressed = mine | people | work_rows
         aggregate = [item for item in room['lane1'] if item['address'] in addressed
                      and not item.get('immune')] if gone.get('F7a') else []
         grouped = {item['address'] for item in aggregate}
         omitted = grouped | work_rows
-        description = "people and my replies" if work_lines and not aggregate else "verbatim: people and my replies"
-        lines += part(["", f"### Open conversation since {room['since']} ({description})"])
-        lines += part([_FRAMES["root"]]) if room.get("project_words") is not None else []  # the root's frame over the open rows
-        if work_lines and not aggregate:
-            lines += part(["Completed work replies may stand as their gist. " + row_reader(room['room_id'])])
-        for item in room['lane1']:
+        description = "people and my replies" if folds and not aggregate else "verbatim: people and my replies"
+        put(("open", description), lambda: ["", f"### Open conversation since {room['since']} ({description})"])
+        if room.get("project_words") is not None:  # the root's frame over the open rows
+            put(("frame",), lambda: [_FRAMES["root"]])
+        if folds and not aggregate:
+            put(("gists",), lambda: ["Completed work replies may stand as their gist. " + row_reader(room['room_id'])])
+        for n, item in enumerate(room['lane1']):
             if aggregate and item is aggregate[0]:
-                lines += part([_rows_line(room, aggregate)], "room_rows", aggregate, "count")
-            if item['address'] in work_lines and not aggregate:
-                lines += part([work_lines[item['address']]], "work", [item], "gist")
+                put(("rows", rows_span(aggregate)), lambda: [_rows_line(room, aggregate)], "room_rows", aggregate, "count")
+            if item['address'] in folds and not aggregate:
+                key, final, taken = folds[item['address']]
+                put(("work", key, final), lambda: [work_line(taken)], "work", [item], "gist")
             if item['address'] not in omitted:
-                render = _row_pointer if item['address'] in bare or item['address'] in gone.get('F7', ()) else _row_opening
+                pointer = item['address'] in bare or item['address'] in owners
                 # Outside work rows (omitted above), ``addressed`` is exactly mine | people: no per-row union.
                 short = not item.get('immune') and item['address'] in addressed
-                lines += part([render(item, 'my reply' if item['address'] in mine else 'words') if short else item['line']],
-                              "room_row", [item], ("address" if render is _row_pointer else "opening") if short else "whole")
+                what = 'my reply' if item['address'] in mine else 'words'
+                put(("row", n, short and pointer, short and what),
+                    lambda: [(_row_pointer if pointer else _row_opening)(item, what) if short else item['line']],
+                    "room_row", [item], ("address" if pointer else "opening") if short else "whole")
     if room["lane2"]:
-        early = [item for item in room["lane2"] if item["first"] in facts]
-        gists = task_gists_before_work_lines(room, gone)  # a telling another room shows names that room's reader
-        folded = {key for key, _rows in works(room) if any("work:" + key + suffix in mine for suffix in (":progress", ":final"))}
-        lines += part(["", "### Task facts of this conversation (host; one line per task; a row:… address reads with "
-                      f"memory_read(room_id='{room['room_id']}', rows=true, from=<address>, to=<address>))"])
-        lines += part([_facts_line(room, early)], "task_facts", early, "count") if early else []
-        for t in gists:
-            lines += part([task_gist_line(t, room['room_id'])], "task_gist", [t], "gist")
-        for item in room["lane2"]:
+        early_at = [n for n, item in enumerate(room["lane2"]) if item["first"] in facts]
+        early = [room["lane2"][n] for n in early_at]
+        gists = task_gists_before_work_lines(room, gone, works)  # a telling another room shows names that room's reader
+        folded = {key for key, _rows in works if any("work:" + key + suffix in mine for suffix in (":progress", ":final"))}
+        put(("tasks",), lambda: ["", "### Task facts of this conversation (host; one line per task; a row:… address reads "
+                                 f"with memory_read(room_id='{room['room_id']}', rows=true, from=<address>, to=<address>))"])
+        if early:
+            put(("early", tuple(early_at)), lambda: [_facts_line(room, early)], "task_facts", early, "count")
+        for t in gists:  # a captured task row, alive with the snapshot that keeps the prices
+            put(("gist", id(t)), lambda: [task_gist_line(t, room['room_id'])], "task_gist", [t], "gist")
+        for n, item in enumerate(room["lane2"]):
             if item["first"] not in facts:
                 short = not gone.get("F7a") and item.get("task") in folded
-                lines += part([task_line(item, folded=short)], "task_fact", [item], "without_gist" if short else "whole")
-    if len(lines) == 1:
-        lines += part(["", "Nothing open, retold or noted in this room."])
-    lines += part(["", "### This room now", _facts_text(room["facts"])], "room_facts", [room["facts"]])
-    for item in room.get("sealed_by") or ():
-        lines += part([f"- sealed with the page {item['id']} of {item['label']}: memory_read(node_id='{item['id']}')"],
-                      "sealed_by", [item], "address")
-    return "\n".join(lines)
+                put(("task", n, short), lambda: [task_line(item, folded=short)], "task_fact", [item],
+                    "without_gist" if short else "whole")
+    if drawn() == 1:
+        put(("nothing",), lambda: ["", "Nothing open, retold or noted in this room."])
+    put(("now",), lambda: ["", "### This room now", _facts_text(room["facts"])], "room_facts", [room["facts"]])
+    for n, item in enumerate(room.get("sealed_by") or ()):
+        put(("sealed", n), lambda: [f"- sealed with the page {item['id']} of {item['label']}: memory_read(node_id='{item['id']}')"],
+            "sealed_by", [item], "address")
 
 
-def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "") -> str:
+def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "", observe=None, part=_rendered) -> str:
     """Block C's memory middle: a helper's owner words, late reviews, marks, this room, then my other conversations.
-
-    ``level`` is the physical floor's (the empty level renders the full view); ``floor_note`` closes the block:
-    ``### Physical floor``, or ``### Memory check`` when it notes only a Nano view's reader path. Before the import
-    has completed the room is its heading and one line naming the reason and a reader working without the chronicle."""
+    ``part`` separates program data from selected forms; ``observe`` sees named pieces before join; ``floor_note`` closes the block.
+    Before import completes, the room names the reason and a chronicle-free reader."""
     counted("view_renders", key=("room", id(snapshot), level.addressed, floor_note))
-    texts = _room_parts(snapshot, dict(level.addressed), lambda _key, make: make())
+    draw = (lambda key, make: observe(key, make())) if observe is not None else lambda _key, make: make()
+    texts = _room_parts(snapshot, dict(level.addressed), draw, part=part)
     return "\n\n".join(part for part in (*texts, floor_note if snapshot.active else "") if part)
 
 
@@ -1510,7 +1443,11 @@ def room_chars(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, f
     sizes = snapshot.__dict__.setdefault("_room_sizes", {})
     key = tuple((step, ids) for step, ids in level.addressed if step in (*_ROOM_STEPS, 'F6w', 'F6g', 'F6a'))
     if key not in sizes:
-        chars = [count for count in _room_parts(snapshot, dict(level.addressed), snapshot.piece) if count]
+        gone = dict(level.addressed)
+
+        def price(piece, make):  # this room's block from its runs (``room_block_chars``), every other piece whole
+            return snapshot.piece(piece, make, (lambda: room_block_chars(snapshot, gone)) if piece[0] == "room" else None)
+        chars = [count for count in _room_parts(snapshot, gone, price) if count]
         sizes[key] = sum(chars) + 4 * max(0, len(chars) - 1), bool(chars)
     total, present = sizes[key]
     if floor_note and snapshot.active:
@@ -1565,7 +1502,7 @@ def working_sources_line(spec: ViewSpec, snapshot: Optional[MemoryViewSnapshot] 
     """
     room = snapshot.room if snapshot is not None and isinstance(snapshot.room, dict) else {}
     where = str(room.get("label") or (f"chat {spec.room_id}" if spec.room_id is not None else ""))
-    loaded = ["the Constitution and system prompt", "the navigation of both books", "your identity"]
+    loaded = ["the Constitution and system prompt", "the body map", "your identity"]
     missing, memory = [], []
     (memory if spec.story else missing).append("the top level of your story")
     if spec.room_id is not None and spec.room_page:

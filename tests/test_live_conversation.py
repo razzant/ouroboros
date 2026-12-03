@@ -117,13 +117,21 @@ class VoiceWire:
         if 'setup' in event:
             self.put({'setupComplete': {}})
         elif kind == 'session.update':
-            for key, value in event['session'].items():
+            # Records and echoes are copies: a later update never rewrites an earlier request or echo.
+            for key, value in copy.deepcopy(event['session']).items():
                 if key == 'audio' and key in self.session:
                     for direction, fields in value.items():
                         self.session['audio'].setdefault(direction, {}).update(fields)
                 else:
                     self.session[key] = value
-            self.put({'type': 'session.updated', 'session': self.session.copy()})
+            echo = copy.deepcopy(self.session)
+            transcription = echo.get('audio', {}).get('input', {}).get('transcription')
+            if isinstance(transcription, dict):  # the recorded dialects (probes/languages, 28.11.2026)
+                if self.engine == 'openai':  # the whole object, prompt null added, an omitted language null
+                    echo['audio']['input']['transcription'] = {'language': None, 'prompt': None, **transcription}
+                elif self.engine == 'grok' and transcription.get('language_hint') is None:
+                    echo['audio']['input']['transcription'] = {}  # a cleared hint
+            self.put({'type': 'session.updated', 'session': echo})
         elif kind == 'conversation.item.create':
             self.put({'type': 'conversation.item.done', 'item': event['item'],
                       'previous_item_id': event.get('previous_item_id')})
@@ -172,7 +180,7 @@ def test_real_books_call_uses_ordinary_owner_mode_and_window_ladder(host_world):
     from ouroboros.contracts.live_conversation import LiveOptions
     from ouroboros.loop_model_call import _main_context_profile
     from ouroboros.tool_policy import initial_tool_schemas
-    from skills.live_conversation.driver import CALL_INSTRUCTIONS, languages_opening_sentence
+    from skills.live_conversation.call_setup import CALL_INSTRUCTIONS, languages_opening_sentence
 
     host = host_world.host
     original = host.plan
@@ -561,3 +569,84 @@ def test_only_the_owners_own_call_speech_can_be_cited(host_world, monkeypatch, k
     if basis:
         assert basis['cited'] == 'Use the other one' and basis['source'] == 'live_call'
     assert carried_owner_corpus(host.ctx) == before
+
+
+
+
+# Before the resident Body Map (26.11.2026) the premise was a Max start the window lowered to Low beside whole books
+# (365k), whose Low frame carried both detailed chapter maps. A lowered Low now stands the Map at its parts from the
+# start, so the Map has nothing left to spare there; the successor premise is a start that holds Max with the Map and
+# every page whole (1M), whose first call request the voice window refuses: the floor rung of that unsent start is
+# where the Map is spared (or not) while the old pages pay. The 80 pages stay as they are: they pay the frame below.
+@pytest.mark.parametrize('host_world', [('max', 1_000_000, 'estimator')], indirect=True)
+def test_primary_voice_start_room_policy_pays_its_frames_keeps_opened_sessions_untouched(host_world, monkeypatch):
+    """The original case of the book maps (#3649) through the real ``session_candidate``, one world and one stub
+    session: a story of long old pages a Max start holds whole beside the whole Body Map, and a voice window that
+    refuses the first request. Before the call opens, the physical frame (reply reserve and the first send's own room
+    kept) is paid by the old pages' written beginnings and the Body Map stays whole; the same preparation without the
+    ``unsent_start`` that ``session_candidate`` hands its floor rung keeps the Map whole too, while this window holds
+    my tellings beside it. An opened session whose request fits asks no start room and is not touched."""
+    from ouroboros import context_fit as fit, memory_view
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from ouroboros.realtime_setup import measure_session_wire, session_candidate
+    from tests import _memory_view_synthetic as syn
+
+    host, factory = host_world.host, host_world.provider['session']
+    host.model = replace(host.model, facts=replace(host.model.facts, basis='estimator'))
+    story = [dict(page, lead_rule=1, text=f'Old project {n} ended with its decision. Detail {n}: ' + syn.prose(6_000))
+             for n, page in enumerate(syn.pages(80, 0))]
+    real = host.plan.core
+    assert real.body_map_parts and real.section_root and real.section_task_id  # the Map can step to its parts here
+    core = replace(real, memory_view_json=memory_view.snapshot_json(syn.snapshot(story=story)))
+    base = fit.build_context_fit_plan(host_world.env, core, host_world.task, preferred_mode='max', tool_schemas=host.schemas,
+                                      nano_base=host.plan.start_nano_base, route_resolver=host.turn.resolve_route)
+    options = LiveOptions(instructions='Call feature instructions. ' * 20, languages=('en-US',))
+    maps = [core.body_map]  # the whole Body Map as the repository's own books render it
+
+    def text_of(messages):
+        content = messages[0]['content']
+        return content if isinstance(content, str) else '\n'.join(block['text'] for block in content)
+
+    def pages_of(text):  # old pages shown whole, and at their written beginning alone
+        began = [n for n in range(80) if f'Old project {n} ended with its decision.' in text]
+        return sum(f'Detail {n}:' in text for n in began), sum(f'Detail {n}:' not in text for n in began)
+
+    def prepare(window, *, opened=False, unsent_start=True):
+        host.model = replace(host.model, facts=replace(host.model.facts, conversation_window_tokens=window))
+        host.plan = host.ctx.context_fit_plan = base
+        host.messages[:] = copy.deepcopy(base.messages_for(base.initial_mode))
+        host._session_opened = opened
+        with monkeypatch.context() as patch:
+            if not unsent_start:  # exactly the experimental argument, as an older ``session_candidate`` called it
+                reproject = fit.ContextFitPlan.reproject_for_route
+                patch.setattr(fit.ContextFitPlan, 'reproject_for_route', lambda self, **kw: reproject(
+                    self, **{key: value for key, value in kw.items() if key != 'unsent_start'}))
+            session, _, evidence = session_candidate(host, factory, options)
+        return text_of(session.wire['messages']), evidence
+
+    assert base.initial_mode == 'max' and base.preferred_mode == 'max'  # no owner target: only a window folds this view
+    base_text = text_of(base.messages_for('max'))
+    assert all(whole_map in base_text for whole_map in maps) and pages_of(base_text) == (80, 0)
+    host.messages[:] = copy.deepcopy(base.messages_for('max'))
+    whole = measure_session_wire(host, base, host.messages, host.schemas, factory, options)[2]['fit']['measurement'][
+        'estimated_input_tokens']
+    reserve = host.model.facts.working_reserve_tokens
+    refused = whole + reserve - whole // 16  # the first request exceeds the window by a sixteenth: a physical refusal
+
+    text, evidence = prepare(refused)
+    assert [row['rung'] for row in evidence['recovery']] == ['floor']  # the wire refused; the floor rung walked
+    assert all(whole_map in text for whole_map in maps)  # the whole Body Map, as rendered from the books
+    assert pages_of(text)[1]  # at least one old page stepped to its written beginning
+    room, measurement = evidence['work_room'], evidence['fit']['measurement']
+    assert room['first_send'] and 0 < room['requested_tokens'] <= room['remaining_tokens'] and room['deficit_tokens'] == 0
+    assert measurement['capacity_deficit_tokens'] == 0 and measurement['response_reserve_tokens'] == reserve
+
+    bare, evidence = prepare(refused, unsent_start=False)  # the same preparation, only that argument removed
+    assert [row['rung'] for row in evidence['recovery']] == ['floor']
+    # Without it too: below Max the Map answers to the window in every frame, a sent view's
+    # reprojection included, so it stays whole while this window holds my tellings beside it.
+    assert all(whole_map in bare for whole_map in maps) and pages_of(bare)[1]
+
+    for window, opened in ((whole + reserve, True), (None, False)):  # an open session whose request fits; an unknown window
+        text, evidence = prepare(window, opened=opened)
+        assert text == base_text and evidence['recovery'] == [] and evidence['work_room']['requested_tokens'] == 0

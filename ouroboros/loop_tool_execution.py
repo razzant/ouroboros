@@ -14,13 +14,15 @@ import os
 import pathlib
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros import budget_pause
 from ouroboros.tool_custody import submit_tool_future
 from ouroboros.config import NESTED_SETTLEMENT_MARGIN_SEC, load_settings
 from ouroboros.deadline_utils import deadline_clamped_timeout_sec
-from ouroboros.late_tool_results import late_watch_fields, record_call_id
+from ouroboros.extension_late_result import acknowledge_inline_result, local_finish_call
+from ouroboros.late_tool_results import late_hint, late_watch_fields, record_call_id
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.tool_call_log import (
     CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, append_call_row, append_failed, claim_settlement, elapsed_ms,
@@ -34,7 +36,7 @@ from ouroboros.tool_capabilities import (
     requested_result_view, routing_action_for_tool, completion_control_call, substantive_tool_calls,
 )
 from ouroboros.tool_result_delivery import (
-    FitCandidate, prepare_producer_sources, project_tool_result_batch, reader_text, render_result_view,
+    FitCandidate, delivery_notes, prepare_producer_sources, project_tool_result_batch, reader_text, render_result_view,
     split_allowance, typed_result_facts, with_delivery_note, with_producer_source,
 )
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
@@ -811,9 +813,9 @@ def tool_timeout_text(fn_name: str, timeout_sec: float, reset_msg: str = "") -> 
     would be two contracts for one host fact.
     """
     return (
-        f"⚠️ TOOL_TIMEOUT ({fn_name}): exceeded {timeout_sec}s limit. "
-        f"The tool is still running in background but control is returned to you. "
-        f"{reset_msg}Try a different approach or inform the user{' about the issue' if not reset_msg else ''}."
+        f"⚠️ TOOL_TIMEOUT ({fn_name}): no answer within {timeout_sec}s, so control is returned to you. {reset_msg}"
+        "The call's outcome is unknown: an effect may already have happened, or may happen later. "
+        "Before repeating a call that changes something, check what the original did (a plain read needs no check)."
     )
 
 
@@ -859,63 +861,62 @@ def _make_timeout_result(
     """Create and log a timeout result: the caller's wait ENDED (#1316). The worker
     may still settle; its ``tool_call`` row is a separate fact in either order.
     ``live`` (the call's stamped live frame) also receives the same row live."""
-    args_for_log = {}
+    position = worker_position(invocation)  # P1: where the abandoned worker stands
+    wait_text = tool_timeout_text(fn_name, timeout_sec, reset_msg) + worker_phrase(position)
+    args_for_log, hint = {}, ""
     raw_args: Dict[str, Any] = {}
     try:
         args = json.loads(tc["function"]["arguments"] or "{}")
+        hint = late_hint(getattr(tools, "_ctx", None), invocation)  # only for arguments dispatch can parse too
         raw_args = args if isinstance(args, dict) else {}
         args_for_log = sanitize_tool_args_for_log(fn_name, raw_args)
     except Exception:
         pass
-
-    position = worker_position(invocation)  # P1: where the abandoned worker stands
-    result = tool_timeout_text(fn_name, timeout_sec, reset_msg) + worker_phrase(position)
     tool_result = ToolResult(
         status="timeout",
         code="TOOL_TIMEOUT",
-        text=result,
+        text=wait_text + hint,
         meta={"timeout_sec": timeout_sec},
     )
-    result_meta = _typed_result_metadata(fn_name, result, True, tool_result)
+    result_meta = _typed_result_metadata(fn_name, tool_result.text, True, tool_result)
     trace_ref = {}
     corr = dict(correlation or {})
-    frozen = {key: invocation[key] for key in ("invocation_id", "task_attempt") if invocation and key in invocation}
+    shared = {  # what both saved records say about the call
+        "execution_id": corr.get("execution_id"),
+        "round_id": corr.get("round_id"),
+        "parent_call_id": corr.get("llm_call_id"),
+        "tool_call_id": tool_call_id,
+        "tool": fn_name,
+        "timeout_sec": timeout_sec,
+        **{key: invocation[key] for key in ("invocation_id", "task_attempt") if invocation and key in invocation},
+    }
     try:
         trace_ref = persist_call(
             pathlib.Path(drive_logs).parent,
             task_id=task_id,
-            call_id=record_call_id(f"tool_timeout_{fn_name}", str(frozen.get("invocation_id") or "")),
+            call_id=record_call_id(f"tool_timeout_{fn_name}", str(shared.get("invocation_id") or "")),
             call_type="tool_timeout",
             payload={
-                "tool": fn_name,
-                "tool_call_id": tool_call_id,
-                "parent_call_id": corr.get("llm_call_id"),
-                "execution_id": corr.get("execution_id"),
-                "round_id": corr.get("round_id"),
-                "timeout_sec": timeout_sec,
+                **shared,
                 "args": raw_args,
                 "args_redacted_preview": args_for_log,
-                "result": result,
+                "result": tool_result.text,
                 "result_meta": result_meta,
-                **frozen, **position,
+                **position,
             },
             manifest={
-                "execution_id": corr.get("execution_id"),
-                "round_id": corr.get("round_id"),
-                "parent_call_id": corr.get("llm_call_id"),
-                "tool_call_id": tool_call_id,
-                "tool": fn_name,
-                **frozen,
+                **shared,
                 "status": "timeout",
-                "timeout_sec": timeout_sec,
                 "tool_code": tool_result.code,
-                "error_preview": truncate_for_log(sanitize_tool_result_for_log(result), 600),
+                "error_preview": truncate_for_log(sanitize_tool_result_for_log(tool_result.text), 600),
             },
         )
     except Exception:
         log.debug("Failed to persist tool timeout observability payload", exc_info=True)
 
     result_ref = trace_ref.get("manifest_ref") if trace_ref else None
+    if hint and not result_ref:  # no saved wait-end record, so no later result can be paired: name no address
+        tool_result = replace(tool_result, text=wait_text)
     append_jsonl(drive_logs / "events.jsonl", _with_correlation({
         "ts": utc_now_iso(), "type": "tool_timeout",
         "task_id": task_id,
@@ -928,7 +929,7 @@ def _make_timeout_result(
     row = _with_correlation({
         **(live or {}), "ts": utc_now_iso(), "type": CALL_WAIT_ENDED, "tool": fn_name, "task_id": task_id,
         "args": args_for_log, "timeout_sec": timeout_sec, "waited_ms": elapsed_ms(invocation),
-        "result_preview": result, "result_ref": result_ref, **invocation_fields(invocation),
+        "result_preview": tool_result.text, "result_ref": result_ref, **invocation_fields(invocation),
         **start_log_field(invocation), **{k: v for k, v in position.items() if k != "worker_stack"},
     }, corr, tool_call_id=tool_call_id)
     wait_log = _append_tool_log(tools, drive_logs, dict(row))
@@ -938,7 +939,7 @@ def _make_timeout_result(
     return {
         "tool_call_id": tool_call_id,
         "fn_name": fn_name,
-        "result": result,
+        "result": tool_result.text,
         "is_error": True,
         "args_for_log": args_for_log,
         "is_code_tool": is_code_tool,
@@ -1236,6 +1237,8 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
     from ouroboros.presence_context import keep_first_receipts
 
     def _execute(tc: Dict[str, Any]) -> Dict[str, Any]:
+        if not local_finish_call(tools._ctx, tc):
+            return _batch_error_result(tools, tc, "This letter may be considered locally; it authorizes no tool action.")
         receipt = validation_by_id.get(str(tc.get("id") or ""))
         if receipt is not None and not receipt.allows_execution:
             fn_name = str((tc.get("function") or {}).get("name") or "").strip()
@@ -1256,8 +1259,6 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
         before = confirmed_delivery_receipts(tools._ctx)
         with extension_call_scope():  # the descriptor the timeout was chosen from is the one dispatched
             timeout = _get_tool_timeout(tools, str(tc["function"]["name"] or "").strip(), _tc_args(tc))
-            from ouroboros.place_reply import note_dispatch
-            note_dispatch(tools._ctx, llm_trace, tc, bound=True)
             result = _execute_with_timeout(tools, tc, drive_logs, timeout, task_id, stateful_executor)
         confirmed = confirmed_delivery_receipts(tools._ctx) - before
         if confirmed and not result.get("is_error"):
@@ -1456,13 +1457,12 @@ def process_tool_results(
     for exec_result in results:
         record_tool_activity(ctx, exec_result)
     from ouroboros.artifacts import task_id_for_artifacts
-    from ouroboros.mark_anchors import anchored_note
     from ouroboros.delegation_knowledge_index import with_knowledge_index
 
-    # A mark the mind tied to an action trails what the mind sees of that call, once per task: a
-    # delivery note measured with the batch and kept beside the retained producer payload, so the
+    # What the host adds to a call (``delivery_notes``) trails what the mind sees of it: a delivery
+    # note measured with the batch; a mark's note keeps the clean producer payload beside it, so the
     # host readers below (acknowledgements, receipts, result review) parse the result without it.
-    notes = [anchored_note(ctx, row["fn_name"], row.get("tool_args") or {}) for row in results]
+    notes = delivery_notes(ctx, results)
     results = prepare_producer_sources(with_knowledge_index(ctx, results), getattr(ctx, "drive_root", None),
                                        task_id_for_artifacts(ctx) if ctx is not None else "", notes)
     review_updates, review_pending = [], {}
@@ -1491,8 +1491,7 @@ def process_tool_results(
             from ouroboros.delegate_output import acknowledge_staged_output_delivery
 
             acknowledge_staged_output_delivery(ctx, exec_result, view)
-        fn_name = exec_result["fn_name"]
-        is_error = exec_result["is_error"]
+        fn_name, is_error = exec_result["fn_name"], exec_result["is_error"]
 
         if is_error:
             error_count += 1
@@ -1502,9 +1501,9 @@ def process_tool_results(
         result_source_ref = view.get("result_source_ref") if isinstance(view.get("result_source_ref"), dict) else {}
         typed = exec_result.get("tool_result")
         producer_ref = exec_result.get("producer_source_ref") or {}
+        from ouroboros.context_assembly_trace import note_contribution
         truncated_result = with_producer_source(exec_result, truncated_result)
         shown_result = with_delivery_note(exec_result, truncated_result)
-
         messages.append({
             "role": "tool",
             "tool_call_id": exec_result["tool_call_id"],
@@ -1513,6 +1512,9 @@ def process_tool_results(
                 exec_result, shown_result, facts=typed_result_facts(exec_result),
                 source_ref=result_source_ref),
         })
+        note_contribution(ctx, messages[-1], 'result_selection', form=(
+            'partial_retained' if result_partial and result_source_ref else 'partial_unavailable' if result_partial else 'selected_result'))
+        acknowledge_inline_result(ctx, typed, view)
         published = (exec_result.get("result_meta") or {}).get("tool_result_meta") or {}
         if ctx is not None and published.get("sleep_question_notice") and not (is_error or result_partial):
             from ouroboros.model_sleep import acknowledge_question_delivery

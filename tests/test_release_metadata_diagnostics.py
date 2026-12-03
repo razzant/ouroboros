@@ -150,7 +150,7 @@ def _diagnose(ctx, source, **kwargs):
 def test_diagnostic_has_no_effects_even_with_pending_managed_review(candidate, monkeypatch, source, outcome):
     ctx = candidate
     # Exercise the real book helper too, including remote and merge-base reads.
-    _write(ctx.repo_dir, {"ouroboros/reference_books.py": "# book contract\n"})
+    _write(ctx.repo_dir, {"ouroboros/reference_books.py": "# book contract\ndef body_map(): ...\n"})
     _git(ctx.repo_dir, "remote", "add", "canonical", "https://github.com/razzant/ouroboros.git")
     _git(ctx.repo_dir, "update-ref", "refs/remotes/canonical/ouroboros", "HEAD")
     if outcome == "blocked":
@@ -214,7 +214,7 @@ def test_free_tool_json_reports_cumulative_books_with_an_explicit_byte_source(ca
     repo = ctx.repo_dir
     chapter = "docs/architecture/01-one.md"
     body = "# One\n\nAn authored introduction.\n"
-    _write(repo, {"ouroboros/reference_books.py": "# book contract\n", chapter: body,
+    _write(repo, {"ouroboros/reference_books.py": "# book contract\ndef body_map(): ...\n", chapter: body,
                   "docs/ARCHITECTURE.md": "# Architecture\n\nThe map.\n\n## Chapters\n\n"
                                           "- [One](architecture/01-one.md)\n"})
     _git(repo, "add", ".")
@@ -251,7 +251,10 @@ def test_free_tool_json_reports_cumulative_books_with_an_explicit_byte_source(ca
     assert result["source"] == source and result["book_balance"]["source"] == "worktree"
     note = result["book_balance"]["note"]
     assert "+18 B vs HEAD" in note and "+36 B vs refs/remotes/official-renamed/ouroboros" in note
-    assert "local commits are not blocked" in note
+    # The grown lines stand in the chapter's opening, which the resident Body Map carries: the Map is a ruled text,
+    # so its growth states the rule. The book itself is a stated fact under no size rule.
+    assert "Body Map" in note and "local commits are not blocked" in note
+    assert "Architecture book" in note and "under no size rule" in note
     assert _diagnose(ctx, source, paths=["change.py"])["book_balance"]["note"] == ""
 
 
@@ -259,7 +262,7 @@ def test_free_tool_json_reports_cumulative_books_with_an_explicit_byte_source(ca
 def test_free_diagnostic_without_paths_measures_bible_and_the_prompts(candidate, source):
     """Omitted paths mean every book and ruled text, so a grown prompt is never 'nothing owed'."""
     repo = candidate.repo_dir
-    _write(repo, {"ouroboros/reference_books.py": "# book contract\n", "BIBLE.md": "# BIBLE\n",
+    _write(repo, {"ouroboros/reference_books.py": "# book contract\ndef body_map(): ...\n", "BIBLE.md": "# BIBLE\n",
                   "prompts/SYSTEM.md": "system\n"})
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "texts")
@@ -275,7 +278,7 @@ def test_free_diagnostic_without_paths_measures_bible_and_the_prompts(candidate,
 def test_free_book_diagnostic_distinguishes_foreign_and_unknown_baseline(candidate, source):
     # A foreign project can have the same docs paths without the body contract.
     assert _diagnose(candidate, source)["book_balance"]["note"] == ""
-    _write(candidate.repo_dir, {"ouroboros/reference_books.py": "# book contract\n"})
+    _write(candidate.repo_dir, {"ouroboros/reference_books.py": "# book contract\ndef body_map(): ...\n"})
     _git(candidate.repo_dir, "add", ".")
     _git(candidate.repo_dir, "commit", "-qm", "body contract")
     result = _diagnose(candidate, source)
@@ -631,7 +634,7 @@ def test_missing_required_readme_is_unavailable_while_optional_older_carriers_ar
 
 
 @pytest.mark.parametrize("path,content,expected", [
-    ("ouroboros/new.py", "value = 1\n", "Architecture book"),
+    ("ouroboros/new.py", "value = 1\n", "no module docstring"),
     ("tests/conftest.py", "def test_misplaced(): pass\n", "contains test functions"),
 ])
 def test_author_formatter_also_preserves_non_release_staged_checks(candidate, path, content, expected):
@@ -926,3 +929,80 @@ def test_docs_only_introduction_of_download_span_is_not_prose(candidate):
     staged, prepared, bound = _three_consumers(candidate)
     assert staged and "PREFLIGHT_BLOCKED" in staged and "readme_download_refs" in staged
     assert all(report["status"] == "blocked" for report in (prepared, bound))
+
+
+@pytest.mark.parametrize("source", ["index", "worktree"])
+@pytest.mark.parametrize("carrier,old,new", [
+    (
+        "readme_windows_badge",
+        "[![Windows](https://img.shields.io/badge/Windows-x64-blue.svg)][download-windows-x64]",
+        "[![Windows](https://img.shields.io/badge/Windows-x64-blue.svg)][download-windows-setup-x64]",
+    ),
+    (
+        "readme_windows_links",
+        "- **Windows x64:** [**Download for Windows (.zip)**][download-windows-x64]",
+        "- **Windows x64:** [**Download for Windows (.zip)**][download-windows-setup-x64]",
+    ),
+    (
+        "readme_windows_links",
+        "- **Windows x64:** [**Download for Windows (.zip)**][download-windows-x64]",
+        "- **Windows x64:** [**Download for Windows (.exe)**][download-windows-setup-x64] "
+        "or the [portable ZIP][download-windows-x64]",
+    ),
+])
+def test_windows_badge_or_bullet_target_change_is_not_neutral_while_adjacent_prose_is(
+    candidate, source, carrier, old, new,
+):
+    repo = candidate.repo_dir
+    readme_path = repo / "README.md"
+    base_readme = (
+        readme_path.read_text(encoding="utf-8")
+        + "[![Windows](https://img.shields.io/badge/Windows-x64-blue.svg)][download-windows-x64]\n\n"
+        + "- **Windows x64:** [**Download for Windows (.zip)**][download-windows-x64]\n\n"
+        + "### Windows quick start\n\n"
+        + "1. Click [**Download for Windows (.zip)**][download-windows-x64].\n"
+        + "2. Extract the ZIP to a permanent folder.\n"
+        + "3. Open the extracted `Ouroboros` folder and run `Ouroboros.exe`.\n\n"
+        + "[download-windows-x64]: https://github.com/razzant/ouroboros/releases/download/v1.2.3/"
+        + "Ouroboros-1.2.3-windows-x64.zip\n"
+    )
+    readme_path.write_text(base_readme, encoding="utf-8", newline="\n")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-qm", "fixture windows download README")
+
+    # Changing ONLY the Windows link target in the badge or bullet while VERSION stays put is non-neutral.
+    mutated = base_readme.replace(old, new, 1)
+    assert mutated != base_readme
+    readme_path.write_text(mutated, encoding="utf-8", newline="\n")
+    if source == "index":
+        _git(repo, "add", "README.md")
+    report = admission.release_metadata_diagnostics(repo, source=source, neutral_allowed=True)
+    assert (report["form"], report["status"], report["unavailable"]) == ("neutral", "blocked", []), report
+    assert any(carrier in finding for finding in report["findings"]), report
+    if source == "index":
+        staged = review._preflight_check("windows link tweak", review._build_preflight_staged(str(repo)), repo)
+        assert staged and "PREFLIGHT_BLOCKED" in staged and carrier in staged
+
+    # Ordinary prose adjacent to the badge, bullet, and quick start keeps every span intact and stays neutral.
+    prose_readme = base_readme.replace(
+        "[download-windows-x64]\n\n- **Windows x64:**",
+        "[download-windows-x64]\n\nOrdinary intro prose beside the badge.\n\n- **Windows x64:**",
+        1,
+    ).replace(
+        "- **Windows x64:** [**Download for Windows (.zip)**][download-windows-x64]\n",
+        "- **Windows x64:** [**Download for Windows (.zip)**][download-windows-x64] (ordinary note)\n",
+        1,
+    ).replace(
+        "run `Ouroboros.exe`.\n\n[download-windows-x64]:",
+        "run `Ouroboros.exe`.\n\nOrdinary prose after Windows quick start.\n\n[download-windows-x64]:",
+        1,
+    )
+    readme_path.write_text(prose_readme, encoding="utf-8", newline="\n")
+    if source == "index":
+        _git(repo, "add", "README.md")
+    prose_report = admission.release_metadata_diagnostics(repo, source=source, neutral_allowed=True)
+    assert (prose_report["form"], prose_report["status"], prose_report["findings"]) == (
+        "neutral", "not_applicable", [],
+    ), prose_report
+    if source == "index":
+        assert review._preflight_check("adjacent prose", review._build_preflight_staged(str(repo)), repo) is None

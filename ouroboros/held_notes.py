@@ -14,7 +14,7 @@ from ouroboros import knowledge, knowledge_versions
 from ouroboros.contracts.task_contract import task_input_sources
 from ouroboros.markdown_source import MarkdownSource
 from ouroboros.memory_view_events import situation_names
-from ouroboros.section_floor import HostSection
+from ouroboros.section_floor import HostSection, section_views
 
 log = logging.getLogger(__name__)
 _HEADING = "## Held knowledge notes"
@@ -102,7 +102,7 @@ class HeldNoteSection(HostSection):
         return summary is not None and view_tokens(summary) < view_tokens(self.full_text)
 
     def view_for_receipt(self, row: Mapping, addressed: Mapping) -> str | None:
-        if row.get("held_note_form") == "reader":  # a carried head no summary shortens takes it first (_held_note_steps)
+        if row.get("held_note_form") == "reader":  # a carried head no summary shortens takes it first (head_steps)
             why = (" at the physical window's emergency floor" if not self.carried_by or self.summary_saves(addressed)
                    else ": its summary form saves no room" if self.summary.strip()
                    else " for the physical window: this note has no authored summary")
@@ -134,22 +134,35 @@ def can_replay_frame(core: Any, saved: list, current: list, receipts: Mapping) -
 
 
 def restored_capture(state: Mapping) -> dict:
-    capture = state.get(CAPTURE_KEY) or {"entries": state.get("held_note_sections", [])}
+    """The continuation's held-note capture, with the book maps its Low projection or last accepted Low view held as
+    Body Map parts list (``book_maps``: receipts ``memory_floor.replay_book_maps`` keeps at the current full Map)."""
+    from ouroboros.memory_floor import BOOK_MAPS
+
+    capture = dict(state.get(CAPTURE_KEY) or {"entries": state.get("held_note_sections", [])})
+    if "book_maps" not in capture:
+        observed = (state.get("context_observations") or {}).get("_last_context_observation") or {}
+        if observed.get("memory_mode") == "low":
+            rows = (observed.get("memory_facts") or {}).get("host_sections_addressed") or ()
+            capture["book_maps"] = [row for row in rows if row.get("section_id") in BOOK_MAPS]
     if capture["entries"]:
         return {**capture, "messages": state.get("messages"), "tool_schemas": state.get("tool_schemas")}
     return capture
 
 
 def continuation_capture(plan: Any, mode: str | None) -> dict:
-    """Carry the sent forms and their captured index and overview in the ordinary continuation. An entry holds only
-    the fields a build since P1 restores, which refuses any other key; carriage stands beside the entries, only where
-    a head is carried, so a work saved here still resumes after a Rollback."""
+    """Carry the sent forms, their captured index and overview, and ``low_projection``'s chapter-list receipts in the
+    ordinary continuation. An entry holds only the fields a build since P1 restores, which refuses any other key;
+    carriage stands beside the entries, only where a head is carried, so a work saved here still resumes after a Rollback."""
     from ouroboros.context_budget import context_mode_limits
+    from ouroboros.memory_floor import BOOK_MAPS
 
     core = getattr(plan, "core", None)
     entries = [part for part in getattr(core, "dynamic_sections", ()) if isinstance(part, HeldNoteSection)]
+    low_facts = getattr(getattr(plan, "low_projection", None), "memory_facts", None) or {}
+    book_maps = [row for row in low_facts.get("host_sections_addressed", ())
+                 if row.get("section_id") in BOOK_MAPS and not row.get("predicted")]
     if not entries:
-        return {}
+        return {CAPTURE_KEY: {"entries": [], "book_maps": book_maps}} if book_maps else {}
     mode = mode if mode in {"max", "low", "nano"} else plan.initial_mode
     companions = {}
     if any(part.topic == knowledge.OVERVIEW_TOPIC for part in entries):
@@ -162,7 +175,8 @@ def continuation_capture(plan: Any, mode: str | None) -> dict:
     carried = {part.section_id: list(part.carried_by) for part in entries if part.carried_by}
     return {CAPTURE_KEY: {
         "entries": [{key: value for key, value in asdict(part).items() if key != "carried_by"} for part in entries],
-        **({"carried": carried} if carried else {}), "companions": companions,
+        **({"carried": carried} if carried else {}), **({"book_maps": book_maps} if book_maps else {}),
+        "companions": companions,
         "frame": frame_key(mode, plan.preferred_mode, plan.window_tokens, plan.window_record, reserve,
                            projection.calibration_ratio, request_tokens) if request_tokens is not None else None,
         "receipts": [row for row in facts.get("host_sections_addressed", ())
@@ -463,3 +477,46 @@ def standing(root: Path) -> dict[str, dict[str, list[str]]]:
             for topic in linked_heads(carrier)[0]:
                 held.setdefault(topic, {})[address.topic] = names
     return held
+
+
+def head_steps(sections, receipts, fits, *, form="summary"):
+    """The last host forms to yield: the captured heads in address order, one at a time until ``fits``, a head only a
+    link holds (``carried_by``) before every claimed one.
+
+    In a map frame each steps to its authored summary beside its exact reader, once the physical window has left no
+    index or registry it could still outline and the request with memory at its shortest forms still exceeds the
+    heads' bound (``memory_floor._host_steps``); there a claimed head without a summary stays whole, while a carried one whose
+    summary form saves no room (or that has none) keeps only its exact reader where that is shorter, so it still
+    yields first; a head shorter than its reader form stays whole. At the emergency floor only the exact reader
+    remains. A head whose reader the actor cannot open has no shorter form at either step: it stays whole.
+    """
+    from ouroboros.memory_floor import view_tokens  # the request estimator's own count
+
+    addressed = section_views(sections, receipts)
+    positions = {row["section_id"]: index for index, row in enumerate(receipts)}
+    entries = [part for part in sections if isinstance(part, HeldNoteSection)]
+    # At the emergency floor a resident summary already kept its meaning: spend the label's small saving last.
+    entries.sort(key=lambda part: (form == "reader" and part.section_id in positions
+                                   and part.summary_is_resident(addressed), not part.carried_by))
+    saved = 0
+    for part in entries:
+        position = positions.get(part.section_id)
+        if position is not None and (form != "reader" or receipts[position].get("held_note_form") != "summary"):
+            continue
+        row = part.window_receipt(form)
+        short = part.view_for_receipt(row, addressed)
+        if form == "summary" and part.carried_by and not part.summary_saves(addressed):  # its reader yields first
+            row = part.window_receipt("reader")
+            short = part.view_for_receipt(row, addressed)
+        current = addressed.get(part.section_id, part.full_text)
+        if short is None or (delta := view_tokens(current) - view_tokens(short)) <= 0:
+            continue
+        if fits(addressed):
+            break
+        addressed[part.section_id] = short
+        if position is None:
+            receipts.append({**row, "tokens_saved": delta})
+        else:
+            receipts[position] = {**row, "tokens_saved": receipts[position]["tokens_saved"] + delta}
+        saved += delta
+    return saved

@@ -43,9 +43,16 @@ _SCHEMA = {"name": SCHEDULE_DOOR, "description": (
 
 def completion_schema(tools: Any, schemas: list | None = None) -> str:
     """Materialize the current permitted front door, including cold/Nano holds."""
-    from ouroboros.usage_accounting import invalidate_task_cache_splits
     ctx = tools._ctx
     name = "finish_task"
+    if getattr(ctx, "_late_report_ref", ""):
+        from ouroboros.tool_policy import initial_tool_schemas
+
+        projected = initial_tool_schemas(tools)
+        if schemas is not None and schemas != projected:
+            schemas[:] = projected
+            _completion_schema_changed(ctx, name if projected else "")
+        return name if projected else "no currently permitted completion tool"
     getter = getattr(tools, "get_schema_by_name", None)
     if not callable(getter):
         return name
@@ -62,10 +69,17 @@ def completion_schema(tools: Any, schemas: list | None = None) -> str:
         return "no currently permitted completion tool"
     if schemas is not None and not any(row.get("function", {}).get("name") == name for row in schemas):
         schemas.append(schema)
-        invalidate_task_cache_splits(getattr(ctx, "task_id", ""))
-        getattr(ctx, "messages", []).append({"role": "user", "content":
-            "[SYSTEM NOTICE] Current permitted completion schema loaded: " + name + ". The schema prefix changed."})
+        _completion_schema_changed(ctx, name)
     return name
+
+
+def _completion_schema_changed(ctx: Any, name: str) -> None:
+    from ouroboros.usage_accounting import invalidate_task_cache_splits
+
+    invalidate_task_cache_splits(getattr(ctx, "task_id", ""))
+    notice = f"Current permitted completion schema loaded: {name}." if name else "No completion tool is permitted here."
+    getattr(ctx, "messages", []).append({"role": "user", "content":
+        f"[SYSTEM NOTICE] {notice} The schema prefix changed."})
 
 
 def _occurrence(ctx: Any) -> dict | None:
@@ -239,6 +253,70 @@ def resolve_completion_selection(tools: Any, limit_ctx: Any, content: Any, *, em
                                                         emit_progress=emit_progress)
 
 
+def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, drain=None) -> dict:
+    """Round-top mail comes before either a retained prose answer or its saved tool tail."""
+    from ouroboros.delivery_seal import _release_for_owner_followup
+    from ouroboros.loop_delivery import _arm_delivery_control, _void_presence_completion, observe_completion_hold
+    from ouroboros.loop_messages import _append_or_merge_user_message
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+
+    live = tools._ctx
+    staged = getattr(live, "_completion_request", None)
+    selected = getattr(live, "_completion_selected", None)
+    controls = (drain or _drain_incoming_messages)(ctx.messages, ctx.incoming_messages, ctx.drive_root, ctx.task_id,
+        ctx.event_queue, ctx.owner_msg_seen, owner_ctx=live, defer_content_ack=True, place_live_runs=True)
+    candidate = getattr(live, "_delivery_candidate", None)
+    if pending_candidate and controls.get("owner_carried_addressed") and candidate is not None:
+        candidate.finalization_control = "owner_revision_required"
+    if not controls.get("restored_owner_input_changed") or not (
+            pending_candidate or selected or isinstance(staged, dict) and not staged.get("reply_later")):
+        if controls.get("restored_owner_input_changed") and candidate is None:
+            live._restored_owner_revision = None  # nothing prepared waits to be revised (``ends_before_revision``)
+        return controls
+
+    live._completion_request = live._completion_selected = None
+    live._completion_conflict = live._presence_completion_accepted = False
+    _void_presence_completion(live, ctx.messages)
+    if candidate is not None:
+        candidate.finalization_control = "owner_revision_required"
+    if not pending_candidate or controls.get("agent_note"):  # neither reaches the restored candidate's hold in the loop
+        _release_for_owner_followup(live, ctx.llm_trace)
+        if selected or getattr(candidate, "control_episode_seen", False):
+            _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required")
+        else:
+            _append_or_merge_user_message(ctx.messages, "[SYSTEM NOTICE] Completion held: My human wrote after this "
+                "answer was prepared. Consider their update before selecting an answer again.", slot=live)
+        observe_completion_hold(tools, ctx, "resume" if pending_candidate else "selection", "owner_input_changed")
+    return controls
+
+
+RECOVERED_REVISION_NOTICE = "⚠️ The task stopped before it could revise its answer using your recovered clarification."
+
+
+def append_ordinary_tool_reply(tool_ctx: Any, messages: list, reply: dict) -> None:
+    """Keep the last visible tool-round draft (including a batch that did not start), never as a selected answer."""
+    from ouroboros.llm_messages import shown_content
+    from ouroboros.loop_messages import _visible_round_text
+
+    row = dict(reply, role=reply.get("role", "assistant"))
+    messages.append(row)
+    if getattr(tool_ctx, "_restored_owner_revision", None) is not None:
+        draft = _visible_round_text(shown_content(row), strip=False)
+        if draft.strip():
+            tool_ctx._recovered_tool_draft = draft
+
+
+def ends_before_revision(tool_ctx: Any, candidate: Any, reason_code: str, deadline_ts: Any = None) -> bool:
+    """Whether a rail ends at the deadline while recovered owner input still waits for the answer prepared before it to
+    be revised: the live candidate predates that input, or none is left beside a selection it voided. Then the deadline
+    buys no further call and the host's notice stands for the older words; an answer prepared since ends the wait."""
+    from ouroboros.deadline_utils import owner_deadline_exhausted
+
+    revision = getattr(tool_ctx, "_restored_owner_revision", None)
+    return revision is not None and (candidate is None or candidate.evidence_revision < revision) and (
+        reason_code in {"deadline_local", "finalization_grace"} or owner_deadline_exhausted(deadline_ts=deadline_ts))
+
+
 def fixed_arguments(ctx: Any) -> list[str]:
     """The selection arguments the ceiling fixes on this schedule's door: a fixed report is never the author's act.
     Any other frozen binding (the older call's ``outcome``) is applied at dispatch like a Presence call's."""
@@ -267,8 +345,10 @@ def schedule_finish(ctx: Any, outcome: str = "", message: str = "", action: str 
     """Stage the ordinary completion request of the bound run: the selected report, as its quiet record.
 
     The author's own literal or offered hash is the selection: an argument the frozen ceiling fixes refuses instead
-    of choosing or changing it. Outcome words are the older call's and change no audience. Without a reply carrier
-    the quiet Presence completion is staged here too, so no ending makes the record speech."""
+    of choosing or changing it. Outcome words are the older call's and change no audience. The staged ``wake_silent``
+    is this door's own host-set quiet (a planned report is a record), never the model's explicit silence, so the
+    explicit-silence fact does not follow from it. Without a reply carrier the quiet Presence completion is staged
+    here too, so no ending makes the record speech."""
     from ouroboros.place_reply import reply_carrier
     from ouroboros.tools.control_runtime import stage_completion_request
     from ouroboros.tools.presence import PRESENCE_OUTCOMES

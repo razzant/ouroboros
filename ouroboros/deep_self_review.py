@@ -798,13 +798,38 @@ def _run_retrieving_review(
     # deltas below are appended to THIS record's copy.
     usage["capability_delta"] = list(usage.get("capability_delta") or [])
     text = str(attempt.raw_text or "")
+    earlier = attempt.message.get("earlier_assistant_output") or {}
+
+    def keep_response() -> Any:
+        try:
+            from ouroboros.anthropic_native_custody import public_custody_projection
+
+            return persist_call(
+                pathlib.Path(drive_root), task_id=task_id or "deep_self_review",
+                call_id=f"{assignment.call_id}_response", call_type="deep_self_review_response",
+                payload={"message": public_custody_projection(attempt.message), "usage": usage},
+                manifest={"surface": "deep_self_review", "slot_id": slot.slot_id, "model": slot.model},
+            )
+        except Exception:
+            log.debug("deep self-review response custody write failed", exc_info=True)
+            return None
+
     if not text.strip():
-        # An empty product is an ERROR row in «Выполняется как» — never
-        # recorded as a responded review.
-        _record_execution(slot, usage, status="error", error="empty response")
+        # An empty product is an ERROR row in «Выполняется как» — never recorded as a responded review. A report the
+        # engine never served whole keeps its earlier report addressable as evidence, never as the report.
+        gap = str(earlier.get("official_final_unavailable") or "")
+        error = f"the report could not be read whole ({gap})" if gap else "empty response"
+        _record_execution(slot, usage, status="error", error=error)
         from ouroboros.triad_review import emit_review_execution_error
 
-        emit_review_execution_error(usage_ctx, assignment, "empty response", usage=usage, prompt_ref=prompt_ref)
+        emit_review_execution_error(usage_ctx, assignment, error, usage=usage, prompt_ref=prompt_ref)
+        if gap:
+            from ouroboros.review_verdict_extraction import earlier_session_report_hint
+
+            hint = earlier_session_report_hint(keep_response() if earlier.get("text") else None,
+                                               gap=str(earlier.get("unavailable") or earlier.get("unknown") or ""))
+            return _failed(f"⚠️ Deep self-review: {error}.{hint}", reason_code="deep_self_review_error", usage=usage,
+                           phrase="The deep self-review ended without a readable report.", details=error)
         return _failed("⚠️ Model returned an empty response for the deep self-review.", reason_code="deep_self_review_error",
                        usage=usage, phrase="The deep self-review ended without a report: its model answered with nothing.",
                        details="empty response")
@@ -831,17 +856,7 @@ def _run_retrieving_review(
         coverage = {source["path"]: ("delivered_inline" if source.get("coverage_basis") == "delivered_inline"
                                     else "unobserved") for source in task_facts["required_sources"]}
     _record_execution(slot, usage, status="responded")
-    try:
-        from ouroboros.anthropic_native_custody import public_custody_projection
-
-        persist_call(
-            pathlib.Path(drive_root), task_id=task_id or "deep_self_review",
-            call_id=f"{assignment.call_id}_response", call_type="deep_self_review_response",
-            payload={"message": public_custody_projection(attempt.message), "usage": usage},
-            manifest={"surface": "deep_self_review", "slot_id": slot.slot_id, "model": slot.model},
-        )
-    except Exception:
-        log.debug("deep self-review response custody write failed", exc_info=True)
+    response_ref = keep_response()
     if not usage.get("capability_delta"):
         usage.pop("capability_delta", None)  # an empty list is not a disclosure
     if not usage.get("resolved_model"):
@@ -872,6 +887,12 @@ def _run_retrieving_review(
             + (f" (model {shown_model})" if model and model != (row.session_target or row.target_id) else "")
             + f" — tool reads not host-observed; BIBLE.md delivered inline in full; {_memory_line(task_facts['memory'])}; {completeness}"
         )
+        if earlier:
+            from ouroboros.review_verdict_extraction import earlier_session_report_hint
+
+            human += earlier_session_report_hint(
+                response_ref if earlier.get("text") else None,
+                gap=str(earlier.get("unavailable") or earlier.get("unknown") or ""))
     emit_progress(f"Deep self-review complete ({len(text):,} chars; {delivery}, incomplete={incomplete}).")
     return _provenance_header(delivery, model, usage, task_facts["memory"], coverage, human, incomplete=incomplete) + text, usage
 

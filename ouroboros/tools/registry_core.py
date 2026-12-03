@@ -348,7 +348,7 @@ class ToolRegistry:
         "core", "delegate", "edit_ops", "followup", "git", "git_pr", "git_rollback", "github",
         "health", "imagegen", "join_ledger", "knowledge", "mcp_sign_in", "media", "memory_tools", "plan_review",
         "preflight_review",
-        "project_journal", "presence",
+        "project_journal", "presence", "peer_letter", "peer_delegate",
         "recent_tasks",
         "query_code", "query_data", "review", "review_change", "search", "secret_hitl", "services", "shell", "skill_exec",
         "skill_publish", "skill_preflight", "skill_source_tools", "subagent_integration", "task_retention", "task_tree",
@@ -579,7 +579,8 @@ class ToolRegistry:
         schema = entry.schema
         if entry.name == "finish_task" and (self._is_local_readonly_subagent() or self._is_acting_subagent()):
             schema = copy.deepcopy(schema)
-            schema["parameters"]["properties"].pop("pending_review", None)
+            for field in ("pending_review", "about_work"):
+                schema["parameters"]["properties"].pop(field, None)
         if self._is_local_readonly_subagent():
             if entry.name == "verify_and_record" and self._readonly_tool_allowed(entry.name):
                 # The read-only actor is allowed to mint exactly one kind of
@@ -608,7 +609,10 @@ class ToolRegistry:
             elif entry.name in {"browse_page", "browser_action"}:
                 schema = copy.deepcopy(entry.schema)
                 if entry.name == "browse_page":
+                    from ouroboros.tools.browser_download import DOWNLOAD_DESCRIPTION
+
                     schema["description"] = "Open an HTTP(S) URL (external, or localhost on non-Ouroboros ports) or a parent-readable file:// path in this task's own headless Playwright browser (not the owner's signed-in Chrome) and return its content as text, html, markdown, or screenshot (base64 PNG) — use it with analyze_screenshot to visually verify your own built apps. The Ouroboros API ports, private/link-local IPs, and other URL schemes are blocked for subagents. Use viewport to test mobile layouts (e.g. '375x812')."
+                    schema["description"] += " " + DOWNLOAD_DESCRIPTION
                 if entry.name == "browser_action":
                     schema["description"] = "Act on the page open in this task's headless browser (from browse_page: external HTTP(S), localhost on non-Ouroboros ports, or a parent-readable file:// page). Actions: click (selector), fill (selector + value), select (selector + value), screenshot (base64 PNG), scroll (value: up/down/top/bottom), wait (selector + state, without navigation). JavaScript evaluate is unavailable to local-readonly subagents."
                     props = schema.get("parameters", {}).get("properties", {})
@@ -618,10 +622,12 @@ class ToolRegistry:
                     if isinstance((value_schema := props.get("value", {})), dict): value_schema["description"] = "Value for fill/select or direction for scroll"
             elif entry.name == "schedule_subagent":
                 # A read-only subagent may delegate read-only children only — hide the
-                # acting (mutative) fields so it cannot spawn an acting grandchild.
+                # acting (mutative) fields so it cannot spawn an acting grandchild, and the
+                # write-side geometry a read-only child refuses or treats as omitted.
                 schema = copy.deepcopy(schema)
                 props = schema.get("parameters", {}).get("properties", {})
-                for field in ("write_surface", "write_root", "protected_paths_grant", "external_tool_grants"):
+                for field in ("write_surface", "write_root", "workspace", "directory_strategy", "scope_paths",
+                              "protected_paths_grant", "external_tool_grants"):
                     props.pop(field, None)
             elif entry.name == "delegate_start":
                 # Same selector trap the acting branch hides: a readonly child
@@ -852,6 +858,11 @@ class ToolRegistry:
             except Exception as exc:
                 self._capability_omissions.append({"surface": "mcp", "reason": "discovery_error", "error": f"{type(exc).__name__}: {exc}"})
         combined = built_in + extension_schemas + mcp_schemas
+        from ouroboros.context_assembly_trace import note_schema_origin
+
+        for origin, schemas in (('builtin', built_in), ('extension', extension_schemas), ('mcp', mcp_schemas)):
+            for schema in schemas:
+                note_schema_origin(self._ctx, schema, origin)
         if disabled_tools:
             # Apply the declarative tool policy to dynamic extension/MCP schemas too, not just
             # built-ins, so a disabled name can never surface from any discovery source.
@@ -892,6 +903,8 @@ class ToolRegistry:
 
     def get_schema_by_name(self, name: str) -> Optional[Dict[str, Any]]:
         """Return the full schema for a specific tool."""
+        from ouroboros.context_assembly_trace import note_schema_origin
+
         requested = str(name or "").strip()
         if requested == "presence_finish":
             self._retry_schedule_door()
@@ -905,7 +918,7 @@ class ToolRegistry:
                     "tools": [requested],
                     "details": {requested: availability[2]},
                 })
-            return None if cause else self._schema_for_entry(entry)
+            return None if cause else note_schema_origin(self._ctx, self._schema_for_entry(entry), 'builtin')
         # Declarative tool policy applies across ALL discovery sources (built-in, extension, MCP),
         # so enable_tools/discovery can never surface a disabled name — consistent with schemas()/execute().
         if requested in _disabled_tools(self._ctx) and not registry_guards.disabled_tools_dispatch_only(self._ctx):
@@ -931,7 +944,7 @@ class ToolRegistry:
             except Exception:
                 ext_tool = None
             if ext_tool:
-                return _dynamic_tool_schema(ext_tool)
+                return note_schema_origin(self._ctx, _dynamic_tool_schema(ext_tool), 'extension')
         try:
             from ouroboros.mcp_client import (
                 ensure_configured_from_settings as _mcp_ensure_configured,
@@ -950,7 +963,7 @@ class ToolRegistry:
                 return None
             mcp_tool = _mcp_get_manager().get_tool(requested)
             if mcp_tool:
-                return _dynamic_tool_schema(mcp_tool)
+                return note_schema_origin(self._ctx, _dynamic_tool_schema(mcp_tool), 'mcp')
         return None
 
     def on_demand_schema_names(self) -> frozenset:
@@ -1261,7 +1274,7 @@ class ToolRegistry:
                 "Ouroboros repo, runtime data, or control plane."
             ))
         if entry is not None:
-            public_arg_error = tool_resolution._prepare_public_builtin_args(entry, args)
+            public_arg_error = tool_resolution._prepare_public_builtin_args(entry, args, ctx=self._ctx)
             if public_arg_error:
                 return public_arg_error
             # Normalize the public target first. Candidate binding must observe the
@@ -1347,7 +1360,7 @@ class ToolRegistry:
                 return extension_dispatch._dispatch_extension_tool_result(self._ctx, name, ext_tool, args, handoff=handoff)
             return self._name_miss_result(name, extension_unavailable=extension_unavailable)
         args, interpreter_resolution, interpreter_block = tool_resolution._resolve_python_predispatch(
-            self, name, args, _runtime_mode, effective_constraint, resolved_binding,
+            self, name, args, _runtime_mode, effective_constraint, resolved_binding, targets_system_repo,
         )
         if interpreter_block is not None:
             return interpreter_block
@@ -1434,45 +1447,45 @@ class ToolRegistry:
                 return block_result
 
         # LLM safety supervisor; only this first-party path carries a declaration.
+        from ouroboros.peer_letters import message_approval_scope
         from ouroboros.safety import check_safety
-        is_safe, safety_msg = check_safety(
-            name,
-            args,
-            messages=getattr(self._ctx, "messages", None),
-            ctx=self._ctx,
-            python_resolution=interpreter_resolution,
-            resolved_binding=resolved_binding,
-            declared_policy=entry.safety_policy,
-        )
-        if not is_safe:
-            return ToolResult(*safety_refusal(safety_msg), text=safety_msg)
-        light_repo_before = (
-            registry_guard_process._light_repo_snapshot(system_repo_dir_for(self._ctx))
-            if name in _PROCESS_COMMAND_TOOLS and _runtime_mode == "light" and targets_system_repo
-            else None
-        )
-        workspace_refs_before = (
-            registry_guard_process._git_ref_snapshot(active_repo_dir_for(self._ctx))
-            if name in _PROCESS_COMMAND_TOOLS and workspace_mode and acting_self_worktree
-            else None
-        )
-        worktree_before = self._worktree_status_snapshot() if entry.mutates_worktree else None
-        settings_before = registry_guard_process._owner_settings_snapshot() if name in _PROCESS_COMMAND_TOOLS else None
         from ouroboros.tools.process_facts import process_environment_scope
 
-        with process_environment_scope(self._ctx, name, args) as environment_error:
-            if environment_error is not None:
-                return environment_error
-            if interpreter_resolution is None:  # node: post-gates (A-F4)
-                from ouroboros.process_interpreters import resolve_node_postgates
-
-                args, interpreter_resolution = resolve_node_postgates(
-                    self._ctx, name, args, runtime_mode=_runtime_mode,
-                    effective_constraint=effective_constraint, resolved_binding=resolved_binding,
-                )
-            early_error, result = self._invoke_builtin_handler(
-                name, entry, args, resolved_binding, interpreter_resolution, worktree_before, handoff,
+        with message_approval_scope(self._ctx, name, args):
+            is_safe, safety_msg = check_safety(
+                name,
+                args,
+                messages=getattr(self._ctx, "messages", None),
+                ctx=self._ctx,
+                python_resolution=interpreter_resolution,
+                resolved_binding=resolved_binding,
+                declared_policy=entry.safety_policy,
             )
+            if not is_safe:
+                return ToolResult(*safety_refusal(safety_msg), text=safety_msg)
+            light_repo_before = (
+                registry_guard_process._light_repo_snapshot(system_repo_dir_for(self._ctx))
+                if name in _PROCESS_COMMAND_TOOLS and _runtime_mode == "light" and targets_system_repo else None
+            )
+            workspace_refs_before = (
+                registry_guard_process._git_ref_snapshot(active_repo_dir_for(self._ctx))
+                if name in _PROCESS_COMMAND_TOOLS and workspace_mode and acting_self_worktree else None
+            )
+            worktree_before = self._worktree_status_snapshot() if entry.mutates_worktree else None
+            settings_before = registry_guard_process._owner_settings_snapshot() if name in _PROCESS_COMMAND_TOOLS else None
+            with process_environment_scope(self._ctx, name, args) as environment_error:
+                if environment_error is not None:
+                    return environment_error
+                if interpreter_resolution is None:  # node: post-gates (A-F4)
+                    from ouroboros.process_interpreters import resolve_node_postgates
+
+                    args, interpreter_resolution = resolve_node_postgates(
+                        self._ctx, name, args, runtime_mode=_runtime_mode,
+                        effective_constraint=effective_constraint, resolved_binding=resolved_binding,
+                    )
+                early_error, result = self._invoke_builtin_handler(
+                    name, entry, args, resolved_binding, interpreter_resolution, worktree_before, handoff,
+                )
         if name in _PROCESS_COMMAND_TOOLS:
             # Tripwires run on the TOOL_ERROR path too: two early_error returns
             # fire AFTER the process already ran (#447 B2).

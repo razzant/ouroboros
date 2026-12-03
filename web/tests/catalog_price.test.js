@@ -223,10 +223,10 @@ test('in the composer list a priced model says its price where "paid by key" sto
     assert.equal(describeRoute(index, { model: OPUS.value }).price, '$4 in / $20 out');
     assert.equal(describeRoute(index, { model: 'openai::gpt-6' }).price, '', 'a direct key states no price');
     assert.equal(describeRoute(index, { model: 'z-ai/glm-5.3' }).facts, 'OpenRouter · paid by key');
-    const markup = (query, { mainRow = 'follow', open = false } = {}) => {
+    const markup = (query, { mainRow = 'follow', open = false, recents = [] } = {}) => {
         const [el, input] = [new ElementStub('div'), new ElementStub('input')];
         const list = createModelList({ el, input, id: 'models', store: { index: () => index, status: () => ({ read: true }), pins: () => [], isPinned: () => false },
-            main: () => ({ model: OPUS.value, use_local: false }), current: () => null, recents: () => [], mainRow, onRoute() {} });
+            main: () => ({ model: OPUS.value, use_local: false }), current: () => null, recents: () => recents, mainRow, onRoute() {} });
         list.paint();
         // A press on `All sources` opens the fold: each source is a row of its own.
         if (open) for (const listener of el.listeners.get('click') || []) listener({ target: { closest: (selector) => (selector === '.chat-model-row' ? { dataset: { row: 'sources' } } : null) } });
@@ -243,9 +243,10 @@ test('in the composer list a priced model says its price where "paid by key" sto
         'route|z-ai/glm-5.3': 'OpenRouter · paid by key',
         'route|openai::gpt-6': 'OpenAI · paid by key',
     });
-    // The price stands with a model (Main's own row in the Main chat); a room's Main row says what it follows; the sources
-    // fold under one row and, opened, each still says how it is paid.
-    assert.deepEqual(markup('', { mainRow: 'main' }), { main: 'OpenRouter · $4 in / $20 out', sources: 'OpenRouter, OpenAI' });
+    // The price stands with a model (a composer's list has no Main row: the model in force leads its recents); a work's
+    // Main row says what it follows; the sources fold under one row and, opened, each still says how it is paid.
+    assert.deepEqual(markup('', { mainRow: false, recents: [{ model: OPUS.value, use_local: false }] }),
+        { [`route|${OPUS.value}`]: 'OpenRouter · $4 in / $20 out', sources: 'OpenRouter, OpenAI' });
     assert.deepEqual(markup('', { open: true }), {
         main: 'Follows Main · claude-opus-5.5',
         sources: 'OpenRouter, OpenAI',
@@ -493,21 +494,194 @@ test('the window a route is sized with is said before the one its catalog publis
     doc.body.append(host);
     Object.defineProperty(host, 'innerHTML', { set(html) { host.replaceChildren(); appendHtml(host, html); }, get: () => '' });
     const preview = apiClient.responseLimitPreview;
-    apiClient.responseLimitPreview = async () => ({ route: { model: OPUS.value }, window_ack: false,
-        response_limit: { route_fp: 'fp', max_output_tokens: 0, source: 'auto' }, window: { tokens: 400000, source: 'provider_metadata' } });
+    const acknowledge = apiClient.ownerCapabilityAck;
+    const acked = [];
+    let limit = { route_fp: 'fp', max_output_tokens: 3000, source: 'legacy_owner_ceiling' };
+    let releasePreview;
+    let pending = new Promise(resolve => { releasePreview = resolve; });
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    apiClient.responseLimitPreview = async () => {
+        await pending;
+        return { route: { model: OPUS.value, base_url: 'https://openrouter.ai/api/v1' },
+            window_ack: false, response_limit: limit, window: { tokens: 400000, source: 'provider_metadata' } };
+    };
+    apiClient.ownerCapabilityAck = async ({ route_fp, max_output_tokens }) => {
+        acked.push([route_fp, max_output_tokens]);
+        const ack = { route_fp, max_output_tokens, source: 'owner_ack' };
+        limit = max_output_tokens ? ack : { route_fp, max_output_tokens: 32000, source: 'provider_metadata' };
+        return { ok: true, ack };
+    };
     try {
         const editor = createModelRolesEditor({ hostId: 'roles', doc, showContext: true,
             store: { snapshot: {}, accountsKnown: false, subscribe: () => () => {}, refresh: async () => {}, read: async () => {} },
             catalogFetch: async () => ({ items: [], model_sources: [] }) });
         editor.load({ OPENROUTER_API_KEY: 'k', OUROBOROS_MODEL: OPUS.value }, contract);
         editor.adoptCatalog({ model_sources: [], items: [{ ...OPUS, context_window: 1000000 }] });
-        for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setImmediate(resolve));
-        assert.equal(host.querySelector('[data-model-role-group="main"] [data-model-role-status]').textContent,
+        const main = host.querySelector('[data-model-role-group="main"]');
+        const maximum = main.querySelector('[data-response-limit]');
+        maximum.validity = { badInput: false };
+        const apply = () => main.querySelector('[data-response-apply]').dispatchEvent(new Event('click'));
+        const note = () => main.querySelector('[data-response-note]').textContent;
+        apply(); // The first preview has not displayed the inherited number yet.
+        releasePreview();
+        await settle();
+        assert.equal(main.querySelector('[data-model-role-status]').textContent,
             '$4 in / $20 out per 1M tokens · 400K window');
+        assert.equal(maximum.value, '3000');
+        assert.match(note(), /3,000 tokens · previous cap kept; confirm for this server/);
+        assert.deepEqual(acked, []);
+        apply();
+        await settle();
+        assert.deepEqual(acked, [['fp', 3000]]);
+        assert.match(note(), /3,000 tokens · your maximum/);
+
+        pending = new Promise(resolve => { releasePreview = resolve; });
+        const details = main.querySelector('.model-role-details');
+        details.open = true;
+        details.dispatchEvent(new Event('toggle'));
+        maximum.value = '';
+        maximum.dispatchEvent(new Event('input'));
+        releasePreview();
+        await settle();
+        assert.equal(maximum.value, '', 'a preview does not refill a deliberate clear');
+        assert.deepEqual(acked, [['fp', 3000]], 'editing does not acknowledge');
+        apply();
+        await settle();
+        assert.deepEqual(acked, [['fp', 3000], ['fp', 0]]);
+        assert.match(note(), /32,000 tokens · model metadata/);
+        assert.equal(maximum.value, '', 'metadata does not become an owner draft');
         editor.destroy();
     } finally {
         apiClient.responseLimitPreview = preview;
+        apiClient.ownerCapabilityAck = acknowledge;
     }
+});
+
+// The owner's saved maximum (field) and the effective one (note) are read apart; Apply writes only a shown number or a deliberate clear of one.
+async function maximumScene(limit, ceiling) {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
+    const { doc } = domDouble();
+    const host = doc.createElement('div');
+    host.id = 'roles';
+    doc.body.append(host);
+    Object.defineProperty(host, 'innerHTML', { set(html) { host.replaceChildren(); appendHtml(host, html); }, get: () => '' });
+    const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck];
+    const scene = { acked: [], payloads: [], limit, ceiling, release: null,
+        endpoint: 'https://openrouter.ai/api/v1' };
+    scene.hold = () => { scene.pending = new Promise(resolve => { scene.release = resolve; }); };
+    scene.hold();
+    apiClient.responseLimitPreview = async () => {
+        await scene.pending;
+        return { route: { provider: 'openrouter', model: OPUS.value, base_url: scene.endpoint }, window_ack: false,
+            response_limit: scene.limit, response_ceiling: scene.ceiling, window: { tokens: 400000, source: 'provider_metadata' } };
+    };
+    apiClient.ownerCapabilityAck = async (payload) => {
+        const { route_fp, max_output_tokens } = payload;
+        scene.payloads.push(payload);
+        scene.acked.push(max_output_tokens);
+        const ack = { route_fp, max_output_tokens, source: 'owner_ack' };
+        scene.ceiling = ack;
+        scene.limit = max_output_tokens ? ack : limit;
+        return { ok: true, ack };
+    };
+    const editor = createModelRolesEditor({ hostId: 'roles', doc, showContext: true,
+        store: { snapshot: {}, accountsKnown: false, subscribe: () => () => {}, refresh: async () => {}, read: async () => {} },
+        catalogFetch: async () => ({ items: [], model_sources: [] }) });
+    editor.load({ OPENROUTER_API_KEY: 'k', OUROBOROS_MODEL: OPUS.value }, contract);
+    editor.adoptCatalog({ model_sources: [], items: [OPUS] });
+    const main = host.querySelector('[data-model-role-group="main"]');
+    scene.field = main.querySelector('[data-response-limit]');
+    scene.field.validity = { badInput: false };
+    scene.apply = () => main.querySelector('[data-response-apply]').dispatchEvent(new Event('click'));
+    scene.note = () => main.querySelector('[data-response-note]').textContent;
+    scene.type = (text) => { scene.field.value = text; scene.field.dispatchEvent(new Event('input')); };
+    scene.settle = () => new Promise(resolve => setImmediate(resolve));
+    scene.close = () => { editor.destroy(); [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; };
+    return scene;
+}
+
+for (const draft of ['', '8123', '0']) {
+    test(`an Apply after a second window changes the endpoint does not send stale ${draft || 'clear'}`, async () => {
+        const saved = { route_fp: 'endpoint-A', max_output_tokens: 3000, source: 'owner_ack' };
+        const scene = await maximumScene(saved, saved);
+        try {
+            scene.endpoint = 'https://router.invalid/TeamA/v1';
+            scene.release();
+            await scene.settle();
+            assert.equal(scene.field.value, '3000');
+            scene.type(draft);
+            scene.endpoint = 'https://router.invalid/teama/v1';
+            scene.limit = scene.ceiling = { ...saved, route_fp: 'endpoint-B', max_output_tokens: 7000 };
+            scene.apply();
+            await scene.settle();
+            assert.deepEqual(scene.payloads, []);
+            assert.equal(scene.field.value, '7000');
+            assert.match(scene.note(), /Route changed.*7,000 tokens.*router\.invalid\/teama\/v1/);
+            scene.type('');
+            scene.apply();
+            await scene.settle();
+            assert.deepEqual(scene.acked, [0]);
+            assert.equal(scene.payloads[0].route_fp, 'endpoint-B');
+            assert.equal(Object.hasOwn(scene.payloads[0], 'base_url'), false, 'POST re-resolves the connection');
+        } finally { scene.close(); }
+    });
+}
+
+test('an early Apply on an untouched blank keeps a saved maximum and shows it', async () => {
+    const saved = { route_fp: 'fp', max_output_tokens: 3000, source: 'owner_ack' };
+    const scene = await maximumScene(saved, saved);
+    try {
+        assert.equal(scene.note(), 'Reading…', 'the unread value says so while its control waits');
+        scene.apply();
+        scene.release();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [], 'nothing visible was confirmed or cleared');
+        assert.equal(scene.field.value, '3000');
+        assert.match(scene.note(), /^3,000 tokens · your maximum\./);
+        scene.apply();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [3000], 'the shown number is confirmed as it is');
+        scene.type('');
+        scene.apply();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [3000, 0], 'a deliberate clear of a shown number is Auto');
+    } finally { scene.close(); }
+});
+
+test('a kept older cap stays in the field while smaller metadata governs, and Apply confirms that number', async () => {
+    const metadata = { route_fp: 'fp', max_output_tokens: 2000, source: 'provider_metadata' };
+    const scene = await maximumScene(metadata, { route_fp: 'fp', max_output_tokens: 3000, source: 'legacy_owner_ceiling' });
+    try {
+        scene.apply();
+        scene.release();
+        await scene.settle();
+        assert.deepEqual(scene.acked, []);
+        assert.equal(scene.field.value, '3000', 'the saved number, not the effective one');
+        assert.match(scene.note(), /^2,000 tokens · model metadata\. Previous cap 3,000 tokens kept; confirm for this server\./);
+        scene.apply();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [3000]);
+        assert.match(scene.note(), /^3,000 tokens · your maximum\./);
+    } finally { scene.close(); }
+});
+
+test('emptying a field before its value is read clears nothing', async () => {
+    const saved = { route_fp: 'fp', max_output_tokens: 3000, source: 'owner_ack' };
+    const scene = await maximumScene(saved, saved);
+    try {
+        scene.type('5');
+        scene.type('');
+        scene.apply();
+        scene.release();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [], 'the owner never saw the number an Auto would remove');
+        assert.equal(scene.field.value, '', 'the draft stays as typed');
+        assert.match(scene.note(), /^3,000 tokens · your maximum\./);
+        scene.apply();
+        await scene.settle();
+        assert.deepEqual(scene.acked, [0], 'once shown, the same empty field is a deliberate Auto');
+    } finally { scene.close(); }
 });
 
 test('a role on a model stored with its local label says it runs locally, never Price unknown', async () => {

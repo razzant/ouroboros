@@ -4,7 +4,7 @@
 // seconds and removes only the Main copy; an answered question never enters Main again.
 import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
-import { NodeStub, fixture, frameBubble, turn } from './chat_decision_fixture.js';
+import { NodeStub, fixture, frameBubble, layOut, laidOutFeed, turn } from './chat_decision_fixture.js';
 
 // The rows the producer emits (ouroboros/project_dialogue.py::project_question_pointer): complete
 // for display, `ts` from the question's own asked_at. One batch is asked in sequence.
@@ -97,7 +97,8 @@ test('the mirror is the Project form node for node; its one addition is the Proj
         // One head in every room: the chip, the status beside it (it describes the question), the quiet Close alone
         // at the row's end (owner 19.10, A).
         assert.deepEqual(shape(head), shape(ownHead));
-        assert.deepEqual(head.children.map((node) => node.className), ['chat-quiz-chip', 'chat-quiz-status', 'chat-quiz-head-end']);
+        assert.deepEqual(head.children.map((node) => node.className),
+            ['chat-quiz-chip', 'chat-quiz-status', 'chat-quiz-head-end', 'chat-quiz-sending-announcement']);
         assert.deepEqual(head.children[2].children.map((node) => node.className), ['chat-quiz-close ui-hit-area']);
         assert.equal(own.classList.contains('project-question-card'), false);
         // The mirror's one addition: the Project reference beside `Ouroboros` in its bubble's voice line; the room's
@@ -407,7 +408,11 @@ test('failed, missing and foreign canonical reads keep a safe Project recovery p
             await turn();
             const card = fx.cards()[0];
             assert.equal(text(card, 'chat-quiz-status-text'), 'Status unavailable', failure);
-            assert.ok(options(card).every(button => button.disabled) && !card.querySelector('.chat-quiz-comment'));
+            const field = card.querySelector('.chat-quiz-comment');
+            const send = card.querySelector('.chat-quiz-send');
+            const close = card.querySelector('.chat-quiz-close');
+            assert.ok(field?.disabled && send?.disabled && close?.disabled, failure);
+            assert.ok(options(card).every(button => button.disabled));
             fx.add({ ...WAITING, quiz_id: 'stale' });
             await turn();
             fx.decision.applyQuizStateFrame({}, { task_id: 't-1', quiz_id: 'stale', state: 'open' });
@@ -531,6 +536,42 @@ test('an answered pointer settles a pending safe copy for five seconds', () => w
     } finally { fx.decision.destroy(); fx.restore(); }
 }));
 
+test('a retained answer cannot be retried from a complete withheld form before its own read', async () => {
+    const key = 'ouro_quiz_reply_v1:["t-1","kept"]:attempt';
+    const frozen = { request_id: 'original', decision_id: 'quiz:t-1:kept', option_index: 1, comment: 'Keep these words.' };
+    const saved = new Map([[key, JSON.stringify({ v: 1, draft: frozen.comment, reason: '', attempt: frozen })]]);
+    const pending = [];
+    const fx = mainFixture({ storage: { getItem: k => saved.get(k), setItem: (k, v) => saved.set(k, v),
+        removeItem: k => saved.delete(k) }, fetchDetail: () => new Promise(resolve => pending.push(resolve)) });
+    const detail = { task_id: 't-1', project_id: 'p1', owner_quiz: {
+        kept: { quiz_id: 'kept', state: 'open', question: WAITING.question, options: WAITING.options },
+    } };
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'kept' }, { stale: true });
+        const [card] = fx.cards();
+        const retry = card.querySelector('.chat-quiz-retry');
+        const check = card.querySelector('.chat-quiz-check');
+        await turn();
+        assert.equal(card.dataset.state, 'unknown');
+        assert.ok(card.querySelector('.chat-quiz-comment')?.disabled && retry.disabled && check.disabled);
+        retry.click();
+        check.click();
+        await turn();
+        assert.equal(pending.length, 1, 'only the mounted copy validates; recovery cannot borrow the read');
+        assert.deepEqual(fx.calls, []);
+        pending[0](detail);
+        await turn();
+        assert.equal(fx.cards()[0].dataset.state, 'open');
+        assert.deepEqual(fx.calls, [], 'confirmation does not resend');
+        fx.cards()[0].querySelector('.chat-quiz-retry').click();
+        await turn();
+        assert.equal(pending.length, 2, 'explicit retry reads the same question first');
+        pending[1](detail);
+        await turn();
+        assert.deepEqual(fx.calls.map(({ init }) => JSON.parse(init.body)), [frozen]);
+    } finally { fx.restore(); }
+});
+
 test('revalidation bypasses an already-started navigation detail read', () => withTimers(async () => {
     const pending = [];
     const fx = mainFixture({ fetchDetail: () => new Promise(resolve => pending.push(resolve)) });
@@ -576,7 +617,7 @@ test('a copy mounted after a sibling started its validation never inherits that 
         await turn();
         const [sibling, late] = fx.cards();
         assert.deepEqual([sibling.dataset.state, late.dataset.state], ['open', 'unknown']);
-        assert.ok(options(late).every(button => button.disabled) && !late.querySelector('.chat-quiz-comment'),
+        assert.ok(options(late).every(button => button.disabled) && late.querySelector('.chat-quiz-comment')?.disabled,
             'the older read cannot unlock the newer copy');
         pending[1](detail({ sibling: 'open', late: 'answered' }));
         await turn();
@@ -842,5 +883,229 @@ test('a Main copy never carries the answer row\'s address, even when a row names
         assert.ok(options(card)[1].classList.contains('chosen') && options(card).every((button) => button.disabled),
             'the copy keeps its recorded choice disabled: no Reply lands here');
         assert.ok([...options(card), card.querySelector('.chat-quiz-answer')].every((node) => !node?.dataset.rowAddress));
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+// The room's reading owner as chat_decision.js sees it (chat_reading_position.js): whether the feed rests, what of
+// it shows, and the tasks that wait for its rest. A task answering false waits for the rest after.
+function readingOwner() {
+    const tasks = [];
+    const owner = { resting: true, shown: new Set(), unseen: (node) => !owner.shown.has(node),
+        whenResting(task) {
+            tasks.push(task);
+            return () => { const i = tasks.indexOf(task); if (i >= 0) tasks.splice(i, 1); };
+        },
+        rest() { owner.resting = true; for (const task of tasks.splice(0)) if (task() === false) tasks.push(task); } };
+    return { owner, tasks };
+}
+
+test('five seconds are a floor: a settled copy stays while it shows or the feed moves, and goes unseen at rest', () => withTimers(async () => {
+    const { owner, tasks } = readingOwner();
+    const fx = mainFixture({ reading: () => owner });
+    try {
+        fx.add(WAITING);
+        const [card] = fx.cards();
+        owner.shown.add(card.parentNode);  // the copy's bubble is on screen
+        options(card)[0].click();
+        await turn();
+        assert.deepEqual([card.dataset.state, card.querySelector('.chat-quiz-comment-box')], ['answered', null],
+            'at rest the field goes with the answer');
+        mock.timers.tick(SETTLE_MS);
+        assert.deepEqual([fx.column.children.length, tasks.length], [1, 1], 'after the interval it waits for the rest');
+        owner.rest();
+        assert.deepEqual([fx.column.children.length, tasks.length], [1, 1], 'shown, it stays and looks again at the next rest');
+        owner.shown.clear();  // read past it
+        owner.resting = false;
+        assert.deepEqual([fx.column.children.length, tasks.length], [1, 1], 'a moving feed changes nothing');
+        owner.rest();
+        assert.deepEqual([fx.column.children.length, fx.removed.length, tasks.length], [0, 1, 0],
+            'unseen at rest, only the Main copy goes, through the one removal seam');
+    } finally { fx.restore(); }
+}));
+
+test('confirmed under a gesture, the record takes the answer field\'s box at once and opens it unseen at rest', () => withTimers(async () => {
+    const { owner, tasks } = readingOwner();
+    const fx = mainFixture({ reading: () => owner });
+    try {
+        fx.add(WAITING);
+        const [card] = fx.cards();
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'Proceed with the current draft.';
+        field.listeners.get('input')();
+        field.focus();
+        options(card)[0].click();
+        const note = card.querySelector('.chat-quiz-sending-announcement');
+        assert.equal(note.textContent, 'Your choice is being sent. Waiting for confirmation.');
+        assert.equal(note.getAttribute('role'), 'status');
+        assert.equal(card.querySelector('.chat-quiz-feedback').hidden, true, 'sending alone adds no feedback row');
+        // As laid out: the field from 300 to 414 in the feed, its notes, then the waiting line ending at 470.
+        const feed = laidOutFeed();
+        layOut(card.querySelector('.chat-quiz-comment-box'), 300, 414, feed);
+        layOut(card.querySelector('.chat-quiz-wait'), 422, 470, feed);
+        owner.resting = false;  // a finger on the page, or the feed still flies after it
+        await turn();
+        // The state is written at once: the status, the recorded choice, nothing left to press, type or send again.
+        assert.deepEqual([card.dataset.state, text(card, 'chat-quiz-status-text'), card.dataset.submission],
+            ['answered', 'You answered', '']);
+        assert.ok(options(card)[0].classList.contains('chosen') && options(card).every((button) => button.disabled));
+        assert.deepEqual([card.querySelector('.chat-quiz-comment-box'), card.querySelector('.chat-quiz-comment'),
+            card.querySelector('.chat-quiz-wait')], [null, null, null], 'no submitted draft stays for a keyboard or a reader');
+        assert.equal(document.activeElement, card.querySelector('.chat-quiz-question'));
+        // The record stands in the box they leave, the whole run's extent, while it shows: nothing after it moves.
+        const slot = card.querySelector('.chat-settle-slot');
+        assert.equal(slot.style.props.get('--settle-slot-block'), '170px');
+        assert.deepEqual(slot.children.map((node) => node.className), ['chat-quiz-feedback', 'chat-quiz-answer']);
+        assert.equal(text(card, 'chat-quiz-answer'), "Owner's answer: Proceed with the current draft.");
+        assert.deepEqual([note.textContent, card.querySelector('.chat-quiz-feedback').hidden], ['', true],
+            'confirmation clears Sending at once');
+        options(card)[0].click();
+        assert.equal(fx.calls.length, 1, 'the settled choice cannot send again');
+        assert.equal(tasks.length, 1);
+        owner.shown.add(slot);
+        owner.rest();
+        assert.deepEqual([slot.isConnected, tasks.length], [true, 1], 'shown, it holds at rest too');
+        owner.shown.clear();
+        owner.rest();
+        assert.deepEqual([slot.isConnected, card.querySelector('.chat-settle-slot'), tasks.length], [false, null, 0],
+            'unseen at rest it opens, in one viewport write');
+        assert.ok(card.children.includes(card.querySelector('.chat-quiz-answer')), 'its record back in the card\'s own flow');
+        assert.equal(card.querySelector('.chat-quiz-feedback').hidden, true, 'opening the slot does not reveal stale feedback');
+        mock.timers.tick(SETTLE_MS);
+        owner.rest();
+        assert.equal(fx.column.children.length, 0, 'the copy itself then follows the ordinary retirement');
+    } finally { fx.restore(); }
+}));
+
+test('a replay copy proven answered by its first read leaves at once; one that stood unproven shows its outcome first', () => withTimers(async () => {
+    const reads = [];
+    const { owner, tasks } = readingOwner();
+    const fx = mainFixture({ reading: () => owner, fetchDetail: () => new Promise((resolve) => reads.push(resolve)) });
+    const answered = (quizId) => ({ task_id: 't-1', project_id: 'p1', owner_quiz: { [quizId]: { quiz_id: quizId, state: 'answered',
+        answered_index: 1, question: 'Merge **now**?', options: ['Yes', 'No'] } } });
+    try {
+        // An older history read's row: withheld until its read, which finds it answered. It was never offered.
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'replayed' }, { stale: true });
+        await turn();
+        reads.shift()(answered('replayed'));
+        await turn();
+        assert.deepEqual([fx.column.children.length, fx.removed.length, tasks.length], [0, 1, 0]);
+        // One whose read failed stood as `Status unavailable`; its outcome, once read, keeps the interval and the rest rule.
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'kept' }, { stale: true });
+        const [kept] = fx.cards();
+        owner.shown.add(kept.parentNode);
+        await turn();
+        reads.shift()(null);
+        await turn();
+        assert.equal(text(kept, 'chat-quiz-status-text'), 'Status unavailable');
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'kept' }, { stale: true });  // a later pointer reads again
+        await turn();
+        reads.shift()(answered('kept'));
+        await turn();
+        const [shown] = fx.cards();
+        assert.deepEqual([shown.dataset.state, text(shown, 'chat-quiz-status-text')], ['answered', 'You answered'],
+            'what stays in view says what is known, never a stale "Status unavailable"');
+        assert.ok(options(shown)[1].classList.contains('chosen'));
+        mock.timers.tick(SETTLE_MS - 1);
+        assert.equal(tasks.length, 0);
+        owner.shown.clear();
+        owner.rest();
+        assert.equal(fx.column.children.length, 1, 'still held even when unseen at rest');
+        mock.timers.tick(1);
+        assert.equal(tasks.length, 1, 'now it may retire when unseen at rest');
+        owner.shown.add(shown.parentNode);
+        owner.rest();
+        assert.equal(fx.column.children.length, 1, 'in view, it stays');
+        owner.shown.clear();
+        owner.rest();
+        assert.deepEqual([fx.column.children.length, fx.removed.length], [0, 2]);
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+test('a late full answer does not detach the old incomplete card during the gesture', () => withTimers(async () => {
+    const reads = [];
+    const { owner } = readingOwner();
+    const fx = mainFixture({ reading: () => owner, fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'partial', question: '', options: [] }, { stale: true });
+        const [old] = fx.cards(), bubble = old.parentNode;
+        await turn();
+        reads.shift()(null);  // it stands unproven, as `Status unavailable`
+        await turn();
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'partial', question: '', options: [] }, { stale: true });
+        owner.resting = false;
+        await turn();
+        reads.shift()({ task_id: 't-1', project_id: 'p1', owner_quiz: { partial: { quiz_id: 'partial', state: 'answered',
+            answered_index: 1, question: 'Complete question', options: ['Yes', 'No'], comment: 'One reason.' } } });
+        await turn();
+        assert.equal(fx.cards()[0], old, 'the old target stays mounted');
+        assert.equal(text(old, 'chat-quiz-status-text'), 'You answered');
+        assert.equal(old.querySelector('.chat-quiz-comment'), null);
+        owner.rest();
+        const [settled] = fx.cards();
+        assert.notEqual(settled, old);
+        assert.equal(settled.parentNode, bubble, 'preserve the anchored message itself');
+        assert.equal(text(settled, 'chat-quiz-question'), 'Complete question');
+        assert.ok(options(settled)[1].classList.contains('chosen') && options(settled).every(button => button.disabled));
+        assert.equal(text(settled, 'chat-quiz-answer'), "Owner's answer: One reason.");
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+test('a copy mounted during a socket break was never offered: its answered read removes it unseen, never from under the reader', () => withTimers(async () => {
+    const reads = [];
+    const { owner, tasks } = readingOwner();
+    const fx = mainFixture({ reading: () => owner, fetchDetail: () => new Promise((resolve) => reads.push(resolve)) });
+    const answered = (quizId) => ({ task_id: 't-1', project_id: 'p1', owner_quiz: { [quizId]: { quiz_id: quizId, state: 'answered',
+        answered_index: 1, question: 'Merge **now**?', options: ['Yes', 'No'] } } });
+    // The order of a stale reconnect: a state read answered during the break names an old wait, the reopen's complete
+    // census no longer names it, and its own canonical read says answered.
+    const reopen = async (quizId) => {
+        fx.decision.setConnected(true);
+        fx.decision.syncCurrentQuestions([], true);
+        await turn();
+        reads.shift()(answered(quizId));
+        await turn();
+    };
+    try {
+        // Negative: nobody had this copy, nor saw it stand unproven. Main reopens without it, at once.
+        fx.decision.setConnected(false);
+        fx.decision.appendActivityQuestion({ ...WAITING, quiz_id: 'stale' });
+        const [stale] = fx.cards();
+        assert.ok(options(stale).every((button) => button.disabled), 'a form arriving in the break takes no answer');
+        await reopen('stale');
+        assert.deepEqual([fx.column.children.length, fx.removed.length, tasks.length], [0, 1, 0],
+            'the old copy is not resurrected as a record');
+        // The same, when the close voided a withheld copy's read and the census of the close went over it.
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'voided' }, { stale: true });
+        await turn();
+        assert.equal(reads.length, 1);
+        fx.decision.setConnected(false);
+        reads.shift()(answered('voided'));  // void: begun before the close
+        await turn();
+        assert.equal(fx.cards().length, 1);
+        await reopen('voided');
+        assert.deepEqual([fx.column.children.length, fx.removed.length, tasks.length], [0, 2, 0]);
+        // Positive: the reader is looking at the break's explicit `Status unavailable`; the outcome replaces it in place
+        // and the copy keeps the interval and the rest rule.
+        fx.decision.setConnected(false);
+        fx.decision.appendActivityQuestion({ ...WAITING, quiz_id: 'seen' });
+        const [seen] = fx.cards();
+        owner.shown.add(seen.parentNode);
+        assert.equal(text(seen, 'chat-quiz-status-text'), 'Status unavailable');
+        await reopen('seen');
+        assert.deepEqual([fx.cards()[0], seen.dataset.state, text(seen, 'chat-quiz-status-text')], [seen, 'answered', 'You answered']);
+        assert.ok(options(seen)[1].classList.contains('chosen'));
+        mock.timers.tick(SETTLE_MS);
+        owner.rest();
+        assert.equal(fx.column.children.length, 1, 'in view, it stays');
+        owner.shown.clear();
+        owner.rest();
+        assert.deepEqual([fx.column.children.length, fx.removed.length], [0, 3]);
+        // Positive: a live form the owner had before the break is a record after it, wherever the reader is.
+        fx.add({ ...WAITING, quiz_id: 'live' });
+        fx.decision.setConnected(false);
+        await reopen('live');
+        const [live] = fx.cards();
+        assert.deepEqual([live.dataset.state, text(live, 'chat-quiz-status-text')], ['answered', 'You answered']);
+        assert.equal(fx.removed.length, 3, 'an offered copy keeps its interval');
     } finally { fx.decision.destroy(); fx.restore(); }
 }));

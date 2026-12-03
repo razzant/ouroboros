@@ -17,11 +17,11 @@ import copy
 from typing import Any, Dict, List
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
-from ouroboros.context_budget import REPLY_SOURCE_SHA_KEY
+from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
 from ouroboros.llm_attempt import _VALID_CACHE_TTLS
 from ouroboros.provider_models import normalize_model_identity
+from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
-from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 
 # The Main context builder's declaration on its leading system message: how many leading
 # text blocks are byte-stable across conversations (governance and books; with a memory
@@ -60,16 +60,19 @@ def project_wire_messages(messages, *, delivery_marks=False):
     Opaque strings and unknown provider fields are never interpreted or rewritten.
     """
     hidden = HOST_ONLY_MESSAGE_KEYS - (DELIVERY_MESSAGE_KEYS if delivery_marks else frozenset())
-    def project(value):
+
+    def project(value, parent=None):
         if isinstance(value, dict):
-            return {key: project(child) for key, child in value.items() if key not in hidden}
+            return {key: copy.deepcopy(child) if parent == "function" and key == "arguments" else project(child, key)
+                    for key, child in value.items() if key not in hidden}
         if isinstance(value, (list, tuple)):
             return [project(child) for child in value]
         return value
     projected = project(messages)
     for message in projected:
         if isinstance(message, dict):
-            message.pop(REPLY_SOURCE_SHA_KEY, None)  # row metadata; same-named native fields stay opaque
+            for key in ROW_ONLY_HOST_KEYS:  # row metadata; same-named native fields stay opaque
+                message.pop(key, None)
     return projected
 
 
@@ -652,3 +655,23 @@ class _MessageShapingMixin:
         if cls._model_family(from_model) == cls._model_family(to_model):
             return prepared
         return cls._strip_openrouter_roundtrip_metadata(prepared)
+
+
+def shown_content(message: Dict[str, Any]) -> Any:
+    """A row's content as a reader outside its own route sees it (a source view, a renewed view's prose). An
+    assistant's history bytes that also hold its lane's reasoning show the lane's display text (``DISPLAY_KEY``, even
+    empty); its blocks show without those a route switch drops (``_strip_openrouter_roundtrip_metadata``: reasoning
+    blocks, a stray signature) and without a thought part (``thought`` true: display reasoning, as
+    ``extract_display_reasoning`` reads it), the others, an untyped part included, in their order. Any other content
+    stands as it is. The row, the exact source its replay and restore read, is never changed."""
+    content = message.get("content")
+    if message.get("role") != "assistant":
+        return content
+    display = message.get(DISPLAY_KEY)
+    if isinstance(display, dict):
+        return display["text"] if isinstance(display.get("text"), str) else ""
+    if not isinstance(content, list):
+        return content
+    projected = _MessageShapingMixin._strip_openrouter_roundtrip_metadata([{"role": "assistant", "content": content}])
+    blocks = projected[0]["content"]
+    return [block for block in blocks if not (isinstance(block, dict) and block.get("thought") is True)]

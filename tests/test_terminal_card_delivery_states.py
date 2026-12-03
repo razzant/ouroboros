@@ -483,7 +483,7 @@ def test_a_capacity_eviction_in_a_worker_records_the_mark_and_the_copy_only(tmp_
     monkeypatch.setattr("ouroboros.utils.in_worker_process", lambda: True)
     monkeypatch.setattr("ouroboros.terminal_projection.settle_terminal_projection",
                         lambda *_a, **_k: pytest.fail("a worker never settles the card"))
-    for index in range(td._PENDING_CAP + 1):
+    for index in range(td.PENDING_CAP + 1):
         assert td.register_pending_delivery(tmp_path, {
             "type": "send_message", "chat_id": 5, "task_id": f"cap{index}",
             "text": f"answer {index}", "delivery_id": td.delivery_id_for(f"cap{index}", f"answer {index}")})
@@ -497,7 +497,7 @@ def test_a_capacity_eviction_in_a_worker_records_the_mark_and_the_copy_only(tmp_
             if line.strip()]
     (event,) = [row for row in rows if row.get("type") == "terminal_delivery_exhausted"]
     assert event["task_id"] == "cap0" and event["reason"] == "outbox_capacity"
-    assert len(td.pending_deliveries(tmp_path)) == td._PENDING_CAP
+    assert len(td.pending_deliveries(tmp_path)) == td.PENDING_CAP
 
 
 def test_a_failed_copy_leaves_an_honest_empty_pointer(tmp_path, monkeypatch):

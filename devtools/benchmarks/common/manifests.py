@@ -12,6 +12,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import logging
 import os
 import pathlib
 import subprocess
@@ -360,6 +361,30 @@ def commit_lineage_ok(seed_head: str, head: str, repo_dir: pathlib.Path) -> bool
     return _run(["git", "merge-base", "--is-ancestor", seed, live], repo, timeout=30).returncode == 0
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_without_redirects(request: urllib.request.Request, *, timeout: float):
+    return urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout)
+
+
+class OpenRouterBillingUnavailable(RuntimeError):
+    """The built-in key does not belong on the public billing surface."""
+
+
+def public_openrouter_billing_endpoint() -> str:
+    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
+
+    base_url = openrouter_base_url().strip()
+    if not is_public_openrouter_api(base_url):
+        message = "OpenRouter public billing check skipped: the built-in endpoint is not public /api/v1"
+        logging.getLogger(__name__).warning(message)
+        raise OpenRouterBillingUnavailable(message)
+    return base_url.rstrip("/")
+
+
 def openrouter_key_remaining(api_key: str, *, timeout: int = 10) -> float | None:
     """Remaining USD budget for an OpenRouter key, or None when the key is UNCAPPED.
 
@@ -377,11 +402,11 @@ def openrouter_key_remaining(api_key: str, *, timeout: int = 10) -> float | None
     if not key:
         raise RuntimeError("openrouter_key_remaining requires an API key")
     request = urllib.request.Request(
-        "https://openrouter.ai/api/v1/key",
+        public_openrouter_billing_endpoint() + "/key",
         headers={"Authorization": f"Bearer {key}"},
         method="GET",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 - fixed provider URL
+    with open_without_redirects(request, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     if not isinstance(data, dict):
@@ -408,11 +433,11 @@ def openrouter_account_credits(api_key: str, *, timeout: int = 10) -> float | No
     if not key:
         raise RuntimeError("openrouter_account_credits requires an API key")
     request = urllib.request.Request(
-        "https://openrouter.ai/api/v1/credits",
+        public_openrouter_billing_endpoint() + "/credits",
         headers={"Authorization": f"Bearer {key}"},
         method="GET",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 - fixed provider URL
+    with open_without_redirects(request, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     if not isinstance(data, dict) or data.get("total_credits") is None or data.get("total_usage") is None:

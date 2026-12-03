@@ -81,6 +81,10 @@ _MEASURE = """([name, selector]) => {
 _STILL = "*, *::before, *::after { transition: none !important; }"
 _SETTLE = """async (theme) => {
   document.documentElement.dataset.theme = theme;
+  // A level just opened comes in two frames later (section_levels.js `arrive`: held, then 8 px in from the right),
+  // so its motion can start after any look taken now: wait until no level is arriving. WebKit moves a running
+  // animation on between two reads of one script, so a row and its strip read a few ms apart mid-motion disagree.
+  while (document.querySelector('[data-settings-arrive]')) await new Promise((done) => requestAnimationFrame(done));
   // A section's entry can still scale its content after the tab click. Measure its resting boxes, not viewport
   // coordinates against unscaled CSS padding halfway through that motion; the looping work marks do not delay it.
   await Promise.all(document.getAnimations().filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime))

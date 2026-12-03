@@ -204,9 +204,8 @@ def test_real_sends_leave_the_fact_on_their_ledger_rows(main_call):
     prompt = ctx.messages[0]["content"]
     digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     witness = ("prompts/SYSTEM.md", digest, len(prompt), digest)  # (path, file digest, length, text digest)
-    core = ContextCore(base_prompt=prompt, bible_md="", architecture_md="", development_md="", semi_stable_text="",
-                       dynamic_text="", user_content_json=json.dumps("go"), docs_need_development=False,
-                       base_prompt_source=witness)
+    core = ContextCore(base_prompt=prompt, bible_md="", body_map="", development_md="", semi_stable_text="",
+                       dynamic_text="", user_content_json=json.dumps("go"), base_prompt_source=witness)
     ctx.context_fit_plan = replace(ctx.context_fit_plan, core=core)
 
     def send(round_idx):
@@ -229,6 +228,11 @@ def test_real_sends_leave_the_fact_on_their_ledger_rows(main_call):
     traces = [read_attempt(ctx.drive_root, ctx.task_id, row["attempt_id"])[0]["file_trace"] for row in rows]
     assert [trace if trace == "not_recorded" else [(row["source_path"], row["source_sha256"]) for row in trace]
             for trace in traces] == [[("prompts/SYSTEM.md", digest)], [("prompts/SYSTEM.md", digest)], "not_recorded"]
+    reports = [read_attempt(ctx.drive_root, ctx.task_id, row["attempt_id"], report_facts=True)[0] for row in rows]
+    assert [report["authored_prefix"]["departs"] for report in reports] == ["first", "append", "system"]
+    for report, row in zip(reports, rows):
+        assert report["context_fit"]["rendered_mode"] == row["physical_context"]["rendered_mode"]
+        assert "route_fp" not in report["context_fit"] and "from_route" not in report["authored_prefix"]
 
 
 def test_one_reader_names_the_class_in_the_providers_own_order():

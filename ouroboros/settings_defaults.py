@@ -74,6 +74,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OPENAI_BASE_URL": "",
     "OPENAI_COMPATIBLE_API_KEY": "",
     "OPENAI_COMPATIBLE_BASE_URL": "",
+    # The owner's consent to send to a private compatible server that names no program: a write saves the id of
+    # the endpoint it covers, a base URL given at launch is read as that id (``llm_ollama_guard.consent_token``).
+    "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED": "",
     "CLOUDRU_FOUNDATION_MODELS_API_KEY": "",
     "CLOUDRU_FOUNDATION_MODELS_BASE_URL": "https://foundation-models.api.cloud.ru/v1",
     "GIGACHAT_CREDENTIALS": "",
@@ -84,7 +87,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "GIGACHAT_VERIFY_SSL_CERTS": "true",
     "GIGACHAT_PROFANITY_CHECK": "",
     # PEM file with CA certificates ADDED to the default trust bundle for every
-    # first-party provider call (net_transport.extra_ca_bundle); "" = defaults only.
+    # first-party provider call and HTTPS MCP connection (net_transport); "" = defaults only.
     "OUROBOROS_EXTRA_CA_BUNDLE": "",
     "ANTHROPIC_API_KEY": "",
     "MINIMAX_API_KEY": "",
@@ -105,6 +108,10 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_MODEL_CONTEXT_WINDOWS": "{}",
     "OUROBOROS_PROCESSING_PREFERENCE": "",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES": "{}",
+    # The Main chat's own model and tier for new work there, which a new room copies once (composer_cognition).
+    # Blank follows Main / is Default. Never a role's key: no role's model, account, window or tier moves with them.
+    "OUROBOROS_MAIN_CHAT_MODEL": "",
+    "OUROBOROS_MAIN_CHAT_PROCESSING": "",
     # Worker lanes; empty means "use OUROBOROS_MODEL" (one model by default, per-lane
     # override optional). HEAVY = mutative first-level subagents; LIGHT = auto/deep bulk.
     "OUROBOROS_MODEL_HEAVY": OPENROUTER_DEFAULTS["heavy"],
@@ -238,8 +245,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_ONBOARDING_COMPLETED_AT": "",
     "OUROBOROS_ONBOARDING_ATTEMPT_ID": "",
     "OUROBOROS_ONBOARDING_CONSCIOUSNESS": "",
-    # Auto-grant reviewed-skill requests by default; grants stay bound to the
-    # reviewed content hash and editing a skill still invalidates them.
+    # Auto-grant manifest requests when recording acceptance through a grant-issuing lifecycle action.
     "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS": "true",
     # Trust of the built-in source while no source list is saved (its derived row): true installs the bundled
     # skills with basis trusted (exact bytes only; any edit leaves the release), false reviews them like a
@@ -252,8 +258,8 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # Runtime mode: light | advanced | pro; pro still requires review gates.
     "OUROBOROS_RUNTIME_MODE": "advanced",
     # Context mode: nano | low | max, the owner-only working-context size (BIBLE P1: the agent cannot lower it).
-    # max: full docs and memory; low: book maps, memory held under the 250k target; nano: the same under 85k with a
-    # tool selection. It never changes the model or reasoning effort; the reply follows the route window
+    # max: memory under no mode target; low: memory held under the 250k target; nano: the same under 85k with a
+    # tool selection; the Body Map rides every mode. It never changes the model or reasoning effort; the reply follows the route window
     # (context_budget.reply_allowance_tokens: Nano floor 8,192, its target stands in for an unknown window).
     "OUROBOROS_CONTEXT_MODE": "max",
     # One-window compatibility tombstone for the retired persistent auto-Low mechanism.
@@ -532,11 +538,13 @@ _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUT
                           "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES",
                           "OUROBOROS_MODEL_SAFETY", "OUROBOROS_DESKTOP_KEEP_RUNNING")
 
-# ENDPOINT-AUTHORED, DISK-ONLY: install-time facts POST /api/onboarding/complete alone writes. The ratchets above are
+# ENDPOINT-AUTHORED, DISK-ONLY: install-time facts POST /api/onboarding/complete alone writes, and the Main chat's own
+# model and tier, which its composer's writers alone save. The ratchets above are
 # disk-authored yet DO project once the file carries them; these never leave disk in EITHER direction — an env timestamp alone closed the onboarding window on a fresh install, and an env marker was then persisted by a save.
 ENDPOINT_AUTHORED_SETTINGS = frozenset({"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
                                         "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
-                                        "OUROBOROS_ONBOARDING_CONSCIOUSNESS"})
+                                        "OUROBOROS_ONBOARDING_CONSCIOUSNESS",
+                                        "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"})
 # ENDPOINT-WRITTEN, PROJECTED: one endpoint owns the write (the generic save skips the key and names the writer in
 # `ignored_keys`, so a language change always creates the memory header, fires the hooks and broadcasts), yet the value
 # projects to the environment like any setting: a restart, the worker and the Telegram bridge read it (the disk-only set above lost it).

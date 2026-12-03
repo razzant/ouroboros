@@ -1,4 +1,5 @@
-# Owner exception, 2026-11-15: only context-related PRs; general CI stays manual/tag.
+# Owner exception, 2026-11-15: only context-related PRs; general CI stays manual/tag. Second exception, 2026-11-27:
+# also PRs that change only a live call's files (its product files below and their guard modules).
 name: Context capacity gate (keyless)
 
 on:
@@ -37,6 +38,8 @@ on:
       - 'ouroboros/subagents*.py'
       - 'ouroboros/tool*.py'
       - 'ouroboros/tools/**'
+      - 'ouroboros/code_intelligence_architecture.py'
+      - 'scripts/regenerate_inventories.py'
       - 'prompts/**'
       - 'BIBLE.md'
       - 'docs/*.md'
@@ -52,6 +55,7 @@ on:
       - 'tests/test_generated_inventories.py'
       - 'tests/test_known_route_reply_budget.py'
       - 'tests/test_llm*.py'
+      - 'tests/test_local_tool_parsing.py'
       - 'tests/test_nano*.py'
       - 'tests/_window_history.py'
       - 'tests/test_required_development_book.py'
@@ -66,6 +70,8 @@ on:
       - 'tests/fixtures/local_reasoning/**'
       - 'tests/test_live_call_start_fit.py'
       - 'ouroboros/delivery_facts.py'
+      - 'tests/test_loop_llm_call.py'
+      - 'tests/_ollama.py'
       - 'tests/fixtures/size_refusals/**'
       - 'tests/fixtures/server_windows/**'
       - 'tests/fixtures/llm_golden/**'
@@ -79,6 +85,29 @@ on:
       - 'uv.lock'
       - '.github/actions/setup-python-env/**'
       - '.github/workflows/context-gate.yml'
+      - 'supervisor/inline_carrier.py'
+      - 'ouroboros/realtime_setup.py'
+      - 'ouroboros/live_*.py'
+      - 'ouroboros/host_notice.py'
+      - 'skills/live_conversation/**'
+      - 'skills/openai_realtime/**'
+      - 'skills/gemini_live/**'
+      - 'skills/grok_realtime/**'
+      - 'tests/test_live_works_line_form.py'
+      - 'tests/test_installed_skills_manifest_syntax.py'
+      - 'tests/test_memory_resident_facts.py'
+      - 'tests/test_memory_scale_fit.py'
+      - 'tests/test_live_preparation_fit_refusal.py'
+      - 'tests/test_live_tool_catalog_transaction.py'
+      - 'tests/test_memory_view_forms.py'
+      - 'tests/test_memory_view_room.py'
+      - 'tests/_memory_scale_fixture.py'
+      - 'tests/_live_works_fixture.py'
+      - 'tests/_memory_view_synthetic.py'
+      - 'tests/_memory_inventory_shared.py'
+      - 'tests/_live_world.py'
+      - 'tests/_live_stack.py'
+      - 'tests/conversation_carrier_support.py'
   workflow_dispatch:
 
 permissions:

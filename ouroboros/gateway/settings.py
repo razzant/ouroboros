@@ -48,7 +48,7 @@ from ouroboros.gateway.owner_settings import (
 from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.platform_layer import is_container_env
 from ouroboros.provider_connections import (
-    connection_references, connections_meta, normalize_connections, seed_new_api_surfaces,
+    canonical_builtin_consent, connection_references, connections_meta, normalize_connections, seed_new_api_surfaces,
 )
 from ouroboros.provider_models import CONNECTIONS_KEY, normalize_builtin_choices
 from ouroboros.gateway.secret_rows import (
@@ -265,6 +265,7 @@ def _merge_settings_payload(current: Dict[str, Any], body: Dict[str, Any]) -> Di
         if key in SECRET_SETTING_KEYS and looks_masked_settings_secret(key, body[key]):
             continue
         merged[key] = body[key]
+    canonical_builtin_consent(merged, body)
     if "OUROBOROS_CONTEXT_MODE" in body and "OUROBOROS_CONTEXT_MODE" not in skipped:
         from ouroboros.config import normalize_context_mode
         merged["OUROBOROS_CONTEXT_MODE"] = normalize_context_mode(body["OUROBOROS_CONTEXT_MODE"])
@@ -354,6 +355,10 @@ async def _run_settings_writer(fn: Any, context: Any, body: Any) -> JSONResponse
     be honest. Later writers keep getting ``settings_busy`` meanwhile.
     """
     from ouroboros.config import get_settings_document_lock_timeout_sec
+    from ouroboros.gateway.onboarding_host import _reset_interrupted_response
+
+    if (refusal := _reset_interrupted_response(context, settings_write=True)) is not None:
+        return refusal
 
     bound_sec = get_settings_document_lock_timeout_sec()
     # The body runs in its own task so a timeout of the WAIT can be told apart from a
@@ -398,11 +403,11 @@ def _api_owner_runtime_mode_sync(request: Request, body: Any) -> JSONResponse:
         return unsaved_error("'mode' must be one of: light, advanced, pro, cyber_pro", 400)
     if refusal := choice_refusal("OUROBOROS_RUNTIME_MODE", raw_mode):  # even when the document already says so
         return unsaved_error(refusal, 403, code=MANAGED_BY_DEPLOYMENT)
-    # The digest is taken BEFORE the read that decides, so a write landing between the
-    # two is refused rather than silently reverted by this request's write.
+    # The digest is taken BEFORE the read that decides, so a write landing between the two is refused rather than
+    # silently reverted by this request's write; it decides on the mode the next boot reads, never the bare default.
     digest = settings_document_digest()
-    old_settings = _owner_read_settings_raw()
-    previous_mode = _config.normalize_runtime_mode(old_settings.get("OUROBOROS_RUNTIME_MODE"))
+    _owner_read_settings_raw(document_out=(document := {}))
+    previous_mode = _config.normalize_runtime_mode(settings_in_place_of(document).get("OUROBOROS_RUNTIME_MODE"))
     active_mode = _config.get_runtime_mode()
     next_mode = _config.normalize_runtime_mode(raw_mode)
     restart_required = active_mode != next_mode
@@ -509,14 +514,20 @@ def _unrecognised_review_models(models: Any) -> list:
     catalog is reported loudly: a truncated slot value (e.g. ``-5``) otherwise looks
     valid on save and only surfaces later as three waves of ``400 <id> is not a valid
     model ID``, which destroys the review quorum. Nothing is rejected or rewritten —
-    the fetch may be unavailable, so this is a WARNING, never a save gate."""
+    the fetch may be unavailable, so this is a WARNING, never a save gate.
+
+    Only an id the public catalog speaks for is judged: a named connection's, and the built-in
+    connection's while it sends to the public API. A gateway there may serve ids the catalog omits."""
     try:
         from ouroboros.llm import LLMClient
+        from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_connection_base_url
         from ouroboros.provider_models import parse_model_route
 
         candidates = [str(m or "").strip() for m in (models or []) if str(m or "").strip()]
+        routes = {m: parse_model_route(m) for m in candidates}
         # The catalog lists native ids; ``openrouter[@name]::`` spells the same model on a key.
-        openrouter = {m: parse_model_route(m).model for m in candidates if parse_model_route(m).kind == "openrouter"}
+        openrouter = {m: route.model for m, route in routes.items() if route.kind == "openrouter"
+                      and is_public_openrouter_api(openrouter_connection_base_url(route.connection))}
         if not openrouter:
             return []
         LLMClient.openrouter_context_length(next(iter(openrouter.values())), allow_fetch=True)
@@ -737,6 +748,29 @@ def _api_owner_context_mode_sync(request: Request, body: Any) -> JSONResponse:
     return JSONResponse({"ok": True, "project_id": project_id, "context_mode": next_mode, "cognition": cognition, **receipt})
 
 
+def _capability_ack_base_url(provider: str, model: str, body: dict, *, output: bool) -> str:
+    """If no OpenRouter URL is named, resolve the connection's current dispatch endpoint."""
+    base_url = str(body.get("base_url") or "").strip()
+    if provider.strip().lower() != "openrouter":
+        return base_url
+    from ouroboros.openrouter_attribution import normalized_openrouter_api_base, openrouter_capability_base_url
+
+    if not base_url:
+        from ouroboros.llm_attempt import ConnectionUnavailable
+        from ouroboros.llm_routing import resolve_target
+
+        try:
+            target = resolve_target(model)
+        except ConnectionUnavailable as exc:
+            raise ValueError("OpenRouter connection is unavailable; refresh the selected route") from exc
+        if target.get("provider") != "openrouter":
+            raise ValueError("OpenRouter acknowledgement must name an OpenRouter model")
+        base_url = target["capability_route"]["dispatch_base_url"]
+    if not normalized_openrouter_api_base(base_url):
+        raise ValueError("OpenRouter acknowledgement requires a valid API endpoint")
+    return base_url if output else openrouter_capability_base_url(base_url)
+
+
 async def api_acknowledge_capability(request: Request) -> JSONResponse:
     """Acknowledge a context window or response maximum for an exact route.
     Provider, model, endpoint and applicable headers/options bind the assertion;
@@ -753,8 +787,9 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
     if "max_output_tokens" in (body or {}):
         from ouroboros.response_limits import record_response_ack
         try:
+            base_url = _capability_ack_base_url(provider, model, body, output=True)
             record = await asyncio.to_thread(record_response_ack, request_drive_root(request),
-                provider=provider, model=model, base_url=str(body.get("base_url") or ""),
+                provider=provider, model=model, base_url=base_url,
                 options=body.get("options"), max_output_tokens=body["max_output_tokens"],
                 expected_route_fp=str(body.get("route_fp") or ""))
             _owner_audit(request, "response_cap_ack", record)
@@ -771,14 +806,14 @@ async def api_acknowledge_capability(request: Request) -> JSONResponse:
         return json_error("'window_tokens' must be a non-negative integer", 400)
     try:
         from ouroboros.capability_evidence import record_owner_ack, revoke_owner_ack, route_fingerprint
-        route = dict(provider=provider, model=model, base_url=str(body.get("base_url") or ""),
+        route = dict(provider=provider, model=model, base_url=_capability_ack_base_url(provider, model, body, output=False),
                      headers=body.get("headers") if isinstance(body.get("headers"), dict) else None,
                      options=body.get("options") if isinstance(body.get("options"), dict) else None)
         fp = route_fingerprint(**route)
         if body.get("route_fp") and body["route_fp"] != fp:
-            raise ValueError("Capability acknowledgement route fingerprint mismatch")
+            raise ValueError("Capability acknowledgement route changed; refresh it")
         if window_tokens == 0:
-            removed = await asyncio.to_thread(revoke_owner_ack, request_drive_root(request), fp)
+            removed = await asyncio.to_thread(revoke_owner_ack, request_drive_root(request), fp, **route)
             record = {"route_fp": fp, "window_tokens": 0, "removed": removed}
         else:
             record = await asyncio.to_thread(record_owner_ack, request_drive_root(request), **route,
@@ -825,9 +860,12 @@ async def api_settings_get(request: Request) -> JSONResponse:
         model = str(request.query_params.get("model") or settings.get("OUROBOROS_MODEL") or "")
         route = _active_main_route(settings, model_override=model,
             use_local_override=request.query_params.get("local") == "true")
-        return JSONResponse(await asyncio.to_thread(response_limit_preview, request_drive_root(request), route,
-            account=request.query_params.get("account", ""), settings=settings,
-            role=request.query_params.get("role", "main"), window=window))
+        try:
+            return JSONResponse(await asyncio.to_thread(response_limit_preview, request_drive_root(request), route,
+                account=request.query_params.get("account", ""), settings=settings,
+                role=request.query_params.get("role", "main"), window=window))
+        except ValueError as exc:
+            return json_error(str(exc), 400)
     safe = {k: v for k, v in settings.items()}
     for key in SECRET_SETTING_KEYS:
         if safe.get(key):
@@ -920,6 +958,9 @@ async def api_onboarding(request: Request) -> Response:
     that ``/onboarding`` and ``/api/onboarding/bootstrap`` serve, so this body shows
     the consciousness control as the state does too."""
     from ouroboros.gateway import onboarding_host
+
+    if (refusal := onboarding_host._reset_interrupted_response(request)) is not None:
+        return refusal
 
     settings, bootstrap = onboarding_host._live_setup(request)
     if has_startup_ready_provider(settings):

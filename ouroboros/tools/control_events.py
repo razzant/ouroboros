@@ -225,6 +225,7 @@ def _wait_for_routing_annotation(
 def _emit_and_wait_for_routing(
     ctx: ToolContext,
     evt: Dict[str, Any],
+    *, about_work: str = "",
 ) -> tuple[str, Dict[str, Any]]:
     """Emit one routing event and return only its durable handler outcome."""
     from ouroboros.tool_custody import record_control_handoff, forget_unemitted_control
@@ -269,7 +270,7 @@ def _emit_and_wait_for_routing(
         )
     # Emitted, but its outcome was not seen in time: it may still land, or already
     # has. The turn keeps the exact identity, so a later acting round reports the
-    # recorded outcome (``loop_model_call._append_routing_receipts``), even for an
+    # recorded outcome (``routing_wait.append_routing_receipts``), even for an
     # act no owner message carries (an agent-steer id, a wake's promote). A note's
     # relay keeps the room it keyed its receipt in, so that later read names one row.
     if str(receipt.get("status") or "unconfirmed") == "unconfirmed" and kind in {"promote_chat_to_task", "steer_task"}:
@@ -281,5 +282,6 @@ def _emit_and_wait_for_routing(
                 "routing_token": str(evt.get("routing_token") or ""),
                 "target": str(evt.get("task_id") or evt.get("target_task_id") or ""),
                 **scope,
+                **({"about_work": about_work} if about_work else {}),
             })
     return mode, receipt

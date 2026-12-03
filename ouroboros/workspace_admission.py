@@ -40,15 +40,43 @@ log = logging.getLogger(__name__)
 
 
 class WorkspaceRootError(ValueError):
-    """A workspace_root that is missing, overlapping, or has invalid Git geometry."""
+    """A workspace_root that is missing, overlapping, or has invalid Git geometry. An overlap refusal keeps the guard's
+    own reason (``overlap``): the Ouroboros root it overlaps and whether the path lies ``inside`` it or holds it
+    (``around``), so a caller names what works instead without resolving the path again (``child_source_hint``)."""
+
+    def __init__(self, message: str, *, overlap: tuple[str, str] = ("", "")) -> None:
+        super().__init__(message)
+        self.overlap = overlap
 
 
-def has_git_metadata(root: pathlib.Path) -> bool:
-    """Match Git's ancestor search, including an explicitly selected ceiling."""
-    ceilings = {pathlib.Path(p).resolve() for p in
-                os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep) if p}
+def has_git_metadata(root: pathlib.Path, *, mount_boundary: Optional[pathlib.Path] = None) -> bool:
+    """Match Git's ancestor search. ``GIT_CEILING_DIRECTORIES`` reads as Git's setup.c
+    (``canonicalize_ceiling_entry``) does: only absolute entries count; an entry before an empty
+    one is resolved (dropped if it cannot be), one after it is compared literally in Git's own
+    ``/`` spelling. A ceiling is excluded with its ancestors and only as a strict ancestor of
+    ``root``. A ``mount_boundary`` Git reported stops the search separately, at the strict ancestor
+    that is the same physical directory (``workspace_copies.same_directory``): Git names that folder
+    physically, so another spelling of it (a case alias) stops the search too."""
+    from ouroboros.workspace_copies import same_directory
+
+    resolved: set = set()
+    literal: set = set()
+    after_empty = False
+    for entry in os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep):
+        if not entry:
+            after_empty = True
+        elif not os.path.isabs(entry):
+            continue
+        elif after_empty:  # Git drops one trailing slash and nothing else ("//", ".", ".." stay)
+            literal.add(entry[:-1] if len(entry) > 1 and entry.endswith("/") else entry)
+        else:
+            try:  # strict, as Git drops an entry it cannot resolve (a missing end names no ancestor)
+                resolved.add(pathlib.Path(entry).resolve(strict=True))
+            except (OSError, RuntimeError):
+                continue
     for parent in (root, *root.parents):
-        if parent != root and parent in ceilings:
+        if parent != root and (parent in resolved or parent.as_posix() in literal or (
+                mount_boundary is not None and same_directory(parent, mount_boundary))):
             break
         if (parent / ".git").exists() or (parent / ".git").is_symlink():
             return True
@@ -74,17 +102,24 @@ def validate_workspace_root(
     *,
     system_repo_dir: Any,
     drive_root: Any,
+    copy_source_area: Any = None,
 ) -> Optional[pathlib.Path]:
     """Return an existing ordinary folder or Git worktree root, ``None`` for
     empty input, or raise ``WorkspaceRootError``. Git is optional, but an
     existing repository must resolve to its worktree root, not a subdirectory.
     Repo/data overlap and broken addresses never become workspace-less tasks.
+
+    ``copy_source_area`` is the one folder of runtime data a worktree child's copy SOURCE may lie in: the
+    scheduling work's own task drive. The child writes its copy outside runtime data (its destination keeps
+    ``subagent_worktrees._provision_git_copy``'s own refusal); only the copy's Git records reach the source's
+    repository: a worktree entry and a branch, removed when the child's copy is retired, and the snapshot's
+    objects, which that repository's own gc or the drive's pruning removes. Every other overlap still refuses.
     """
     text = str(value or "").strip()
     if not text:
         return None
     root = pathlib.Path(text).expanduser().resolve(strict=False)
-    _refuse_protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root)
+    _refuse_protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root, admitted=copy_source_area)
     if not root.exists() or not root.is_dir():
         raise WorkspaceRootError(f"workspace_root is not a directory: {text}")
     bootstrap_process_path()
@@ -120,7 +155,37 @@ def validate_workspace_root(
         return root
     if git_root != root:
         raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
+    if copy_source_area and folders_overlap(root, drive_root) == "inside":
+        _refuse_foreign_git_store(root, system_repo_dir=system_repo_dir, drive_root=drive_root, area=copy_source_area)
     return root
+
+
+def _refuse_foreign_git_store(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any, area: Any) -> None:
+    """A source ``copy_source_area`` admitted keeps its Git directories (``--git-dir``, ``--git-common-dir``) in that
+    area or outside runtime data: preparing the copy writes the child's branch, worktree entry and snapshot into them,
+    and a ``gitdir:`` file in the area may name any repository. One in another place of runtime data refuses as that
+    overlap. Read as the copy primitive reads them, with the service's repository-location variables removed
+    (``subagent_worktrees._host_env``)."""
+    from ouroboros.subagent_worktrees import _host_env
+
+    for flag in ("--git-dir", "--git-common-dir"):  # one call each, as bytes: a folder name may hold a line break
+        try:
+            res = subprocess.run(["git", "rev-parse", flag], cwd=str(root), capture_output=True, timeout=5,
+                                 env=_host_env())
+        except (OSError, subprocess.SubprocessError) as exc:
+            reason = type(exc).__name__
+            raise WorkspaceRootError(f"workspace_root Git directories could not be resolved ({reason})") from exc
+        if res.returncode != 0:
+            reason = _git_root_probe_failure(subprocess.CompletedProcess(
+                res.args, res.returncode, "", os.fsdecode(res.stderr or b"")))
+            raise WorkspaceRootError(f"workspace_root Git directories could not be resolved: {reason}")
+        path = pathlib.Path(os.fsdecode((res.stdout or b"").removesuffix(b"\n")))
+        git_dir = (path if path.is_absolute() else root / path).resolve(strict=False)
+        label, side = _own_root_overlap(git_dir, system_repo_dir=system_repo_dir, drive_root=drive_root)
+        in_area = label == "Ouroboros data drive" and side == "inside" and folders_overlap(git_dir, area) == "inside"
+        if label and not in_area:
+            raise WorkspaceRootError(f"workspace_root keeps its Git directory {git_dir} in the {label}",
+                                     overlap=(label, side))
 
 
 def kept_path(path: pathlib.Path) -> pathlib.Path:
@@ -136,25 +201,80 @@ def kept_path(path: pathlib.Path) -> pathlib.Path:
     return path
 
 
+def folders_overlap(folder: pathlib.Path, target: pathlib.Path) -> str:
+    """Whether two paths name one folder or hold one another, in either direction, and how: ``"inside"`` when
+    ``folder`` is ``target`` or lies in it, ``"around"`` when it holds ``target``, else ``""``. Resolved, compared
+    case-folded as tool access compares spellings, and as one physical folder however the volume keeps it
+    (``kept_path``: case, Unicode form, firmlink). This is the geometry ``protected_overlap`` applies to Ouroboros's
+    own roots, as one predicate for any pair; a spelling that agrees is never read as proof of an alias the volume
+    does not confirm."""
+    from ouroboros.tool_access_paths import _path_is_relative_to_casefold as within
+
+    left = pathlib.Path(folder).expanduser().resolve(strict=False)
+    right = pathlib.Path(target).expanduser().resolve(strict=False)
+    kept, guard = kept_path(left), kept_path(right)
+    if within(left, right) or kept.is_relative_to(guard):
+        return "inside"
+    return "around" if within(right, left) or guard.is_relative_to(kept) else ""
+
+
+def child_source_hint(exc: BaseException, *, operation: str = "in_place", own_task_drive: Any = "") -> str:
+    """What works instead for a writing child's folder the guard refused for overlapping runtime data, worded for its
+    geometry (``WorkspaceRootError.overlap``) and the ``operation`` that would use it: ``copy`` (a worktree child's copy
+    source, which may lie in this work's own task drive ``own_task_drive``: ``validate_workspace_root``), ``in_place``
+    (a child writing the folder itself) or ``delegated`` (a delegated writer, whose results land in the folder); else
+    ``""``: every other refusal keeps its own text."""
+    label, side = getattr(exc, "overlap", ("", ""))
+    if label != "Ouroboros data drive" or side not in ("inside", "around"):
+        return ""
+    instead = ("start a worktree child (write_surface='self_worktree') from a Git copy in this work's own task drive "
+               "instead, which writes its own copy outside runtime data and returns its patch")
+    if side == "around":
+        refused = ("A folder that holds runtime data cannot be a writing child's source, since its copy or its writes "
+                   "would take runtime data in: put the exact revision in this work's own candidate that does not "
+                   "overlap runtime data (prepare_self_change for Ouroboros's body, the project's own folder for "
+                   "another repository) and start the child from it")
+    elif operation == "copy" and own_task_drive:
+        refused = (f"In runtime data a worktree child copies only from this work's own task drive ({own_task_drive}), "
+                   "since preparing the copy writes the child's Git records (a worktree entry, a branch, the snapshot "
+                   "commit) into the source's repository: clone the repository into that drive (a clone has its own "
+                   "Git store, a copied .git pointer keeps the old one) and start the child from the clone")
+    elif operation == "copy":
+        refused = ("In runtime data a worktree child copies only from its work's own task drive, and this child has no "
+                   "parent work whose drive answers: start it from a Git copy outside runtime data")
+    elif operation == "delegated":
+        refused = ("A delegated writer's results land in this folder (written in place, or applied back from its "
+                   f"copy), and every writing child's writes stay outside runtime data: {instead}")
+    else:
+        refused = ("A child working in place writes this folder itself, and every writing child's writes stay outside "
+                   f"runtime data: {instead}")
+    return f". {refused}, or give a read-only child the exact files as input_files."
+
+
+def _own_root_overlap(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any) -> tuple[str, str]:
+    for value, label in ((system_repo_dir, "Ouroboros system repo"), (drive_root, "Ouroboros data drive")):
+        if side := folders_overlap(root, value):
+            return label, side
+    return "", ""
+
+
 def protected_overlap(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any) -> str:
     """Which of Ouroboros's own roots ``root`` (resolved) is inside or around, else ``""``: its system repo or
-    data drive, compared case-folded as tool access compares them, and as one physical folder however spelled
-    (``kept_path``: case, Unicode form, firmlink). Attach applies it before ``init_git`` writes anything."""
-    from ouroboros.tool_access import paths_overlap_casefold
-
-    kept = kept_path(root)
-    for value, label in ((system_repo_dir, "Ouroboros system repo"), (drive_root, "Ouroboros data drive")):
-        protected = pathlib.Path(value).resolve(strict=False)
-        guard = kept_path(protected)
-        if paths_overlap_casefold(root, protected) or kept.is_relative_to(guard) or guard.is_relative_to(kept):
-            return label
-    return ""
+    data drive, by the one two-way geometry this module owns (``folders_overlap``: case-folded
+    spellings and the volume's kept spelling). Attach applies it before ``init_git`` writes anything."""
+    return _own_root_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root)[0]
 
 
-def _refuse_protected_overlap(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any) -> None:
-    label = protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root)
+def _refuse_protected_overlap(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any,
+                              admitted: Any = None) -> None:
+    """Refuse ``root`` overlapping the system repo or the data drive; a folder inside ``admitted`` (a folder in the data
+    drive, ``validate_workspace_root``'s ``copy_source_area``) passes the data drive's refusal alone."""
+    label, side = _own_root_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root)
+    if (label == "Ouroboros data drive" and side == "inside" and admitted
+            and folders_overlap(root, admitted) == "inside"):
+        return
     if label:
-        raise WorkspaceRootError(f"workspace_root must not overlap the {label}")
+        raise WorkspaceRootError(f"workspace_root must not overlap the {label}", overlap=(label, side))
 
 
 def unavailable_workspace_address(value: Any, *, system_repo_dir: Any, drive_root: Any) -> str:
@@ -473,3 +593,39 @@ def bounded_workspace_preflight(workspace_root: Any, *, timeout_sec: float = 8.0
             "error": f"preflight exceeded {timeout_sec:.0f}s cap at admission; snapshot skipped (disclosed)",
         }
     return dict(result["summary"])
+
+
+def compose_task_text(
+    description: str,
+    *,
+    workspace_root: Optional[pathlib.Path],
+    workspace_mode: str,
+    memory_mode: str,
+    workspace_preflight: dict[str, Any],
+    attachments: Any,
+) -> str:
+    """The text of a task the HTTP door admits (``gateway.tasks``): its description, then the
+    ``[HEADLESS_WORKSPACE]`` block (``compose_workspace_block``; folded into a block the description
+    already carries) and its ``[ATTACHMENTS]`` lines (``artifacts.render_attachment_lines``)."""
+    from ouroboros.artifacts import render_attachment_lines
+
+    parts = [description]
+    if workspace_root is not None:
+        # SSOT block (v6.58.0): the same [HEADLESS_WORKSPACE] guidance the promote
+        # path embeds, so the two admission surfaces render identical context.
+        workspace_lines = compose_workspace_block(
+            workspace_root=workspace_root,
+            workspace_mode=workspace_mode,
+            memory_mode=memory_mode,
+            workspace_preflight=workspace_preflight,
+        )
+        if "[HEADLESS_WORKSPACE]" in description and "[END_HEADLESS_WORKSPACE]" in description:
+            marker = "[END_HEADLESS_WORKSPACE]"
+            idx = description.rfind(marker)
+            parts = [description[:idx].rstrip(), "\n", workspace_lines, description[idx:]]
+        else:
+            parts.append(f"\n\n[HEADLESS_WORKSPACE]\n{workspace_lines}[END_HEADLESS_WORKSPACE]")
+    rendered = render_attachment_lines(attachments)
+    if rendered:
+        parts.append(f"\n\n[ATTACHMENTS]\n{rendered}\n[END_ATTACHMENTS]")
+    return "".join(parts)

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { WS, decide, decideServedPage, pageOwnedByCore, RECOVERY_HEALTHY_PROBE_LIMIT, SERVER_ANSWERS_EVENT } from '../modules/ws.js';
+import {
+    WS, decide, decideServedPage, pageOwnedByCore, RECOVERY_HEALTHY_PROBE_LIMIT, SERVER_ANSWERS_EVENT,
+    WATCHDOG_CLOSE_CODE, watchdogCloseReason,
+} from '../modules/ws.js';
 
 // Behavior coverage for the served-SHA reconciliation contract (netres Lane B):
 // one SSOT decision drives both the post-open refresh and the socket-down
@@ -1134,4 +1137,455 @@ test('a page whose socket never opened is not reloaded by the fuse; after its fi
     } finally {
         await teardown(ws);
     }
+});
+
+// ---------------------------------------------------------------------------
+// The serving profile of the current socket owns the chat queue.
+// ---------------------------------------------------------------------------
+
+function installProfileEnv(docScope) {
+    const env = installEnv([{ body: { sha: 'abc' } }]);
+    globalThis.document = {
+        getElementById: () => null,
+        querySelector: (sel) => (docScope && sel.includes('ouroboros-chat-preview-scope') ? { content: docScope } : null),
+    };
+    return env;
+}
+
+function servingProfile(socket, profile_scope) {
+    socket.onmessage({ data: JSON.stringify({ type: 'connection_profile', profile_scope }) });
+}
+
+const SCOPE_A = 'a'.repeat(16);
+const SCOPE_B = 'b'.repeat(16);
+
+test('a matching socket sends chat with the document scope; controls stay independent', async () => {
+    installProfileEnv(SCOPE_A);
+    const ws = new WS('ws://unused');
+    ws.connect();
+    const sock = FakeSocket.instances.at(-1);
+    sock.readyState = FakeSocket.OPEN;
+    try {
+        ws.send({ type: 'command', cmd: '/status' });
+        assert.equal('profile_scope' in JSON.parse(sock.sent[0]), false, 'controls carry no profile claim');
+        servingProfile(sock, SCOPE_A);
+        assert.equal(ws.send({ type: 'chat', content: 'hi' }).status, 'sent');
+        const frame = JSON.parse(sock.sent[1]);
+        assert.equal(frame.profile_scope, SCOPE_A);
+        assert.ok(frame.client_message_id);
+    } finally { await teardown(ws); }
+});
+
+test('the same profile releases the queued chat and delivers ordinary frames on reconnect', async () => {
+    const env = installProfileEnv(SCOPE_A);
+    const ws = new WS('ws://unused');
+    const seen = [];
+    ws.on('chat', frame => seen.push(frame.content));
+    try {
+        ws.send({ type: 'chat', content: 'queued while down' });
+        const sock = FakeSocket.instances.at(-1);
+        sock.readyState = FakeSocket.OPEN;
+        sock.onopen();
+        assert.equal(ws.send({ type: 'chat', content: 'queued until profile proof' }).status, 'queued');
+        assert.equal(sock.sent.length, 0);
+        servingProfile(sock, SCOPE_A);
+        await waitFor(() => sock.sent.length === 2, 'the matching scope released both messages');
+        assert.equal(env.replaced.length, 0);
+        assert.ok(sock.sent.every(frame => JSON.parse(frame).profile_scope === SCOPE_A));
+        sock.onmessage({ data: JSON.stringify({ type: 'chat', content: 'same profile reply' }) });
+        assert.deepEqual(seen, ['same profile reply']);
+    } finally { await teardown(ws); }
+});
+
+test('a confirmed successor drops the previous profile queue and reloads a clean document', async () => {
+    const env = installProfileEnv(SCOPE_A);
+    const ws = new WS('ws://unused');
+    const dropped = [];
+    ws.on('outbound_dropped', (d) => dropped.push(d));
+    try {
+        ws.send({ type: 'chat', content: 'old profile words' });
+        const sock = FakeSocket.instances.at(-1);
+        sock.readyState = FakeSocket.OPEN;
+        sock.onopen();
+        servingProfile(sock, SCOPE_B);
+        await waitFor(() => env.replaced.length === 1, 'reload on the profile change');
+        assert.match(env.replaced[0], /_ouro_reason=profile-change/);
+        assert.equal(sock.sent.length, 0, 'nothing of the old profile was sent into the new one');
+        assert.equal(ws._pendingMessages.length, 0, 'the queue was dropped, not kept');
+        assert.equal(dropped.length, 1);
+        assert.ok(dropped[0].clientMessageId, 'each dropped message is announced by its id');
+    } finally {
+        await teardown(ws);
+    }
+});
+
+test('a page that proves no profile scope flushes on open without any index read', async () => {
+    const env = installEnv([{ body: { sha: 'abc' } }]);  // document without the meta: no querySelector hit
+    let rootReads = 0;
+    env.setFetch(async (url) => {
+        if (String(url) === '/') { rootReads += 1; return { ok: true, text: async () => '' }; }
+        return { ok: true, json: async () => ({ sha: 'abc' }) };
+    });
+    const ws = new WS('ws://unused');
+    try {
+        ws.send({ type: 'chat', content: 'q' });
+        const sock = FakeSocket.instances.at(-1);
+        sock.readyState = FakeSocket.OPEN;
+        sock.onopen();
+        await waitFor(() => sock.sent.length === 1, 'flushed immediately');
+        assert.equal(rootReads, 0, 'no profile read without a document scope');
+        assert.equal('profile_scope' in JSON.parse(sock.sent[0]), false, 'no claim invented');
+        assert.equal(env.replaced.length, 0);
+    } finally {
+        await teardown(ws);
+    }
+});
+
+test('the replacement socket uses its own scope, not a late frame from the previous socket', async () => {
+    installProfileEnv(SCOPE_A);
+    const ws = new WS('ws://unused');
+    try {
+        assert.equal(ws.canShowSavedProfile(), true, 'the fresh document is eligible from serving metadata');
+        ws.connect();
+        const first = FakeSocket.instances.at(-1);
+        first.readyState = FakeSocket.OPEN;
+        servingProfile(first, SCOPE_A);
+        first.readyState = FakeSocket.CLOSED;
+        first.onclose();
+        assert.equal(ws.canShowSavedProfile(), false, 'disconnect ends preview eligibility');
+        ws.connect();
+        const next = FakeSocket.instances.at(-1);
+        next.readyState = FakeSocket.OPEN;
+        ws.send({ type: 'chat', content: 'after reconnect' });
+        servingProfile(first, SCOPE_A);
+        assert.equal(next.sent.length, 0);
+        assert.equal(ws.canShowSavedProfile(), false, 'the new socket still owes its own proof');
+        servingProfile(next, SCOPE_A);
+        assert.equal(next.sent.length, 1);
+        assert.equal(ws.canShowSavedProfile(), true, 'the current matching socket restores preview eligibility');
+    } finally { await teardown(ws); }
+});
+
+// ---------------------------------------------------------------------------
+// The silence watchdog: its close names itself to the core (gateway/ws.py).
+// ---------------------------------------------------------------------------
+
+// A hand-driven watchdog: the interval callback, the clock and a hidden page's wait are the test's, everything
+// else is the real WS. A cleared interval never ticks again. The one timer a tick itself starts is that wait:
+// captured, run only by `grace(at)`.
+function watchdogHarness({ hidden = false, refuse = 0 } = {}) {
+    const saved = {
+        setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval,
+        setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now,
+    };
+    const clock = { now: 1_000_000 };
+    const ticks = [];
+    const graces = [];
+    globalThis.setInterval = (fn, ms) => { ticks.push({ fn, ms, cleared: false }); return ticks.length; };
+    globalThis.clearInterval = (id) => { if (ticks[id - 1]) ticks[id - 1].cleared = true; };
+    globalThis.clearTimeout = (handle) => {
+        if (graces.includes(handle)) handle.cleared = true;
+        else saved.clearTimeout(handle);
+    };
+    Date.now = () => clock.now;
+    globalThis.document = { getElementById: () => null, hidden, visibilityState: hidden ? 'hidden' : 'visible' };
+    const ws = new WS('ws://unused');
+    ws.connect();
+    const socket = FakeSocket.instances.at(-1);
+    socket.closes = [];
+    socket.close = (...args) => {
+        socket.closes.push(args);
+        if (socket.closes.length <= refuse) throw new SyntaxError('refused by this runtime');
+    };
+    socket.readyState = FakeSocket.OPEN;
+    socket.onopen();
+    const tick = (at) => {
+        clock.now = at;
+        globalThis.setTimeout = (fn, ms) => {
+            const wait = { fn, ms, cleared: false };
+            graces.push(wait);
+            return wait;
+        };
+        const interval = ticks.at(-1);
+        try { if (!interval.cleared) interval.fn(); } finally { globalThis.setTimeout = saved.setTimeout; }
+    };
+    // The page runs a wait's callback at `at` (the newest by default; a cleared one only to prove its own guard).
+    const grace = (at, wait = graces.at(-1)) => { clock.now = at; wait.fn(); };
+    const frame = (at) => { clock.now = at; socket.onmessage({ data: JSON.stringify({ type: 'heartbeat' }) }); };
+    const restore = () => {
+        globalThis.setInterval = saved.setInterval;
+        globalThis.clearInterval = saved.clearInterval;
+        globalThis.clearTimeout = saved.clearTimeout;
+        Date.now = saved.now;
+    };
+    return { ws, socket, clock, ticks, graces, tick, grace, frame, restore };
+}
+
+function reasonFields(reason) {
+    return Object.fromEntries(reason.split(' ').map(token => token.split('=')));
+}
+
+test('the watchdog closes a silent socket with its code and a reason naming silence, tick gap and visibility', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    const closes = [];
+    h.ws.on('close', () => closes.push(true));
+    try {
+        assert.equal(h.ticks.at(-1).ms, 10000);
+        h.tick(1_010_000);
+        h.tick(1_020_000);
+        assert.deepEqual(h.socket.closes, [], 'twenty silent seconds close nothing');
+        assert.equal(h.graces.length, 0, 'and start no wait');
+        h.tick(1_110_000);  // the page's timers were suspended for 90 s
+        assert.deepEqual(h.socket.closes, [], 'a hidden page that woke does not close by its clock');
+        assert.deepEqual(h.graces.map(wait => wait.ms), [2000], 'it waits once for frames already received');
+        h.grace(1_112_000);  // on time: the page stayed awake through the wait and nothing arrived
+        assert.equal(h.socket.closes.length, 1);
+        const [code, reason] = h.socket.closes[0];
+        assert.equal(code, WATCHDOG_CLOSE_CODE);
+        assert.equal(WATCHDOG_CLOSE_CODE, 4408);
+        assert.ok(new TextEncoder().encode(reason).length <= 123, reason);
+        // The silence at the verdict; the tick gap that started the wait.
+        assert.deepEqual(reasonFields(reason), { silent_ms: '112000', tick_gap_ms: '90000', hidden: '1' });
+        // Recovery is unchanged: the browser's close event enters the ordinary reconnect path.
+        h.socket.readyState = FakeSocket.CLOSED;
+        h.socket.onclose();
+        assert.deepEqual(closes, [true]);
+        assert.equal(h.ticks[0].cleared, true, 'the close of the current socket disarms its watchdog');
+        assert.notEqual(h.ws._reconnectTimer, null, 'a reconnect is scheduled as before');
+        assert.equal(h.ws.reconnectDelay, 1500, 'with the same backoff');
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a hidden page that woke into silence keeps a socket that hands over a frame within its wait', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);  // suspended 70 s: this tick runs before the frames received meanwhile
+        assert.deepEqual(h.socket.closes, [], 'no close at the tick');
+        assert.equal(h.graces.length, 1);
+        h.frame(1_070_400);  // the page's next turn dispatches a buffered heartbeat
+        h.grace(1_072_000);
+        assert.deepEqual(h.socket.closes, [], 'a socket that handed over a frame stays');
+        h.tick(1_080_000);
+        assert.equal(h.graces.length, 1, 'ten seconds after that frame there is nothing to wait for');
+        assert.deepEqual(h.socket.closes, []);
+        assert.equal(h.ws.ws, h.socket);
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test("a frame stamped in the wake tick's own millisecond keeps the socket", async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        h.frame(1_070_000);  // the first buffered frame runs in the same burst as the overdue tick
+        h.grace(1_072_000);
+        assert.deepEqual(h.socket.closes, [], 'a frame since the wake, that millisecond included, keeps it');
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a page shown during the wait closes a silent socket with hidden=0 at the verdict', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);  // hidden: the tick waits
+        Object.assign(globalThis.document, { hidden: false, visibilityState: 'visible' });  // shown before the verdict
+        h.grace(1_072_000);  // nothing arrived
+        assert.equal(h.socket.closes.length, 1);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '72000', tick_gap_ms: '70000', hidden: '0' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a hidden page whose wait itself ran late leaves the verdict to the next tick, which waits again', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        h.grace(1_130_000);  // the page slept again before the wait could run: far more than one grace late
+        assert.deepEqual(h.socket.closes, [], 'a late wait does not judge');
+        h.tick(1_130_000);  // the next tick, on the same wake: still hidden and still silent
+        assert.equal(h.graces.length, 2, 'it waits again');
+        h.frame(1_130_500);  // then the page reads the frames that had waited for it
+        h.grace(1_132_000);
+        assert.deepEqual(h.socket.closes, [], 'the socket was alive');
+        h.tick(1_180_000);  // silent again after the next sleep, and this time nothing comes
+        h.grace(1_184_000);  // at most one grace late still judges: a dead socket is caught
+        assert.equal(h.socket.closes.length, 1);
+        assert.equal(h.socket.closes[0][0], WATCHDOG_CLOSE_CODE);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '53500', tick_gap_ms: '50000', hidden: '1' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test("a second overdue wait with no frame since the first one's wake closes, assuming frames could arrive between them", async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        // A runtime that throttles only a hidden page's timers runs every wait about a minute late,
+        // while messages keep arriving on time: here none arrives.
+        h.tick(1_070_000);
+        h.grace(1_130_000);
+        assert.deepEqual(h.socket.closes, [], 'one late wait proves nothing');
+        h.tick(1_130_000);
+        h.grace(1_190_000);
+        assert.equal(h.socket.closes.length, 1, 'the second, with nothing since the first one woke, closes');
+        assert.equal(h.socket.closes[0][0], WATCHDOG_CLOSE_CODE);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '190000', tick_gap_ms: '60000', hidden: '1' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a frame between two late waits makes the second count as a first', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        h.grace(1_130_000);  // late, nothing yet
+        h.frame(1_131_000);  // then the page read a frame after all
+        h.tick(1_180_000);  // silent again for 49 s
+        assert.equal(h.graces.length, 2);
+        h.grace(1_240_000);  // late, nothing since this wake
+        assert.deepEqual(h.socket.closes, [], 'the frame answered the earlier late wait: this one is a first');
+        h.tick(1_240_000);
+        h.grace(1_300_000);  // late, nothing since the previous late wait woke
+        assert.equal(h.socket.closes.length, 1);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '169000', tick_gap_ms: '60000', hidden: '1' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a new socket does not inherit an unproven wake from the socket before it', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        h.grace(1_130_000);  // late and frameless: unproven
+        h.socket.readyState = FakeSocket.CLOSED;
+        h.socket.onclose();
+        assert.equal(h.ws._watchdogUnprovenWake, null, 'the close forgets it');
+        h.ws.connect();
+        const next = FakeSocket.instances.at(-1);
+        next.closes = [];
+        next.close = (...args) => { next.closes.push(args); };
+        next.readyState = FakeSocket.OPEN;
+        next.onopen();
+        h.tick(1_180_000);  // the new socket: hidden and silent for 50 s
+        h.grace(1_240_000);
+        assert.deepEqual(next.closes, [], "the new socket's own first late wait proves nothing");
+        h.tick(1_240_000);
+        h.grace(1_300_000);
+        assert.equal(next.closes.length, 1, 'its own second one closes');
+        assert.deepEqual(reasonFields(next.closes[0][1]), { silent_ms: '170000', tick_gap_ms: '60000', hidden: '1' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a visible page closes a silent socket at the tick, without a wait', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: false });
+    try {
+        h.tick(1_090_000);  // its timers were suspended for 90 s while it was shown
+        assert.equal(h.graces.length, 0, 'a shown page never waits');
+        assert.equal(h.socket.closes.length, 1);
+        assert.equal(h.socket.closes[0][0], WATCHDOG_CLOSE_CODE);
+        assert.deepEqual(reasonFields(h.socket.closes[0][1]), { silent_ms: '90000', tick_gap_ms: '90000', hidden: '0' });
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a pending wait closes nothing once its socket is gone, and hidden ticks never stack a second wait', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: true });
+    try {
+        h.tick(1_070_000);
+        assert.equal(h.graces.length, 1);
+        // The socket closes inside that wait: the close clears it, and even run on time it judges nothing.
+        h.clock.now = 1_071_000;
+        h.socket.readyState = FakeSocket.CLOSED;
+        h.socket.onclose();
+        assert.equal(h.graces[0].cleared, true, 'the close cleared the pending wait');
+        h.grace(1_072_000, h.graces[0]);
+        assert.deepEqual(h.socket.closes, [], 'a wait whose socket is gone closes nothing');
+        // The replacement socket: the old wait never reaches it, and it gets a wait of its own.
+        h.ws.connect();
+        const next = FakeSocket.instances.at(-1);
+        next.closes = [];
+        next.close = (...args) => { next.closes.push(args); };
+        next.readyState = FakeSocket.OPEN;
+        next.onopen();
+        h.tick(1_122_000);  // its own watchdog: hidden and silent for 50 s
+        assert.equal(h.graces.length, 2, 'the new socket has its own wait');
+        assert.equal(h.graces[1].cleared, false);
+        h.tick(1_132_000);  // ticks while that wait is pending (its timer was held up with the page)
+        h.tick(1_142_000);
+        assert.equal(h.graces.length, 2, 'one wait per socket');
+        assert.deepEqual(next.closes, [], 'and nothing closed it');
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a visible page reports hidden=0, and a runtime that refuses the reason still sends the code', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness({ hidden: false, refuse: 1 });
+    try {
+        h.tick(1_050_000);
+        assert.equal(h.socket.closes.length, 2);
+        assert.equal(reasonFields(h.socket.closes[0][1]).hidden, '0');
+        assert.deepEqual(h.socket.closes[1], [WATCHDOG_CLOSE_CODE], 'the code alone still names the watchdog');
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('a socket that keeps receiving frames is never closed by the watchdog', async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness();
+    try {
+        for (let at = 1_000_000; at <= 1_600_000; at += 10_000) {
+            if (at % 30_000 === 0) {
+                h.clock.now = at;
+                h.socket.onmessage({ data: JSON.stringify({ type: 'heartbeat' }) });
+            }
+            h.tick(at);
+        }
+        assert.deepEqual(h.socket.closes, [], 'ten minutes of 30 s heartbeats: no close');
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
+test('watchdogCloseReason clamps and rounds into three bounded integers', () => {
+    assert.equal(watchdogCloseReason(45000.6, -3, 0), 'silent_ms=45001 tick_gap_ms=0 hidden=0');
+    // Each duration stops at the ten digits the core keeps (gateway/ws.py), so a long one is never dropped there.
+    assert.equal(watchdogCloseReason(1e12, 1e12, true), 'silent_ms=9999999999 tick_gap_ms=9999999999 hidden=1');
+    assert.equal(watchdogCloseReason(10_000_001_999, 9_999_999_999, true),  // a wait that crossed the boundary
+        'silent_ms=9999999999 tick_gap_ms=9999999999 hidden=1');
+    assert.equal(watchdogCloseReason(1e12, 1e12, true).length <= 123, true);
 });

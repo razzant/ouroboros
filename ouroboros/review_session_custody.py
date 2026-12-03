@@ -38,6 +38,25 @@ def owned_started_review_custody(
     return run_id, found
 
 
+def recover_review_start(custody, drive, token, task_id, surface):
+    """Read an exact pending or started invocation, including one whose request body is missing."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    record = custody.invocation_record(drive, token) if token else None
+    if record is not None:
+        if record["state"] == "legacy_gap":
+            raise ReviewRouteUnavailable(f"legacy_gap: {record['reason']}; delegated invocation needs repair",
+                                         code="review_custody_legacy_gap")
+        if record["state"] == "started" and record["run_id"]:
+            return (record, *owned_started_review_custody(custody, drive, record, task_id))
+        if record["state"] == "pending":
+            return record, "", None
+    if token and surface != "skill_review":
+        raise ReviewRouteUnavailable("delegated retry token has no durable invocation; refusing a second paid run",
+                                     code="review_custody_lost")
+    return None, "", None
+
+
 def recorded_review_shape(run_request: Any) -> Optional[Any]:
     """The run shape a stored review request recorded, or None when no review runs it.
 
@@ -352,6 +371,59 @@ def _legacy_capture(root: Any, entry: Any, invocation: Any, successor: Any, chec
     return successor
 
 
+def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: Dict[str, Any],
+                                       token: str) -> tuple[bool, Any]:
+    """Strictly non-creating lookup for a cold foreign continuation whose START is not proven unsent.
+
+    Returns ``(True, None)`` once ``delegate_accepted.recover`` binds an accepted run (``STARTED``) so the caller
+    joins and observes it without POSTing. On any miss, refusal or transport gap returns ``(False, actor)`` without
+    persisting producer ``_error`` CAS or marking ``_NO_RESEND``, keeping ``START_UNBOUND`` so a later lookup on the
+    same key/service can still bind the accepted run (while ``final=True`` still settles lost).
+    """
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_accepted import NO_REPLAY, recover
+    from ouroboros.execution_domain import seat_gateway
+    from ouroboros.review_operation import START_UNBOUND, _row_actor
+
+    operation_id = str(row.get("operation_id") or "")
+    gateway = None
+    code = "review_continuation_handoff_unknown"
+    reason = ("this continuation's recorded start is not proven unsent and no accepted run could be "
+              "bound to it now; nothing was re-posted and its outcome stays unknown")
+    try:
+        record, run_id, _started = recover_review_start(
+            custody, root, token, str(request.task_id or ""), str(request.surface or ""))
+        if run_id:
+            return True, None
+        if record is not None and record.get("state") == "pending":
+            run_request = record.get("request")
+            review_recovery_facts(
+                record, run_request, None, root=str(request.session_root or ""),
+                prompt=str((run_request or {}).get("prompt") or ""),
+                claimant_task_id=str(request.task_id or ""), claimant_surface=str(request.surface or ""),
+                claimant_slot_id=str(slot.slot_id or ""), claimant_operation_id=operation_id)
+            _seat_engine, gateway = seat_gateway(record, str(request.session_root or ""))
+            held, read = recover(root, gateway, {**record, "invocation_id": token})
+            if held is not None:
+                return True, None
+            if read["reason"] in NO_REPLAY:
+                code = str(read["reason"])
+                reason = (f"the engine answered for this review's recorded start ({read['lookup']}) but no "
+                          "run could be bound to it now; nothing was re-sent and its outcome stays unknown")
+    except Exception:
+        pass
+    finally:
+        if gateway is not None:
+            try:
+                gateway.close()
+            except Exception:
+                pass
+    actor = _row_actor(slot, operation_id, row, state="custody_lost", reason=reason)
+    actor.failure_code = code  # every miss stays retryable, a found run its bind could not take included
+    actor.usage.update(pending_invocation_id=token, custody_state=START_UNBOUND)
+    return False, actor
+
+
 def rejoin_recorded_review(invocation: Any, data_root: Any, gateway: Any, record: Dict[str, Any],
                            run_id: str, started: Any) -> tuple[str, Any, Optional[float]]:
     """A recovered seat's first step on its recorded engine: ``(run_id, started custody, generation end)``.
@@ -366,6 +438,7 @@ def rejoin_recorded_review(invocation: Any, data_root: Any, gateway: Any, record
     send exactly as before, an explicit continuation's first send included."""
     if not run_id and record.get("state") == "pending":
         from ouroboros.delegate_accepted import NO_REPLAY, recover
+        from ouroboros.delegate_invocation import HANDOFF_UNSENT
 
         token = str((getattr(invocation, "retry_state", None) or {}).get("pending_invocation_id") or "")
         held, read = recover(data_root, gateway, {**record, "invocation_id": token})
@@ -377,6 +450,12 @@ def rejoin_recorded_review(invocation: Any, data_root: Any, gateway: Any, record
             raise ReviewRouteUnavailable(f"the engine answered for this review's recorded start ({read['lookup']}) but no "
                                          "run could be bound to it now; nothing was re-sent and its outcome stays unknown",
                                          code=read["reason"])
+        elif getattr(invocation, "first_send_only", False) and record.get("handoff") != HANDOFF_UNSENT:
+            from ouroboros.review_execution import ReviewRouteUnavailable
+
+            raise ReviewRouteUnavailable("this continuation's recorded start is not proven unsent and no accepted run "
+                                         "could be bound to it now; nothing was re-posted and its outcome stays unknown",
+                                         code="review_continuation_handoff_unknown")
     prepare_continuation_send(invocation, data_root, record, run_id)  # every continuation POST, replays too
     return run_id, started, continuation_generation_end(invocation, record, run_id)
 
@@ -388,12 +467,74 @@ def continuation_send(invocation: Any) -> bool:
     return str(getattr(invocation, "operation_id", "") or "").startswith(PREFIX)
 
 
+def continuation_send_source(invocation: Any) -> Any:
+    """The deciding author's launch coordinates, not the review's historical billing coordinates."""
+    from ouroboros.review_operation import current_review_operation
+
+    operation = current_review_operation() if continuation_send(invocation) else None
+    return operation.continuation_author if operation is not None else None
+
+
+def refuse_budget_pausing_send(invocation: Any, task_id: str, end: Optional[float] = None,
+                               request: Optional[Dict[str, Any]] = None, model: str = "", root: Any = None) -> None:
+    """Observation-only while the owning task pauses (#1196): a fresh start AND a pending-invocation replay are both a
+    new POST, so neither is sent while ``task_id`` (a selected continuation's deciding task) enters an exact budget
+    pause; the row stays pending. A selected continuation meets its other refusals first (``_continuation_ended``)
+    and is held for Resume only while its START is durably never handed off (``never_handed_off``)."""
+    from ouroboros.budget_pause import dispatch_fenced
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    if not dispatch_fenced(task_id):
+        return
+    if continuation_send(invocation):
+        _continuation_ended(invocation, end, request or {}, model)
+    raise ReviewRouteUnavailable("the owning task is entering an exact pause; no delegated review is started or "
+                                 "re-posted while it pauses", code="budget_pausing_no_send",
+                                 held_before_send=never_handed_off(root, invocation))
+
+
+def _start_token(invocation: Any) -> str:
+    return str((getattr(invocation, "retry_state", None) or {}).get("pending_invocation_id") or "")
+
+
+def never_handed_off(root: Any, invocation: Any) -> bool:
+    """Whether a selected continuation's START is durably proven never handed to a transport: still pending, recorded
+    ``unsent`` by its choice and never marked (``delegate_invocation.HANDOFF_UNSENT``, read now from the shared store).
+    An unreadable record, an older row without the fact or any entered handoff proves nothing."""
+    from ouroboros.delegate_custody import invocation_record
+    from ouroboros.delegate_invocation import HANDOFF_UNSENT
+
+    token = _start_token(invocation)
+    if root is None or not token or not continuation_send(invocation):
+        return False
+    try:
+        record = invocation_record(root, token) or {}
+    except Exception:  # an unread record is no proof
+        return False
+    return record.get("state") == "pending" and record.get("handoff") == HANDOFF_UNSENT
+
+
+def continuation_held(root: Any, invocation: Any, end: Optional[float], request: Dict[str, Any], model: str) -> bool:
+    """A pause that refused this send holds it for Resume only when no Stop, unreadable control, closed window or
+    reached budget fence also refuses it and its START is durably never handed off."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    if not never_handed_off(root, invocation):
+        return False
+    try:
+        _continuation_ended(invocation, end, request, model)
+    except ReviewRouteUnavailable:
+        return False
+    return True
+
+
 def prepare_continuation_send(invocation: Any, data_root: Any, record: Optional[Dict[str, Any]], run_id: str) -> None:
     """Before EVERY POST of an explicit continuation's recorded start (no run bound yet), the first send and a crash or
     restart replay alike: the released read-only checkout its START names is put back from the START row's exact
-    mapping (``review_continuation.RESTORE_KEY``, ``review_subject.restore_released_subject``). A failure raises before
-    any POST, so the start stays pending, decided and unsent, for a later collection to repair; a start with no
-    mapping (a writable seat, a live root, an older row) is untouched."""
+    mapping (``review_continuation.RESTORE_KEY``, ``review_subject.restore_released_subject``), marked for the task now
+    sending it (``continuation_send_source``), whose live operation the checkout pass keeps, else the recorded decider.
+    A failure raises before any POST, so the start stays pending, decided and unsent, for a later collection to
+    repair; a start with no mapping (a writable seat, a live root, an older row) is untouched."""
     from ouroboros.review_continuation import RESTORE_KEY
 
     mapping = (record or {}).get(RESTORE_KEY)
@@ -402,8 +543,9 @@ def prepare_continuation_send(invocation: Any, data_root: Any, record: Optional[
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.tools.review_subject import restore_released_subject
 
+    author = continuation_send_source(invocation)
     try:
-        restore_released_subject(data_root, mapping)
+        restore_released_subject(data_root, {**mapping, "owner_task": getattr(author, "task_id", "") or mapping.get("owner_task")})
     except ValueError as exc:
         raise ReviewRouteUnavailable(f"the reviewed checkout this continuation reads is unavailable: {exc}; its "
                                      "recorded start was not POSTed", code="review_subject_unavailable") from exc
@@ -431,27 +573,84 @@ def continuation_generation_end(invocation: Any, record: Optional[Dict[str, Any]
     return end
 
 
-def continuation_send_admitted(invocation: Any, end: Optional[float], request: Dict[str, Any], model: str) -> None:
+def continuation_send_admitted(invocation: Any, end: Optional[float], request: Dict[str, Any], model: str,
+                               root: Any = None) -> None:
     """Admit the POST of an explicit continuation's start (``continuation_send``) in the send callback itself, after
     its gateway, START, checkpoint and launch steps, since any POST of a start with no run bound may begin new paid
     work: known spend is below every budget fence, as every review wave is admitted (``review_wave_budget_gate``:
     the global, root and original-group fences, fail-open on an unknown), and its window (``end``,
     ``continuation_generation_end``) has not closed. A refusal keeps its key and bytes: its outcome stays UNKNOWN,
-    never a definite absence. Every other send, and every known run's collection, passes untouched."""
+    never a definite absence, and its other refusals precede the deciding task's own Pause or budget pause, which holds
+    only a START never handed off. An admitted send marks its START handed off (``START_HANDOFF``, one way) before the
+    transport call; a mark that did not land sends nothing. Every other send, and every known run's collection,
+    passes untouched."""
+    if not continuation_send(invocation):
+        return
+    from ouroboros.budget_pause import dispatch_fenced
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_operation import current_review_operation
+
+    _continuation_ended(invocation, end, request, model)  # never a hold: Stop, unknown control, window, budget
+    operation = current_review_operation()
+    author = operation.continuation_author if operation is not None else None
+    if author is not None and (operation.continuation_pause_seen or dispatch_fenced(author.task_id)):
+        raise ReviewRouteUnavailable("The deciding task's Pause holds this continuation's send until Resume.",
+                                     code="review_continuation_author_paused",
+                                     held_before_send=never_handed_off(root, invocation))
+    import contextlib
+    from ouroboros.delegate_custody import START_HANDOFF, actor_decision_lock, emit
+
+    token = _start_token(invocation)
+    if root is not None and token:
+        owner_task = str(invocation.task_id or "")
+        lock_ctx = actor_decision_lock(root, owner_task) if owner_task else contextlib.nullcontext()
+        try:  # short local read+transition only under the existing actor decision lock; network stays outside
+            with lock_ctx:
+                if getattr(invocation, "first_send_only", False) and not never_handed_off(root, invocation):
+                    raise ReviewRouteUnavailable(
+                        "this continuation's recorded start is not proven unsent; nothing was re-posted "
+                        "and its outcome stays unknown", code="review_continuation_handoff_unknown")
+                handed = emit(root, START_HANDOFF, {"invocation_id": token, "task_id": owner_task})
+        except ReviewRouteUnavailable:
+            raise
+        except Exception as exc:
+            raise ReviewRouteUnavailable(
+                f"this continuation's handoff could not be serialized ({exc}), so its recorded start was not "
+                "POSTed; its outcome stays unknown", code="review_continuation_handoff_unrecorded") from exc
+        if not handed:
+            raise ReviewRouteUnavailable("this continuation's handoff could not be recorded, so its recorded start was "
+                                         "not POSTed; its outcome stays unknown",
+                                         code="review_continuation_handoff_unrecorded")
+
+
+def _continuation_ended(invocation: Any, end: Optional[float], request: Dict[str, Any], model: str) -> None:
+    """The refusals no pause turns into a hold, in order: the deciding task's Stop or unreadable control, the known
+    spend at a budget fence, the original window closed."""
     from types import SimpleNamespace
 
+    from ouroboros.review_custody import review_retry_cancelled
     from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_operation import current_review_operation
     from ouroboros.review_substrate import review_usage_category
     from ouroboros.tools.review_helpers import review_wave_binding_fence, review_wave_budget_gate
 
-    if not continuation_send(invocation):
-        return
+    operation = current_review_operation()
+    author = operation.continuation_author if operation is not None else None
+    if author is not None and (operation.control() or operation.control_state == "unknown"
+                               or review_retry_cancelled(author)):
+        raise ReviewRouteUnavailable("The deciding task no longer admits this continuation's send.",
+                                     code="review_continuation_author_fenced")
     admission = review_wave_budget_gate(
         SimpleNamespace(task_id=invocation.task_id), surface=invocation.surface, models=[model],
         prompt_chars=[len(str(request.get("prompt") or ""))], categories=[review_usage_category(invocation.surface)],
         slot_ids=[invocation.slot_id], extra={"continuation": True, "at_send": True})
     if admission is not None:
         fence, remedy = review_wave_binding_fence(admission)
+        if admission.get("reason") == "billing_authority_unavailable":
+            raise ReviewRouteUnavailable(
+                f"{fence}, so this continuation's recorded start was not POSTed: its outcome stays unknown, "
+                f"its key and bytes kept, and no collection re-posts it. To review again, {remedy} first.",
+                code="continuation_billing_authority_unavailable")
         raise ReviewRouteUnavailable(f"known spend has reached the {fence}, so this continuation's recorded start was "
                                      "not POSTed: its outcome stays unknown, its key and bytes kept, and no collection "
                                      f"re-posts it. To review again, {remedy} first.", code="continuation_budget_insufficient")
@@ -471,29 +670,113 @@ def _refuse_past(end: Optional[float]) -> None:
 
 
 def full_session_text(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None) -> str:
-    """The session's final answer from the verified FULL primary output (D7).
+    return full_session_answer(gateway, run_id, detail, checkpoint=checkpoint)[0]
 
-    The resolver fetches and verifies the full artifact when the engine reports truncation; an unresolvable full text
-    refuses rather than judging a head-cut transcript. ``checkpoint`` (root, entry, binding; the binding None where
-    the seat is bound to no operation) also keeps the complete textual primary output, masked, before any parsing;
-    the engine's own summary, which stands in as the text for a run with no primary output, never is kept."""
-    from ouroboros.delegate_output import _resolve_full_primary_output
 
-    primary, full_ok, disclosure = _resolve_full_primary_output(gateway, run_id, detail.get("primaryOutput"))
-    if not full_ok:
+def full_session_answer(gateway: Any, run_id: str, detail: Dict[str, Any], *, checkpoint: Optional[tuple] = None,
+                        timeout_sec: Optional[float] = None, earlier_on_record: Optional[dict] = None) -> tuple:
+    """``(text, earlier)``: the session's final answer from the verified FULL primary output (D7), and the earlier
+    assistant output beside it as evidence, never as the answer (``session_earlier_evidence``).
+
+    ``checkpoint`` (root, entry, binding; the binding None where the seat is bound to no operation) keeps the whole
+    words of either answer, masked, before anything decides, and what the look for the earlier answer found (``{}``
+    when it found none): a final that cannot be read whole now is kept as its gap beside the earlier answer
+    (``official_final_unavailable``, with ``official_final_retry`` saying whether a later read may still fill it); the
+    engine's own summary, which stands in as the text for a run with no primary output, never is kept. A final that
+    may still be read whole refuses rather than judging a head-cut transcript, and so does one with no earlier answer
+    beside it. Where the engine attested an earlier answer (or one is still owed) and the final can never be read
+    whole, the pair returns without text for every contract, a plan's or a report's too: the earlier answer stays
+    readable evidence and never becomes the reply. ``timeout_sec`` is what the caller has left; each optional read
+    asks the transport for ``delegate_progress.poll_bound`` of it. If A was already observed, a reader collecting B
+    again preserves that observation, including a gap, without retrying A."""
+    from ouroboros.delegate_output import _resolve_full_primary_output, _without_earlier_output, resolve_terminal_primary
+    from ouroboros.delegate_progress import poll_bound
+    from ouroboros.review_verdict_extraction import pairs_with_final
+
+    if earlier_on_record is None:
+        primary, full_ok, disclosure = resolve_terminal_primary(
+            gateway, run_id, detail, timeout_sec=None if timeout_sec is None else poll_bound(timeout_sec))
+        earlier = session_earlier_evidence(primary)
+    else:
+        observed = detail.get("primaryOutput")
+        primary, full_ok, disclosure = _resolve_full_primary_output(
+            gateway, run_id, _without_earlier_output(observed) if isinstance(observed, dict) else observed, check="prefix")
+        earlier = {key: value for key, value in earlier_on_record.items() if not key.startswith("official_final_")}
+    answer = complete_session_primary_text(primary)
+    paired = pairs_with_final(earlier)
+    final_retry = str((disclosure or {}).get("retry") or "changed_input") if not full_ok else ""
+    if earlier and (not full_ok or (paired and not answer)):
+        earlier = {**earlier, "official_final_unavailable": ((disclosure or {}).get("reason") or "artifact_unavailable")
+                   if not full_ok else "malformed_primary_output", "official_final_retry": final_retry or "changed_input"}
+    if checkpoint and checkpoint[2] and (answer or earlier.get("text")):
+        _checkpoint_session_answer(*checkpoint, detail, answer, delivered_answer(primary, answer) if answer else None,
+                                   earlier=earlier, delivered_earlier=delivered_answer(
+                                       primary["earlierAssistantOutput"], earlier["text"]) if earlier.get("text") else None)
+    if not full_ok and (final_retry == "transient" or not paired):
         raise RuntimeError(
             f"delegated review session {run_id} produced a truncated primary "
             f"output whose full artifact could not be matched to the size or the "
             f"preview the run reported ({(disclosure or {}).get('reason')}); a "
             "verdict is never read from a preview"
         )
-    text = str(primary.get("text") or "") if isinstance(primary, dict) else "" if primary is None else str(primary)
-    if checkpoint and checkpoint[2] and (answer := complete_session_primary_text(primary)):
-        _checkpoint_session_answer(*checkpoint, detail, answer, delivered_answer(primary, answer))
-    if not text.strip():
+    if paired and (not full_ok or not answer):
+        return "", earlier
+    text = answer if paired else (
+        str(primary.get("text") or "") if isinstance(primary, dict) else "" if primary is None else str(primary)
+    )
+    if not text.strip() and not earlier:
         final_summary = detail.get("finalSummary")
         text = final_summary if isinstance(final_summary, str) else ""
-    return text
+    return text, earlier
+
+
+def session_earlier_evidence(primary: Any) -> dict:
+    """The earlier assistant turn a resolved primary output carries, as evidence and never as the answer: ``{"text"}``
+    when whole, ``{"unavailable": reason}`` for the engine's or this host's named gap, ``{"unknown": reason}`` where no
+    read established whether the engine has one (``catalog_unreadable``, ``no_transport``), and ``{}`` where a read did
+    establish there is none. ``retry: "transient"`` marks what a later read may still fill. It carries no identity of
+    its own: a stored copy is masked, so its words are named where it is read (``earlier_answer_words``)."""
+    from ouroboros.delegate_output import earlier_read_retry
+
+    if not isinstance(primary, dict):
+        return {}
+    retry = {"retry": "transient"} if earlier_read_retry(primary) == "transient" else {}
+    if reason := primary.get("earlierAssistantOutputUnavailable"):
+        return {"unavailable": str(reason), **retry}
+    if "earlierAssistantOutput" in primary:
+        text = complete_session_primary_text(primary["earlierAssistantOutput"])
+        return {"text": text} if text else {"unavailable": "artifact_unavailable"}
+    note = primary.get("earlierAssistantOutputRead")
+    if isinstance(note, dict):
+        return {"unknown": {"catalog": "catalog_unreadable", "transport": "no_transport"}.get(
+            str(note.get("stage") or ""), "not_read"), **retry}
+    return {}
+
+
+def earlier_answer_words(earlier: Any, delivered: Any, rules: Any) -> dict:
+    """An earlier answer as a retained reader shows it: its masked text with ``answer_words`` over its own delivery and
+    the masks recorded on ``$.earlier_assistant_output.text``; a gap passes as it is. A text whose change no recorded
+    masking explains raises, like the final's."""
+    if not isinstance(earlier, dict):
+        raise ValueError("the earlier assistant output is not an object")
+    if not earlier.get("text"):
+        return dict(earlier)
+    masks = _text_masks(rules, "$.earlier_assistant_output.text")
+    return {**earlier, **answer_words(delivered, earlier["text"], masks)}
+
+
+def output_earlier_words(primary: Any) -> dict:
+    """The earlier answer of a resolved primary output (an older producer's run, read without a checkpoint), masked
+    as ``persist_call(keep_raw=False)`` stores it before anything shows or keeps it, with its words."""
+    from ouroboros.redaction import redact_projection
+
+    earlier = session_earlier_evidence(primary)
+    if not earlier.get("text"):
+        return earlier
+    masked = redact_projection({"earlier_assistant_output": earlier})
+    return earlier_answer_words(masked.value["earlier_assistant_output"],
+                                delivered_answer(primary["earlierAssistantOutput"], earlier["text"]),
+                                masked.manifest()["rules"])
 
 
 def complete_session_primary_text(primary: Any) -> str:
@@ -525,16 +808,17 @@ def delivered_answer(primary: Any, text: str) -> Dict[str, Any]:
     return {**answer_identity(text), "checked_by": checked_by or "unrecorded"}
 
 
-def _text_masks(rules: Any) -> list:
-    """The masking rules a stored projection recorded on the answer's text."""
+def _text_masks(rules: Any, path: str = "$.text") -> list:
+    """The masking rules a stored projection recorded on one answer's text (the final's by default)."""
     return sorted({str(rule.get("rule") or "") for rule in rules or []
-                   if isinstance(rule, dict) and rule.get("path") == "$.text"})
+                   if isinstance(rule, dict) and rule.get("path") == path})
 
 
 def answer_words(delivered: Any, shown: str, masked: list) -> Dict[str, Any]:
     """The one reading of what a retained answer's words are, from its checkpoint or from an older run's output alike.
-    What the engine delivered is a ``redacted_copy`` (the retained role ``redacted_run_answer``): the source's bytes
-    are never confirmed, so ``words_identity`` stays ``unknown`` and no ``sha256``/``chars`` is offered as the run's own.
+    What the engine delivered is a ``redacted_copy`` (retained as ``redacted_run_answer``, an earlier assistant output as
+    ``redacted_earlier_assistant_output``): the source's bytes are never confirmed, so ``words_identity`` stays
+    ``unknown`` and no ``sha256``/``chars`` is offered as the run's own.
     ``copy_sha256``/``copy_chars`` name exactly the bytes shown and retained, after the host's own masking (``masked``:
     the stored projection's rules, empty when it changed nothing), which the retained ref and ``read_source`` repeat.
     ``checked_by`` keeps the delivery's check. A delivery bound to no recorded check, or shown words it does not explain
@@ -573,11 +857,16 @@ def output_answer_words(primary: Any) -> Optional[Tuple[str, Dict[str, Any]]]:
 
 
 def _checkpoint_session_answer(root: Any, entry: Any, binding: Optional[dict], detail: dict, text: str,
-                               delivered: Dict[str, Any]) -> None:
-    """Persist this run's full answer, not a completed review producer outcome. The stored payload is masked (no raw
-    copy), so the manifest binds the delivery's identity and check first (``read_session_answer_checkpoint``)."""
+                               delivered: Optional[Dict[str, Any]], *, earlier: Optional[dict] = None,
+                               delivered_earlier: Optional[Dict[str, Any]] = None) -> None:
+    """Persist this run's full answers, not a completed review producer outcome, with what the look for its earlier
+    answer found (``{}`` when it found none; a checkpoint kept before that look existed has no such key, which proves
+    nothing about it). The stored payload is masked (no raw copy), so the manifest binds each delivery's identity and
+    check first (``read_session_answer_checkpoint``). A final that can never be read whole is kept as its gap beside the
+    earlier answer (``text`` empty, ``earlier`` naming ``official_final_unavailable``)."""
     from ouroboros.delegate_custody_usage import run_names, summary_of
     from ouroboros.observability import persist_call
+    from ouroboros.review_verdict_extraction import successful_ask_answer
 
     summary = summary_of(detail)
     if (not binding or not binding.get("operation_id") or not entry.invocation_id
@@ -589,8 +878,11 @@ def _checkpoint_session_answer(root: Any, entry: Any, binding: Optional[dict], d
             return  # A rejoin cannot replace the original words with a later observation.
         persist_call(root, task_id=entry.task_id, call_id=f"{binding['operation_id']}_{_SESSION_ANSWER}",
                      call_type=_SESSION_ANSWER, keep_raw=False,
-                     manifest={"review_operation_binding": binding, "verified_answer": delivered},
+                     manifest={"review_operation_binding": binding, "verified_answer": delivered,
+                               **({"verified_earlier": delivered_earlier} if delivered_earlier else {})},
                      payload={"run_id": entry.run_id, "invocation_id": entry.invocation_id, "text": text,
+                              "earlier_assistant_output": dict(earlier or {}),  # the look ran; ``{}`` found none
+                              **({"ask_answer_framed": True} if text and successful_ask_answer(detail, entry.run_id) else {}),
                               "conformance_passed": str(summary.get("outputConformance") or "").strip().lower() == "passed"})
     except Exception:
         log.warning("Original review session answer could not be retained: %s", entry.run_id, exc_info=True)
@@ -598,8 +890,9 @@ def _checkpoint_session_answer(root: Any, entry: Any, binding: Optional[dict], d
 
 def read_session_answer_checkpoint(root: Any, binding: dict) -> Optional[dict]:
     """Read the original-answer CAS, independently of parser settlement, with what its words are (``words``:
-    ``answer_words`` over the delivery the manifest bound before masking and the masks it recorded). Missing is None;
-    a foreign binding, an unbound delivery, or a change no masking records raise."""
+    ``answer_words`` over the delivery the manifest bound before masking and the masks it recorded; the earlier
+    answer's the same way, ``earlier_answer_words``). A final kept only as its gap reads ``unavailable``. Missing is
+    None; a foreign binding, an unbound delivery, or a change no masking records raise."""
     from ouroboros.observability import read_call_payload
 
     try:
@@ -607,12 +900,19 @@ def read_session_answer_checkpoint(root: Any, binding: dict) -> Optional[dict]:
                                               call_id=f"{binding['operation_id']}_{_SESSION_ANSWER}")
     except FileNotFoundError:
         return None
+    earlier = answer.get("earlier_assistant_output") if isinstance(answer, dict) else None
+    gap = earlier.get("official_final_unavailable") if isinstance(earlier, dict) else None
     if (manifest.get("call_type") != _SESSION_ANSWER or manifest.get("review_operation_binding") != binding
             or not isinstance(answer, dict) or not all(isinstance(answer.get(k), str) and answer[k].strip()
-                                                       for k in ("text", "run_id", "invocation_id"))):
+                                                       for k in ("run_id", "invocation_id"))
+            or not isinstance(answer.get("text"), str) or not (answer["text"].strip() or gap)):
         raise ValueError("original session answer binding or payload mismatch")
-    masked = _text_masks((manifest.get("redaction") or {}).get("rules"))
-    return {**answer, "words": answer_words(manifest.get("verified_answer"), answer["text"], masked)}
+    rules = (manifest.get("redaction") or {}).get("rules")
+    if earlier is not None:
+        earlier = earlier_answer_words(earlier, manifest.get("verified_earlier"), rules)
+    words = answer_words(manifest.get("verified_answer"), answer["text"], _text_masks(rules)) if answer["text"].strip() else {
+        "provenance": "unavailable", "reason": f"the final answer could not be read whole ({gap}), so none of its words are shown"}
+    return {**answer, **({"earlier_assistant_output": earlier} if earlier is not None else {}), "words": words}
 
 
 def stopped_review_failure(gateway: Any, run_id: str, detail: Dict[str, Any], summary: Dict[str, Any]) -> Any:
@@ -632,9 +932,7 @@ def stopped_review_failure(gateway: Any, run_id: str, detail: Dict[str, Any], su
     if stop:
         failure.failure_details = {**dict(failure.failure_details or {}), **redact_projection(stop).value}
     try:
-        from ouroboros.review_execution import _full_session_text
-
-        failure.review_partial_output = _full_session_text(gateway, run_id, detail)
+        failure.review_partial_output = full_session_text(gateway, run_id, detail)
     except Exception as exc:  # an unreadable output is a named gap beside the typed failure
         failure.review_partial_output_gap = f"{type(exc).__name__}: {exc}"
     return failure

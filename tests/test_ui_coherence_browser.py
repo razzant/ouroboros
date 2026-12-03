@@ -5,10 +5,12 @@ The existing subscription fixture owns the static server, browser and cleanup.
 """
 from __future__ import annotations
 
+from io import BytesIO
 import json
 from urllib.parse import urlparse
 
 import pytest
+from PIL import Image
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import open_settings
@@ -58,7 +60,7 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     rows.extend({"role": "assistant", "text": f"Reading line {i}. " + "Useful content continues below the header. " * 6,
                  "ts": f"2026-09-09T00:01:{i:02}Z"} for i in range(12))
     page.route("**/api/chat/history*", lambda route: route.fulfill(
-        content_type="application/json", body=json.dumps({"messages": rows, "progress": []})))
+        content_type="application/json", body=json.dumps({"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": rows, "progress": []})))
     open_app(ui)
     page.wait_for_selector(".system-message-actions")
     actions = page.locator("#chat-messages .system-message-actions")
@@ -76,57 +78,67 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
         assert metrics["gap"] == pytest.approx(12, abs=0.5), metrics
         assert metrics["below"] == pytest.approx(12, abs=0.5), metrics
     header = page.locator(".chat-page-header")
-    edge = """el => { const s = getComputedStyle(el), b = getComputedStyle(el, '::before'), a = getComputedStyle(el, '::after');
+    # A room's edge (style.css "A room's edges", DESIGN "One edge"): three nodes in the bar and in the composer's area,
+    # the soft and the deep blur step and the tint over them, each masked on the shared edge curve.
+    edge = """el => { const s = getComputedStyle(el), a = getComputedStyle(el, '::after');
+        const pieces = Object.fromEntries([...el.querySelectorAll(':scope > .room-edge')].map(n => { const c = getComputedStyle(n);
+            return [n.dataset.edge, {blur: c.backdropFilter || c.webkitBackdropFilter || 'none', mask: c.maskImage || c.webkitMaskImage,
+                tint: c.backgroundColor, height: n.getBoundingClientRect().height, events: c.pointerEvents, shown: c.display !== 'none'}]; }));
         return {mask: s.maskImage, overflow: s.overflow, background: s.backgroundColor, bar: el.getBoundingClientRect().height,
-            darkening: b.backgroundImage, blur: b.backdropFilter, fade: b.maskImage, reach: parseFloat(b.height),
-            events: b.pointerEvents, strip: a.pointerEvents, stripHeight: parseFloat(a.height),
+            own: getComputedStyle(el, '::before').content, pieces, strip: a.pointerEvents, stripHeight: parseFloat(a.height),
             dark: document.documentElement.dataset.theme !== 'light'}; }"""
     paint = header.evaluate(edge)
     assert paint["mask"] == "none" and paint["overflow"] == "visible", paint
-    # Mask the decorative layer, never the bar or its menu. These reads check CSS, not rendered pixels.
-    assert paint["background"] == "rgba(0, 0, 0, 0)", paint
-    assert "linear-gradient" in paint["darkening"] and "0.72" in paint["darkening"], paint
-    assert "blur(12px)" in paint["blur"] and "linear-gradient" in paint["fade"] and paint["events"] == "none", paint
-    # Both gradients end transparent toward the transcript; 180deg is the default (omitted in computed CSS).
-    clear_end = ", rgba(0, 0, 0, 0) 100%)"
-    assert paint["fade"].startswith(("linear-gradient(rgb(", "linear-gradient(180deg,")) and paint["fade"].endswith(clear_end), paint
-    assert "0.5" in paint["fade"] and "0.14" in paint["fade"], paint
-    # The edge reaches one compact length below the bar on every layout, the desk included. This history read left
-    # Main's note under the bar: a later sibling at the bar's own level, it paints over the edge as the capsules do,
-    # so its words stay sharp.
-    reach = 32
-    assert paint["reach"] == pytest.approx(paint["bar"] + reach, abs=1), paint
-    # The transcript's first row clears the bar and its edge (style.css --chat-top-reserve), not only the bar and note.
+    # Mask the decorative layers, never the bar or its menu. These reads check CSS, not rendered pixels.
+    assert paint["background"] == "rgba(0, 0, 0, 0)" and paint["own"] == "none", paint
+
+    def two_steps_under_a_tint(found):
+        pieces = found["pieces"]
+        assert list(pieces) == ["soft", "deep", "tint"], found
+        assert pieces["soft"]["blur"] == "blur(4px)" and pieces["deep"]["blur"] == "blur(11.3px)", found
+        assert pieces["tint"]["blur"] == "none" and "0.72" in pieces["tint"]["tint"], found
+        for piece in pieces.values():
+            assert piece["events"] == "none" and piece["mask"].count("linear-gradient") == 2, found
+            assert "rgba(0, 0, 0, 0.5) 50%" in piece["mask"], found  # the curve's middle: the shared --edge-curve
+        return pieces
+
+    pieces = two_steps_under_a_tint(paint)
+    # The edge ends at the capsules' lower side, inside the bar, on every layout, the desk included; it is full above
+    # them and clears through their band, the deep step over its upper half. Nothing hangs under the bar: a failed
+    # history read is the page's notice.
+    top, capsules = header.evaluate("""el => { const b = [...el.querySelectorAll('.app-page-actions button')]
+        .filter(n => n.getClientRects().length).map(n => n.getBoundingClientRect());
+        return [Math.min(...b.map(r => r.top)), Math.max(...b.map(r => r.bottom))]; }""")
+    assert pieces["tint"]["height"] == pytest.approx(capsules, abs=1) and pieces["tint"]["height"] <= paint["bar"], (capsules, paint)
+    assert pieces["soft"]["height"] == pytest.approx(capsules, abs=1), paint
+    assert pieces["deep"]["height"] == pytest.approx(capsules - (capsules - top) / 2, abs=1), (top, capsules, paint)
+    # The transcript's first row clears the bar (style.css --chat-top-reserve), the edge taking no more of it.
     feed_top = page.locator("#chat-messages").evaluate("el => parseFloat(getComputedStyle(el).paddingTop)")
-    assert feed_top >= paint["bar"] + reach - 1, (feed_top, paint)
-    assert page.locator("#page-chat > .chat-page-note > *").count() and page.locator("#page-chat > .chat-page-note").is_visible()
-    order = page.evaluate("""() => { const bar = document.querySelector('#page-chat > .chat-page-header');
-        const note = document.querySelector('#page-chat > .chat-page-note');
-        return {after: Boolean(bar.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING),
-            bar: Number(getComputedStyle(bar).zIndex), note: Number(getComputedStyle(note).zIndex)}; }""")
-    assert order["after"] and order["note"] >= order["bar"], order
+    assert feed_top >= paint["bar"] - 1, (feed_top, paint)
+    assert page.locator("#page-chat > .chat-page-note").count() == 0
     # The desktop window's title-band strip keeps the bar's ::after (style.css :root[data-window-chrome]): the edge
     # never takes its box, and the strip still takes presses for the title bar.
     page.evaluate("document.documentElement.dataset.windowChrome = 'integrated'")
+    # The room re-measures where its capsules stand once the bar is laid out again (chat.js, a frame later).
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50))))")
     chrome = header.evaluate(edge)
+    chrome_capsules = header.evaluate("el => Math.max(...[...el.querySelectorAll('.app-page-actions button')].filter(n => n.getClientRects().length).map(n => n.getBoundingClientRect().bottom))")
     page.evaluate("delete document.documentElement.dataset.windowChrome")
-    assert chrome["reach"] == pytest.approx(chrome["bar"] + reach, abs=1), chrome
-    assert "blur" in chrome["blur"], chrome
-    assert chrome["strip"] == "auto" and chrome["events"] == "none", chrome
-    # The composer's edge mirrors the bar's: the same authored tail from below, a 12 px blur, and no press taken.
-    composer = page.locator("#chat-input-area").evaluate(
-        "el => { const b = getComputedStyle(el, '::before');"
-        " return {content: b.content, mask: b.maskImage, blur: b.backdropFilter, events: b.pointerEvents}; }")
-    assert composer["content"] == '""' and composer["events"] == "none", composer
-    assert composer["mask"].startswith("linear-gradient(0deg,") and composer["mask"].endswith(clear_end), composer
-    assert "blur(12px)" in composer["blur"] and "0.5" in composer["mask"] and "0.14" in composer["mask"], composer
+    assert two_steps_under_a_tint(chrome)["tint"]["height"] == pytest.approx(chrome_capsules, abs=1), (chrome_capsules, chrome)
+    assert chrome["strip"] == "auto", chrome
+    # The composer's edge mirrors the bar's inside its area: the same nodes, the same steps, no press taken.
+    area = page.locator("#chat-input-area")
+    composer = area.evaluate(edge)
+    assert composer["own"] == "none" and composer["background"] == "rgba(0, 0, 0, 0)", composer
+    assert all(piece["shown"] for piece in two_steps_under_a_tint(composer).values()), composer
+    assert composer["pieces"]["tint"]["height"] == pytest.approx(composer["bar"] - 24, abs=1), ('from the capsule row down', composer)
     # With the keyboard up the top edge ends with the bar and the composer draws no edge at all (style.css).
     page.evaluate("document.body.classList.add('keyboard-open')")
     keyboard = header.evaluate(edge)
-    composer_gone = page.locator("#chat-input-area").evaluate("el => getComputedStyle(el, '::before').content")
+    composer_gone = area.evaluate(edge)
     page.evaluate("document.body.classList.remove('keyboard-open')")
-    assert keyboard["reach"] == pytest.approx(keyboard["bar"], abs=1), keyboard
-    assert composer_gone == "none", composer_gone
+    assert keyboard["pieces"]["tint"]["height"] <= keyboard["bar"], keyboard
+    assert not any(piece["shown"] for piece in composer_gone["pieces"].values()), composer_gone
     backing = header.locator('.app-page-title-row').evaluate("""el => {
         const s = getComputedStyle(el), channels = s.backgroundColor.match(/[0-9.]+/g).map(Number);
         return {alpha: channels[3] ?? 1, blur: s.backdropFilter, shadow: s.boxShadow};
@@ -148,40 +160,242 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     page.locator("#page-chat .cx-chip").click()
 
 
+# A wide room reads in one column (DESIGN "A wide room reads in one column"; owner 27.11: "one width for the
+# conversation", variant A; 29.11: margins at the sides, the dialogue in the centre). Read from the objects, never the
+# formula: the bar's first capsule and last control, every row in view and the composer field share the column's edges.
+COLUMN_ROWS = [row for i in range(8) for row in (
+    {"role": "user", "text": f"Question {i}: " + "an owner's line long enough to fill its bubble to the cap " * 4,
+     "ts": f"2026-11-29T10:{i:02}:00Z"},
+    {"role": "assistant", "text": f"Answer {i}. " + "A passage of reading that runs on past a single line. " * 9,
+     "ts": f"2026-11-29T10:{i:02}:30Z"})]
+ROOM_COLUMN = """(project) => {
+    const box = (n) => n.getBoundingClientRect(), shown = (n) => n.getClientRects().length > 0;
+    const owner = project ? document.querySelector('#project-panel .chat-instance-panel:not([hidden])')
+        : document.getElementById('page-chat');
+    const bar = project ? document.querySelector('#project-panel .project-panel-bar') : owner.querySelector('.chat-page-header');
+    const feed = owner.querySelector('#chat-messages, .chat-messages'), area = owner.querySelector('#chat-input-area, .chat-input-area');
+    const title = bar.querySelector('.app-page-title-row'), room = box(owner), view = box(feed);
+    // The bar's capsules: its title and its controls (a Project reached by a jump leads with its named return).
+    const controls = [...bar.querySelectorAll('button, summary')].filter((n) => shown(n) && !n.closest('.rw-shade-anchor'));
+    const ends = controls.filter((n) => !title.contains(n)).map((n) => box(n).right);
+    // Every row of a voice the feed shows, each read on its own: one aligned row must not hide the others.
+    const rows = (voice) => [...feed.querySelectorAll(`:scope > .chat-bubble.${voice}`)].filter(shown).map(box)
+        .filter((b) => b.bottom > view.top && b.top < view.bottom);
+    const edges = (node) => [...node.querySelectorAll(':scope > .room-edge')].filter(shown).map((n) => [box(n).left, box(n).right]);
+    const field = box(area.querySelector('.chat-field')), sheet = owner.querySelector('.chat-find:not([hidden])');
+    const s = getComputedStyle(bar);
+    return {left: room.left, right: room.right, feed: [view.left, view.right],
+        start: Math.min(box(title).left, ...controls.map((n) => box(n).left)), end: Math.max(...ends),
+        ouroboros: rows('assistant').map((b) => b.left), owner: rows('user').map((b) => b.right),
+        field: [field.left, field.right], lane: feed.offsetWidth - feed.clientWidth, pad: [s.paddingLeft, s.paddingRight],
+        air: parseFloat(getComputedStyle(feed).paddingInlineEnd), sheet: sheet && [box(sheet).left, box(sheet).right],
+        edges: {bar: edges(bar), composer: edges(area)}};
+}"""
+
+
+def settle_room(page, project=False):
+    """The room's geometry pass (chat.js) runs a frame after a resize; its scrollbar lane is then on the room."""
+    page.wait_for_timeout(250)
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50))))")
+    return page.evaluate(ROOM_COLUMN, project)
+
+
+def assert_one_column(m, inset):
+    """The column's edges are the field's; the bar's ends and every row in view keep to them, the feed and both of the
+    room's edges (the bar's and the composer's) to the room. ``inset`` None: wide, both voices in view."""
+    start, end = m["field"]
+    assert m["ouroboros"] or m["owner"], ("rows in view", m)
+    assert inset is not None or (m["ouroboros"] and m["owner"]), ("both voices in view", m)
+    for name, x in [("the bar's first capsule", m["start"])] + [("an Ouroboros row", x) for x in m["ouroboros"]]:
+        assert abs(x - start) <= 1, (name, "starts at the column's start", m)
+    for name, x in [("the bar's last control", m["end"])] + [("an owner's row", x) for x in m["owner"]]:
+        assert abs(x - end) <= 1, (name, "ends at the column's end", m)
+    if inset is None:  # wide: one column of --room-reading-width, centred in the room
+        assert abs(end - start - 960) <= 1 and abs((start - m["left"]) - (m["right"] - end)) <= 1, ("centred", m)
+    else:  # not wider than the column: the ordinary inset, the scrollbar inside it
+        assert abs(start - m["left"] - inset) <= 1 and abs(m["right"] - end - inset) <= 1, ("the ordinary inset", m)
+    assert abs(m["feed"][0] - m["left"]) <= 1 and abs(m["feed"][1] - m["right"]) <= 1, ("the feed spans the room", m)
+    assert m["edges"]["bar"] and m["edges"]["composer"], ("both of the room's edges are drawn", m)
+    assert all(abs(a - m["left"]) <= 1 and abs(b - m["right"]) <= 1 for a, b in m["edges"]["bar"] + m["edges"]["composer"]), m
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])  # headless Chromium hides scrollbars; WebKit draws 6px
+def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(request, monkeypatch, engine):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    page = ui["page"]
+    page.set_viewport_size({"width": 1800, "height": 900})
+    page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": COLUMN_ROWS, "progress": []})))
+    # A host still starting: the room's status capsule opens its list (the sentence of what runs) on a wide bar too.
+    page.route("**/api/state", lambda route: route.fulfill(json={
+        "supervisor_ready": False, "active_chat_activities": [], "projects": []}))
+    open_app(ui)
+    page.wait_for_selector("#chat-messages .chat-bubble.assistant")
+    wide = settle_room(page)
+    assert_one_column(wide, None)
+    assert wide["start"] - wide["left"] > 200, ("the margins are the room's, not a narrow inset", wide)
+    # The margins are the feed's: a wheel over one scrolls the conversation.
+    feed = page.locator("#chat-messages")
+    top = feed.evaluate("el => { el.scrollTop = el.scrollHeight; return el.scrollTop; }")
+    page.mouse.move((wide["left"] + wide["start"]) / 2, 450)
+    page.mouse.wheel(0, -400)
+    page.wait_for_function("(top) => document.getElementById('chat-messages').scrollTop < top", arg=top)
+    # What hangs under the bar ends where its contents end: the search sheet and the work list.
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#page-chat .chat-find:not([hidden])")
+    sheet = page.locator("#page-chat .chat-find").bounding_box()
+    assert abs(sheet["x"] + sheet["width"] - wide["end"]) <= 1 and sheet["x"] >= wide["start"] - 1, (sheet, wide)
+    page.keyboard.press("Escape")
+    page.locator("#page-chat .rw-trigger").click()
+    page.wait_for_function("""() => { const s = document.querySelector('#page-chat .rw-shade:not(.cx-shade)');
+        return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+    shade = page.locator("#page-chat .rw-shade:not(.cx-shade)").bounding_box()
+    assert abs(shade["x"] - wide["start"]) <= 1.5 and abs(shade["x"] + shade["width"] - wide["end"]) <= 1.5, (shade, wide)
+    setup_browser.capture(page, f"room-column-wide-{engine}")
+    page.keyboard.press("Escape")
+    # Back at the latest row, so a phone's composer is at rest: reading back folds its row and moves its field aside
+    # (composer_fold.js), which hosted Linux WebKit did after the resizes below.
+    page.locator("#page-chat .chat-scroll-bottom-btn").click()
+    page.wait_for_function("() => !document.querySelector('#page-chat .chat-scroll-bottom-btn').classList.contains('visible')")
+    # Not wider than the column: the shared ordinary inset, 16px on a desk with the scrollbar inside it, 12px on a phone.
+    page.set_viewport_size({"width": 900, "height": 700})
+    assert_one_column(settle_room(page), 16)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    narrow = settle_room(page)
+    assert not page.locator("#page-chat .chat-input-wrap[data-folded]").count(), ("the composer at rest", narrow)
+    assert_one_column(narrow, 12)
+    # Telegram's shared row keeps its reserves for Telegram's own controls.
+    page.evaluate("document.documentElement.dataset.telegramFullscreen = 'active'")
+    assert settle_room(page)["pad"] == ["104px", "102px"]
+    page.evaluate("delete document.documentElement.dataset.telegramFullscreen")
+    # A classic scrollbar wider than that inset (Firefox, a system bar shown always): the inset makes room for it with
+    # some air beside it, and the rows still end at the field's edge. WebKit draws the widened lane; headless Chromium
+    # hides scrollbars, so its lane stays none.
+    page.add_style_tag(content="::-webkit-scrollbar { width: 17px !important; }")
+    for width, height, layout, inset in ((390, 844, "stack", 12), (900, 700, "docked", 16)):
+        page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_function("(layout) => document.documentElement.dataset.layout === layout", arg=layout)
+        classic = settle_room(page)
+        assert classic["lane"] == (17 if engine == "webkit" else 0), classic
+        assert_one_column(classic, max(inset, 4 + classic["lane"]))
+        assert classic["air"] >= 3.5, ("the rows keep air beside the scrollbar", classic)
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(request, monkeypatch, engine):
+    """A Project dragged wider than the column gathers its bar, rows, composer and search into its own column; on a
+    phone its search spans its bar at a Project's phone inset, which keeps every bar control at the touch minimum."""
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
+    page = ui["page"]
+    page.set_viewport_size({"width": 1800, "height": 900})
+    page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        {"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": COLUMN_ROWS, "progress": []})))
+    page.route("**/api/projects?id=*", lambda route: answer_projects(
+        route, [{"id": "column", "name": "A project", "chat_id": 101, "lifecycle": "active"}]))
+    open_app(ui)
+    page.evaluate("document.documentElement.style.setProperty('--project-panel-width', '1200px')")
+    page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: {id: 'column', name: 'A project'}}}))")
+    page.wait_for_function("""() => { const p = document.getElementById('project-panel'), t = getComputedStyle(p).transform;
+        return p.classList.contains('open') && !p.hidden && (t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)'); }""")
+    page.wait_for_selector("#project-panel .chat-messages .chat-bubble.assistant")
+    wide = settle_room(page, True)
+    assert wide["right"] - wide["left"] > 1100, ("a Project wider than the column", wide)
+    assert_one_column(wide, None)
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#project-panel .chat-find:not([hidden])")
+    sheet = settle_room(page, True)["sheet"]
+    assert abs(sheet[1] - wide["field"][1]) <= 1 and sheet[0] >= wide["field"][0] - 1, ("the sheet ends at the column", sheet, wide)
+    page.keyboard.press("Escape")
+    # On a phone the Project covers Main at its phone inset (14px: its focus corners keep 3px from the screen's edge; or the
+    # scrollbar its feed draws plus 4px where that is wider), so its bar keeps every control at the touch minimum at 320px;
+    # its search spans its bar.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("document.documentElement.dataset.layout === 'stack'")
+    phone = settle_room(page, True)
+    assert_one_column(phone, max(14, 4 + phone["lane"]))
+    page.keyboard.press("ControlOrMeta+f")
+    page.wait_for_selector("#project-panel .chat-find:not([hidden])")
+    sheet = settle_room(page, True)["sheet"]
+    assert abs(sheet[0] - phone["field"][0]) <= 1 and abs(sheet[1] - phone["field"][1]) <= 1, ("the bar's width", sheet, phone)
+    page.keyboard.press("Escape")
+    # Under 360px the touch minimum wins over the corners' clearance: the Project takes Main's 12px (owner, 30.11).
+    page.set_viewport_size({"width": 320, "height": 700})
+    small = settle_room(page, True)
+    assert_one_column(small, max(12, 4 + small["lane"]))
+
+
 def test_scroll_fade_tracks_edges_late_content_and_stops_after_disposal(subscription_ui):
     page = open_app(subscription_ui)
-    # Mount only a bounded scroll region; its observer and mask are the production ones.
+    # A flat, high-contrast strip makes the mask's painted alpha measurable. This uses the shipped CSS and binder,
+    # not CSS.supports or computed values alone: some WebKit compositing errors parse but hide the whole box.
     page.evaluate("""async () => {
         const {bindScrollFade} = await import('/static/modules/scroll_fade.js');
-        const el = document.createElement('div');
-        el.id='shell-fade-probe'; el.className='scroll-fade-y';
-        el.style.cssText='position:fixed;z-index:100;left:20px;top:160px;width:300px;height:100px;overflow:auto;background:#17131a';
-        const child=document.createElement('div'); child.textContent='First visible line';
-        el.append(child); document.body.append(el);
-        window.shellFade={el,child,dispose:bindScrollFade(el)};
+        const host = document.createElement('div'), el = document.createElement('div');
+        host.id='shell-fade-probe'; host.style.cssText='position:fixed;z-index:100;left:20px;top:160px;width:100px;height:72px;background:white';
+        el.className='scroll-fade-y scroll-fade-x';
+        el.style.cssText='width:100%;height:100%;overflow:auto;scrollbar-width:none';
+        const child=document.createElement('div'); child.style.background='black';
+        el.append(child); host.append(el); document.body.append(host);
+        window.shellFade={host,el,child,dispose:bindScrollFade(el, {axis:'both',region:'Scroll proof'})};
     }""")
-    state = """() => {const e=shellFade.el;return [e.hasAttribute('data-scroll-above'),e.hasAttribute('data-scroll-below')]}"""
-    page.wait_for_function("""() => getComputedStyle(shellFade.el).getPropertyValue('--scroll-fade-top').trim()==='0px'""")
-    assert page.evaluate(state) == [False, False]
-    page.evaluate("shellFade.child.style.height='500px'")
-    page.wait_for_function("shellFade.el.hasAttribute('data-scroll-below')")
-    assert page.evaluate(state) == [False, True]
-    page.evaluate("shellFade.el.scrollTop=200")
-    page.wait_for_function("shellFade.el.hasAttribute('data-scroll-above')")
-    assert page.evaluate(state) == [True, True]
+    box = page.locator('#shell-fade-probe')
+    edges = """() => ['above', 'below', 'start', 'end'].map(key => shellFade.el.hasAttribute('data-scroll-' + key))"""
+
+    def wait_edges(values):
+        page.wait_for_function(f"values => JSON.stringify(({edges})()) === JSON.stringify(values)", arg=values)
+
+    def ink():
+        image = Image.open(BytesIO(box.screenshot(scale='css'))).convert('L')
+        # Middle, the four edge midpoints, and where the bottom and right masks intersect.
+        return [image.getpixel(point) for point in ((50, 36), (50, 2), (50, 69), (2, 36), (97, 36), (97, 69))]
+
+    wait_edges([False, False, False, False])
+    assert page.evaluate("getComputedStyle(shellFade.el).maskImage") == 'none'
+    assert not page.evaluate("shellFade.el.hasAttribute('tabindex')")
+    page.evaluate("Object.assign(shellFade.child.style,{height:'500px',width:'500px'})")
+    wait_edges([False, True, False, True])
+    center, top, bottom, left, right, corner = ink()
+    assert max(center, top, left) < 15 and min(bottom, right) > 175 and corner > max(bottom, right)
+    assert page.evaluate("shellFade.el.tabIndex === 0 && shellFade.el.getAttribute('aria-label') === 'Scroll proof'")
+    page.evaluate("() => shellFade.el.scrollTo(200, 200)")
+    wait_edges([True, True, True, True])
+    center, top, bottom, left, right, corner = ink()
+    assert center < 15 and min(top, bottom, left, right) > 175 and corner > max(bottom, right)
     setup_browser.capture(page, "shell-scroll-middle")
-    page.evaluate("shellFade.el.scrollTop=shellFade.el.scrollHeight")
-    page.wait_for_function("!shellFade.el.hasAttribute('data-scroll-below')")
-    assert page.evaluate(state) == [True, False]
+    page.evaluate("() => shellFade.el.scrollTo(900, 900)")
+    wait_edges([True, False, True, False])
+    center, top, bottom, left, right, corner = ink()
+    assert max(center, bottom, right, corner) < 15 and min(left, top) > 175
+    page.evaluate("""() => {shellFade.el.style.direction='rtl'; shellFade.el.scrollTo(0, 0);
+        shellFade.el.dispatchEvent(new Event('scroll'));}""")
+    wait_edges([False, True, False, True])
+    center, top, bottom, left, right, _ = ink()
+    assert max(center, top, right) < 15 and min(bottom, left) > 175, 'logical RTL end fades on the physical left'
     page.evaluate("shellFade.el.replaceChildren(document.createTextNode('New short content'))")
-    page.wait_for_function("!shellFade.el.hasAttribute('data-scroll-above')")
-    assert page.evaluate(state) == [False, False]
+    wait_edges([False, False, False, False])
+    assert not page.evaluate("shellFade.el.hasAttribute('tabindex')")
+    # The box stays the same size and a naked text node isn't an observed size. An in-place code rewrite can
+    # create and remove true horizontal overflow while leaving the viewport and its child list unchanged.
+    page.evaluate("shellFade.el.style.whiteSpace='pre'; shellFade.el.firstChild.data='literal code '.repeat(80)")
+    wait_edges([False, False, False, True])
+    page.evaluate("shellFade.el.firstChild.data='Short again'")
+    wait_edges([False, False, False, False])
     page.evaluate("""() => {shellFade.dispose();shellFade.el.append(shellFade.child);
         shellFade.child.style.height='1000px';shellFade.el.scrollTop=100;
         shellFade.el.dispatchEvent(new Event('scroll'));}""")
     page.wait_for_timeout(100)  # beyond the observer/rAF turns that would repaint without disposal
-    assert page.evaluate(state) == [False, False]
-    page.evaluate("shellFade.el.remove()")
+    assert page.evaluate(edges) == [False, False, False, False]
+
+    page.evaluate("""() => {const {el,child} = shellFade; el.className=''; el.style.overflow='clip';
+        el.replaceChildren(child); el.setAttribute('data-fold-clipped','');}""")
+    center, top, bottom, left, right, corner = ink()
+    assert max(center, top, left, right) < 15 and min(bottom, corner) > 175, 'a stationary fold fades only at its foot'
+    page.evaluate("shellFade.el.removeAttribute('data-fold-clipped')")
+    assert max(ink()) < 15, 'opening the fold leaves crisp text again, without JS scroll state'
+    page.evaluate("shellFade.host.remove()")
 
 
 @pytest.mark.parametrize("height", [260, 600])
@@ -189,7 +403,7 @@ def test_photo_menu_escapes_gallery_crop_downloads_and_cleans_up(subscription_ui
     page = subscription_ui["page"]
     page.set_viewport_size({"width": 390, "height": height})
     page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps({
-        "messages": [{"role": "assistant", "text": "Photo fixture is ready", "ts": "2026-09-09T00:00:00Z"}]})))
+        "profile_scope": setup_browser.PREVIEW_SCOPE, "messages": [{"role": "assistant", "text": "Photo fixture is ready", "ts": "2026-09-09T00:00:00Z"}]})))
     open_app(subscription_ui)
     page.get_by_text("Photo fixture is ready", exact=True).wait_for()
     # Actual media renderer, gallery grouping, menu and CSS. Callbacks only bind it
@@ -317,20 +531,19 @@ def test_short_sidebar_bounds_projects_list_and_cost_cards_keep_their_tables_ins
         ['auto','scroll'].includes(getComputedStyle(e).overflowY) && e.scrollHeight>e.clientHeight+1).map(e=>e.id || e.className)"""
     main_top = lambda: page.locator(".nav-row-main").evaluate("el => el.getBoundingClientRect().top")
     scroll_to = lambda at: sidebar.evaluate("(el, at) => { el.scrollTop = at; return el.scrollTop; }", at)
-    # Three zones (DESIGN "Shell", "Navigation"): a window this short cannot hold them, so the column itself is the
-    # ONE scroller and the Projects list shows every row in flow (no inner scroller). Where the card, one Project row
-    # and the sections still fit between the two bars, Main is pinned at the top and the sections on the bottom edge
-    # (400 px); a column shorter still lets both bars go with the list, the card one scroll up and the sections at its
-    # end, since two pinned bars there would cover every row (320 px; style.css `data-bars-crowd`, PRs #3393 and #3489;
-    # the sections joined the card there in #3972, DESIGN "Navigation": "at its two ends"). Each step waits for
-    # the window to have its size and for two frames, in which the bars' observer (layout.js) has measured it; a page
-    # that draws no frame for 5 s fails there, by a timer.
+    # The zones (DESIGN "Shell", "Navigation"): a window this short cannot hold them, so the column itself is the ONE
+    # scroller and the Projects list shows every row in flow (no inner scroller). Main is pinned at the top while the
+    # card and one Project row fit (style.css `data-bars-crowd`, PRs #3393 and #3489), and the rail beside the list
+    # stays in view with its places (owner 24.11, «Рельс снаружи»): the sections no longer pin a second bar over the
+    # rows, so both heights here keep the head pinned. Each step waits for the window to have its size and for two
+    # frames, in which the head's observer (layout.js) has measured it; a page that draws no frame for 5 s fails there,
+    # by a timer.
     frames = lambda: page.evaluate("""() => new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('no two frames within 5 s')), 5000);
         requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
     })""")
     settings_reachable = lambda: hit_box(page.locator('[data-nav-page="settings"]'))["reachable"]
-    for height, pinned in [(320, False), (400, True)]:
+    for height in (320, 400):
         page.set_viewport_size({"width": 844, "height": height})
         page.wait_for_function("h => window.innerHeight === h", arg=height)
         frames()
@@ -339,22 +552,16 @@ def test_short_sidebar_bounds_projects_list_and_cost_cards_keep_their_tables_ins
         scroll_to(0)
         frames()
         crowd = sidebar.evaluate("el => el.hasAttribute('data-bars-crowd')")
-        foot = sidebar.evaluate("el => getComputedStyle(el.querySelector('.sidebar-foot')).position")
-        assert crowd is (not pinned), ("two pinned bars fit only where a Project row fits between them", height)
-        if pinned:
-            assert settings_reachable(), ("the sections stand on the edge at the top of the column", height)
-        else:
-            assert foot == "static", ("the sections go with the list where the bars crowd", height, foot)
+        rail = sidebar.evaluate("el => getComputedStyle(el.querySelector('.nav-rail')).position")
+        assert crowd is False, ("the head is pinned where a Project row fits under it", height)
+        assert rail == "sticky" and settings_reachable(), ("the rail stands in view at the top of the column", height)
         top_before = main_top()
         scrolled = scroll_to(10 ** 6)
         frames()
         moved = top_before - main_top()
         assert scrolled > 1, ("the column scrolled", height, scrolled)
-        if pinned:
-            assert abs(moved) <= 1, ("Main stays pinned while the column scrolls", height, moved)
-        else:
-            assert abs(moved - scrolled) <= 1, ("the card is the list's top there", height, moved, scrolled)
-        assert settings_reachable(), ("the sections stay on the edge at its bottom", height)
+        assert abs(moved) <= 1, ("Main stays pinned while the column scrolls", height, moved)
+        assert settings_reachable(), ("the rail stays in view at its bottom", height)
         setup_browser.capture(page, f"shell-sidebar-short-bottom-{height}")
         scroll_to(0)
         frames()
@@ -489,12 +696,14 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     A realistic burst of one task's Project questions in Main: every unanswered, passed, finished
     or replaced question is the Project's own form plus one Project chip; an answered one never
     enters Main. The first confirmed answer from any source — a press in Main, the Project form
-    over quiz_state, a keyboard press — shows the result for five seconds and removes only the
-    Main copy, keeping the reading position. A copy that learns its form together with its answer
-    gets the same five seconds; stale snapshots and a reconnect never bring a removed copy back,
+    over quiz_state, a keyboard press — keeps the result readable and retires only the off-screen
+    Main copy, no earlier than five seconds. A copy that learns its form together with its answer
+    gets the same grace; stale snapshots and a reconnect never bring a removed copy back,
     also after Main's bounded question memory forgot it (one canonical task-detail read decides)."""
     import copy
     from urllib.parse import parse_qs
+
+    from tests.test_quiz_reading_position_browser import SCROLL_QUIZ_OUT_OF_VIEW
 
     ui = subscription_ui
     page = ui['page']
@@ -549,6 +758,7 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
 
     def connect(ws):
         sockets.append(ws)
+        ws.send(setup_browser.PROFILE_FRAME)  # the serving socket proves the document's profile first (gateway/ws.py)
         ws.send(json.dumps({'type': 'heartbeat'}))
     page.route_web_socket('**/ws', connect)
     page.route('**/api/projects', lambda r: r.fulfill(json={'projects': [project]}))
@@ -615,7 +825,8 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
             # Later Main reading below the questions, so a removal can happen above the reader.
             rows += [{'role': 'assistant', 'text': f'Later Main note {i}. ' + 'Reading continues below the questions. ' * 4,
                       'ts': f'2026-09-16T00:1{i}:00Z'} for i in range(8)]
-        route.fulfill(json={'messages': rows, 'progress': []})
+        route.fulfill(json={'profile_scope': setup_browser.PREVIEW_SCOPE, 'messages': rows, 'progress': [],
+                            'has_more': False, 'page_cursor': 'recent'})
     page.route('**/api/chat/history*', history)
     open_app(ui)
     mirrors = page.locator('#chat-messages .chat-bubble.project-question')
@@ -716,12 +927,11 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     setup_browser.capture(page, f'question-mirror-same-form-{width}')
     page.locator('#project-panel-close').click()
 
-    # One touch answers from Main: the recorded result reads for five seconds, then only the
-    # Main copy goes. A duplicate live frame and the census's own answer never restart it.
+    # One touch answers from Main: the result remains readable past the earliest
+    # retirement time. Once the owner scrolls away, only the Main copy goes.
     card('waiting').locator('.chat-quiz-comment').fill(owner_comment)
     card('waiting').locator('.chat-quiz-option').nth(1).click()
     page.locator('#chat-messages .project-question-card[data-quiz-id="waiting"][data-state="answered"]').wait_for()
-    confirmed = page.evaluate('performance.now()')
     assert card('waiting').locator('.chat-quiz-option.chosen').inner_text().startswith('Wait for written permission')
     assert card('waiting').locator('.chat-quiz-status-text').inner_text() == 'You answered'
     assert card('waiting').locator('.chat-quiz-comment').count() == 0
@@ -734,10 +944,10 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     page.wait_for_timeout(3000)
     sockets[-1].send(json.dumps({'type': 'quiz_state', 'task_id': 'proof-task', 'quiz_id': 'waiting', 'state': 'answered',
                                  'answered_index': 1, 'ts': '2026-09-16T00:04:00Z'}))
-    assert card('waiting').count() == 1, 'the result stays readable for the whole moment'
-    page.wait_for_function("() => !document.querySelector('#chat-messages [data-quiz-id=\"waiting\"]')", timeout=10000)
-    elapsed = page.evaluate('performance.now()') - confirmed
-    assert 4700 <= elapsed <= 6500, elapsed
+    page.wait_for_timeout(2500)
+    assert card('waiting').locator('.chat-quiz-status-text').inner_text(timeout=1000) == 'You answered'
+    assert card('waiting').evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
+    card('waiting').wait_for(state='detached', timeout=2000)
     setup_browser.capture(page, f'question-mirror-removed-{width}')
     # Only the Main copy went: the Project keeps its answered card.
     page.evaluate("""p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p,
@@ -780,13 +990,14 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     page.keyboard.press('Enter')
     page.locator('#chat-messages .project-question-card[data-quiz-id="finished"][data-state="answered"]').wait_for()
     assert page.evaluate("document.activeElement.closest('.chat-quiz-card')?.dataset.quizId") == 'finished'
+    assert card('finished').evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
     page.wait_for_function("() => !document.querySelector('#chat-messages [data-quiz-id=\"finished\"]')", timeout=10000)
     assert page.evaluate("document.activeElement.closest('.chat-quiz-card')?.dataset.quizId") == 'replaced'
     assert ids() == ['second', 'replaced']
 
     # The census names another task's wait before any row carries its form: a partial copy with
     # its way to the Project. The complete row then arrives already answered (the Project form
-    # answered meanwhile): the whole form shows the recorded result for five seconds, then goes.
+    # answered meanwhile): the whole form shows the recorded result before it can retire.
     base = {'role': 'system', 'system_type': 'project_question_pointer', 'task_id': 'late-task', 'quiz_id': 'late-form',
             'project_id': project['id'], 'project_name': project['name'], 'project_chat_id': 42, 'chat_id': 1,
             'ts': late['asked_at'], 'wait_for_answer': True}
@@ -811,6 +1022,7 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     assert card('late-form').locator('.chat-quiz-stake').inner_text() == 'At stake: The cover layout.'
     card('late-form').evaluate("el => el.scrollIntoView({block: 'center'})")
     setup_browser.capture(page, f'question-mirror-late-form-answered-{width}')
+    assert card('late-form').evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
     page.wait_for_function("() => !document.querySelector('#chat-messages [data-quiz-id=\"late-form\"]')", timeout=10000)
     elapsed = page.evaluate('performance.now()') - started
     assert 4500 <= elapsed <= 6500, elapsed
@@ -911,7 +1123,7 @@ def test_main_waiting_pill_reaches_each_target_and_one_tap_close(subscription_ui
                 for i in range(8)] + [question] + [
                 {'role': 'assistant', 'text': f'Later Main note {i}. ' + 'Reading continues below the question. ' * 6,
                  'ts': f'2026-09-16T01:{i:02d}:00Z'} for i in range(14)]
-        route.fulfill(json={'messages': rows if main else [], 'progress': []})
+        route.fulfill(json={'profile_scope': setup_browser.PREVIEW_SCOPE, 'messages': rows if main else [], 'progress': []})
     page.route('**/api/chat/history*', history)
 
     def decide(route):
@@ -986,6 +1198,9 @@ def test_main_waiting_pill_reaches_each_target_and_one_tap_close(subscription_ui
     assert decisions == [{'request_id': decisions[0]['request_id'], 'decision_id': 'quiz:pill-task:scale',
                           'action': 'close', 'reason': ''}], decisions
     setup_browser.capture(page, f'main-waiting-closed-{width}')
+    from tests.test_quiz_reading_position_browser import SCROLL_QUIZ_OUT_OF_VIEW
+
+    assert card.evaluate(SCROLL_QUIZ_OUT_OF_VIEW)
     page.wait_for_function("() => !document.querySelector('#chat-messages [data-quiz-id=\"scale\"]')", timeout=10000)
     elapsed = page.evaluate('performance.now()') - shown
     assert 4500 <= elapsed <= 6500, elapsed
@@ -1136,3 +1351,136 @@ def test_evolution_start_says_a_refused_send_and_returns_focus(subscription_ui):
     page.wait_for_function('() => document.activeElement === document.getElementById("evo-start")')
     assert held[0].request.post_data_json == {'cmd': '/evolve on', 'ui_control': {'name': 'evolution_start'}}
     setup_browser.capture(page, 'evolution-start-refused')
+
+
+# ---- The fade's shape: chrome stays whole, only text disappears (owner 22.11, the Read all lane) --------------------
+
+from ouroboros.test_evidence import diagnostic_directory
+
+@pytest.fixture(params=["chromium", "webkit"])
+def fade_shape_ui(request, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    return request.getfixturevalue("subscription_ui")
+
+
+def _fade_mask(locator):
+    return locator.evaluate("el => getComputedStyle(el).maskImage")
+
+
+FADE_WORDS = "dictated word " * 120
+
+
+def test_dictation_offer_transcript_is_a_keyboard_stop_only_while_overflowed(fade_shape_ui, tmp_path):
+    page = open_app(fade_shape_ui)
+    page.set_default_timeout(10_000)
+    page.evaluate("""async () => {
+        const src = [...document.scripts].find(s => s.type === 'module').src;
+        const mod = await import(new URL('modules/voice_controls.js', src).href);
+        const input = document.querySelector('#chat-input');
+        const slot = document.querySelector('[data-composer-voice]');
+        let capture = null;
+        const speech = {selected: () => ({available: true, key: 'fixture:stt', destinationLabel: 'On this computer'}),
+                        list: () => [], onChange: () => () => {}};
+        window.__voiceDispose = mod.bindVoiceControls({
+            composer: {voiceSlot: slot, input, insertAtCursor: value => { input.value = value; }},
+            speech,
+            makeDictation: callbacks => { capture = callbacks;
+                return {start: async () => {}, stop: async () => {}, cancel: () => {}, suspend: () => {}, destroy: () => {}}; },
+        });
+        window.__offer = text => capture.onTranscript({kind: 'offer', text});
+    }""")
+    page.evaluate("text => window.__offer(text)", FADE_WORDS)
+    words = page.locator(".voice-offer-text")
+    words.wait_for()
+    page.wait_for_function("el => el.hasAttribute('data-scroll-below')", arg=words.element_handle())
+    assert words.get_attribute("tabindex") == "0" and words.get_attribute("role") == "region"
+    assert words.get_attribute("aria-label") == "Dictated words"
+    assert "linear-gradient" in _fade_mask(words)
+    page.keyboard.press("Tab")
+    page.evaluate("() => document.activeElement.blur()")
+    box = words.bounding_box()
+    clip = {"x": box["x"] + 12, "y": box["y"] - 5, "width": box["width"] - 24, "height": 5}
+    before = page.screenshot(clip=clip, animations="disabled")
+    words.evaluate("el => el.focus({preventScroll: true})")
+    assert words.evaluate("el => el.matches(':focus-visible') && el.hasAttribute('data-scroll-below')")
+    after = page.screenshot(clip=clip, animations="disabled")
+    engine = page.context.browser.browser_type.name
+    frames = diagnostic_directory(tmp_path / "frames", "fade-shape", publish=True)
+    page.screenshot(path=str(frames / f"voice-focus-{engine}.png"), animations="disabled")
+    ink = words.evaluate("el => { const probe = document.createElement('span'); probe.style.color = 'var(--focus-accent-border)'; "
+                         "el.parentNode.append(probe); const color = getComputedStyle(probe).color; probe.remove(); return color; }")
+    rgb = tuple(int(part) for part in ink.removeprefix("rgb(").removesuffix(")").split(", "))
+    def ring_pixels(png):
+        return sum(count for count, color in Image.open(BytesIO(png)).convert("RGB").getcolors() if color == rgb)
+    assert ring_pixels(after) - ring_pixels(before) > 32, "the focus ring does not paint outside the dictated words"
+    assert "linear-gradient" in _fade_mask(words)
+    page.keyboard.press("PageDown")
+    page.wait_for_function("el => el.scrollTop > 0", arg=words.element_handle())
+    pre_tab = page.evaluate("""el => ({tab: el.getAttribute('tabindex'), role: el.getAttribute('role'),
+        focused: document.activeElement === el, over: el.scrollHeight - el.clientHeight})""", words.element_handle())
+    assert page.evaluate("""() => { const w = document.querySelector('.voice-offer-text');
+        const b = document.querySelector('.voice-offer-actions button');
+        return !!(w.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING); }"""), \
+        "the transcript stop must precede Insert/Copy/Discard in tab order"
+    chain = []
+    for _ in range(4):
+        page.keyboard.press("Tab")
+        chain.append(page.evaluate("""() => { const a = document.activeElement;
+            return {inWords: a === document.querySelector('.voice-offer-text'),
+                    inActions: !!a?.closest?.('.voice-offer-actions'),
+                    text: (a?.textContent || '').trim().slice(0, 24)}; }"""))
+    if engine == "chromium":
+        assert chain[0]["inActions"] and chain[0]["text"] == "Insert", (pre_tab, chain)
+    # The stop is reached by a real key on every engine: Shift+Tab from Insert, the first action after the words,
+    # lands on the overflowing transcript. (Where Tab goes forward from the words differs by engine, and a WebKit
+    # build whose chain started after the stop never "entered" it; the way back from a known button does not.)
+    page.locator(".voice-offer-actions button").first.focus()
+    assert page.evaluate("() => document.activeElement?.closest?.('.voice-offer-actions') !== null")
+    page.keyboard.press("Shift+Tab")
+    assert page.evaluate("() => document.activeElement === document.querySelector('.voice-offer-text')"), (pre_tab, chain)
+    page.screenshot(path=str(frames / f"voice-offer-{engine}.png"))
+    page.evaluate("text => window.__offer(text)", "ok")
+    fitted = page.locator(".voice-offer-text")
+    fitted.wait_for()
+    page.wait_for_function(
+        "el => !el.hasAttribute('tabindex') && !el.hasAttribute('role') && !el.hasAttribute('data-scroll-below')",
+        arg=fitted.element_handle())
+    assert _fade_mask(fitted) == "none"
+    page.locator("#chat-input").focus()
+    short_walk = []
+    for _ in range(8):
+        page.keyboard.press("Tab")
+        short_walk.append(page.evaluate("() => !!document.activeElement?.closest?.('.voice-offer-actions')"))
+    print(f"FADE_SHORT_OFFER_TAB_HITS {engine} {short_walk}")
+    page.locator(".voice-offer-actions button").first.focus()
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".voice-offer", state="detached")
+    page.evaluate("window.__voiceDispose()")
+
+
+# A page the app focuses so its keys scroll it (tabindex="-1") is a landing point, not a keyboard stop: its keys never
+# take its fade away (ui.css). Settings' page takes the focus of a click in it, and PageDown then scrolls it.
+_LANDING = """el => { const s = getComputedStyle(el);
+    return {focused: document.activeElement === el, keyboard: el.matches(':focus-visible'), top: el.scrollTop,
+            tabindex: el.getAttribute('tabindex'), above: el.hasAttribute('data-scroll-above'),
+            below: el.hasAttribute('data-scroll-below'), mask: s.maskImage !== 'none' ? s.maskImage : s.webkitMaskImage,
+            outline: s.outlineStyle}; }"""
+
+
+def test_settings_page_keeps_its_fade_when_a_click_then_page_down_scroll_it(fade_shape_ui, tmp_path):
+    page = open_app(fade_shape_ui, "/#settings")
+    page.set_viewport_size({"width": 1100, "height": 420})
+    level = open_settings(page, "permissions")
+    page.wait_for_function("el => el.hasAttribute('data-scroll-below')", arg=level.element_handle())
+    lead = level.locator(".settings-page-lead").first
+    lead.click()
+    page.keyboard.press("PageDown")
+    page.wait_for_function("el => el.scrollTop > 0 && el.hasAttribute('data-scroll-above')", arg=level.element_handle())
+    seen = level.evaluate(_LANDING)
+    engine = page.context.browser.browser_type.name
+    frames = diagnostic_directory(tmp_path / "frames", "fade-shape", publish=True)
+    page.screenshot(path=str(frames / f"settings-page-down-{engine}.png"), animations="disabled")
+    (frames / f"settings-page-down-{engine}.json").write_text(json.dumps(seen, indent=1), encoding="utf-8")
+    assert seen["focused"] and seen["tabindex"] == "-1", seen
+    assert "linear-gradient" in seen["mask"], ("the page's keys keep its fade", seen)
+    assert seen["outline"] == "none", seen

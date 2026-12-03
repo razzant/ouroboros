@@ -184,13 +184,13 @@ def test_task_anchor_outranks_even_comparable_foreign_measurements(monkeypatch):
 
 def test_memory_coarsening_uses_the_density_that_measured_the_saving(monkeypatch):
     plan = _plan()  # a real captured core without a required handbook: it adds nothing to the window
-    plan = replace(plan, core=context_fit.ContextCore("", "", "", "", "", "", plan.user_content_json, False))
+    plan = replace(plan, core=context_fit.ContextCore("", "", "", "", "", "", plan.user_content_json))
     fit = context_fit.measure_main_fit(plan, plan.messages_for("low"), [], profile="owner_low",
         rendered_mode="low", round_id="r2", anchor=InputAnchor(150_000, 100_000, 1))
     seen = []
     monkeypatch.setattr(context_fit.ContextFitPlan, "reproject_for_route",
                         lambda self, **kw: seen.append(kw) or self)
     ctx = SimpleNamespace(context_fit_plan=plan, active_context_mode="low", messages=plan.messages_for("low"),
-                          tool_schemas=[])
+                          tools=SimpleNamespace(_ctx=SimpleNamespace()), tool_schemas=[])  # a round's registry
     assert not loop_round_limits._coarsen_memory_view(ctx, fit, saving=30_000)
     assert seen[0]["ratio"] == 1.5 and seen[0]["refused_tokens"] == 30_000

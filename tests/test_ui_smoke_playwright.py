@@ -20,6 +20,7 @@ from tests.candidate_checkout import (
 )
 from ouroboros.test_environment import isolated_environment, owned_process_temp
 from ouroboros.test_evidence import diagnostic_directory, keep_startup_log
+from tests.settings_section_helpers import open_extensions
 from tests.fixtures_mock_llm import MockLLMServer
 from tests.ui_chat_viewport_smoke import (
     _CAPTURE_TEST_SOCKET, _OBSERVE_STATE_READS, _emit_ws_frame, _wait_socket_open_quiescent,
@@ -283,7 +284,7 @@ def _run_docker_ui_assertions(url: str) -> None:
 
 
 @pytest.fixture()
-def direct_server_with_data(tmp_path, ui_candidate_checkout):
+def direct_server_with_data(tmp_path, ui_candidate_checkout, request):
     # The session's copy (tests/conftest.py) in this case's custody; its sentinels prove each boot's origin.
     with case_checkout(pathlib.Path(REPO_ROOT), ui_candidate_checkout) as candidate, MockLLMServer() as llm:
         checkout = candidate.path
@@ -303,6 +304,8 @@ def direct_server_with_data(tmp_path, ui_candidate_checkout):
             OUROBOROS_STARTER_SKILLS='["builtin/telegram"]', OUROBOROS_STARTER_SKILLS_TURN_ON=False,
         )
         (data_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        if seed_before_boot := getattr(request, "param", None):
+            seed_before_boot(data_dir)  # e.g. a witnessed old install, before the first registry writer
         env = isolated_environment(tmp_path, checkout, process_temp=owned_process_temp())
         env.update({
             "OUROBOROS_SERVER_HOST": "127.0.0.1",
@@ -381,6 +384,18 @@ def direct_server_with_data(tmp_path, ui_candidate_checkout):
             }
         finally:
             stop_server()
+
+
+def settle_first_launch(server) -> None:
+    """Let the fixture's brand-new data folder complete its first launch before any page opens.
+
+    A brand-new data root's first server generation serves an isolated, in-memory data-profile scope (#4149); the
+    state it initializes and witnesses is proven from the next generation on, and a page open across that first
+    restart reloads once with the profile-change reason. A case about what a page keeps across a restart starts from
+    the ordinary second launch instead: one restart here, before the page opens, so the restart the case exercises
+    keeps the scope.
+    """
+    server["restart_server"]()
 
 
 @pytest.fixture()
@@ -1219,6 +1234,7 @@ def test_ui_smoke_chat_chronology_reconnect_and_plain_answer_marker(direct_serve
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
 
+    settle_first_launch(direct_server_with_data)  # the restart below is an ordinary one, not a new folder's first
     url = direct_server_with_data["url"]
     data_dir = direct_server_with_data["data_dir"]
     evidence_dir = pathlib.Path(
@@ -2670,8 +2686,8 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 assert abs(deep["mainTop"] - deep["sideTop"]) <= 1, wide_facts
 
                 # The 620-700px column (laptop with the project panel open): the root
-                # card takes up to 620px there.
-                wide.set_viewport_size({"width": 1004, "height": 750})
+                # card takes up to 620px there. The window is that column plus the sidebar with its outside rail.
+                wide.set_viewport_size({"width": 1040, "height": 750})
                 wide.wait_for_timeout(250)
                 owner_facts = wide.evaluate(
                     """() => {
@@ -2763,12 +2779,20 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                     """card => {
                         const slot = """ + _ROW_SLOT + """;
                         const panel = card.closest('.chat-instance-panel');
+                        // The room's column: its feed less the room's inset at each side (DESIGN "A wide room reads in
+                        // one column"; a Project's inset holds its scrollbar lane).
+                        const feed = card.closest('.chat-messages'), feedStyle = getComputedStyle(feed);
                         const summary = card.querySelector(':scope > .chat-live-summary-button .chat-live-summary');
                         const main = summary.querySelector('.chat-live-summary-main').getBoundingClientRect();
                         const side = slot(summary.querySelector('.chat-live-summary-side'));
                         const title = summary.querySelector('[data-live-title]').getBoundingClientRect();
                         return {
                             panelWidth: panel.getBoundingClientRect().width,
+                            columnWidth: feed.clientWidth - parseFloat(feedStyle.paddingInlineStart)
+                                - parseFloat(feedStyle.paddingInlineEnd),
+                            inset: parseFloat(feedStyle.paddingInlineStart),
+                            ordinaryInset: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-4'))
+                                + feed.offsetWidth - feed.clientWidth,
                             cardWidth: card.getBoundingClientRect().width,
                             cardClient: card.clientWidth,
                             cardScroll: card.scrollWidth,
@@ -2782,7 +2806,10 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                     }"""
                 )
                 assert panel_facts["panelWidth"] <= 560, panel_facts
-                assert panel_facts["cardWidth"] >= panel_facts["panelWidth"] * 0.9, panel_facts
+                # A narrow column gives a card its full width (DESIGN "A narrow chat column gives every bubble its
+                # full width"): the column's, never more.
+                assert abs(panel_facts["cardWidth"] - panel_facts["columnWidth"]) <= 1, panel_facts
+                assert abs(panel_facts["inset"] - panel_facts["ordinaryInset"]) <= 0.5, ("a Project's inset", panel_facts)
                 assert panel_facts["cardScroll"] <= panel_facts["cardClient"] + 1, panel_facts
                 assert panel_facts["titleWidth"] >= 180, panel_facts
                 assert abs(panel_facts["mainTop"] - panel_facts["sideTop"]) <= 2, panel_facts
@@ -2849,8 +2876,7 @@ def test_ui_smoke_v639_skip_review_button(direct_server_with_data):
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-                page.click('[data-nav-page="skills"]')
-                page.wait_for_selector("#page-skills", timeout=30_000)
+                open_extensions(page, timeout=30_000)
                 page.wait_for_selector('.skills-card[data-skill="owntool"]', timeout=30_000)
                 listing = {row["name"]: row for row in page.request.get(f"{url}/api/extensions").json()["skills"]}
                 own = page.locator('.skills-card[data-skill="owntool"]').first
@@ -3236,8 +3262,8 @@ def test_ui_smoke_login_recovery_reconcile_detach_and_retry_are_explicit(direct_
                                 await new Promise((r) => setTimeout(r, 20));
                             }
                         };
-                        const p1 = m.startLogin('codex', 'race-a');
-                        const p2 = m.startLogin('codex', 'race-a');
+                        const p1 = m.startLogin('codex', 'race-a', { add: true });
+                        const p2 = m.startLogin('codex', 'race-a', { add: true });
                         await Promise.all([p1, p2]);
                         loginHost()?.querySelector('[data-login-dismiss]')?.click();
                         (await wait('[data-login-reconcile]'))?.click();
@@ -3288,7 +3314,7 @@ def test_ui_smoke_login_recovery_reconcile_detach_and_retry_are_explicit(direct_
                             document.querySelector('[data-family-login="codex"]')
                             || document.getElementById('harness-login-card');
                         const m = await import('/static/modules/harness_accounts.js');
-                        await m.startLogin('codex', 'race-a');
+                        await m.startLogin('codex', 'race-a', { add: true });
                         loginHost()?.querySelector('[data-login-reconcile]')?.click();
                         for (let i = 0; i < 100
                             && !loginHost()?.querySelector('[data-login-retry]'); i++)
@@ -3355,12 +3381,12 @@ def test_ui_smoke_dismiss_overlapping_start_cannot_drop_a_live_job(direct_server
                             || document.getElementById('harness-login-card');
                         if (!loginHost()) return { error: 'NO-HOST' };
                         const m = await import('/static/modules/harness_accounts.js');
-                        await m.startLogin('codex', 'ov-a');
+                        await m.startLogin('codex', 'ov-a', { add: true });
                         loginHost()?.querySelector('[data-login-dismiss]')?.click();
-                        await m.startLogin('codex', 'ov-b');
+                        await m.startLogin('codex', 'ov-b', { add: true });
                         await new Promise((r) => setTimeout(r, 600));
                         const cardAfterQueuedStart = (loginHost()?.innerHTML || '').length > 0;
-                        await m.startLogin('codex', 'ov-c');
+                        await m.startLogin('codex', 'ov-c', { add: true });
                         return {
                             cardAfterQueuedStart,
                             finalHasCard: (loginHost()?.innerHTML || '').length > 0,
@@ -3462,7 +3488,7 @@ def test_ui_smoke_stale_get_cannot_overwrite_login_terminal_faces(
                             document.querySelector('[data-family-login="codex"]')
                             || document.getElementById('harness-login-card');
                         const m = await import('/static/modules/harness_accounts.js');
-                        await m.startLogin('codex', 'stale-' + face);
+                        await m.startLogin('codex', 'stale-' + face, { add: true });
                         await new Promise((r) => setTimeout(r, 3200));
                         loginHost()?.querySelector('[data-login-dismiss]')?.click();
                         await new Promise((r) => setTimeout(r, 100));
@@ -3628,7 +3654,7 @@ def test_ui_smoke_dismiss_overlapping_settle_never_freezes_the_card(direct_serve
                             document.querySelector('[data-family-login="codex"]')
                             || document.getElementById('harness-login-card');
                         const m = await import('/static/modules/harness_accounts.js');
-                        await m.startLogin('codex', 'os-a');
+                        await m.startLogin('codex', 'os-a', { add: true });
                         loginHost()?.querySelector('[data-login-dismiss]')?.click();
                         await new Promise((r) => setTimeout(r, 5200));
                         const host = loginHost();

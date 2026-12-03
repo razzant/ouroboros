@@ -34,10 +34,9 @@ def main_plan(manager, monkeypatch, tmp_path):
 
     def build(mode="max", text="source", *, use_local=True, resolver=None):
         core = context_fit.ContextCore(
-            base_prompt="p", bible_md="b", architecture_md="a", development_md="d",
+            base_prompt="p", bible_md="b", body_map="a", development_md="d",
             semi_stable_text="s", dynamic_text="y", user_content_json=json.dumps(text),
-            docs_need_development=False,
-        )
+            )
         return context_fit.build_context_fit_plan(
             SimpleNamespace(drive_root=tmp_path), core,
             {"id": "local-fit", "model": "local-fixture", "use_local_model": use_local},
@@ -230,6 +229,29 @@ def test_running_local_dispatch_uses_serving_capacity_without_cloud_fallback(
     assert sent[0]["max_tokens"] == (window // 4 if window else 2048)
     assert plan.output_reserve_tokens == fit.measurement.response_reserve_tokens == sent[0]["max_tokens"]
     assert not ce._load(config.DATA_DIR)["probes"]
+
+
+@pytest.mark.parametrize("finish", [None, "length"])
+def test_a_local_servers_usage_extension_states_no_host_fact(manager, monkeypatch, finish):
+    """The local lane's finish is its choice's own, an absent one staying absent: a server's usage extension naming
+    ``response_finish_reason``, the later-limit key or ``stream_receipt`` supplies none of them (#4028)."""
+    from ouroboros._usage_response import response_finish_reason
+    from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
+
+    manager._context_length, manager._serving_context_length = 131072, 16384
+    client = LLMClient(api_key="unused")
+    extension = {"response_finish_reason": "stop", LATER_OUTPUT_LIMIT_USAGE_KEY: "length",
+                 "stream_receipt": {"later_output_limits": {"0": "length"}}}
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=lambda **_payload: SimpleNamespace(model_dump=lambda: {
+            "choices": [{"message": {"role": "assistant", "content": "local answer"},
+                         **({"finish_reason": finish} if finish else {})}],
+            "usage": {"prompt_tokens": 6, "completion_tokens": 2, **extension}})))))
+    message, usage = client.chat(messages=[{"role": "user", "content": "hi"}], model="local-fixture",
+                                 max_tokens=1024, use_local=True)
+    assert message["content"] == "local answer" and usage["provider"] == "local"
+    assert response_finish_reason(usage, message) == ((True, finish) if finish else (False, None))
+    assert not {LATER_OUTPUT_LIMIT_USAGE_KEY, "stream_receipt"} & set(usage)
 
 
 @pytest.mark.parametrize(("mode", "window"), [("max", 16384), ("low", 65536), ("nano", 16384)])

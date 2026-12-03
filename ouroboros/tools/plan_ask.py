@@ -282,8 +282,8 @@ def _task_objective(ctx: Any) -> str:
     return objective
 
 
-def stable_prompt(ctx: Any, *, body: bool, system_root: pathlib.Path, by_retrieval: bool) -> str:
-    from ouroboros.context_layout import design_navigation
+def stable_prompts(*, body: bool, system_root: pathlib.Path) -> tuple[str, str]:
+    """The packet seat's and the retrieving seat's stable prompts from one governance capture."""
     from ouroboros.tools.review_checklist import load_checklist_section
 
     try:
@@ -291,16 +291,9 @@ def stable_prompt(ctx: Any, *, body: bool, system_root: pathlib.Path, by_retriev
     except Exception as exc:
         log.warning("Could not load the Plan Review Checklist section: %s", exc)
         checklist = ""
-    bible = _governance_text(system_root, "BIBLE.md") if body else ""
-    architecture = _governance_text(system_root, "docs/ARCHITECTURE.md") if body else ""
-    design_map = (design_navigation(_governance_text(system_root, "docs/DESIGN.md") or None,
-                                    source=str(pathlib.Path(system_root) / "docs/DESIGN.md")) if body else None)
-    return plan_packet.build_stable_prompt(
-        checklist_section=checklist, body=body,
-        bible_text=bible or None, architecture_text=architecture or None,
-        bible_locator=str(pathlib.Path(system_root) / "BIBLE.md"),
-        architecture_locator=str(pathlib.Path(system_root) / "docs" / "ARCHITECTURE.md"),
-        governance_by_retrieval=by_retrieval, design_nav_map=design_map)
+    pack = plan_packet.body_governance(system_root, _governance_text) if body else {}
+    return tuple(plan_packet.build_stable_prompt(checklist_section=checklist, body=body, governance_by_retrieval=by_retrieval,
+                                                 **pack) for by_retrieval in (False, True))
 
 
 def _prior_transcript(state_root: pathlib.Path, task_id: str, participant_row: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
@@ -413,8 +406,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     manifest = attach_own_dialogue(ctx, state_root, manifest, f"plan-ask-{task_id}-{ask_id}", persist=True)
     dialogue_section, snapshot_section = render_dialogue(manifest)  # rows before the plan, capture facts after
     try:
-        system_prompt = stable_prompt(ctx, body=body, system_root=system_root, by_retrieval=False)
-        session_prompt = stable_prompt(ctx, body=body, system_root=system_root, by_retrieval=True)
+        system_prompt, session_prompt = stable_prompts(body=body, system_root=system_root)
     except plan_packet.PlanPacketError as exc:
         raise PlanAskRefused("TOOL_ERROR", f"ERROR: PLAN_ASK_PACK_INCOMPLETE: {exc}. Nothing was written.") from exc
     contents, session_tasks, slot_messages, session_threads, continued = {}, {}, {}, {}, {}
@@ -476,12 +468,11 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
     admission = plan_wave_budget_gate(ctx, callable_slots, merged["slot_prompt_chars"], len(system_prompt))
     if admission is not None:
         fence, remedy = review_wave_binding_fence(admission)
-        estimate = admission.get("estimated_wave_usd")
-        raise PlanAskRefused("CAPABILITY_UNAVAILABLE",
-                             f"ERROR: PLAN_ASK_SKIPPED_BUDGET: the ask was declined before dispatch — known spend has reached "
-                             f"the {fence} (remaining ${admission.get('remaining_usd')}"
-                             + (f"; estimated API cost ~${estimate}" if estimate is not None else "")
-                             + f"). To continue, {remedy}. Nothing was written.")
+        auth = admission.get("reason") == "billing_authority_unavailable"
+        est = f"; estimated API cost ~${admission['estimated_wave_usd']}" if admission.get("estimated_wave_usd") is not None else ""
+        detail = fence if auth else f"known spend has reached the {fence} (remaining ${admission.get('remaining_usd')}{est})"
+        raise PlanAskRefused("CAPABILITY_UNAVAILABLE", f"ERROR: {'PLAN_ASK_BILLING_AUTHORITY_UNAVAILABLE' if auth else 'PLAN_ASK_SKIPPED_BUDGET'}: "
+                             f"the ask was declined before dispatch — {detail}. To continue, {remedy}. Nothing was written.")
     return PreparedAsk(
         ask_id=ask_id, retry_key=retry_key, participants=participants, callable=callable_slots, not_sendable=not_sendable,
         system_prompt=system_prompt, session_prompt=session_prompt, contents=contents, session_tasks=session_tasks,
@@ -532,6 +523,7 @@ def reply_facts_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
         **{k: v for k, v in plan_row_typed_facts(dict(row)).items() if k in _PARTICIPANT_FACT_KEYS},
         **{k: row[k] for k in _PARTICIPANT_RECEIPT_KEYS if row.get(k)},
         **({"review_controller": dict(row["review_controller"])} if isinstance(row.get("review_controller"), dict) and row["review_controller"] else {}),
+        "earlier_report": row.get("earlier_report") or "", "earlier_report_gap": row.get("earlier_report_gap") or "",
     }
     state = str(row.get("operation_state") or "settled")
     facts["unresolved"] = False  # a settled row resolves an earlier unknown outcome; the pending branch below may re-raise it
@@ -545,7 +537,10 @@ def reply_facts_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
     elif row.get("error"):
         facts.update(status="failed")
     else:
-        reply, parse_error = plan_record.parse_reply(str(row.get("text") or ""))
+        from ouroboros.review_verdict_extraction import session_parsing_text
+
+        reply, parse_error = plan_record.parse_reply(session_parsing_text(
+            str(row.get("text") or ""), row.get("ask_answer_framed") is True))
         if reply is None:
             facts.update(status="unparseable", parse_error=parse_error)
         else:
@@ -697,7 +692,7 @@ def _announce_reply(ctx: Any, participant: Mapping[str, Any], facts: Mapping[str
         _progress(ctx, f"📐 Plan: {who} answered — {n_obj} objection{'' if n_obj == 1 else 's'}"
                        + (f", {n_with} withdrawn" if n_with else "")
                        + (f", {n_bad} malformed item{'' if n_bad == 1 else 's'} ignored" if n_bad else "") + ".")
-    elif status == "unparseable":
+    elif status == "unparseable":  # the earlier report's reader is the plan record's (plan_task), not this line
         _progress(ctx, f"📐 Plan: {who} answered, but the reply could not be read as the reply object; nothing changed.")
     elif status == "failed":  # typed facts, never the raw provider error with its retry coach
         _progress(ctx, f"📐 Plan: {who} didn't answer: {plan_packet.failure_tag({**participant, **facts})}.")
@@ -749,6 +744,8 @@ def _keep_late_reply_in_view(state_root: pathlib.Path, task_id: str, ask: Mappin
              "recorded after its task ended: advice for whoever continues this work, not a verdict; it holds nothing."]
     if facts.get("status") != "answered":
         lines.append("Its reply could not be read as the reply object; the full text is in its retained source.")
+    if earlier := plan_record.earlier_report_hint(facts).strip():
+        lines.append(earlier)
     lines += [f"Prose: {' '.join(str(reply['prose']).split())}"] if str(reply.get("prose") or "").strip() else []
     lines += [f"- objection {o.get('id')}: {' '.join(str(o.get('text') or '').split())}" for o in reply.get("objections") or []]
     late_review_marks.publish_late_review(state_root, {

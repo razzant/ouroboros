@@ -43,9 +43,24 @@ class HostSection(str):
         return relocated_text(self, row["reader"], start_room=row.get("start_room", False))
 
 
+@dataclass(frozen=True, eq=False, repr=False, kw_only=True)
+class _ReportSection(HostSection):
+    """A report label on otherwise anonymous text; excluded from the captured core identity."""
+
+    report_family: str
+
+    def __new__(cls, section_id, full_text, operative_view=None, reader="", *, report_family=""):
+        return super().__new__(cls, section_id, full_text, operative_view, reader)
+
+
+def report_text(text: str, family: str) -> HostSection:
+    return _ReportSection("", text, report_family=family)
+
+
 def capture_sections(parts: Iterable[str], *, prefix: str) -> tuple[HostSection, ...]:
     """Keep structural section boundaries without guessing an unknown producer's meaning."""
-    return tuple(part if isinstance(part, HostSection) else HostSection(f"{prefix}_{i}", part)
+    return tuple(replace(part, section_id=f"{prefix}_{i}") if isinstance(part, _ReportSection) and not part.section_id
+                 else part if isinstance(part, HostSection) else HostSection(f"{prefix}_{i}", part)
                  for i, part in enumerate(parts))
 
 
@@ -59,11 +74,18 @@ def labelled_section(section: str, label: Callable[[str], str]) -> str:
 
 def relocated_text(section: HostSection, reader: str, *, start_room: Union[bool, str] = False) -> str:
     """``start_room``: the step paid this start's allowance while the physical window held the whole request;
-    a mode name says the owner's budget for that mode framed it, ``True`` the start's own room."""
+    a mode name says the owner's budget for that mode framed it, ``True`` the start's own room. An empty ``reader``:
+    this actor can open no pointer (``memory_floor.OPTIONAL_STEPS`` alone step so), and the section keeps only its
+    heading and that it is unavailable to this actor: no path or reading instruction it could not follow. A reader
+    that is the section's own (``section.reader``: no capture was retained for this actor) is named as the book's
+    entry, beside the addresses above that hold each part's opening."""
     soft = f"the owner's {start_room.capitalize()} mode budget" if isinstance(start_room, str) else "this start's room"
     bound = f"{soft}, not for the physical window" if start_room else "the physical window"
-    return (section.operative_view + "\n\n"
-            + f"[Host section details omitted for {bound}; retained full text: {reader}.]")
+    if not reader:
+        heading = next((line for line in section.full_text.splitlines() if line.startswith("## ")), section.section_id)
+        return f"{heading}\n\n[Omitted for {bound}; unavailable to this actor.]"
+    held = "each part's opening is at its address above; the book's entry" if reader == section.reader else "retained full text"
+    return section.operative_view + "\n\n" + f"[Host section details omitted for {bound}; {held}: {reader}.]"
 
 
 def retain_section(section: HostSection, *, root: str, task_id: str) -> dict:
@@ -136,20 +158,17 @@ def section_inventory(plan, mode, facts):
 
 
 def _governance_blocks(env: Any, core: Any, *, mode: str, reference_docs: Callable) -> Tuple[Any, ...]:
-    # D-ARCH (owner, 2026-08-08): the reference-doc form follows the RENDERED
-    # mode directly — ARCHITECTURE is full in max for every task class and the
-    # nav map in low; DEVELOPMENT inclusion is the caller's mode-independent
-    # decision carried on the core (the former per-task force_low_docs lever is
-    # gone: workspace binding no longer shapes the docs).
-    static_parts = [core.base_prompt, "## BIBLE.md\n\n" + core.bible_md]
+    # One resident Body Map in every mode and focus (owner, 25.11.2026); no mode or binding preloads a manual
+    # behind it. ``mode`` only says whether the Map may step down to its parts here: never in the owner's Max, in a
+    # lowered frame for the physical window alone. The whole handbook rides only as a task's own requirement.
+    del env  # the capture holds every source this block renders
+    static_parts = [report_text(core.base_prompt, "system"), report_text("## BIBLE.md\n\n" + core.bible_md, "bible")]
     sections, development = reference_docs(
-        env,
-        context_mode="low" if core.compact_reference_docs else mode,
-        include_development=core.docs_need_development or core.development_required,
+        context_mode=mode,
+        body_map=core.body_map,
+        body_map_parts=core.body_map_parts,
         required_book=core.development_required,
-        architecture_text=core.architecture_md,
         development_text=core.development_md,
-        books=core.reference_books,
     )
     static_parts.extend(sections)
     static_parts.extend(core.reference_book_errors)
@@ -162,23 +181,59 @@ def render_governance(governance: Tuple[Any, ...], addressed: Optional[Mapping[s
                  for part in governance)
 
 
+def with_program_history(rows, data):
+    """Bind the projected data after the assignment, never as the first (owner) input or a system block."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, PROGRAM_HISTORY_KIND, bound_host_row
+
+    tail = [row for row in rows if row.get(HOST_CONTEXT_KIND_KEY) != PROGRAM_HISTORY_KIND]
+    if data:
+        after = next((i + 1 for i, row in enumerate(tail) if row.get("role") == "user"), len(tail))
+        tail.insert(after, bound_host_row(PROGRAM_HISTORY_KIND, data))
+    return tail
+
+
 def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room: str = "", mode: str = "",
-                   addressed: Optional[Mapping[str, str]] = None, story_whole: bool = True) -> List[Dict[str, Any]]:
-    # All stable items precede C; D is its own block only for the full handbook: Max without it carries the
-    # handbook's chapter map at the head of B, spending no breakpoint; a compact mode's D is a direct requirement
-    # (A' keeps its map). The mode picks the connections map's form in B. Never create an empty cache boundary.
+                   addressed: Optional[Mapping[str, str]] = None, story_whole: bool = True,
+                   trace: Any = None) -> List[Dict[str, Any]]:
+    # All stable items precede C; D exists only for a task's directly required handbook, in any mode, so every
+    # other task spends no breakpoint on it. The mode picks the connections map's form in B. Never create an empty
+    # cache boundary.
     # B declares what of it other works share (``SHARED_HEAD_KEY``): its head, and its story when that is whole.
     addressed = addressed or {}
     common, *handbook = render_governance(governance, addressed)
     semi = render_sections(core.semi_stable_sections, core.semi_stable_text, addressed)
     dynamic = render_sections(core.dynamic_sections, core.dynamic_text, addressed)
-    own_block = core.docs_need_development or core.development_required
-    shared = "\n\n".join(part for part in (*(() if own_block else handbook), semi, core.connections[mode == "nano"]) if part)
-    stable = (common, *(handbook if own_block else ()), "\n\n".join(part for part in (shared, story) if part))
+    connections = core.connections[mode == "nano"]
+    shared = "\n\n".join(part for part in (semi, connections) if part)
+    stable = (common, *handbook, "\n\n".join(part for part in (shared, story) if part))
     head = render_sections(core.dynamic_head_sections, core.dynamic_head_text, addressed)
     blocks = [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}} for text in stable if text.strip()]
     if shared.strip() and story.strip():
         from ouroboros.llm_messages import SHARED_HEAD_KEY  # here, as its sibling key is: no transport at import time
 
         blocks[-1][SHARED_HEAD_KEY] = {"chars": len(shared) + 2, "story_whole": bool(story_whole)}
-    return blocks + [{"type": "text", "text": "\n\n".join(part for part in (head, room, dynamic) if part)}]
+    changing = "\n\n".join(part for part in (head, room, dynamic) if part)
+    if trace is not None:
+        trace((common, handbook, (semi, connections), story, head, room, dynamic, stable, changing))
+    return blocks + [{"type": "text", "text": changing}]
+
+
+def capture_system_projection(core, governance, story, room, mode, addressed, receipts, whole, *, shown, facts):
+    """Render normally and keep its pieces for the selected projection, without opening sources again."""
+    from ouroboros.context_assembly_trace import observe_system_layout
+
+    live = []
+    system = _system_blocks(core, governance, story, room, mode, addressed, whole, trace=live.append)
+    report = observe_system_layout(core, governance, addressed, receipts, live, system, story_whole=whole, shown=shown)
+    return system, {**facts, '_assembly_layout': report}
+
+
+def projection_fields(system, facts):
+    """Keep the private observer off the projection; witness each rendered view, small and bound to its blocks.
+
+    A later rebind may select a mode without rendering it again (a cold restore keeping Low): its witness is the
+    one taken when that view's bytes were rendered, never a reread of the sources or a held renderer string."""
+    memory_facts = dict(facts)
+    report = memory_facts.pop('_assembly_layout', None)
+    witnesses = report(system, memory_facts.get('first_contact_preference')) if report is not None else ()
+    return {'memory_facts': memory_facts, 'assembly_witnesses': witnesses or ()}

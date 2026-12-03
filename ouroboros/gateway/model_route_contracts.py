@@ -1,6 +1,6 @@
 """Model-route Settings previews and the maximum-response acknowledgement: their own module beside ``contracts.py``.
 
-Descriptive TypedDicts, the twin of ``web/modules/model_route_types.js``. The producers are
+Descriptive TypedDicts. The producers are
 ``ouroboros/search_routes.py`` (the built-in ``web_search`` Source/Model) and
 ``ouroboros/response_limits.py`` (an exact route's maximum response), served by ``GET /api/settings``
 with ``websearch_preview=1`` / ``response_limit_preview=1`` and ``POST /api/owner/capability-ack``."""
@@ -14,9 +14,9 @@ try:  # Python 3.11+
 except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import Literal, NotRequired, TypedDict  # type: ignore[assignment]
 
-__all__ = ["WebSearchLeg", "WebSearchRoute", "ResponseLimit", "ResponseLimitRoute",
+__all__ = ["WebSearchLeg", "WebSearchRoute", "ResponseLimit", "ResponseCeiling", "ResponseLimitRoute",
            "ResponseLimitPreview", "ResponseLimitAckResponse", "CapabilityAckRequest",
-           "ContextWindowAck", "ContextWindowAckResponse"]
+           "ContextWindowAck", "ContextWindowClear", "ContextWindowAckResponse"]
 
 
 class WebSearchLeg(TypedDict):
@@ -57,6 +57,15 @@ class ResponseLimit(TypedDict):
     route_fp: str
 
 
+class ResponseCeiling(TypedDict):
+    """``response_limits.saved_response_ceiling``: the number the owner saved for this route, apart from the
+    effective ``ResponseLimit`` (a smaller fresh metadata maximum governs under a legacy shared ceiling)."""
+
+    max_output_tokens: int  # 0 = none saved, or an explicit Auto when source is owner_ack
+    source: str  # owner_ack, legacy_owner_ceiling (an older shared number to confirm or clear), or none
+    route_fp: str
+
+
 class ResponseLimitRoute(TypedDict):
     """The endpoint and account the previewed model's send reaches."""
 
@@ -71,14 +80,15 @@ class ResponseLimitPreview(TypedDict):
     """``GET /api/settings?response_limit_preview=1``: stores nothing."""
 
     route: ResponseLimitRoute
-    response_limit: ResponseLimit
+    response_limit: ResponseLimit  # the effective maximum a send uses
+    response_ceiling: ResponseCeiling  # what Settings shows in the field and Apply confirms or clears
     window: Dict[str, Any]  # context_view_facts.window_projection
     window_route: Dict[str, Any]  # the window acknowledgement's independent fingerprint
-    window_ack: bool
+    window_ack: bool  # Whether a confirmation can be cleared.
 
 
 class ResponseLimitAckResponse(TypedDict):
-    """``POST /api/owner/capability-ack`` with ``max_output_tokens`` (0 removes the owner's maximum)."""
+    """``POST /api/owner/capability-ack`` with ``max_output_tokens`` (0 = Auto, explicit on OpenRouter)."""
 
     ok: Literal[True]
     ack: ResponseLimit
@@ -86,9 +96,10 @@ class ResponseLimitAckResponse(TypedDict):
 
 class CapabilityAckRequest(TypedDict):
     """``POST /api/owner/capability-ack``: the owner vouches for one exact route. With
-    ``max_output_tokens`` present it records that route's maximum response (0 removes it);
-    otherwise ``window_tokens`` records its context window (0 removes it). ``route_fp``,
-    when sent, must equal the fingerprint the preview showed, or the request is refused (400).
+    ``max_output_tokens`` present it records that route's maximum response (0 = Auto, explicit on OpenRouter);
+    otherwise ``window_tokens`` records its context window (0 removes its matching acknowledgement).
+    With no OpenRouter ``base_url``, ``route_fp`` must match the connection's current endpoint
+    when supplied, or the request is refused (400; refresh the preview). An explicit URL names that endpoint directly.
     It writes acknowledgement evidence, never settings; repeating it overwrites the same record."""
 
     provider: str
@@ -114,8 +125,16 @@ class ContextWindowAck(TypedDict):
     binding_evidence: NotRequired[Dict[str, Any]]  # a subscription route's current account binding
 
 
+class ContextWindowClear(TypedDict):
+    """The receipt for a zero-window request, with no assertion fields."""
+
+    route_fp: str
+    window_tokens: Literal[0]
+    removed: bool
+
+
 class ContextWindowAckResponse(TypedDict):
     """``POST /api/owner/capability-ack`` with ``window_tokens``."""
 
     ok: Literal[True]
-    ack: ContextWindowAck
+    ack: ContextWindowAck | ContextWindowClear

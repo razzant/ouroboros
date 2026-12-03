@@ -205,7 +205,9 @@ def collect_range_material(
     if rc != 0:
         raise MaterialUnavailable(f"git rev-list --first-parent {spec} failed (rc={rc}): {str(err)[:200]}")
     by_sha = {c["sha"]: c for c in commits}
-    material["first_parent_commits"] = [by_sha[sha] for sha in out.split() if sha in by_sha]
+    first_parents = out.split()
+    material["first_parent_commits"] = [by_sha[sha] for sha in first_parents if sha in by_sha]
+    material["first_parent_complete"] = len(material["first_parent_commits"]) == len(first_parents)
     material["local_commits"], material["omitted_local_chunks"] = _commit_subjects(
         capture, f"{target_sha}..{base_sha}")
     bodies: Dict[str, str] = {}
@@ -410,7 +412,8 @@ def record_path(drive_root: Optional[pathlib.Path] = None) -> pathlib.Path:
 
 
 def read_record(drive_root: Optional[pathlib.Path] = None, *, strict: bool = False) -> Optional[Dict[str, Any]]:
-    """Writers require a readable record or an observed absence, including on the locked reread."""
+    """Writers require a readable record or an observed absence, including on the locked reread.
+    Saved post-merge coverage without a measured base is dropped on reading (``discard_legacy_coverage``)."""
     try:
         record = json.loads(record_path(drive_root).read_text(encoding="utf-8"))
         key = record.get("key") if isinstance(record, dict) else None
@@ -421,6 +424,9 @@ def read_record(drive_root: Optional[pathlib.Path] = None, *, strict: bool = Fal
         request = record.get("request")
         if request is not None and (not _request_task_id(record) or not _range_key(request.get("key"))):
             raise ValueError("invalid description request")
+        from ouroboros.update_qualification import discard_legacy_coverage
+
+        discard_legacy_coverage(record)  # query_data's kind=update_letter reads it the same way
         return record
     except FileNotFoundError:
         return None
@@ -796,7 +802,7 @@ def _admit_request(key: Dict[str, str], mode: str, admit: Callable[[str, str, Di
                    drive_root: Optional[pathlib.Path]) -> Dict[str, Any]:
     """Read task status outside the record lock. Decide against the text and revision inside it,
     then admit with that same record as the author's input."""
-    import uuid
+    from ouroboros.task_results import new_task_id
 
     with _REQUEST_FLIGHT:
         before = read_record(drive_root, strict=True) or {}
@@ -821,7 +827,7 @@ def _admit_request(key: Dict[str, str], mode: str, admit: Callable[[str, str, Di
             if prior and prior["status"] in _LIVE_TASK_STATUSES:
                 return {"outcome": "writing" if mode == "latest" else "in_flight",
                         "task_id": prior["current_task_id"], "status": prior["status"], "key": prior["key"]}
-            task_id = uuid.uuid4().hex[:8]
+            task_id = new_task_id()
             request = {"task_id": task_id, "mode": "write" if mode == "latest" else mode, "key": key,
                        "requested_at": utc_now_iso(), "revision_at_request": _revision(record)}
             atomic_write_json(record_path(drive_root), {**record, "request": request})

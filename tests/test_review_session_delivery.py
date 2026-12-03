@@ -326,7 +326,7 @@ def test_started_invocation_recovery_reuses_exact_durable_custody(
     assert health_calls == []
     assert gateway.run_gets == ["run-started"]
     assert gateway.project_lookups == [] and gateway.registrations == []
-    assert gateway.removals == ["proj-owned"]
+    assert gateway.removals == []  # this historical START has no bound registration receipt
     assert facts["run_id"] == "run-started"
     assert facts["route_id"] == "stored-review"
     assert facts["model"] == "stored-model"
@@ -600,6 +600,9 @@ def test_only_a_start_that_never_entered_its_post_retires_the_registration_it_or
     from ouroboros.owner_pause import OwnerPauseRefused
     from ouroboros.review_execution import ReviewRouteUnavailable
 
+    from tests._bound_registration import enable_start_registry
+
+    enable_start_registry(monkeypatch, fake_route)
     # This start registers the project itself (nothing pre-existing to reuse).
     fake_route.project_unregistered = True
     if stage == "launch_fence":
@@ -1114,7 +1117,7 @@ def _sha(text):
 
 
 def _answered_wave(root, repo, *, text=_WORDS, checkpoint="verified", reviewed=_SUBJECT, outcome="custody_lost",
-                   primary=None):
+                   primary=None, earlier="", final_error=None, earlier_error=None):
     """One session seat whose host collection died while its delegated run succeeded: the run's custody started and
     terminal, the answer kept by the live executor's own reader (``checkpoint`` "verified"), or bound to no identity
     ("unbound"), or to another one ("foreign"), or kept by an older producer only as its bound failed-extraction
@@ -1126,7 +1129,8 @@ def _answered_wave(root, repo, *, text=_WORDS, checkpoint="verified", reviewed=_
     from ouroboros import review_ledger as ledger
     from ouroboros.observability import persist_call
     from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
-    from ouroboros.review_execution import ReviewRouteKind, _full_session_text
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_session_custody import full_session_text
     from ouroboros.review_records import ReviewActorRecord, ReviewRequest, ReviewSlot
     from ouroboros.review_state import CommitAttemptRecord, load_state, make_repo_key, update_state
 
@@ -1150,7 +1154,19 @@ def _answered_wave(root, repo, *, text=_WORDS, checkpoint="verified", reviewed=_
     detail = {"summary": {"state": "succeeded", "id": run_id}, "primaryOutput": primary}
     bound = {**binding, "pending_invocation_id": token}
     if checkpoint == "verified":
-        assert _full_session_text(None, run_id, detail, checkpoint=(root, entry, binding)) == text
+        assert full_session_text(None, run_id, detail, checkpoint=(root, entry, binding)) == text
+    elif checkpoint == "paired":  # the live reader's checkpoint of a run whose earlier answer the engine also gave
+        from ouroboros.review_session_custody import full_session_answer
+        from tests._terminal_answer_pair import PairEngine, meta, opted
+
+        detail.update(lastSeq=9, attemptExecution=[{"attemptId": "a01"}])
+        engine = PairEngine(opted(detail, meta("final/earlier-assistant-output.md", earlier)), read_error=earlier_error)
+        if final_error is not None:
+            engine.get_run_artifact = lambda *_args: (_ for _ in ()).throw(final_error)
+        try:
+            full_session_answer(engine, run_id, detail, checkpoint=(root, entry, binding))
+        except RuntimeError:
+            pass  # a read that may still heal: the live reader deferred, keeping what it read whole
     elif checkpoint == "none":
         actor = ReviewActorRecord("a", "opus", "error", error="Light extraction outcome unknown", operation_id=op,
                                   operation_state="custody_lost", failure_code="provider_outcome_unknown",
@@ -1253,6 +1269,8 @@ def test_an_older_producers_run_is_read_from_its_bound_receipt_and_terminal_outp
     _no_send(monkeypatch)
     seat = _read(ctx, record, attempt)["rows"][0]
     assert seat["original_run_answer"]["text"] == _WORDS and seat["failure_code"] == "provider_outcome_unknown"
+    # Nothing read an earlier answer here (no checkpoint, no engine asked): it is unknown, never absent.
+    assert seat["original_run_answer"]["earlier_assistant_output"] == {"unknown": "not_read"}
     assert ledger.load_record(root, record["record_id"])["revision"] == record["revision"] + 1
 
 
@@ -1354,3 +1372,238 @@ def test_a_preview_whose_whole_text_the_engine_cannot_verify_stays_a_named_gap(t
     assert ledger.load_record(root, record["record_id"])["verdict"] == record["verdict"]
     if engine is not None:
         assert [call[0] for call in engine.calls] == ["get_run_artifact", "close"]
+
+
+@pytest.mark.parametrize("plan", [False, True])
+def test_paired_terminal_reply_in_real_review_executor_and_saved_response(tmp_path, fake_route, monkeypatch, plan):
+    from ouroboros.observability import read_call_payload
+    from tests._terminal_answer_pair import A, ANNOUNCED, B, LATCH, Light, meta
+
+    official = '{"prose":"Use the simple design.","objections":[],"withdrawn":[]}' if plan else B
+    original = _terminal_detail(official)
+    original["lastSeq"] = 42
+    fake_route.detail = original
+    early = meta("final/earlier-assistant-output.md", A)
+
+    def opted(_self, run_id, *, timeout_sec=None):
+        return {**original, "summary": {**original["summary"], "id": run_id},
+                "primaryOutput": {**original["primaryOutput"], "earlierAssistantOutput": early}}
+
+    # A physical terminal carries its own ID; the fixture otherwise omits it.
+    prior_get = FakeGateway.get_run
+
+    def named_detail(self, run_id, **kwargs):
+        returned = prior_get(self, run_id, **kwargs)
+        if "primaryOutput" in returned:
+            original["summary"]["id"] = run_id
+            return {**returned, "summary": {**returned["summary"], "id": run_id}}
+        return returned
+
+    bounds = []
+    monkeypatch.setattr(FakeGateway, "get_run", named_detail)
+    monkeypatch.setattr(FakeGateway, "operations", lambda _self, *, timeout_sec=None: (bounds.append(timeout_sec), ANNOUNCED)[1],
+                        raising=False)
+    monkeypatch.setattr(FakeGateway, "get_run_with_earlier_output", opted, raising=False)
+    llm = Light(json.dumps([LATCH]))
+    # The shared fixture supplies run detail, not the separate plan-thread API.
+    request = _agent_request(surface="result_review", policy={"output_shape": "plan_reply"} if plan else {})
+    result = run_review_request(request, slots=[_agent_slot()], drive_root=tmp_path, llm=llm)
+    [actor] = result.actors
+    from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC, SHORT_POLL_TIMEOUT_SEC
+
+    assert bounds and all(SHORT_POLL_TIMEOUT_SEC <= bound <= _READ_TIMEOUT_SEC for bound in bounds)  # the seat's own bound
+    assert len(llm.calls) == (0 if plan else 1)
+    assert actor["usage"]["verdict_method"] == ("plan_reply" if plan else "light_model_extraction")
+    provenance = actor["usage"]["verdict_provenance"]  # the record names both texts the verdict was read from
+    assert provenance["earlier_transcript_chars"] == len(A) and provenance["raw_transcript_chars"] == len(official)
+    if not plan:
+        assert [d["reason"] for d in actor["usage"]["capability_delta"]
+                if d["reason"].endswith("instead_of_schema")] == ["paired_extraction_instead_of_schema"]
+    response = actor["response_ref"]
+    _, payload, _ = read_call_payload(tmp_path, task_id=request.task_id or "review", call_id=response["call_id"])
+    assert payload["message"]["session_transcript"] == official
+    assert payload["message"]["earlier_assistant_output"] == {"text": A}  # no identity beside a maskable copy
+    if plan:
+        assert payload["message"]["content"] == official
+    else:
+        assert json.loads(payload["message"]["content"]) == [LATCH]
+
+
+def test_a_masked_earlier_answer_is_kept_and_read_back_as_the_copy_it_is(tmp_path, monkeypatch):
+    """Both texts of the pair keep the same words contract: the copy's own identity beside the delivery's check, the
+    masks named, and the retained source read back whole; a source that could not be kept is never named kept."""
+    from ouroboros import review_ledger as ledger
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    record, attempt, ctx = _answered_wave(root, repo, checkpoint="paired", outcome="unknown", earlier=_MASKABLE)
+    _no_send(monkeypatch)
+    retain = ledger.retain_text_source
+
+    def refuse_earlier(*args, **kwargs):
+        if kwargs.get("role") == "redacted_earlier_assistant_output":
+            return {**retain(*args, **{**kwargs, "text": ""}), "status": "unavailable", "error": "OSError: full disk"}
+        return retain(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "retain_text_source", refuse_earlier)
+    seat = _read(ctx, record, attempt)["rows"][0]
+    assert "original_run_answer" not in seat  # the earlier copy failed: nothing new is claimed, a later read retries
+    assert ledger.load_record(root, record["record_id"])["revision"] == record["revision"]
+    monkeypatch.setattr(ledger, "retain_text_source", retain)
+    seat = _read(ctx, record, attempt)["rows"][0]
+    found, shown = seat["original_run_answer"], _MASKABLE.replace("compute_digest(payload)", "***REDACTED***")
+    earlier = found["earlier_assistant_output"]
+    assert found["text"] == _WORDS and earlier["text"] == shown
+    assert {key: earlier[key] for key in ("provenance", "masked", "checked_by", "words_identity")} == {
+        "provenance": "redacted_copy", "masked": ["secret_literal_assignment"], "checked_by": "untruncated",
+        "words_identity": "unknown"}
+    assert (earlier["copy_sha256"], earlier["copy_chars"]) == (_sha(shown), len(shown))
+    assert "sha256" not in earlier and "chars" not in earlier
+    [source] = [ref for ref in seat["source_refs"] if ref["role"] == "redacted_earlier_assistant_output"]
+    assert source["ref"]["sha256"] == earlier["copy_sha256"] and ledger.read_source(root, _TASK, source).decode() == shown
+    assert _read(ctx, record, attempt)["rows"][0] == seat  # read again: nothing changes, nothing is retained twice
+
+
+def test_a_final_never_readable_whole_still_leaves_its_earlier_answer_to_the_record(tmp_path, monkeypatch):
+    """A final the engine will never serve whole (over its 4 MiB artifact limit) abstains, and the earlier answer the
+    live reader verified stays the record's evidence beside the final's named gap."""
+    from ouroboros import review_ledger as ledger
+    from tests._terminal_answer_pair import permanent
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    record, attempt, ctx = _answered_wave(
+        root, repo, checkpoint="paired", outcome="unknown", earlier="The latch is missing.",
+        primary={"text": "x" * 1000, "truncated": True, "path": "final/answer.md", "bytes": 5_000_000},
+        final_error=permanent("a final over the artifact limit"))
+    _no_send(monkeypatch)
+    seat = _read(ctx, record, attempt)["rows"][0]
+    found = seat["original_run_answer"]
+    assert found["provenance"] == "unavailable" and "text" not in found
+    assert found["earlier_assistant_output"]["text"] == "The latch is missing."
+    assert found["earlier_assistant_output"]["official_final_unavailable"].startswith("http_404")
+    assert not [ref for ref in seat["source_refs"] if ref["role"] == "redacted_run_answer"]
+    assert [ref["role"] for ref in seat["source_refs"] if ref["role"].startswith("redacted_")] == [
+        "redacted_earlier_assistant_output"]
+    assert ledger.load_record(root, record["record_id"])["verdict"] == record["verdict"]
+
+
+def test_a_live_pair_with_a_gap_defers_but_retains_its_final_and_gap(tmp_path, fake_route, monkeypatch):
+    """No Light send is spent on half a pair, and the original invocation is still owed a read."""
+    from ouroboros.observability import read_call_payload
+    from tests._terminal_answer_pair import B, Light, transient
+
+    original = _terminal_detail(B)
+    original["lastSeq"] = 42
+    fake_route.detail = original
+    prior_get = FakeGateway.get_run
+
+    def named_detail(self, run_id, **kwargs):
+        returned = prior_get(self, run_id, **kwargs)
+        if "primaryOutput" in returned:
+            original["summary"]["id"] = run_id
+            return {**returned, "summary": {**returned["summary"], "id": run_id}}
+        return returned
+
+    def catalog(_self, *, timeout_sec=None):
+        raise transient("the catalog")
+
+    monkeypatch.setattr(FakeGateway, "get_run", named_detail)
+    monkeypatch.setattr(FakeGateway, "operations", catalog, raising=False)
+    monkeypatch.setattr(FakeGateway, "get_run_with_earlier_output", lambda *_a, **_k: pytest.fail("no opt-in read"),
+                        raising=False)
+    llm = Light("[]")
+    request = _agent_request(surface="result_review")
+    result = run_review_request(request, slots=[_agent_slot()], drive_root=tmp_path, llm=llm)
+    [actor] = result.actors
+    assert not llm.calls and actor["status"] == "empty" and not actor.get("quorum_contribution")
+    assert actor["usage"]["verdict_method"] == "paired_verdict_unavailable"
+    assert actor["operation_state"] == "in_flight" and actor["usage"]["earlier_answer_read_pending"]
+    payload = read_call_payload(tmp_path, task_id=request.task_id or "review", call_id=actor["response_ref"]["call_id"])[1]
+    assert payload["message"]["session_transcript"] == B
+    assert payload["message"]["earlier_assistant_output"] == {"unknown": "catalog_unreadable", "retry": "transient"}
+
+
+def test_a_live_whole_final_settles_while_its_earlier_answer_cannot_be_read_now(tmp_path, fake_route, monkeypatch):
+    """A final complete for the seat's question (the schema's object, unattested) is the verdict at once; the earlier
+    answer's read that failed for now stays a named gap beside it, and no Light send is spent."""
+    from ouroboros.observability import read_call_payload
+    from tests._terminal_answer_pair import ANNOUNCED, Light, transient
+
+    final = '{"findings": []}'
+    original = _terminal_detail(final)
+    original["lastSeq"] = 42
+    fake_route.detail = original
+    prior_get = FakeGateway.get_run
+
+    def named_detail(self, run_id, **kwargs):
+        returned = prior_get(self, run_id, **kwargs)
+        if "primaryOutput" in returned:
+            original["summary"]["id"] = run_id
+            return {**returned, "summary": {**returned["summary"], "id": run_id}}
+        return returned
+
+    def unreadable(_self, run_id, *, timeout_sec=None):
+        raise transient("the earlier answer")
+
+    monkeypatch.setattr(FakeGateway, "get_run", named_detail)
+    monkeypatch.setattr(FakeGateway, "operations", lambda _self, *, timeout_sec=None: ANNOUNCED, raising=False)
+    monkeypatch.setattr(FakeGateway, "get_run_with_earlier_output", unreadable, raising=False)
+    llm = Light("[]")
+    request = _agent_request(surface="result_review")
+    result = run_review_request(request, slots=[_agent_slot()], drive_root=tmp_path, llm=llm)
+    [actor] = result.actors
+    assert not llm.calls and actor["usage"]["verdict_method"] == "strict" and actor["status"] == "ok"
+    assert actor["operation_state"] != "in_flight" and actor["quorum_contribution"]
+    _, payload, _ = read_call_payload(tmp_path, task_id=request.task_id or "review", call_id=actor["response_ref"]["call_id"])
+    assert payload["message"]["earlier_assistant_output"] == {"unavailable": "terminal_read_unavailable", "retry": "transient"}
+
+
+def test_an_earlier_answer_read_before_its_final_is_kept_and_the_final_read_later(tmp_path, monkeypatch):
+    """The live reader keeps an earlier answer it read whole even when the final could not be read at that moment; a
+    later collection reads the final from the running engine (an artifact read, nothing started) beside it."""
+    from ouroboros import review_ledger as ledger
+    from tests._terminal_answer_pair import transient
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    final = "y" * 3000
+    record, attempt, ctx = _answered_wave(
+        root, repo, checkpoint="paired", outcome="unknown", earlier="The latch is missing.",
+        primary={"text": final[:300], "truncated": True, "path": "final/answer.md", "bytes": len(final)},
+        final_error=transient("the final's artifact"))
+    _no_send(monkeypatch)
+    engine = _ReadOnlyEngine(served=final.encode())
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: engine)
+    seat = _read(ctx, record, attempt)["rows"][0]
+    found = seat["original_run_answer"]
+    assert found["text"] == final and found["provenance"] == "redacted_copy"
+    assert found["earlier_assistant_output"]["text"] == "The latch is missing."
+    assert not {"official_final_unavailable", "official_final_retry"} & set(found["earlier_assistant_output"])
+    assert [call[0] for call in engine.calls] == ["get_run_artifact", "close"]
+    assert ledger.load_record(root, record["record_id"])["verdict"] == record["verdict"]
+
+
+def test_explicit_review_history_fills_the_bound_earlier_gap_without_reopening_the_verdict(tmp_path, monkeypatch):
+    from ouroboros import review_ledger as ledger
+    from tests._terminal_answer_pair import PairEngine, meta, opted, transient
+
+    root, repo = tmp_path / "data", tmp_path / "repo"
+    root.mkdir(), repo.mkdir()
+    record, attempt, ctx = _answered_wave(root, repo, checkpoint="paired", outcome="unknown",
+                                          earlier="The latch is missing.", earlier_error=transient())
+    _no_send(monkeypatch)
+    later = {"summary": {"state": "succeeded", "id": "run-answer"}, "lastSeq": 9,
+             "attemptExecution": [{"attemptId": "a01"}], "primaryOutput": {"text": _WORDS, "truncated": False}}
+    engine = PairEngine(opted(later, meta("final/earlier-assistant-output.md", "The latch is missing.")))
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: engine)
+    seat = _read(ctx, record, attempt)["rows"][0]
+    found = seat["original_run_answer"]
+    assert found["text"] == _WORDS
+    assert found["earlier_assistant_output"]["text"] == "The latch is missing."
+    assert [call[0] for call in engine.calls] == ["catalog", "get_earlier"]
+    assert ledger.load_record(root, record["record_id"])["verdict"] == record["verdict"]
+    from ouroboros import review_operation  # a complete saved source does not re-arm the seat
+
+    monkeypatch.setattr(review_operation, "retained_original_run_answer", lambda *_a, **_k: pytest.fail("re-read"))
+    assert _read(ctx, record, attempt)["rows"][0]["original_run_answer"] == found

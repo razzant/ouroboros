@@ -6,16 +6,18 @@ import json
 import pathlib
 from types import SimpleNamespace
 
-from ouroboros.context_sections import _build_installed_skills_section
+from ouroboros.context_sections import _MANIFEST_READ, _build_installed_skills_section
 from ouroboros.skill_catalogue import list_skills_payload, off_state, skill_status
 from ouroboros.skill_loader import discover_skills, save_enabled, summarize_skills
 
 
 def _skill(drive: pathlib.Path, name: str, *, kind: str = "instruction", enabled: bool = True,
-           reviewed: bool = True, actor: str = "owner_ui", script_file: bool = True) -> None:
+           reviewed: bool = True, actor: str = "owner_ui", script_file: bool = True, settings_key: str = "") -> None:
     folder = drive / "skills" / "external" / name
     folder.mkdir(parents=True)
     extra = "runtime: python3\nscripts:\n  - name: run.py\n" if kind == "script" else ""
+    if settings_key:
+        extra += f"env_from_settings: [{settings_key}]\n"
     (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Purpose of {name}.\nversion: '1'\n"
                                      f"type: {kind}\n{extra}when_to_use: When {name} applies.\n---\nBody.\n",
                                      encoding="utf-8")
@@ -115,18 +117,37 @@ def test_a_name_two_folders_claim_is_one_off_entry(tmp_path):
     assert [row["ready"] for row in list_skills_payload(summary, drive_root=tmp_path)["skills"]] == [False, False]
 
 
-def test_a_readiness_note_is_shown_in_both_forms_and_list_skills_and_none_without_one(tmp_path, monkeypatch):
-    rows = [_extension(name="noted", readiness={"ready": True, "blockers": [], "notes": ["works; key X is not granted"]}),
-            _extension(name="plain")]
-    monkeypatch.setattr("ouroboros.skill_loader.summarize_skills", lambda *_: {"skills": rows})
-    section = _build_installed_skills_section(SimpleNamespace(drive_root=tmp_path), skills=[])
+def test_a_saved_key_is_a_non_blocking_note_in_both_context_forms_and_list_skills(tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros.tools.registry import ToolRegistry
+
+    drive, repo = tmp_path / "data", tmp_path / "repo"
+    repo.mkdir()
+    key, value = "DEMO_PENDING_KEY", "synthetic-value-not-for-listings"
+    monkeypatch.setattr(config, "SETTINGS_PATH", drive / "settings.json")
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
+    _skill(drive, "noted", kind="script", settings_key=key)
+    _skill(drive, "plain", kind="script")
+    (drive / "settings.json").write_text(json.dumps({key: value}), encoding="utf-8")
+    note = f"key {key} is saved in Settings but not granted"
+    rows = {row["name"]: row for row in summarize_skills(drive)["skills"]}
+    status = skill_status(rows["noted"])
+    assert status["ready"] is True and status["reasons"] == [] and note in status["notes"][0]
+    section = _section(drive)
     for text in (section.full_text, section.operative_view):
         cards = {block.split(" ", 1)[0]: block for block in text.split("\n- ")[1:]}
-        assert "  Note: works; key X is not granted" in cards["noted"] and "Status:" not in cards["noted"]
+        assert f"  Note: {note}" in cards["noted"] and "Status:" not in cards["noted"]
         assert "Note:" not in cards["plain"] and "Status:" not in cards["plain"]
-    page = {row["name"]: row for row in list_skills_payload({"skills": rows})["skills"]}
-    assert page["noted"]["notes"] == "works; key X is not granted" and page["noted"]["ready"] is True
+        assert value not in text
+    registry = ToolRegistry(repo_dir=repo, drive_root=drive)
+    page_text = registry.execute_result("list_skills", {}).text
+    full_text = registry.execute_result("list_skills", {"name": "noted"}).text
+    assert value not in page_text and value not in full_text
+    page = {row["name"]: row for row in json.loads(page_text)["skills"]}
+    assert note in page["noted"]["notes"] and page["noted"]["ready"] is True and "not_ready" not in page["noted"]
     assert "notes" not in page["plain"]
+    [named] = json.loads(full_text)["skills"]
+    assert named["ready"] is True and named["notes"] == status["notes"] and "not_ready" not in named
 
 
 def _extension(**over):
@@ -355,8 +376,8 @@ def test_a_long_off_purpose_is_cut_as_the_cards_cut_it_and_names_where_it_is_who
     [line] = [line for line in full.splitlines() if line.startswith("- long-off: ")]
     assert line.startswith("- long-off: " + description[:260])
     assert "OMISSION NOTE: truncated at 260 chars" in line
-    assert line.endswith("Whole text: read_file(root='skill_payload', bucket='external', skill_name='long-off', "
-                         "path='SKILL.md'). (Off: never turned on)")
+    assert line.endswith("Whole text: bucket='external', skill_name='long-off', path='SKILL.md'. (Off: never turned on)")
+    assert _MANIFEST_READ in full  # the read those arguments complete (consensus v3, K7(d))
     [short] = [line for line in full.splitlines() if line.startswith("- short-off: ")]
     assert short == "- short-off: Purpose of short-off."
 
@@ -473,14 +494,12 @@ def test_a_work_bound_to_one_skill_is_pointed_to_list_skills_for_another_skills_
     _long_off(tmp_path, "design-off")
     _long_off(tmp_path, "alpha")
     env = SimpleNamespace(drive_root=tmp_path)
-    reader = ("Whole text: read_file(root='skill_payload', bucket='external', skill_name='design-off', "
-              "path='SKILL.md').")
+    reader = "Whole text: bucket='external', skill_name='design-off', path='SKILL.md'."
     ordinary = _build_installed_skills_section(env).full_text
     bound = _build_installed_skills_section(env, selected_skill="alpha").full_text
     assert reader in ordinary and "list_skills(name='design-off')" not in ordinary
     assert "Whole text: list_skills(name='design-off')." in bound and reader not in bound
-    assert ("Whole text: read_file(root='skill_payload', bucket='external', skill_name='alpha', path='SKILL.md')."
-            in bound)  # the bound skill's own manifest stays readable there
+    assert "Whole text: bucket='external', skill_name='alpha', path='SKILL.md'." in bound  # the bound skill's own manifest stays readable there
 
 
 def test_the_context_build_passes_the_bound_skill_to_the_catalog(tmp_path):
@@ -497,7 +516,7 @@ def test_the_context_build_passes_the_bound_skill_to_the_catalog(tmp_path):
         texts[label] = "\n".join(block.get("text", "") for block in messages[0]["content"] if isinstance(block, dict))
     assert "Whole text: list_skills(name='design-off')." in texts["bound"]
     assert "Whole text: list_skills(name='design-off')." not in texts["ordinary"]
-    assert "skill_name='design-off', path='SKILL.md')." in texts["ordinary"]
+    assert "skill_name='design-off', path='SKILL.md'." in texts["ordinary"]
 
 
 def test_a_package_that_cannot_be_checked_fails_strict_readers_and_is_a_named_gap_of_the_soft_walk(tmp_path):

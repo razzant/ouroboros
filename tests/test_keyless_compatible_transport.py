@@ -18,14 +18,16 @@ import pytest
 
 import ouroboros.usage_accounting as ua
 from ouroboros.llm import LLMClient
+from ouroboros.credential_refusal import CredentialMissing
 from ouroboros.net_transport import openai_client_class
 from tests._cases import chosen_rows
 
 
 MODEL = "openai-compatible::stub-model"
 MESSAGES = [{"role": "user", "content": "Reply OK"}]
+CONSENT = "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED"  # the endpoint names no program: its owner's consent sends
 _AMBIENT = ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "OPENAI_CUSTOM_HEADERS", "OPENAI_BASE_URL",
-            "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL")
+            "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL", CONSENT)
 
 
 class _Endpoint:
@@ -112,6 +114,7 @@ def endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(ua, "_reservation_cost", lambda _request: 0.01)
     monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a, **k: None)
     served = _Endpoint()
+    monkeypatch.setenv(CONSENT, served.base_url)
     try:
         with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="keyless-task", root_task_id="keyless-task")):
             yield served
@@ -149,7 +152,7 @@ CONSUMERS = {
     "chat-async-stream": lambda client, url: _chat_async(client, stream=True),
     # Settings' provider test: a request-local mapping, a one-shot client and ``with_options``.
     "provider-test": lambda client, url: client.probe_provider_readiness(
-        MODEL, settings={"OPENAI_COMPATIBLE_BASE_URL": url}, timeout=20)["ok"],
+        MODEL, settings={"OPENAI_COMPATIBLE_BASE_URL": url, CONSENT: url}, timeout=20)["ok"],
     # The context-window probe: the cached client and ``with_options``.
 }
 
@@ -212,7 +215,7 @@ def test_a_key_on_the_route_is_always_sent(endpoint, monkeypatch):
     monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "compat-key")
     assert _chat(LLMClient()) == "OK" and _chat_async(LLMClient(), no_proxy=True) == "OK"
     assert LLMClient().probe_provider_readiness(
-        MODEL, settings={"OPENAI_COMPATIBLE_BASE_URL": endpoint.base_url,
+        MODEL, settings={"OPENAI_COMPATIBLE_BASE_URL": endpoint.base_url, CONSENT: endpoint.base_url,
                          "OPENAI_COMPATIBLE_API_KEY": "compat-key"}, timeout=20)["ok"] is True
     assert [r["authorization"] for r in endpoint.completions()] == ["Bearer compat-key"] * 3
 
@@ -223,9 +226,9 @@ def test_a_route_that_needs_its_key_still_refuses_before_any_http(endpoint, monk
     client = LLMClient()
     target = client._resolve_remote_target(MODEL)
     assert target["base_url"] == endpoint.base_url and target["keyless"] is False
-    with pytest.raises(openai.OpenAIError, match="Missing credentials"):
+    with pytest.raises(CredentialMissing):
         client._get_remote_client(target)
-    with pytest.raises(Exception, match="Missing credentials"):
+    with pytest.raises(CredentialMissing):
         LLMClient().chat(messages=MESSAGES, model=MODEL, max_tokens=16, timeout=20, wait_for_resources=False)
     assert endpoint.requests == []
 
@@ -243,20 +246,29 @@ def test_only_the_dedicated_endpoint_saved_without_a_key_is_keyless():
     assert keyless({"OPENAI_BASE_URL": url}) is False and keyless({}) is False
     # A key the dedicated endpoint lacks is never borrowed from the legacy pair.
     assert keyless({"OPENAI_COMPATIBLE_BASE_URL": url, "OPENAI_API_KEY": "k"}) is True
-    # No other route is ever keyless, whatever its key: those keep the SDK's own refusal.
+    # No other route is ever keyless, whatever its key: without it they refuse typed (``CredentialMissing``).
     for model in ("openrouter::vendor/model", "vendor/model", "openai::m", "anthropic::m", "minimax::m",
                   "cloudru::m", "gigachat::m", "deepseek::m", "zai::m", "claudexor::source=model"):
         assert not keyless({}, model), model
 
 
-@pytest.mark.parametrize("model", ["openrouter::vendor/model", "deepseek::m", "zai::m"])
-def test_keyed_sdk_routes_without_their_key_keep_the_sdk_refusal(model):
+@pytest.mark.parametrize("model,label", [("openrouter::vendor/model", "OpenRouter"), ("deepseek::m", "DeepSeek"),
+                                         ("zai::m", "Z.ai (GLM)")])
+def test_keyed_sdk_routes_without_their_key_refuse_typed_before_the_sdk(model, label):
+    """The SDK's own refusal was untyped ("Missing credentials") and read as a provider failure worth repeating;
+    the route refuses first, typed as a policy refusal, in words naming the provider and the model."""
+    from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL, _is_provider_policy_refusal
+
     target = LLMClient()._resolve_remote_target(model, settings={})
     assert target["api_key"] == ""
-    assert openai_client_class(target) is openai.OpenAI
-    assert openai_client_class(target, async_client=True) is openai.AsyncOpenAI
-    with pytest.raises(openai.OpenAIError, match="Missing credentials"):
-        LLMClient._new_remote_client(target)
+    for build in (lambda: openai_client_class(target), lambda: openai_client_class(target, async_client=True),
+                  lambda: LLMClient._new_remote_client(target)):
+        with pytest.raises(CredentialMissing) as refused:
+            build()
+        assert refused.value.code == PROVIDER_POLICY_REFUSAL and _is_provider_policy_refusal(refused.value)
+        assert refused.value.route_caution.startswith(
+            f"This request could not get an API key for {label}, so {target['resolved_model']} was not asked")
+    assert openai_client_class({**target, "api_key": "k"}) is openai.OpenAI  # a key always wins
 
 
 def test_keyless_and_unconfigured_routes_never_share_a_cached_client():
@@ -267,7 +279,7 @@ def test_keyless_and_unconfigured_routes_never_share_a_cached_client():
     assert client._get_remote_client(dict(keyless)) is sdk
     try:
         # Same provider, address and blank key, but a route that needs its key: never the keyless client.
-        with pytest.raises(openai.OpenAIError, match="Missing credentials"):
+        with pytest.raises(CredentialMissing):
             client._get_remote_client({**keyless, "keyless": False})
         # ``with_options`` rebuilds through the keyless form, never back into the SDK's refusal.
         assert type(sdk.with_options(timeout=5)).__name__ == "KeylessOpenAI"

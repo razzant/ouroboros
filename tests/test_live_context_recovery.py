@@ -45,11 +45,18 @@ def test_wire_measurement_recomputes_all_deficits_together(host_world):
     from ouroboros.realtime_setup import measure_session_wire
     from ouroboros.context_measurement import reclaim_low_water_margin
     host = host_world.host
-    host.plan = replace(host.plan, window_tokens=100000, output_reserve_tokens=10000)
+    from ouroboros.context_window import WindowRecord
+
+    limit = replace(host.plan.window_record.total, tokens=100_000)
+    host.plan = replace(host.plan, window_tokens=100_000, output_reserve_tokens=10_000,
+                        window_record=WindowRecord(host.plan.route_fp, total=limit, reserve=10_000,
+                                                   declared=(limit,)))
     rows = [*host.messages, {'role': 'assistant', 'content': 'word ' * 70000}]
     _, _, evidence, _ = measure_session_wire(host, host.plan, rows, host.schemas,
                                             host_world.provider['session'], LiveOptions())
     fit = evidence['fit']; m = fit['measurement']
+    assert host.plan.window_record.total.tokens == 100_000
+    assert m['capacity_total_tokens'] == 100_000
     total = m['estimated_input_tokens'] + m['response_reserve_tokens']
     target = max(0, total - m['target_total_tokens'])
     capacity = max(0, total - m['capacity_total_tokens'])
@@ -99,8 +106,8 @@ def test_address_facts_keep_invocation_and_reader_but_not_trace_blob():
     assert 'trace_ref' in rows[-1]['_tool_result_record']
 
 
-@pytest.mark.parametrize('engine,window', [('gemini', 92000), ('openai', 133554), ('grok', 80000)])
-def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(host_world, packages, engine, window):
+@pytest.mark.parametrize('engine', ['gemini', 'openai', 'grok'])
+def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(host_world, packages, engine):
     from ouroboros.realtime_setup import loaded_provider, session_candidate
     from ouroboros.context_budget import bound_host_row
     from ouroboros.artifacts import read_actor_source_bytes
@@ -108,6 +115,7 @@ def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(hos
     name = {'gemini': 'gemini_live', 'openai': 'openai_realtime', 'grok': 'grok_realtime'}[engine]
     provider = loaded_provider(name + ':' + engine)
     host.model = provider['catalog'].models[0]
+    window = host.model.facts.conversation_window_tokens  # the shipped catalogue's own window
     host.turn.native_model = host.model.id
     host._session_opened = True
     original = [bound_host_row(kind, f'{i} exact delivered words. ' * 4000) for i in range(8)
@@ -128,6 +136,53 @@ def test_fresh_candidates_outgrow_window_then_continue_by_exact_physical_cut(hos
     # The untouched newer suffix remains exactly the delivered bytes, not a host retelling.
     remaining = [row for row in host.messages if row in original]
     assert remaining == original[len(original)-len(remaining):]
+
+
+@pytest.mark.parametrize('shape,ratio,stays', [('plain', 0.75, True), ('interleaved', 1.6, False)])
+def test_a_fresh_call_prices_a_chosen_read_in_the_windows_measured_tokens(host_world, shape, ratio, stays):
+    """A call's seed and physical cut judge whether a chosen read's exchange fits alone in the route's measured tokens,
+    the window's own unit: below a density of one a range whose raw estimate exceeds the window but whose measured
+    price fits stays (the capacity limit is named, the range not dropped); above one an image batch whose raw estimate
+    fits but whose measured price does not leaves the seed whole and the call starts."""
+    from ouroboros import context_compaction as cc
+    from ouroboros.capability_evidence import MAIN_DENSITY_BASIS, record_token_density
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.realtime_setup import RealtimeSetupError, measure_session_wire, session_candidate
+    from tests._context_source_fixtures import _tool
+    host, factory, options = host_world.host, host_world.provider['session'], LiveOptions()
+    host._session_opened = True
+    call, result = _tool('r', invocation='read-range', text='Requested range. ' * 5200)
+    call['tool_calls'][0]['function'] = {'name': 'read_file', 'arguments': json.dumps(
+        {'path': 'evidence.txt', 'start_line': 1, 'max_chars': 92000})}
+    rows = [bound_host_row('owner_words', 'Read this range.'), call, result]
+    if shape == 'interleaved':  # the viewing call's image arrives before the results
+        call['tool_calls'].append({'id': 'v', 'type': 'function', 'function': {'name': 'view_image',
+                                                                              'arguments': '{"path": "x.png"}'}})
+        rows[2:2] = [{'role': 'user', 'content': [{'type': 'text', 'text': '[image: x.png]'}, {
+            'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgo='},
+            '_source_path': '/synthetic/x.png', '_caption': '[image: x.png]'}]}]
+        rows.append({'role': 'tool', 'tool_call_id': 'v', 'content': 'Image attached.'})
+    host.messages.extend([*rows, {'role': 'assistant', 'content': 'Continue the work.'}])
+
+    def measured():
+        return measure_session_wire(host, host.plan, host.messages, host.schemas, factory, options)[2]['fit'][
+            'measurement']
+    raw = measured()['raw_input_tokens']
+    record_token_density(host.ctx.drive_root, host.plan.model, prompt_chars=4 * raw, prompt_tokens=round(raw * ratio),
+                         route_fp=host.plan.route_fp, view_kind=host.plan.view_kind, basis=MAIN_DENSITY_BASIS)
+    body = cc._context_tokens_for_messages([result], 1.0) - cc._context_tokens_for_messages(
+        [{**result, 'content': ''}], 1.0)
+    # The usable input lies between the raw body and its measured price.
+    window = round(body * (0.86 if ratio < 1 else 1.28)) + host.model.facts.working_reserve_tokens
+    host.model = replace(host.model, facts=replace(host.model.facts, conversation_window_tokens=window))
+    assert abs(measured()['measurement_density'] - ratio) < 0.01
+    try:
+        session_candidate(host, factory, options)
+    except RealtimeSetupError as error:
+        assert stays and error.code == 'context_capacity', error
+    else:
+        assert not stays, 'the measured window holds this range alone: it is not dropped'
+    assert (result in host.messages) is stays
 
 
 def test_speculative_capacity_failure_is_not_ready_and_retries_only_changed_view(host_world):
@@ -249,6 +304,47 @@ def test_passive_room_fact_is_sent_once_and_counts_its_own_bytes(host_world):
     assert measured.prompt_tokens_estimate == request.prompt_tokens_estimate
     assert json.loads(session.selected.messages_json)[-1]['content'] == host.messages[-1]['content']
     assert not evidence['recovery']
+
+
+def test_the_passive_room_fact_names_the_largest_unit_by_id(host_world):
+    """The native driver's fresh room fact names the view's kinds and its largest single unit by id, the one clause the
+    main facts row and the size terminal say (Astra rev1 C1, 27.11: it had named the kind alone, so the unit a native
+    mind could fold by id went unnamed)."""
+    from ouroboros import context_compaction as cc
+    from ouroboros.realtime_setup import session_candidate
+    from tests.test_context_attention_mind import _tool
+    host = host_world.host
+    host._session_opened = True
+    host.messages.extend(_tool('large', 'exact evidence ' * 8000))
+    session_candidate(host, host_world.provider['session'], LiveOptions())
+    fact = host.messages[-1]['content']
+    unit = next(u for u in cc.context_units(host.messages[:-1], scope='dialogue')
+                if (host.messages[u.start].get('tool_calls') or [{}])[0].get('id') == 'large')
+    assert 'Fresh view before this facts row:' in fact and 'Largest residents: ' in fact
+    assert unit.unit_id in fact and 'tool calls and results ×' in fact, fact
+
+
+def test_the_passive_room_fact_prices_the_schemas_in_its_routes_effort_shape(host_world, monkeypatch):
+    """The native room fact sizes the tool schemas in the shape its own measurement priced: the plan's route and the
+    host's effort (Astra rev3 C6, 27.11: the wrapper dropped the effort, so an OpenAI reasoning route's longer catalog
+    read as the plain one and could rank below a smaller part)."""
+    from ouroboros import context_view_facts
+    from ouroboros.context_measurement import tool_schema_tokens
+    from ouroboros.realtime_setup import measure_session_wire
+    host = host_world.host
+    host._session_opened = True
+    host.plan, host.effort = replace(host.plan, provider='openai'), 'high'  # a route whose effort lengthens the catalog
+    schemas = [{'type': 'function', 'function': {'name': f'tool_{i}', 'description': 'Read a fixture path.',
+        'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']}}} for i in range(60)]
+    shape = tool_schema_tokens(schemas, provider='openai', reasoning_effort='high')
+    assert shape > tool_schema_tokens(schemas, provider='openai')
+    views, real = [], context_view_facts.largest_parts
+    monkeypatch.setattr(context_view_facts, 'largest_parts', lambda view, **kw: views.append(view) or real(view, **kw))
+    rows = []
+    measure_session_wire(host, host.plan, host.messages, schemas, host_world.provider['session'], LiveOptions(),
+                         canonical_rows=rows)
+    density = views[0].accumulated_usage['_context_measurement_density']
+    assert f"tool schemas ~{int(shape * density):,}" in rows[-1]['content'], rows[-1]['content']
 
 
 def test_next_fresh_fit_retires_the_old_room_fact_before_memory(host_world):

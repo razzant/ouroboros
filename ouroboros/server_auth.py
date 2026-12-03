@@ -1,16 +1,31 @@
-"""Minimal auth gate for non-localhost browser/server access."""
+"""Minimal auth gate for non-localhost browser/server access.
+
+The gate runs on the ASGI loop for every HTTP and WebSocket scope, so nothing it does there waits for the disk: a
+password in the environment needs no read at all, a settings read, the first read or creation of the session key
+and the rendering of a sign-in page (a selected interface's own page, or the builtin form with its inlined assets
+and the installation's appearance scope) run on the gate's own reader thread (``_SettingsReader``), and each
+scope's fresh resolution takes effect in order (``NetworkAuthGate._resolve``). While such a read waits, open
+sockets, heartbeats and Panic go on.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import concurrent.futures
+import functools
 import hashlib
 import hmac
 import html
 import ipaddress
 import os
 import pathlib
+import queue
+import re
 import secrets
+import threading
 import time
+import weakref
 from http.cookies import SimpleCookie
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlencode
@@ -21,12 +36,12 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ouroboros.browser_boundary import CROSS_ORIGIN_CODE, browser_request_refused
 from ouroboros.config import load_settings
+from ouroboros.settings_integrity import NETWORK_PASSWORD_KEY
 from ouroboros.standalone_page import themed_page
 
 if TYPE_CHECKING:
     from ouroboros.server_web import ServedUI
 
-NETWORK_PASSWORD_KEY = "OUROBOROS_NETWORK_PASSWORD"
 AUTH_COOKIE_NAME = "ouroboros_auth"
 # The widget frame bridge is static host code a route page loads from its opaque frame, which carries no session.
 _PUBLIC_HTTP_PATHS = {"/api/health", "/auth/login", "/auth/logout", "/api/widget-bridge.js"}
@@ -49,6 +64,50 @@ def get_configured_network_password() -> str:
     return resolve_network_password(os.environ.get(NETWORK_PASSWORD_KEY, ""), load_settings)
 
 
+class _SettingsReader:
+    """The gate's own reader thread: the settings document and the session key are read (or the key created) and the
+    sign-in pages rendered here, one at a time in the order asked, never on the ASGI loop and never behind the loop's
+    shared handler pool. One daemon thread per process, started by the first read: an interpreter exit never waits
+    for it."""
+
+    def __init__(self) -> None:
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def submit(self, read) -> concurrent.futures.Future:
+        """Queue ``read``; RuntimeError when no thread can start (an exhausted process, an interpreter stopping)."""
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        with self._lock:
+            if self._thread is None:
+                thread = threading.Thread(target=self._run, name="auth-gate-reader", daemon=True)
+                thread.start()
+                self._thread = thread
+        self._jobs.put((future, read))
+        return future
+
+    def _run(self) -> None:
+        while True:
+            future, read = self._jobs.get()
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(read())
+                except BaseException as exc:  # one read's failure is its caller's; the reader goes on
+                    future.set_exception(exc)
+
+
+_READER = _SettingsReader()
+
+
+async def _off_loop(read):
+    """``read()`` on the gate's reader thread; where no thread can start, on the loop as it always was."""
+    try:
+        future = _READER.submit(read)
+    except RuntimeError:
+        return read()
+    return await asyncio.wrap_future(future)
+
+
 def is_loopback_host(host: str | None) -> bool:
     text = (host or "").strip().lower()
     if not text:
@@ -62,6 +121,57 @@ def is_loopback_host(host: str | None) -> bool:
         return ipaddress.ip_address(text.split("%", 1)[0]).is_loopback
     except ValueError:
         return False
+
+
+# The neighbour door (``GET /api/recall``, ``gateway/recall.py``) serves a program on this computer only: the
+# accepted connection's own peer is a numeric loopback address and nothing relayed the request. The peer is read
+# from the raw scope before uvicorn's proxy-header processing can rewrite the client (``recall_serving_app``).
+RECALL_PATH = "/api/recall"
+RECALL_PEER = "ouroboros.recall_peer"  # scope key: True only when ``recall_serving_app`` admitted the raw peer
+RECALL_CLOSED = {"error": "GET /api/recall serves only a program on this computer: a direct connection from a "
+                          "loopback address without Forwarded, X-Forwarded-* or X-Real-IP headers.",
+                 "code": "recall_peer_closed"}
+
+
+def recall_peer_admitted(scope: Scope) -> bool:
+    """True when the scope's transport peer is a numeric IPv4 or IPv6 loopback address (an IPv4-mapped literal
+    by its mapped address; a name such as ``localhost`` is not a peer) and no forwarding header is present: a
+    reverse proxy or tunnel on this computer relays someone else, it is not a local tool."""
+    client = scope.get("client")
+    try:
+        address = ipaddress.ip_address(str(client[0]) if client else "")
+    except ValueError:
+        return False
+    if not (getattr(address, "ipv4_mapped", None) or address).is_loopback:
+        return False
+    names = [bytes(name).lower() for name, _value in scope.get("headers") or []]
+    return not any(name in (b"forwarded", b"x-real-ip") or name.startswith(b"x-forwarded-") for name in names)
+
+
+class _RecallPeerGate:
+    """Outermost: records the raw peer's admission for the door and closes a door request it does not admit,
+    before any parsing, gate or handler; every other request passes unchanged to ``app``."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            scope[RECALL_PEER] = recall_peer_admitted(scope)
+            if not scope[RECALL_PEER] and (scope.get("path") or "").rstrip("/") == RECALL_PATH:
+                await JSONResponse(RECALL_CLOSED, status_code=403, headers=_NO_STORE)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def recall_serving_app(app: ASGIApp) -> dict:
+    """The ``uvicorn.Config`` arguments that serve ``app``: uvicorn's own proxy-header middleware moves inside the
+    recall peer gate, with the trusted addresses uvicorn would use (``FORWARDED_ALLOW_IPS``, else 127.0.0.1), so
+    every other route keeps its forwarded scheme and client."""
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    trusted = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1")
+    return {"app": _RecallPeerGate(ProxyHeadersMiddleware(app, trusted_hosts=trusted)), "proxy_headers": False}
 
 
 def validate_network_auth_configuration(bind_host: str) -> str | None:
@@ -89,6 +199,7 @@ def _headers_map(scope: Scope) -> dict[str, str]:
 # Sessions expire; a leaked cookie is no longer a permanent credential.
 _AUTH_SESSION_TTL_SEC = 30 * 24 * 3600
 _auth_secret_cache: bytes | None = None
+_auth_secret_lock = threading.Lock()
 
 
 def _auth_secret() -> bytes:
@@ -98,32 +209,44 @@ def _auth_secret() -> bytes:
     expiring, and forgeable by anyone who ever saw it. Sessions are now
     HMAC-signed with this key, so they cannot be minted without server state
     and they die with the key file (one re-login after key loss is accepted).
+    Concurrent first uses read or create ONE key; the gate brings it into
+    memory off the ASGI loop (``_session_key``) before a scope needs it.
     """
     global _auth_secret_cache
     if _auth_secret_cache:
         return _auth_secret_cache
-    try:
-        from ouroboros import config as _cfg
-
-        path = pathlib.Path(_cfg.DATA_DIR) / "state" / "auth_secret.key"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            text = path.read_text(encoding="utf-8").strip()
-            if text:
-                _auth_secret_cache = bytes.fromhex(text)
-                return _auth_secret_cache
-        secret = secrets.token_hex(32)
-        path.write_text(secret + "\n", encoding="utf-8")
+    with _auth_secret_lock:
+        if _auth_secret_cache:
+            return _auth_secret_cache
         try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        _auth_secret_cache = bytes.fromhex(secret)
-    except Exception:
-        # No durable key (read-only data dir): fall back to a process-lifetime
-        # key — sessions survive within the run and re-login after restart.
-        _auth_secret_cache = secrets.token_bytes(32)
-    return _auth_secret_cache
+            from ouroboros import config as _cfg
+
+            path = pathlib.Path(_cfg.DATA_DIR) / "state" / "auth_secret.key"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                text = path.read_text(encoding="utf-8").strip()
+                if text:
+                    _auth_secret_cache = bytes.fromhex(text)
+                    return _auth_secret_cache
+            secret = secrets.token_hex(32)
+            path.write_text(secret + "\n", encoding="utf-8")
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            _auth_secret_cache = bytes.fromhex(secret)
+        except Exception:
+            # No durable key (read-only data dir): fall back to a process-lifetime
+            # key — sessions survive within the run and re-login after restart.
+            _auth_secret_cache = secrets.token_bytes(32)
+        return _auth_secret_cache
+
+
+async def _session_key() -> None:
+    """Before a cookie is verified or a session minted: a key not yet in memory is read or created off the loop.
+    A scope without a cookie that could be a session (``_cookie_issued``) or a login never touches it."""
+    if not _auth_secret_cache:
+        await _off_loop(_auth_secret)
 
 
 def _session_value(password: str, issued_at: int | None = None) -> str:
@@ -135,18 +258,25 @@ def _session_value(password: str, issued_at: int | None = None) -> str:
     return f"{issued}.{signature}"
 
 
-def _cookie_session_valid(cookie_val: str, password: str) -> bool:
+def _cookie_issued(cookie_val: str) -> int | None:
+    """When a cookie whose shape and age could make it a session was issued, else None: the half of the check
+    that needs no key, so a malformed, expired or future cookie is refused without one."""
     issued_text, sep, _signature = (cookie_val or "").partition(".")
     if not sep:
-        return False
+        return None
     try:
         issued = int(issued_text)
     except (TypeError, ValueError):
-        return False
+        return None
     now = time.time()
     if issued > now + 300 or now - issued > _AUTH_SESSION_TTL_SEC:
-        return False
-    return hmac.compare_digest(cookie_val, _session_value(password, issued))
+        return None
+    return issued
+
+
+def _cookie_session_valid(cookie_val: str, password: str) -> bool:
+    issued = _cookie_issued(cookie_val)
+    return issued is not None and hmac.compare_digest(cookie_val, _session_value(password, issued))
 
 
 def _cookie_value(scope: Scope, cookie_name: str) -> str:
@@ -248,15 +378,14 @@ def _builtin_web_dir(served_ui: ServedUI | None) -> pathlib.Path:
     return resolve_web_dir(pathlib.Path(__file__).resolve().parents[1])
 
 
-def _appearance_meta(served_ui: ServedUI | None, request: Request) -> str:
-    """The form names the installation's appearance scope as the interface's own pages do."""
-    return served_ui.appearance_meta(request.headers) if served_ui is not None else ""
-
-
 # Every sign-out (GET or POST /auth/logout) and every ended or refused session reaches the builtin form before the
-# interface can run again: it takes this browser's saved conversation text (web/modules/chat_preview.js PREVIEW_KEY)
-# and nothing else the browser keeps. A selected interface's own sign-in page owns its storage.
-_END_OF_SESSION_SCRIPT = 'try{localStorage.removeItem("ouroboros.chat-preview.v1")}catch(e){}'
+# interface can run again: it takes this browser's saved conversation text, every key of web/modules/chat_preview.js
+# PREVIEW_FAMILY (its record PREVIEW_KEY first, as that module's own eraser does), and nothing else the browser keeps.
+# A selected interface's own sign-in page owns its storage.
+_END_OF_SESSION_SCRIPT = ('try{var s=localStorage,k=[],i;s.removeItem("ouroboros.chat-preview.v1");'
+                          'for(i=s.length;i--;)k.push(s.key(i));'
+                          'for(i=k.length;i--;)if(String(k[i]).indexOf("ouroboros.chat-preview.")===0)s.removeItem(k[i])}'
+                          'catch(e){}')
 
 
 def _login_page(next_url: str, error: str = "", web_dir: pathlib.Path | None = None, head: str = "") -> str:
@@ -278,18 +407,26 @@ def _login_page(next_url: str, error: str = "", web_dir: pathlib.Path | None = N
     return themed_page(web_dir or _builtin_web_dir(None), "Ouroboros Login", form, _LOGIN_CSS, head)
 
 
+def _sign_in_page(served_ui: ServedUI | None, headers, next_url: str, error: str = "", *,
+                  selected: bool = True) -> tuple[str | None, str]:
+    """On the gate's reader (``_off_loop``): the selected interface's own sign-in page when ``selected`` asks for it
+    and one exists, else ``(None, form)``: the builtin form wearing the installation's appearance scope, which it
+    names as the interface's own pages do. Every file and identity read for the page happens here."""
+    page = served_ui.custom_page("auth/index.html") if selected and served_ui is not None else None
+    if page is not None:
+        return page, ""
+    head = served_ui.appearance_meta(headers) if served_ui is not None else ""
+    return None, _login_page(next_url, error, _builtin_web_dir(served_ui), head)
+
+
 async def _handle_login(scope: Scope, receive: Receive, send: Send, password: str,
                         served_ui: ServedUI | None = None) -> None:
     request = Request(scope, receive)
-    web_dir = _builtin_web_dir(served_ui)
-    head = _appearance_meta(served_ui, request)
     if request.method == "GET":
-        page = (served_ui.custom_page("auth/index.html")
-                if served_ui is not None and request.query_params.get("builtin") != "1" else None)
-        response = HTMLResponse(page if page is not None else _login_page(request.query_params.get("next", "/"),
-                                                                          web_dir=web_dir, head=head),
-                                headers=_NO_STORE)
-        await response(scope, receive, send)
+        page, form = await _off_loop(functools.partial(
+            _sign_in_page, served_ui, request.headers, request.query_params.get("next", "/"),
+            selected=request.query_params.get("builtin") != "1"))
+        await HTMLResponse(page if page is not None else form, headers=_NO_STORE)(scope, receive, send)
         return
     if request.method != "POST":
         response = JSONResponse({"error": "Method not allowed."}, status_code=405)
@@ -313,8 +450,9 @@ async def _handle_login(scope: Scope, receive: Receive, send: Send, password: st
         if is_json:
             response = JSONResponse({"error": "Invalid password."}, status_code=401)
         else:
-            response = HTMLResponse(_login_page(next_url, "Invalid password.", web_dir, head), status_code=401,
-                                    headers=_NO_STORE)
+            _page, form = await _off_loop(functools.partial(_sign_in_page, served_ui, request.headers, next_url,
+                                                             "Invalid password.", selected=False))
+            response = HTMLResponse(form, status_code=401, headers=_NO_STORE)
         await response(scope, receive, send)
         return
 
@@ -355,8 +493,132 @@ async def _handle_logout(scope: Scope, receive: Receive, send: Send) -> None:
     await response(scope, receive, send)
 
 
+def _peer_path() -> re.Pattern[str]:
+    """A linked Ouroboros reaches its letter verbs and nothing else: create, status, its Stop's state-only read,
+    result, cancel."""
+    from ouroboros.gateway.peer_contracts import LETTER_ID_CHARS
+
+    return re.compile(rf"/api/letters(?:/{LETTER_ID_CHARS}(?:/state|/result|/cancel)?)?")
+
+
+_PEER_PATH = _peer_path()
+_CHANNEL_PATH = "/api/letters/channel"
+_INVITE_PATH = "/api/peer-links/introduce"
+# On the main HTTP port, a link or invitation header counts only on a direct connection from this computer,
+# the raw-peer rule of the neighbour door (``recall_peer_admitted``); cross-machine links use the POSIX letters door.
+_PEER_NOT_DIRECT = "letters and introductions are answered only over a direct connection from this computer"
+
+
+def is_peer_letter_route(method: str, path: str, *, door_only: bool = False) -> bool:
+    """Whether ``(method, path)`` is one of the link-authenticated peer letter routes.
+
+    ``POST /api/letters/channel`` is admitted only on the dedicated letters door (``door_only=True``),
+    never on the main port. ``GET``/``HEAD /api/letters/channel`` still address a letter whose id is ``channel``.
+    """
+    if path == _CHANNEL_PATH and method.upper() == "POST":
+        return door_only
+    return bool(_PEER_PATH.fullmatch(path))
+
+
+def _peer_refusal(code: str, status: int, detail: str = "") -> JSONResponse:
+    return JSONResponse({"error": code, "refusal_code": code, **({"detail": detail} if detail else {})},
+                        status_code=status, headers=_NO_STORE)
+
+
+async def authenticate_peer_scope(
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    *,
+    app: ASGIApp,
+    root: pathlib.Path,
+    require_direct: bool,
+    door_only: bool,
+) -> bool:
+    """Shared peer authentication gate for both the main port and the dedicated letters door.
+
+    When ``door_only`` is True (dedicated Unix-socket letters door), there is NO owner branch: every
+    request without a valid link key or invitation token, every WebSocket, and every non-letter path
+    is refused regardless of network password or owner cookies. When ``door_only`` is False (main port),
+    requests carrying neither peer header return False for the normal owner flow, and peer headers
+    require a direct local connection (``require_direct``).
+    """
+    from ouroboros import peer_links
+
+    headers = _headers_map(scope)
+    presented, invite = headers.get("x-ouroboros-link"), headers.get("x-ouroboros-invite")
+    path = (scope.get("path") or "/").rstrip("/") or "/"
+    method = str(scope.get("method") or "").upper()
+    if scope["type"] == "websocket":
+        if door_only or presented is not None or invite is not None:
+            await send({"type": "websocket.close", "code": 4403})
+            return True
+        return False
+    if presented is None and invite is None:
+        if not door_only:
+            return False
+        if path == _INVITE_PATH and method == "POST":
+            await _peer_refusal("invite_unknown", 401, "an invitation token is required")(scope, receive, send)
+        elif is_peer_letter_route(method, path, door_only=door_only):
+            await _peer_refusal("link_unknown", 401, "a link key is required")(scope, receive, send)
+        else:
+            await _peer_refusal("peer_route_forbidden", 403,
+                                "this door accepts only peer letters and introductions")(scope, receive, send)
+        return True
+    if require_direct and not recall_peer_admitted(scope):
+        await _peer_refusal("peer_route_forbidden", 403, _PEER_NOT_DIRECT)(scope, receive, send)
+        return True
+    if presented is None:
+        if path != _INVITE_PATH or method != "POST":
+            await _peer_refusal("peer_route_forbidden", 403)(scope, receive, send)
+            return True
+        scope["ouroboros_caller"] = {"kind": "invite", "door_only": bool(door_only)}
+        await app(scope, receive, send)
+        return True
+    try:
+        caller = await asyncio.to_thread(peer_links.authenticate, root, presented)
+    except peer_links.PeerLinkError as exc:
+        if method not in {"GET", "HEAD"}:
+            from ouroboros.peer_letters import audit
+
+            link_id = presented.strip().partition(".")[0][:64]
+            await asyncio.to_thread(audit, root, "peer_letter_refused", refusal_code=exc.code, link_id=link_id,
+                                    path=path)
+        await _peer_refusal(exc.code, exc.status)(scope, receive, send)
+        return True
+    if not is_peer_letter_route(method, path, door_only=door_only):
+        if method not in {"GET", "HEAD"}:  # a refused read leaves no row, as above
+            from ouroboros.peer_letters import audit
+
+            await asyncio.to_thread(audit, root, "peer_letter_refused", refusal_code="peer_route_forbidden",
+                                    link_id=caller["link_id"], place_id=caller["place_id"], path=path)
+        await _peer_refusal("peer_route_forbidden", 403)(scope, receive, send)
+        return True
+    scope["ouroboros_caller"] = caller
+    await app(scope, receive, send)
+    return True
+
+
 class NetworkAuthGate:
     """Require a password for non-localhost access only when configured."""
+
+    def _drive_root(self) -> pathlib.Path:
+        app = self.app
+        for _depth in range(4):  # the wrapped Starlette app keeps the drive root on its state (server.py)
+            root = getattr(getattr(app, "state", None), "drive_root", None)
+            if root is not None:
+                return pathlib.Path(root)
+            app = getattr(app, "app", None)
+        from ouroboros import config as _cfg
+
+        return pathlib.Path(_cfg.DATA_DIR)
+
+    async def classify_caller(self, scope: Scope, receive: Receive, send: Send) -> bool:
+        """Delegate peer-header requests to ``authenticate_peer_scope`` on a direct local connection."""
+        return await authenticate_peer_scope(
+            scope, receive, send, app=self.app, root=self._drive_root(),
+            require_direct=True, door_only=False,
+        )
 
     def __init__(self, app: ASGIApp, *, served_ui: ServedUI | None = None):
         from ouroboros.gateway.widget_assets import WidgetAssetLeases
@@ -364,21 +626,43 @@ class NetworkAuthGate:
         self.app = app
         self.served_ui = served_ui
         self.widget_assets = WidgetAssetLeases()
+        self._order: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # event loop -> its resolution lock
+
+    async def _resolve(self) -> tuple[str, str]:
+        """The password this scope is judged by and its widget-asset epoch, resolved fresh for every scope.
+
+        A non-blank environment value wins with no read (``resolve_network_password``), so nothing waits for it;
+        the environment is read once, so the value that chose this path is the one applied (a settings save that
+        clears it meanwhile cannot send a settings read onto the loop). Otherwise the settings document is read on
+        the gate's reader thread while the loop goes on serving. One resolution at a time takes effect, in arrival
+        order, under the serving loop's lock and together with the epoch it implies: an older read never lands
+        after a newer one, so the lease epoch never goes back."""
+        loop = asyncio.get_running_loop()
+        lock = self._order.get(loop)
+        if lock is None:
+            lock = self._order[loop] = asyncio.Lock()
+        async with lock:
+            env = os.environ.get(NETWORK_PASSWORD_KEY, "")
+            password = (resolve_network_password(env, load_settings) if env.strip()
+                        else await _off_loop(get_configured_network_password))
+            epoch = hashlib.sha256(password.encode()).hexdigest()
+            self.widget_assets.password_changed(epoch)
+        return password, epoch
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in {"http", "websocket"}:
             await self.app(scope, receive, send)
             return
 
-        password = get_configured_network_password()
+        password, epoch = await self._resolve()
         from ouroboros.gateway.widget_assets import (ASSET_PREFIX, RESOURCE_PREFIX, widget_asset_response,
                                                      widget_resource_response)
 
-        epoch = hashlib.sha256(password.encode()).hexdigest()
-        self.widget_assets.password_changed(epoch)
         scope["widget_asset_leases"] = self.widget_assets
         scope["widget_asset_epoch"] = epoch
         cookie = _cookie_value(scope, AUTH_COOKIE_NAME)
+        if cookie and _cookie_issued(cookie) is not None:
+            await _session_key()
         owner = cookie if cookie and _cookie_session_valid(cookie, password) else _candidate_password(scope) or "local"
         scope["widget_asset_owner"] = hashlib.sha256(owner.encode()).hexdigest()
         active = bool(password) and not is_loopback_host(_scope_client_host(scope))
@@ -401,12 +685,16 @@ class NetworkAuthGate:
                 await JSONResponse({"error": "Requests from another site's page are not accepted.",
                                     "code": CROSS_ORIGIN_CODE}, status_code=403)(scope, receive, send)
             return
+        if await self.classify_caller(scope, receive, send):
+            return
         if scope["type"] == "http" and path in {"/auth/login", "/auth/logout"}:
             # These names belong to the gate even when it is inactive: a selected
             # asset named login/logout must not become a different operation.
             if not active:
                 await PlainTextResponse("Not Found", status_code=404)(scope, receive, send)
             elif path == "/auth/login":
+                if scope.get("method") == "POST":  # a right password mints a session
+                    await _session_key()
                 await _handle_login(scope, receive, send, password, self.served_ui)
             else:
                 self.widget_assets.revoke_owner(scope["widget_asset_owner"])
@@ -431,17 +719,16 @@ class NetworkAuthGate:
             return
 
         if _request_wants_html(scope):
-            builtin_setup = path == "/onboarding" and Request(scope).query_params.get("builtin") == "1"
-            custom = (self.served_ui.custom_page("auth/index.html")
-                      if self.served_ui is not None and not builtin_setup else None)
+            request = Request(scope)
+            builtin_setup = path == "/onboarding" and request.query_params.get("builtin") == "1"
             next_url = _sanitize_next_url(_build_next_url(scope))
+            custom, form = await _off_loop(functools.partial(_sign_in_page, self.served_ui, request.headers,
+                                                              next_url, selected=not builtin_setup))
             if custom is not None:
                 response = RedirectResponse("/auth/login?" + urlencode({"next": next_url}), status_code=303,
                                             headers=_NO_STORE)
             else:
-                response = HTMLResponse(_login_page(next_url, web_dir=_builtin_web_dir(self.served_ui),
-                                                    head=_appearance_meta(self.served_ui, Request(scope))),
-                                        status_code=401, headers=_NO_STORE)
+                response = HTMLResponse(form, status_code=401, headers=_NO_STORE)
         else:
             response = JSONResponse({"error": "Authentication required."}, status_code=401)
         await response(scope, receive, send)

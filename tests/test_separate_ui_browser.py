@@ -414,10 +414,15 @@ def _signed_session(data_dir: Path, age_sec: int) -> str:
 
 
 def _history_notice(page) -> str:
-    """The Main feed's persistent history note ("Some saved history is not loaded ..."), if shown."""
-    return page.evaluate("""() => [...document.querySelectorAll(
-        '#page-chat .chat-history-status, #page-chat .chat-load-older.has-gaps :is(.chat-load-older-note, .chat-history-gap)')]
-        .filter(node => !node.hidden).map(node => node.textContent.trim()).join(' | ')""")
+    """Main's history facts as a person sees them: the edge's gap ("Some saved history is not loaded ...") and the page's
+    notice of a failed history read, each only while rendered (other notices are not history)."""
+    return page.evaluate("""() => {
+        const seen = node => node.getClientRects().length > 0 && !node.closest('[hidden]');
+        const edge = [...document.querySelectorAll('#page-chat .chat-load-older.has-gaps :is(.chat-load-older-note, .chat-history-gap)')];
+        const notices = [...document.querySelectorAll('#toast-stack .toast-words')]
+            .filter(node => /saved history/i.test(node.textContent));
+        return [...edge, ...notices].filter(seen).map(node => node.textContent.trim()).join(' | ');
+    }""")
 
 
 def _send(page, scope: str, text: str) -> str:
@@ -1029,7 +1034,8 @@ def test_a_fresh_install_is_set_up_without_a_key_through_the_proxy(tmp_path, req
             page.fill("#chat-input", "first words after a keyless setup")
             page.click("#chat-send")
             refused = lambda: [r for r in core.jsonl("logs/events.jsonl") if r.get("type") == "llm_api_error"  # noqa: E731
-                               and "Missing credentials" in str(r.get("error"))]
+                               and ("Missing credentials" in str(r.get("error"))  # the SDK's words, before the route's own
+                                    or "could not get an API key" in str(r.get("error")))]  # credential_refusal
             reply = wait_until(lambda: refused() or page.evaluate(_OK_REPLY, "#chat-messages"), 90,
                                "neither a reply nor a provider error")
             session.shot("3-first-chat")

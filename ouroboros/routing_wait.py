@@ -229,7 +229,7 @@ ADMISSION_ROUTING_ACTIONS = frozenset({"promote_chat_to_task", "route_to_project
 
 def routing_act_fields(root: Path, client_message_id: str, row: Dict[str, Any]) -> Dict[str, Any]:
     """One recorded routing act as every reader shows it: the decision turn's startup
-    receipts and the live observer (``loop_model_call._append_routing_receipts``).
+    receipts and the live observer (``append_routing_receipts``).
 
     A promote or route reads ``scheduled`` only from its admission, read exactly as
     its own waiter reads it (one pass, no wait; the annotation is the negative-only
@@ -263,6 +263,15 @@ def message_routing_acts(root: Path, sources: list) -> list:
     return [routing_act_fields(root, message, row) for message, row in message_receipts(root, sources)]
 
 
+def confirmed_reply_work(own_ref: dict, act: dict) -> str:
+    """A positive late receipt qualifies only an explicitly replyable act of this turn."""
+    work, action = own_ref.get("about_work"), own_ref.get("action")
+    if not work or act["target"] != work or act["action"] != action:
+        return ""
+    statuses = {"delivered", "read"} if action == "steer_task" else {"scheduled"}
+    return work if act["status"] in statuses else ""
+
+
 def routing_act_lines(acts: Any) -> list:
     """One line per act (``routing_act_fields``), oldest first: the observer's row and the
     facts it compares against render the same way."""
@@ -277,3 +286,83 @@ def routing_act_lines(acts: Any) -> list:
 
     return [f"- {act.get('action') or '?'} → {where(act)}: {act.get('status') or 'unknown'}{note(act)}, "
             f"recorded {act.get('ts') or '?'}" for act in sorted(acts, key=lambda row: str(row.get("ts") or ""))]
+
+def append_own_routing_acts(root: Path, own: list[dict], acts: list[dict]) -> set[str]:
+    """Collect late receipts by their own act and return confirmed Reply targets."""
+    replyable = set()
+    for ref in own:  # the exact token answers even when no owner row carries the act
+        message = str(ref.get("client_message_id") or "")
+        row = recorded_act_receipt(root, ref) if message else {}  # in the room a note's relay named for it
+        act = routing_act_fields(root, message, row or ref)
+        if act and (work := confirmed_reply_work(ref, act)):
+            replyable.add(work)
+        if act and act["status"] != "unconfirmed" and act not in acts:
+            acts.append(act)
+    return replyable
+
+
+ROUTING_RECEIPTS_HEADER = "[ROUTING_RECEIPTS]"
+
+
+def append_routing_receipts(ctx: Any) -> bool:
+    """Show the model, at this boundary, the routing acts recorded for the owner message(s) it
+    answers and the recorded outcome of its own acts whose tool result was unconfirmed
+    (``ToolContext.unconfirmed_routing_acts``, read by exact ids even where no owner message
+    carries them): one append-only host row in the projection every reader shares
+    (``routing_wait.routing_act_fields``), only when it changed what the model already read.
+    """
+    tool_ctx = ctx.tools._ctx
+    meta = getattr(tool_ctx, "task_metadata", None)
+    meta = meta if isinstance(meta, dict) else {}
+    delivery = getattr(tool_ctx, "last_owner_delivery", None)
+    message = meta.get("client_message_id")
+    contract = meta.get("routing_contract") if isinstance(meta.get("routing_contract"), dict) else {}
+    room, ref = contract.get("source_chat_id"), meta.get("origin_message_ref")
+    if room is None and isinstance(ref, dict) and ref.get("client_message_id") == message:
+        room = ref.get("chat_id")
+    from ouroboros.chat_annotations import receipt_source_room, routing_source_address
+    from ouroboros.chat_references import TURN_ADDRESS
+    room = receipt_source_room(ref, message, room)
+    address = routing_source_address(ref, room, message)
+    sources = ([(room, message, address)] if message and not meta.get("origin_suppressed")
+               and (address or not meta.get(TURN_ADDRESS)) else [])
+    if isinstance(delivery, dict) and delivery.get("client_message_id") and not delivery.get("origin_suppressed"):
+        sources.append((delivery.get("chat_id"), delivery["client_message_id"], delivery.get("source_row_address", "")))
+    own = [ref for ref in getattr(tool_ctx, "unconfirmed_routing_acts", None) or [] if isinstance(ref, dict)]
+    root = (getattr(tool_ctx, "budget_drive_root", "") or meta.get("budget_drive_root") or ctx.drive_root
+            or getattr(tool_ctx, "drive_root", None))
+    if not (sources or own) or not root or str(meta.get("delegation_role") or "") == "subagent":
+        return False
+    try:
+        lines = routing_act_lines
+
+        root = Path(str(root))
+        acts = message_routing_acts(root, sources)
+        replyable = append_own_routing_acts(root, own, acts)
+        if replyable:
+            tool_ctx._confirmed_reply_works = {*getattr(tool_ctx, "_confirmed_reply_works", ()), *replyable}
+    except Exception:
+        log.debug("routing receipts unreadable at the model boundary", exc_info=True)
+        return False
+    current = lines(acts)
+    shown = None
+    for message in reversed(ctx.messages):
+        text = message.get("content") if isinstance(message, dict) and message.get("role") == "user" else None
+        if isinstance(text, str) and text.startswith(ROUTING_RECEIPTS_HEADER):
+            shown = [line for line in text.splitlines() if line.startswith("- ")]
+            break
+    if shown is None:  # what the turn's own metadata already showed it at start
+        startup = contract.get("message_routing_acts") or (
+            [contract["message_routing_receipt"]] if isinstance(contract.get("message_routing_receipt"), dict) else [])
+        shown = lines([act for act in startup if isinstance(act, dict)])
+    if not current or current == shown:
+        return False
+    ctx.messages.append({"role": "user", "content": "\n".join([
+        f"{ROUTING_RECEIPTS_HEADER} Routing acts recorded so far for the owner message(s) this turn answers "
+        "and late outcomes of its own unconfirmed acts, oldest first — receipts from the routing rail; "
+        "each row identifies the work and its recorded outcome.",
+        *current,
+        *(f"To confirm your handoff to {work}, use finish_task(about_work={work!r}, …)." for work in sorted(replyable)),
+        "Not listed: another turn's act under its own agent-steer id, or an act keyed only to a task id; "
+        "neither links to this message."])})
+    return True

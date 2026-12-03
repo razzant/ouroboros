@@ -11,16 +11,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from pathlib import Path
 from websockets.exceptions import ConnectionClosed
 
 from ouroboros import call_protocol as cp
-from ouroboros.contracts.live_conversation import Audio, CallTool, ContextUpdate, Interrupt, LiveHost, LiveOptions, Respond, ToolOutputs
-from .attention import Attention, attend_tool
+from ouroboros.contracts.live_conversation import Audio, ContextUpdate, Interrupt, LiveHost, Respond, ToolOutputs
+from .attention import Attention
+from .call_setup import NEXT_CONNECTION, RECONNECTING, recorded_call_languages, session_options
 from ouroboros.contracts.realtime import RealtimeSetupError
 from ouroboros.realtime_session import joined
-from ouroboros.ui_language import normalize_language_tag
-from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso
 
 
 # A transport bound, not a judgment: a session that keeps dropping before an answer completes or is interrupted is
@@ -28,151 +26,12 @@ from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso
 # engine announced with `renew` is an expiry, not a drop.
 UNPROVEN_RESUMES = 3
 
-CALL_ENDING_GUIDANCE = (
-    "Use end_call only when the owner wants the whole call to end: says goodbye or asks to hang up. "
-    "An interruption such as 'stop', 'enough' or 'wait' ends the current answer, not the call; "
-    "acknowledge briefly and listen for the next request."
-)
-
-INITIAL_TOOLS = ("send_user_message", "schedule_subagent", "get_task_result")
-
 # How long a call waits for its peers before ending: nobody joining is `not_connected`, everyone
 # leaving is `peers_left` (a transport bound, not a judgment).
 EMPTY_CALL_GRACE_S = 15
-
-CALL_INSTRUCTIONS = """## Live calls
-
-In a call my model is a realtime speech model, and I am still myself: the
-same core, memory, tools and judgment. I speak in the language of the spoken
-conversation whatever the interface language, and call tools myself. I may
-speak first when it helps. Silence is a finished choice: `attend` with no
-change ends my turn without words. What I see rides my turns; `attend` chooses
-how I watch and lets me look now. Work still running is pending, never done; long work becomes a task
-through `schedule_subagent` while we keep talking, and its result reaches me in the
-call; `get_task_result` reads its retained result. Tools not loaded yet are still mine: `list_available_tools`
-names them (a desktop skill, for one, takes screenshots and presses keys) and
-`enable_tools` loads them, so I never say I cannot do something before I have
-looked. A tool result in another language never changes the language I speak.
-My memory, this room and the other rooms are reachable here as in any turn,
-through their own tools. A remote shared frame is its own source, not a
-screenshot of this machine. Links,
-code and lists go to the room's chat through `send_user_message`: saying a
-message or a URL aloud does not deliver it, so when asked to send something I use that
-tool and confirm its result. Typed messages and other turns' replies in the
-room reach me during the call, and my words reach them. In a meeting I speak
-when it helps the people there; their voices are correspondents, not my
-human. Words cut off by an interruption were not heard, so I do not count
-them as said.""" + "\n\n" + CALL_ENDING_GUIDANCE
-
-
-def engine_sentence(model):
-    """The engine and its senses are facts of this call: the owner asks "which model are you on?",
-    and a blind engine must not be asked to look at a screenshot (27.10: a Grok call named an
-    invented vendor and a screenshot's image closed the call)."""
-    senses = ("it hears speech and sees images: the owner's shared screen or camera (Show) and images that tools "
-              "attach; with no frame from Show yet, you have not seen the screen"
-              if model.vision else
-              "it hears speech and does not see images: a remote shared frame or an attached image reaches you as a caption "
-              "naming its exact saved file, and vlm_query with that file_path describes it in text. A desktop screenshot "
-              "is not the remote shared source")
-    caution = (" A silent tool result is not guaranteed silent on this route."
-               if not model.silent_tool_results else "")
-    return f"This call runs on {model.label or model.id}; {senses}." + caution
-
-
-def languages_opening_sentence(languages):
-    if languages:
-        return (f"Speech recognition expects {', '.join(languages)}, as you recorded for these calls; the first is "
-                f"the owner's language, so greet in it and stay in the spoken language. When someone "
-                "speaks a language that is not listed, record the new list with set_call_languages. Recognition "
-                "can still take one language for another: when unsure, ask rather than switch.")
-    return ("Speech recognition has no languages recorded for these calls yet and guesses each utterance: assume "
-            "the owner's language from this room's correspondence and your memory and record it right away with "
-            "set_call_languages, the owner's first; ask when unsure.")
-
-
-def language_tags(raw):
-    if not isinstance(raw, (list, tuple)):
-        raise ValueError("languages must be a list of language tags such as ru-RU")
-    kept = []
-    for item in raw:
-        tag = normalize_language_tag(item) if isinstance(item, str) else None
-        if not tag:
-            raise ValueError(f"not a language tag: {item!r} (use tags such as ru-RU or en-US)")
-        if tag not in kept:
-            kept.append(tag)
-    return tuple(kept)
-
-
-def recorded_call_languages(state_dir, binding_id=""):
-    if state_dir is None:
-        return ()
-    data = read_json_dict(Path(state_dir) / "call_languages.json") or {}
-    bindings = data.get("bindings") if isinstance(data.get("bindings"), dict) else {}
-    entry = bindings.get(binding_id) if binding_id else data.get("owner")
-    try:
-        return language_tags(entry.get("languages")) if isinstance(entry, dict) else ()
-    except ValueError:
-        return ()
-
-
-def record_call_languages(state_dir, languages, *, binding_id=""):
-    kept = language_tags(languages)
-    entry = {"languages": list(kept), "recorded_at": utc_now_iso()}
-    def mutate(current):
-        if binding_id:
-            bindings = current.get("bindings") if isinstance(current.get("bindings"), dict) else {}
-            current["bindings"] = {**bindings, binding_id: entry}
-        else:
-            current["owner"] = entry
-        return current
-    update_json_locked(Path(state_dir) / "call_languages.json", mutate)
-    return kept
-
-
-def call_tools(state_dir):
-    async def end_call(host, arguments):
-        if arguments:
-            raise ValueError("end_call takes no arguments")
-        host.hub.end_by_ouroboros()
-        return "The call ends once your goodbye has been heard."
-
-    async def set_languages(host, arguments):
-        if not isinstance(arguments, dict) or set(arguments) != {"languages"}:
-            raise ValueError("set_call_languages takes a languages list")
-        languages = record_call_languages(state_dir, arguments["languages"], binding_id=host.hub.spec.presence_binding_id)
-        if languages != host.state.get("languages", ()):
-            host.state.update(languages=languages, refit_after_answer=True)
-        if not languages:
-            return "Recorded: no languages. Speech recognition guesses each utterance again from the next pause."
-        return (f"Recorded: speech recognition expects {', '.join(languages)} from the next pause, "
-                "and later calls start with it.")
-
-    return (
-        CallTool("end_call", CALL_ENDING_GUIDANCE + " Say your goodbye first; the call ends once it has been heard.",
-                 {"type": "object", "properties": {}, "additionalProperties": False}, end_call, silent=True),
-        CallTool("set_call_languages", "Record the languages speech recognition should expect in calls with these people, the most "
-                 "spoken first, as BCP-47 tags such as ru-RU or en-US; an empty list lets recognition guess "
-                 "each utterance again. Judge them from the correspondence and your memory, and add a language "
-                 "you hear someone use. Recognition takes the list at the next pause and later calls start "
-                 "with it. It never decides the language you answer in.",
-                 {"type": "object", "properties": {"languages": {"type": "array", "items": {"type": "string"}}},
-                  "required": ["languages"], "additionalProperties": False}, set_languages),
-        attend_tool(),
-    )
-
-
-def session_options(host, resume_handle=""):
-    config, honours = host.config, host.model.honours
-    languages = tuple(host.state.get("languages", ()))
-    knobs = {key: getattr(config, key) for key in ("pause", "interruptions", "thinking", "search") if key in honours}
-    if "thinking" in knobs and knobs["thinking"] not in host.model.thinking_levels:
-        knobs["thinking"] = host.model.thinking_default or host.model.thinking_levels[0]
-    return LiveOptions(voice=config.voice, resume_handle=resume_handle,
-        languages=languages if "languages" in honours else (),
-        instructions="\n\n".join(filter(None, (CALL_INSTRUCTIONS, engine_sentence(host.model),
-                                                languages_opening_sentence(languages), config.instructions))),
-        **knobs)
+# How long a recognition-language change waits for its engine's acknowledgement before the list goes the renewal way
+# (a transport bound on one echo, not a judgment).
+LANGUAGE_ECHO_S = 10
 
 
 async def run(host: LiveHost, *, state_dir=None):
@@ -210,6 +69,7 @@ class _Call:
         self.tool_refit = asyncio.Event()
         self.pending_offers = []
         self.attention = host.state["attention"] = Attention(host)
+        host.state["take_languages"] = self.take_languages
         self.participants, self.meeting_speakers = {}, set()
         self.session = self.last_session = None
         self.played, self.audio_ms, self.pending_spoken = {}, {}, {}
@@ -223,7 +83,8 @@ class _Call:
         self.ever_attached = False
         self.peer_info = {}
         self.share_kinds = self.attention.kinds
-        self.renewing = self.resume = self.provider_closed = False
+        # A language call's unanswered update armed the switch: its batch's end requests it; poll, mail, offers wait.
+        self.renewing = self.resume = self.provider_closed = self.language_switch = False
         self.connection_resumed = False
         self.renewal_deadline = None
         self.input_rate = self.output_rate = 0
@@ -232,6 +93,7 @@ class _Call:
         self.session_ended = asyncio.Event()  # set when the current connection is gone
         self.preparing = None
         self.preparing_options = None
+        self.language_policy = None
         self.failed_preparation_revision = None
         # What waits for a connection, in order: one connection-owned worker sends it (delivery).
         self.deferred_tool_outputs = []
@@ -340,6 +202,7 @@ class _Call:
             opening = self.session_ended
             try:
                 if lease is not None:
+                    self.host.state["recognition"] = tuple(self.host.state.get("languages", ()))  # its promise held
                     try:
                         result = await lease.run(self.consume)
                         if result or self.preparing is None or not self.preparation_ready():
@@ -350,6 +213,8 @@ class _Call:
                             raise
                         lease = None
                 if lease is None:
+                    if not handle:  # a fresh session's recognition holds the recorded list it opens with
+                        self.host.state["recognition"] = tuple(self.host.state.get("languages", ()))
                     result = await self.host.session(self.consume, session_options(self.host, handle))
             except RealtimeSetupError as exc:
                 if exc.code != 'prepared_stale' or not handle:
@@ -366,11 +231,14 @@ class _Call:
             handle = result
 
     async def consume(self, session):
+        previous = self.last_session
         self.session = self.last_session = session
+        self.language_policy = getattr(session, "languages_take_effect", None)  # read between connections too
         self.resume_tool_output = None
         self.expiry_announced = False
+        if not self.resume or self.declared_anew(previous, session):
+            self.delivered_catalog = None  # this connection's opening declared the catalog the engine holds now
         if not self.resume:
-            self.delivered_catalog = None
             self.conversation += 1  # calls an earlier conversation issued can no longer be answered natively
         self.connection_resumed = self.resume
         self.session_ended = asyncio.Event()
@@ -461,6 +329,14 @@ class _Call:
                 await joined(self.finalize())
 
     @staticmethod
+    def declared_anew(previous, session):
+        """A native resume whose fit selected other tools: its opening declares them (Gemini's resumed setup carries
+        its selected tools), so they replace the catalog the conversation was last delivered; an unchanged selection
+        keeps that record."""
+        before, now = (getattr(getattr(item, 'selected', None), 'tools_json', None) for item in (previous, session))
+        return before is not None and now is not None and before != now
+
+    @staticmethod
     def owed_calls(output):
         return {row.get('tool_call_id') for row in output.messages
                 if row.get('role') == 'tool' and row.get('tool_call_id') not in output.silent}
@@ -476,7 +352,7 @@ class _Call:
         result = await session.send(output)
         self.sent_unrecorded(session, output.messages)
         self.retire_calls(output.messages)  # answered natively
-        if self.conversation == current:  # a replacement records its own deliveries
+        if self.conversation == current and self.session is session:  # the replacement owns its own delivery record
             # Adapters may distinguish native response writes from pixels
             # and queue acceptance. Older sessions keep send-boundary order.
             if getattr(session, 'resume_after_tool_response', False) is not None:
@@ -527,7 +403,8 @@ class _Call:
         fit_due = self.host.renewal_due() or self.renewing or self.host.state.get("refit")
         if fit_due or self.pending_context_rows or not self.connected.is_set():
             self.pending_context_rows.extend(rows)  # behind older mail, for the worker or the coming fit
-            if self.connected.is_set() and (not fit_due or self.request_renewal() is False):
+            if self.connected.is_set() and (
+                    not fit_due or not self.language_switch and self.request_renewal() is False):
                 self.delivery_due.set()
             return
         # Typed words go at once and only this write holds them. A failed or cancelled one returns them, the pointer still
@@ -568,6 +445,35 @@ class _Call:
             deadline = time.monotonic() + float(within)
             self.renewal_deadline = min(self.renewal_deadline, deadline) if self.renewal_deadline else deadline
 
+    async def take_languages(self, languages):
+        """The serving connection takes recorded languages in place when its adapter offers ``update_languages``;
+        None leaves them to a renewal. The wait ends at its answer, the connection's end or LANGUAGE_ECHO_S."""
+        session, ended = self.session, self.session_ended
+        update = getattr(session, "update_languages", None)
+        policy = getattr(session, "languages_take_effect", None) or self.language_policy
+        if update is None and policy == NEXT_CONNECTION:
+            return NEXT_CONNECTION  # setup-only engine, connected or between connections (a resume keeps its setting)
+        if update is None or not self.connected.is_set():
+            return None
+        if getattr(session, "language_update_unanswered", False) and self.host.state.get("refit"):
+            return RECONNECTING  # an earlier unanswered update is already switching: the fresh connection takes this list
+        asked, gone = asyncio.ensure_future(update(languages)), asyncio.ensure_future(ended.wait())
+        try:
+            await asyncio.wait((asked, gone), timeout=LANGUAGE_ECHO_S, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (asked, gone):
+                task.cancel()
+            await asyncio.gather(asked, gone, return_exceptions=True)
+        if asked.cancelled() or asked.exception() is not None or self.session is not session:
+            if self.session is session and getattr(session, "language_update_unanswered", False):
+                # Written and never answered: what waits behind it (this result included) is released only with this
+                # connection, so the withheld-result refit switches now and the old socket retires with its late echo.
+                # Its batch's end requests the switch: a later language call in it may still change the list.
+                self.host.state["refit"] = self.language_switch = True
+                return RECONNECTING
+            return None  # unsent, refused or replaced: the list goes the renewal way
+        return asked.result()
+
     def preparation_ready(self):
         return self.preparing is None or (self.preparing.done() and not self.preparing.cancelled()
                                          and self.preparing.exception() is None)
@@ -576,25 +482,46 @@ class _Call:
         task = self.preparing
         if task is None or not task.done() or not task.cancelled() and task.exception() is None:
             return
-        self.preparing = None
         try:
             await task
         except RealtimeSetupError as exc:
-            if exc.code == 'prepared_stale':
-                return  # the existing sequential fallback can now take the quiet boundary
             if exc.code != 'context_capacity':
+                self.preparing = None
+                if exc.code == 'prepared_stale':
+                    return  # the existing sequential fallback can now take the quiet boundary
                 raise  # credentials, quota and policy keep their terminal contract
-            revision = getattr(exc, 'source_revision', None)
-        except (OSError, ConnectionClosed) as exc:
+            revision, rejected = getattr(exc, 'source_revision', None), getattr(exc, 'proposed_schemas', None)
+        except BaseException as exc:
             from ouroboros.realtime_session import transport_loss
-            if transport_loss(exc):
+            self.preparing = None
+            if isinstance(exc, (OSError, ConnectionClosed)) and transport_loss(exc):
                 return
             raise
+        # The failed preparation stays visible until the rollback is recorded: "no preparation" must not read as a
+        # ready successor and retire the serving socket meanwhile.
         self.failed_preparation_revision = revision if revision is not None else self.preparing_revision
         self.renewing = self.resume = False
         self.renewal_deadline = None
+        note, restore = None, getattr(self.host, 'restore_serving_catalog', None)
+        try:
+            if restore is not None and rejected is not None:
+                serving = self.serving_catalog()
+                note = await restore(rejected, serving, revision)
+        finally:
+            self.preparing = None
+        if note is not None:
+            self.failed_preparation_revision = getattr(self.host, '_history_version', None)
+            # The note rides the deferred enable_tools output that carried the refused tools, else it waits as a row.
+            for i in reversed(range(len(self.deferred_tool_outputs))):
+                output, offers = self.deferred_tool_outputs[i]
+                if output is not None and offers is not None and list(output.tools) == rejected:
+                    self.deferred_tool_outputs[i] = (
+                        ToolOutputs((*output.messages, note), serving, silent=output.silent), offers)
+                    break
+            else:
+                self.pending_context_rows.append(note)
         current = getattr(self.host, "_history_version", None)
-        if revision is not None and current is not None and revision != current:
+        if note is None and revision is not None and current is not None and revision != current:
             self.request_renewal()  # the changed view gets its fit before the old socket can refuse
             return
         self.host.state.pop('refit', None)
@@ -658,10 +585,19 @@ class _Call:
             await self.connected.wait()
             if self.owed_calls(output):
                 self.response_open = True
+            refit = False
             tools = output.tools if offers is None else self.serving_catalog()
+            if offers is None and self.connection_resumed and getattr(self.session, 'selected', None) is not None:
+                # The result survives a failed write, not a full catalog from before this opening's fit.
+                tools = tuple(self.host.schemas)
+                needs_renewal = getattr(self.session, 'tools_need_renewal', None)
+                if needs_renewal is not None and needs_renewal(tools):
+                    tools, refit = self.serving_catalog(), True
             await self.custody_write(self.send(ToolOutputs(rows, tools, silent=output.silent)))
             self.deferred_tool_outputs.pop(0)
             self.pending_offers[:] = [row for row in self.pending_offers if all(row is not offer for offer in offers or ())]
+            if refit:
+                self.request_renewal()  # a genuine new declaration follows the result at a quiet boundary
         rows = tuple(self.pending_context_rows)
         if rows and not self.tool_refit.is_set():
             try:
@@ -890,7 +826,7 @@ class _Call:
             finally:
                 for _ in calls:
                     self.tool_queue.task_done()
-                self.tools_running = False
+                self.tools_running = self.language_switch = False
                 self.hub.send_activity("idle")
 
     async def write_admitted(self, output, conversation):
@@ -1203,7 +1139,7 @@ class _Call:
                     await self.rows.join()
                     if self.quiet() and await self.host.apply_context_view():
                         self.request_renewal()
-                if (self.host.renewal_due() or self.host.state.get("refit")
+                if (self.host.renewal_due() or self.host.state.get("refit") and not self.language_switch
                         or self.host.state.get("refit_after_answer") and self.quiet()):
                     self.request_renewal()
                 if self.renewing:
@@ -1319,7 +1255,7 @@ class _Call:
         if not self.pending_offers or not self.connected.is_set() or not self.quiet():
             return
         if self.host.renewal_due() or self.host.state.get("refit") or self.host.state.get("refit_after_answer"):
-            if self.request_renewal() is not False:
+            if self.language_switch or self.request_renewal() is not False:
                 return
             await self.guard_serving(self.pending_offers)
         self.attention.include_images(self.pending_offers)

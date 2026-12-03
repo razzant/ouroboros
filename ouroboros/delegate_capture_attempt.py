@@ -41,6 +41,7 @@ def failure_retry(exc):
 
 
 def output_owed(entry):
+    """The final output still owes work. Earlier-answer debt lives in the published output itself."""
     return (not entry.output_source or not entry.output_complete
             or entry.output_terminal_sha != entry.terminal_source.get("sha256"))
 

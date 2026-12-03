@@ -659,7 +659,7 @@ def test_a_malformed_write_count_is_unknown_on_the_row_and_reads_no_tariff(
     from ouroboros import pricing
     from ouroboros.gateway.cost_period import cost_period
     from ouroboros.llm import LLMClient
-    from ouroboros.llm_routing import OPENROUTER_BASE_URL
+    from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
 
     model = "vendor/model"
     tariff = pricing.PricingSchedule((1, 0, 3, 0))
@@ -1688,7 +1688,7 @@ def test_a_paid_reply_means_the_same_amount_in_the_ledger_and_the_loop(data_root
     audio tokens are not text: no text estimate in either lane, and the reply's own bill, zero included, stays."""
     from ouroboros import pricing
     from ouroboros.llm import LLMClient
-    from ouroboros.llm_routing import OPENROUTER_BASE_URL
+    from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
 
     model = "vendor/model"
     monkeypatch.setattr(pricing, "get_pricing", lambda **_: {model: pricing.PricingSchedule((1, 0, 3, 2))})
@@ -1732,7 +1732,7 @@ def test_an_absent_text_count_keeps_its_class_rate_required_for_a_received_reply
     known rate keeps the existing estimate."""
     from ouroboros import pricing
     from ouroboros.llm import LLMClient
-    from ouroboros.llm_routing import OPENROUTER_BASE_URL
+    from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
 
     model = "vendor/model"
     tariff = pricing.PricingSchedule(rates, cache_write_1h=11.0)

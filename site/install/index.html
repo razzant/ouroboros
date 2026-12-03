@@ -47,26 +47,29 @@
       <article>
         <p class="download-platform">macOS 12+ · Apple silicon only</p>
         <h2>macOS</h2>
-        <a data-release-download="macos-arm64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.12.1/Ouroboros-7.12.1.dmg">Download for macOS (.dmg)</a>
+        <a data-release-download="macos-arm64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.13.2/Ouroboros-7.13.2.dmg">Download for macOS (.dmg)</a>
         <p>Open the DMG, drag <code>Ouroboros.app</code> to Applications, then launch it from Applications.</p>
       </article>
-      <article>
+      <article id="windows">
         <p class="download-platform">Windows x64</p>
         <h2>Windows</h2>
-        <a data-release-download="windows-x64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.12.1/Ouroboros-7.12.1-windows-x64.zip">Download for Windows (.zip)</a>
-        <p>Extract the ZIP to a permanent folder, open the <code>Ouroboros</code> folder, and run <code>Ouroboros.exe</code>.</p>
+        <div class="download-actions">
+          <a data-release-download="windows-setup-x64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.13.2/Ouroboros-Setup-7.13.2-windows-x64.exe">Download for Windows (.exe)</a>
+          <a data-release-download="windows-x64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.13.2/Ouroboros-7.13.2-windows-x64.zip">Portable ZIP (.zip)</a>
+        </div>
+        <p>Run the signed per-user installer (<code>.exe</code>) and open Ouroboros from the Start menu, or extract the portable ZIP (<code>.zip</code>) to a permanent folder and run <code>Ouroboros.exe</code>.</p>
       </article>
       <article id="linux">
         <p class="download-platform">Linux x86_64</p>
         <h2>Linux</h2>
         <div class="download-actions">
-          <a data-release-download="linux-deb-amd64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.12.1/ouroboros_7.12.1_amd64.deb">Debian / Ubuntu / Astra (.deb)</a>
-          <a data-release-download="linux-rpm-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.12.1/ouroboros-7.12.1-1.x86_64.rpm">Fedora / RHEL (.rpm)</a>
-          <a data-release-download="linux-rpm-red80-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.12.1/ouroboros-7.12.1-1.red80.x86_64.rpm">RED OS 8 (.rpm)</a>
-          <a data-release-download="linux-appimage-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.12.1/Ouroboros-7.12.1-linux-x86_64.AppImage">Portable AppImage</a>
-          <a data-release-download="linux-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.12.1/Ouroboros-7.12.1-linux-x86_64.tar.gz">tar.gz archive</a>
+          <a data-release-download="linux-deb-amd64" class="btn btn-primary" href="https://github.com/razzant/ouroboros/releases/download/v7.13.2/ouroboros_7.13.2_amd64.deb">Debian / Ubuntu / Astra (.deb)</a>
+          <a data-release-download="linux-rpm-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.13.2/ouroboros-7.13.2-1.x86_64.rpm">Fedora / RHEL (.rpm)</a>
+          <a data-release-download="linux-rpm-red80-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.13.2/ouroboros-7.13.2-1.red80.x86_64.rpm">RED OS 8 (.rpm)</a>
+          <a data-release-download="linux-appimage-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.13.2/Ouroboros-7.13.2-linux-x86_64.AppImage">Portable AppImage</a>
+          <a data-release-download="linux-x86_64" class="btn btn-quiet" href="https://github.com/razzant/ouroboros/releases/download/v7.13.2/Ouroboros-7.13.2-linux-x86_64.tar.gz">tar.gz archive</a>
         </div>
-        <p>Prefer the package for your distribution. Use the AppImage or archive on other distributions; Git must already be installed.</p>
+        <p>Prefer the package for your distribution. Use the AppImage or archive on other distributions; they use the system Git when there is one and carry their own otherwise.</p>
       </article>
     </div>
 
@@ -75,7 +78,7 @@
     <section class="install-primary" aria-labelledby="macos-quick-start">
       <h2 id="macos-quick-start">macOS quick start</h2>
       <ol class="install-steps">
-        <li>Click <a data-release-download="macos-arm64" href="https://github.com/razzant/ouroboros/releases/download/v7.12.1/Ouroboros-7.12.1.dmg">Download for macOS (.dmg)</a>.</li>
+        <li>Click <a data-release-download="macos-arm64" href="https://github.com/razzant/ouroboros/releases/download/v7.13.2/Ouroboros-7.13.2.dmg">Download for macOS (.dmg)</a>.</li>
         <li>Open the DMG and drag <code>Ouroboros.app</code> onto the <strong>Applications</strong> shortcut.</li>
         <li>Open Ouroboros from Applications. If macOS refuses to open it, choose <strong>Open Anyway</strong> in <strong>System Settings → Privacy &amp; Security</strong> (on macOS 14 and earlier, right-clicking the app and choosing <strong>Open</strong> also works).</li>
       </ol>
@@ -103,10 +106,10 @@ brew install --cask razzant/ouroboros/ouroboros
     <p>The desktop downloads already contain an optional CLI installer. On macOS, after copying the app to Applications, double-click <code>Install CLI.command</code> in the mounted DMG; after a Homebrew install, run the last command under <a href="#homebrew">Homebrew on macOS</a>. On Linux use <code>./Ouroboros/bin/install-ouroboros-cli</code>; on Windows use <code>Ouroboros\bin\install-ouroboros-cli.cmd</code>. The installer creates a user-local <code>ouroboros</code> command without sudo.</p>
 
     <h2 id="reinstall">Reinstall, move or remove</h2>
-    <p><code>~/Ouroboros</code> (data, memory and the code Ouroboros runs) is the installation; the app is a replaceable host. To replace or move the app, quit Ouroboros, put the new copy in place and open it: your data and code stay, and skill packages and sign-in startup follow the new copy at its next start. A new app changes only the bundled Python, SQLite and Node, never the code in <code>~/Ouroboros/repo</code>; in-app Update changes the code. <strong>Settings → This computer → About</strong> and the Updates page show both versions, and Ouroboros sees them in its host facts. Quit also stops this installation's own Claudexor engine, ending any run on it; Restart and Update keep it running unless the code they start pins a different engine that is not older, which then replaces it and ends the runs on it.</p>
+    <p><code>~/Ouroboros</code> (data, memory and the code Ouroboros runs) is the installation; the app is a replaceable host. To replace or move the app, quit Ouroboros, put the new copy in place and open it: your data and code stay, skill packages follow the new copy, and sign-in startup follows it once the old copy is no longer at its previous path (if you keep both copies on disk, re-enable sign-in startup in Settings in the copy you want). A new app changes only the bundled Python, SQLite and Node, never the code in <code>~/Ouroboros/repo</code>; in-app Update changes the code. <strong>Settings → This computer → About</strong> and the Updates page show both versions, and Ouroboros sees them in its host facts. Quit also stops this installation's own Claudexor engine, ending any run on it; Restart and Update keep it running unless the code they start pins a different engine that is not older, which then replaces it and ends the runs on it.</p>
     <ul>
       <li><strong>macOS:</strong> drag the new <code>Ouroboros.app</code> onto Applications and choose Replace, then open it from Applications in Finder: Spotlight can take a while to list a new copy while it indexes. Do not run Ouroboros from the disk image.</li>
-      <li><strong>Windows:</strong> keep the extracted folder in one permanent place and run it from there, never from inside the ZIP. To update, quit, remove the old folder and extract the new ZIP to the same place.</li>
+      <li><strong>Windows:</strong> keep a portable ZIP folder in one permanent place and run it from there, never from inside the ZIP; to update, quit and replace it with the new extracted folder. With the per-user installer (on releases that ship <code>.exe</code>), quit Ouroboros and run the new installer to update, or remove it from Installed Apps (your <code>~/Ouroboros</code> data stays). Moving from a portable ZIP to the installer keeps your <code>~/Ouroboros</code> data; if you enabled sign-in startup or installed the optional CLI from the ZIP copy, re-enable sign-in startup in Settings in the installed copy and rerun <code>bin\install-ouroboros-cli.cmd --force</code> from it.</li>
       <li><strong>AppImage:</strong> keep one file at a fixed path and replace it under the same name. <strong>tar.gz:</strong> keep one fixed folder. <strong>deb/rpm:</strong> update with your package manager. <strong>Homebrew:</strong> <code>brew upgrade</code> or <code>brew reinstall</code> (above).</li>
       <li>After moving the app, run Install CLI again: the <code>ouroboros</code> command points at one copy.</li>
       <li>Before removing the app, turn off “Start Ouroboros on the host computer when you sign in” and delete the <code>ouroboros</code> command (<code>~/.local/bin/ouroboros</code>, or <code>%LOCALAPPDATA%\Ouroboros\bin\ouroboros.cmd</code> on Windows).</li>

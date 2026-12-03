@@ -5,7 +5,7 @@
 
 import { accountRows, accountName, accountModelUnsupported } from './claudexor_status_store.js';
 import { formatRelativeAge } from './ui_helpers.js';
-import { API_PROVIDER_LABELS, META_PART_SEPARATOR, harnessPresentation } from './harness_presentation.js';
+import { API_PROVIDER_LABELS, META_PART_SEPARATOR, apiRouteParts, harnessPresentation, sourcePresentation } from './harness_presentation.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
@@ -75,25 +75,23 @@ export function parseModelSource(value) {
         return { source: `subscription:${split < 0 ? target : target.slice(0, split)}`,
             model: split < 0 ? '' : target.slice(split + 1) };
     }
-    const split = raw.indexOf('::');
-    if (split < 0) return { source: DEFAULT_API_PROVIDER, model: raw };
     // A source is a provider kind, or `kind@name` for a key added under Accounts; `kind@default`
     // is the built-in key's long spelling (provider_models.parse_model_route canonicalizes it too).
-    const head = raw.slice(0, split);
-    const at = head.indexOf('@');
-    const kind = at < 0 ? head : head.slice(0, at);
     // A head that names no known kind is NOT a connection: the runtime reads the whole spelling as one opaque
-    // OpenRouter id (provider_models.parse_model_route), so `vendor::family/model` is OpenRouter's model and
-    // never a `vendor` key. A known kind stays its own lane.
-    if (!API_PROVIDER_ORDER.includes(kind)) return { source: DEFAULT_API_PROVIDER, model: raw };
-    const name = at < 0 ? '' : head.slice(at + 1);
-    return { source: !name || name === 'default' ? kind : `${kind}@${name}`, model: raw.slice(split + 2) };
+    // OpenRouter id (the shared grammar apiRouteParts), so `vendor::family/model` is OpenRouter's model and
+    // never a `vendor` key. A known kind stays its own lane; a head the resolver refuses (a malformed name, a
+    // `claudexor@` head) says `valid: false` and keeps its exact spelling through composeModelSource, so the editor never
+    // rewrites a stored route.
+    const { kind, connection: name, named, model, valid, opaque } = apiRouteParts(raw);
+    const refused = valid ? {} : { valid: false };
+    if (opaque || kind === 'claudexor') return { source: DEFAULT_API_PROVIDER, model: raw, ...refused };
+    return { source: named && !(valid && name === 'default') ? `${kind}@${name}` : kind, model, ...refused };
 }
 
 /**
  * A catalog entry's exact identity: the `provider_id` and opaque `id` the catalog states (the wire shape of
  * `gateway/models._build_model_catalog_entry`), else the legacy value read by the route grammar. The explicit pair
- * is authoritative: an OpenRouter model whose id holds `::` is listed bare, and reparsing that value would name
+ * is authoritative: a legacy OpenRouter row can list an opaque id containing `::` bare, where reparsing would name
  * another connection's model. A subscription's entry names its source, not the engine; the local lane's entry
  * names the local lane, never a provider.
  */
@@ -114,6 +112,9 @@ export function composeModelSource(source, model) {
     if (source.startsWith('subscription:')) return `claudexor::${source.slice(13)}=${value}`;
     return source === 'openrouter' ? value : `${source}::${value}`;
 }
+
+/** Explicit file paths in a local-model draft, independent of the browser's OS (the host checks existence). */
+export const isLocalFilesystemSource = (value) => /^(?:[/~]|\\|[a-z]:[/\\]|\.\.?[/\\])/i.test(String(value || '').trim());
 
 // Owner-facing order of the direct API providers. OpenRouter first because an
 // unprefixed model id routes through it; the rest follow the settings order.
@@ -336,12 +337,34 @@ export function routeModelFields(route, modelSources = [], { providerProfiles = 
         harness: subscription ? String(descriptor?.credentialHarness || '') : '' };
 }
 
-/** The editor composes the stored spelling; the owner never types a `::` prefix. */
-export function routeTargetFromModel(route, model) {
+function catalogTarget(current, source, model, selectionValue, saved) {
+    const { source: pickedSource, model: pickedModel, valid } = parseModelSource(selectionValue);
+    if (valid === false || pickedSource !== source || pickedModel !== model) return current;
+    // Filtering changes the editable draft, not the spelling of the route we loaded.
+    const matches = (value) => {
+        const before = parseModelSource(value);
+        return before.valid !== false && before.source === source && before.model === model;
+    };
+    return matches(saved) ? saved : matches(current) ? current : selectionValue;
+}
+
+/** Catalog input: undefined for typing; null for a stale or unchanged pick, restoring the field's native text. */
+export function routeCatalogPick(event, current, source = parseModelSource(current).source, saved) {
+    const selection = event.detail?.selectionValue;
+    if (!selection) return undefined;
+    const target = catalogTarget(current, source, event.target.value, selection, saved);
+    if (target !== current) return target;
+    event.target.value = parseModelSource(current).model;
+    return null;
+}
+
+/** The editor composes the stored spelling for manual input, including explicitly typed routes. */
+export function routeTargetFromModel(route, model, selectionValue) {
     if (route?.kind === ROUTE_KIND_AGENT_SESSION) {
         return composeSessionTarget(splitSessionTarget(route.target_id).harness, model);
     }
     const { source, subscription, provider } = routeModelFields(route);
+    if (selectionValue) return catalogTarget(route.target_id, subscription ? `subscription:${source}` : provider, model, selectionValue);
     if (subscription) {
         return composeModelSource(`subscription:${source}`, model) || `claudexor::${source}=`;
     }
@@ -369,7 +392,7 @@ function routeCatalogItems(route, items = []) {
     // The Local row is a model with no route: `use_local` reaches it, never a spelling a route could store, so a
     // route's chooser never offers it — whatever its value happens to parse to.
     return items.filter((item) => !item?.use_local
-        && (!wanted || parseModelSource(item?.value || item?.id || item).source === wanted)
+        && (!wanted || catalogEntryIdentity(item).source === wanted)
         && (!pin || !item?.credential_profile_id || item.credential_profile_id === pin));
 }
 
@@ -469,7 +492,8 @@ export function catalogModelOptions(items = []) {
     for (const item of items) {
         const value = String(item?.value || item?.id || item);
         const name = String(item?.name || item?.label || '');
-        if (!values.has(value)) values.set(value, { value, label: value, named: false, live: false, resolved: new Set(), prices: new Set() });
+        if (!values.has(value)) values.set(value, { value, label: value, named: false, live: false, resolved: new Set(),
+            prices: new Set(), selectionValue: item?.selectionValue });
         const current = values.get(value);
         if (name && !current.named) Object.assign(current, { label: name, named: true });
         if (item?.origin !== 'hint') current.live = true;
@@ -477,26 +501,33 @@ export function catalogModelOptions(items = []) {
         if (typeof resolved === 'string' && resolved && resolved !== value) current.resolved.add(resolved);
         current.prices.add(modelPriceWords(item));
     }
-    return [...values.values()].map(({ value, label, live, resolved, prices }) => {
+    return [...values.values()].map(({ value, label, live, resolved, prices, selectionValue }) => {
         const named = resolved.size === 1 ? `${value} → ${[...resolved][0]}` : label;
         const meta = prices.size === 1 ? [...prices][0] : '';
-        return { value, label: live ? named : `${named} (shipped list)`, ...(meta ? { meta } : {}) };
+        return { value, label: live ? named : `${named} (shipped list)`, ...(meta ? { meta } : {}),
+            ...(selectionValue ? { selectionValue } : {}) };
     });
 }
 
-/** Suggestions carry the model alone; the source select already names the provider. */
+/** Native names shown under the selected source. */
 export function routeModelSuggestions(route, items = []) {
-    return routeCatalogItems(route, items)
-        .map((item) => parseModelSource(String(item?.value || item?.id || item)).model);
+    return routeCatalogItems(route, items).map((item) => catalogEntryIdentity(item).model);
+}
+
+/** A route editor displays the native name; a catalog pick carries the exact binding beside it. */
+export function catalogRouteModelOption(item) {
+    const value = String(item?.value || item?.id || item);
+    const { source, model } = catalogEntryIdentity(item);
+    const parsed = parseModelSource(value);
+    const selectionValue = parsed.valid !== false && parsed.source === source && parsed.model === model
+        ? value : source.startsWith('subscription:') ? `claudexor::${source.slice(13)}=${model}` : `${source}::${model}`;
+    return { ...(typeof item === 'object' ? item : {}), value: model, selectionValue };
 }
 
 /** Catalog suggestions, not an entitlement or context claim for the selected account. */
 export function routeModelInputHtml(attrs, route, items, listId, { placeholder = 'Choose a model', programs = [] } = {}) {
-    const values = catalogModelOptions(routeCatalogItems(route, items).map((item) => {
-        const value = String(item?.value || item?.id || item);
-        return { ...(typeof item === 'object' ? item : {}), value: parseModelSource(value).model };
-    }));
-    return modelChooserHtml(attrs, routeModelFields(route).model, listId, values, { placeholder, programs });
+    const values = routeCatalogItems(route, items).map(catalogRouteModelOption);
+    return modelChooserHtml(attrs, routeModelFields(route).model, listId, catalogModelOptions(values), { placeholder, programs });
 }
 
 /** Catalog repaint owns suggestions and native option labels, never a draft node. */
@@ -630,7 +661,9 @@ export function sourceIdentityParts(route, {
     // its chip names no API provider whose catalog or tariff it never touches.
     if (fields.local) return [{ kind: 'static', text: 'Local' }, { kind: 'static', text: 'model' }];
     return fields.subscription
-        ? [{ kind: 'authored', text: fields.sourceLabel || fields.source }, { kind: 'static', text: 'model' }]
+        // The source's name is the one visual answer (harness_presentation.sourcePresentation): the record's label
+        // when one is held, else its own known name — the id's spelling alone never picks a brand.
+        ? [{ kind: 'authored', text: sourcePresentation(fields.source, modelSources).label }, { kind: 'static', text: 'model' }]
         : [{ kind: 'static', text: 'API' }, { kind: 'authored', text: fields.providerLabel }];
 }
 
@@ -681,7 +714,8 @@ function undiscoveredLabel(value, known) {
  * a surface that cannot deliver a group omits it instead of renaming it.
  * @param {object} args
  * @param {Array} [args.harnesses] discovered agent harnesses
- * @param {Array} [args.modelSources] discovered subscription model sources
+ * @param {Array} [args.modelSources] subscription model sources offered for selection
+ * @param {Array} [args.sourceDescriptors] held records for presentation, including sources not offered here
  * @param {Array<{id:string,label?:string}>} [args.providers] configuredApiProviders() output
  * @param {Array} [args.connections] apiConnections() output, naming a saved choice that cannot send
  * @param {string} [args.currentChoice] the saved choice, so it survives a read gap
@@ -692,7 +726,7 @@ function undiscoveredLabel(value, known) {
  * @param {object} [args.providerProfiles] setup-contract profiles, for a saved provider's label
  */
 export function routeChoiceGroups({
-    harnesses = [], modelSources = [], providers = [], connections = [], currentChoice = '',
+    harnesses = [], modelSources = [], sourceDescriptors = modelSources, providers = [], connections = [], currentChoice = '',
     catalogKnown = true, sourcesKnown = catalogKnown, accountsKnown = true, includeSessions = true,
     includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false,
 } = {}) {
@@ -712,12 +746,16 @@ export function routeChoiceGroups({
             label: `${harnessPresentation(savedChoice.slice('session:'.length)).label} (agent) · ${catalogKnown ? 'not in discovery' : 'not checked'}`,
         });
     }
+    // A source option is named by the one visual answer (harness_presentation.sourcePresentation): the held record's
+    // label, else, for a saved source no record lists, its own exact mark entry. An opaque id's spelling never picks
+    // a brand and never borrows the API channel word (a session id above is a program's own name, not an opaque id).
+    const sourceName = (id) => sourcePresentation(id, sourceDescriptors).label;
     const modelValues = modelSources.map((source) => ({
-        value: `subscription:${source.id}`, label: `${source.label || source.id} (model)`,
+        value: `subscription:${source.id}`, label: `${sourceName(source.id)} (model)`,
     }));
     if (savedChoice.startsWith('subscription:')
         && !modelValues.some((option) => option.value === savedChoice)) {
-        modelValues.push({ value: savedChoice, label: `${harnessPresentation(savedChoice.slice(13)).label} (model) · not checked` });
+        modelValues.push({ value: savedChoice, label: `${sourceName(savedChoice.slice(13))} (model) · not checked` });
     }
     // One entry per enabled connection that holds its key. A saved choice that
     // cannot send stays selectable and says why, so a save cannot silently

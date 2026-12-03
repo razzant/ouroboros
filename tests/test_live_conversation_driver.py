@@ -8,6 +8,7 @@ import pytest
 from ouroboros import call_protocol as cp
 from ouroboros.contracts.live_conversation import LiveConfig, LiveEvent, LiveOptions, Respond, Video
 from ouroboros.contracts.realtime import CatalogModel, RealtimeSetupError
+from tests._live_wire import Batch
 
 
 class Hub:
@@ -40,13 +41,6 @@ class Session:
     async def send(self, command): self.sent.append(command)
     def final_captions(self): return []
     def emit(self, kind, **data): self.events.put_nowait([LiveEvent(kind, data)])
-
-
-class Batch(list):
-    """The additive ToolBatch port shape; trunk owns its contract class."""
-    def __init__(self, rows=(), *, silent=()):
-        super().__init__(rows)
-        self.silent = tuple(silent)
 
 
 class Host:
@@ -221,7 +215,7 @@ def test_a_blind_engines_shared_screen_keeps_the_call_and_tells_the_voice_once(t
 
 
 def test_languages_are_validated_persisted_and_separate_for_each_binding(tmp_path):
-    from skills.live_conversation.driver import record_call_languages, recorded_call_languages
+    from skills.live_conversation.call_setup import record_call_languages, recorded_call_languages
     assert recorded_call_languages(tmp_path) == ()
     assert record_call_languages(tmp_path, ['ru-RU', 'en-us', 'ru-RU']) == ('ru-RU', 'en-US')
     assert record_call_languages(tmp_path, ['de-DE'], binding_id='binding-one') == ('de-DE',)
@@ -237,7 +231,7 @@ def test_languages_are_validated_persisted_and_separate_for_each_binding(tmp_pat
 
 def install_tools(host, state_dir):
     import json
-    from skills.live_conversation.driver import call_tools
+    from skills.live_conversation.call_setup import call_tools
     tools = {tool.name: tool for tool in call_tools(state_dir)}
     async def batch(calls):
         return Batch([{'role':'tool', 'tool_call_id':call['id'],
@@ -247,11 +241,47 @@ def install_tools(host, state_dir):
     return tools
 
 
-def test_language_tool_refits_at_next_boundary_and_later_calls_start_with_record(tmp_path):
+class InPlaceSession(Session):
+    """An engine that changes recognition in place answers with the tags it took, or None when it refused."""
+    def __init__(self, answer):
+        super().__init__()
+        self.answer, self.asked = answer, []
+
+    async def update_languages(self, languages):
+        self.asked.append(languages)
+        return self.answer(languages)
+
+
+class NextConnectionSession(Session):
+    """An engine that sets recognition only in a fresh connection's setup and says so."""
+    languages_take_effect = 'next_connection'
+
+
+@pytest.mark.parametrize('engine,languages,said,renews', [
+    ('no method', ['ru-RU'], 'a short reconnection at the next pause applies it', True),
+    ('next connection', ['ru-RU'], 'only when it starts a fresh connection for another reason, or on the next call', False),
+    ('refuses', ['ru-RU'], 'a short reconnection at the next pause applies it', True),
+    ('takes', ['ru-RU'], 'The engine accepted ru-RU for speech recognition now', False),
+    ('takes', ['ru-RU', 'en-US'], 'takes one language at a time, so with several recorded it now detects', False),
+])
+def test_language_tool_takes_languages_in_place_or_renews_and_later_calls_start_with_record(
+        tmp_path, engine, languages, said, renews):
+    import json
     from ouroboros.contracts.live_conversation import ToolOutputs
+    answers = {'refuses': lambda tags: None, 'takes': lambda tags: tags if len(tags) == 1 else ()}
     async def scenario():
         host = Host()
         host.model = replace(host.model, honours=frozenset({'languages'}))
+        if engine != 'no method':
+            opened = host.session
+            async def session(consume, options):
+                made = NextConnectionSession if engine == 'next connection' else (lambda: InPlaceSession(answers[engine]))
+                original, globals()['Session'] = Session, made
+                try:
+                    return await opened(consume, options)
+                finally:
+                    globals()['Session'] = original
+            host.session = session
         tools = install_tools(host, tmp_path)
         assert not tools['set_call_languages'].silent
         task, session = await started(host, state_dir=tmp_path)
@@ -260,29 +290,112 @@ def test_language_tool_refits_at_next_boundary_and_later_calls_start_with_record
             session.emit('ready', input_rate=24000, output_rate=24000)
             session.renewal_ready = False
             session.emit('response_done', response_id='tool-response', usage={}, raw_usage={}, status='completed', continues=True)
-            session.emit('tool_call', call_id='lang', name='set_call_languages', arguments='{"languages":["ru-RU"]}')
+            session.emit('tool_call', call_id='lang', name='set_call_languages', arguments=json.dumps({'languages': languages}))
             await until(lambda: any(isinstance(x, ToolOutputs) for x in session.sent))
             outputs = next(x for x in session.sent if isinstance(x, ToolOutputs))
             assert outputs.silent == ()
-            assert 'expects ru-RU' in outputs.messages[0]['content']
+            assert said in outputs.messages[0]['content']
+            assert getattr(session, 'asked', [tuple(languages)]) == [tuple(languages)]
+            assert host.state['languages'] == tuple(languages)  # any later connection carries the list
             # The result leaves the turn open: the engine answers it before the boundary that applies the languages.
             session.emit('response_started', response_id='after-languages')
             session.emit('response_done', response_id='after-languages', usage={}, raw_usage={}, status='completed')
             assert len(host.sessions) == 1
             session.renewal_ready = True
-            await until(lambda: len(host.sessions) == 2)
-            assert host.options[1].languages == ('ru-RU',)
-            assert host.options[1].resume_handle == ''
-            assert 'Speech recognition expects ru-RU' in host.options[1].instructions
+            if renews:
+                await until(lambda: len(host.sessions) == 2)
+                assert host.options[1].languages == tuple(languages)
+                assert host.options[1].resume_handle == ''
+                assert 'You recorded ru-RU' in host.options[1].instructions
+            else:
+                await asyncio.sleep(.1)
+                assert len(host.sessions) == 1 and not host.state.get('refit_after_answer')
         finally:
             host.hub.ended_by_owner = True
             await asyncio.wait_for(task, 2)
         later = Host()
         later.model = host.model
         task, _ = await started(later, state_dir=tmp_path)
-        assert later.options[0].languages == ('ru-RU',)
+        assert later.options[0].languages == tuple(languages)
         later.hub.ended_by_owner = True
         await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('engine', ['openai', 'grok'])
+def test_language_update_written_and_never_answered_switches_to_a_fresh_connection(tmp_path, monkeypatch, engine):
+    """The real adapters hold everything behind an unanswered update (the tool result included), so the call must not
+    wait for a quiet moment that cannot come: it switches now, and the fresh connection starts with the list."""
+    import importlib.util
+    import json
+    import pathlib
+    import sys
+    from skills.live_conversation import driver
+    from tests.test_grok_openai_protocol import Wire, selected
+    monkeypatch.setattr(driver, 'LANGUAGE_ECHO_S', .05)
+    directory = pathlib.Path(driver.__file__).resolve().parents[2] / 'skills' / (engine + '_realtime')
+    spec = importlib.util.spec_from_file_location('_unanswered_' + engine, directory / 'plugin.py',
+                                                  submodule_search_locations=[str(directory)])
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, '_unanswered_' + engine, module)
+    spec.loader.exec_module(module)
+    registered = {}
+    module.register(SimpleNamespace(register_realtime_provider=lambda name, **kw: registered.update(kw),
+                                    get_settings=lambda _: {}))
+
+    class FirstLanguageUnanswered(Wire):
+        def __init__(self, drop):
+            super().__init__(engine)
+            self.drop = drop
+
+        async def send(self, raw):
+            event = json.loads(raw)
+            if (self.drop and event.get('type') == 'session.update'
+                    and 'transcription' in event['session'].get('audio', {}).get('input', {})
+                    and set(event['session']) <= {'type', 'audio'}):
+                self.sent.append(event)  # written; the engine never answers it
+                return
+            await super().send(raw)
+
+    async def scenario():
+        host = Host()
+        host.model = replace(host.model, honours=frozenset({'languages'}))
+        install_tools(host, tmp_path)
+        results, batch = [], host.tool_batch
+        async def recorded(calls):
+            outcome = await batch(calls)
+            results.extend(row['content'] for row in outcome)
+            return outcome
+        host.tool_batch = recorded
+        wires = []
+        async def open_real(consume, options):
+            wires.append(wire := FirstLanguageUnanswered(drop=not wires))
+            session = registered['session'](selected(tools=host.schemas), options, connect=wire.connect,
+                                            observe=lambda *_: None)
+            host.sessions.append(session)
+            host.options.append(options)
+            await session.open()
+            try:
+                return await consume(session)
+            finally:
+                await session.close()
+        host.session = open_real
+        task, _ = await started(host, state_dir=tmp_path)
+        try:
+            await asyncio.sleep(.05)
+            wires[0].put({'type': 'response.created', 'response': {'id': 'r1'}})
+            wires[0].put({'type': 'response.done', 'response': {'id': 'r1', 'status': 'completed', 'usage': {},
+                'output': [{'type': 'function_call', 'call_id': 'lang-1', 'name': 'set_call_languages',
+                            'arguments': '{"languages":["ru-RU"]}'}]}})
+            await until(lambda: len(host.sessions) == 2)
+            assert host.options[1].languages == ('ru-RU',) and host.state['recognition'] == ('ru-RU',)
+            assert results and 'reconnects now' in results[0], results
+            setup = wires[1].sent[0]['session']['audio']['input']['transcription']
+            assert setup.get('language', setup.get('language_hint')) == ('ru' if engine == 'openai' else 'ru-RU')
+            assert not host.state.get('refit_after_answer')
+        finally:
+            host.hub.ended_by_owner = True
+            await asyncio.wait_for(task, 2)
     asyncio.run(scenario())
 
 
@@ -316,7 +429,7 @@ def test_end_call_is_silent_and_waits_until_goodbye_audio_was_played(tmp_path):
 
 @pytest.mark.parametrize('honoured', [False, True])
 def test_options_only_forward_honoured_knobs(honoured):
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     host = Host()
     host.state['languages'] = ('ru-RU',)
     host.model = CatalogModel('fixture','Fixture', thinking_levels=('low','high') if honoured else (),
@@ -329,7 +442,7 @@ def test_options_only_forward_honoured_knobs(honoured):
 @pytest.mark.parametrize('levels', [('none', 'high'), ('minimal', 'low', 'medium', 'high', 'xhigh'), ('low', 'medium', 'high'), ()])
 @pytest.mark.parametrize('configured', ['', 'none', 'low', 'high', 'xhigh', 'obsolete'])
 def test_thinking_requires_a_catalog_level(levels, configured):
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     host = Host()
     host.model = replace(host.model, honours=frozenset({'thinking'}) if levels else frozenset(), thinking_levels=levels)
     host.config = replace(host.config, thinking=configured)
@@ -863,7 +976,7 @@ def test_response_refusal_drains_received_accounting_and_final_captions(refused)
 def test_grok_feature_options_put_the_lowest_default_on_the_wire(configured):
     from ouroboros.contracts.realtime import RealtimeInput
     from skills.grok_realtime.plugin import CATALOG, GrokSession
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     host = Host()
     host.model = CATALOG.models[0]
     host.config = replace(host.config, thinking=configured, voice='')
@@ -1103,7 +1216,7 @@ def test_host_control_watcher_ends_busy_audio_promptly_and_joins_the_driver(reas
 
 @pytest.mark.parametrize('source', ['instructions', 'tool'])
 def test_call_guidance_distinguishes_interrupting_an_answer_from_ending_the_call(tmp_path, source):
-    from skills.live_conversation.driver import call_tools, session_options
+    from skills.live_conversation.call_setup import call_tools, session_options
     if source == 'instructions':
         text = session_options(Host()).instructions
     else:
@@ -1119,7 +1232,7 @@ def test_call_guidance_distinguishes_interrupting_an_answer_from_ending_the_call
 
 
 def test_call_text_allows_initiative_and_silence_and_keeps_the_language_caveat():
-    from skills.live_conversation.driver import CALL_INSTRUCTIONS, languages_opening_sentence
+    from skills.live_conversation.call_setup import CALL_INSTRUCTIONS, languages_opening_sentence
 
     # The owner's 18.10 remarks: silence while a tool runs, and a voice unaware it could ask to see.
     text = " ".join(CALL_INSTRUCTIONS.split())  # the block is wrapped by hand
@@ -1132,7 +1245,7 @@ def test_call_text_allows_initiative_and_silence_and_keeps_the_language_caveat()
     assert "so I never say I cannot do something before I have looked" in text
     assert "never changes the language I speak" in text
     recorded = languages_opening_sentence(["ru-RU"])
-    assert "expects ru-RU" in recorded and "ask rather than switch" in recorded
+    assert "You recorded ru-RU" in recorded and "ask rather than switch" in recorded
     assert "ask when unsure" in languages_opening_sentence([])
 
 
@@ -1228,7 +1341,7 @@ def test_recording_languages_after_ouroboros_spoke_asks_nothing_more(tmp_path):
 def test_a_blind_engine_is_told_so_in_its_instructions():
     """A Grok call named an invented vendor and took a screenshot it could not see (27.10)."""
     from dataclasses import replace
-    from skills.live_conversation.driver import session_options
+    from skills.live_conversation.call_setup import session_options
     host = Host()
     host.model = replace(host.model, vision=False)
     text = session_options(host).instructions
@@ -1549,3 +1662,32 @@ def test_a_newer_transcript_landing_first_never_releases_an_older_answer(monkeyp
             host.hub.ended_by_owner = True
             await asyncio.wait_for(task, 2)
     asyncio.run(scenario())
+
+
+def test_a_resume_keeps_the_recognition_its_session_holds_and_a_fresh_connection_takes_the_list():
+    """#4426 Gemini: a resume sends the setup its session was created with; a fresh connection takes the recorded list."""
+    from skills.live_conversation.call_setup import session_options
+    host = Host()
+    host.model = replace(host.model, honours=frozenset({'languages'}))
+    host.state.update(languages=(), recognition=())
+    host.state['languages'] = ('ru-RU',)  # recorded on an engine that takes it only with a fresh connection
+    assert session_options(host, 'handle').languages == ()
+    assert 'no languages recorded' in session_options(host, 'handle').instructions
+    assert session_options(host, '').languages == ('ru-RU',)
+
+
+def test_language_results_say_only_what_the_session_reported():
+    """The mind decides from these words: a retry promises no pin, an echo is an acceptance, several languages mean
+    per-utterance detection, and no branch is unreachable."""
+    from skills.live_conversation.call_setup import NEXT_CONNECTION, RECONNECTING, languages_result
+    several = ('ru-RU', 'en-US')
+    retry = languages_result(several, None)
+    assert 'saved' in retry and 'reconnection at the next pause applies it' in retry and 'expects' not in retry
+    assert languages_result(('ru-RU',), ('ru-RU',)) == (
+        'Recorded: ru-RU. The engine accepted ru-RU for speech recognition now; later calls start with it.')
+    detection = languages_result(several, ())
+    assert 'takes one language at a time' in detection and 'detects the language of each utterance' in detection
+    assert 'detects the language of each utterance' in languages_result((), ())
+    assert 'reconnects now' in languages_result(several, RECONNECTING)
+    assert 'only when it starts a fresh connection' in languages_result(several, NEXT_CONNECTION)
+    assert languages_result(several, 'unchanged') == 'Recorded: unchanged (ru-RU, en-US); later calls start with it.'

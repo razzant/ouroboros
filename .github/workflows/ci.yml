@@ -239,12 +239,12 @@ jobs:
       - name: Run browser-module tests (node --test — mirrored by the hermetic commit gate)
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && steps.setup_node.outcome == 'success' && matrix.shard == 1 }}
         run: python scripts/run_tests.py --node
-      # NOTE: a command-line `-m` REPLACES the pyproject `addopts` markexpr, so the default
-      # `not integration and not browser ...` exclusions must be repeated here, then ANDed with
-      # the serial split. Both passes carry the gate's per-test timeout with pytest-timeout's
-      # default method: SIGALRM fails only the hung test on POSIX; on Windows the thread method
-      # stops the worker, and scripts/ci_retry.py continues the tests the stopped session never
-      # ran. Each producer step keeps a wall-clock ceiling well above its slowest observed shard;
+      # `--lane-pass` takes each pass's `-m` (the marker-lane exclusions ANDed with the serial
+      # split) and flags from the gate's constants (ouroboros/preflight_runner.py), as the local
+      # battery does; no step spells them. Both passes carry the gate's per-test timeout with
+      # pytest-timeout's default method: SIGALRM fails only the hung test on POSIX; on Windows
+      # the thread method stops the worker, and scripts/ci_retry.py continues the tests the
+      # stopped session never ran. Each producer step keeps a wall-clock ceiling well above its slowest observed shard;
       # its expiry fails that step without cancelling the job, so the evidence step below still
       # names the test. `scripts/run_tests.py` owns each pass (lifeline guardian, overload stop).
       - name: Run tests (parallel — one xdist pass with resource groups; everything but serial("exclusive"))
@@ -253,14 +253,14 @@ jobs:
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && steps.plan.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/parallel" --accepted tests/accepted_failures.json -- python scripts/run_tests.py tests/ -m "not exclusive and not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet" -n auto --dist loadgroup --max-worker-restart=0 --timeout=300 -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/parallel" --default-suite-shard=${{ matrix.shard }}/3
+        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/parallel" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass parallel tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/parallel" --default-suite-shard=${{ matrix.shard }}/3
       - name: Run tests (serial — the serial("exclusive") tests alone, one process)
         id: tests_serial
         timeout-minutes: 90
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && steps.plan.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json -- python scripts/run_tests.py tests/ -m "exclusive and not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet" --timeout=300 -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial" --default-suite-shard=${{ matrix.shard }}/3
+        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass exclusive tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial" --default-suite-shard=${{ matrix.shard }}/3
       # Whom the reference-book rule binds (scripts/book_growth_mode.py): the size
       # lane below blocks, warns or passes a grown book by this mode.
       - name: Decide the reference-book growth mode
@@ -329,13 +329,14 @@ jobs:
       # `devtools/benchmarks` as a directory IS the `devtools/benchmarks/**/test_*.py`
       # glob (pyproject `python_files`): no shell globstar, no list to maintain
       # when a bench adds a suite. The roots ride the STEP env: the `runner`
-      # context is step-only (the same shape as betterleaks-platform-smoke).
+      # context is step-only (the same shape as betterleaks-platform-smoke). No `-m`:
+      # pyproject `addopts` carries the marker-lane exclusions (pinned to LANE_EXCLUSION_EXPR).
       - name: Run benchmark methodology tests (tests/test_devtools_benchmarks.py + devtools/benchmarks/**/test_*.py)
         env:
           OUROBOROS_APP_ROOT: ${{ runner.temp }}/ouroboros-benchmark-methodology
           OUROBOROS_DATA_DIR: ${{ runner.temp }}/ouroboros-benchmark-methodology/data
           OUROBOROS_SETTINGS_PATH: ${{ runner.temp }}/ouroboros-benchmark-methodology/data/settings.json
-        run: python -m pytest tests/test_devtools_benchmarks.py devtools/benchmarks -m "not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet" --timeout=300 -q --tb=short
+        run: python -m pytest tests/test_devtools_benchmarks.py devtools/benchmarks --timeout=300 -q --tb=short
 
   # ──────────────────────────────────────────────────────────────────
   # Tier 1.5: the SQLite floor. A store file written by the bundled engine must
@@ -447,9 +448,10 @@ jobs:
       - name: Run browser-module tests (node --test — mirrored by the hermetic commit gate)
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && steps.setup_node.outcome == 'success' && (runner.os != 'Windows' || (steps.posix_tools.outcome == 'success' && steps.select_posix_tools.outcome == 'success')) && matrix.shard == 1 }}
         run: python scripts/run_tests.py --node
-      # Independent unsharded witnesses, in fresh processes on shard 1 of each OS.
-      # These and the two executed passes have identical marker expressions and read
-      # the same weight table.
+      # Independent unsharded witnesses, in fresh processes on shard 1 of each OS. They spell
+      # the two marker expressions on purpose: an oracle the `--lane-pass` shards are reconciled
+      # against (tests/ci_evidence.py reconcile-shards), not a second copy of what runs. Both
+      # read the same weight table; tests pin these strings to the gate's constants.
       - name: Collect the parallel manifest
         id: manifest_parallel
         timeout-minutes: 20
@@ -466,9 +468,8 @@ jobs:
           python -m pytest tests/ -m "exclusive and not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet"
           --collect-only -q --default-suite-manifest
           --ci-evidence-dir="${{ runner.temp }}/ci-evidence/default-manifest/serial"
-      # A command-line `-m` REPLACES the pyproject addopts markexpr, so repeat the default
-      # marker-lane exclusions and AND them with the pass split: one xdist pass in which a
-      # `serial("<resource>")` test takes turns per resource (tests/conftest.py), then
+      # `--lane-pass` takes each pass's `-m` and flags from the gate's constants: one xdist pass
+      # in which a `serial("<resource>")` test takes turns per resource (tests/conftest.py), then
       # `serial("exclusive")` alone in one process. Both passes carry the
       # gate's per-test timeout with pytest-timeout's default method (SIGALRM on POSIX fails
       # only the hung test; Windows' thread method stops the worker and scripts/ci_retry.py
@@ -480,14 +481,14 @@ jobs:
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && steps.plan.outcome == 'success' && (runner.os != 'Windows' || (steps.posix_tools.outcome == 'success' && steps.select_posix_tools.outcome == 'success')) }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/parallel" --accepted tests/accepted_failures.json -- python scripts/run_tests.py tests/ -m "not exclusive and not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet" -n auto --dist loadgroup --max-worker-restart=0 --timeout=300 -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/parallel" --default-suite-shard=${{ matrix.shard }}/${{ matrix.shards }}
+        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/parallel" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass parallel tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/parallel" --default-suite-shard=${{ matrix.shard }}/${{ matrix.shards }}
       - name: Run tests (serial — the serial("exclusive") tests alone, one process)
         id: tests_serial
         timeout-minutes: 90
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && steps.plan.outcome == 'success' && (runner.os != 'Windows' || (steps.posix_tools.outcome == 'success' && steps.select_posix_tools.outcome == 'success')) }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json -- python scripts/run_tests.py tests/ -m "exclusive and not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet" --timeout=300 -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial" --default-suite-shard=${{ matrix.shard }}/${{ matrix.shards }}
+        run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass exclusive tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial" --default-suite-shard=${{ matrix.shard }}/${{ matrix.shards }}
       # Whom the reference-book rule binds (scripts/book_growth_mode.py): the size
       # lane below blocks, warns or passes a grown book by this mode.
       - name: Decide the reference-book growth mode
@@ -704,9 +705,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >-
           python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/parallel" --accepted tests/accepted_failures.json --
-          python scripts/run_tests.py $(cat "$RUNNER_TEMP/journal_modules.txt")
-          -m "not exclusive and not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet"
-          -n auto --dist loadgroup --max-worker-restart=0 --timeout=300 -q --tb=short
+          python scripts/run_tests.py --lane-pass parallel $(cat "$RUNNER_TEMP/journal_modules.txt") -q --tb=short
           --ci-evidence-dir="${{ runner.temp }}/ci-evidence/parallel"
       - name: Run them (serial)
         id: tests_serial
@@ -717,8 +716,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >-
           python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json --
-          python scripts/run_tests.py $(cat "$RUNNER_TEMP/journal_modules.txt")
-          -m "exclusive and not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet" --timeout=300 -q --tb=short
+          python scripts/run_tests.py --lane-pass exclusive $(cat "$RUNNER_TEMP/journal_modules.txt") -q --tb=short
           --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial"
       - name: Publish test evidence
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
@@ -1916,6 +1914,8 @@ jobs:
           python-version: '3.10'
       - name: Validate tag matches VERSION
         id: release_meta
+        env:
+          ESIGNER_CERT_SHA1: ${{ vars.ESIGNER_CERT_SHA1 }}
         run: |
           python - <<'PY'
           import os
@@ -1927,18 +1927,23 @@ jobs:
           tag = os.environ["GITHUB_REF_NAME"].strip()
           expected_tag = f"v{version}"
           output = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          def fail(message: str) -> None:
+              with output.open("a", encoding="utf-8") as fh:
+                  fh.write("tag_valid=false\nis_prerelease=false\n")
+              raise SystemExit(message)
+
           if tag != expected_tag:
-              with output.open("a", encoding="utf-8") as fh:
-                  fh.write("tag_valid=false\nis_prerelease=false\n")
-              raise SystemExit(f"Release tag mismatch: {tag} != {expected_tag}")
+              fail(f"Release tag mismatch: {tag} != {expected_tag}")
           if not is_release_version(version):
-              with output.open("a", encoding="utf-8") as fh:
-                  fh.write("tag_valid=false\nis_prerelease=false\n")
-              raise SystemExit(f"VERSION is not a supported release version: {version!r}")
+              fail(f"VERSION is not a supported release version: {version!r}")
           if is_development_marker(version):
-              with output.open("a", encoding="utf-8") as fh:
-                  fh.write("tag_valid=false\nis_prerelease=false\n")
-              raise SystemExit(f"VERSION {version} is a development-cycle marker, never a release: cut a plain X.Y.Z")
+              fail(f"VERSION {version} is a development-cycle marker, never a release: cut a plain X.Y.Z")
+          cert = os.environ.get("ESIGNER_CERT_SHA1", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip().lower()
+          if cert and not re.fullmatch(r"[0-9A-Fa-f]{40}", cert):
+              fail("ESIGNER_CERT_SHA1 is set but is not a 40-hex SHA-1 thumbprint")
+          if repo == "razzant/ouroboros" and not cert:
+              fail("Official razzant/ouroboros releases require ESIGNER_CERT_SHA1 so the primary Windows Setup installer is signed")
           is_prerelease = bool(re.search(r'(?:rc|alpha|beta|a|b)\.?\d+$', version, re.IGNORECASE))
           with output.open("a", encoding="utf-8") as fh:
               fh.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
@@ -2592,11 +2597,11 @@ jobs:
           sbom-path: dist/sbom-linux-appimage-x86_64.cdx.json
 
       # —— Linux native packages ——
-      # The .deb and .rpm wrap the same dist/Ouroboros payload the tarball
-      # smoke above already proved, so they reuse its SBOM: the bytes under
-      # /opt/ouroboros are identical to the ones inside the archive. Each
-      # package still earns its own smoke receipt, from a real install in a
-      # stock Ubuntu and Fedora container.
+      # The .deb and .rpm drop _internal/git-standalone (they depend on the
+      # distro's git) and add native integration files, so each built package
+      # is unpacked and catalogued with Syft itself rather than copying the
+      # portable tarball's SBOM. Each package also earns its own smoke receipt,
+      # from a real install in a stock Ubuntu and Fedora container.
       - name: Build Linux .deb and .rpm packages
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -2624,18 +2629,21 @@ jobs:
           echo "rpm=$RPM" >> "$GITHUB_OUTPUT"
           echo "rpm_red80=$RPM_RED80" >> "$GITHUB_OUTPUT"
 
-      - name: Record Linux package smoke and reuse payload SBOM
+      - name: Record Linux package smoke and generate package SBOMs
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           set -euo pipefail
-          PAYLOAD_SBOM="dist/sbom-linux-x86_64.cdx.json"
-          test -f "$PAYLOAD_SBOM"
+          SYFT="${{ steps.syft.outputs.path }}"
+          test -x "$SYFT"
+          PKG_WORK="$(mktemp -d)"
+          trap 'rm -rf "$PKG_WORK"' EXIT
           record() {
+            local proof_id="$1" artifact="$2" root="$PKG_WORK/$1"
             python scripts/release_proof.py record-smoke \
-              --proof-id "$1" \
-              --artifact "$2" \
-              --output "dist/release-smoke-$1.json" \
+              --proof-id "$proof_id" \
+              --artifact "$artifact" \
+              --output "dist/release-smoke-$proof_id.json" \
               --commit "$GITHUB_SHA" \
               --tag "$GITHUB_REF_NAME" \
               --check package_install \
@@ -2645,7 +2653,31 @@ jobs:
               --check desktop_entry \
               --check systemd_user_unit \
               --check desktop_launcher_start
-            cp "$PAYLOAD_SBOM" "dist/sbom-$1.cdx.json"
+            rm -rf "$root"
+            mkdir -p "$root"
+            case "$artifact" in
+              *.deb)
+                dpkg-deb -x "$artifact" "$root"
+                ;;
+              *.rpm)
+                # Ubuntu 22.04's cpio writes a symlink as a placeholder under --no-absolute-filenames
+                # and skips -d for it (LP: #2066157); the rpm does not own /usr/bin, so make the CLI
+                # alias's parent first.
+                mkdir -p "$root/usr/bin"
+                rpm2cpio "$artifact" | (cd "$root" && cpio -idmu --quiet --no-absolute-filenames)
+                ;;
+              *)
+                echo "Unsupported Linux package format: $artifact" >&2
+                exit 1
+                ;;
+            esac
+            # Drop the absolute /usr/bin/ouroboros CLI alias from the temp scan tree only
+            # (like macOS Applications) so Syft stays inside $root; the package itself is unchanged.
+            if [ -L "$root/usr/bin/ouroboros" ]; then
+              unlink "$root/usr/bin/ouroboros"
+            fi
+            "$SYFT" "dir:$root" --output "cyclonedx-json=dist/sbom-$proof_id.cdx.json"
+            rm -rf "$root"
           }
           record linux-deb-amd64 "${{ steps.linux_packages.outputs.deb }}"
           record linux-rpm-x86_64 "${{ steps.linux_packages.outputs.rpm }}"
@@ -2728,25 +2760,42 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Windows signing is selected by configuration. With ESIGNER_CERT_SHA1 unset
-  # (forks, repositories without a certificate) no job binds the signing
-  # Environment and windows-proof proves the build's ZIP as explicitly
-  # unsigned. Once it is set, signing is required: any failure here, a
-  # malformed thumbprint or a missing secret included, blocks the whole
-  # release. Build and sign never share a runner.
+      # Both POSIX legs write the same pinned bytes; one uploads them, so no two artifacts unpack onto one file.
+      - name: Upload the Git sources
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ouroboros-git-sources
+          overwrite: true
+          path: |
+            dist/git-sources-*.tar
+            dist/git-sources-*.tar.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  # Official razzant/ouroboros releases require ESIGNER_CERT_SHA1 (primary
+  # Windows Setup installer must be signed; release-preflight, windows-proof,
+  # and release_proof.py all fail closed when unset). Forks without a
+  # certificate keep an explicit unsigned Setup + ZIP path with no signing
+  # Environment/secrets bound. Once set, signing is required everywhere:
+  # windows-sign signs the 3 payload executables, builds BOTH ZIP and Setup
+  # from that exact signed tree, signs the outer Setup .exe, and any failure
+  # blocks the whole release. Build and sign never share a runner.
   windows-sign:
     if: ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && vars.ESIGNER_CERT_SHA1 != '' && needs.build.result == 'success' && needs.release-preflight.result == 'success' && needs.release-preflight.outputs.tag_valid == 'true' }}
     needs: [build, release-preflight]
     runs-on: windows-latest
     environment: windows-release-signing
     # Only this job holds the eSigner secrets: no OIDC token and no attestation
-    # right here; the secret-free windows-proof job attests the signed ZIP.
+    # right here; the secret-free windows-proof job attests the signed ZIP and Setup installer.
     permissions:
       contents: read
       artifact-metadata: write
     outputs:
       archive_sha256: ${{ steps.release_asset.outputs.sha256 }}
+      installer_sha256: ${{ steps.installer_asset.outputs.sha256 }}
       signed_files: ${{ steps.sign.outputs.signed_files }}
+      signed_installer: ${{ steps.sign.outputs.signed_installer }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -2766,6 +2815,12 @@ jobs:
         env:
           EXPECTED_SHA256: ${{ needs.build.outputs.windows_archive_sha256 }}
         run: python scripts/release_proof.py locate --directory unsigned --expect-sha256 "$EXPECTED_SHA256" --github-output "$GITHUB_OUTPUT"
+      - name: Stage pinned Inno Setup compiler
+        id: inno_setup
+        shell: pwsh
+        run: |
+          $Iscc = & .\scripts\download_inno_setup.ps1 -Destination (Join-Path $env:RUNNER_TEMP 'inno-setup')
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "compiler=$Iscc"
       - name: Sign, verify and package Windows executables
         id: sign
         shell: pwsh
@@ -2776,27 +2831,36 @@ jobs:
           ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET }}
           ESIGNER_CERT_SHA1: ${{ vars.ESIGNER_CERT_SHA1 }}
           UNSIGNED_ARCHIVE: ${{ steps.unsigned_asset.outputs.path }}
-        run: .\scripts\sign_windows_release.ps1 -UnsignedArchive $env:UNSIGNED_ARCHIVE
+          INNO_COMPILER: ${{ steps.inno_setup.outputs.compiler }}
+        run: .\scripts\sign_windows_release.ps1 -UnsignedArchive $env:UNSIGNED_ARCHIVE -InnoCompiler $env:INNO_COMPILER
       - name: Locate final release archive
         id: release_asset
         shell: bash
         run: python scripts/release_proof.py locate --directory dist --github-output "$GITHUB_OUTPUT"
+      - name: Locate final Windows installer
+        id: installer_asset
+        shell: bash
+        run: python scripts/release_proof.py locate --directory dist --suffix .exe --github-output "$GITHUB_OUTPUT"
       - name: Transfer signed Windows archive (not yet release proof)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-signed-archive
-          path: ${{ steps.release_asset.outputs.path }}
+          path: |
+            ${{ steps.release_asset.outputs.path }}
+            ${{ steps.installer_asset.outputs.path }}
           overwrite: true
           if-no-files-found: error
           retention-days: 7
 
   # No eSigner secrets on this fresh runner, in either mode: it checks the
-  # final ZIP against its producer's job-output digest before extracting,
-  # verifies every catalogued signature when signing is configured, smokes
-  # the packaged app, then records the proof, SBOM and attestations for the
-  # release asset.
+  # final ZIP (and signed Setup .exe when configured) against its producer's
+  # job-output digest before extracting/executing, verifies every catalogued
+  # and outer-installer signature when signing is configured, builds the
+  # unsigned Setup .exe from the exact ZIP payload on forks without
+  # ESIGNER_CERT_SHA1, smokes both artifacts end-to-end, then records proofs,
+  # SBOMs and attestations for both release assets.
   windows-proof:
-    if: ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && (vars.ESIGNER_CERT_SHA1 == '' || needs.windows-sign.result == 'success') }}
+    if: ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && ((vars.ESIGNER_CERT_SHA1 == '' && github.repository != 'razzant/ouroboros') || needs.windows-sign.result == 'success') }}
     needs: [build, windows-sign]
     runs-on: windows-latest
     permissions:
@@ -2824,6 +2888,13 @@ jobs:
           EXPECTED_SHA256="$UNSIGNED_SHA256"
           if [ -n "$WINDOWS_SIGNER_THUMBPRINT" ]; then EXPECTED_SHA256="$SIGNED_SHA256"; fi
           python scripts/release_proof.py locate --directory dist --expect-sha256 "$EXPECTED_SHA256" --github-output "$GITHUB_OUTPUT"
+      - name: Check final installer digest before execution
+        id: signed_installer_asset
+        if: vars.ESIGNER_CERT_SHA1 != ''
+        shell: bash
+        env:
+          SIGNED_INSTALLER_SHA256: ${{ needs.windows-sign.outputs.installer_sha256 }}
+        run: python scripts/release_proof.py locate --directory dist --suffix .exe --expect-sha256 "$SIGNED_INSTALLER_SHA256" --github-output "$GITHUB_OUTPUT"
       - name: Smoke final Windows archive
         id: smoke_windows
         shell: pwsh
@@ -2919,6 +2990,90 @@ jobs:
         run: |
           "${{ steps.syft.outputs.path }}" "dir:${{ steps.smoke_windows.outputs.sbom_path }}" \
             --output cyclonedx-json=dist/sbom-windows-x64.cdx.json
+      - name: Release the archive smoke's expanded copy
+        shell: pwsh
+        env:
+          EXPANDED: ${{ steps.smoke_windows.outputs.sbom_path }}
+        run: |
+          # The SBOM was its last reader; the installer build and smoke expand their own copies of the ZIP.
+          $Expanded = Join-Path $env:RUNNER_TEMP "ouroboros-windows-$env:GITHUB_RUN_ATTEMPT"
+          if ($env:EXPANDED -ne $Expanded) { throw "Unexpected archive smoke folder: $env:EXPANDED" }
+          Remove-Item -LiteralPath $Expanded -Recurse -Force -ErrorAction SilentlyContinue
+          if (Test-Path -LiteralPath $Expanded) { Write-Warning "Part of $Expanded is still in use and stays on the runner" }
+      - name: Stage pinned Inno Setup compiler
+        id: inno_setup
+        shell: pwsh
+        run: |
+          $Iscc = & .\scripts\download_inno_setup.ps1 -Destination (Join-Path $env:RUNNER_TEMP 'inno-setup')
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "compiler=$Iscc"
+      - name: Build unsigned Windows installer
+        id: unsigned_installer_asset
+        if: vars.ESIGNER_CERT_SHA1 == '' && github.repository != 'razzant/ouroboros'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $CleanZipRoot = Join-Path $env:RUNNER_TEMP "ouroboros-setup-src-$env:GITHUB_RUN_ATTEMPT"
+          $StageOut = Join-Path $env:RUNNER_TEMP "ouroboros-setup-out-$env:GITHUB_RUN_ATTEMPT"
+          try {
+              if (Test-Path -LiteralPath $CleanZipRoot) { Remove-Item -LiteralPath $CleanZipRoot -Recurse -Force }
+              if (Test-Path -LiteralPath $StageOut) { Remove-Item -LiteralPath $StageOut -Recurse -Force }
+              [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path -LiteralPath "${{ steps.release_asset.outputs.path }}").Path, $CleanZipRoot)
+              & .\scripts\pack_windows_setup.ps1 -PayloadRoot (Join-Path $CleanZipRoot 'Ouroboros') -OutputDir $StageOut -Compiler "${{ steps.inno_setup.outputs.compiler }}"
+              $Built = @(Get-ChildItem -LiteralPath $StageOut -Filter 'Ouroboros-Setup-*.exe' -File)
+              if ($Built.Count -ne 1) { throw "Expected one built Windows installer in $StageOut, found $($Built.Count)" }
+              Move-Item -LiteralPath $Built[0].FullName -Destination (Join-Path 'dist' $Built[0].Name)
+          } finally {
+              Remove-Item -LiteralPath $CleanZipRoot, $StageOut -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          python scripts/release_proof.py locate --directory dist --suffix .exe --github-output $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE -ne 0) { throw "Failed to locate unsigned Windows installer: $LASTEXITCODE" }
+      - name: Smoke final Windows installer
+        id: smoke_windows_setup
+        shell: pwsh
+        env:
+          INSTALLER_PATH: ${{ steps.signed_installer_asset.outputs.path || steps.unsigned_installer_asset.outputs.path }}
+          ARCHIVE_PATH: ${{ steps.release_asset.outputs.path }}
+          ZIP_SIGNER_THUMBPRINT: ${{ steps.smoke_windows.outputs.signer_thumbprint }}
+          ZIP_SIGNER_PUBLISHER: ${{ steps.smoke_windows.outputs.signer_publisher }}
+          SYFT_PATH: ${{ steps.syft.outputs.path }}
+          INNO_COMPILER: ${{ steps.inno_setup.outputs.compiler }}
+        run: >-
+          .\scripts\smoke_windows_setup.ps1
+          -Installer $env:INSTALLER_PATH
+          -Archive $env:ARCHIVE_PATH
+          -ExpectedThumbprint $env:WINDOWS_SIGNER_THUMBPRINT
+          -ZipSignerThumbprint $env:ZIP_SIGNER_THUMBPRINT
+          -ZipSignerPublisher $env:ZIP_SIGNER_PUBLISHER
+          -SyftPath $env:SYFT_PATH
+          -SbomOutput 'dist/sbom-windows-setup-x64.cdx.json'
+          -GitHubOutput $env:GITHUB_OUTPUT
+          -Compiler $env:INNO_COMPILER
+      - name: Record Windows installer smoke
+        shell: bash
+        env:
+          INSTALLER_PATH: ${{ steps.signed_installer_asset.outputs.path || steps.unsigned_installer_asset.outputs.path }}
+          SIGNER_THUMBPRINT: ${{ steps.smoke_windows_setup.outputs.signer_thumbprint }}
+          SIGNER_PUBLISHER: ${{ steps.smoke_windows_setup.outputs.signer_publisher }}
+          SIGNED_INSTALLER: ${{ needs.windows-sign.outputs.signed_installer }}
+        run: |
+          SIGNED=()
+          if [ -n "$WINDOWS_SIGNER_THUMBPRINT" ]; then
+            SIGNED=(--authenticode-thumbprint "$SIGNER_THUMBPRINT" --authenticode-publisher "$SIGNER_PUBLISHER"
+                    --authenticode-installer "$SIGNED_INSTALLER"
+                    --check authenticode_signer --check timestamp --check signed_installer_match
+                    --check installed_payload_signatures)
+          fi
+          python scripts/release_proof.py record-smoke \
+            --proof-id windows-setup-x64 --artifact "$INSTALLER_PATH" \
+            --output dist/release-smoke-windows-setup-x64.json \
+            --commit "$GITHUB_SHA" --tag "$GITHUB_REF_NAME" \
+            --check installer_foreign_dir_refused --check installer_busy_upgrade_refused \
+            --check installer_silent_install --check installer_payload_match_zip \
+            --check start_menu_shortcut --check uninstall_registry_entry \
+            --check packaged_cli_help --check embedded_betterleaks_runtime \
+            --check uninstall_preserves_data "${SIGNED[@]}"
       - name: Attest Windows build provenance
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
         with:
@@ -2928,6 +3083,15 @@ jobs:
         with:
           subject-path: ${{ steps.release_asset.outputs.path }}
           sbom-path: dist/sbom-windows-x64.cdx.json
+      - name: Attest Windows installer build provenance
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-path: ${{ steps.signed_installer_asset.outputs.path || steps.unsigned_installer_asset.outputs.path }}
+      - name: Attest Windows installer SBOM
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-path: ${{ steps.signed_installer_asset.outputs.path || steps.unsigned_installer_asset.outputs.path }}
+          sbom-path: dist/sbom-windows-setup-x64.cdx.json
       - name: Upload Windows release asset and proof
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -2935,8 +3099,11 @@ jobs:
           overwrite: true
           path: |
             ${{ steps.release_asset.outputs.path }}
+            ${{ steps.signed_installer_asset.outputs.path || steps.unsigned_installer_asset.outputs.path }}
             dist/release-smoke-windows-x64.json
+            dist/release-smoke-windows-setup-x64.json
             dist/sbom-windows-x64.cdx.json
+            dist/sbom-windows-setup-x64.cdx.json
           if-no-files-found: error
           retention-days: 30
 
@@ -3109,13 +3276,24 @@ jobs:
                     | sort -n | tail -n 1 | cut -f2-)"
           cp "$newest/test-verdict.json" release-verdict/test-verdict.json
 
+      # The release needs the pinned MinGit sources, but neither the Windows ZIP nor its signing job does.
+      - name: Capture the Windows Git sources
+        id: git_sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREVIOUS_TAG="$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
+          python scripts/download_git_standalone.py --sources release-artifacts --layout mingit --previous-tag="$PREVIOUS_TAG"
+          printf 'previous_tag=%s\n' "$PREVIOUS_TAG" >> "$GITHUB_OUTPUT"
+
       - name: Assemble release proof capsule and notes
         id: release_proof
         env:
+          PREVIOUS_TAG: ${{ steps.git_sources.outputs.previous_tag }}
           ANDROID_BUILD_RESULT: ${{ needs.android-build.result }}
           ANDROID_ATTESTATION_RESULT: ${{ steps.verify_artifacts.outputs.android_result }}
-          # Empty selects the explicitly unsigned Windows ZIP; set, the proof
-          # receipt must name exactly this verified signer.
+          # Empty is allowed only on forks (explicitly unsigned Windows Setup + ZIP);
+          # official razzant/ouroboros requires a configured 40-hex certificate thumbprint.
           WINDOWS_SIGNER_THUMBPRINT: ${{ vars.ESIGNER_CERT_SHA1 }}
           # Every consumed job's actual result; the proof refuses a missing one.
           RELEASE_GATE_RESULTS: >-
@@ -3136,10 +3314,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PREVIOUS_TAG="$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
           ARGS=()
           for GATE in $RELEASE_GATE_RESULTS; do ARGS+=(--gate-result "$GATE"); done
-          if [ -n "$PREVIOUS_TAG" ]; then ARGS+=(--previous-tag "$PREVIOUS_TAG"); fi
+          if [ -n "${PREVIOUS_TAG:-}" ]; then ARGS+=(--previous-tag="$PREVIOUS_TAG"); fi
           python scripts/release_proof.py assemble \
             --directory release-artifacts \
             --repository "$GITHUB_REPOSITORY" \

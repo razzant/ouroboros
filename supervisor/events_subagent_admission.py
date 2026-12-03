@@ -15,11 +15,14 @@ import uuid
 from typing import Any, Dict, Optional
 from ouroboros.config import MAX_ACTIVE_SUBAGENTS_HARD_CAP
 from ouroboros.delegate_readonly_inputs import native_selection_block
+from ouroboros.subagent_work_order import named_notes_block
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, LOCAL_READONLY_SUBAGENT_MODE
 from ouroboros.contracts.task_constraint import VALID_WRITE_SURFACES
 from supervisor.events_chat_delivery import _bound_project_chat_id
 from supervisor.message_bus import notification_chat_route
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
+from ouroboros.subagent_messages import requested_executor_route
+from ouroboros.supervisor_route import validate_cognitive_route
 
 log = logging.getLogger(__name__)
 
@@ -115,8 +118,10 @@ def _subagent_rejection_meta(
     role: str,
     status: str,
     error: str,
+    configured_subagent: Any = None,
+    parent_cognitive_route: Any = None,
 ) -> Dict[str, Any]:
-    return {
+    progress_meta = {
         "subagent_event": "rejected",
         "accepted": False,
         "subagent_task_id": tid,
@@ -127,6 +132,14 @@ def _subagent_rejection_meta(
         "status": status,
         "error": error,
     }
+    if selected := requested_executor_route({"configured_subagent": configured_subagent}):
+        progress_meta["requested_executor_route"] = selected  # what the refused child had selected
+    try:
+        if cognitive_route := validate_cognitive_route(parent_cognitive_route):
+            progress_meta["parent_cognitive_route"] = cognitive_route
+    except ValueError:
+        pass  # A malformed binding may itself be the refusal's cause.
+    return progress_meta
 
 
 def _subagent_scheduled_meta(
@@ -138,6 +151,7 @@ def _subagent_scheduled_meta(
     requested_model_lane: str,
     active_subagent_count: int,
     max_active_subagents: Optional[int],
+    configured_subagent: Any = None,
 ) -> Dict[str, Any]:
     progress_meta = {
         "subagent_event": "scheduled",
@@ -153,6 +167,9 @@ def _subagent_scheduled_meta(
         # running card (written by the worker after dispatch) carries both.
         "model_lane": requested_model_lane,
     }
+    # The executor the row snapshot selected IS known at acceptance: a queued card names it as requested.
+    if selected := requested_executor_route({"configured_subagent": configured_subagent}):
+        progress_meta["requested_executor_route"] = selected
     if max_active_subagents is None:
         del progress_meta["max_active_subagents"]  # no number of the owner's: the feed names none
     return progress_meta
@@ -168,6 +185,8 @@ def _send_subagent_rejection(
     role: str,
     status: str,
     detail: str,
+    configured_subagent: Any = None,
+    parent_cognitive_route: Any = None,
 ) -> None:
     # Route through lineage so a subagent rejection notice lands in the root's
     # project thread, not the main chat (C4.4); fall back to the raw chat id.
@@ -190,6 +209,8 @@ def _send_subagent_rejection(
             role=role,
             status=status,
             error=detail,
+            configured_subagent=configured_subagent,
+            parent_cognitive_route=parent_cognitive_route,
         ),
         role="system", system_type="subagent_admission_notice")
 
@@ -249,6 +270,8 @@ def _compose_subagent_text(
     task_constraint=None,
     delegation_budget=None,
     selected_inputs=None,
+    named_notes=None,
+    session: bool = False,
 ) -> str:
     role = str(role or "").strip()
     parts = ["[SUBAGENT ROLE]", role, ""] if role else []
@@ -269,6 +292,8 @@ def _compose_subagent_text(
             "[END_PARENT_CONTEXT]",
         ])
     if block := native_selection_block(selected_inputs):  # host-retained copies, outside the parent's reference text
+        parts.extend(["", block])
+    if block := named_notes_block(named_notes, session=session):  # addresses only; the parent's choice, no text
         parts.extend(["", block])
     parts.extend([
         "",
@@ -350,21 +375,106 @@ def _compose_subagent_text(
     return "\n".join(parts)
 
 
-def _validate_external_workspace(ctx, path: str) -> str:
-    """Use the same ordinary-folder/Git geometry admission as project tasks."""
-    from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+def _named_notes_admission_refusal(ctx: Any, task: Dict[str, Any]) -> str:
+    """An isolated copy or a new repository exists only now: "" once the child's own reader there may read each
+    note its parent named (``knowledge_read``'s gates; a session's nanny must also hand it on), else the refusal.
+
+    Scheduling bound the addresses and checked the caller and every folder that already existed; this is the
+    child's check in its real folder before its first input names them. An admitted address may lose its source,
+    never its gates (``subagent_work_order._selected_notes``); a session's start checks its worker again."""
+    tc = task.get("task_constraint") if isinstance(task.get("task_constraint"), dict) else {}
+    if not task.get("knowledge_notes") or tc.get("surface") not in {"self_worktree", "genesis"}:
+        return ""
+    from ouroboros.subagent_work_order import NamedNoteError, _selected_notes
+
+    try:
+        _selected_notes(_admitted_reader(ctx, task), task["knowledge_notes"], [],
+                        transfer=task.get("requested_executor") == "harness", admitted=True)
+    except NamedNoteError as exc:
+        return f"Subagent rejected: {exc.code}: {exc.detail}."
+    except (OSError, ValueError, RuntimeError) as exc:
+        return ("Subagent rejected: knowledge_note_unresolved: the child's reader could not be bound in its "
+                f"folder ({type(exc).__name__}).")
+    return ""
+
+
+def _admitted_reader(ctx: Any, task: Dict[str, Any]) -> Any:
+    """The reader the child's worker builds from this payload (``agent.py``): the serving body as its system root,
+    its own drive, admitted folder, constraint and contract, and the metadata dispatch gives it."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.project_facts import resolve_project_id
+    from ouroboros.tools.tool_context import ToolContext
+    from ouroboros.tools.tool_resolution import system_repo_dir_for
+
+    repo = pathlib.Path(getattr(ctx, "REPO_DIR", None) or system_repo_dir_for(ctx))
+    drives = {key: task[key] for key in ("drive_root", "child_drive_root", "budget_drive_root") if task.get(key)}
+    return ToolContext(
+        repo_dir=repo, system_repo_dir=repo, drive_root=pathlib.Path(drives.get("child_drive_root") or ctx.DRIVE_ROOT),
+        workspace_root=pathlib.Path(task["workspace_root"]).resolve(strict=False), workspace_mode=task["workspace_mode"],
+        budget_drive_root=drives.get("budget_drive_root", ""), project_id=resolve_project_id(task),
+        task_metadata={**(task.get("metadata") or {}), **drives}, task_id=str(task["id"]),
+        task_depth=int(task.get("depth") or 0), task_constraint=normalize_task_constraint(task.get("task_constraint")),
+        task_contract=task.get("task_contract") or {})
+
+
+def _data_root(ctx: Any) -> Any:
     from ouroboros.config import DATA_DIR
+
+    return getattr(ctx, "DRIVE_ROOT", None) or getattr(ctx, "drive_root", None) or DATA_DIR
+
+
+def _own_task_drive(ctx: Any, task_id: str) -> str:
+    """The scheduling task's own task drive as its tools address it (``task_drives/<id>`` of its active drive,
+    ``tool_access_roots.resource_root_path``), or ``""`` for an id that names no task. The active drive is the one its
+    running row (the context's, else the queue's) or its stored row records, else the canonical root; a store that
+    cannot be read raises, so this admission refuses with that cause instead of choosing another drive."""
+    from ouroboros.task_results import validate_task_id
+    from ouroboros.task_store import task_drive_status
+    from supervisor import queue
+
+    try:
+        task_id = validate_task_id(task_id)
+    except ValueError:
+        return ""
+    row = ((getattr(ctx, "RUNNING", None) or queue.RUNNING).get(task_id) or {}).get("task") or {}
+    drive = str(row.get("child_drive_root") or row.get("drive_root") or "").strip()
+    if not drive:
+        drive = task_drive_status(_data_root(ctx), [task_id]).get(task_id, ("", ""))[1]
+    return str(pathlib.Path(drive or _data_root(ctx)) / "task_drives" / task_id)
+
+
+def _copy_source_area(ctx: Any, source: str, parent_task_id: str) -> str:
+    """The scheduling task's own task drive when a worktree child's copy ``source`` lies in runtime data, else ``""``:
+    a source elsewhere needs no area, so it never waits on the parent's row. A work-domain path is never resolved here
+    (``work_domain``) and never lies in runtime data."""
+    from ouroboros import work_domain
+    from ouroboros.workspace_admission import folders_overlap
+
+    if work_domain.is_work(source):
+        return ""
+    try:
+        inside = folders_overlap(pathlib.Path(str(source).strip()), _data_root(ctx)) == "inside"
+    except (OSError, ValueError, RuntimeError):
+        return ""  # an unresolvable address keeps the validator's own refusal
+    return _own_task_drive(ctx, parent_task_id) if inside else ""
+
+
+def _validate_external_workspace(ctx, path: str, *, own_task_drive: str = "", operation: str = "in_place") -> str:
+    """Use the same ordinary-folder/Git geometry admission as project tasks. ``operation="copy"`` is a worktree child's
+    copy source, which may lie in ``own_task_drive`` (``validate_workspace_root``'s ``copy_source_area``)."""
+    from ouroboros.workspace_admission import WorkspaceRootError, child_source_hint, validate_workspace_root
     from ouroboros.tools.tool_resolution import system_repo_dir_for
 
     try:
         root = validate_workspace_root(
             path, system_repo_dir=getattr(ctx, "REPO_DIR", None) or system_repo_dir_for(ctx),
-            drive_root=getattr(ctx, "DRIVE_ROOT", None) or getattr(ctx, "drive_root", None) or DATA_DIR,
+            drive_root=_data_root(ctx), copy_source_area=own_task_drive or None,
         )
         if root is None:
             return "Subagent rejected: external_workspace path is required."
     except (WorkspaceRootError, OSError, ValueError) as exc:
-        return f"Subagent rejected: invalid external workspace: {exc}"
+        hint = child_source_hint(exc, operation=operation, own_task_drive=own_task_drive)
+        return f"Subagent rejected: invalid external workspace: {exc}{hint}"
     return ""
 
 
@@ -485,7 +595,9 @@ def _resolve_subagent_constraint(
             from ouroboros import subagent_worktrees
 
             if not system_copy:
-                detail = _validate_external_workspace(ctx, copy_source)
+                detail = _validate_external_workspace(
+                    ctx, copy_source, operation="copy",
+                    own_task_drive=_copy_source_area(ctx, copy_source, parent_task_id))
                 if detail:
                     raise ValueError(detail)
             handle = subagent_worktrees.provision_worktree(

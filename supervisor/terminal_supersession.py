@@ -16,6 +16,7 @@ import pathlib
 from typing import Any, Dict, List, Tuple
 
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
+from ouroboros.terminal_outbox import evict_over_cap, owed_row
 
 log = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ def _supersede(notice: str, stop_id: str, rows: List[str], pending: Dict[str, An
     for extra in bundled_rows({**event, "delivery_id": notice})[1]:
         rid = str(extra.get("delivery_id") or "")
         if rid and rid not in rows and not any(rid in marks for marks in (pending, exhausted, superseded)):
-            pending[rid] = td._owed_row(extra)
+            pending[rid] = owed_row(extra)
     return {**superseded[notice], "delivery_id": notice}
 
 
@@ -166,7 +167,7 @@ def supersede_recorded_stops(drive_root: Any, rows: List[Dict[str, Any]]) -> Lis
                 moved.append(_supersede(notice, stop, delivered, pending, exhausted, superseded))
         if not moved:
             return None
-        evicted.extend(td._evict_over_cap(pending, exhausted))
+        evicted.extend(evict_over_cap(pending, exhausted))
         return td._registry_document(current, delivered, pending, exhausted=exhausted, superseded=superseded)
 
     try:

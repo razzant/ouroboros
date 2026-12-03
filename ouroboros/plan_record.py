@@ -557,6 +557,18 @@ def legacy_facts(root: Any, task_id: str) -> tuple[Dict[str, Any], Dict[str, str
 
 # ------------------------------------------------------------------ read view
 
+def earlier_report_hint(participant: Mapping[str, Any]) -> str:
+    """The existing masked actor response, for the plan author to inspect as evidence, not a second reply (a reply that
+    could never be read whole included: its earlier report stays evidence and never becomes the reply)."""
+    if participant.get("status") not in ("answered", "unparseable", "failed") or not participant.get("earlier_report"):
+        return ""
+    from ouroboros.review_verdict_extraction import earlier_session_report_hint
+
+    return earlier_session_report_hint(
+        participant.get("response_ref") if participant["earlier_report"] == "observed" else None,
+        gap=str(participant.get("earlier_report_gap") or ""))
+
+
 def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """The free state the mind reads: the current revision, open objections per
     participant (with ``not_adjudicated``), who last saw which revision, the latest
@@ -576,6 +588,7 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "not_dispatched_reason", "error", "parse_error",
                                                                "failure_code", "reported_cause", "reset_at", "unresolved",
                                                                "room_delivery", "room_read_coverage")},
+                                    **({"earlier_report_hint": hint} if (hint := earlier_report_hint(p)) else {}),
                                     "ignored_items": len((p.get("reply") or {}).get("ignored") or []) if isinstance(p.get("reply"), dict) else 0}
                                    for p in a.get("participants") or []],
                   "record_id": a.get("record_id")} for a in record.get("asks") or []],
@@ -885,7 +898,7 @@ def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, fa
 
 _STOPPED_FACT_KEYS = ("reply", "parse_error", "error", "failure_code", "reset_at", "http_status", "transport_status",
                       "reported_cause", "failure_details", "answered_at", "reply_ref", "delegated_run_id", "response_ref",
-                      "not_dispatched_reason", "review_controller", "unresolved", "cost")
+                      "earlier_report", "earlier_report_gap", "not_dispatched_reason", "review_controller", "unresolved", "cost")
 
 
 def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, supersedes: str,

@@ -17,6 +17,7 @@ import { createInlineFit, mountCardApp } from './card_frames.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad, START_SETTLE_MS } from './holds.js';
 import { errorWords } from './ui_primitives.js';
 import { escapeHtmlText as escapeHtml } from './utils.js';
+import { widgetCodeHoldKey } from './widget_card.js';
 import { widgetPublication } from './widget_list.js';
 import { frameHeight, mountModuleWidget, mountRouteIframeWidget } from './widget_module.js';
 import { mountDeclarativeWidget } from './widgets.js';
@@ -134,7 +135,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
     const closeKey = (record) => `card:${record.id}`;
     const codeHold = (record) => (record.framedKind === 'app'
         ? { key: `app:${record.id}`, rev: String(record.data?.app?.sha256 || '') }
-        : { key: `widget:${record.tab?.skill}:${record.tab?.tab_id}`, rev: String(record.tab?.revision ?? '') });
+        : { key: widgetCodeHoldKey(record.tab), rev: String(record.tab?.revision ?? '') });
     const heldReason = (record) => {
         if (holds.reason(closeKey(record)) === 'owner') return 'owner';
         const code = codeHold(record);
@@ -352,8 +353,8 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         record.tab = tab;
         record.widgetSignature = chatWidgetSignature(tab);
         if (tab.render?.kind === 'declarative') {
-            // Under the message's size policy like a frame: the content is measured, its box is capped, Expand
-            // lifts the cap. The declarative host paints its first frame synchronously: inside this write.
+            // Under the message's size policy like a frame: the content is measured, its box is capped (fading where it
+            // is cut), Expand lifts the cap. The declarative host paints its first frame synchronously: inside this write.
             const host = document.createElement('div');
             host.className = 'chat-card-widget';
             const content = document.createElement('div');
@@ -362,7 +363,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             const mounting = write(() => {
                 record.body.replaceChildren(host);
                 setStatus(record, '');
-                inline = createInlineFit(host, record.toggle);
+                inline = createInlineFit(host, record.toggle, { fade: true, region: record.title ? `${record.title} content` : 'Card content' });
                 return mountDeclarativeWidget(content, { ...tab, key: `card:${record.id}` }, tab.render, { input: ref.input });
             });
             const resized = typeof ResizeObserver === 'function' ? new ResizeObserver(() => record.fit?.fit(content.offsetHeight)) : null;

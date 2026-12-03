@@ -101,7 +101,8 @@ The host adds only these workspaces, never containers, markers or records, as
 `execution.auxiliaryWritableRoots`; the binding, a seat's checking text and the facts then
 name that scratch instead of the default parent (`workspace_preflight.session_service_directories`).
 A `full` Agent start, whose rights already reach such a folder, gets the same owned scratch with nothing
-sent: a private copy's (keyed by its snapshot), an in-place run's (`in-place-<invocation>`) and a reviewer seat's.
+sent: a private copy's (keyed by its snapshot), an in-place run's (`in-place-<invocation>`), or a reviewer seat's.
+For local in-place placement and binding notices, see [session scratch in PERSISTENCE](PERSISTENCE.md).
 The binding declares scratch disposable before use (`DISPOSABLE_SCRATCH`). Create one-off measurement
 snapshots there. Return the report, script, results, source and hash; explicitly return needed exact
 bytes as evidence. Scratch follows its seat or task and parent decision through Continue.
@@ -191,13 +192,45 @@ to the immutable stored request (`execution.workspaceRoot` + `access`) at recove
 (`record_persistent`); rows that carry the key are authoritative and are never
 recomputed from a live engine. Older engines keep the legacy snapshot-in-`scope.root`
 shape: that host-minted snapshot declares `scope.ephemeral` and registers nothing where
-the engine accepts the field (`CLAUDEXOR_EPHEMERAL_SCOPE_MIN_VERSION`), and otherwise
-retires its one-shot registration as before. A target Ouroboros minted itself
+the engine accepts the field (`CLAUDEXOR_EPHEMERAL_SCOPE_MIN_VERSION`). A target Ouroboros minted itself
 (`delegate_registration_policy.minted_root`: a folder inside a task's own drive, a review
 tree, a registry copy) is no user identity either and declares `scope.ephemeral` the same
 way; a sticky thread on such a root does so from `CLAUDEXOR_EPHEMERAL_THREAD_MIN_VERSION`,
 the engine release that sweeps the lanes those threads leave, and below it keeps the
 registration the thread is bound to.
+
+A disposable registration's keyed POST records store, project id, canonical root and `created`.
+The historical walk needs a minted folder and a registry receipt binding its creation to this store
+and folder. Creator custody can supply the ownership bit, never the store of a handshake or run.
+Adoption or a completed release grants nothing. Automatic release needs catalog `POST /v2/projects/:id/release` and
+`GET /v2/projects/:id/registration`, both bound by `expectedStoreId` and `expectedRoot`.
+A lost send closes on a matching `absent` read or on a repeated bound release returning
+`released`/`absent`; `present`, 404 or changed binding keep the intent pending until a definite
+addressed answer, and never authorize a second START.
+Missing proof or routes opens no release intent. A later engine upgrade does not give the host ownership of an old entry: registrations left without creation evidence stay for manual resolution.
+
+Ordinary starts and fresh or continued reviews hold the confirmed registration per invocation, not
+across everyone's imports. START takes over that hold through binding or definite refusal. A start of
+another project whose `execution.workspaceRoot` may be a temporary registration's folder holds it too,
+without registering or owning it (`delegate_workspace_hold`): only the engine's `candidateMatch` on the
+bound read (`candidate` = the folder as sent) frees it with `different`; `unknown`, no field, a refusal
+or a lost read hold, and no START carries it. An older START with no recorded folder names its execution folder,
+else the scope root it or its thread ran in; an unreadable body holds. One lock per engine route orders preparations,
+claims and releases in short local holds, the engine asked between them. Each side records before unlocking; a use
+read after a question is asked again. An unanswered release marks its exact root; after waiting, a still-marked
+preparation confirms the same binding even for an exact folder match. `absent` frees it; uncertainty does not. The
+only engine request under the route lock is the possibly creating POST, between reading live uses and recording the
+duty. Legacy scope locking and lookup happen first. Claims link invocations to existing duties; ended users hold
+through Keep and Continue, a matched run even once no page or spelling finds it. Contention or OS refusal can defer
+release, not settlement of a definite nonstart. A failed unlink of a preparation note is logged and left for a later
+scan; it decides no START or hold. The historical walk keeps its first observed users and pages `STARTED` facts by
+`(ordinal, run id)`, including settled predecessors: the old creation receipt proves the binding, not its birth.
+Releases read cold evidence and ask the engine off the route lock. Keep, Continue or a session wait parks the
+cursor. Inconclusive comparisons do not advance. Another route's, known other store's
+and separately checked same-registration users do not fill the unordered page. The walk pages the rest by indexed
+key, not admission order; a change to unordered facts rewinds that cursor without forgetting matches. A saved
+bound intent still waiting after its addressed check ends that pass; the window closes with the terminal decision. A use that
+ended before creation must prepare again on its next start.
 
 ## 3. What Ouroboros actually controls
 
@@ -356,7 +389,8 @@ Engine documents use `attachment_paths` (§3a).
 
 `delegate_readonly_inputs` resolves each reader's own dispatch address; a shared
 physical source does not carry the caller's logical grant into the receiver.
-Both must admit read, copy and hash. `delegate_git_range` also checks fixed VCS
+Both must admit read, copy and hash, including the receiver's project-journal scope
+and the retained focus-source catalogue's role restriction. `delegate_git_range` also checks fixed VCS
 scopes and introspection of exact historical entries. A receiver-relative protected
 directory still covers its historical descendants when absent from the worktree.
 Only a scheduled child's own read of each exact copy address, a fixed file binding included, is
@@ -385,6 +419,7 @@ The selecting task's artifact store retains verified bytes under
 with an `inputs.json` source map. A colliding occupied address refuses. Long paths
 can still fail on Windows. Source handles survive drive retirement, stay out of
 deliverables and automatic lineage walks, and can themselves be selected explicitly.
+An admitted source handle in a task artifact store keeps its address hash through the copy check.
 One receipt row names each retained file, its full hash, size, source and local path.
 A range has one row per product. Prepared is not read. Native `read_file` reads
 and hashes the entire file per page; smaller pages bound delivery, not file I/O.

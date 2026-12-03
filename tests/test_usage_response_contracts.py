@@ -26,7 +26,7 @@ BYOK_BIG = {"prompt_tokens": 911973, "completion_tokens": 4, "total_tokens": 911
 def _loop_usage(usage):
     """The loop-side projection of the same raw reply (``_normalize_remote_response``)."""
     from ouroboros.llm import LLMClient
-    from ouroboros.llm_routing import OPENROUTER_BASE_URL
+    from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
 
     target = {"provider": "openrouter", "resolved_model": "anthropic/claude-opus-5.5",
               "usage_model": "anthropic/claude-opus-5.5", "base_url": OPENROUTER_BASE_URL}

@@ -23,7 +23,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import copy
-import hashlib
 import json
 import logging
 import os
@@ -32,6 +31,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.model_wait import TaskModelWait, control_probe_requires_current, control_probe_active
@@ -86,7 +86,7 @@ def controller_identity() -> Dict[str, Any]:
     return {**_SELF[pid], "session": str(current_custody_session_id() or "")}
 
 
-def controller_state(identity: Any) -> str:
+def controller_state(identity: Any, *, observer: dict | None = None) -> str:
     """Return proven ``local``, ``alive``, ``dead`` or ``unknown``.
     No live pid (including zombies) proves the controller gone. Kernel births of one
     validated kind decide (``process_identity.same_birth``); without them an equal
@@ -96,7 +96,8 @@ def controller_state(identity: Any) -> str:
     record on a reused pid stays unknown until that process ends. For our own pid
     (pid and birth survive exec; this process mints its identity
     once), a different birth names another holder, and distinct nonempty custody sessions
-    prove the pre-exec controller gone; another process's session cannot prove that."""
+    prove the pre-exec controller gone; another process's session cannot prove that.
+    A delegated read can carry the serving process's measured identity as observer."""
     from ouroboros.process_identity import process_kernel_birth, same_birth
 
     try:
@@ -106,8 +107,8 @@ def controller_state(identity: Any) -> str:
     if pid <= 0:
         return "unknown"
     birth, kernel = str(identity.get("birth") or ""), str(identity.get("kernel_birth") or "")
-    if pid == os.getpid():
-        own = controller_identity()
+    if pid == (os.getpid() if observer is None else observer.get("pid")):
+        own = controller_identity() if observer is None else observer
         same = same_birth(own.get("kernel_birth"), kernel)
         if same is None:
             if not birth or not own["birth"]:
@@ -213,6 +214,8 @@ class ReviewOperation:
         self.identity = controller_identity()
         self.result_root = pathlib.Path(result_root)
         self.checkpointed = False
+        self.continuation_author = None
+        self.continuation_pause_seen = False
         self.closed = False
         self._closing = self._published = False  # one final publisher at a time
         self.control_state = ""
@@ -359,9 +362,11 @@ def drain_local_review_attempts(task_id: str, *, timeout_sec: float, spare_detac
                 live = {id(op) for op in _LIVE.values()
                         if op.task_id == str(task_id) and not op.closed and op.author_detached}
         with rc._ACTIVE_LOCK:
+            # A successor's continued worker keeps its predecessor's wave and billing keys but is its own operation.
             mine = [entry for entry in rc._ACTIVE.values()
                     if str(task_id) in str(getattr(entry, "wave_key", "") or "").split("|")
-                    or f"|{task_id}|" in f"|{getattr(entry, 'key', '')}|"]
+                    or f"|{task_id}|" in f"|{getattr(entry, 'key', '')}|"
+                    or getattr(getattr(entry, "operation", None), "task_id", None) == str(task_id)]
     except Exception:
         log.debug("Review attempt registry unavailable at budget pause", exc_info=True)
         return {"drained": False, "registry": "unavailable", "settled": settled, "unsettled": unsettled}
@@ -392,6 +397,16 @@ def current_review_operation() -> Optional[ReviewOperation]:
     return _BOUND.get()
 
 
+@contextlib.contextmanager
+def bind_review_operation(operation):
+    """Carry only this worker's own review operation, not the author's context."""
+    token = _BOUND.set(operation)
+    try:
+        yield
+    finally:
+        _BOUND.reset(token)
+
+
 def release_review_operation(entry: Any) -> None:
     """A settled physical worker may be its operation's last one."""
     operation = getattr(entry, "operation", None)
@@ -420,18 +435,20 @@ def review_operation_scope(*, request: Any, slots: List[Any], usage_ctx: Any,
                            task_id: str) -> Iterator[OperationBinding]:
     """Own one panel's wait, controls and lifetime before computing slot windows.
 
-    Drain and workers share operation clocks. If every slot relays one live local
-    operation, bind its controller/clocks/scopes; otherwise own only the new sends.
-    Without a task wait owner (collection or dispatch outside a task frame), bind
-    nothing."""
+    Drain and workers share operation clocks. If every slot relays one live local operation, bind its
+    controller/clocks/scopes; otherwise own only the new sends. Without a task wait owner (collection or
+    dispatch outside a task frame), bind nothing; a cold read stays nonblocking. An explicit continuation
+    owns its exact recorded invocation before a local worker exists: the wave's task keeps its evidence and
+    charges, the deciding author its controls and drain (``continuation_author``)."""
     from ouroboros.model_wait import current_model_wait, operation_wait_scope
     from ouroboros.review_custody import review_dispatch_plan
     from ouroboros.review_live_join import live_join_operation
 
     parent = current_model_wait()
     reconcile = bool(getattr(request, "reconcile_only", False))
+    continuing = reconcile and bool(getattr(usage_ctx, "_review_receptive_continuation", False))
     live = live_join_operation(request, slots, usage_ctx) if parent is not None and reconcile else None
-    if parent is None or (reconcile and live is None):
+    if parent is None or (reconcile and live is None and not continuing):
         yield OperationBinding()
         return
     plan = review_dispatch_plan(request, slots, usage_ctx)
@@ -442,34 +459,38 @@ def review_operation_scope(*, request: Any, slots: List[Any], usage_ctx: Any,
         binding.operation = live  # no new owner, even if settlement races
     elif not sends and len(relayed) == 1:
         binding.operation = next(iter(relayed.values()))
+    elif reconcile and not sends:
+        yield binding
+        return
     else:
+        from ouroboros.review_pause import _author_coordinates, author_fence_closed, author_paused
+
         root = _result_root(usage_ctx, parent)
-        binding.operation = ReviewOperation(parent=parent, request=request, task_id=str(task_id or ""),
-                                            result_root=root or pathlib.Path(str(parent.canonical_root)))
+        operation = binding.operation = ReviewOperation(parent=parent, request=request,
+            task_id=parent.task_id if continuing else str(task_id or ""),
+            result_root=root or pathlib.Path(str(parent.canonical_root)))
+        if continuing:
+            # The wave's task owns evidence and charges, but today's author owns this new submission.
+            drive, root_id, member = _author_coordinates(parent)
+            operation.continuation_author = SimpleNamespace(drive_root=drive, root_task_id=root_id, task_id=member)
+        paused = bool(sends and author_fence_closed(parent))
+        # Only a positively read Pause holds the selected send for Resume; an unreadable fence just refuses it.
+        operation.continuation_pause_seen = continuing and paused and author_paused(operation)
         with _LOCK:
-            _LIVE[binding.operation.owner_id] = binding.operation
-        if sends:
-            from ouroboros.review_pause import author_fence_closed
+            _LIVE[operation.owner_id] = operation
+        if paused and not continuing:
+            from ouroboros.owner_pause import NOT_STARTED_TEXT
 
-            if author_fence_closed(parent):
-                # A NEW panel under the owner's accepted Pause never starts: every
-                # send slot is refused at $0, exactly as a fenced tool handoff is.
-                from ouroboros.owner_pause import NOT_STARTED_TEXT
-
-                binding.refused = {slot_id: NOT_STARTED_TEXT for slot_id in sends}
-            else:
-                _retain_before_dispatch(binding.operation, sends, usage_ctx, root)
+            binding.refused = {slot_id: NOT_STARTED_TEXT for slot_id in sends}
+        elif sends and not paused:
+            _retain_before_dispatch(operation, sends, usage_ctx, root)
     operation = binding.operation
     operation.enter()
     try:
-        token = _BOUND.set(operation)
-        try:
-            from ouroboros.review_pause import author_drain
+        from ouroboros.review_pause import author_drain
 
-            with author_drain(parent, operation), operation_wait_scope(operation.wait):
-                yield binding
-        finally:
-            _BOUND.reset(token)
+        with bind_review_operation(operation), author_drain(parent, operation), operation_wait_scope(operation.wait):
+            yield binding
     finally:
         operation.drain_returned()
 
@@ -530,19 +551,38 @@ def _task_operation_entries(root: Any, task_id: str, *, result_loader=None) -> I
         yield owner, subject, entry
 
 
+def live_review_owner_ids() -> list[str]:
+    """Process-owned positive witnesses, without reviewer requests or state bodies."""
+    with _LOCK:
+        return [owner for owner, operation in _LIVE.items() if not operation.closed]
+
+
 def task_has_live_review_operation(root: Any, task_id: str, *, exclude_owner_id: str = '',
-                                   sent_only: bool = False, result_loader=None) -> bool:
-    """Physical review ownership; unsent preparation is excluded by ``sent_only``."""
+                                   sent_only: bool = False, result_loader=None, probe_controller: bool = True,
+                                   live_owners=None, observer=None) -> bool:
+    """Physical review ownership; unsent preparation is excluded by ``sent_only``.
+
+    In a custody write, ``probe_controller=False`` treats an open durable pointer as possibly
+    live. The normal off-lock settle reader still checks the controller and can release it.
+    """
     for owner, _subject, entry in _task_operation_entries(root, task_id, result_loader=result_loader):
         if owner == exclude_owner_id:
             continue
         if entry.get("state") not in _OPEN_STATES or sent_only and entry.get("state") == OPERATION_PREPARING:
             continue
-        with _LOCK:
-            live = _LIVE.get(owner)
-        if live is not None and not live.closed:
+        if not probe_controller:
             return True
-        if controller_state(entry.get("controller")) in {"alive", "unknown"}:
+        if live_owners is None:
+            with _LOCK:
+                operation = _LIVE.get(owner)
+                local_live = operation is not None and not operation.closed
+        else:
+            local_live = owner in live_owners
+        if local_live:
+            return True
+        identity = entry.get("controller")
+        state = controller_state(identity) if observer is None else controller_state(identity, observer=observer)
+        if state in {"alive", "unknown"}:
             return True
     return False
 
@@ -738,7 +778,11 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
     manifest, prompt, _refs = read_call_payload(
         root, task_id=task_id or "review", call_id=f"{operation}_prompt")
     request = ReviewRequest(**prompt["request"])
-    slot = ReviewSlot(**{**prompt["slot"], "route": ReviewRouteKind(prompt["slot"]["route"])})
+    recorded = dict(prompt["slot"])
+    # A development build with remote engines (#3404, reverted) wrote ``engine`` on every seat: "" is this machine.
+    if recorded.pop("engine", ""):
+        raise ValueError("recorded review seat ran on a remote engine this version cannot reach")
+    slot = ReviewSlot(**{**recorded, "route": ReviewRouteKind(recorded["route"])})
     slot = recorded_review_slot(request, slot, operation, manifest.get("review_operation_binding"))
     expected = review_operation_binding(request, slot, operation)
     if (manifest.get("review_operation_binding") != expected
@@ -865,14 +909,21 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict) -> An
 def retained_original_run_answer(root, *, task_id, surface, row, retry_key, root_task_id, review_contract, usage_ctx):
     """Read an original successful run without needing a verdict producer receipt or calling a model: its masked text
     and what its words are (``review_session_custody.answer_words``: a ``redacted_copy`` named by the bytes kept, the
-    source's identity unknown), or ``unavailable`` without text where only a preview was retained."""
+    source's identity unknown), or ``unavailable`` without text where only a preview was retained. Its earlier
+    assistant output rides beside it the same way, as its named gap, or as ``unknown`` where nothing read it (a
+    checkpoint kept before the earlier answer was looked for included): it comes only from the checkpoint or a
+    collected resolution, never from a bare observation. A pending read of either text may fill the source gap
+    without changing a settled verdict or starting an engine or model."""
     from ouroboros import delegate_collection, delegate_custody_current, delegate_invocation
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.delegate_custody_usage import names_another_run, summary_of
+    from ouroboros.delegate_output import _resolve_full_primary_output, _without_earlier_output, resolve_terminal_primary
     from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK, _attempt_key
     from ouroboros.review_dispatch import recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding
-    from ouroboros.review_session_custody import output_answer_words, read_session_answer_checkpoint
-    from ouroboros.review_verdict_extraction import canonicalize_session_verdict
+    from ouroboros.review_session_preparation import sent_review_output_schema
+    from ouroboros.review_seat_outcome import contract_parts
+    from ouroboros.review_session_custody import output_answer_words, output_earlier_words, read_session_answer_checkpoint
+    from ouroboros.review_verdict_extraction import canonicalize_session_verdict, successful_ask_answer
     from ouroboros.triad_review import request_output_shape
 
     operation = row["operation_id"]
@@ -914,11 +965,25 @@ def retained_original_run_answer(root, *, task_id, surface, row, retry_key, root
     run = delegate_custody_current.run(root, run_id)
     if (run is None or run.task_id != task_id or run.invocation_id != token or run.terminal_state != "succeeded"):
         return None
+    ask_answer_framed = False
     if checkpoint is not None:
         text, conformed, words = checkpoint["text"], checkpoint.get("conformance_passed") is True, checkpoint["words"]
+        earlier = checkpoint.get("earlier_assistant_output", {"unknown": "not_read"})  # absent: never looked for
+        ask_answer_framed = checkpoint.get("ask_answer_framed") is True
+        if earlier.get("official_final_retry") == "transient":
+            text, words, earlier = _kept_final_gap_filled(root, task_id, run, invocation, run_id, text, words, earlier)
+        if earlier.get("retry") == "transient" and run.terminal_source:
+            from ouroboros.delegate_output import earlier_output_read
+
+            detail = json.loads(read_actor_source_bytes(root, task_id, run.terminal_source))
+            if not names_another_run(detail, run_id) and summary_of(detail).get("state") == "succeeded":
+                fresh = _engine_read(invocation, run_id, lambda gateway: earlier_output_read(
+                    gateway, run_id, detail, timeout_sec=_OBSERVE_TIMEOUT_SEC))
+                if fresh is not None and (read_earlier := output_earlier_words(fresh)).get("retry") != "transient":
+                    earlier = {**read_earlier, **{k: v for k, v in earlier.items() if k.startswith("official_final_")}}
     else:
-        full = delegate_collection.retained_payload(root, run)
-        if full is not None:
+        full, detail = delegate_collection.retained_payload(root, run), None
+        if full is not None:  # a collected resolution: what it read of the earlier answer is in it
             if full.get("run_id") != run_id or full.get("state") != "succeeded":
                 return None
             primary, conformance = full.get("primary_output"), full.get("output_conformance")
@@ -927,47 +992,84 @@ def retained_original_run_answer(root, *, task_id, surface, row, retry_key, root
             summary = summary_of(detail)
             if names_another_run(detail, run_id) or summary.get("state") != "succeeded":
                 return None
-            primary, conformance = detail.get("primaryOutput"), summary.get("outputConformance")
+            observed = detail.get("primaryOutput")  # a bare observation never supplies the earlier answer
+            primary = _without_earlier_output(observed) if isinstance(observed, dict) else observed
+            conformance = summary.get("outputConformance")
+            ask_answer_framed = successful_ask_answer(detail, run_id)
         else:
             return None
-        read = output_answer_words(primary)  # the stored projection's masking, before anything shows or keeps it
+        read = output_answer_words(primary)  # the stored masking, before anything shows it
         if read is not None and not read[0]:  # only a host preview was kept: the engine may still hold the whole result
-            read = output_answer_words(_engine_full_primary(invocation, run_id, primary)) or read
+            if detail is not None:
+                whole = _engine_read(invocation, run_id, lambda gateway: resolve_terminal_primary(
+                    gateway, run_id, detail, timeout_sec=_OBSERVE_TIMEOUT_SEC))
+            else:
+                strict = (full.get("primary_output_full") or {}).get("check") == "prefix"
+                whole = _engine_read(invocation, run_id, lambda gateway: _resolve_full_primary_output(
+                    gateway, run_id, primary, check="prefix" if strict else "size_or_prefix",
+                    timeout_sec=_OBSERVE_TIMEOUT_SEC))
+            primary = whole[0] if whole is not None and whole[1] else primary
+            read = output_answer_words(primary) or read
         if read is None:
             return None
         (text, words), conformed = read, conformance == "passed"
-        if not text:
-            return {"operation_id": operation, "invocation_id": token, "run_id": run_id, **words}
-    _, method, _ = canonicalize_session_verdict(text, conformance_passed=conformed,
-                                                shape=request_output_shape(request), allow_extraction=False)
-    return {"operation_id": operation, "invocation_id": token, "run_id": run_id, "method": method, "text": text, **words}
+        earlier = output_earlier_words(primary) if full is not None else {"unknown": "not_read"}
+    if not text:
+        return {"operation_id": operation, "invocation_id": token, "run_id": run_id,
+                **({"earlier_assistant_output": earlier} if earlier else {}), **words}
+    output_schema = sent_review_output_schema(invocation.get("request"))
+    _, method, _ = canonicalize_session_verdict(text, conformance_passed=conformed and output_schema != {},
+                                                shape=request_output_shape(request), allow_extraction=False,
+                                                parts=tuple(contract_parts(request, slot)),
+                                                earlier_assistant_output=earlier, ask_answer_framed=ask_answer_framed,
+                                                severity_policy=(request.policy or {}).get("severity_policy"),
+                                                output_schema=output_schema)
+    return {"operation_id": operation, "invocation_id": token, "run_id": run_id, "method": method, "text": text,
+            **({"earlier_assistant_output": earlier} if earlier else {}), **words}
 
 
-def _engine_full_primary(invocation: dict, run_id: str, primary: Any) -> Any:
-    """The run's own terminal primary output, whole, where its retained observation kept only a truncated preview:
-    the one existing resolver (``delegate_output._resolve_full_primary_output``: a GET of the run's artifact, its size
-    or preview prefix checked against what the run reported) through the read-only owned gateway the invocation was
-    bound to. Nothing is sent, started or retried; anything short of a verified whole text returns the preview."""
+def _engine_read(invocation: dict, run_id: str, read: Callable[[Any], Any]) -> Any:
+    """``read(gateway)`` through the read-only owned gateway the invocation was bound to (``execution_domain``), or None
+    when that daemon cannot answer or the read fails. Nothing is sent, started or retried, and no engine is started."""
     from ouroboros.claudexor_daemon import read_owned_gateway
-    from ouroboros.delegate_output import _resolve_full_primary_output
     from ouroboros.execution_domain import run_gateway
 
     try:
         gateway = run_gateway(invocation, read_owned_gateway)
     except Exception:
-        log.debug("full terminal output of %s: daemon unavailable", run_id, exc_info=True)
-        return primary
+        log.debug("terminal output of %s: daemon unavailable", run_id, exc_info=True)
+        return None
     try:
-        resolved, full_ok, _disclosure = _resolve_full_primary_output(gateway, run_id, primary)
-        return resolved if full_ok else primary
+        return read(gateway)
     except Exception:
-        log.debug("full terminal output of %s could not be read", run_id, exc_info=True)
-        return primary
+        log.debug("terminal output of %s could not be read", run_id, exc_info=True)
+        return None
     finally:
         try:
             gateway.close()
         except Exception:
-            log.debug("full terminal output gateway close failed", exc_info=True)
+            log.debug("terminal output gateway close failed", exc_info=True)
+
+
+def _kept_final_gap_filled(root: Any, task_id: str, run: Any, invocation: dict, run_id: str, text: str, words: dict,
+                           earlier: dict) -> tuple:
+    """Read an owed final artifact from its own terminal observation, never the earlier answer."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.delegate_custody_usage import names_another_run
+    from ouroboros.delegate_output import _resolve_full_primary_output, _without_earlier_output
+    from ouroboros.review_session_custody import output_answer_words
+
+    detail = json.loads(read_actor_source_bytes(root, task_id, run.terminal_source)) if run.terminal_source else {}
+    observed = detail.get("primaryOutput")
+    if not isinstance(observed, dict) or names_another_run(detail, run_id):
+        return text, words, earlier
+    whole = _engine_read(invocation, run_id, lambda gateway: _resolve_full_primary_output(
+        gateway, run_id, _without_earlier_output(observed), check="prefix"))
+    read = output_answer_words(whole[0]) if whole is not None and whole[1] else None
+    if read is not None and read[0]:
+        text, words = read
+        earlier = {key: value for key, value in earlier.items() if not key.startswith("official_final_")}
+    return text, words, earlier
 
 
 def _row_actor(slot: Any, operation_id: str, row: Optional[dict], *, state: str, reason: str) -> Any:
@@ -1057,20 +1159,27 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
 
 def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_id: str, invocation: dict,
                      usage_ctx: Any = None) -> Any:
-    """Read one existing run: authenticated protocol handshake, GET run, GET output, local parse.
+    """Read one existing run: authenticated protocol handshake, GET run, then for a success the catalog, the
+    earlier-output opt-in it announces and the full output (``full_session_answer``, bounded like the run read), and
+    a local parse.
 
     The handshake is the engine's non-generative protocol negotiation (an HTTP
     POST); nothing else here sends, starts, cancels, acknowledges or retires.
-    ``None`` means the run is still live or the daemon cannot answer now.
+    ``None`` means the run is still live, or its official answer, or the earlier
+    answer a verdict needs beside it, cannot be read now (a later pass reads it).
+    A saved final whose earlier answer was never looked for (a checkpoint kept
+    before the look existed) or whose look failed for now has that one read taken
+    here, against its own terminal, before it can count.
     """
     from ouroboros import delegate_custody as custody
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.review_dispatch import review_operation_binding
-    from ouroboros.review_execution import _full_session_text, session_identity_deltas
+    from ouroboros.review_execution import session_identity_deltas
+    from ouroboros.review_session_preparation import sent_review_output_schema
     from ouroboros.gateways.claudexor import final_attempt_facts
     from ouroboros.review_records import ReviewActorRecord
-    from ouroboros.review_seat_outcome import retain_collected_outcome
-    from ouroboros.review_verdict_extraction import canonicalize_session_verdict
+    from ouroboros.review_seat_outcome import contract_parts, retain_collected_outcome
+    from ouroboros.review_verdict_extraction import canonicalize_session_verdict, successful_ask_answer, verdict_disclosure
     from ouroboros.review_session_usage import session_usage_facts
     from ouroboros.delegate_custody_usage import observe_session_usage
     from ouroboros.tools.review_helpers import emit_review_usage
@@ -1104,8 +1213,35 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
                     "delegation_role": "subagent" if invocation.get("parent_task_id") else "",
                     **{key: str(invocation.get(key) or "") for key in REVIEW_ATTRIBUTION_KEYS},
                     "surface": request.surface, "slot_id": slot.slot_id}), usage)
-        text = _full_session_text(gateway, run_id, detail) if state == "succeeded" else ""
-        from ouroboros.review_session_custody import stopped_review_failure
+        from ouroboros.delegate_output import earlier_output_read
+        from ouroboros.review_session_custody import (
+            complete_session_primary_text, full_session_answer, read_session_answer_checkpoint,
+            session_earlier_evidence, stopped_review_failure,
+        )
+
+        text, earlier, ask_answer_framed = "", {}, False
+        if state == "succeeded":
+            checkpoint = read_session_answer_checkpoint(root, review_operation_binding(request, slot, operation_id))
+            if checkpoint is not None and (checkpoint["run_id"] != run_id
+                                            or checkpoint["invocation_id"] != invocation.get("invocation_id")):
+                raise ValueError("session answer checkpoint belongs to another invocation")
+            recorded = (checkpoint or {}).get("earlier_assistant_output")
+            if isinstance(recorded, dict) and recorded.get("retry") == "transient":
+                recorded = None  # a look that failed for now is taken again, never kept as the earlier answer's end
+            if checkpoint is not None and checkpoint["text"]:
+                text = checkpoint["text"]
+                earlier = recorded if recorded is not None else session_earlier_evidence(
+                    earlier_output_read(gateway, run_id, detail, timeout_sec=_OBSERVE_TIMEOUT_SEC))
+                # An older checkpoint has no framing fact. Only the same complete
+                # final in this run's detail can establish it without reading A.
+                observed_text = complete_session_primary_text(detail.get("primaryOutput"))
+                if observed_text and observed_text == text:
+                    ask_answer_framed = successful_ask_answer(detail, run_id)
+                ask_answer_framed = ask_answer_framed or checkpoint.get("ask_answer_framed") is True
+            else:
+                text, earlier = full_session_answer(gateway, run_id, detail, timeout_sec=_OBSERVE_TIMEOUT_SEC,
+                                                    earlier_on_record=recorded)
+                ask_answer_framed = bool(text and successful_ask_answer(detail, run_id))
 
         # A stop's engine facts and whole partial output, read while the daemon answers.
         stopped = stopped_review_failure(gateway, run_id, detail, summary) if state != "succeeded" else None
@@ -1117,6 +1253,18 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
             gateway.close()
         except Exception:
             log.debug("attach-only gateway close failed", exc_info=True)
+    shape = request_output_shape(request)
+    if state == "succeeded":  # a pure local reading: nothing is captured or kept before it may defer
+        output_schema = sent_review_output_schema(invocation.get("request"))
+        canonical, method, _unused = canonicalize_session_verdict(
+            text, conformance_passed=output_schema != {} and str(summary.get("outputConformance") or "").lower() == "passed",
+            contract=str((request.policy or {}).get("output_contract") or "") or default_output_contract(shape),
+            shape=shape, allow_extraction=False, earlier_assistant_output=earlier,
+            parts=tuple(contract_parts(request, slot)), ask_answer_framed=ask_answer_framed,
+            severity_policy=(request.policy or {}).get("severity_policy"),
+            output_schema=output_schema)
+        if not canonical.strip() and method == "paired_verdict_unavailable" and earlier.get("retry") == "transient":
+            return None  # the earlier answer is still owed: a later pass reads it, the paid verdict is not given up
     usage.update(invocation_id=str(invocation.get("invocation_id") or ""),
                  collection="attach_only_observation", cost=None, run_state=state)
     try:
@@ -1160,19 +1308,12 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
         return retain_collected_outcome(root, request, slot, actor,
                                         transcript=str(getattr(stopped, "review_partial_output", "") or ""),
                                         transcript_gap=str(getattr(stopped, "review_partial_output_gap", "") or ""))
-    shape = request_output_shape(request)
-    canonical, method, _unused = canonicalize_session_verdict(
-        text, conformance_passed=str(summary.get("outputConformance") or "").lower() == "passed",
-        contract=str((request.policy or {}).get("output_contract") or "") or default_output_contract(shape),
-        shape=shape, allow_extraction=False)
-    usage.update(verdict_method=method, verdict_provenance={
-        "raw_transcript_chars": len(text),
-        "raw_transcript_sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
-        "verdict_method": method})
+    usage.update(verdict_method=method,
+                 verdict_provenance=verdict_disclosure(text, earlier, canonical, method, ask_answer_framed=ask_answer_framed)[0])
     actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model,
                               status="ok" if canonical.strip() else "empty", raw_text=canonical, usage=usage,
                               operation_id=operation_id, operation_state="late_settled", recovery_binding=binding)
-    return retain_collected_outcome(root, request, slot, actor, transcript=text)
+    return retain_collected_outcome(root, request, slot, actor, transcript=text, earlier_assistant_output=earlier)
 
 
 def _observe_retained_observation_usage(root: Any, request: Any, slot: Any, actor: Any, usage_ctx: Any) -> None:
@@ -1219,12 +1360,15 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
             return _row_actor(slot, operation_id, row, state="custody_lost",
                               reason=f"Original review assignment unavailable: {exc}"), UNAVAILABLE
     key = _attempt_key(request, slot)
+    earlier_pending = bool((row.get("usage") or {}).get("earlier_answer_read_pending"))
     with _ACTIVE_LOCK:
         live = _ACTIVE.get(key)
         if live is not None and live.operation_id == operation_id:
-            if live.event.is_set() and live.actor is not None:
+            if not live.event.is_set() or live.actor is None:
+                return _frozen_actor(row, slot), DEFERRED  # its own worker settles it
+            earlier_pending = bool((live.actor.usage or {}).get("earlier_answer_read_pending"))
+            if not earlier_pending:
                 return copy.deepcopy(live.actor), COLLECTED
-            return _frozen_actor(row, slot), DEFERRED  # its own worker settles it
     cached = (getattr(usage_ctx, "_review_settled_attempts", None) or {}).get(key)
     if cached is not None and str(getattr(cached, "operation_id", "") or "") == operation_id:
         return copy.deepcopy(cached), COLLECTED
@@ -1233,6 +1377,10 @@ def _collect_pending_row(root: Any, request: Any, slot: Any, row: dict, usage_ct
         if recovered.operation_state != "custody_lost":
             _observe_retained_observation_usage(root, request, slot, recovered, usage_ctx)
         return recovered, UNAVAILABLE if recovered.operation_state == "custody_lost" else COLLECTED
+    if earlier_pending or (recovered is not None and (recovered.usage or {}).get("earlier_answer_read_pending")):
+        # The producer already returned B; this is an explicit attach-only read of A,
+        # even if its parent process is alive. No second review or extraction is sent.
+        return _observe_delegated_review(root, request, slot, row, operation_id, usage_ctx=usage_ctx)
     identity = controller if isinstance(controller, dict) else (row.get("usage") or {}).get("review_controller")
     # A row with no controller on record keeps the pre-operation reading (its
     # worker's custody is gone); a recorded controller that cannot be verified

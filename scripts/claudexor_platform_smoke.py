@@ -518,6 +518,7 @@ def verify_operator_stop_fixture(root: pathlib.Path, facts: Dict[str, Any]) -> N
     """Real operator CLI + writer lease, on the smoke's own fresh generation only."""
     from unittest.mock import patch
     from ouroboros import claudexor_daemon as daemon, claudexor_runtime, config, process_custody as custody
+    from ouroboros.delegate_progress import bounded_poll
     from ouroboros.platform_layer import pid_is_alive
     from ouroboros.utils import atomic_write_json
 
@@ -570,8 +571,8 @@ def verify_operator_stop_fixture(root: pathlib.Path, facts: Dict[str, Any]) -> N
             raise SmokeFailure("operator_fixture_run_missing", "fake-hang returned no run id")
         proof["run_id"] = run_id
         deadline = time.monotonic() + 30
-        while True:
-            summary = gateway.get_run(run_id, timeout_sec=2).get("summary") or {}
+        while (remaining := deadline - time.monotonic()) > 0:
+            summary = bounded_poll(gateway, run_id, remaining, strict=True).get("summary") or {}
             run_dir = pathlib.Path(summary["runDir"]) if summary.get("runDir") else None
             entered = False
             for path in run_dir.glob("events.jsonl") if run_dir else []:
@@ -584,12 +585,14 @@ def verify_operator_stop_fixture(root: pathlib.Path, facts: Dict[str, Any]) -> N
                         if row.get("type") == "harness.event" and event.get("harness_id") == "fake-hang" and event.get("type") == "thinking":
                             entered = True
                             proof["entered_event_seq"] = row.get("seq")
+            if time.monotonic() >= deadline or summary.get("state") in TERMINAL_STATES:
+                break
             if summary.get("state") == "running" and entered:
                 proof.update(fake_hang_entered=True, run_dir=str(run_dir))
                 break
-            if time.monotonic() >= deadline or summary.get("state") in TERMINAL_STATES:
-                raise SmokeFailure("operator_fixture_not_running", "fake-hang did not enter its active wait")
-            time.sleep(.1)
+            time.sleep(min(.1, max(0.0, deadline - time.monotonic())))
+        if not proof.get("fake_hang_entered"):
+            raise SmokeFailure("operator_fixture_not_running", "fake-hang did not enter its active wait")
         fresh = daemon.OwnedClaudexorDaemon()
         actual_run, observed = subprocess.run, []
 
@@ -762,7 +765,18 @@ def run_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         facts["daemon"] = f"{endpoint.host}:{endpoint.port}"
         gateway = cx.ClaudexorGateway(endpoint)
     root: Optional[pathlib.Path] = None
-    owned_project = ""
+    registration = None
+
+    def release_fixture_registration():
+        nonlocal registration
+        from ouroboros.gateways.claudexor_maintenance import bound_registration_supported
+
+        receipt, registration = registration, None  # an unanswered release must not be repeated in finally
+        if (receipt and receipt["created"] is True and receipt.get("registration_store_id")
+                and receipt.get("registration_root") and bound_registration_supported(gateway)):
+            gateway.bound_registration(receipt["id"], receipt["registration_store_id"], receipt["registration_root"],
+                                       release=True)
+
     run_ids: List[str] = []
     facts["run_ids"] = run_ids
     facts["attempts"] = []
@@ -811,8 +825,8 @@ def run_smoke(args: argparse.Namespace) -> Dict[str, Any]:
             if k in request
         }
 
-        owned_project = gateway.register_project(str(root))
-        facts["project_id"] = owned_project
+        registration = gateway.project_registration_receipt(str(root))
+        facts["project_id"] = registration["id"]
 
         attempt = 1
         while True:
@@ -889,9 +903,7 @@ def run_smoke(args: argparse.Namespace) -> Dict[str, Any]:
             attempt_facts["outcome"] = "mutated"
             break
         if owned_daemon is not None:
-            if owned_project:
-                gateway.remove_project(owned_project)
-                owned_project = ""
+            release_fixture_registration()
             gateway.close()
             gateway_closed = True
             from ouroboros.claudexor_daemon import owned_config_dir
@@ -923,11 +935,11 @@ def run_smoke(args: argparse.Namespace) -> Dict[str, Any]:
                     gateway.cancel_run(started_run_id, reason="smoke teardown")
                 except Exception:  # already terminal in the happy path
                     pass
-        if owned_project:
+        if registration:
             try:
-                gateway.remove_project(owned_project)
+                release_fixture_registration()
             except Exception as exc:
-                print(f"[smoke] could not retire project {owned_project}: {exc}", flush=True)
+                print(f"[smoke] could not retire project {facts.get('project_id')}: {exc}", flush=True)
         if not gateway_closed:
             gateway.close()
         if owned_daemon is not None:

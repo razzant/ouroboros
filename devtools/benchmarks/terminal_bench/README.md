@@ -195,7 +195,8 @@ await agent.run(instruction, environment, context)
 4. ensures the workspace is a git worktree root;
 5. starts in-container Ouroboros server;
 6. creates an Ouroboros task through `/api/tasks`;
-7. polls `/api/tasks/<task_id>` until a final status;
+7. polls `/api/tasks/<task_id>` until a final status, retrying a transient read
+   failure while the server process lives (see "Infra-Failure Semantics");
 8. saves task result and trace files;
 9. by default leaves the in-container server running until Harbor finishes the
    verifier/cleanup boundary, so `service_teardown=keep` services remain
@@ -242,17 +243,23 @@ task.toml [agent].timeout_sec
 ```
 
 Honesty note: Harbor's `AgentContext` does not reliably pass `[agent].timeout_sec`
-to installed agents, but the adapter now has a second legitimate fallback:
-`_resolve_task_timeout_from_dataset` reads the public cached `task.toml` for the
-current task package and forwards that official timeout to Ouroboros. Since v6.79.0
-that lookup is DATASET-AWARE: the cache layout is
-`~/.cache/harbor/tasks/packages/<org>/<name>/<digest>/task.toml` and the org is not a
-constant (`terminal-bench/`, `gaia/`, `scale-ai/` coexist there), so the dataset identity
-is threaded from the job config (`dataset` agent-kwarg) and the exact `<org>/<name>`
-subtree is resolved first. A name-only fallback covers multi-org datasets but REFUSES when
-two orgs cache the same task name, so a same-named task from another dataset can never
-hand the agent a foreign cap — the run is deadline-blind instead. See
-`METHODOLOGY.md` § "Dataset identity". Therefore
+to installed agents, but the adapter has a second legitimate source:
+`_resolve_task_timeout_from_dataset` reads the official timeout from the `task.toml` of
+the task this trial runs, named by Harbor's own trial record (`<trial>/config.json`: the
+package `<org>/<name>@sha256:<digest>` the dataset manifest pins, or a local task path),
+so a multi-org dataset such as FrontierHarness and launcher-chosen trial names resolve
+too. Without a record, the name from the trial directory is looked up under the dataset's
+org (`dataset` agent-kwarg) and REFUSES a same-named task of another org or an ambiguous
+name — the run is deadline-blind instead. The trial's agent metadata records
+`task_timeout_sec`, `task_timeout_source` and the forwarded `forwarded_settings`
+(`OUROBOROS_EFFORT_TASK`, `OUROBOROS_EFFORT_MAX`, `OUROBOROS_REVIEW_MAX_CYCLES`; empty = the
+container's shipped default) as soon as each is known (the deadline before the instruction upload,
+the forwarded settings right after it), so a timed-out or failed trial keeps them.
+They are what the adapter forwarded: a Harbor `--agent-env` value for the same key overrides it
+inside the container (the run manifest lists such keys in `agent_env_keys`).
+The cap handed to the agent is the task's own `[agent].timeout_sec`: a job's
+`override_timeout_sec`, `max_timeout_sec` or agent timeout multiplier changes Harbor's kill but
+not that deadline (leaderboard-valid runs set none of them). See `METHODOLOGY.md` § "Dataset identity". Therefore
 deadline milestones and deadline-derived `run_command` caps are usually active on
 leaderboard-shaped cached runs; they are inert only when neither Harbor context nor
 the public task cache exposes a timeout. Passing a synthetic `task_timeout_sec`
@@ -281,8 +288,10 @@ Setup and environment timeouts are separate:
 >
 > **The faithful way to survive heavy/slow builds is NOT a multiplier — it is a
 > pre-built/pinned image** (`environment.force_build=false`, which 8/10 real
-> accepted submissions use). Pre-build the task images once and reuse them so the
-> default 1.0 build/setup timeouts are never hit.
+> accepted submissions use). Under it Harbor prefers a task's declared published image
+> to a build. Neither launcher changes that setting unless asked (METHODOLOGY "Task
+> images"). It saves the environment build only: the agent still installs in every
+> container during setup.
 
 For heavy Docker builds **in a LOCAL (non-submission) run only**, you may use:
 
@@ -364,9 +373,9 @@ trials report (the adapter class `name()`), and the trial join also uses that
 name. A run launched with bare `--agent-import-path` records
 `agents[0].name = null` and can NEVER pass ("no matching agent in job config",
 terminal-bench-2-1#121 — four of our submissions were gated by exactly this).
-`run_tb.py` therefore generates `agent_job_config.json` (agents[].name =
-"Ouroboros Installed" + import_path + kwargs) and launches via
-`harbor run -c <config>`; the job config on the Hub is immutable, so this is
+`run_tb.py` therefore generates a job config (agents[].name =
+"Ouroboros Installed" + import_path + kwargs; read the file the saved `--config`
+names) and launches via `harbor run -c <config>`; the job config on the Hub is immutable, so this is
 unfixable after upload. Optional: `OUROBOROS_EFFORT_TASK` at launch is recorded
 as `kwargs.reasoning_effort` (the submission's effort label) and forwarded back
 into the container, so the declared effort equals the effective one.
@@ -445,12 +454,26 @@ note deleted/retried trial dirs drop their cost record, so the on-disk sum is a 
 - **`run_tb.py` flag names differ from harbor's:** `--setup-timeout-multiplier` /
   `--build-timeout-multiplier` (run_tb) map to
   `--agent-setup-timeout-multiplier` / `--environment-build-timeout-multiplier` (harbor).
-- **No-resume fragility of `run_tb.py`** (fresh job + `--force-build` each call) vs the
-  robust path: **`harbor job resume -p <jobdir> [-f <ErrorType>]`** continues an existing
-  job (keeps completed trials, re-runs pending + the `-f`-removed errored-artifact trials);
-  wrap it in a retry loop so a transient SSL/DNS blip just re-resumes instead of restarting.
+- **Resume semantics of `run_tb.py` vs `harbor job resume`:** default unnamed `run_tb.py`
+  calls create a fresh Harbor job each call (qualifying generated-name runs remain the
+  leaderboard-submission path). An explicit base `job_name` keeps named full-run outputs and
+  image flags available, but is not `leaderboard_valid` (`leaderboard_valid: false`, because
+  overlapping writers cannot be told apart; leaderboard submission requires a qualifying
+  generated-name run). Invalid, parent-traversing (`..`, `sub/..`), or escaping `job_name` values
+  are refused before writing outputs or dispatching Harbor. When stored `config.json` or prior
+  direct trials exist, `run_tb.py` records only a partial named-job observation (`new_or_changed`
+  valid trials). Harbor deletes incomplete direct subdirectories (without `result.json`) on
+  resume, so root-level names (`.`, `""`, `./`, or the canonical jobs-dir path) need their own
+  dedicated jobs directory (`--submission-root`). Resuming an old forced-build job through
+  `run_tb.py` may need explicit `--force-build` so the config matches `config.json`; for robust
+  campaign continuation use **`harbor job resume -p <jobdir> [-f <ErrorType>]`**, which reads the
+  saved `config.json` directly (keeps completed trials, re-runs pending + `-f`-removed
+  errored-artifact trials) — wrap it in a retry loop so a transient SSL/DNS blip just re-resumes
+  instead of restarting.
 - **install-timeout on slow mirrors** (`RuntimeError: Command timed out after 1200s`) and
-  AgentSetupTimeout are infra, not capability — pre-built images remove this failure class.
+  AgentSetupTimeout are infra, not capability. Published task images do not prevent them,
+  because the agent installs in every container whatever its image; the opt-in
+  `OBO_TB_PIP_CACHE` wheel cache (`run_tb.py`) shortens that install.
 - **Pausing via SIGSTOP + sleep** blows in-flight trials' wall-clock deadlines →
   `deadline_local` reward-0 artifacts on resume; reclassify (reason_code + pause window)
   and re-run those trials before scoring. Don't count infra/pause artifacts as genuine fails.
@@ -478,6 +501,26 @@ python devtools/benchmarks/terminal_bench/run_tb.py \
 For a targeted smoke, add repeated `--task` filters before `--execute`, for
 example `--task pypi-server --task hf-model-inference --task qemu-alpine-ssh`.
 
+Give every launch its own `--run-root` for independent reporting. When a launch assembles a
+Harbor invocation, it writes its own `agent_job_config.<invocation>.json`; when an `--execute`
+launch produces an attributable ledger (dry runs, refusals, unattributed jobs, and resumed
+named jobs with no accepted new/changed trials write none), it writes its own authoritative
+`disclosure_ledger.<invocation>.json` and records that path in `run_manifest.json`. The
+unversioned files in `--run-root` (`run_manifest.json`, `harbor_command.txt`, and the atomic
+latest view `disclosure_ledger.json`) are shared last-writer-wins conveniences, not a
+consistent tuple if launches overlap in the same run root (including the default
+`tb21_ouroboros_run`). Launches that share `--submission-root`, model, and dataset share one
+jobs dir and one `metadata.yaml`: use separate `--submission-root` directories when runs need
+different metadata, and generated job names with distinct `--run-root` directories for independent
+or leaderboard-submittable measurements (METHODOLOGY "Job attribution").
+
+Task images: by default neither launcher passes an image flag, so Harbor's job
+configuration decides (for `run_tb.py`, a `--base-job-config` `environment.force_build`,
+else Harbor's default `false`). `--force-build` / `--no-force-build` pass Harbor's own flag,
+which overrides it; `--force-build` requests a build and does not guarantee one. `--execute`
+does not change the image flags: a preview and a dispatched run carry the same ones. See
+METHODOLOGY "Task images".
+
 The launcher refuses to start from a dirty/unidentifiable seed checkout (the shared
 `benchmark_run_manifest` gate, fail-closed since v6.75.0); `--allow-dirty-seed` records the
 exception instead. Additional readiness flags (v6.79.0, all optional and all off by
@@ -494,11 +537,16 @@ from `--dataset`. Frontier-Bench runs on the pinned 0.18.0 (measured — see MET
 
 ### Terminal-Bench 2.1 smoke
 
-Ledgered smoke runs should go through the wrapper so `run_manifest.json` and
-the denominator-preserving `result_index.jsonl` are written beside the Harbor
-official output. Its manifest derives Main/Light/fallback and the one API actor
-from the exact `--model` CLI value (plus an explicit Light override), never from
-ambient Heavy or a settings-template model:
+Ledgered smoke runs should go through the wrapper so `run_manifest.<job_name>.json`
+(mirrored to `run_manifest.json` as the latest view) and the denominator-preserving
+`result_index.jsonl` are written beside the Harbor official output. The wrapper
+passes an invocation-unique `--job-name`, reads authoritative `task_name` outcomes
+from `<run_root>/<job_name>/<trial>/result.json` cross-checked against
+`<run_root>/<job_name>/result.json` (never scanning a shared directory for another
+job or splitting trial-name suffixes), and links each index row to that invocation's
+manifest. Its manifest derives Main/Light/fallback and the one API actor from the exact
+`--model` CLI value (plus an explicit Light override), never from ambient Heavy
+or a settings-template model:
 
 ```bash
 PYTHONPATH=/Users/anton/Ouroboros/repo \
@@ -516,7 +564,9 @@ they do not write the Ouroboros denominator ledger unless wrapped by
 `--agent-import-path` records `agents[0].name = null` in the job config, which
 the TB2.1 leaderboard CI can never match (see "Submitting to the leaderboard").
 Use `run_tb.py` (which launches via a named job config) for anything that might
-be submitted.
+be submitted. The raw examples below keep Harbor's default image policy; add
+`--force-build` only when you deliberately want task environments built from
+their own definitions.
 
 ```bash
 PYTHONPATH=/Users/anton/Ouroboros/repo \
@@ -531,8 +581,7 @@ harbor run \
   --agent-setup-timeout-multiplier 4 \
   --n-concurrent 1 \
   --n-tasks 1 \
-  --yes \
-  --force-build
+  --yes
 ```
 
 ### Full cached Terminal-Bench 2.0-style dataset
@@ -552,8 +601,7 @@ harbor run \
   --agent-kwarg server_start_timeout_sec=240 \
   --agent-setup-timeout-multiplier 4 \
   --n-concurrent 1 \
-  --yes \
-  --force-build
+  --yes
 ```
 
 ### Full Terminal-Bench 2.1
@@ -573,8 +621,7 @@ harbor run \
   --agent-setup-timeout-multiplier 4 \
   --environment-build-timeout-multiplier 4 \
   --n-concurrent 1 \
-  --yes \
-  --force-build
+  --yes
 ```
 
 ## Model Selection
@@ -613,13 +660,17 @@ lightweight JSON decisions on the expensive measured model.
 ### Why `--all-model` pins the review slots too
 
 `run_tb.py --all-model` pins the review pool (ONE packet review seat on the solve model,
-written as a catalog row of `OUROBOROS_SUBAGENTS`, at low effort) and the Light lane to
-the solve model. This is intentional and must stay:
+written as a catalog row of `OUROBOROS_SUBAGENTS`, with no effort pin, so it reviews at the
+top of the container's effort range: the declared `OUROBOROS_EFFORT_TASK`, or with none declared
+the forwarded `OUROBOROS_EFFORT_MAX` (else the shipped `high`), widened to a forwarded
+`OUROBOROS_EFFORT_TASK` above it; `--review-effort` pins one) and the Light lane to the solve
+model. This is
+intentional and must stay:
 a TB run claims a SINGLE-MODEL measurement, so the result-review findings —
 which re-enter the measured agent's context before the answer is delivered —
 must come from the same model. Substituting a stronger/different reviewer would smuggle a second
 reasoning model into the scaffold and invalidate the single-model claim; the
-lone low-effort reviewer slot keeps review ON (part of the measured harness)
+lone reviewer slot keeps review ON (part of the measured harness)
 without reviewer diversity. `single_reviewer_no_diversity` stays loud in logs
 by design. The Light pin also covers post-task synthesis and memory
 consolidation, so late model work cannot silently introduce another model into
@@ -654,7 +705,18 @@ adapter now:
   (`OUROBOROS_BENCH_OPENROUTER_MIN_CREDIT_USD`, default `$5`);
 - treats `llm_api_error` / `infra_failed` as adapter errors rather than
   ordinary semantic failures;
-- writes `openrouter-credit-preflight.json` beside the agent logs.
+- writes `openrouter-credit-preflight.json` beside the agent logs;
+- retries a transient status-poll failure (timeout, refused or reset connection, 5xx,
+  cut or unparsable body) after a pause that doubles up to 30 s, while the server process
+  lives, writing `poll_retry` events to `ouroboros-run.jsonl`; a 4xx still ends the runner at
+  once. It gives up (`poll_gave_up`, a `task poll gave up` line in
+  `ouroboros-run.stderr.log`, last stdout line `status: poll_failed` with `reason_code`
+  `server_exited` or `deadline_passed`) only when the server process is gone or 60 s after
+  Harbor's own kill should have landed. That stays an adapter error (`provider_infra` in the
+  disclosure ledger), never a scored answer. A server that stays alive without answering now
+  runs into Harbor's agent timeout, which is graded, instead of failing on the first slow
+  poll; with no known deadline (a task without `[agent].timeout_sec`) only the server's exit
+  or Harbor's own limit ends the wait, as a task without a deadline already could run on.
 
 ## Trace Locations
 
@@ -693,8 +755,9 @@ Those can be omitted when creating logs-only bundles.
 
 - Old task images with Python 3.9 require adapter-installed Python 3.12 via
   `uv`; this is handled automatically.
-- Some task Docker builds need more than 600 seconds; use
-  `--environment-build-timeout-multiplier`.
+- Some task Docker builds need more than 600 seconds. Under the default image policy
+  Harbor prefers a task's declared published image to a build; otherwise use
+  `--environment-build-timeout-multiplier` in a local run only.
 - Some tasks still hit Harbor `AgentTimeoutError`; verifier can still produce a
   reward if the workspace has enough final state.
 - `RuntimeError` from the adapter should not be used for ordinary Ouroboros

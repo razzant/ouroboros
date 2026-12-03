@@ -70,6 +70,7 @@ _AGENT_FAULT_REASONS = frozenset({
     "idempotency_conflict",
     "input_files_invalid",
     "input_files_readonly_only",
+    "knowledge_notes_invalid",
     "message_text_required",
     "message_frame_conflict",
     "reply_to_mismatch",
@@ -275,7 +276,21 @@ def _retry_lineage(task_id: str, row: Mapping[str, Any]) -> Dict[str, Any]:
             "original_task_id", "timeout_retry_from")})
 
 
-def _confirmed_retry_chain(drive: Any, starter: str, reader: str) -> Tuple[str, ...]:
+def confirmed_retry_successor(task_id, row, load):
+    """One reciprocal physical retry edge, with no claim about live ownership."""
+    successor = str(row.get("superseded_by") or "")
+    if not successor or successor == task_id or row.get("retry_task_id") != successor:
+        return ""
+    nxt = load(successor) or {}
+    shape, target = _retry_lineage(task_id, row), _retry_lineage(successor, nxt)
+    return successor if (
+        shape["is_root_task"] and target["is_root_task"] and shape["root_task_id"] == target["root_task_id"]
+        and all(nxt.get(key) == task_id for key in ("supersedes_task_id", "original_task_id", "timeout_retry_from"))
+    ) else ""
+
+
+def _confirmed_retry_chain(drive: Any, starter: str, reader: str, *,
+                           distinguish_unreadable: bool = False) -> Optional[Tuple[str, ...]]:
     """Host result edges plus the worker-visible physical-ownership projection.
 
     Retry publication follows kill+join in task_reaper. Neither a shared root
@@ -285,7 +300,9 @@ def _confirmed_retry_chain(drive: Any, starter: str, reader: str) -> Tuple[str, 
 
     Returns the chain's task ids, or ``()`` unless every link is recorded and the
     reader is the chain's leaf and its only pending/running attempt in a fresh
-    queue snapshot; stale, unreadable or ambiguous evidence grants nothing.
+    queue snapshot. ``distinguish_unreadable`` returns ``None`` when a read fails
+    or the queue has no fresh observation; malformed or conflicting records
+    still return ``()``. Neither gives permission.
     """
     from ouroboros.task_results import load_task_result, _TRULY_TERMINAL_STATUSES
     from ouroboros.task_status import _load_queue_snapshot, queue_snapshot_observation
@@ -307,12 +324,10 @@ def _confirmed_retry_chain(drive: Any, starter: str, reader: str) -> Tuple[str, 
             retry = str(row.get("retry_task_id") or "")
             if not successor and retry in {"", current}:
                 break  # same-id recovery is not a new-id edge
-            if (not successor or retry != successor
-                    or row.get("status") not in {"interrupted", *_TRULY_TERMINAL_STATUSES}):
+            if row.get("status") not in {"interrupted", *_TRULY_TERMINAL_STATUSES}:
                 return ()
-            nxt = load_task_result(drive, successor, strict=True) or {}
-            if any(str(nxt.get(key) or "") != current for key in (
-                    "supersedes_task_id", "original_task_id", "timeout_retry_from")):
+            successor = confirmed_retry_successor(current, row, lambda tid: load_task_result(drive, tid, strict=True))
+            if not successor:
                 return ()
             current = successor
         else:
@@ -321,7 +336,7 @@ def _confirmed_retry_chain(drive: Any, starter: str, reader: str) -> Tuple[str, 
             return ()
         snapshot = _load_queue_snapshot(pathlib.Path(drive))
         if not queue_snapshot_observation(snapshot)["fresh"]:
-            return ()
+            return None if distinguish_unreadable else ()
         active = []
         for bucket in ("pending", "running"):
             rows = snapshot.get(bucket)
@@ -347,12 +362,15 @@ def _confirmed_retry_chain(drive: Any, starter: str, reader: str) -> Tuple[str, 
                       and live["delegation_role"] != "subagent"):
                     return ()  # ambiguous live attempt outside the chain
         return tuple(chain) if active == [reader] else ()
-    except (OSError, ValueError, TypeError, KeyError, StoreError):
+    except (OSError, StoreError):
+        return None if distinguish_unreadable else ()
+    except (ValueError, TypeError, KeyError):
         return ()
 
 
 def retry_result_status(ctx: ToolContext, drive: Any, run_id: str, *,
                         state: Optional[Mapping[str, _RunCustody]] = None,
+                        require_readable: bool = False,
                         ) -> Tuple[str, Optional[_RunCustody], str]:
     """Additional authority for a completed product, never starter/live control.
 
@@ -360,11 +378,17 @@ def retry_result_status(ctx: ToolContext, drive: Any, run_id: str, *,
     CLOSED_ABSENT and panel-owned runs do not prove a task work product;
     a failed/cancelled terminal result does.
     Existing tool/file profile guards and materializer target guards still apply.
+    ``require_readable`` raises on a failed custody probe so an explicit reader
+    can distinguish an evidence gap from a readable miss.
     """
     from ouroboros.delegate_custody_current import run
 
     reader = str(getattr(ctx, "task_id", "") or "")
     if custody.custody_log_unreadable(drive):
+        if require_readable:
+            from ouroboros.store import StoreError
+
+            raise StoreError("Custody store unreadable on retry result lookup.")
         return custody.UNKNOWN, None, ""
     entry = state.get(str(run_id or "")) if state is not None else run(drive, str(run_id or ""))
     if entry is None:
@@ -372,9 +396,12 @@ def retry_result_status(ctx: ToolContext, drive: Any, run_id: str, *,
     if reader and reader == entry.task_id:
         return custody.OWNED, entry, ""
     if (reader and entry.task_id and not entry.review_owned  # the observed terminal, not money (#1969)
-            and entry.terminal_state in custody.TERMINAL_STATES
-            and _confirmed_retry_chain(drive, entry.task_id, reader)):
-        return custody.OWNED, entry, entry.task_id
+            and entry.terminal_state in custody.TERMINAL_STATES):
+        chain = _confirmed_retry_chain(drive, entry.task_id, reader, distinguish_unreadable=True)
+        if chain is None:
+            return custody.UNKNOWN, entry, ""
+        if chain:
+            return custody.OWNED, entry, entry.task_id
     return custody.FOREIGN, entry, ""
 
 

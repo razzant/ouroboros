@@ -20,12 +20,8 @@ from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable
 from ouroboros.llm import LLMClient
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.transport_custody import is_pre_dispatch_transport_failure, is_retryable_transport_death
+from tests._native_model_testing import MODEL, REF, ROUTE, Gateway as Gateway, result, setup as setup
 from tests._usage_store_testing import ledger_rows
-
-
-MODEL = "claudexor::codex=exact-model"
-ROUTE = {"source": "codex", "credentialProfileId": "account-a", "accountFingerprint": "fingerprint-a", "model": "exact-model"}
-REF = {"resourceId": "res-one", "sha256": "sha256:" + "a" * 64, "sizeBytes": 99}
 
 
 @pytest.mark.parametrize("unknown", [False, True])
@@ -108,121 +104,6 @@ def test_vendor_facts_reach_shared_readers_without_changing_wrapper_custody(code
     assert facts[2] == (expected_type or "ClaudexorModelError")
     typed = transport.ClaudexorModelError({"code": "context_length_exceeded", "message": "Controlled refusal"})
     assert classify_llm_exception(typed).kind == "context_overflow"
-
-
-def result(*, outcome="completed", cash=None, knowledge="unknown", route=None, problem=None):
-    route = dict(ROUTE if route is None else route)
-    return {"outcome": outcome, "message": {"role": "assistant", "content": "Ответ 🐍", "tool_calls": [
-        {"id": "a", "type": "function", "function": {"name": "read", "arguments": '{ "path": "a" }'}},
-        {"id": "b", "type": "function", "function": {"name": "read", "arguments": '{"path":"b"}'}},
-    ], "nativeContinuation": {"route": route, "format": "codex.responses.v1", "payload": [
-        {"type": "reasoning", "encrypted_content": "opaque+==\r\n", "_context_capsule": "not host metadata"},
-    ]}}, "route": route, "usage": {"input_tokens": 20, "output_tokens": 7, "cached_input_tokens": 12,
-                                    "cache_write_tokens": None, "reasoning_tokens": 3},
-        "cost": {"knowledge": knowledge, "cashUsd": cash, "estimatedUsd": None, "valuationUsd": 12.5,
-                 "valuationKnowledge": "exact", "billing": "unknown", "source": "provider", "provenance": ["fixture"]},
-        "appliedOptions": {"reasoningEffort": "high"}, "problem": problem}
-
-
-class Gateway:
-    def __init__(self, results=None, dispatch=None):
-        self.results = results or [result()]
-        self.dispatch = dispatch or ["response_received"] * len(self.results)
-        self.uploads = []
-        self.uploaded_bytes = []
-        self.accepted_operations = {}
-        self.creates = []
-        self.reads = []
-        self.acks = []
-        self.cancels = []
-        self.closed = 0
-        self.lose_create = False
-        self.ack_error = None
-        self.pending = False
-        self.read_error = False
-        self.raw_result = None
-        self.operation_catalog = []
-        self.catalog_reads = 0
-        self.capture_requests = []
-
-    def operations(self, **_kwargs):
-        self.catalog_reads += 1
-        return deepcopy(self.operation_catalog)
-
-    def upload_model_request(self, payload, *, idempotency_key, sha256, size_bytes):
-        assert isinstance(payload, bytes)
-        assert hashlib.sha256(payload).hexdigest() == sha256 and len(payload) == size_bytes
-        self.uploaded_bytes.append(payload)
-        payload = json.loads(payload)
-        self.uploads.append((deepcopy(payload), idempotency_key))
-        return REF
-
-    def create_model_operation(self, ref, *, idempotency_key, **options):
-        assert ref == REF
-        self.capture_requests.append(deepcopy(options))
-        self.creates.append(idempotency_key)
-        if idempotency_key not in self.accepted_operations:
-            self.accepted_operations[idempotency_key] = len(self.accepted_operations)
-        index = self.accepted_operations[idempotency_key]
-        if self.lose_create:
-            self.lose_create = False
-            raise ClaudexorUnavailable("daemon_unreachable", "lost create reply")
-        return self.detail(index)
-
-    def get_model_operation(self, operation_id, *, timeout_sec=None):
-        self.reads.append(operation_id)
-        if self.read_error:
-            raise ClaudexorUnavailable("daemon_unreachable", "control failed") from httpx.ConnectError("local dial failed")
-        return self.detail(int(operation_id.removeprefix("op-")))
-
-    def detail(self, index):
-        value = self.results[index]
-        succeeded = value["outcome"] == "completed" and value["message"] is not None
-        return {"id": f"op-{index}", "state": "running" if self.pending else "succeeded" if succeeded else "failed",
-                "dispatch": {"state": "started" if self.pending else self.dispatch[index], "route": value["route"]},
-                "response": {"state": "absent"} if self.pending else {"state": "ready", "ref": REF},
-                "problem": value["problem"]}
-
-    def get_model_result(self, operation_id, *, expected_ref, timeout_sec=None, raw_bytes=False):
-        assert expected_ref == REF
-        value = deepcopy(self.results[int(operation_id.removeprefix("op-"))])
-        if raw_bytes:
-            return self.raw_result or json.dumps(value, ensure_ascii=False).encode("utf-8")
-        return value
-
-    def acknowledge_model_result(self, operation_id, sha256):
-        self.acks.append((operation_id, sha256))
-        if self.ack_error:
-            raise self.ack_error
-        return {"id": operation_id, "response": {"state": "acknowledged", "ref": REF}}
-
-    def cancel_model_operation(self, operation_id, *, reason_code):
-        self.cancels.append((operation_id, reason_code))
-        return {"id": operation_id, "state": "running"}
-
-    def close(self):
-        self.closed += 1
-
-
-@pytest.fixture
-def setup(tmp_path, monkeypatch):
-    root = tmp_path / "data"
-    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
-    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
-    # ``config.DATA_DIR`` is bound once per xdist worker (conftest ``_bind_pytest_runtime_roots``), and a request's
-    # runtime section reads the queue snapshot and the reviewer-slot records under it: what earlier tests of the
-    # worker left there is some 530 tokens of every later capture, and a view fitted near a mode's line then starts
-    # in another mode. This test's requests read its own tree.
-    monkeypatch.setattr(transport.config, "DATA_DIR", root)
-    monkeypatch.setenv("TOTAL_BUDGET", "100")
-    monkeypatch.delenv(MODEL_ACCOUNTS_KEY, raising=False)
-    monkeypatch.setattr(transport.config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.001)
-    from ouroboros import pricing
-    monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_: pytest.fail("Claudexor must not fetch API pricing"))
-    gateway = Gateway()
-    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kw: gateway)
-    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task-one", root_task_id="task-one")):
-        yield root, gateway, LLMClient()
 
 
 def ledger(root):
@@ -1644,6 +1525,37 @@ def test_a_not_dispatched_or_unknown_outcome_never_touches_the_slot(setup, turn_
     assert slot.envelope == EARLIER
 
 
+@pytest.mark.parametrize("method", ["chat", "chat_async"])
+@pytest.mark.parametrize(("case", "stated"), [("stateless", True), ("message_continuation", False),
+                                              ("turn_continuation", False), ("incomplete", False)])
+def test_only_a_completed_reply_no_native_continuation_carries_is_stated_stateless(setup, turn_engine, case, stated,
+                                                                                    method):
+    """``claudexor.stateless_completed`` is the engine's proved ``completed`` result whose message and turn carry no
+    native continuation; the finish stays unstated, so usability is unchanged. A native continuation (on the message or
+    the turn) or an incomplete outcome states none, and only this provider's usage reaches the round's facts (#4028)."""
+    from ouroboros.loop_llm_call import _replace_response_meta
+
+    _, gateway, client = setup
+    value = (result(outcome="incomplete", problem={"code": "provider_incomplete", "context": {
+        "reason": "max_output_tokens"}}) if case == "incomplete" else result())
+    if case != "message_continuation":
+        value["message"].pop("nativeContinuation")
+    if case == "turn_continuation":
+        value["nativeContinuation"] = deepcopy(TURN)
+    gateway.results = [value]
+    call = (client.chat_async if method == "chat_async" else client.chat)(
+        [{"role": "user", "content": "hi"}], MODEL, model_turn_state=transport.ModelTurnState())
+    answer, usage = asyncio.run(call) if method == "chat_async" else call
+    assert usage["claudexor"].get("stateless_completed", False) is stated and json.dumps(usage)
+    assert usage.get("response_finish_reason") == ("length" if case == "incomplete" else None)
+    facts = {}
+    _replace_response_meta(facts, usage, answer)
+    assert facts.get("stateless_completed", False) is stated
+    assert facts["finish_reason_present"] is (case == "incomplete")
+    _replace_response_meta(facts, {**usage, "provider": "openrouter"}, answer)
+    assert "stateless_completed" not in facts
+
+
 def test_the_active_turn_token_never_reaches_usage_the_ledger_or_ordinary_logs(setup, turn_engine):
     root, gateway, client = setup
     gateway.results = [{**result(), "nativeContinuation": deepcopy(TURN)}]
@@ -1742,3 +1654,25 @@ def test_admission_is_still_asked_for_an_ordinary_answer(setup, monkeypatch):
     monkeypatch.setattr(transport.SubstitutionBudget, "admit", lambda self, *a, **k: admitted.append(1) or False)
     _chat_once(client)
     assert admitted == [1]
+
+
+@pytest.mark.parametrize("code,received,retryable,status,expected", [
+    ("server_error", True, True, 0, "provider_transient"),
+    ("server_is_overloaded", True, True, 503, "provider_transient"),
+    ("server_error", False, True, 0, "provider_error"),
+    ("server_is_overloaded", True, False, 0, "provider_error"),
+    ("server_error", True, True, 401, "auth_error"),
+    ("vendor_other", True, True, 0, "provider_error"),
+])
+def test_typed_server_retry_requires_a_received_claudexor_reply(code, received, retryable, status, expected):
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    error = ClaudexorModelError({"code": "provider_failed", "message": "The request ended (server_error).",
+                                "retryable": retryable, "context": {"vendorCode": code, "httpStatus": status}})
+    if received:
+        error.provider_response_received = True
+    classified = classify_llm_exception(error)
+    assert classified.kind == expected
+    if expected == "provider_transient":
+        assert classified.retry_same_request and classified.provider_code == code

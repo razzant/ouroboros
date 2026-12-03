@@ -1,8 +1,9 @@
 """Dashboard -> Storage -> Temporary space: the owner's free-space action (B).
 
 A pure *preview* lists what the app's own retirers would remove now, in two groups: G1, the work
-folders of finished tasks (direct and helper drives whose row is terminal and whose task the
-supervisor's liveness probe proves not live), and G2, working copies of finished work (plain
+folders of finished tasks (direct and helper drives whose row is terminal, whose task the
+supervisor's liveness probe proves not live and that no Continue's selection still borrows,
+``source_loan_probe``), and G2, working copies of finished work (plain
 worktrees with the same proof and their unique work proven saved (``copy_capture_proof``), delegated snapshots by the custody GC's own proof
 (``subagent_worktrees.snapshot_released``: task proven over, custody closed and readable), own-body
 candidates whose owner is terminal with no live lineage process). The preview changes nothing:
@@ -96,12 +97,12 @@ _KEPT_REASONS = {
                         "canonical_changed", "drive_occupant_changed", "canonical_not_settled", "post_work_open",
                         "artifacts_not_terminal", "child_drive_mismatch"),
     "in_use": ("task_live", "liveness_unknown", "owner_processes_live", "owner_not_terminal", "task_not_terminal", "parent_not_terminal",
-               "not_proven_over", "custody_held", "owner_paused", "review_custody_active", "seat_checking", "operation_live", "review_environment_held",
+               "not_proven_over", "custody_held", "owner_paused", "review_custody_active", "seat_checking", "operation_live", "review_environment_held", "copy_source_in_use",
                "task_not_proven_over", "tree_live", "tree_unsettled", "review_open", "custody_open", "continuable"),  # a work's closure
-    "busy": ("custody_busy", "mailbox_busy", "store_busy", "busy", "record_busy", "release_pending"),
+    "busy": ("custody_busy", "mailbox_busy", "store_busy", "busy", "record_busy", "release_pending", "copy_records_changed"),
     "unreadable_record": ("task_result_unreadable", "unread_mailbox_unreadable", "record_unreadable", "review_state_unreadable", "marker_unreadable",
                           "tree_unreadable", "tree_unresolved", "census_unknown", "custody_unreadable", "continuation_unverified",
-                          "proposal_unreadable", "released_source_unproven"),
+                          "proposal_unreadable", "released_source_unproven", "copy_records_unreadable"),
     "capture_unproven": ("capture_unproven", "capture_incomplete"),
     "retained_evidence": ("retained_process_environment", "undeclared_environment", "producer_retained", "release_unexplained"),
     "changed": ("changed", "nothing_unsaved", "nested_repository", "commits_unprotected", "payload_changed", "payload_missing",
@@ -163,6 +164,7 @@ class StorageFree(TypedDict):
     error: Optional[str]
 
 
+# There is no "select all" on the wire: the client sends each id; two forms answer `selection_conflict`.
 class StorageFreeRequest(TypedDict):
     """``POST /api/storage/free``: the plan id the preview answered with and what to free of it:
     exact ``items`` of the ordinary pool, whole ``groups``, or the exact ``manual`` discards with
@@ -170,9 +172,11 @@ class StorageFreeRequest(TypedDict):
 
     plan: str
     groups: NotRequired[List[str]]  # ids of GROUPS
-    items: NotRequired[List[str]]  # ids of ``view=pool``
-    manual: NotRequired[List[str]]  # ids of ``view=manual``
-    accept_loss: NotRequired[bool]  # exactly true: the listed unsaved paths of ``manual`` are lost
+    items: NotRequired[List[str]]  # ids of ``view=pool``; any bad id refuses the whole request
+    manual: NotRequired[List[str]]  # ids of ``view=manual``, each one the owner chose; one not offered, unknown or outdated refuses the whole request
+    # Send true only after the owner accepts losing the whole selected copy or scratch entry, including
+    # contents not listed, or the exact files of a payload offer. Otherwise: ``loss_not_accepted``.
+    accept_loss: NotRequired[bool]
 
 
 class _Stopped(Exception):
@@ -760,6 +764,7 @@ class FreeSpace:
         from ouroboros.headless import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, drive_candidates
         from ouroboros.private_copy_read import _copy_owner, read_records
         from ouroboros.retention import age_cutoff, get_gc_retention_days
+        from ouroboros.review_state_custody import source_loan_probe
         from ouroboros.session_scratch import PRODUCER_RETAINED, retention_hold, scratch_records
         from ouroboros.subagent_worktrees import (
             _record_file, _record_name, _records_dir, _resolve_root, _task_proven_over, snapshot_released,
@@ -779,6 +784,7 @@ class FreeSpace:
 
         if GROUP_WORK_FOLDERS in self._offered:
             group = new_group(GROUP_WORK_FOLDERS)
+            lent = source_loan_probe(root)  # the retirer's loan gate: the loans are read once for every folder below
             for layout, base in (("headless", root / HEADLESS_TASKS_DIR), ("direct", root / TASK_DRIVES_DIR)):
                 if not base.is_dir():
                     continue
@@ -791,6 +797,7 @@ class FreeSpace:
                     alive = live(task_id) if fact and status in FINAL_STATUSES else False
                     cause = "task_result_unreadable" if not fact else "task_not_terminal" if status not in FINAL_STATUSES else (
                         "liveness_unknown" if alive is None else "task_live" if alive else "")
+                    cause = cause or lent(base / task_id / "data" if layout == "headless" else base / task_id)
                     _sorted_into(root, group, "unreadable" if not fact else "in_use" if cause else "offer", item, cause)
             groups.append(group)
         read = read_records(root)  # one passive read per copy: no import, no event row; unreadable ones are named

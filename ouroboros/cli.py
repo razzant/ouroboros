@@ -45,6 +45,17 @@ class StreamInterruptedCLIError(ConnectionCLIError):
     """An answered event stream that broke off: a read timeout, reset or truncated response."""
 
 
+def _read_http_error(exc: urllib.error.HTTPError, base_url: str) -> str:
+    try:
+        return exc.read().decode("utf-8", errors="replace")
+    except (http.client.HTTPException, TimeoutError, ConnectionError, OSError) as read_exc:
+        err = StreamInterruptedCLIError(
+            f"HTTP {exc.code} response from Ouroboros server at {base_url} was interrupted: {read_exc}"
+        )
+        err.status_code = exc.code  # type: ignore[attr-defined]
+        raise err from read_exc
+
+
 class OuroborosHTTPClient:
     def __init__(self, base_url: str = "", timeout: float = 30.0):
         self.base_url = (base_url or _default_base_url()).rstrip("/")
@@ -73,17 +84,28 @@ class OuroborosHTTPClient:
             with urllib.request.urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
+            raw = _read_http_error(exc, self.base_url)
+            payload = None
             try:
-                payload = json.loads(raw)
-                message = payload.get("error") or raw
+                parsed = json.loads(raw)
+                payload = parsed if isinstance(parsed, dict) else None
+                message = (parsed.get("error") if isinstance(parsed, dict) else None) or raw
             except Exception:
                 message = raw or str(exc)
-            raise CLIError(f"HTTP {exc.code}: {message}") from exc
+            err = CLIError(f"HTTP {exc.code}: {message}")
+            err.status_code = exc.code  # type: ignore[attr-defined]
+            err.payload = payload  # type: ignore[attr-defined]
+            raise err from exc
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (http.client.HTTPException, TimeoutError, ConnectionResetError, BrokenPipeError)):
+                raise StreamInterruptedCLIError(
+                    f"response from Ouroboros server at {self.base_url} was interrupted: {exc.reason}"
+                ) from exc
             raise ConnectionCLIError(f"cannot reach Ouroboros server at {self.base_url}: {exc}") from exc
-        except TimeoutError as exc:
-            raise ConnectionCLIError(f"request to Ouroboros server timed out at {self.base_url}") from exc
+        except (http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
+            raise StreamInterruptedCLIError(
+                f"response from Ouroboros server at {self.base_url} was interrupted: {exc}"
+            ) from exc
         if not raw.strip():
             return {}
         try:
@@ -103,13 +125,18 @@ class OuroborosHTTPClient:
                     return b""
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
+            raw = _read_http_error(exc, self.base_url)
+            payload = None
             try:
-                payload = json.loads(raw)
-                message = payload.get("error") or raw
+                parsed = json.loads(raw)
+                payload = parsed if isinstance(parsed, dict) else None
+                message = (parsed.get("error") if isinstance(parsed, dict) else None) or raw
             except Exception:
                 message = raw or str(exc)
-            raise CLIError(f"HTTP {exc.code}: {message}") from exc
+            err = CLIError(f"HTTP {exc.code}: {message}")
+            err.status_code = exc.code  # type: ignore[attr-defined]
+            err.payload = payload  # type: ignore[attr-defined]
+            raise err from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot download from Ouroboros server at {self.base_url}: {exc}") from exc
 
@@ -124,7 +151,7 @@ class OuroborosHTTPClient:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 yield from _parse_sse_lines(resp)
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
+            raw = _read_http_error(exc, self.base_url)
             raise CLIError(f"HTTP {exc.code}: {raw}") from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot stream from Ouroboros server at {self.base_url}: {exc}") from exc
@@ -135,6 +162,7 @@ class OuroborosHTTPClient:
 
 def _server_command(args: argparse.Namespace) -> int:
     old_argv = sys.argv[:]
+    reexec_argv: list[str] = []
     try:
         import json
         import __main__
@@ -154,18 +182,33 @@ def _server_command(args: argparse.Namespace) -> int:
             reexec_argv = ["-m", "ouroboros.cli", *old_argv[1:]]
         os.environ["OUROBOROS_SERVER_REEXEC_ARGV_JSON"] = json.dumps(reexec_argv)
     except Exception:
-        pass
+        reexec_argv = []
     if args.host:
         os.environ["OUROBOROS_SERVER_HOST"] = args.host
     if args.port:
         os.environ["OUROBOROS_SERVER_PORT"] = str(args.port)
     import server
+    from ouroboros.launch_roots import same_location
+    from ouroboros.server_entrypoint import CliResetReplay, cli_reset_scope
 
-    try:
-        sys.argv = [old_argv[0]]
-        return server.executable_main()
-    finally:
-        sys.argv = old_argv
+    script = pathlib.Path(__file__).resolve().parents[1] / "server.py"
+    loaded = getattr(server, "__file__", "")
+    replay = None
+    if (reexec_argv[:2] == ["-m", "ouroboros.cli"] and loaded
+            and script.is_file() and same_location(script, loaded)):
+        host = (args.host or "").strip()
+        tail = [str(script)]
+        if host:
+            tail.append(f"--host={host}")
+        if args.port:
+            tail.append(f"--port={args.port}")
+        replay = CliResetReplay(tuple(reexec_argv), tuple(tail), host)
+    with cli_reset_scope(replay):
+        try:
+            sys.argv = [old_argv[0]]
+            return server.executable_main()
+        finally:
+            sys.argv = old_argv
 
 
 def _status_command(args: argparse.Namespace) -> int:
@@ -335,11 +378,64 @@ def _tasks_watch_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _note_flags(tokens: List[str]) -> tuple[List[str], List[str]]:
+    """Pull exact ``--from-agent`` flags out of the words before ``--``.
+
+    ``argparse.REMAINDER`` keeps a flag placed after the text as a word; parsing it here means an
+    option-order mistake names the agent instead of becoming the owner's words. The separator
+    and words after it never enter this scan.
+    """
+    labels: List[str] = []
+    rest: List[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--from-agent":
+            index += 1
+            if index >= len(tokens) or tokens[index] == "--from-agent" or tokens[index].startswith("--from-agent="):
+                raise CLIError("--from-agent needs a label (flags go before the text, then --)")
+            labels.append(tokens[index])
+        elif token.startswith("--from-agent="):
+            labels.append(token.split("=", 1)[1])
+        else:
+            rest.append(token)
+        index += 1
+    return labels, rest
+
+
 def _chat_send_command(args: argparse.Namespace) -> int:
-    text = " ".join(args.text).strip()
-    if not text:
+    words = list(args.text)
+    if "--" in words:
+        split = words.index("--")
+        head, tail = words[:split], words[split + 1:]
+    else:
+        head, tail = words, []
+    labels, head = _note_flags(head)
+    labels = (args.from_agent or []) + labels
+    if len(labels) > 1:
+        raise CLIError("--from-agent given twice; name the agent once, before the text")
+    if not labels:
+        # The owner's own words, exactly as the ordinary 7.x line sent them: a `--` the text already
+        # contains is not a separator here and stays in it.
+        text = " ".join(args.text).strip()
+        if not text:
+            raise CLIError("chat send requires text")
+        _print_json(_client(args).request("POST", "/api/command", {"cmd": text}))
+        return 0
+    label = labels[0]
+    if not label.strip():
+        raise CLIError("--from-agent needs a non-empty label")
+    # An agent's note: literal text (each word's own whitespace kept, no strip), never retried as a
+    # command, so a host that refuses it can never record it as the owner's words.
+    text = " ".join(head + tail)
+    if not text.strip():
         raise CLIError("chat send requires text")
-    _print_json(_client(args).request("POST", "/api/command", {"cmd": text}))
+    data = _client(args).request("POST", "/api/command", {"text": text, "author": {"kind": "agent", "label": label}})
+    if not (isinstance(data, dict) and data.get("accepted") is True and data.get("row_address")
+            and isinstance(data.get("author"), dict) and data["author"].get("kind") == "agent"):
+        raise CLIError("this Ouroboros did not acknowledge the agent note (it may predate agent notes); "
+                       "acceptance is unconfirmed and it was not resent as the owner's words")
+    _print_json(data)
     return 0
 
 
@@ -349,6 +445,21 @@ def _chat_history_command(args: argparse.Namespace) -> int:
     # governs, the way the server already treats a non-positive legacy `limit`.
     query = f"?n_human={int(args.limit)}" if (args.limit or 0) > 0 else ""
     _print_json(_client(args).request("GET", f"/api/chat/history{query}"))
+    return 0
+
+
+_RECALL_OPTIONS = ("room_id", "voice", "order", "date_from", "date_to", "count", "offset", "snapshot")
+# A search of every room reads the whole conversation until its word index is built: a transport bound long
+# enough that the server's read decides, never the client's default wait.
+RECALL_WAIT_SEC = 600
+
+
+def _recall_command(args: argparse.Namespace) -> int:
+    """``GET /api/recall`` on the server this command finds as ``chat send`` does; it never starts one."""
+    pairs = [("row", args.row)] if args.row is not None else [("words", item) for item in args.words]
+    pairs += [(name, str(getattr(args, name))) for name in _RECALL_OPTIONS if getattr(args, name) not in (None, "")]
+    query = urllib.parse.urlencode(pairs, quote_via=urllib.parse.quote)
+    _print_json(_client(args).request("GET", f"/api/recall?{query}", timeout=RECALL_WAIT_SEC))
     return 0
 
 
@@ -624,7 +735,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     chat = subparsers.add_parser("chat", help="send chat messages and read history")
     chat_sub = chat.add_subparsers(dest="chat_command", required=True)
-    chat_send = chat_sub.add_parser("send")
+    chat_send = chat_sub.add_parser("send", allow_abbrev=False)
+    chat_send.add_argument(
+        "--from-agent", action="append", metavar="LABEL",
+        help="leave the text as a note from this agent (not your own words); flags go before the text, then --")
     chat_send.add_argument("text", nargs=argparse.REMAINDER)
     chat_send.set_defaults(func=_chat_send_command)
     chat_history = chat_sub.add_parser("history")
@@ -633,6 +747,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="conversation rows to fetch (server-capped; omitted, zero or negative = the server's default window)",
     )
     chat_history.set_defaults(func=_chat_history_command)
+
+    recall = subparsers.add_parser(
+        "recall", help="find dialogue rows by words or reopen one row (no model turn)",
+        description="Find dialogue rows by words, or reopen one row, without a model turn. A search across rooms "
+                    "uses the word index when available. Broad searches can take several seconds. A very common word "
+                    "or an unusable index, including one still building, can require a full scan lasting a minute or "
+                    "more. Give --room-id to search one room.")
+    form = recall.add_mutually_exclusive_group(required=True)
+    form.add_argument("--words", action="append", help="word prefixes that must all occur in one field of one row "
+                      "(quote a part for an exact word or phrase); repeat for alternatives")
+    form.add_argument("--row", help="reopen one row by the address a search printed")
+    recall.add_argument("--room-id", dest="room_id", help="one room's chat id (1 is Main); default every room")
+    recall.add_argument("--voice", choices=["owner"], help="only the owner's rows (a card they answered included)")
+    recall.add_argument("--order", choices=["newest", "oldest"], help="direction of time (default newest)")
+    recall.add_argument("--date-from", dest="date_from", help="ISO-8601 lower bound")
+    recall.add_argument("--date-to", dest="date_to", help="ISO-8601 upper bound")
+    recall.add_argument("--count", type=int, help="rows per page (server default 20, at most 100)")
+    recall.add_argument("--offset", type=int, help="continue a page")
+    recall.add_argument("--snapshot", help="the snapshot a page printed, to continue the same capture")
+    recall.set_defaults(func=_recall_command)
 
     logs = subparsers.add_parser("logs", help="read runtime logs")
     logs_sub = logs.add_subparsers(dest="logs_command", required=True)
@@ -679,6 +813,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_marketplace_parser(subparsers)
     _add_local_model_parser(subparsers)
     _add_mcp_parser(subparsers)
+    from ouroboros.cli_peer import add_link_parser
+
+    add_link_parser(subparsers)
     return parser
 
 

@@ -27,10 +27,11 @@ import json
 import logging
 import os
 import pathlib
+import re
 import subprocess
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from ouroboros import subagent_worktrees as _wt
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -102,6 +103,86 @@ def serving_alias_root(ctx: Any, root: Any) -> Optional[pathlib.Path]:
 
 def _git(cwd: Any, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     return _wt._git(pathlib.Path(cwd), *args, check=check)
+
+
+# Git's own whole plain discovery miss (normal, or at a filesystem boundary), read in a
+# probe-local C locale so a localized build can neither hide the miss nor turn some
+# other failure into "no repository"; a diagnostic that merely starts like it is not it.
+# At a filesystem boundary Git names the first parent it did NOT search (setup.c shortens
+# to the parent and stops on its other device before checking its .git).
+_PROBE_NO_REPO = re.compile(  # die() ends its message with exactly one newline
+    r"fatal: not a git repository (?:\(or any of the parent directories\): \.git"
+    r"|\(or any parent up to mount point (?P<unsearched>[^\n]+)\)\n"
+    r"Stopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.)\n")
+_PROBE_LOCALE = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
+# Trace targets that config can also enable; "0" in the environment overrides config.
+_TRACE2_TARGETS = ("GIT_TRACE2", "GIT_TRACE2_PERF", "GIT_TRACE2_EVENT")
+# Git for Windows reroutes a child's whole stream per these (git(1) on Windows: a path, "off",
+# and "2>&1" on stderr), so a setting inherited from the owner's shell reads the miss off the
+# captured pipe, into stdout or a named file. Absent, as on every plain install, Git writes the
+# handles it was spawned with: this probe's normal capture environment.
+_REDIRECT_VARS = ("GIT_REDIRECT_STDOUT", "GIT_REDIRECT_STDERR")
+
+
+def _probe_env() -> Dict[str, str]:
+    """This one read's environment: C locale, Git tracing off and Git for Windows' stream
+    redirection off, as review capture does for its listing, so requested trace lines or
+    rerouted streams cannot hide the canonical miss. Every other Git command keeps the
+    owner's tracing and redirection."""
+    quiet = {key: "0" for key in (*os.environ, *_TRACE2_TARGETS) if key.startswith("GIT_TRACE")}
+    env = _wt._host_env(**_PROBE_LOCALE, **quiet)
+    for key in _REDIRECT_VARS:
+        env.pop(key, None)
+    return env
+
+
+def _serving_worktree(serving: Any) -> bool:
+    """Whether the serving checkout is the root of its own Git working tree, by one Git read.
+
+    False only for Git's whole plain discovery miss (nothing on stdout, the canonical stderr) with
+    no ``.git`` where Git searched (``workspace_admission.has_git_metadata``, bounded by a
+    filesystem boundary Git names and by ``GIT_CEILING_DIRECTORIES`` as Git reads it):
+    a wheel/image install, the disclosed in-place contract. Anything else refuses
+    ``CANDIDATE_UNAVAILABLE`` and never provisions (#4277): a folder inside another
+    repository's working tree (no packaging contract proves an in-place install there),
+    a directory Git answers is outside the working tree (``false``), a probe Git failed
+    (its redacted diagnostic; stdout when stderr is empty) or one that could not run (its
+    error class only, never the raw exception).
+    """
+    from ouroboros.workspace_admission import _git_root_probe_failure, has_git_metadata, kept_path
+
+    # Git on macOS reads its cwd as the spelling the volume keeps (getcwd) and compares a
+    # GIT_CEILING_DIRECTORIES entry against that spelling literally, so the confirmation
+    # walks in Git's own frame (``kept_path``): a case-respelled address cannot extend the
+    # metadata search past a configured ceiling, and an entry spelled in another case keeps
+    # not matching, exactly as Git treats it. Elsewhere kept_path is the resolved spelling,
+    # so this changes nothing off macOS.
+    checkout = kept_path(pathlib.Path(serving).resolve(strict=False))
+    refusal = f"no candidate can be prepared and nothing was edited in place: the serving body at {checkout}"
+    try:  # --show-prefix: empty at a working tree's root, the path below it when nested
+        probe = _wt._git(checkout, "rev-parse", "--is-inside-work-tree", "--show-prefix",
+                         check=False, env=_probe_env())
+    except (OSError, subprocess.SubprocessError) as exc:  # the raw exception may name paths
+        raise CandidateRefused("CANDIDATE_UNAVAILABLE", f"{refusal} could not be probed ({type(exc).__name__}).") from exc
+    answer = (probe.stdout or "").split("\n")  # Git's whole answer: its word, its prefix line, then nothing
+    if probe.returncode == 0 and len(answer) == 3 and answer[0] == "true" and answer[2] == "":
+        if not answer[1]:
+            return True
+        raise CandidateRefused(
+            "CANDIDATE_UNAVAILABLE",
+            f"{refusal} is a folder inside another repository's Git working tree, not its root, and "
+            f"no packaging contract proves an in-place install there.")
+    stderr = probe.stderr or ""
+    miss = _PROBE_NO_REPO.fullmatch(stderr) if probe.returncode == 128 and not probe.stdout else None
+    unsearched = pathlib.Path(miss["unsearched"]).resolve(strict=False) if miss and miss["unsearched"] else None
+    if miss and not has_git_metadata(checkout, mount_boundary=unsearched):
+        return False
+    if probe.returncode == 0 and answer[0] == "false":
+        raise CandidateRefused("CANDIDATE_UNAVAILABLE",
+                               f"{refusal} is outside the Git working tree, by Git's own answer.")
+    diagnostic = _git_root_probe_failure(subprocess.CompletedProcess(  # stdout stands in for empty stderr
+        probe.args, probe.returncode, probe.stdout, stderr or probe.stdout or ""))
+    raise CandidateRefused("CANDIDATE_UNAVAILABLE", f"{refusal} could not be confirmed a Git working tree ({diagnostic}).")
 
 
 def _rows(data_dir: Optional[Any] = None, *, op: str = "", strict: bool = False) -> List[Dict[str, Any]]:
@@ -231,7 +312,7 @@ def _event(data_dir: Optional[Any], kind: str, **fields: Any) -> None:
 def _provision(serving: pathlib.Path, owner: str, data_dir: Optional[Any]) -> Dict[str, Any]:
     """A new candidate at the serving HEAD commit: row first, then the admin dir."""
     serving = serving.resolve()
-    if _git(serving, "rev-parse", "--is-inside-work-tree", check=False).returncode != 0:
+    if not _serving_worktree(serving):
         raise CandidateRefused(
             "CANDIDATE_UNAVAILABLE",
             f"the serving body at {serving} is not a Git working tree, so no candidate can be prepared.")
@@ -762,7 +843,8 @@ def _targets_body(ctx: Any, root: str) -> bool:
 
 def authoring_seam(ctx: Any, name: str, args: Dict[str, Any]) -> CandidateRefused | str | None:
     """Bind the candidate BEFORE an ordinary body write, a PR-integration verb or an acting
-    body child resolves a target; the bind that prepared or resumed it returns the neighbour note.
+    body child resolves a target; the bind that prepared or resumed it returns the neighbour note and the body's
+    closed roads (``closed_roads_contact``).
 
     Process tools are deliberately absent: no command text is classified. The
     mind prepares explicitly before process-first work. A refusal that the
@@ -772,7 +854,8 @@ def authoring_seam(ctx: Any, name: str, args: Dict[str, Any]) -> CandidateRefuse
     from ouroboros.tools.tool_resolution import _ROOT_ARG_REPO_WRITE_TOOLS
 
     marker = _metadata(ctx).get("body_candidate")
-    if is_bound(ctx) or (isinstance(marker, dict) and marker.get("in_place")):
+    held = is_bound(ctx) or (isinstance(marker, dict) and marker.get("in_place"))
+    if held and _metadata(ctx).get(ENTERED) != ROADS_LOST:
         return None
     if name in _ROOT_ARG_REPO_WRITE_TOOLS:  # the one set every repo-write fence keys on
         applies = _targets_body(ctx, str(args.get("root") or "active_workspace"))
@@ -787,15 +870,21 @@ def authoring_seam(ctx: Any, name: str, args: Dict[str, Any]) -> CandidateRefuse
         applies = False
     if not applies or _refusal_before_prepare(ctx) is not None:
         return None
+    if held:  # the result that carried this work's roads never returned (a refused first write): this write carries them
+        return entry_contact(ctx) or None
     try:
-        if _git(serving_repo_dir_for(ctx), "rev-parse", "--is-inside-work-tree", check=False).returncode != 0:
-            return None  # no Git body (wheel/image install): the legacy in-place contract, disclosed in the map
+        if not _serving_worktree(serving_repo_dir_for(ctx)):
+            # No Git body (wheel/image install): the legacy in-place contract, disclosed in the map; its first write
+            # is this work's entry into a body change all the same.
+            return entry_contact(ctx) or None
         bound = prepare(ctx)
     except CandidateRefused as exc:
         return exc
     except Exception as exc:
         return CandidateRefused("CANDIDATE_UNAVAILABLE", f"the candidate could not be prepared: {type(exc).__name__}: {exc}")
-    return None if bound.get("state") == "bound" else neighbour_note(ctx) or None
+    # A fresh bind returns the neighbour note and, on the work's first entry, the body's closed roads: the write that
+    # caused it already ran.
+    return None if bound.get("state") == "bound" else "\n\n".join(filter(None, (neighbour_note(ctx), entry_contact(ctx)))) or None
 
 
 def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dict[str, str]]:
@@ -1260,3 +1349,131 @@ def discard_scratch(row: Dict[str, Any]) -> None:
     if path.name and _wt._deletable(env_root, _wt._resolve_root()) and env_root.exists() and not _retained_scratch(
             row, classify=row.get("kind") != KIND):
         _wt._force_rmtree(env_root)
+
+
+# --------------------------------------------------------------------------- #
+# Contacts: the host names the manuals' addresses where the body is touched (BIBLE P1)
+# --------------------------------------------------------------------------- #
+CLOSED_ROADS = "10.2 Closed roads"
+ROADS_HEAD = "[Own body — roads already closed"
+ENTERED = "body_change_entered"  # task metadata: True once this work received the closed roads (``settle_entry``)
+ROADS_OFFERED, ROADS_LOST = "offered", "lost"  # composed into a result not yet seen returned; seen returned without them
+
+
+def own_body_root(ctx: Any, target: Any) -> Optional[pathlib.Path]:
+    """The root of Ouroboros's own body that physically holds ``target``, else ``None``.
+
+    Decided by where the path resolved to, never by its name: this task's bound candidate, a copy the host
+    recorded as made from the body (``workspace_copy`` with ``source_is_system_repo`` true), the serving checkout
+    or the system repository, and the task's own folder when ``review_body_fact`` recognizes it as the body (one
+    probe per folder, kept on the context). A foreign project with the same file names is none of these.
+    """
+    from ouroboros.tools.tool_resolution import active_repo_dir_for, system_repo_dir_for
+    from ouroboros.workspace_copies import copy_binding
+
+    physical = pathlib.Path(target).resolve(strict=False)
+    copy = copy_binding(ctx)
+    roots = [descriptor(ctx).get("path") if is_bound(ctx) else None,
+             copy.get("execution_root") if copy.get("source_is_system_repo") is True else None,
+             serving_repo_dir_for(ctx), system_repo_dir_for(ctx)]
+    for root in (pathlib.Path(str(root)).resolve(strict=False) for root in roots if root):
+        if physical == root or root in physical.parents:
+            return root
+    try:
+        active = pathlib.Path(active_repo_dir_for(ctx)).resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+    if physical != active and active not in physical.parents:
+        return None
+    probed = getattr(ctx, "_own_body_folders", None)
+    if not isinstance(probed, dict):
+        probed = {}
+        try:
+            setattr(ctx, "_own_body_folders", probed)
+        except Exception:  # a context that keeps no attributes probes again
+            pass
+    if str(active) not in probed:
+        from ouroboros.review_body_fact import BODY_TRUE, body_fact
+
+        try:
+            probed[str(active)] = body_fact(active, system_repo=system_repo_dir_for(ctx), data_dir=getattr(
+                ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)).body == BODY_TRUE
+        except Exception:
+            log.debug("own-body probe unavailable; the folder stays unrecognized", exc_info=True)
+            probed[str(active)] = False
+    return active if probed[str(active)] else None
+
+
+def read_contact(ctx: Any, target: Any) -> str:
+    """One short line for a read of a source file of Ouroboros's own body: the first manual
+    ``ouroboros/domains.toml`` ``[references]`` declares for it (its owner), how many more it declares, and §10 of the
+    Body Map, whose rendered entry carries that chapter's title and path in every frame. ``""`` for any other read:
+    documentation (Markdown that is not a ruled text such as a prompt), tests, a path the manifest declares no
+    owner for, or an unreadable manifest. A fact the host has, never a judgment of what the mind should read, and
+    never part of the file's text (the caller delivers it as a host note beside the result). It keeps no state:
+    each read of the same file is followed by the same line, and the manifest is parsed per read."""
+    from ouroboros.code_shape_facts import is_test_source
+    from ouroboros.reference_books import ruled_text_of
+    from ouroboros.tools.governance_context import BODY_INVARIANTS_CHAPTER
+
+    try:
+        root = own_body_root(ctx, target)
+        if root is None:
+            return ""
+        relative = pathlib.Path(target).resolve(strict=False).relative_to(root).as_posix()
+        if is_test_source(relative) or (relative.lower().endswith(".md") and not ruled_text_of(relative)):
+            return ""  # documentation and tests, by their source role
+        from ouroboros.code_intelligence_architecture import load_domain_manifest
+
+        manuals = load_domain_manifest(root).manuals_for(relative)
+    except Exception:
+        log.debug("own-body read contact unavailable", exc_info=True)
+        return ""
+    if not manuals:
+        return ""
+    more = f" (+{len(manuals) - 1} in domains.toml [references])" if len(manuals) > 1 else ""
+    beside = "" if manuals[0] == BODY_INVARIANTS_CHAPTER else "; invariants and closed roads: Body Map §10"
+    return f"[Own body: owning manual `{manuals[0]}`{more}{beside}]"
+
+
+def entry_contact(ctx: Any) -> str:
+    """The closed roads (``closed_roads_contact``) on this work's first entry into a change of its own body, ``""``
+    on every later one. One decision for every entry: a candidate prepared fresh, a first explicit resume (by this
+    work or another that takes it over), Cyber Pro's in-place choice, the first automatic bind and the first write
+    of an install with no Git body. The work's task metadata records the delivery, so a repeated resume of the
+    candidate it already holds, a second in-place choice or a later write carries none. Composing them is not yet
+    delivering them (``settle_entry``): a write refused after this returns no roads, and the next entry carries them."""
+    metadata = _metadata(ctx)
+    if metadata.get(ENTERED) not in (None, False, ROADS_LOST):
+        return ""
+    roads = closed_roads_contact(ctx)
+    if roads:
+        metadata[ENTERED] = ROADS_OFFERED
+    return roads
+
+
+def settle_entry(ctx: Any, returned: Iterable[str]) -> None:
+    """After a batch of results returned to the work: roads composed for it are delivered if one of those results
+    carries them, else lost (a first body write refused after the bind), so the work's next entry carries them
+    again. A caller that never settles keeps the composed roads as said once."""
+    metadata = _metadata(ctx)
+    if metadata.get(ENTERED) == ROADS_OFFERED:
+        metadata[ENTERED] = True if any(ROADS_HEAD in text for text in returned) else ROADS_LOST
+
+
+def closed_roads_contact(ctx: Any) -> str:
+    """What ``entry_contact`` adds on a work's first entry into a change of Ouroboros's own body: the Closed roads
+    section of the serving body's key invariants chapter, whole, and that chapter's address. Stated as what the
+    body holds; where it rides the result of a first write it cannot tell the mind what to do before that write.
+    ``""`` when the chapter or the section cannot be read."""
+    from ouroboros.reference_books import load_reference_book, read_book_section
+    from ouroboros.tools.governance_context import BODY_INVARIANTS_CHAPTER
+
+    try:
+        book = load_reference_book(serving_repo_dir_for(ctx), "architecture")
+        roads = read_book_section(book, CLOSED_ROADS).text.strip()
+    except (OSError, ValueError, KeyError):
+        log.debug("closed roads contact unavailable", exc_info=True)
+        return ""
+    return (f"{ROADS_HEAD}, from `{BODY_INVARIANTS_CHAPTER}`, which also holds the invariants "
+            f"every part keeps; the manuals that own each file are named where it is read]\n{roads}")

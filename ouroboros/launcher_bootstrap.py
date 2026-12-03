@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ouroboros.desktop_media import host_environment
+from ouroboros.git_selection import selected_git
 from ouroboros.unindexed import bytecode_prefix
 
 
@@ -83,42 +84,35 @@ class _SourceHandoff:
 source_handoff = _SourceHandoff()
 
 
-def stop_bootstrap_commands(*, include_interactive=True) -> list[dict]:
+def stop_bootstrap_commands() -> list[dict]:
     """Request captured bootstrap children before early tray Panic hard-exits."""
     from ouroboros.platform_layer import request_process_tree_kill
 
     successor_stop = source_handoff.stop()
     return ([successor_stop] if successor_stop is not None else []) + [
-            request_process_tree_kill(owner["proc"], job_handle=getattr(owner["container"], "_job", None))
-            for owner in list(_BOOTSTRAP_COMMANDS) if owner["proc"] is not None
-            and (include_interactive or owner["container"] is not None)]
+            request_process_tree_kill(owner["proc"], job_handle=owner["container"]._job)
+            for owner in list(_BOOTSTRAP_COMMANDS) if owner["proc"] is not None]
 
 
-def spawn_bootstrap_command(command, shutdown, *, interactive=False, **kwargs):
+def spawn_bootstrap_command(command, shutdown, **kwargs):
     """Capture a bootstrap command in the existing Job/lifeline owner before exposing its handle."""
     from ouroboros.process_containment import ProcessContainer
-    from ouroboros.platform_layer import merge_hidden_kwargs
 
     if shutdown.is_set():
         raise InterruptedError("Launcher shutdown stopped bootstrap admission")
-    # Interactive OS installers keep their terminal and may finish after an
-    # ordinary setup-window close; Panic still has their captured Popen to stop.
     # Frozen sys.executable is the app bootloader, not a Python CLI for the
     # lifeline guardian. Keep group/token (Windows: Job) custody and Panic stops;
     # frozen POSIX has no guardian for an abrupt launcher death during bootstrap.
-    owner = {"proc": None, "container": None if interactive else
-             ProcessContainer(lifeline=not getattr(sys, "frozen", False))}
+    owner = {"proc": None, "container": ProcessContainer(lifeline=not getattr(sys, "frozen", False))}
     _BOOTSTRAP_COMMANDS.append(owner)
     try:
-        owner["proc"] = (subprocess.Popen(command, **merge_hidden_kwargs(kwargs)) if interactive
-                         else owner["container"].spawn(command, **kwargs))
+        owner["proc"] = owner["container"].spawn(command, **kwargs)
         if shutdown.is_set():
             stop_bootstrap_commands()
         return owner
     except BaseException:
-        if owner["container"] is not None:
-            owner["container"].reap()
-            owner["container"].close()
+        owner["container"].reap()
+        owner["container"].close()
         _BOOTSTRAP_COMMANDS.remove(owner)
         raise
 
@@ -187,7 +181,7 @@ def checkout_sha(repo_dir: pathlib.Path) -> str:
     from ouroboros.platform_layer import merge_hidden_kwargs
 
     try:
-        shown = subprocess.run(["git", "rev-parse", "HEAD"], **merge_hidden_kwargs(
+        shown = subprocess.run([selected_git(), "rev-parse", "HEAD"], **merge_hidden_kwargs(
             {"cwd": str(repo_dir), "capture_output": True, "text": True, "encoding": "utf-8", "check": False,
              **({"env": host_environment()} if sys.platform == "linux" else {})}))
     except OSError:
@@ -257,7 +251,7 @@ def launcher_sources_changed(repo_dir: pathlib.Path, loaded_sha: str | None = No
         relative = next((path.relative_to(root) for path in paths for root in roots if path.is_relative_to(root)), None)
         if relative is not None:
             loaded.add((relative.with_suffix(".py") if relative.suffix == ".pyc" else relative).as_posix())
-    probe = subprocess.run(["git", "diff", "--quiet", loaded_sha, head, "--", *sorted(loaded)],
+    probe = subprocess.run([selected_git(), "diff", "--quiet", loaded_sha, head, "--", *sorted(loaded)],
                            **merge_hidden_kwargs({"cwd": str(repo_dir), "capture_output": True, "check": False,
                                **({"env": host_environment()} if sys.platform == "linux" else {})}))
     return probe.returncode == 1
@@ -303,21 +297,6 @@ def embedded_python_env(data_dir: pathlib.Path, base: dict[str, str] | None = No
     env["PYTHONUSERBASE"] = str(user_base)
     env.pop("PYTHONNOUSERSITE", None)
     return env
-
-
-def check_git(is_windows: bool) -> bool:
-    if shutil.which("git") is not None:
-        return True
-    if is_windows:
-        for candidate in (
-            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Git", "cmd", "git.exe"),
-            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Git", "cmd", "git.exe"),
-        ):
-            if os.path.isfile(candidate):
-                git_dir = os.path.dirname(candidate)
-                os.environ["PATH"] = git_dir + ";" + os.environ.get("PATH", "")
-                return True
-    return False
 
 
 def _bundle_manifest_path(context: BootstrapContext) -> pathlib.Path:
@@ -445,7 +424,7 @@ def _repo_manifest_matches(repo_dir: pathlib.Path, bundle_manifest: dict[str, An
 
 def _run_git(context: BootstrapContext, args: list[str], *, cwd: pathlib.Path, check: bool = True) -> Any:
     return context.hidden_run(
-        args,
+        [selected_git(), *args[1:]] if args[:1] == ["git"] else args,  # the chosen executable, never a cwd's git.exe
         cwd=str(cwd),
         check=check,
         capture_output=True,
@@ -609,6 +588,8 @@ def ensure_managed_repo(context: BootstrapContext) -> str:
     ``data/archive/managed_repo`` before the first clone. A manifest mismatch on
     a git checkout only refreshes the managed remote metadata; the checkout stays.
     """
+    if not (context.repo_dir.is_absolute() and context.data_dir.is_absolute()):
+        raise RuntimeError("OUROBOROS_REPO_DIR and OUROBOROS_DATA_DIR must be absolute paths; nothing was moved.")
     manifest = load_bundle_manifest(context)
     if not context.repo_dir.exists():
         return _install_managed_repo(context, manifest, reason="missing")
@@ -940,7 +921,11 @@ def exec_source_launcher(context: BootstrapContext, argv: list[str], *, release_
     handoff = source_handoff_argv(argv, keep_runtime_venv=entry is not None)
     if frozen:
         handoff += ["--seed-bundle", str(context.bundle_dir)]
-    command = [str(entry) if entry else context.embedded_python, str(context.repo_dir / "launcher.py"), *handoff]
+    # A Setup-owned Windows copy hosts any checkout's launcher under its Start identity; a portable copy does not.
+    from ouroboros.launcher_windows_runtime import windows_source_host
+    host = windows_source_host(context.bundle_dir) if IS_WINDOWS and desktop else None
+    command = [str(entry) if entry else context.embedded_python, *([str(host)] if host else []),
+               str(context.repo_dir / "launcher.py"), *handoff]
     context.log.info("Loading managed source launcher through %s", command[0])
     # The source shell needs the dependencies bootstrap installed in the userbase,
     # too. Do not export PYTHONHOME or change any child's process/bundle identity.
@@ -1059,3 +1044,42 @@ def automatic_launch_allowed(intent: str, data_dir: pathlib.Path, log: Any) -> b
             print("Ouroboros is stopped. Use Start to resume.", flush=True)
             return False
     return True
+
+
+def launch_settings(data_dir: pathlib.Path, document: pathlib.Path, load: Callable[[], dict],
+                    apply: Callable[[dict], None], *, attest_password: bool) -> tuple[dict, str]:
+    """Keep normal launcher settings; report what this producer can preserve through Reset."""
+    from ouroboros.launch_roots import reset_handed_off, same_location
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+    from ouroboros.settings_integrity import (
+        drop_projection, own_reset_settings, reset_bind_protection, reset_operator_password,
+    )
+
+    password = reset_operator_password(os.environ)
+    post = os.environ.copy()
+    drop_projection(post)
+    key = "OUROBOROS_SERVER_HOST"
+    host = (post.get(key) or "").strip() or SETTINGS_DEFAULTS[key]
+    proof = (reset_bind_protection(host, password)
+             if password is not None and (attest_password or not password)
+             and own_reset_settings(data_dir, document, os.environ) else "")
+    if same_location(document, pathlib.Path(data_dir) / "settings.json") and reset_handed_off(data_dir):
+        drop_projection(os.environ)
+        settings = {}
+    else:
+        settings = load()
+        apply(settings)
+    return settings, f"{proof} {host}" if proof and reset_operator_password(os.environ) == password else ""
+
+
+def apply_launcher_bind(environ: dict, settings: dict, protection: str) -> str:
+    """Publish this spawn's bind inputs and their source, not the last server's protection fact."""
+    from ouroboros.settings_integrity import LAUNCHER_RESET_PROTECTION_ENV
+
+    key = "OUROBOROS_SERVER_HOST"  # not exported by ordinary Settings projection
+    saved_host = str(settings.get(key) or "").strip()
+    source = "environment" if str(environ.get(key) or "").strip() else "settings"
+    if saved_host:
+        environ.setdefault(key, saved_host)  # preserve operator override over an unauthored default
+    environ[LAUNCHER_RESET_PROTECTION_ENV] = protection
+    return source

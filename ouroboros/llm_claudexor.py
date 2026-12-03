@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 from ouroboros import _usage_wait, config, context_fit
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_SOURCE_SHA_KEY
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS
 from ouroboros._usage_response import model_operation_usage as _usage, provider_cost_value
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
@@ -35,7 +35,8 @@ from ouroboros.model_wait import (ModelWaitInterrupted, accepted_operation_scope
 from ouroboros.observability import persist_call, update_call_manifest_metadata
 from ouroboros.context_timing import host_step, mark, span_since, timed
 from ouroboros.owner_pause import launch_admission, OwnerPauseRefused, model_handed_off
-from ouroboros.transport_custody import ProcessingNotStarted, ProviderNotDispatched, is_processing_refusal
+from ouroboros.transport_custody import (ProcessingNotStarted, ProviderNotDispatched, is_processing_refusal,
+                                         single_physical_send_active)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
@@ -322,6 +323,8 @@ def cache_key_for_model(model: str) -> str:
     instead of paying it cold under a per-execution key — once ``_request`` has
     projected the declared prefix into its own input item. Empty for every other
     provider: API-compatible lanes keep their prefix-derived session identity.
+    Re-measure cache reads and turn state across two conversations before changing the
+    key's scope: a stale fact pays cold prefixes or breaks turn state.
     """
     from ouroboros.provider_models import provider_for_model
 
@@ -349,7 +352,7 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
         for name in ("_context_capsule", "acceptance_observation", "_acceptance_observation", "review_feedback",
                      DISPLAY_KEY,
                      "reasoning", "reasoning_details", "reasoning_content", "response_id", "stop_reason", "_stable_prefix_blocks",
-                     HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_SOURCE_SHA_KEY, TOOL_RESULT_RECORD_KEY, REVIEW_HISTORY_MESSAGE_KEY,
+                     HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, TOOL_RESULT_RECORD_KEY, REVIEW_HISTORY_MESSAGE_KEY,
                      REVIEW_CONTEXT_INDEX_KEY, "_review_image_id", "cache_control"):  # the seal's row mark too
             message.pop(name, None)
         # A direct provider's refusal is assistant content, not routing metadata.
@@ -792,6 +795,7 @@ class _ModelInvocation:
                 error.content_policy_denial = _typed_denial(self, result)
             error.physical_attempt_capture = self.capture
             error.usage = usage
+            error.provider_response_received = (self.detail.get("dispatch") or {}).get("state") == "response_received"
             raise error
         message = result.get("message")
         if not isinstance(message, dict):
@@ -807,6 +811,11 @@ class _ModelInvocation:
                 "length" if ((result.get("problem") or {}).get("context") or {}).get("reason") == "max_output_tokens"
                 else "incomplete"
             )
+        elif (result.get("outcome") == "completed" and result.get("nativeContinuation") is None
+              and "nativeContinuation" not in message):
+            # The engine proved this reply complete and no native continuation (message or turn) carries it: only
+            # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
+            usage["claudexor"]["stateless_completed"] = True
         return copy.deepcopy(message), usage
     async def offload(self, function, *args):
         """A cancelled caller leaves the current I/O thread owning its gateway."""
@@ -888,8 +897,15 @@ def _accounted_request(invocation: _ModelInvocation):
     if not invocation.payload.get("retryOfOperationId"):
         invocation.payload = stamp_clock_note(invocation.payload)
     # The engine relays to the vendor: its loopback address is not where the model runs (a not-started receipt is a remote-hop fact).
-    request = replace(timed("candidate.measure", _attempt_request, invocation.target, invocation.payload), route_is_loopback=False,
-                      force_unknown_reservation=True, max_completion_tokens=invocation.output_reserve)
+    from ouroboros.physical_attempt_context import with_dispatch_account
+
+    account = invocation.payload.get("account") or {}
+    request = timed("candidate.measure", _attempt_request, invocation.target, invocation.payload)
+    pin = account.get("profileId") if account.get("mode") == "pin" else ""
+    witness = f"pin:{pin}" if pin else "auto"
+    request = replace(request, route_is_loopback=False,
+                      force_unknown_reservation=True, max_completion_tokens=invocation.output_reserve,
+                      physical_context=with_dispatch_account(request.physical_context, witness))
     before, handed = _candidate_before_dispatch(invocation.payload, request, prepare=invocation.prepare), mark()
 
     def reserved(reservation):  # the ledger reserved this attempt between the hand-over and this call
@@ -1019,6 +1035,8 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             error.presence_all_operations_not_started = all_operations_not_started
             if invocation.response_ref:
                 invocation.acknowledge()
+            if single_physical_send_active():
+                raise
             updated = capability.refused(invocation, error)
             if updated is not None:
                 retry_preparation, payload = None, updated
@@ -1032,7 +1050,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             payload, parameters, retry_preparation = repair
         except ClaudexorModelError as error:
             all_operations_not_started = False
-            if _ends_on_content_denial(error, capability):
+            if _ends_on_content_denial(error, capability) or single_physical_send_active():
                 raise
             if is_processing_refusal(error):
                 repair = None if capability.ends_chain(error) else _processing_repair(
@@ -1187,7 +1205,7 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
             payload, parameters, retry_preparation = repair
         except ClaudexorModelError as error:
             all_operations_not_started = False
-            if _ends_on_content_denial(error, capability):
+            if _ends_on_content_denial(error, capability) or single_physical_send_active():
                 raise
             if is_processing_refusal(error):
                 repair = None if capability.ends_chain(error) else _processing_repair(

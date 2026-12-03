@@ -2,6 +2,7 @@
 change no transport payload or unrelated route key."""
 
 import copy
+import hashlib
 import json
 
 import pytest
@@ -51,6 +52,183 @@ def test_helper_retains_explicit_openrouter_route_spelling(tmp_path, monkeypatch
     monkeypatch.setattr(context_fit, 'bounded_prompt_tokens_for_payload', lambda *a, **k: 35000)
     result = bound_reply_allowance(target, {'messages': [{'role': 'user', 'content': 'intact'}], 'max_tokens': 65536})
     assert result['max_tokens'] == 35000
+
+
+def test_openrouter_reply_maximum_is_bound_to_gateway_or_public_origin(tmp_path, monkeypatch):
+    from ouroboros import openrouter_attribution as endpoint
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    model = 'vendor/model'
+    gateway = 'https://gateway.invalid/custom/v1/'
+    public = endpoint.PUBLIC_OPENROUTER_BASE_URL
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', gateway.rstrip('/'))
+    monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: tmp_path)
+    settings = {'OPENROUTER_API_KEY': 'gateway-key', CONNECTIONS_KEY: [
+        {'kind': 'openrouter', 'name': 'lab', 'api_key': 'public-key'}]}
+    targets = [dispatch_target(route, settings) for route in (f'openrouter::{model}', f'openrouter@lab::{model}')]
+    old_fp = ce.route_fingerprint(provider='openrouter', model=model, base_url='')
+    public_observation = response_limits.record_metadata_limit(
+        tmp_path, provider='openrouter', model=model, base_url=public, maximum=4000)
+    gateway_observation = response_limits.record_metadata_limit(
+        tmp_path, provider='openrouter', model=model, base_url=gateway, maximum=9000)
+    assert public_observation.route_fp == old_fp != gateway_observation.route_fp
+    payload = {'messages': [{'role': 'user', 'content': 'hello'}], 'max_tokens': 12000}
+    assert [bound_reply_allowance(target, payload)['max_tokens'] for target in targets] == [9000, 4000]
+
+
+def test_openrouter_gateway_ignores_public_window_and_failure_cache(tmp_path, monkeypatch):
+    from ouroboros import openrouter_attribution as endpoint
+    from ouroboros.llm_pricing import openrouter_endpoint_slug
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    gateway = 'https://gateway.invalid/custom/v1'
+    model = 'vendor/fixture'
+    settings = {'OPENROUTER_API_KEY': 'fixture', CONNECTIONS_KEY: [
+        {'kind': 'openrouter', 'name': 'lab', 'api_key': 'public-fixture'}]}
+    ce.record_owner_ack(tmp_path, provider='openrouter', model=model, window_tokens=100000)
+    response_limits.record_response_ack(tmp_path, provider='openrouter', model=model, max_output_tokens=4096)
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', gateway)
+    calls = []
+
+    def catalog(native_model, *, allow_fetch):
+        calls.append(native_model)
+        return 96000
+
+    monkeypatch.setattr(LLMClient, 'openrouter_context_length', catalog)
+    monkeypatch.setattr(LLMClient, '_CONTEXT_LENGTH_OBSERVED_AT', ce.utc_now_iso())
+    monkeypatch.setattr(LLMClient, 'metadata_fetch_attempted_and_failed', lambda: True)
+    monkeypatch.setattr(LLMClient, '_fetch_openrouter_capabilities', lambda: pytest.fail('unexpected refresh'))
+    target = dispatch_target(model, settings)
+    assert target['capability_route']['base_url'] == gateway + '/'
+    assert not target['supports_generation_cost']
+    assert openrouter_endpoint_slug(model) == ''
+    probe = ce.probe(tmp_path, provider='openrouter', model=model, base_url=gateway, target=target)
+    assert (probe.status, probe.window_tokens, probe.response_limit['max_output_tokens']) == (
+        ce.STATUS_UNPROBEABLE, 0, 0)
+    assert calls == []
+    named = 'openrouter@lab::' + model
+    target = dispatch_target(named, settings)
+    assert target['capability_route']['base_url'] == ''
+    assert target['supports_generation_cost']
+    assert openrouter_endpoint_slug(named) == model
+    probe = ce.probe(tmp_path, provider='openrouter', model=named, target=target)
+    assert (probe.status, probe.window_tokens, probe.response_limit['max_output_tokens']) == (
+        ce.STATUS_CONFIRMED, 96000, 4096)
+    assert calls == [model]
+
+
+def test_openrouter_legacy_response_ack_preserves_ceiling_until_each_route_is_confirmed(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros import openrouter_attribution as endpoint
+    from ouroboros.gateway import settings as gateway
+
+    model = 'vendor/fixture'
+    named = f'openrouter@lab::{model}'
+    public = endpoint.PUBLIC_OPENROUTER_BASE_URL
+    foreign = 'https://gateway.invalid/v1'
+    settings = {'OPENROUTER_API_KEY': 'fixture', 'OUROBOROS_CONNECTIONS': [
+        {'kind': 'openrouter', 'name': 'lab', 'api_key': 'public-fixture'}]}
+    app = Starlette(routes=[Route('/api/owner/capability-ack', gateway.api_acknowledge_capability, methods=['POST'])])
+    app.state.drive_root = tmp_path
+    monkeypatch.setattr(gateway, '_owner_audit', lambda *_: None)
+    monkeypatch.setattr(llm_routing, 'runtime_setting', lambda key, default='': settings.get(key, default))
+    monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: tmp_path)
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', public)
+    fp = ce.route_fingerprint(provider='openrouter', model=model, base_url='')
+    legacy = asdict(response_limits.ResponseLimit(3000, 'asserted', 'owner_ack', ce.utc_now_iso(), route_fp=fp))
+    assert ce._save(tmp_path, {'response_acks': {fp: legacy}})
+
+    builtin = f'openrouter::{model}'
+    payload = {'messages': [{'role': 'user', 'content': 'hello'}], 'max_tokens': 12000}
+
+    def limit(route):
+        return response_limits.response_limit_for_target(dispatch_target(route, settings))
+
+    def allowances():
+        return tuple(bound_reply_allowance(dispatch_target(route, settings), payload)['max_tokens']
+                     for route in (builtin, named))
+
+    assert asdict(limit(builtin)) == legacy
+    assert asdict(limit(named)) == legacy
+    assert allowances() == (3000, 3000)
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', foreign)
+    assert allowances() == (3000, 3000)
+    gateway_fp = ce.route_fingerprint(provider='openrouter', model=model, base_url=foreign)
+    assert gateway_fp != fp
+    for route, route_fp in ((builtin, gateway_fp), (named, fp)):
+        record = limit(route)
+        assert (record.status, record.source, record.route_fp, record.observed_at) == (
+            'reconfirmation_required', 'legacy_owner_ceiling', route_fp, '')
+    unrelated = response_limits.resolve_response_limit(tmp_path, provider='openrouter', model=model,
+                                                         base_url='https://other.invalid/v1')
+    assert (unrelated.source, unrelated.ceiling(12000)) == ('none', 12000)
+    response_limits.record_metadata_limit(tmp_path, provider='openrouter', model=model, base_url=public, maximum=2000)
+    assert allowances() == (3000, 2000)  # only public observes this fresh catalog maximum
+
+    with TestClient(app) as api:
+        def ack(value, route=named, **extra):
+            return api.post('/api/owner/capability-ack', json={
+                'provider': 'openrouter', 'model': route, 'route_fp': fp if route == named else gateway_fp,
+                'max_output_tokens': value, **extra})
+
+        assert ack(4500, base_url=foreign).status_code == 400
+        assert ack(0, builtin).status_code == 200
+        assert (limit(builtin).source, allowances()) == ('none', (12000, 2000))
+        assert ack(6200, builtin).status_code == 200
+        assert allowances() == (6200, 2000)
+        fresh = ack(4500, base_url=public)
+        assert fresh.status_code == 200
+        assert asdict(limit(named)) == fresh.json()['ack']
+        assert allowances() == (6200, 4500)
+        assert ack(0).status_code == 200
+        assert allowances() == (6200, 2000)
+        assert ack(0, builtin).status_code == 200
+        assert allowances() == (12000, 2000)
+        monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', public)
+        assert allowances() == (2000, 2000)  # both use explicit public Auto
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', foreign)
+    assert allowances() == (12000, 2000)  # Auto survives reselecting the same gateway
+    assert ce._read(tmp_path)['response_acks'][fp] == legacy  # rollback can still read original bytes
+
+
+def test_openrouter_settings_ack_uses_selected_endpoint_when_url_is_omitted(tmp_path, monkeypatch):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros import openrouter_attribution as endpoint
+    from ouroboros.gateway import settings as gateway
+
+    public = endpoint.PUBLIC_OPENROUTER_BASE_URL
+    foreign = 'https://gateway.invalid/v1'
+    model = 'vendor/fixture'
+    before = {'provider': 'openrouter', 'model': model}
+    app = Starlette(routes=[Route('/api/owner/capability-ack', gateway.api_acknowledge_capability, methods=['POST'])])
+    app.state.drive_root = tmp_path
+    monkeypatch.setattr(gateway, '_owner_audit', lambda *_: None)
+    monkeypatch.setattr(llm_routing, 'runtime_setting', lambda key, default='': default)
+    with TestClient(app) as api:
+        def ack(**body):
+            return api.post('/api/owner/capability-ack', json={**before, **body})
+
+        old_window = ack(window_tokens=60000).json()['ack']
+        old_output = ack(max_output_tokens=3000).json()['ack']
+        monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', foreign)
+        assert ack(window_tokens=1000, route_fp=old_window['route_fp']).status_code == 400
+        assert ack(max_output_tokens=1000, route_fp=old_output['route_fp']).status_code == 400
+        new_window = ack(window_tokens=30000).json()['ack']
+        new_output = ack(max_output_tokens=2000).json()['ack']
+        assert new_window['route_fp'] != old_window['route_fp']
+        assert new_output['route_fp'] != old_output['route_fp']
+        assert ack(max_output_tokens=4000, base_url=public, route_fp=old_output['route_fp']).status_code == 200
+        assert ack(model='openrouter@missing::fixture', max_output_tokens=9000).status_code == 400
+    ev = ce.probe(tmp_path, **before, base_url=foreign, allow_fetch=False)
+    assert (ev.window_tokens, ev.response_limit['max_output_tokens']) == (30000, 2000)
+    assert any(ack['route_fp'] == old_window['route_fp'] and ack['window_tokens'] == 60000
+               for ack in ce.list_owner_acks(tmp_path))
+    assert response_limits.resolve_response_limit(tmp_path, **before, base_url=public).max_output_tokens == 4000
 
 
 def test_reviewer_scope_stays_on_the_target_probed(tmp_path, monkeypatch):
@@ -159,10 +337,11 @@ def test_main_probe_does_not_resolve_again_after_metadata_returns(tmp_path, monk
 
 
 @pytest.mark.parametrize('model,settings,fields', [
-    ('openai-compatible::fixture', {'OPENAI_BASE_URL': 'http://127.0.0.1:18080/v1',
-        'OPENAI_API_KEY': 'fixture'}, {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_KEY'}),
-    ('openai-compatible::fixture', {'OPENAI_COMPATIBLE_BASE_URL': 'http://127.0.0.1:18080/v1',
-        'OPENAI_COMPATIBLE_API_KEY': 'fixture'}, {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY'}),
+    # A compatible dispatch also reads its key's consent for a private server that names no program.
+    ('openai-compatible::fixture', {'OPENAI_BASE_URL': 'http://127.0.0.1:18080/v1', 'OPENAI_API_KEY': 'fixture'},
+        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'}),
+    ('openai-compatible::fixture', {'OPENAI_COMPATIBLE_BASE_URL': 'http://127.0.0.1:18080/v1', 'OPENAI_COMPATIBLE_API_KEY': 'fixture'},
+        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'}),
     # Direct OpenAI dispatch reads its key and its connection's API (``OPENAI_API_SURFACE``: Chat or Responses body).
     ('openai::fixture', {'OPENAI_BASE_URL': 'http://127.0.0.1:18080/v1',
         'OPENAI_API_KEY': 'fixture'}, {'OPENAI_API_KEY', 'OPENAI_API_SURFACE'}),
@@ -312,3 +491,265 @@ def test_native_reviewer_inspection_and_episode_facts_exclude_capability_carrier
     assert 'capability_route' not in json.dumps(facts)
     # The sizing result still carries its snapshot for reply allowance lookup.
     assert window.sizing_window().capability_route == target['capability_route']
+
+
+def _split_openrouter(tmp_path, monkeypatch, *, builtin):
+    from ouroboros import openrouter_attribution as endpoint
+
+    settings = {'OPENROUTER_API_KEY': 'fixture', 'OUROBOROS_CONNECTIONS': [
+        {'kind': 'openrouter', 'name': 'lab', 'api_key': 'public-fixture'}]}
+    monkeypatch.setattr(llm_routing, 'runtime_setting', lambda key, default='': settings.get(key, default))
+    monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: tmp_path)
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', builtin)
+    return settings
+
+
+def _preview(tmp_path, model, settings):
+    return response_limits.response_limit_preview(
+        tmp_path, {'provider': 'openrouter', 'model': model, 'base_url': '', 'use_local': False},
+        settings=settings, window=0)
+
+
+@pytest.mark.parametrize('installation', ['stock', 'split'])
+def test_saved_ceiling_is_said_apart_from_a_smaller_effective_maximum(tmp_path, monkeypatch, installation):
+    """A kept owner number never hides behind fresh smaller metadata, nor lapses with it."""
+    from dataclasses import asdict
+    from ouroboros import openrouter_attribution as endpoint
+
+    model = 'vendor/fixture'
+    public = endpoint.PUBLIC_OPENROUTER_BASE_URL
+    settings = _split_openrouter(tmp_path, monkeypatch,
+                                 builtin=public if installation == 'stock' else 'https://gateway.invalid/v1')
+    fp = ce.route_fingerprint(provider='openrouter', model=model, base_url='')
+    old = asdict(response_limits.ResponseLimit(3000, 'asserted', 'owner_ack', ce.utc_now_iso(), route_fp=fp))
+    assert ce._save(tmp_path, {'response_acks': {fp: old}})
+    response_limits.record_metadata_limit(tmp_path, provider='openrouter', model=model, base_url=public, maximum=2000)
+    route = 'openrouter::' + model if installation == 'stock' else 'openrouter@lab::' + model
+    preview = _preview(tmp_path, route, settings)
+    ceiling, effective = preview['response_ceiling'], preview['response_limit']
+    if installation == 'stock':
+        # The stock key is this route's own acknowledgement: the owner's number governs as before.
+        assert (ceiling['source'], ceiling['max_output_tokens']) == ('owner_ack', 3000)
+        assert (effective['source'], effective['max_output_tokens']) == ('owner_ack', 3000)
+        return
+    assert (ceiling['source'], ceiling['max_output_tokens'], ceiling['route_fp']) == (
+        'legacy_owner_ceiling', 3000, effective['route_fp'])
+    assert (effective['source'], effective['max_output_tokens']) == ('provider_metadata', 2000)
+    data = ce._read(tmp_path)
+    data['response_limits'][fp]['observed_at'] = '2000-01-01T00:00:00+00:00'
+    assert ce._save(tmp_path, data)
+    lapsed = _preview(tmp_path, route, settings)
+    assert (lapsed['response_limit']['source'], lapsed['response_limit']['max_output_tokens']) == (
+        'legacy_owner_ceiling', 3000), 'the owner ceiling governs once metadata expires'
+    assert lapsed['response_ceiling']['max_output_tokens'] == 3000
+    assert ce._read(tmp_path)['response_acks'][fp] == old
+
+
+def test_openrouter_gateway_identity_keeps_path_case_other_providers_keep_their_keys():
+    upper, lower = 'https://GW.example/TeamA/v1/', 'https://gw.example/teama/v1'
+    fp = ce.route_fingerprint
+    assert fp(provider='openrouter', model='m', base_url=upper) == fp(
+        provider='openrouter', model='m', base_url='https://gw.example/TeamA/v1')
+    assert fp(provider='openrouter', model='m', base_url=upper) != fp(provider='openrouter', model='m', base_url=lower)
+    assert fp(provider='openrouter', model='m', base_url=upper) != fp(
+        provider='openrouter', model='m', base_url=upper + '/')
+    for invalid in ('not-a-url', 'https://openrouter.ai/api/v1?token=fixture', 'https://fixture@openrouter.ai/api/v1'):
+        assert fp(provider='openrouter', model='m', base_url=invalid) != fp(provider='openrouter', model='m')
+    # Every other provider's shipped key is unchanged: the whole endpoint folds to lower case.
+    for provider in ('openai-compatible', 'openai', 'minimax'):
+        assert fp(provider=provider, model='m', base_url=upper) == fp(provider=provider, model='m', base_url=lower)
+
+
+@pytest.mark.parametrize('saved,read', [('/a/v1', '/A/v1'), ('/A/v1', '/a/v1')])
+def test_a_fresh_gateway_ack_is_neither_kept_nor_inherited_across_path_case(tmp_path, monkeypatch, saved, read):
+    from ouroboros import openrouter_attribution as endpoint
+
+    model = 'vendor/fixture'
+    host = 'https://gw.example'
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', host + saved)  # no prior shared or public ack
+    response_limits.record_response_ack(tmp_path, provider='openrouter', model=model, max_output_tokens=3000)
+    own = response_limits.resolve_response_limit(tmp_path, provider='openrouter', model=model, base_url=host + saved)
+    assert (own.source, own.max_output_tokens) == ('owner_ack', 3000)
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', host + read)
+    other = response_limits.resolve_response_limit(tmp_path, provider='openrouter', model=model, base_url=host + read)
+    assert (other.source, other.ceiling(12000)) == ('none', 12000)
+    assert response_limits.saved_response_ceiling(tmp_path, provider='openrouter', model=model,
+                                                  base_url=host + read)['source'] == 'none'
+
+
+def _shipped_window_ack(model, base_url, *, headers=(), options=()):
+    # 523b4a6c's route_fingerprint lowers the FULL old URL; record_owner_ack retains its spelling.
+    route = dict(provider='openrouter', model=model, base_url=base_url, headers=list(headers), options=list(options))
+    key = json.dumps({**route, 'base_url': base_url.strip().rstrip('/').lower()}, sort_keys=True, default=str)
+    return dict(route_fp=hashlib.sha256(key.encode()).hexdigest()[:24], window_tokens=200000,
+                owner='owner', ts='2026-11-25T00:00:00+00:00', note='', route=route)
+
+
+@pytest.mark.parametrize('url', ('https://GW.example/TeamA/v1/', 'https://GW.example:443/TeamA/v1/'))
+def test_window_confirmation_keeps_the_exact_shipped_route(tmp_path, monkeypatch, url):
+    from ouroboros import openrouter_attribution as endpoint
+
+    model = 'openrouter::m'
+    upper, lower = 'https://gw.example/TeamA/v1', 'https://gw.example/teama/v1'
+    headers, options = {'X-Route': 'fixture'}, {'tenant': 'alpha'}
+    ack = _shipped_window_ack(model, url, headers=[['x-route', 'fixture']], options=[['tenant', 'alpha']])
+    assert ce._save(tmp_path, {'owner_acks': {ack['route_fp']: ack}})
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', url)
+    target = dispatch_target(model, {'OPENROUTER_API_KEY': 'fixture'})
+    resolved = target['capability_route']['base_url']
+    assert resolved == upper + '/'
+
+    def window(base_url, hdr=headers, opt=options):
+        return ce.probe(tmp_path, provider='openrouter', model=model, base_url=base_url,
+                        headers=hdr, options=opt, allow_fetch=False)
+
+    assert (window(resolved).window_tokens, window(resolved).source) == (200000, ce.SOURCE_OWNER_ACK)
+    for unrelated in (lower, resolved + '/', 'https://gw.example:444/TeamA/v1'):
+        assert window(unrelated).source != ce.SOURCE_OWNER_ACK
+    assert window(resolved, {}, options).source != ce.SOURCE_OWNER_ACK
+    assert window(resolved, headers, {}).source != ce.SOURCE_OWNER_ACK
+    ce.record_owner_ack(tmp_path, provider='openrouter', model=model, base_url=lower, window_tokens=90000,
+                        headers=headers, options=options)
+    assert window(lower).window_tokens == 90000
+    assert window(resolved).window_tokens == 200000
+    assert ce._read(tmp_path)['owner_acks'][ack['route_fp']] == ack
+    # Another provider's confirmation keeps its shipped case-folded reading.
+    ce.record_owner_ack(tmp_path, provider='openai-compatible', model='m', base_url=upper, window_tokens=70000)
+    assert ce.probe(tmp_path, provider='openai-compatible', model='m', base_url=lower,
+                    allow_fetch=False).window_tokens == 70000
+
+
+def test_explicit_public_window_ack_reaches_the_reader_and_gateway_keeps_path_case(tmp_path, monkeypatch):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros import openrouter_attribution as endpoint
+    from ouroboros.gateway import settings as gateway
+
+    model = 'vendor/fixture'
+    app = Starlette(routes=[Route('/api/owner/capability-ack', gateway.api_acknowledge_capability, methods=['POST'])])
+    app.state.drive_root = tmp_path
+    monkeypatch.setattr(gateway, '_owner_audit', lambda *_: None)
+    monkeypatch.setattr(llm_routing, 'runtime_setting', lambda key, default='': default)
+    with TestClient(app) as api:
+        def ack(**body):
+            return api.post('/api/owner/capability-ack', json={'provider': 'openrouter', 'model': model, **body})
+
+        explicit = ack(window_tokens=60000, base_url=endpoint.PUBLIC_OPENROUTER_BASE_URL + '/').json()['ack']
+        omitted_fp = ce.route_fingerprint(provider='openrouter', model=model, base_url='')
+        assert explicit['route_fp'] == omitted_fp
+        assert ce.probe(tmp_path, provider='openrouter', model=model, base_url='',
+                        allow_fetch=False).window_tokens == 60000
+        gateway_url = 'https://gw.example/TeamA/v1'
+        written = ack(window_tokens=30000, base_url=gateway_url).json()['ack']
+        assert written['route']['base_url'] == gateway_url + '/'
+        assert written['route_fp'] == ce.route_fingerprint(provider='openrouter', model=model, base_url=gateway_url)
+        assert ce.probe(tmp_path, provider='openrouter', model=model, base_url='https://gw.example/teama/v1',
+                        allow_fetch=False).source != ce.SOURCE_OWNER_ACK
+
+
+def test_window_clear_keeps_a_legacy_record_for_a_different_namespace(tmp_path, monkeypatch):
+    import typing
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros import openrouter_attribution as endpoint
+    from ouroboros.gateway import model_route_contracts as contracts
+    from ouroboros.gateway import settings as gateway
+
+    provider, model = 'openrouter', 'vendor/fixture'
+    upper, lower = 'https://gw.example:443/TeamA/v1/', 'https://gw.example/teama/v1'
+    fp = ce.route_fingerprint(provider=provider, model=model, base_url=lower)
+    old = _shipped_window_ack(model, upper)
+    collision = _shipped_window_ack(model, 'https://gw.example/TeamA/v1')
+    assert collision['route_fp'] == fp
+    assert ce._save(tmp_path, {'owner_acks': {old['route_fp']: old, fp: collision}})
+    before = ce._store_path(tmp_path).read_bytes()
+    app = Starlette(routes=[Route('/api/owner/capability-ack', gateway.api_acknowledge_capability, methods=['POST'])])
+    app.state.drive_root = tmp_path
+    monkeypatch.setattr(gateway, '_owner_audit', lambda *_: None)
+    settings = _split_openrouter(tmp_path, monkeypatch, builtin=upper)
+    with TestClient(app) as api:
+        def post(url, route_fp=fp, window_tokens=0):
+            return api.post('/api/owner/capability-ack', json=dict(provider=provider, model=model,
+                            window_tokens=window_tokens, base_url=url, route_fp=route_fp))
+
+        projection = _preview(tmp_path, model, settings)
+        assert projection['window_ack'] is True
+        assert projection['window_route']['base_url'] == 'https://gw.example/TeamA/v1/'
+        different_clear = post(lower + '/').json()
+        assert set(different_clear) == set(typing.get_type_hints(contracts.ContextWindowAckResponse))
+        assert set(different_clear['ack']) == set(typing.get_type_hints(contracts.ContextWindowClear))
+        assert different_clear['ack']['removed'] is False
+        assert post('https://gw.example/teama/v1//').status_code == 400
+        assert post('https://openrouter.ai/api/v1?q=synthetic').status_code == 400
+        assert ce._store_path(tmp_path).read_bytes() == before
+        assert post(lower, window_tokens=90000).status_code == 200
+        assert post(lower).json()['ack']['removed'] is True
+        assert ce._load(tmp_path)['owner_acks'] == {old['route_fp']: old, fp: collision}
+        current_bytes = ce._store_path(tmp_path).read_bytes()
+        monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', lower)
+        moved = post('', projection['window_route']['route_fp'])
+        assert moved.status_code == 400 and 'refresh' in moved.json()['error']
+        assert ce._store_path(tmp_path).read_bytes() == current_bytes
+        assert post(upper, projection['window_route']['route_fp']).json()['ack']['removed'] is True
+        assert ce.list_owner_acks(tmp_path) == []
+
+
+def test_disabled_openrouter_preview_names_the_real_refusal(tmp_path, monkeypatch):
+    settings = _split_openrouter(tmp_path, monkeypatch, builtin='https://openrouter.ai/api/v1')
+    settings['OUROBOROS_CONNECTIONS'][0]['enabled'] = False
+    with pytest.raises(ValueError, match='connection is disabled; refresh'):
+        _preview(tmp_path, 'openrouter@lab::vendor/fixture', settings)
+
+
+def test_output_ack_pin_rechecks_current_connection_before_mutating(tmp_path, monkeypatch):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros.gateway import settings as gateway
+    from ouroboros import openrouter_attribution as endpoint
+
+    model = 'openrouter::vendor/fixture'
+    a, b = 'https://gw.example/TeamA/v1', 'https://gw.example/teama/v1'
+    _split_openrouter(tmp_path, monkeypatch, builtin=a)
+    old = response_limits.record_response_ack(tmp_path, provider='openrouter', model=model, max_output_tokens=3000)
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', b)
+    new = response_limits.record_response_ack(tmp_path, provider='openrouter', model=model, max_output_tokens=7000)
+    before = ce._store_path(tmp_path).read_bytes()
+    app = Starlette(routes=[Route('/api/owner/capability-ack', gateway.api_acknowledge_capability, methods=['POST'])])
+    app.state.drive_root = tmp_path
+    monkeypatch.setattr(gateway, '_owner_audit', lambda *_: None)
+    with TestClient(app) as api:
+        def submit(route_fp, **extra):
+            return api.post('/api/owner/capability-ack', json=dict(provider='openrouter', model=model,
+                            route_fp=route_fp, max_output_tokens=0, **extra))
+
+        assert submit(old['route_fp']).status_code == 400
+        assert submit(new['route_fp'], base_url='https://gw.example/teama/v1?fixture=secret').status_code == 400
+        assert ce._store_path(tmp_path).read_bytes() == before
+        assert submit(new['route_fp']).json()['ack']['max_output_tokens'] == 0
+        assert ce._read(tmp_path)['response_acks'][old['route_fp']] == old
+
+
+@pytest.mark.parametrize('builtin', ['public', 'gateway'])
+def test_reviewer_id_warning_judges_only_routes_the_public_catalog_speaks_for(monkeypatch, builtin):
+    from ouroboros import openrouter_attribution as endpoint
+    from ouroboros.gateway import settings as gateway
+
+    monkeypatch.setattr(endpoint, 'OPENROUTER_BASE_URL', endpoint.PUBLIC_OPENROUTER_BASE_URL if builtin == 'public'
+                        else 'https://gateway.invalid/v1')
+    reads = []
+    monkeypatch.setattr(LLMClient, 'openrouter_context_length', lambda native, allow_fetch=True: reads.append(native) or 0)
+    monkeypatch.setattr(LLMClient, '_CAPABILITIES_FETCH_OK', True, raising=False)
+    monkeypatch.setattr(LLMClient, '_CONTEXT_LENGTH_CACHE', {'vendor/listed': 1}, raising=False)
+    ids = ['openrouter::vendor/gateway-only', 'vendor/also-gateway-only', 'openrouter@lab::vendor/typo',
+           'openrouter@lab::vendor/listed']
+    unknown = gateway._unrecognised_review_models(ids)
+    if builtin == 'public':
+        assert unknown == ids[:3]
+    else:
+        assert unknown == ['openrouter@lab::vendor/typo']
+    assert gateway._unrecognised_review_models(ids[:2]) == ([] if builtin == 'gateway' else ids[:2])
+    if builtin == 'gateway':
+        assert reads == ['vendor/typo'], 'no public catalog read for gateway-only ids'

@@ -30,6 +30,7 @@ HEADING = "## Held knowledge notes"
 QUEUE_FACT = {"note": "Queue observation unavailable; current capacity is unknown."}
 TASK = {"id": "held-note-turn", "chat_id": 1, "type": "task", "text": "Newest owner assignment."}
 RESERVE = 4096
+PARTS = "## Body map (parts and addresses)"  # the Body Map at its parts, as a frame the window lowered shows it
 
 
 @pytest.fixture
@@ -57,6 +58,16 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     monkeypatch.setattr(context_fit, "main_output_reserve_tokens", lambda **_kw: RESERVE)
     return Env(repo_dir=repo, drive_root=data), memory
+
+
+def _heavy_map(world):
+    """A resident Body Map that weighs what the whole Architecture book weighed in Max before 26.11.2026 (the stimulus
+    moved from the book's bytes to the Map's): the runtime chapter's authored opening carries the old book text, so
+    Max's whole Map is heavy while its parts and addresses stay short, and a frame the window lowers from Max shows
+    the parts (``memory_floor.lowered_maps``). Call it before the capture."""
+    (world[0].repo_dir / "docs/architecture/runtime.md").write_bytes(
+        ("# Runtime\n\nRuntime orientation. " + "Book text. " * 20_000
+         + "\n\n## Full mechanism\n\nThe mechanism.\n").encode("utf-8"))
 
 
 def _write(world, topic, head, *, claims=("room:1",), scope="global", revision=None, **metadata):
@@ -741,14 +752,20 @@ def _ordered_world(world):
     return _core(world)
 
 
-def test_window_takes_maps_then_the_index_outline_then_heads_one_at_a_time_and_a_head_without_a_summary_stays(world, monkeypatch):
+def test_window_takes_the_body_map_to_its_parts_then_the_index_outline_then_heads_one_at_a_time_and_a_head_without_a_summary_stays(world, monkeypatch):
+    _heavy_map(world)
     captured = _ordered_world(world)
-    # At 170k, summarizing two heads in the whole-book frame could keep Max. Map the books first.
+    # At 170k Max does not hold beside the work's room. This memory has nothing a window could take below a telling, so
+    # nothing needs the Map's room: its Low carries the Map whole and starts with less work room (BIBLE P1). Where the
+    # window cannot hold the request beside the whole Map (90k) the Map goes to its parts, before any outline.
     roomy, maps, band, outlined, one, two = (
         _plan(world, window, core=captured) for window in (200_000, 170_000, 90_000, 60_000, 44_000, 30_000))
     assert roomy.initial_mode == "max" and "Book text. Book text." in _blocks(roomy)[0]["text"]
     assert all(plan.initial_mode == "low" for plan in (maps, band, outlined, one, two))
-    assert "Book text. Book text." not in _blocks(maps)[0]["text"] and "Full mechanism" in _blocks(maps)[0]["text"]
+    assert "Book text. Book text." in _blocks(maps)[0]["text"] and PARTS not in _blocks(maps)[0]["text"]
+    assert not any(maps.low_projection.memory_facts["floor"]["steps"].values())
+    assert "Book text. Book text." not in _blocks(band)[0]["text"] and PARTS in _blocks(band)[0]["text"]
+    assert maps.low_projection.memory_facts["floor"]["mode_switch"] == {"from": "max", "to": "low"}
     assert _index(roomy) == _index(maps) == "whole" and _cuts(roomy) == _cuts(maps) == []
     # The band. At 90k this start misses its own bound (the window less the reply reserve and the two eighths a root
     # keeps for work) while the physical window still holds the request with the whole index. Neither yields: only
@@ -809,10 +826,12 @@ def test_window_takes_maps_then_the_index_outline_then_heads_one_at_a_time_and_a
 
 
 def test_a_smaller_window_never_shows_more_of_a_head_and_no_head_yields_beside_a_whole_index(world):
-    """Down one descending sweep of windows, from whole books through the map frame to the emergency floor: the set
-    of whole heads never grows, a whole-book frame shortens none, wherever a head has yielded the index stands as
-    its outline, and in the map frames the index never comes back once outlined. (A whole-book frame's own index step
-    is the target's and is not judged here; this frame sends no tool schemas, so Nano prices like the map frame.)"""
+    """Down one descending sweep of windows, from the whole Body Map in Max through the lowered frame (the Map at its
+    parts) to the emergency floor: the set of whole heads never grows, a Max frame shortens none, wherever a head has
+    yielded the index stands as its outline, and in the lowered frames the index never comes back once outlined. (Max's
+    own index step is the target's and is not judged here; this frame sends no tool schemas, so Nano prices like the
+    lowered frame.)"""
+    _heavy_map(world)
     captured = _ordered_world(world)
     whole, forms, outlined = {"a", "b", "c"}, [], False
     for window in range(196_000, 8_000, -4_000):
@@ -974,8 +993,9 @@ def test_admitted_rebind_compares_both_full_prices(world, deciding_cost):
 
 
 @pytest.mark.parametrize("preferred,connections,schemas,kept", [
-    # A Max work lowered to its maps, two small tool schemas: Nano admits no more input and its fixed part is no
-    # smaller, so the mode is not paid for a note four characters shorter (the full prices would choose Nano).
+    # A Max work lowered for the window (the Body Map at its parts), two small tool schemas: Nano admits no more
+    # input and its fixed part is no smaller, so the mode is not paid for a note four characters shorter (the full
+    # prices would choose Nano).
     ("max", ("", ""), 2, "low"),
     # Low carries a connections map Nano does not: Nano's fixed part is smaller (the full prices would keep Low).
     ("low", ("Low connections. " * 4, ""), 0, "nano"),
@@ -989,6 +1009,12 @@ def test_a_running_work_that_holds_no_head_takes_low_or_nano_by_the_two_frames_a
              for name in ("read_fixture", "memory_read")][:schemas]
     memory = synthetic.snapshot(mark_count=1)
     core = replace(_core(world), section_root="", memory_view_json=memory_view.snapshot_json(memory), connections=connections)
+    if preferred == "max":  # Max lowered for the window: the heavy Map at its parts beside its retained full text,
+        _heavy_map(world)   # the one section with a reader here; every other host section keeps its one form
+        core = replace(_core(world), memory_view_json=memory_view.snapshot_json(memory), connections=connections)
+        core = replace(core, **{name: tuple(replace(part, operative_view=None) if getattr(part, "operative_view", None)
+                                            else part for part in getattr(core, name))
+                                for name in ("semi_stable_sections", "dynamic_head_sections", "dynamic_sections")})
     assert not any(isinstance(part, held_notes.HeldNoteSection) for part in core.dynamic_sections)
     initial = _plan(world, 30_000, mode=preferred, core=core)
     assert initial.initial_mode == "low"
@@ -1111,13 +1137,142 @@ def test_only_a_physical_head_step_reasks_the_early_route_question(world, monkey
     assert target_only.low_projection.memory_facts["floor"]["target_missed"]
 
 
+@pytest.mark.parametrize("mismatch", [None, "late_row", "changed_schema", "changed_title", "changed_chapter", "outlined_index"],
+                         ids=["matching_frame", "late_row", "changed_schema", "changed_title_same_price",
+                              "changed_chapter_refit", "outlined_index_refit"])
+def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and_memory(world, monkeypatch, mismatch):
+    """#3649 on an inert capture: a running work's request showed the Body Map at its parts list for its required
+    handbook (the final sender's step, ``memory_floor.step_book_map``) beside two whole held heads. The continuation
+    carries that receipt, so the restored process's own fit replays the frame with the list, and the restore's rebind
+    (``owner_wait.rebind_restored_route``) keeps it: the heads stay whole and memory keeps its forms; nothing of theirs
+    pays for a Map the answer never read. The same holds where the restore itself adds a late row or adopts a changed
+    schema, so the saved frame no longer matches and the held view is refit: the yielded Map stays yielded (#3649).
+    Where the Map's text changed (a chapter title at the same uncut price, or added mechanisms), the short parts list
+    stays short, retains the current full Map behind a fresh reader, never reuses the old reader, and leaves the
+    historical source untouched. The restore prices its tools by M2's own reconciliation
+    (``continuation_tools.reconcile_restored_tools``): where it adopts the current catalog (here a list saved before the
+    MCP gateway existed, ``_gateway_due``), the changed schema and its own notice reach the restored request beside the
+    parts list's reader and both heads."""
+    from ouroboros import owner_wait
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.tools.compact_context import record_context_view
+    from ouroboros.transcript_prefix import OBSERVER_STATE_ATTRS, observe_send
+    from tests._reference_book_fixtures import booked
+
+    _write(world, "a", "A held note. " * 1_500, summary="First summary.")
+    _write(world, "b", "Another held note. " * 1_500, summary="Second summary.")
+    if mismatch == "outlined_index":
+        _write(world, "ordinary", "Ordinary note.", claims=(), summary="Summary only in the whole index. " * 9_000)
+
+    def floor(plan):
+        return (plan.low_projection.memory_facts.get("floor") or {}).get("steps")
+
+    def map_rows(plan):
+        return [row for row in plan.low_projection.memory_facts.get("host_sections_addressed", ())
+                if row["section_id"] in memory_floor.BOOK_MAPS]
+
+    window = 400_000
+    saved = [{"type": "function", "function": {"name": "read_loaded_source", "description": "Read a loaded source.",
+                                                "parameters": {"type": "object"}}}]
+    sent = ToolContext(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root, task_id=TASK["id"])
+    core = booked(replace(_core(world, TASK, sent), development_required=True), world[0].repo_dir.parent,
+                  headings=600, body="Its practice. " * 10)
+    first = _plan(world, 65_000 if mismatch == "outlined_index" else window, mode="low", ctx=sent, core=core,
+                  tool_schemas=saved)
+    accepted = first
+    while mismatch != "outlined_index" and not any(row["section_id"] == "body_map" for row in map_rows(accepted)):
+        accepted = memory_floor.step_book_map(accepted, "low")  # its required handbook's yields, the Body Map included
+    assert _index(accepted) == ("outline" if mismatch == "outlined_index" else "whole")
+    assert not _cuts(accepted) and "Mechanism 599: its facts" not in _blocks(accepted)[0]["text"]
+    sent.context_fit_plan, sent.active_context_mode = accepted, "low"
+    messages = accepted.messages_for("low")
+    observe_send(sent, messages, round_idx=1, tools=saved)
+    record_context_view(sent, messages, saved)
+    state = json.loads(json.dumps(continuation_state(sent, messages, {}, {}, 1, saved, set())))
+    originals = map_rows(accepted)
+    original = next(row for row in originals if row["section_id"] == "body_map")
+    reader = original["reader"]
+    source = read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode()
+    old_block = state["context_observations"]["_last_context_observation"]["messages"][0]["content"][0]["text"]
+    assert reader in old_block and "`docs/development/<name>.md`:\nchange: Change" in old_block  # the parts: folder, name, title
+    assert "Mechanism 599: its facts" in source
+    assert source.startswith("## Body map\n") and PARTS in old_block
+
+    restored = ToolContext(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root, task_id=TASK["id"])
+    captured = replace(core, held_note_resume=held_notes.restored_capture(state))
+    if mismatch == "changed_title":
+        captured = booked(captured, world[0].repo_dir.parent, headings=600, body="Its practice. " * 10,
+                          development_title="Rework")
+    elif mismatch == "changed_chapter":
+        captured = booked(captured, world[0].repo_dir.parent, headings=612, body="Updated chapter practice. " * 12,
+                          development_title="Rework")
+    cold = _plan(world, window, mode="low", ctx=restored, core=captured, tool_schemas=saved)
+    assert (cold.low_projection.memory_facts["held_note_request_tokens"] == state[held_notes.CAPTURE_KEY]["frame"][-1]) is (
+        mismatch != "changed_chapter")
+    assert [row["section_id"] for row in map_rows(cold)] == [row["section_id"] for row in originals]
+    for key in ("_last_context_observation", *OBSERVER_STATE_ATTRS):  # what the continuation's observations restore
+        setattr(restored, key, getattr(sent, key, None))
+    restored.context_fit_plan, restored.active_context_mode = cold, "low"
+    monkeypatch.setattr("ouroboros.loop.get_context_mode", lambda: "low")
+    monkeypatch.setattr(context, "_context_fit_route", lambda *_a, **_kw: _route(window))
+    monkeypatch.setattr(owner_wait, "_continuation_fit_route", lambda *_a, **_kw: ({
+        "model": "fixture", "use_local_model": False, "model_role": "main", "model_route": {},
+        "credential_profile_id": None}, ""))
+    from ouroboros.tool_capabilities import MCP_GATEWAY_TOOL_NAME
+
+    changed = [{"type": "function", "function": {"name": MCP_GATEWAY_TOOL_NAME, "description": "Call an MCP tool.",
+                                                  "parameters": {"type": "object"}}},
+               {"type": "function", "function": {"name": "read_loaded_source", "description": "source " * 120,
+                                                  "parameters": {"type": "object"}}}]
+    current = changed if mismatch == "changed_schema" else saved  # what this process's registry serves now
+    restored._actor_loaded_tool_names, restored.active_model, restored.active_use_local = set(), "fixture", False
+    registry = SimpleNamespace(_ctx=restored, schemas=lambda: current, get_schema_by_name=lambda name: next(
+        (schema for schema in current if schema["function"]["name"] == name), None))
+    resumed = [json.loads(json.dumps(row)) for row in messages]
+    if mismatch in {"late_row", "outlined_index"}:  # a row the restore adds before its first send
+        resumed.append({"role": "user", "content": "A late notice the restore added before its first send. " * 40})
+    restoring = {**state, "messages": resumed}
+    plan, mode = owner_wait.rebind_restored_route(registry, restoring, resumed)
+    priced = [shown.low_projection.memory_facts.get("held_note_request_tokens") for shown in (cold, plan)]
+    assert (priced[0] != priced[1]) is (mismatch in {"late_row", "changed_schema", "outlined_index"})
+    assert mode == "low" and _held(plan) == _held(accepted) and not _cuts(plan) and floor(plan) == floor(accepted)
+    block = resumed[0]["content"][0]["text"]
+    assert "Mechanism 599: its facts" not in block and PARTS in block  # the yielded Map stays yielded
+    assert _index(plan) == "whole"
+    if mismatch in {"changed_title", "changed_chapter"}:
+        assert [row["section_id"] for row in map_rows(plan)] == [row["section_id"] for row in originals]
+        updated = next(row for row in map_rows(plan) if row["section_id"] == "body_map")
+        assert updated["reader"] != reader and updated["source_ref"] != original["source_ref"]
+        assert reader not in block and updated["reader"] in block
+        assert "`docs/development/<name>.md`:\nchange: Rework" in block  # the current parts, still short
+        current_map = read_actor_source_bytes(core.section_root, core.section_task_id, updated["source_ref"]).decode()
+        assert current_map.startswith("## Body map\n") and "- Rework: `docs/development/change.md`" in current_map
+        assert ("Mechanism 611: its facts" in current_map) is (mismatch == "changed_chapter")
+        tool_registry = ToolRegistry(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root)
+        tool_registry._ctx.task_id = TASK["id"]
+        assert "- Rework: `docs/development/change.md`" in tool_registry.execute(
+            "read_file", {"root": "artifact_store", "path": updated["source_ref"]["path"]})
+        assert read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode() == source
+    else:
+        assert map_rows(plan) == originals and reader in block and "`docs/development/<name>.md`:\nchange: Change" in block
+    payload = "\n".join(part["text"] for part in resumed[0]["content"])  # the restored request's whole system row
+    assert "A held note. " * 1_500 in payload and "Another held note. " * 1_500 in payload  # both heads, whole
+    notices = [row["content"] for row in resumed if "The tool set changed since this task's last request" in str(
+        row.get("content"))]
+    assert restoring["tool_schemas"] == current  # the catalog the next send carries
+    assert (notices == [f"[SYSTEM NOTICE]\nThe tool set changed since this task's last request: +added "
+                        f"{MCP_GATEWAY_TOOL_NAME}; \u2212removed none; ~changed read_loaded_source."]) is (mismatch == "changed_schema")
+
+
 def test_required_handbook_joins_after_the_ordinary_map_frame_has_fit(world):
     head = "A held note. " * 5_000
     _write(world, "a", head, summary="First summary.")
     _write(world, "b", head, summary="Second summary.")
-    ordinary = _core(world)
-    ordinary = replace(ordinary, development_md=ordinary.development_md + "Full handbook appendix. " * 1_500)
-    required = replace(ordinary, development_required=True)
+    # The capture composes the handbook only for a task whose own contract requires it.
+    required = _core(world, {**TASK, "task_contract": {"context_requires_development": True}})
+    assert required.development_required and "Handbook. Handbook." in required.development_md
+    required = replace(required, development_md=required.development_md + "Full handbook appendix. " * 1_500)
+    ordinary = replace(required, development_required=False)
     fits = _plan(world, 65_000, mode="low", core=ordinary)
     also_fits = _plan(world, 65_000, mode="low", core=required)
     assert not _cuts(fits) and _held(also_fits) == _held(fits)
@@ -1132,7 +1287,7 @@ def test_required_handbook_joins_after_the_ordinary_map_frame_has_fit(world):
 
 
 def test_a_start_shaped_like_the_owners_keeps_all_six_heads_whole_while_memory_goes_below_a_telling(world, monkeypatch):
-    """The owner's Nova rooms of 18-19 Nov: his Max with the books at chapter maps, my shortest telling tens of
+    """The owner's Nova rooms of 18-19 Nov: his Max lowered (the Body Map at its parts), my shortest telling tens of
     thousands of tokens past the start bound, memory's shorter forms inside it. Memory walks down its ladder and all
     six heads stand whole beside the whole index. A head yields only where the window cannot hold the request with
     memory at its shortest forms either, after the index outline, in address order. The fact the mind gets about what
@@ -1144,14 +1299,15 @@ def test_a_start_shaped_like_the_owners_keeps_all_six_heads_whole_while_memory_g
         _write(world, topic, words * 400, summary=f"Authored summary of {topic}.",
                **({"type": "person"} if topic in ("sasha", "nina") else {}))
     _write(world, "library", "An unclaimed note.", claims=(), summary="A long index summary. " * 4_000)
+    _heavy_map(world)
     memory = synthetic.snapshot(role="integrator", story=synthetic.pages(3, 80_000))
     memory = replace(memory, spec=replace(memory.spec, work_room_levels=2))  # a root's start keeps two eighths for work
     captured = replace(_core(world), memory_view_json=memory_view.snapshot_json(memory))
     telling = memory_floor.tokens_of(memory_view.story_chars(memory, memory_floor.telling_level(memory)))
 
-    def facts(plan):  # the owner's Max, rendered at chapter maps
+    def facts(plan):  # the owner's Max in Low, temporarily, for the window: the Map at its parts
         assert plan.preferred_mode == "max" and plan.initial_mode == "low"
-        assert "Book text. Book text." not in _blocks(plan)[0]["text"]
+        assert "Book text. Book text." not in _blocks(plan)[0]["text"] and PARTS in _blocks(plan)[0]["text"]
         return plan.low_projection.memory_facts
 
     def whole(plan):
@@ -1184,8 +1340,8 @@ def test_a_start_shaped_like_the_owners_keeps_all_six_heads_whole_while_memory_g
     assert context_view_facts.memory_facts(plain, "low").endswith(
         f"; shown only by address: {memory_floor.addressed_text(facts(plain)['floor']['steps'])}; marks in view 0")
 
-    # A work already running in whole books: where my telling no longer fits beside them the books go to their maps,
-    # and that drop shortens nothing; memory then folds and the index outlines before the window takes a head.
+    # A work already running in Max with the whole Map: where my telling no longer fits beside it the Map goes to its
+    # parts, and that drop shortens nothing; memory then folds and the index outlines before the window takes a head.
     running = _plan(world, 400_000, core=captured)
     assert running.initial_mode == "max"
     messages = [*running.messages_for("max"), {"role": "user", "content": "Owner's words during work."}]
@@ -1575,6 +1731,45 @@ def test_a_saved_form_replays_only_at_the_same_density_and_request_cost(world, m
     assert not _cuts(recalibrated) and _held(recalibrated) == _held(recomputed)
 
 
+@pytest.mark.parametrize("preferred,window", [("low", 48_000), ("max", 200_000)], ids=["summary", "lower_mode"])
+def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_return_keeps_its_frame(
+        world, monkeypatch, preferred, window):
+    """#3649: ``memory_read``'s pairwise start (``memory_floor.counterfactual_starts``) of a cold return fits a fresh
+    start of the same material. The return replays what its saved frame sent: the head's summary, and Low in the
+    owner's Max. A fresh start at that window holds the head whole and keeps the owner's mode, and so does the arm
+    whose request prices like that frame (saved before any reply); an arm with a changed story is fresh either way.
+    The preview writes nothing and leaves the return's capture as it was."""
+    head = "The held head before the frame changed. " * 1_200
+    _write(world, "saved", head, summary="An authored summary.")
+    ctx = ToolContext(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root, task_id=TASK["id"])
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: 1.6)
+    whole = _plan(world, 60_000, mode="low", ctx=ctx)
+    tight = _plan(world, whole.projected_tokens_with_tools("low", []) // 2 + RESERVE, mode=preferred, ctx=ctx)
+    carried = _rebind(monkeypatch, ctx, tight, tight.messages_for("low"), window)  # a new route before any reply
+    assert carried.initial_mode == "low" and _cuts(carried) == [("saved", "summary")]
+    capture = json.loads(json.dumps(held_notes.continuation_capture(carried, "low")))[held_notes.CAPTURE_KEY]
+    returned = _plan(world, window, mode=preferred, core=replace(tight.core, held_note_resume=capture))
+    cold = context_fit.restored_start(returned, list(tight.start))
+    assert cold.initial_mode == "low" and _cuts(cold) == _cuts(carried) and _held(cold) == _held(carried)
+
+    now = memory_view.snapshot_from_json(tight.core.memory_view_json)
+    arms = {"now": now, "with this selection": replace(now, story=synthetic.pages(2, 3_000))}
+    assert memory_view.story_chars(arms["with this selection"]) > memory_view.story_chars(now)  # another price
+    files = sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file())
+    pairwise = memory_floor.counterfactual_starts(cold, arms)
+    assert sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file()) == files
+    assert cold.core.held_note_resume == capture
+    for name in ("with this selection", "now"):
+        fresh = _plan(world, window, mode=preferred,
+                      core=replace(tight.core, memory_view_json=memory_view.snapshot_json(arms[name])))
+        facts = fresh.projection(fresh.initial_mode).memory_facts
+        assert pairwise["arms"][name] == {
+            "mode": fresh.initial_mode, "max_room": facts.get("max_room"),
+            "steps": dict((facts.get("floor") or {}).get("steps") or {}),
+            "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())]}, name
+    assert pairwise["arms"]["now"]["mode"] == preferred and not pairwise["arms"]["now"]["host"]
+
+
 def test_cold_replay_prices_the_restored_tail_and_resident_schemas(world, monkeypatch):
     from ouroboros.owner_wait import rebind_restored_route
 
@@ -1644,6 +1839,36 @@ def test_cold_replay_prices_the_restored_tail_and_resident_schemas(world, monkey
             assert not _cuts(plan) and _held(plan) == _held(fitted) and head in _held(plan)
         else:
             assert _cuts(plan) == _cuts(grown) and _held(plan) == _held(grown)
+
+
+@pytest.mark.parametrize('mode', ['low', 'nano'])
+def test_required_book_does_not_change_the_ordinary_held_frame_on_capture_and_restore(world, monkeypatch, mode):
+    head = 'An established observation in the working room. ' * 500
+    _write(world, 'resumed', head, summary='Authored durable observation.')
+    ctx = ToolContext(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root, task_id=TASK['id'])
+    core = _core(world, ctx=ctx)
+    core = replace(core, development_md='# Development\n\n## Review\n\n' + 'Required handbook. ' * 400)
+    schemas = [{'type': 'function', 'function': {'name': 'read_loaded_source', 'description': 'Read the source.'}}]
+    ordinary = _plan(world, 70_000, mode=mode, core=core, tool_schemas=schemas)
+    required = _plan(world, 70_000, mode=mode, core=replace(core, development_required=True), tool_schemas=schemas)
+    later = {'role': 'user', 'content': 'Keep this owner follow-up exactly.'}
+    fitting = []
+    for opening in (ordinary, required):
+        messages = [*opening.messages_for(mode), later]
+        fitted = _rebind(monkeypatch, ctx, opening, messages, 70_000, tool_schemas=schemas)
+        assert fitted.initial_mode == mode and head in _held(fitted)
+        state = json.loads(json.dumps(continuation_state(ctx, messages, {}, {}, 2, schemas, set())))
+        capture = held_notes.restored_capture(state)
+        receipt = fitted.projection(mode).memory_facts['held_note_request_tokens']
+        assert capture['frame'][-1] == receipt
+        replay = _plan(world, 70_000, mode=mode, core=replace(opening.core, held_note_resume=capture), tool_schemas=[])
+        assert replay.initial_mode == mode and _held(replay) == _held(fitted)
+        assert replay.messages_for(mode)[1:] == messages[1:]
+        assert replay.projection(mode).memory_facts['held_note_request_tokens'] == receipt
+        if opening.core.development_required:
+            assert any(block['text'].startswith('## DEVELOPMENT.md\n') for block in _blocks(replay))
+        fitting.append(receipt)
+    assert fitting[0] == fitting[1]
 
 
 @pytest.mark.parametrize("outlined", [False, True], ids=["whole-index", "outlined-index"])

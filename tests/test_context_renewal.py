@@ -37,6 +37,15 @@ def test_the_seed_keeps_people_notes_and_recent_reasoning_and_addresses_the_rest
     facts = [row for row in seed if row.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME]
     assert facts == [LEGACY_FACTS]  # bound host state is sent afresh next round
     assert left["tool_rows"] >= 4 and left["host_rows"] >= 1
+    # A lane's history bytes beside a call may hold its reasoning: the seed keeps the reply's visible view, even "".
+    from ouroboros.llm_messages import DISPLAY_KEY
+    lane = [row for n, (raw, visible) in enumerate((("<think>PLAN-X</think>\nSaving the note.", "Saving the note."),
+                                                    ("<think>PLAN-Y</think>", "")))
+            for row in ({"role": "assistant", "content": raw, DISPLAY_KEY: {"text": visible, "reasoning": "PLAN"},
+                         "tool_calls": [{"id": f"lane-{n}", "function": {"name": "note_fixture", "arguments": "{}"}}]},
+                        {"role": "tool", "tool_call_id": f"lane-{n}", "content": "saved"})]
+    renewed, _left = renewal_seed(messages + lane)
+    assert renewed[-1] == {"role": "assistant", "content": "Saving the note."} and "PLAN-" not in json.dumps(renewed)
 
 
 def test_renewal_publishes_the_seed_with_an_exact_source_and_continues_the_same_task(tmp_path):
@@ -69,6 +78,34 @@ def test_renewal_publishes_the_seed_with_an_exact_source_and_continues_the_same_
     assert events and events[0]["checkpoint_kind"] == "context_view_renewed" and events[0]["owner_visible"]
     assert "context-size recovery" in messages[-1]["content"]
     assert "provider refused" not in messages[-1]["content"]
+
+
+def test_renewal_projects_fragment_only_cut_prose_and_keeps_the_exact_source(tmp_path):
+    from ouroboros.context_renewal import renewal_view
+    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.loop_output_exhaustion import unfinished_reply
+
+    messages = [{"role": "user", "content": "Write a note."}]
+    unrelated = {"role": "assistant", "content": [{"text": "Ordinary block reply."}]}
+    messages.append(unrelated)
+    ctx = SimpleNamespace(messages=messages, accumulated_usage={}, tools=SimpleNamespace(_ctx=SimpleNamespace(
+        _round_response_facts={"finish_reason_present": True, "finish_reason": "length"})))
+    blocks = [{"text": "PRIVATE-THOUGHT " * 1000, "thought": True}, {"text": "Keeping the note."}]
+    reply = {"role": "assistant", "content": blocks, "reasoning": "PRIVATE-ROUTE-FIELD",
+             "tool_calls": [{"id": "fixture-fragment", "function": None}]}
+    assert unfinished_reply(ctx, reply) is None
+    cut_row = messages[2]
+    assert cut_row["content"] == blocks and cut_row[DISPLAY_KEY]["text"] == "Keeping the note."
+    assert cut_row["reasoning"] == "PRIVATE-ROUTE-FIELD" and "tool_calls" not in cut_row
+
+    seed, receipt = renewal_view(messages, observation={}, drive_root=tmp_path, task_id="renewal",
+                                 measure=lambda rows: len(json.dumps(rows)))
+    assert seed[1] is unrelated
+    assert seed[2] == {"role": "assistant", "content": "Keeping the note."}
+    assert "PRIVATE-" not in json.dumps(seed)
+    assert receipt["projected_replies"] == 1 and receipt["tool_rows"] == 0
+    assert json.loads(read_actor_source_bytes(tmp_path, "renewal", receipt["source"])) == messages
+    assert messages[2] is cut_row and cut_row["content"] == blocks
 
 
 def test_the_passes_address_records_since_the_newest_note_stay_in_the_seed(tmp_path):
@@ -106,6 +143,86 @@ def test_renewal_is_not_attempted_when_it_cannot_help_or_the_failure_is_not_size
                  {"role": "user", HOST_CONTEXT_KIND_KEY: OWNER_WORDS_KIND, "content": "A"}]
     before = list(only_host)
     assert renew_after_refusal(ctx(only_host), tools) is False and only_host == before  # nothing substantive leaves
+
+
+def _review_row(n):
+    """A current review-decisions row of its own copy, as the review producer writes it."""
+    from ouroboros.review_history_view import _index_message
+
+    return _index_message({"open": "e" * 12000}, "commit", f"/copy-{n}")
+
+
+def _refused(tmp_path, messages):
+    """The size terminal's usage after a refusal no renewal could help: what ``_cannot_help`` captured."""
+    usage = {"_last_llm_error_kind": "context_overflow", "_context_refusal_round": 3}
+    limit = SimpleNamespace(messages=messages, accumulated_usage=usage, drive_root=tmp_path, drive_logs=tmp_path / "logs",
+                            task_id="renewal", round_idx=3, event_queue=None, tool_schemas=[])
+    assert renew_after_refusal(limit, SimpleNamespace(_ctx=SimpleNamespace())) is False
+    return usage
+
+
+def test_the_size_terminal_names_the_kinds_and_the_largest_unit_once(tmp_path):
+    """When renewal cannot help, the terminal names what fills the view by kind and its largest single unit by id,
+    as the facts row does (Astra rev1 C1, 27.11: the kinds alone dropped the unit base had named). Review decisions
+    never leave the window, so nothing here can leave; raw estimates, each part said once: after the kinds while its
+    kind holds other parts, beside its kind when it is the only one, and a uniquely named block not repeated."""
+    from ouroboros import loop_transport
+
+    def terminal(messages):
+        return loop_transport.provider_terminal_fallback_text(_refused(tmp_path, messages), round_idx=3, is_context_overflow=True,
+                                                              is_transport_wait=False, waited_sec=0.0, is_deadline_exhausted=False)
+
+    head = [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}, *(_review_row(n) for n in range(4))]
+    long_reply, short = {"role": "assistant", "content": "My long analysis. " * 1500}, {"role": "assistant", "content": "Short."}
+    unit = next(u for u in cc.context_units([*head, long_reply], scope="dialogue") if u.start == len(head))
+    text = terminal([*head, long_reply, short, _owner(OWNER_LATER)])
+    assert "largest parts: review decisions ×4 ~" in text and ", my replies ×2 ~" in text
+    assert f"; largest single {unit.unit_id} ~{unit.context_size_tokens:,} by raw estimate of the current view)" in text
+    text = terminal([*head, long_reply, _owner(OWNER_LATER)])
+    assert f", my replies ({unit.unit_id}) ~{unit.context_size_tokens:,}" in text and "largest single" not in text
+    core = [{"role": "system", "content": "Complete required core. " * 6000}, *head[1:], _owner(OWNER_LATER)]
+    text = terminal(core)
+    assert "(largest parts: core and body map ~" in text and "largest single" not in text and text.count("core and body map") == 1
+
+
+# The size terminal's frame as f4cd41056 wrote it: a same-task working checkpoint carries it across an Update or a rollback.
+# Its first-block label is the one that revision wrote ("core and books"); a row saved by this body says
+# "core and body map" (``NEW_REFUSAL_FRAME``). Both are plain [label, tokens] pairs and both read.
+BASE_REFUSAL_FRAME = [["unit:2:2:47f4248f4c33a6e7", 890], ["core and books", 16], ["assignment", 16]]
+NEW_REFUSAL_FRAME = [["unit:2:2:47f4248f4c33a6e7", 890], ["core and body map", 16], ["assignment", 16]]
+
+
+def _base_refusal_frame_facts(usage, round_idx):
+    """f4cd41056's ``context_view_facts.refusal_frame_facts``, frozen: the reader a rollback brings back."""
+    from ouroboros.context_anchor import REFUSED_INPUTS_KEY
+    from ouroboros.context_view_facts import size_refusal
+
+    slot = size_refusal(usage, round_idx)
+    refused = int((usage.get(REFUSED_INPUTS_KEY) or {}).get(slot.get("key") or "") or 0) if slot else 0
+    parts = ", ".join(f"{label} ~{int(tokens):,}" for label, tokens in usage.get("_context_refusal_frame") or [])
+    return "; ".join(fact for fact in (f"smallest refused request ~{refused:,} tokens" if refused else "",
+                                       f"largest parts: {parts} by raw estimate of the current view" if parts else "") if fact)
+
+
+def test_the_size_terminal_frame_reads_across_an_update_and_a_rollback(tmp_path):
+    """The refusal frame rides a same-task working checkpoint (Astra rev3 C4, 27.11), so it stays the [label, tokens]
+    pairs both versions read: the base's frame reads here, and a frame written here, restored as a checkpoint restores
+    it, reads through the base's own reader with its largest single unit as one more labelled pair."""
+    from ouroboros.context_view_facts import refusal_frame_facts
+
+    for frame, label in ((BASE_REFUSAL_FRAME, "core and books"), (NEW_REFUSAL_FRAME, "core and body map")):
+        assert refusal_frame_facts({"_context_refusal_frame": frame}, 3) == (  # an old row keeps its own word
+            f"largest parts: unit:2:2:47f4248f4c33a6e7 ~890, {label} ~16, assignment ~16 by raw estimate of the current view")
+        assert _base_refusal_frame_facts({"_context_refusal_frame": frame}, 3).count(f"{label} ~16") == 1  # and a rollback reads both
+    head = [{"role": "system", "content": "S"}, {"role": "user", "content": "go"}, *(_review_row(n) for n in range(4))]
+    long_reply = {"role": "assistant", "content": "My long analysis. " * 1500}
+    unit = next(u for u in cc.context_units([*head, long_reply], scope="dialogue") if u.start == len(head))
+    restored = json.loads(json.dumps(_refused(tmp_path, [*head, long_reply, {"role": "assistant", "content": "Short."}])))
+    assert all(type(pair) is list and len(pair) == 2 for pair in restored["_context_refusal_frame"])
+    single = f"largest single {unit.unit_id} ~{unit.context_size_tokens:,} by raw estimate of the current view"
+    base = _base_refusal_frame_facts(restored, 3)
+    assert base.startswith("largest parts: review decisions ×4 ~") and base.endswith(f", {single}")
+    assert refusal_frame_facts(restored, 3).endswith(f"; {single}")
 
 
 def test_a_source_the_mind_restored_stays_whole_across_renewal(tmp_path):
@@ -154,14 +271,15 @@ def test_renewal_and_presend_measure_the_same_provider_effort_shape(tmp_path, mo
     from ouroboros.context_renewal import renewal_view
     from ouroboros.context_window import WindowLimit, WindowRecord
     from ouroboros.loop_model_call import _measure_round_main_fit
-    from ouroboros.loop_messages import _context_components
+    from ouroboros.context_view_facts import largest_parts, largest_parts_text, refusal_frame_facts
+    from ouroboros.loop_round_limits import _RoundLimitContext
 
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     schemas = [{"type": "function", "function": {"name": f"tool_{i}", "description": "Read a fixture path.",
         "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}
         for i in range(60)]
-    core = cf.ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"', False)
+    core = cf.ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"')
     plan = cf.build_context_fit_plan(None, core, {"id": "renewal"}, preferred_mode="max",
         tool_schemas=schemas, reasoning_effort=effort, route_resolver=lambda *_a, **_kw: (
             {"provider": provider, "model": provider + "::fixture"},
@@ -192,17 +310,18 @@ def test_renewal_and_presend_measure_the_same_provider_effort_shape(tmp_path, mo
     assert renew_after_refusal(ctx, tools)
     after = _measure_round_main_fit(ctx, automatic_pass_used=True).measurement
     cut = any(row.get(HOST_CONTEXT_KIND_KEY) == "context_physical_cut" for row in messages)
-    schema_fact = dict(_context_components(ctx, measured=True))["tool schemas"]
+    parts = largest_parts_text(largest_parts(ctx, measured=True))
     schema_shape = cf.tool_schema_tokens(schemas, provider=provider, reasoning_effort=effort)
     print("RENEWAL_PRESEND_SHAPE", {"provider": provider, "effort": effort,
         "canonical_seed": canonical(seed), "usable": usable, "actual_after": after.estimated_input_tokens,
         "deficit_after": after.capacity_deficit_tokens, "cut": cut,
-        "schema_fact": schema_fact, "schema_shape": schema_shape})
+        "parts": parts, "schema_shape": schema_shape})
     assert after.capacity_total_tokens == before.capacity_total_tokens
     assert after.response_reserve_tokens == before.response_reserve_tokens
     assert after.measurement_density == before.measurement_density == 1.0
     assert after.capacity_deficit_tokens == 0
-    assert schema_fact == schema_shape  # the diagnostic names only the catalog segment, in the same shape
+    import re  # the diagnostic names only the catalog segment, in the same shape
+    assert re.search(rf"tool schemas ~{schema_shape:,}(?!,?\d)", parts), parts
     assert cut is (provider == "openai" and effort == "high")
     assert [r["content"] for r in messages[:2]] == [r["content"] for r in original[:2]]
     assert original[-1]["content"] in [r.get("content") for r in messages]
@@ -210,3 +329,52 @@ def test_renewal_and_presend_measure_the_same_provider_effort_shape(tmp_path, mo
         assert [(r["role"], r.get("content")) for r in messages] == [
             (r["role"], r.get("content")) for r in seed]  # publication also seals the last row
     assert json.loads(read_actor_source_bytes(tmp_path, "renewal", events[0]["source"])) == original
+    # The size terminal prices the same catalog in the same shape (Astra rev3 C6, 27.11): through the real wrapper, with
+    # the plan the renewal measured with and the round's effort, a reply sized between the two shapes ranks after the
+    # schemas exactly where this route's effort lengthens them.
+    reply = {"role": "assistant", "content": "Earlier evidence. " * 1000}
+    reply_tokens = cf.estimate_context_prompt_tokens([reply])
+    assert cf.tool_schema_tokens(schemas) < reply_tokens < cf.tool_schema_tokens(schemas, provider="openai", reasoning_effort="high")
+    limit = _RoundLimitContext([*original[:2], reply], None, plan.model, effort, 0, tmp_path / "logs", "renewal", 12, None,
+                               {"_context_refusal_round": 12}, "task", False, None, drive_root=tmp_path, tool_schemas=schemas)
+    assert renew_after_refusal(limit, SimpleNamespace(_ctx=SimpleNamespace(context_fit_plan=plan))) is False
+    frame = refusal_frame_facts(limit.accumulated_usage, 12)
+    assert re.search(rf"tool schemas ~{schema_shape:,}(?!,?\d)", frame), frame
+    assert frame.startswith("largest parts: tool schemas") is (schema_shape > reply_tokens), frame
+
+
+def test_content_blocks_beside_a_call_show_their_words_and_public_parts_never_their_route_reasoning():
+    """An assistant's content blocks beside a call show, in a restored source view and in a renewed view, what a reader
+    outside the reply's route may read: its words and public blocks, without the reasoning blocks and signatures a
+    route switch drops or its thought parts. Neighbouring visual and user data stay as they are, and the raw rows, the
+    same route's send copy included, keep every byte for exact replay and restore (#4028)."""
+    from ouroboros.llm_messages import project_wire_messages
+
+    private = ("THINK-PRIVATE", "SIGNATURE-PRIVATE", "REDACTED-PRIVATE", "REASONING-BLOCK-PRIVATE",
+               "THOUGHT-PART-PRIVATE")
+    call = {"id": "blocks-1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"a.py"}'}}
+    blocks = [{"type": "thinking", "thinking": "THINK-PRIVATE", "signature": "SIGNATURE-PRIVATE"},
+              {"type": "redacted_thinking", "data": "REDACTED-PRIVATE"},
+              {"type": "reasoning", "text": "REASONING-BLOCK-PRIVATE"},
+              {"type": "text", "text": "Reading a.py next.", "signature": "SIGNATURE-PRIVATE"},
+              {"thought": True, "text": "THOUGHT-PART-PRIVATE"},  # a thought part is display reasoning, never words
+              {"text": " Then the tests."}]  # an untyped part is visible text, never dropped as reasoning
+    rows = [{"role": "assistant", "content": blocks, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "blocks-1", "content": [
+                {"type": "text", "text": "file body"},
+                {"type": "image_url", "image_url": {"url": "https://fixture.invalid/screen.png"}, "_caption": "SCREEN"}]}]
+    pasted = {"role": "user", "content": [{"type": "text", "text": 'Pasted: {"signature": "USER-DATA"}'},
+                                          {"type": "reasoning", "text": "USER-REASONING-DATA"},
+                                          {"thought": True, "text": "USER-THOUGHT-DATA"}]}
+    original = json.loads(json.dumps(rows))
+    [unit] = cc.context_units(rows, scope="tool")
+    assert unit.raw_sha256 == cc._sha256(cc._canonical_bytes(original))  # the exact source a restore reads
+    assert not [secret for secret in private if secret in unit.source_text]
+    assert all(shown in unit.source_text for shown in ("Reading a.py next.", " Then the tests.", "read_file",
+                                                        "file body", '"text":"SCREEN","type":"image_descriptor"'))
+    assert project_wire_messages(rows)[0]["content"] == blocks and rows == original  # its own route replays them
+    assert cc._visible_row(pasted) == pasted  # another row's data is data, whatever its names
+    seed, left = renewal_seed([{"role": "system", "content": "core"}, {"role": "user", "content": "task"},
+                               *rows, pasted])
+    assert {"role": "assistant", "content": "Reading a.py next. Then the tests."} in seed and pasted in seed
+    assert left["tool_rows"] == 2 and not [secret for secret in private if secret in json.dumps(seed)]

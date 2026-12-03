@@ -12,7 +12,7 @@ import socket
 from typing import Any, Dict, Mapping
 from urllib.parse import urlsplit
 
-from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
+from ouroboros.openrouter_attribution import is_public_openrouter_api
 
 log = logging.getLogger(__name__)
 
@@ -55,12 +55,17 @@ def physical_attempt_tracker() -> Any:
     return _ATTEMPT_TRACKER.get()
 
 
-def report_attempt_end(capture: Any, error: Any) -> None:
-    """Hand the bound tracker one attempt's end, as ``_record_attempt_capture`` records it; the capture taken before
-    dispatch (``reserved``, no error) is not an end."""
+def report_attempt_end(capture: Any, error: Any, response_payload: Any = None) -> None:
+    """Report one attempt's end; a reserved capture without error is not an end.
+
+    Its optional observer sees the already retained wire dict, before another send can replace this capture.
+    Neither the existing tracker's claim nor the attempt's settlement depends on that observation.
+    """
     tracker = _ATTEMPT_TRACKER.get()
     if tracker is not None and (error is not None or capture.state != "reserved"):
         tracker.attempt_ended(capture, error)
+        if isinstance(response_payload, dict) and (observe := getattr(tracker, "returned_body_refusal", None)) is not None:
+            observe(capture, response_payload)
 
 
 class ProviderNotDispatched(RuntimeError):
@@ -77,7 +82,8 @@ class ProcessingNotStarted(RuntimeError):
     def __init__(self, error: BaseException, *, reason: str):
         super().__init__(str(error))
         self.processing_reason = reason
-        for name in ("body", "code", "type", "status_code", "response", "stream_usage", "response_body_error"):
+        for name in ("body", "code", "type", "status_code", "response", "stream_usage", "response_body_error",
+                     "_chat_usage_receipt"):
             if hasattr(error, name):
                 setattr(self, name, getattr(error, name))
 
@@ -414,6 +420,7 @@ def attempt_custody_event_fields(error: BaseException) -> dict:
     if capture is not None:
         fields["physical_attempt_id"] = str(getattr(capture, "attempt_id", "") or "")
         fields["attempt_custody_state"] = str(getattr(capture, "state", "") or "")
+        fields["attempt_end_known"] = attempt_end_known(capture, error)
         if stream_incomplete_on_chain(error):
             fields["stream_incomplete"] = True
     provider_error_type = _provider_error_type(error, capture)
@@ -482,8 +489,10 @@ def processing_transport_modes(target: Mapping[str, Any]) -> tuple[str, ...] | N
 def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
     """A compatible endpoint does not share the public provider's tariff or prompt cache."""
     provider = target.get("provider")
+    if provider == "openrouter":
+        return not is_public_openrouter_api(target.get("base_url"))
     public_base = {
-        "openrouter": OPENROUTER_BASE_URL, "openai": "https://api.openai.com/v1",
+        "openai": "https://api.openai.com/v1",
         "anthropic": "https://api.anthropic.com/v1", "cloudru": "https://foundation-models.api.cloud.ru/v1",
     }.get(provider)
     return provider == "openai-compatible" or (
@@ -491,7 +500,7 @@ def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
 
 
 # The OpenRouter ``provider`` fields the host itself sends as filters (``openrouter_chat_routing``:
-# ``require_parameters``, recorded in DEVELOPMENT "External facts"; ``allow_fallbacks``, ``_OR_PROVIDER_PRESETS``).
+# ``require_parameters``, its evidence in that docstring; ``allow_fallbacks``, ``_OR_PROVIDER_PRESETS``).
 _FILTER_ROUTING = frozenset({"require_parameters", "allow_fallbacks"})
 
 

@@ -122,19 +122,20 @@ def test_the_step_sees_the_card_s_words_but_never_its_function_keys_or_routes(sk
 
 
 def test_the_starter_item_carries_the_card_and_drops_the_code_from_its_prerequisites(skills, tmp_path, monkeypatch):
-    offer = [{"id": "builtin/demo", "name": "demo", "source_id": "builtin", "category": ["messaging"],
+    rows = [{"id": "distribution", "name": "Built in", "kind": "builtin", "trust": "review"}]
+    offer = [{"id": "distribution/demo", "name": "demo", "source_id": "distribution", "category": ["messaging"],
               "needs_keys": ["DEMO_TOKEN", "DEMO_CODE", "DEMO_REGION"]},
-             {"id": "builtin/other", "name": "other", "source_id": "builtin", "category": ["messaging"],
+             {"id": "distribution/other", "name": "other", "source_id": "distribution", "category": ["messaging"],
               "needs_keys": ["DEMO_CODE"]}]
     monkeypatch.setattr(skill_starter, "_offer", lambda *a, **k: [dict(item) for item in offer])
     monkeypatch.setattr(skill_starter, "starter_ids", lambda *a, **k: [])
     monkeypatch.setattr("ouroboros.skill_source_catalog.snapshot_for", lambda *a, **k: (None, {}))
-    items = {item["id"]: item for group in skill_starter.starter_groups(tmp_path, rows=[])["groups"]
-             for item in group["items"]}
-    assert items["builtin/demo"]["connection"]["skill"] == "demo"
-    assert items["builtin/demo"]["needs_keys"] == ["DEMO_TOKEN", "DEMO_REGION"], "the code the card fills is no prerequisite"
-    assert "connection" not in items["builtin/other"] and items["builtin/other"]["needs_keys"] == ["DEMO_CODE"]
-    assert skill_starter.starter_groups(tmp_path, rows=[])["catalog_more"] is None, "no source read: no count"
+    groups = skill_starter.starter_groups(tmp_path, rows=rows)
+    items = {item["name"]: item for group in groups["groups"] for item in group["items"]}
+    assert items["demo"]["connection"]["skill"] == "demo"
+    assert items["demo"]["needs_keys"] == ["DEMO_TOKEN", "DEMO_REGION"], "the code the card fills is no prerequisite"
+    assert "connection" not in items["other"] and items["other"]["needs_keys"] == ["DEMO_CODE"]
+    assert groups["catalog_more"] is None, "no source read: no count"
 
 
 def _client(*routes: Route, drive_root: pathlib.Path | None = None) -> TestClient:
@@ -274,7 +275,7 @@ def test_the_telegram_mini_app_cannot_arm_a_code_and_a_saved_completion_records_
     # A completion that saved nothing records nothing; one that saved records the owner's consent and settles it.
     answer.update(status=400, body={"ok": False, "saved": False, "error": "no Main model"})
     assert client.post("/complete", json=connections).status_code == 400
-    assert "connections" not in skill_starter.read_marker(drive) and settled == []
+    assert not skill_starter.read_marker(drive).get("connections") and settled == []  # noted first, then withdrawn
     answer.update(status=200, body={"ok": True, "status": "saved"})
     assert client.post("/complete", json=connections).status_code == 200, "the app and browsers pass"
     record = skill_starter.read_marker(drive)["connections"][0]
@@ -399,3 +400,58 @@ def test_a_skill_finishing_its_load_in_the_server_settles_the_cards_waiting_for_
         monkeypatch.setattr(extension_loader, "is_server_process", lambda server=server: server)
         extension_loader._finalize_extension_reconcile({"skill": "demo"}, tmp_path, None, reason=reason)
         assert calls == expected, (server, reason)
+
+
+def test_the_consent_is_noted_before_the_write_and_withdrawn_when_the_write_did_not_land(skills, tmp_path, monkeypatch):
+    """A skill started by the write that saves its token already sees the link it waits for; an unsaved completion
+    leaves the marker as it was (none where there was none)."""
+    import hashlib
+
+    seen, answer = [], {"status": 200, "body": {"ok": True, "status": "saved"}}
+    drive = tmp_path / "data"
+
+    async def completion(request):
+        seen.append(cards.awaited_code_digest(drive, "demo"))  # what the skill reads while this write runs
+        return JSONResponse(answer["body"], status_code=answer["status"])
+
+    monkeypatch.setattr(cards, "settle_later", lambda drive_root, repo_dir=None: None)
+    client = _client(Route("/complete", endpoint=cards.guard_completion(completion), methods=["POST"]), drive_root=drive)
+    skill_starter.write_marker(drive, state="running", requested=["demo"])  # a starter run already writes here
+    answer.update(status=400, body={"ok": False, "saved": False})
+    assert client.post("/complete", json={"connections": _entry()}).status_code == 400
+    marker = skill_starter.read_marker(drive)
+    assert seen == [hashlib.sha256(CODE.encode()).hexdigest()] and marker["connections"] == []
+    assert (marker["state"], marker["requested"]) == ("running", ["demo"]), "only this completion's consent leaves"
+    # An outcome nobody knows yet (a write still finishing: saved null) keeps the consent the shown QR stands for.
+    answer.update(status=503, body={"ok": False, "saved": None, "code": "settings_save_timeout"})
+    assert client.post("/complete", json={"connections": _entry()}).status_code == 503
+    assert cards.awaited_code_digest(drive, "demo") == seen[0]
+    answer.update(status=200, body={"ok": True, "status": "saved"})
+    assert client.post("/complete", json={"connections": _entry()}).status_code == 200
+    assert cards.awaited_code_digest(drive, "demo") == seen[0] and cards.awaited_code_digest(drive, "other") is None
+
+
+def test_a_code_is_awaited_only_until_its_post_lands_or_is_refused(skills, tmp_path, monkeypatch):
+    drive = tmp_path / "data"
+    assert cards.awaited_code_digest(drive, "demo") is None  # no marker
+    cards.record_consent(drive, {"demo": {"fields": {"botToken": "1:abc"}}})
+    assert cards.awaited_code_digest(drive, "demo") is None  # a card that sent its token alone armed no link
+    cards.record_consent(drive, _entry())
+    assert cards.awaited_code_digest(drive, "demo") is not None
+    monkeypatch.setattr(cards, "_installed", lambda _drive, _name: True)
+    monkeypatch.setattr(cards, "_turn_on", lambda _drive, _name: "")
+    cards.settle(drive, post=lambda path, body: (200, {"ok": True}))
+    assert cards.awaited_code_digest(drive, "demo") is None  # posted: the skill holds it now
+
+
+def test_the_shipped_telegram_card_reaches_the_step_and_its_check_asks_nothing_for_a_non_token(monkeypatch):
+    monkeypatch.setattr("ouroboros.config.get_auto_grant_enabled", lambda: True)
+    monkeypatch.setattr("ouroboros.skill_builtin.bundled_skills_dir",
+                        lambda: pathlib.Path(__file__).resolve().parents[1] / "skills")  # this checkout's own bytes
+    card = cards.declared_card("telegram")
+    assert card is not None and card["token_key"] == "TELEGRAM_BOT_TOKEN"
+    assert cards.card_keys("telegram") == ("TELEGRAM_BOT_TOKEN", "TELEGRAM_PAIRING_CODE")
+    seen = cards.starter_connection("telegram")
+    assert seen["pairing"]["link"] == "https://t.me/{username}?start={code}"
+    assert [option["key"] for option in seen["options"]] == ["TELEGRAM_NOTIFY_TASKS"]
+    assert cards._declared_function(card)("not a token") == {"ok": False, "cause": "refused"}

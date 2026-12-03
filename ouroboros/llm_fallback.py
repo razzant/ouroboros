@@ -21,7 +21,7 @@ from dataclasses import replace
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import _plain, failed_chat_completion_shows_work, provider_body_error, refusal_failure_payload
-from ouroboros.model_concurrency import limit_physical_send
+from ouroboros.llm_ollama import limit_compatible_send
 
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -74,6 +74,37 @@ def _wire_surface(target: Dict[str, Any]) -> str:
 def _retryable_body_error(client: Any, body: Any) -> Optional[Dict[str, Any]]:
     error = client._provider_body_error(body)
     return None if error and failed_chat_completion_shows_work(body) else error
+
+
+def _rediscovers_on_failure(driver: Any) -> Any:
+    """A failed compatible send may mean another program now serves its address: the
+    next send asks again whether it is Ollama (``llm_ollama.forget_rejection``)."""
+    import functools
+    import inspect
+
+    def forget(target: Any, error: Exception) -> None:
+        from ouroboros.llm_ollama import forget_rejection
+        forget_rejection(target, error)
+
+    # The driver's keyword-only options pass through unchanged: the search legs send ``search_server_tool``.
+    if inspect.iscoroutinefunction(driver):
+        @functools.wraps(driver)
+        async def driven_async(self: Any, create_fn: Any, kwargs: Any, target: Any, **options: Any) -> Any:
+            try:
+                return await driver(self, create_fn, kwargs, target, **options)
+            except Exception as error:
+                forget(target, error)
+                raise
+        return driven_async
+
+    @functools.wraps(driver)
+    def driven(self: Any, create_fn: Any, kwargs: Any, target: Any, **options: Any) -> Any:
+        try:
+            return driver(self, create_fn, kwargs, target, **options)
+        except Exception as error:
+            forget(target, error)
+            raise
+    return driven
 
 
 def _response_body_error(client: Any, response: Any, *, for_retry: bool = False) -> Optional[Dict[str, Any]]:
@@ -281,11 +312,13 @@ class _RecoveryLadderMixin:
         from ouroboros._usage_response import provider_answer
         from ouroboros.context_budget import cited_declared_limit
         from ouroboros.loop_llm_call import classify_llm_exception
+        from ouroboros.openrouter_attribution import is_public_openrouter_api
         from ouroboros.pricing import declared_token_limits
-        model = str(kwargs.get("model") or target.get("resolved_model") or "")
-        if model and classify_llm_exception(exc).untyped and cited_declared_limit(
+        model = str(target.get("usage_model") or kwargs.get("model") or target.get("resolved_model") or "")
+        if (model and is_public_openrouter_api(target.get("base_url")) and classify_llm_exception(exc).untyped
+                and cited_declared_limit(
                 provider_answer(exc).said, int(kwargs.get("max_tokens") or kwargs.get("max_completion_tokens") or 0),
-                lambda: declared_token_limits("openrouter", model)):
+                lambda: declared_token_limits("openrouter", model))):
             return None
         retry_kwargs = self._reroute_same_model_kwargs(target, kwargs)
         if retry_kwargs is not None:
@@ -443,6 +476,7 @@ class _RecoveryLadderMixin:
         return stripped
 
     @request_wire_scoped
+    @_rediscovers_on_failure
     def _create_chat_completion_with_retries(
         self,
         create_fn: Any,
@@ -484,7 +518,7 @@ class _RecoveryLadderMixin:
             try:
                 result = _execute_candidate(
                     request,
-                    limit_physical_send(target, dispatch),
+                    limit_compatible_send(target, dispatch, self._resolve_remote_target),
                     _candidate_before_dispatch(candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
@@ -639,6 +673,7 @@ class _RecoveryLadderMixin:
         return _recover_existing(kwargs, response=resp)
 
     @request_wire_scoped
+    @_rediscovers_on_failure
     async def _create_chat_completion_with_retries_async(
         self,
         create_fn: Any,
@@ -677,7 +712,7 @@ class _RecoveryLadderMixin:
             try:
                 result = await _execute_candidate_async(
                     request,
-                    limit_physical_send(target, dispatch),
+                    limit_compatible_send(target, dispatch, self._resolve_remote_target),
                     _candidate_before_dispatch(candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)

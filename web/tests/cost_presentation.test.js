@@ -9,7 +9,7 @@ import {
     taskCostProjection,
 } from '../modules/chat_activity.js';
 import { costPresentationDetail, costPresentationMeta, renderLiveCardMeta } from '../modules/chat_activity.js';
-import { TABLES, allowancePresentation, breakdownRowName, costBucketPresentation, costDashboardPresentation, initCosts,
+import { TABLES, allowancePresentation, breakdownRowName, costBucketPresentation, costDashboardPresentation, initCosts, totalBudgetHoldLine,
     roomTimeText } from '../modules/costs.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { summarizeLogEvent } from '../modules/log_events.js';
@@ -827,15 +827,15 @@ test('a reached limit says what waits and, only when it can, a conditional time 
 
 test('a wake held at the allowance it started with is said apart from room returning, with its card\'s door', () => {
     const now = Date.UTC(2026, 10, 10, 19, 0);
-    const held = { wake: 'wake-1', tone: 'warn', text: 'The consciousness wake-up is paused at the allowance it had left when it started ($2.99).',
-        note: 'Resume keeps that limit, so it pauses again while its known spend is at it; room returning or a higher limit '
-            + 'does not raise it. Stop now on its card ends it and frees the clock for its next check.' };
+    const held = { wake: 'wake-1', tone: 'warn', text: 'The consciousness wake-up is paused at its allowance ($2.99).',
+        note: 'No spending estimate is available for Resume. Raising the limit alone resumes nothing. '
+            + 'Stop now on its card ends it and frees the clock for its next check.' };
     assert.deepEqual(allowancePresentation(state(HELD), { now }).lines, [held], 'room is back, the wake still waits');
     const both = allowancePresentation(state({ ...HELD, allowance_status: 'exhausted', allowance_room_after: '2026-11-10T21:40:30+00:00',
         live_wake_hold: { cause: 'allowance_and_cap', ceiling_usd: 50 } }), { now, timeZone: 'UTC' }).lines;
     assert.equal(both.length, 2, 'the window and the wake are two facts');
     assert.match(both[0].note, /^If its charges stay as they are, there is room again by 21:41 UTC\.$/);
-    assert.equal(both[1].text, 'The consciousness wake-up is paused at the allowance it had left when it started ($50.00, the per-task cap too).');
+    assert.equal(both[1].text, 'The consciousness wake-up is paused at its allowance ($50.00, the per-task cap too).');
     // Other proven causes are said only where they are money; the rest keep their card's word on the Consciousness tab.
     assert.deepEqual(allowancePresentation(state({ ...HELD, live_wake_hold: { cause: 'per_task_cap', ceiling_usd: 10 } }), { now }).lines,
         [{ wake: 'wake-1', tone: 'muted', text: 'The consciousness wake-up is paused at the per-task cost cap it started with; its card shows why.' }]);
@@ -843,9 +843,63 @@ test('a wake held at the allowance it started with is said apart from room retur
         [{ wake: 'wake-1', tone: 'muted', text: 'The consciousness wake-up is paused at the spending limit it started with; its card shows why.' }]);
     assert.deepEqual(allowancePresentation(state({ ...HELD, live_wake_hold: { cause: 'owner', ceiling_usd: null } }), { now }).lines,
         [{ wake: 'wake-1', tone: 'muted', text: 'The consciousness wake-up is on an explicit pause; its card shows who paused it and how to continue.' }]);
-    for (const cause of ['sleep', 'technical', 'total_budget', 'per_task_fence', '']) {
+    assert.deepEqual(allowancePresentation(state({ ...HELD, live_wake_hold: { cause: 'per_task_fence', ceiling_usd: null } }), { now }).lines,
+        [{ wake: 'wake-1', tone: 'muted', text: 'The consciousness wake-up is paused at a spending limit of its own work; its card shows which.' }]);
+    // The total budget's hold is said under the Total budget card (totalBudgetHoldLine), never among the allowance's.
+    for (const cause of ['sleep', 'technical', 'queued', 'total_budget', '']) {
         assert.deepEqual(allowancePresentation(state({ ...HELD, live_wake_hold: { cause, ceiling_usd: null } }), { now }).lines, [], cause);
     }
+});
+
+test('a wake held by the total budget is said under that card: raising it alone resumes nothing, its card has Resume', () => {
+    const line = { wake: 'wake-1', tone: 'warn', text: 'The consciousness wake-up stopped when the total budget was spent.',
+        note: 'Raising Total budget alone does not resume it; Resume or Stop now on its card.' };
+    // One neutral sentence, true whatever the budget holds now: the meter above it says what is left, and the block and
+    // Main's card (whose room comes from the same state body) say whether Resume can continue it.
+    assert.deepEqual(totalBudgetHoldLine(state({ ...HELD, live_wake_hold: { cause: 'total_budget', ceiling_usd: null } })), line);
+    // Only that proven cause, only while consciousness is on and the wake is held; an unread snapshot says nothing.
+    for (const bg of [HELD, { ...HELD, live_wake_hold: { cause: 'per_task_fence', ceiling_usd: null } },
+        { ...HELD, enabled: false, live_wake_hold: { cause: 'total_budget', ceiling_usd: null } },
+        { ...HELD, live_wake_held: false, live_wake_hold: { cause: 'total_budget', ceiling_usd: null } }]) {
+        assert.equal(totalBudgetHoldLine(state(bg)), null, JSON.stringify(bg.live_wake_hold));
+    }
+    assert.equal(totalBudgetHoldLine(null), null);
+});
+
+test('a held wake says what Resume on its card may add only as the host says it', () => {
+    const now = Date.UTC(2026, 10, 10, 19, 0);
+    const note = (extra, bg = {}) => allowancePresentation(state({ ...HELD, ...bg,
+        live_wake_hold: { ...HELD.live_wake_hold, ...extra } }), { now }).lines[0].note;
+    const stop = ' Stop now on its card ends it and frees the clock for its next check.';
+    // The host's field in three states: absent, null (it cannot tell), a number (the room now).
+    assert.equal(state(HELD).holdAdditionalUsd, undefined);
+    assert.equal(state({ ...HELD, live_wake_hold: { ...HELD.live_wake_hold, resume_additional_usd: null } }).holdAdditionalUsd, null);
+    assert.equal(state({ ...HELD, live_wake_hold: { ...HELD.live_wake_hold, resume_additional_usd: -1 } }).holdAdditionalUsd, null);
+    assert.equal(state({ ...HELD, live_wake_hold: { ...HELD.live_wake_hold, resume_additional_usd: 0 } }).holdAdditionalUsd, 0);
+    assert.equal(note({}), `No spending estimate is available for Resume. Raising the limit alone resumes nothing.${stop}`);
+    // The host's estimate in one action's money, never a ceiling: no truncation, a sub-cent amount in its own digits.
+    const alone = `; raising the limit alone resumes nothing.${stop}`;
+    assert.equal(note({ resume_additional_usd: 7.6 }), `Estimated room on Resume: $7.60${alone}`);
+    assert.equal(note({ resume_additional_usd: 88.8 }), `Estimated room on Resume: $88.80${alone}`);
+    assert.equal(note({ resume_additional_usd: 0.004 }), `Estimated room on Resume: $0.0040${alone}`);
+    assert.equal(note({ resume_additional_usd: 0 }), `Estimated room on Resume: none${alone}`);
+    assert.equal(note({ resume_additional_usd: null }), `Estimated room on Resume: unknown now${alone}`);
+    // The total budget is its own limit beside the allowance: what it leaves is said beside the room, never in its place.
+    assert.equal(note({ resume_additional_usd: 7.6, resume_available_usd: 3 }),
+        `Estimated room on Resume: $7.60 from the allowance, $3.00 available now because the total budget has less left${alone}`);
+    assert.equal(note({ resume_additional_usd: null, resume_available_usd: 0 }),
+        `Estimated room on Resume: none now, the total budget has nothing left${alone}`);
+    for (const available of [7.6, 9, -1, 'soon', null]) {  // as much, or unreadable: nothing narrower is claimed
+        assert.equal(note({ resume_additional_usd: 7.6, resume_available_usd: available }), `Estimated room on Resume: $7.60${alone}`);
+    }
+    // The ceiling is where the wake stopped, with or without an estimate (a pause still settling has none): never "when it started".
+    const line = (extra) => allowancePresentation(state({ ...HELD, live_wake_hold: { ...HELD.live_wake_hold, ...extra } }), { now }).lines[0].text;
+    assert.equal(line({ resume_additional_usd: 7.6 }), line({}));
+    assert.equal(line({}), 'The consciousness wake-up is paused at its allowance ($2.99).');
+    // Only a proven allowance hold speaks of it: another cause's line never names a room.
+    assert.deepEqual(allowancePresentation(state({ ...HELD, live_wake_hold: { cause: 'per_task_cap', ceiling_usd: 10,
+        resume_additional_usd: 5 } }), { now }).lines,
+    [{ wake: 'wake-1', tone: 'muted', text: 'The consciousness wake-up is paused at the per-task cost cap it started with; its card shows why.' }]);
 });
 
 test('the model its wake-ups think with: its own slot, or Main\'s said as Main, a local one as Local model; unknown says nothing', () => {
@@ -886,4 +940,54 @@ test('the Total budget card paints the spend, its limit and what is left in whol
         ['$29,439', 'of $29,800', '$361 left']);
     assert.equal(mount.querySelector('#cost-spend-bar').getAttribute('style'), '--spend-share: 98.8%');
     assert.equal(mount.querySelector('#cost-open').hidden, true, 'nothing is left out, so nothing is said of it');
+});
+
+test('the Total budget card says its own wake held by that budget, read again when the budget is saved', async (t) => {
+    const { mount, routes, window, calls } = setup(t);
+    const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+    routes.set('/api/cost-breakdown', response({ total_calls: 1, by_model: {}, accounting: {
+        available: true, cost_final: true, non_final_rows: 0, unknown_unmetered: 0, confirmed_usd: 62621, estimated_usd: 0,
+        reserved_usd: 0, unresolved_upper_bound_usd: 0, settled_usd: 62621, limit_usd: 62700, remaining_known_usd: 79 } }));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 62700 }));
+    const heldBy = (cause) => ({ enabled: true, ...HELD, live_wake_hold: { cause, ceiling_usd: null } });
+    let consciousness = heldBy('total_budget');
+    routes.set('/api/consciousness', () => response(consciousness));
+    routes.set('/api/state', response({ error: 'busy' }, 503));
+    initCosts({ mount, state: { activePage: 'dashboard' }, openDashboardTab: async () => {} });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    const settle = async () => { for (let turn = 0; turn < 5; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    await settle();
+    const said = () => mount.querySelector('#cost-total-state').textContent.replace(/\s+/g, ' ').trim();
+    // The stub writes a node's own words before its children's: the sentence, its note, then its card's door.
+    const LINE = 'The consciousness wake-up stopped when the total budget was spent. Raising Total budget alone does not '
+        + 'resume it; Resume or Stop now on its card.Open in Main ↗';
+    assert.equal(said(), LINE, 'read-only: its card holds Resume and Stop now');
+    const door = () => mount.querySelector('#cost-total-state').querySelector('[data-open-task]');
+    assert.equal(door()?.getAttribute('data-open-task'), HELD.live_wake_task_id);
+    assert.doesNotMatch(mount.querySelector('#costs-allowance-state').textContent, /total budget/, 'said once, on its own card');
+    // Saving Total budget reads the wake's state again with the spend: the line stands while the wake waits. Spent to the
+    // limit, with the spend's reply arriving late: the same one line, and the same door node (a reader's focus stays).
+    const reads = () => calls.filter((url) => url === '/api/consciousness').length;
+    const focused = door();
+    let answerSpend = () => {};
+    routes.set('/api/cost-breakdown', () => new Promise((resolve) => { answerSpend = resolve; }));
+    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'dashboard:costs', row: 'TOTAL_BUDGET' } }));
+    await settle();
+    assert.deepEqual([said(), door() === focused], [LINE, true], 'the wake\'s state read again keeps its door');
+    answerSpend(response({ total_calls: 1, by_model: {}, accounting: {
+        available: true, cost_final: true, non_final_rows: 0, unknown_unmetered: 0, confirmed_usd: 62700, estimated_usd: 0,
+        reserved_usd: 0, unresolved_upper_bound_usd: 0, settled_usd: 62700, limit_usd: 62700, remaining_known_usd: 0 } }));
+    await settle();
+    assert.deepEqual([said(), door() === focused], [LINE, true], 'a late spend reply touches neither its words nor its door');
+    // A failed spend read: still the one line.
+    routes.set('/api/cost-breakdown', response({ error: 'busy' }, 503));
+    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'dashboard:costs', row: 'TOTAL_BUDGET' } }));
+    await settle();
+    assert.deepEqual([said(), door() === focused], [LINE, true]);
+    const before = reads();
+    consciousness = heldBy('owner');
+    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'dashboard:costs', row: 'TOTAL_BUDGET' } }));
+    await settle();
+    assert.equal(reads(), before + 1);
+    assert.equal(said(), '', 'what holds the wake now is not the total budget');
 });

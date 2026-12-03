@@ -1,6 +1,6 @@
 {
   "name": "ouroboros-web",
-  "version": "7.12.1",
+  "version": "7.13.2",
   "private": true,
   "type": "module",
   "description": "Ouroboros browser UI package boundary",

@@ -102,6 +102,12 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
         return bubble;
     };
     const calls = { sync: [], connect: [], inserted: [], stamps: [], mounted: [], authority: [], revealed: [], reading: 0 };
+    // The reading owner's rest (chat_reading_position.js): its tasks run on `rest()`; a node is unseen outside 60..560.
+    const rests = new Set();
+    const reading = { claim: () => { calls.reading += 1; }, stick: true,
+        whenResting: task => { rests.add(task); return () => rests.delete(task); },
+        unseen: node => { const rect = node.getBoundingClientRect(); return rect.bottom <= 60 || rect.top >= 560; } };
+    const rest = () => { for (const task of [...rests]) { rests.delete(task); if (task() === false) rests.add(task); } };
     // The question owner's surface the navigator uses (chat_decision.js), recorded.
     const owner = { syncCurrentQuestions: (...args) => calls.sync.push(args), setConnected: value => calls.connect.push(value),
         appendQuestionPointer: (row, authority) => { calls.mounted.push(row); calls.authority.push(authority); card(row); return true; },
@@ -109,7 +115,7 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
     const waiting = createMainWaiting({ page, messagesDiv: feed, toolbar,
         insertMessageNode: node => { calls.inserted.push(node); return insert(node); },
         stampNodeTimestamp: (node, raw, opts) => { calls.stamps.push(raw); return stampNodeTimestamp(node, raw, opts); },
-        decision: () => owner, reading: () => ({ claim: () => { calls.reading += 1; }, stick: true }), ...options });
+        decision: () => owner, reading: () => reading, ...options });
     t.after(() => waiting.destroy());
     const pill = toolbar.children.at(-1);
     const shown = () => pill.hidden ? null : {
@@ -121,7 +127,7 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
     const press = () => Promise.all(pill.listeners.get('click').map(fn => fn({ target: pill })));
     const actionNode = id => find(feed, node => node.dataset.ownerAction === id);
     const filler = ts => insert(message(ts));
-    return { env, page, feed, toolbar, waiting, pill, calls, card, filler, shown, scrollTo, press, actionNode };
+    return { env, page, feed, toolbar, waiting, pill, calls, card, filler, shown, scrollTo, press, actionNode, rest };
 }
 
 test('the pill is one of the composer pills: a button at the end of its row, hidden while nothing waits', t => {
@@ -342,6 +348,50 @@ test('each owner-required action is one System message in the feed, first stampe
     assert.deepEqual(main.feed.children.map(node => node.dataset.ownerAction), ['paused', 'activity-only']);
 });
 
+test('a wake held at its daily share says what its Resume may add beside it; nothing more for another task or an older host', t => {
+    const main = mainPage(t);
+    const reason = id => find(main.actionNode(id), node => node.classList.contains('owner-action-reason')).textContent;
+    const budget = 'Paused at the spending limit. Change the limit if needed, then Resume.';
+    // The same body's consciousness snapshot names the held wake, its daily hold and what Resume may add now.
+    const held = (hold, patch = {}) => ({ ...census({ actions: [action('wake-held'), action('other-task')] }),
+        bg_consciousness_enabled: true, bg_consciousness_state: { status: 'wake_paused', live_wake_task_id: 'wake-held',
+            live_wake_held: true, daily_usd: 20, spent_24h_usd: 12.4, live_wake_hold: { cause: 'allowance', ceiling_usd: 2.99, ...hold },
+            ...patch } });
+    for (const [hold, words] of [
+        [{ resume_additional_usd: 7.6 }, 'Estimated room on Resume: $7.60.'],
+        [{ resume_additional_usd: 0.004 }, 'Estimated room on Resume: $0.0040.'],
+        [{ resume_additional_usd: 0 }, 'Estimated room on Resume: none.'],
+        [{ resume_additional_usd: null }, 'Estimated room on Resume: unknown now.'],
+        [{ resume_additional_usd: 7.6, resume_available_usd: 3 },
+            'Estimated room on Resume: $7.60 from the allowance, $3.00 available now because the total budget has less left.']]) {
+        main.waiting.snapshot(held(hold));
+        assert.equal(reason('wake-held'), `${budget} ${words}`, JSON.stringify(hold));
+        assert.equal(reason('other-task'), budget, 'another task\'s message says nothing of the wake');
+    }
+    // An older host (no field), another cause, another held wake and an Off switch add nothing.
+    for (const [hold, patch] of [[{}, {}], [{ cause: 'per_task_cap', resume_additional_usd: 5 }, {}],
+        [{ resume_additional_usd: 5 }, { live_wake_task_id: 'another-wake' }], [{ resume_additional_usd: 5 }, { status: 'sleeping' }]]) {
+        main.waiting.snapshot(held(hold, patch));
+        assert.equal(reason('wake-held'), budget, JSON.stringify([hold, patch]));
+    }
+    const off = held({ resume_additional_usd: 5 });
+    main.waiting.snapshot({ ...off, bg_consciousness_enabled: false });
+    assert.equal(reason('wake-held'), budget, 'consciousness off: nothing promised');
+    // Held by the total budget, its card names that budget as a past stop and, from the same body's budget, whether
+    // raising it is still the step (its pause keeps the rail after a raise); another task keeps the general words.
+    const budgetNow = (left) => ({ ...held({ cause: 'total_budget', ceiling_usd: null }),
+        accounting: { available: true, limit_usd: 62700, remaining_known_usd: left } });
+    main.waiting.snapshot(budgetNow(0));
+    assert.equal(reason('wake-held'), 'Paused when the total budget was spent. The total budget has nothing left now: raise it in Costs, then Resume.');
+    assert.equal(reason('other-task'), budget);
+    main.waiting.snapshot(budgetNow(120.4));
+    assert.equal(reason('wake-held'), 'Paused when the total budget was spent. The total budget has $120 left now: Resume continues it.');
+    main.waiting.snapshot(held({ cause: 'total_budget', ceiling_usd: null }));
+    assert.equal(reason('wake-held'), 'Paused when the total budget was spent.', 'a body that does not say the budget claims neither');
+    main.waiting.snapshot({ ...held({ cause: 'total_budget', ceiling_usd: null }), bg_consciousness_enabled: false });
+    assert.equal(reason('wake-held'), budget, 'consciousness off: no wake is proven held');
+});
+
 test('the reason names what the task needs from the owner', t => {
     const main = mainPage(t);
     // A plain resume pause beside its own Resume button says nothing more, even with a reason of its own (audit 05.11,
@@ -453,9 +503,63 @@ test('a complete census removes a message whose task no longer waits; an incompl
     assert.deepEqual([main.actionNode('paused'), resume.disabled, control.disabled], [message, false, false]);
     assert.equal(main.calls.inserted.length, 1);
     main.waiting.snapshot(census());
+    // A complete census without the task: nothing waits any more, its controls are inert at once, and the message
+    // leaves only at a rest where nothing of it shows, never from under the reader.
+    assert.deepEqual([main.actionNode('paused'), resume.disabled, control.disabled, main.shown()], [message, true, true, null]);
+    main.rest();
+    assert.equal(main.actionNode('paused'), message, 'on screen it stays');
+    main.waiting.snapshot(census({ actions: [row] }));
+    main.feed.scrollTop = 300;  // read past it
+    main.rest();
+    assert.deepEqual([main.actionNode('paused'), resume.disabled], [message, false], 'named again, it stays and acts again');
+    main.waiting.snapshot(census());
+    main.rest();
     assert.equal(main.actionNode('paused'), null, 'a complete census without the task takes its message away');
     assert.equal(message.isConnected, false);
     assert.equal(main.shown(), null);
+});
+
+// The real mixed body after Panic: the same census names every Panic-held work in both projections
+// (state.py `_panic_recovery` lists it for the choice's message, and main_decisions.owner_actions offers its
+// Resume as a `budget_paused`, `can_resume` row), so one work arrives twice. Main's feed holds it once, in
+// the choice's one message, and the pill counts the message as one action (DESIGN "Project question
+// mirror") — while a list that cannot name a work leaves its individual card as the owner's only door here.
+test('a work the Panic choice names keeps no second card or second count; one it cannot name keeps its card', t => {
+    const main = mainPage(t);
+    main.feed.scrollTop = 100 * ROW;  // every card and message stays off screen: the pill counts
+    const held = id => ({ task_id: id, panic_hold_id: `hold-${id}` });
+    const panicHeld = id => action(id, { pause_cause: 'panic', attention_reason: 'resume' });
+    const every = [panicHeld('held-a'), panicHeld('held-b'), action('budget')];
+    const mixed = (rows, complete, actions = every) => ({ ...census({ actions }),
+        panic_recovery: rows, panic_recovery_complete: complete });
+    // A body with no list (an old server): every row keeps its own card, as before.
+    main.waiting.snapshot(census({ actions: every }));
+    const firstCard = main.actionNode('held-a');
+    assert.deepEqual(every.map(row => Boolean(main.actionNode(row.task_id))), [true, true, true]);
+    assert.equal(main.shown().text, '3 actions');
+    // The list that names the two works: each named card leaves on this read alone — even a card from before
+    // the list named it (the page outlived the Panic) — and the message is one action beside the budget card.
+    main.waiting.snapshot(mixed([held('held-a'), held('held-b')], true));
+    assert.ok(find(main.feed, node => node.classList?.contains('panic-recovery')), 'the choice\'s one message');
+    assert.equal(firstCard.isConnected, false, 'the card from before the list named its work leaves');
+    assert.deepEqual(['held-a', 'held-b', 'budget'].map(id => Boolean(main.actionNode(id))), [false, false, true]);
+    assert.equal(main.shown().text, '2 actions', 'never the same work twice: the message is its card and count');
+    // A named work's card leaves even when this read cannot prove the rest of the attention list, while an
+    // unnamed row is only withheld, as every incomplete read withholds it.
+    main.waiting.snapshot({ ...mixed([held('held-a'), held('held-b')], true, every.slice(0, 2)),
+        main_attention_complete: false });
+    assert.deepEqual(['held-a', 'held-b'].map(id => main.actionNode(id)), [null, null]);
+    const budgetCard = main.actionNode('budget');
+    assert.ok(budgetCard, 'an unnamed row keeps its message');
+    assert.equal(find(budgetCard, node => node.dataset.resumeRun === '1').disabled, true,
+        'withheld, exactly as any incomplete read withholds it');
+    // A partial list that cannot name a work (its hold unreadable) leaves that work's card as its only door
+    // here, and a row nothing can act on (no hold of its own) never covers one either.
+    main.waiting.snapshot(mixed([held('held-a')], false));
+    assert.deepEqual(['held-a', 'held-b', 'budget'].map(id => Boolean(main.actionNode(id))), [false, true, true]);
+    assert.equal(main.shown().text, '3 actions');
+    main.waiting.snapshot(mixed([held('held-a'), { task_id: 'held-b', task_name: 'Task held-b' }], false));
+    assert.deepEqual(['held-a', 'held-b', 'budget'].map(id => Boolean(main.actionNode(id))), [false, true, true]);
 });
 
 test('a lost connection withdraws every control and tells the question owner; only the next census restores them', async t => {
@@ -845,6 +949,10 @@ test('an off-window question mounts at its own date (Project) or opens through i
         revealed.push([taskId, quizId, options]);
         await turn();
         main.card(native);
+        const own = find(main.feed, node => node.dataset.quizId === 'q-native');
+        // The canonical reader owns the landing when the pill didn't find a mounted card.
+        main.feed.scrollTop += own.parentNode.getBoundingClientRect().top - 72;
+        own.children[0].focus();
         return true;
     } });
     main.filler('2020-01-01T08:00:00Z');
@@ -859,13 +967,32 @@ test('an off-window question mounts at its own date (Project) or opens through i
     assert.equal(main.feed.children.indexOf(copy.parentNode), 1, 'at its own date');
     assert.deepEqual([copy.parentNode.getBoundingClientRect().top, document.activeElement], [72, copy.children[0]]);
     await main.press();
-    assert.deepEqual([main.calls.mounted.length, revealed], [1, [['main-task', 'q-native', { focus: 'question' }]]],
+    assert.deepEqual([main.calls.mounted.length, revealed], [1, [['main-task', 'q-native', { focus: 'question', atHead: true }]]],
         'Main\'s own question opens through its canonical read, focusing the question rather than its answer field');
     const own = find(main.feed, node => node.dataset.quizId === 'q-native');
     assert.deepEqual([own.parentNode.getBoundingClientRect().top, document.activeElement], [72, own.children[0]]);
     await main.press();
     assert.deepEqual([main.calls.mounted.length, revealed.length], [1, 1], 'a copy already in the feed is only scrolled to');
     assert.equal(copy.parentNode.getBoundingClientRect().top, 72);
+});
+
+test('an independently mounted Main question does not renew a pill landing the reader cancelled', async t => {
+    const native = { task_id: 'main-task', quiz_id: 'q-native', chat_id: 1, native: true, quiz_state: 'open',
+        ts: '2020-01-01T11:00:00Z' };
+    const read = [];
+    const main = mainPage(t, { revealQuestion: () => new Promise(resolve => read.push(resolve)) });
+    main.filler('2020-01-01T08:00:00Z');
+    main.filler('2020-01-01T12:00:00Z');
+    main.waiting.snapshot(census({ questions: [native] }));
+    const pressed = main.press();
+    await turn();
+    assert.equal(read.length, 1);
+    main.card(native);
+    main.feed.scrollTop = 13;
+    const priorFocus = document.activeElement;
+    read[0](false);
+    await pressed;
+    assert.deepEqual([main.feed.scrollTop, document.activeElement], [13, priorFocus]);
 });
 
 test('the arrow points where the next target stands, or where it will mount by its time', t => {

@@ -117,6 +117,40 @@ class TestOwedBeforeEffects:
 
 
 class TestSettlementClosesTheUnit:
+    @pytest.mark.parametrize("terminal_origin,cause,provider_words", [
+        ("host_salvage", "server_is_overloaded", "reported overload"),
+        ("host_notice", "server_error", "returned a server error"),
+        ("host_notice", "", "returned a server error"),
+    ])
+    def test_main_mirror_names_both_causes_only_for_a_typed_provider_incident(
+        self, project_root, terminal_origin, cause, provider_words,
+    ):
+        root, task = project_root.root, project_root.task
+        phrase = (f"The provider for test-model {provider_words}. "
+                  "The last alternative was not sent because the request did not fit its context window.")
+        notice = f"⚠️ {phrase}\nEstimated 284,792 tokens; assumed window 220,000 total."
+        partial = "KNOWN INTERMEDIATE MODEL TEXT"
+        write_task_result(root, "root-1", "failed", root_task_id="root-1", project_id=task["project_id"],
+                          chat_id=task["chat_id"], reason_code="provider_unavailable", terminal_origin=terminal_origin,
+                          terminal_provider_notice=notice, terminal_provider_cause=cause,
+                          result=partial if terminal_origin == "host_salvage" else notice,
+                          outcome_axes={"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}})
+        assert settle_terminal_projection(root, "root-1", task=task) == SETTLEMENT_SETTLED
+        (mirror,) = project_root.queued
+        assert task["chat_id"] != 1 and mirror["chat_id"] == 1
+        assert mirror["system_type"] == "project_completion_summary" and mirror["role"] == "system"
+        meta = mirror["progress_meta"]
+        assert meta["status"] == "failed" and meta["project_id"] == task["project_id"]
+        assert "completion_answer" not in meta
+        (stored_card,) = _project_rows(root, "root-1")
+        assert stored_card["completion_notice"].get("provider_incident") == (phrase if cause else None)
+        for view in (mirror["text"], meta["completion_reason"], meta["completion_notice"]["cause"],
+                     meta["completion_notice"]["detail"], stored_card["completion_notice"]["detail"]):
+            assert (phrase in view) is bool(cause)
+            assert "284,792" not in view and "220,000" not in view
+        excerpt = f"Preserved intermediate output (not a final answer): {partial}"
+        assert meta["completion_notice"]["salvage"] == (excerpt if terminal_origin == "host_salvage" else "")
+
     def test_the_post_task_callback_runs_both_halves_exactly_once(self, project_root):
         _store(project_root.root, phase="running")
         stored = load_task_result(project_root.root, "root-1")

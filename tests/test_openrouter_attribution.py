@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-import urllib.request
-
 import pytest
 
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
 from scripts.run_external_review import _probe_model_for_key
+from tests._ollama import install_http as install_http
+from tests._openrouter_wire import (
+    _ABSENT, _MESSAGES, _OR, _chat, _identity, _keepalive_wire, _peer, _socket_wire,
+)
+from tests._openrouter_wire import isolated as isolated
 
 
 def test_external_review_probe_uses_canonical_app_attribution(monkeypatch):
@@ -51,7 +54,7 @@ def test_gaia_judge_uses_canonical_app_attribution(monkeypatch):
         captured["headers"] = req.headers
         return Response()
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(audit, "open_without_redirects", urlopen)
 
     result = audit._judge("sample", "answer", [], "openai/gpt-5.6-luna", "secret")
     assert result["verdict"] == "clean"
@@ -66,30 +69,6 @@ def test_gaia_judge_uses_canonical_app_attribution(monkeypatch):
 # Every case below goes through the public client (``LLMClient.chat``/``chat_async``/
 # ``probe_provider_readiness``) and the real openai SDK; only the socket is a recording
 # ``httpx`` peer. Keys are dummies; nothing reaches a provider.
-
-_OR = "https://openrouter.ai/api/v1"
-_MESSAGES = [{"role": "user", "content": "hi"}]
-_COMPLETION = {"id": "c", "object": "chat.completion", "created": 0, "model": "vendor/model",
-               "choices": [{"index": 0, "finish_reason": "stop",
-                            "message": {"role": "assistant", "content": "ok"}}],
-               "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
-
-
-@pytest.fixture
-def isolated(tmp_path, monkeypatch):
-    import ouroboros.pricing as pricing
-    import ouroboros.request_wire_contract as wire
-    from ouroboros import usage_accounting as ua
-    from ouroboros.llm import LLMClient
-
-    monkeypatch.setattr(wire, "canonical_wire_evidence_root", lambda: tmp_path)
-    monkeypatch.setattr(pricing, "estimate_cost_optional", lambda *a, **k: None)
-    monkeypatch.setattr(ua, "_reservation_cost", lambda request: 1.0)
-    monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a, **k: None)
-    monkeypatch.setenv("TOTAL_BUDGET", "100")
-    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="attr-task", root_task_id="attr-task")):
-        yield tmp_path
-
 
 def _configure(monkeypatch, base_url, connection=""):
     """The default compatible endpoint, or a named compatible connection, at ``base_url``."""
@@ -106,61 +85,20 @@ def _configure(monkeypatch, base_url, connection=""):
     return "openai-compatible::vendor/model"
 
 
-def _peer(sent, *, redirect_from="", location="https://elsewhere.example/v1/chat/completions"):
+def _private_gateway(monkeypatch, install_http, handler, base_url):
+    """``base_url`` is a private gateway that names no program, admitted to ``/v1`` by the owner's consent: the
+    check before each send reads its service paths (answered here, never recorded), the chat reaches ``handler``."""
     import httpx
 
-    def handler(request):
-        sent.append(request)
-        if request.url.host == redirect_from and request.url.path.endswith("/chat/completions"):
-            return httpx.Response(307, headers={"Location": location})
-        return httpx.Response(200, json=_COMPLETION)
-
-    return handler
+    monkeypatch.setenv("OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", base_url)
+    install_http(lambda request: handler(request) if request.url.path.endswith("/chat/completions")
+                 else httpx.Response(404, json={"detail": "Not Found"}))
 
 
-def _keepalive_wire(monkeypatch, handler):
-    """Production clients (keepalive and no-proxy) over a recording transport."""
-    import httpx
-
-    from ouroboros import net_transport
-
-    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: False)
-    monkeypatch.setattr(net_transport, "remote_httpx_transport", lambda *_a, **_kw: httpx.MockTransport(handler))
-
-
-def _socket_wire(monkeypatch, handler):
-    """Whatever client the SDK or httpx builds itself: only the connection layer records."""
-    import httpx
-
-    async def handle_async(_transport, request):
-        await request.aread()
-        return handler(request)
-
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _transport, request: handler(request))
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async)
-
-
-def _chat(model, delivery, client=None):
-    import asyncio
-
-    from ouroboros.llm import LLMClient
-
-    client = client or LLMClient()
-    call = dict(messages=list(_MESSAGES), model=model, max_tokens=16, no_proxy=delivery.startswith("no_proxy"))
-    if delivery.endswith("async"):
-        return client, asyncio.run(client.chat_async(**call))
-    return client, client.chat(**call)
-
-
-def _identity(request):
-    return {key: request.headers.get(key) for key in OPENROUTER_APP_HEADERS}
-
-
-_ABSENT = dict.fromkeys(OPENROUTER_APP_HEADERS)
 _DELIVERIES = ["sync", "async", "no_proxy_sync", "no_proxy_async"]
 
 
-_LOCAL = "http://localhost:11434/v1"
+_LOCAL = "http://localhost:11434/v1"  # private: a synthetic gateway (``_private_gateway``), never a socket
 _EDGE_ENDPOINTS = [
     ("https://OpenRouter.ai:443/api/v1/", True),
     ("http://openrouter.ai/api/v1", False),
@@ -178,9 +116,11 @@ _EDGE_ENDPOINTS = [
     *[(url, attributed, "sync") for url, attributed in _EDGE_ENDPOINTS],
 ])
 def test_compatible_endpoint_sends_app_identity_only_to_openrouter(
-        isolated, monkeypatch, base_url, attributed, delivery):
+        isolated, monkeypatch, install_http, base_url, attributed, delivery):
     sent = []
     _keepalive_wire(monkeypatch, _peer(sent))
+    if base_url == _LOCAL:
+        _private_gateway(monkeypatch, install_http, _peer(sent), base_url)
     model = _configure(monkeypatch, base_url)
     client, (msg, _usage) = _chat(model, delivery)
     client, (again, _usage) = _chat(model, delivery, client)  # the cached client serves the repeat
@@ -270,7 +210,7 @@ def test_an_sdk_without_a_redirect_refusing_client_sends_unlabelled(isolated, mo
 
 
 @pytest.mark.parametrize("failure", ["missing_default_client", "rejected_options"])
-def test_routes_without_the_refusal_keep_their_headers_on_that_sdk(isolated, monkeypatch, failure):
+def test_dedicated_openrouter_will_not_use_a_redirect_following_sdk_default(isolated, monkeypatch, failure):
     import openai
 
     def rejected(**_kwargs):
@@ -280,8 +220,26 @@ def test_routes_without_the_refusal_keep_their_headers_on_that_sdk(isolated, mon
     monkeypatch.setenv("OPENROUTER_API_KEY", "dummy-key")
     sent = []
     _socket_wire(monkeypatch, _peer(sent))
-    _chat("openai/gpt-5.6-sol", "sync")  # the named OpenRouter route keeps its transport unchanged
-    assert len(sent) == 1 and _identity(sent[0]) == OPENROUTER_APP_HEADERS
+    with pytest.raises(RuntimeError, match="redirect-free client for OpenRouter"):
+        _chat("openai/gpt-5.6-sol", "sync")
+    assert sent == []
+
+
+def test_direct_route_retains_default_headers_without_sdk_http_client(monkeypatch):
+    import openai
+    from ouroboros.llm import LLMClient
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", None)
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-key")
+    sent = []
+    _socket_wire(monkeypatch, _peer(sent))
+    llm = LLMClient()
+    target = llm._resolve_remote_target("openai::gpt-5.2")
+    assert target.get("follow_redirects") is not False
+    target["default_headers"] = {"X-Test-Direct": "direct-header"}
+    llm._new_remote_client(target).chat.completions.create(model=target["resolved_model"], messages=_MESSAGES)
+    [request] = sent
+    assert request.url.host == "api.openai.com" and request.headers["x-test-direct"] == "direct-header"
 
 
 @pytest.mark.parametrize("bundle", [False, True], ids=["proxy", "proxy_and_extra_ca"])

@@ -37,12 +37,34 @@ def seed_skills(root: pathlib.Path, settings: dict, *, provider_ready: bool) -> 
 
 
 def reconcile_projects(root: pathlib.Path) -> None:
-    """Register any pre-existing data/projects/<id>/ store whose row is missing, so an inherited
-    project's raw chat is partitioned (reserved_project_chat_ids, the multi-project isolation SSOT)
-    before the supervisor routes a turn. Idempotent and never prunes."""
+    """Initialize a first Project registry, restore a certified copy, or reconcile the existing rooms."""
     from ouroboros.projects_registry import reconcile_projects as reconcile
 
     reconcile(root)
+
+
+def recover_dialogue(root: pathlib.Path, repo_dir: pathlib.Path) -> None:
+    """Without a supervisor, start the boot-only look in the same maintenance slot."""
+    from ouroboros.maintenance import child
+
+    child.tick(root, repo_dir, after_dialogue=lambda: reconcile_projects(root))
+
+
+def resume_peer_replies(root: pathlib.Path) -> None:
+    """Once boot recovery reconciled their producers (``server_maintenance._run_startup_task_recovery``, on either
+    boot path): the replies a restart left owed to linked Ouroboroses, from their addressed records only
+    (``peer_replies.resume_owed``), never a scan of history, plus startup channel announcements (R6)."""
+    from ouroboros.peer_channel import announce_existing_channels_at_start
+    from ouroboros.peer_replies import resume_owed
+
+    try:
+        resume_owed(root)
+    except Exception:  # noqa: BLE001 - a boot step never fails over an owed reply; its record stays for a later start
+        log.warning("owed peer replies were not resumed", exc_info=True)
+    try:
+        announce_existing_channels_at_start(root)
+    except Exception:  # noqa: BLE001
+        log.warning("peer channels were not announced at startup", exc_info=True)
 
 
 def remember_log_listings(root: pathlib.Path) -> threading.Thread:
@@ -191,6 +213,37 @@ async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
     log.info("Host Service API listening on %s:%d", DEFAULT_HOST_SERVICE_HOST, host_port)
 
 
+async def serve_peer_door(root: pathlib.Path, boot: Any, *, supervisor_ready_event: Any = None,
+                          repo_dir: Any = None) -> None:
+    """Start the dedicated peer letters door on the ASGI loop (POSIX only; failure logs and leaves main server up)."""
+    from ouroboros.peer_door import serve_peer_door as _serve_peer_door
+
+    await _serve_peer_door(root, boot, supervisor_ready_event=supervisor_ready_event, repo_dir=repo_dir)
+
+
+async def stop_embedded_services(boot: Any) -> None:
+    """Shut down embedded ASGI listeners (Host Service and peer letters door) and close their bound sockets."""
+    from contextlib import suppress
+
+    for prefix in ("peer_door", "host_service"):
+        server = getattr(boot, f"{prefix}_server", None)
+        task = getattr(boot, f"{prefix}_task", None)
+        listener = getattr(boot, f"{prefix}_listener", None)
+        if server is not None:
+            with suppress(Exception):
+                server.should_exit = True
+        if task is not None:
+            with suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                await asyncio.wait_for(task, timeout=5)
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                    await asyncio.wait_for(task, timeout=2)
+        if listener is not None:
+            with suppress(Exception):
+                listener.close()
+
+
 def stop_extension_loop(timeout: float = 5.0) -> None:
     """Cancel the extension loop so a skill ``finally`` still runs on shutdown."""
     try:
@@ -220,6 +273,36 @@ def mcp_startup() -> None:
     # Read the saved document when the step runs, never the early boot snapshot,
     # and without waiting for a Save: one that changes MCP applies its own event.
     configuration_changed(load_settings(), reason="startup")
+
+
+def hold_interrupted_reset(root: pathlib.Path, document: BootDocument) -> bool:
+    """Report the recoverable boot failure before admitting a single writer of the old profile. The boot's own
+    custody retries still run (``_retry_previous_stops``): the repeated Reset proves the previous work stopped
+    from those records, and nothing else of that profile starts."""
+    from supervisor.state_initialization import reset_status
+
+    if reset_status(root)["status"] != "interrupted":
+        return False
+    reason = "Reset was interrupted. Open Settings → This computer → About and confirm Reset all data again."
+    document.step_ended("reset", error=reason)
+    document.fail(reason)
+    threading.Thread(target=_retry_previous_stops, args=(root,), name="reset-hold-custody", daemon=True).start()
+    return True
+
+
+def _retry_previous_stops(root: pathlib.Path) -> None:
+    """What every start does first for the generation before it, kept while the profile is held: retry its
+    stamped stops, then end the task and session processes its ledger still names, by measured identity
+    (``reap_orphaned_processes``). Installation daemons stay, and no task is running to own anything."""
+    try:
+        from ouroboros.claudexor_daemon import CUSTODY_PURPOSE
+        from ouroboros.owned_shutdown import finish_unconfirmed_stops
+        from ouroboros.process_custody import reap_orphaned_processes
+
+        finish_unconfirmed_stops(root)
+        reap_orphaned_processes(root, running_task_ids=set(), retained_purposes={CUSTODY_PURPOSE})
+    except Exception:
+        log.warning("The boot held for Reset could not retry the previous generation's stops", exc_info=True)
 
 
 def wait_store_published(root: pathlib.Path, stop: threading.Event, document: BootDocument = BOOT) -> None:

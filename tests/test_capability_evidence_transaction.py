@@ -104,7 +104,9 @@ def test_disjoint_records_of_all_three_writer_modules_survive_a_paused_holder(tm
                                                  base_url=OPENROUTER) in data["response_limits"]
     assert "observed-route" in data["main_windows"]
     assert "vendor/dense" in data["token_density"]
-    assert ce.route_fingerprint(provider="openrouter", model="vendor/acked") in data["owner_acks"]
+    fp = ce.route_fingerprint(provider="openrouter", model="vendor/acked")
+    assert any(record["route_fp"] == fp and record["window_tokens"] == 200000
+               for record in data["owner_acks"].values())
     assert "fixture-key" not in ce._store_path(root).read_text(encoding="utf-8")
 
 

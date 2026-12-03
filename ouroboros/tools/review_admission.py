@@ -51,6 +51,7 @@ import pathlib
 import subprocess
 from typing import Any, Optional, Sequence, Tuple
 
+
 log = logging.getLogger(__name__)
 
 # A managed resolution stages the whole two-parent merge tree by contract: the
@@ -127,17 +128,17 @@ def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surf
     return outcome
 
 
-def triad_fit_note(touched_paths: Sequence[str]) -> str:
-    """What a packet says in place of the full snapshots it dropped to fit the strictest reviewer."""
+def triad_fit_note() -> str:
+    """What a packet says in place of the full snapshots it dropped to fit the strictest reviewer; the touched paths
+    are the packet's own "Changed files" list, not repeated here."""
     return ("TRIAD FIT NOTE: Full post-change snapshots were omitted because they duplicate the complete staged diff "
-            "and would exceed the strictest configured reviewer's input limit. Every touched path is listed below; "
-            "all added/deleted lines remain in the staged diff.\n\n"
-            + ("\n".join(f"- {path}" for path in touched_paths) or "(no paths reported)"))
+            "and would exceed the strictest configured reviewer's input limit. Every touched path is listed under "
+            "\"Changed files\"; all added/deleted lines remain in the staged diff.")
 
 
 def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                      diff_text: str, changed: str, target_repo, ctx=None,
-                     subject=None, slots: Optional[list] = None, compact_diff=None) -> tuple:
+                     subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None) -> tuple:
     """The api pack's guaranteed-fit ladder (P3 one-pass): drop only evidence
     duplicated by the complete staged diff — full snapshots first, then unchanged
     diff context. Each api slot's limit uses its REAL window from Capability
@@ -150,7 +151,10 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     this pack at all (5.2/5.7): they retrieve with their own tools.
     ``compact_diff`` is a frozen subject's own -U0 rendering (a zero-argument
     callable); without it the rung re-captures the staged diff of
-    ``target_repo``. Returns ``(prompt, stable_prefix_len, block_message_or_empty)``."""
+    ``target_repo``. On the rendering the ladder ends with, the packet's own size
+    settles what the governance inline share selected (``assemble.settle``,
+    ``governance_context.settled_by_fit``): the refusal below is the irreducible
+    packet's. Returns ``(prompt, stable_prefix_len, block_message_or_empty)``."""
     # Resolved through the review-module namespace on purpose: these names are
     # documented monkeypatch seams pinned by the fit-ladder tests.
     from ouroboros.tools import review as _rv
@@ -180,13 +184,16 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
         ))
 
     estimate_tokens = _rv.estimate_tokens
-    slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
-    input_limit = _rv._quorum_input_token_limit(keys, slot_limits)
-    prompt, stable_prefix_len = assemble(current_files_section, diff_text)
+    # ``calibrated``: the input limit a first pass of this ladder already measured (its fallback rendering's retry
+    # buys no second cold-density probe for the same route).
+    slot_limits = None if calibrated is not None else {key: _slot_input_limit(index) for index, key in enumerate(keys)}
+    input_limit = calibrated if calibrated is not None else _rv._quorum_input_token_limit(keys, slot_limits)
+    rung = (current_files_section, diff_text)  # the rendering the ladder is on: what a settled selection is measured in
+    prompt, stable_prefix_len = assemble(*rung)
     if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "compact_optional_evidence", None):
         assemble.compact_optional_evidence()
-        prompt, stable_prefix_len = assemble(current_files_section, diff_text)
-    if input_limit and estimate_tokens(prompt) > input_limit:
+        prompt, stable_prefix_len = assemble(*rung)
+    if input_limit and estimate_tokens(prompt) > input_limit and calibrated is None:
         # Cold-start density rung: every api slot the full prompt overflows and
         # whose route has no fresh witness gets ONE bounded probe on a slice of
         # this very prompt; a recorded witness re-sizes the slots once, then
@@ -217,9 +224,9 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
             slot_limits = {key: _slot_input_limit(index) for index, key in enumerate(keys)}
             input_limit = _rv._quorum_input_token_limit(keys, slot_limits)
     if input_limit and estimate_tokens(prompt) > input_limit:
-        touched_paths = [line.strip() for line in changed.splitlines() if line.strip()]
-        fit_note = triad_fit_note(touched_paths)
-        prompt, stable_prefix_len = assemble(fit_note, diff_text)
+        fit_note = triad_fit_note()
+        rung = (fit_note, diff_text)
+        prompt, stable_prefix_len = assemble(*rung)
         if input_limit and estimate_tokens(prompt) > input_limit:
             from ouroboros.tools.review_binary_context import StagedDiffUnavailable
             from ouroboros.tools.review_subject import capture_review_diff
@@ -235,8 +242,25 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
             except StagedDiffUnavailable:
                 compact = ""  # keep the hardened full diff; the gate below blocks if it still overflows
             if compact.strip():
-                prompt, stable_prefix_len = assemble(fit_note, compact)
+                rung = (fit_note, compact)
+                prompt, stable_prefix_len = assemble(*rung)
     prompt_tokens = estimate_tokens(prompt)
+    if input_limit and prompt_tokens > input_limit and getattr(assemble, "fallback", None):
+        assemble.fallback()  # the governance selection that fit before (``GovernanceContext.fallback``), once
+        assemble.fallback = None
+        return fit_triad_prompt(api_models, assemble, current_files_section, diff_text, changed, target_repo, ctx=ctx,
+                                subject=subject, slots=slots, compact_diff=compact_diff, calibrated=input_limit)
+    if input_limit and getattr(assemble, "settle", None):
+        # The inline share was provisional; this rendering's own size settles it (``settled_by_fit``, #4419).
+        from ouroboros.tools.governance_context import settled_by_fit
+
+        def measure(candidate) -> int:
+            assemble.settle(candidate)
+            return estimate_tokens(assemble(*rung)[0])
+
+        assemble.settle(settled_by_fit(assemble.governance(), prompt_tokens, input_limit, measure))
+        prompt, stable_prefix_len = assemble(*rung)
+        prompt_tokens = estimate_tokens(prompt)
     if not input_limit or prompt_tokens > input_limit:
         # The split imperative is structurally impossible for a managed
         # resolution — its terminal REPLACES the clause (never appends the
@@ -384,7 +408,7 @@ Run the shared semantic-breadth guard before returning:
 - Output ONLY a valid JSON array.  No markdown fences, no text outside the JSON.
 
 The governance documents this change activates follow below, then its evidence.
-Navigation maps identify sources not delivered to this tool-free packet row;
+Navigation maps index sources and ranges, not rule text. This row has no tools;
 state uncertainty where the supplied evidence cannot establish a rule.
 """
 
@@ -410,6 +434,9 @@ PACKET_TEMPLATE_DYNAMIC = """\
 """
 
 
+CHANGED_FILES_ARE_HEADINGS = "Every touched path is a `###` heading under \"Current touched files\" above."
+
+
 def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: Any, goal_section: str,
                            scope_section: str, files_section: str, diff_text: str, changed_files: str,
                            rebuttal_section: str = "", review_history_section: str = "",
@@ -421,6 +448,9 @@ def assemble_packet_prompt(*, layer: str, checklist_section: str, governance: An
     from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT
 
     stable_inline = str(getattr(governance, "stable_inline", "") or "")
+    paths = [path.strip() for path in changed_files.splitlines() if path.strip()]
+    if paths and all(f"\n### {path}\n" in f"\n{files_section}" for path in paths):  # each already a file heading
+        changed_files = CHANGED_FILES_ARE_HEADINGS
     tail = "\n\n".join(part for part in (str(getattr(governance, "selected_inline", "") or ""),
                                           str(getattr(governance, "navigation", "") or "")) if part.strip())
     stable = PACKET_TEMPLATE_STABLE.format(
@@ -449,7 +479,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
     from ouroboros.owner_words import reviewer_words_material
     from ouroboros.review_words import words_material
     from ouroboros.preflight_receipts import execution_material
-    from ouroboros.reference_books import BOOK_GROWTH_RULE
+    from ouroboros.reference_books import BOOK_GROWTH_RULE, CHAPTER_BAND_RULE
     from ouroboros.review import DIFF_PULSE_QUESTION
     from ouroboros.review_evidence import evidence_material
     from ouroboros.review_history import history_material
@@ -463,7 +493,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
 
     every = [*intent_material(), *wave_label_material(), *round_material(), *history_material(), *words_material(),
              *reviewer_words_material(), *execution_material(), *managed_material((True,)),
-             *((DIFF_PULSE_QUESTION, BOOK_GROWTH_RULE) if layer == "body" else ())]
+             *((DIFF_PULSE_QUESTION, BOOK_GROWTH_RULE, CHAPTER_BAND_RULE) if layer == "body" else ())]
     if not packet:
         return every, [], [*retrieving_material(layer), *evidence_material(("session", "native")),
                            *managed_material((False,))] if retrieving else []
@@ -472,7 +502,7 @@ def change_brief_words(layer: str, *, packet: bool = True, retrieving: bool = Tr
         layer=layer, checklist_section="⟨checklist⟩", governance=governance, goal_section="⟨goal⟩", scope_section="⟨scope⟩",
         files_section="⟨files⟩", diff_text="⟨diff⟩", changed_files="⟨paths⟩", rebuttal_section="⟨rebuttal⟩",
         review_history_section="⟨history⟩", task_evidence_section="⟨evidence⟩")
-    packet_words = [prompt, *packet_head_material(layer), triad_fit_note(["⟨path⟩"]), triad_fit_note([]),
+    packet_words = [prompt, *packet_head_material(layer), triad_fit_note(), CHANGED_FILES_ARE_HEADINGS,
                     pack_omission_note(["⟨path⟩"]), pack_exclusion_note(["⟨path⟩"], ["⟨path⟩"]),
                     *evidence_material(("packet",))]
     return every, packet_words, [*retrieving_material(layer), *evidence_material(("session", "native")),
@@ -726,7 +756,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     from ouroboros.preflight_receipts import execution_section
 
     goal_text, execution = goal_with_author_questions(goal, author_questions), execution_section(preflight_execution)
-    pulse = review_subject_pulse(review_root, layer, frozen_subject.managed)
+    pulse = review_subject_pulse(review_root, layer, frozen_subject.managed, frozen_subject)
     goal_section = build_goal_section(goal_text, scope, commit_message, owner_words, execution, pulse)
     scope_section = build_scope_section(scope)
     rebuttal_section = build_rebuttal_section(review_rebuttal)
@@ -761,7 +791,9 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
 
     words = frozen_subject.review_words
 
-    touched_paths = [path for _status, path in frozen_subject.name_status] if frozen_subject.name_status else [
+    # A managed resolution reviews its delta and its conflict anchors, as the gate does (``touched_paths``).
+    touched_paths = frozen_subject.managed.touched_paths() if frozen_subject.managed is not None else [
+        path for _status, path in frozen_subject.name_status] if frozen_subject.name_status else [
         p.strip() for p in str(_rv.run_cmd(["git", "diff", "--cached", "--name-only"], cwd=review_root) or "").splitlines() if p.strip()]
     slot = ReviewSlot(slot_id=slot_id, model=model, session_profile=str(_field("session_profile") or ""),
                       use_local=_field("use_local", None))
@@ -794,6 +826,17 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
         words_section = words.omission()
     if words_section:
         _assemble.compact_optional_evidence = _compact_words
+
+    def _fallback():  # the older selection, with the words compaction undone: they may fit beside it whole
+        nonlocal governance, words_section
+        governance, words_section = governance.fallback, full_words
+    full_words = words_section
+    _assemble.fallback = _fallback if getattr(governance, "fallback", None) else None
+
+    def _settle(candidate):  # the fit ladder's last word on what the inline share selected
+        nonlocal governance
+        governance = candidate
+    _assemble.governance, _assemble.settle = (lambda: governance), _settle
 
     prompt, stable_len, fit_error = fit_triad_prompt(
         [model], _assemble, files_section, frozen_subject.diff_text, changed, str(review_root), ctx=None,
@@ -886,12 +929,12 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
     if not seats:
         return None
     from ouroboros.review_substrate import review_usage_category
-    from ouroboros.tools.review_helpers import review_wave_binding_fence, review_wave_budget_gate
+    from ouroboros.tools import review_helpers as rh
 
     # Each seat is priced under the usage scope its substrate will SEND under
     # (surface category + slot), so its bound reads the seat's own observed
     # cache split — never the caller's warm transcript split.
-    admission = review_wave_budget_gate(
+    admission = rh.review_wave_budget_gate(
         ctx, surface="commit_gate",
         models=[seat["model"] for seat in seats],
         prompt_chars=[seat["prompt_chars"] for seat in seats],
@@ -904,6 +947,11 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
     )
     if admission is None:
         return None
+    if (authority := rh.review_wave_authority_clause(admission)) is not None:
+        return ("⚠️ REVIEW_BLOCKED: Review wave declined before dispatch ($0 spent). "
+                f"Refused because {authority[0]}; no budget exhaustion was claimed. "
+                f"No reviewer seat of the wave was dispatched: {authority[1]}, then retry this review.")
+    from ouroboros._usage_money import known_room
     from ouroboros.cost_projection import uncounted_money_text, usd_text
 
     def usd(value):
@@ -913,29 +961,28 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
     bounds = list(admission.get("slot_bounds") or []) + [None] * len(seats)
     wave, remaining = admission.get("estimated_wave_usd"), admission.get("remaining_usd")
     limit, known = admission.get("limit_usd"), admission.get("known_usd")
-    root_remaining = None if limit is None or known is None else max(0.0, float(limit) - float(known))
-    if admission.get("binding_axis") == "global":
-        # The refusal names the fence that binds and the knob that moves it — never
-        # a per-task fence the wave would have fit.
-        fence = (
-            f"the global budget TOTAL_BUDGET {usd(admission.get('global_limit_usd'))}: "
-            f"known spend={usd(admission.get('global_known_usd'))} across every task{_beside(admission, 'global_')}, "
-            f"remaining={usd(remaining)}; the per-task budget fence "
-            f"{usd(limit)} alone would leave {usd(root_remaining)}"
-        )
+    root_remaining = None if limit is None or known is None else max(0.0, float(known_room(limit, known)))
+    axes = list(admission.get("binding_axes") or ([admission["binding_axis"]] if admission.get("binding_axis") else []))
+    global_rem = admission.get("global_remaining_usd")
+    global_fence = (f"the global budget TOTAL_BUDGET {usd(admission.get('global_limit_usd'))}: "
+                    f"known spend={usd(admission.get('global_known_usd'))} across every task{_beside(admission, 'global_')}, "
+                    f"remaining={usd(global_rem if 'global' in axes and len(axes) > 1 else remaining)}")
+    work_fence = (f"the {rh.review_wave_work_fence(admission, usd(limit))}: known spend={usd(known)}{_beside(admission)}, "
+                  f"remaining={usd(root_remaining if len(axes) > 1 else remaining)}")
+    if "global" in axes and any(axis in {"root", "group"} for axis in axes):
+        fence = " and ".join(global_fence if axis == "global" else work_fence for axis in axes if axis in {"global", "root", "group"})
+    elif "global" in axes:
+        fence = f"{global_fence}; the per-task budget fence {usd(limit)} alone would leave {usd(root_remaining)}"
+    elif global_rem is None or float(global_rem) > 1e-9:
+        fence = f"{work_fence}; the global budget {usd(admission.get('global_limit_usd'))} alone would leave {usd(global_rem)}"
     else:
-        label = "whole-work billing-group budget fence" if admission.get("binding_axis") == "group" else "per-task budget fence"
-        fence = (
-            f"the {label} {usd(limit)}: known spend={usd(known)}{_beside(admission)}, "
-            f"remaining={usd(remaining)}; the global budget "
-            f"{usd(admission.get('global_limit_usd'))} alone would leave {usd(admission.get('global_remaining_usd'))}"
-        )
-    remedy = review_wave_binding_fence(admission)[1]
+        fence = work_fence
+    remedy = rh.review_wave_binding_fence(admission)[1]
     return (
-        "⚠️ REVIEW_BLOCKED: commit-gate review wave declined before dispatch ($0 spent). "
+        "⚠️ REVIEW_BLOCKED: Review wave declined before dispatch ($0 spent). "
         f"Known spend has reached {fence}. The wave's reservation upper bound would have been {usd(wave)} ("
         + "; ".join(f"{s['surface']}:{s['slot_id']} {s['model']} {usd(bounds[i])}" for i, s in enumerate(seats))
-        + f"). No reviewer seat of the wave was dispatched: {remedy}, then retry the same commit."
+        + f"). No reviewer seat of the wave was dispatched: {remedy}, then retry this review."
     )
 
 

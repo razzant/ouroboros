@@ -170,8 +170,10 @@ def test_memory_step_passes_the_actual_window_and_current_transcript(tmp_path, m
 
         def reproject_for_route(*, window_tokens, known_window, ratio, output_reserve, admitted,
                                 tool_schemas, start_mode, current_messages, refused_tokens, measured_input_tokens,
-                                reasoning_effort):
+                                reasoning_effort, tool_frames, unsent_start):
+            assert unsent_start is True  # no request of this fixture has been read (``start_unread``)
             assert measured_input_tokens is None  # this fixture has no prepared-input anchor
+            assert tool_frames is None  # no resident schemas: no route schema frame to price
             assert admitted is True  # a view under way is read at the line its own requests go out at
             assert reasoning_effort == "high"  # the round's effort: the request shape its measurement counted
             seen.append({"window": window_tokens, "known": known_window, "mode": start_mode,
@@ -246,7 +248,7 @@ def test_facts_line_names_room_money_and_tariff_as_known_or_unknown(tmp_path, mo
     for part in ("window 500,000", "target 250,000",
                  "input ~120,000 before this line (round 3 accepted 110,000, +10,000 since)",
                  f"predicted free ~{free:,}", f"target room {room:,} (reply floor 65,536)",
-                 "largest unit:2:3:", "own cost unknown",
+                 "largest by kind tool calls and results ×2 (unit:2:3:", "own cost unknown",
                  "shared wallet $12.50 known headroom (unreserved; shared with other tasks)",
                  "quota 3 of 10 this hour", "elapsed unknown (no recorded start)",
                  "no execution limit", "observed tool results 0 (0 errored)"):
@@ -322,6 +324,7 @@ def test_facts_refresh_for_changed_send_but_preserve_all_prior_rows(tmp_path, mo
     from copy import deepcopy
     from ouroboros import loop
     from ouroboros.loop_messages import append_context_facts
+    from ouroboros.loop_model_call import _presend_context_fit
 
     context = _ctx(tmp_path)
     monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([_fit()]))
@@ -329,6 +332,8 @@ def test_facts_refresh_for_changed_send_but_preserve_all_prior_rows(tmp_path, mo
     assert not append_context_facts(context, money={})
 
     for change in ("body", "schemas", "route", "effort", "stale"):
+        with _presend_context_fit(context) as admit:  # the earlier row went out: it is sent history
+            assert admit(SimpleNamespace(physical_context=None))
         if change == "body":
             context.messages.append({"role": "user", "content": "A newly arrived owner correction."})
         elif change == "schemas":
@@ -358,4 +363,114 @@ def test_facts_largest_components_include_core_and_schemas(tmp_path, monkeypatch
     monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([_fit()]))
     assert append_context_facts(context, money={})
     line = context.messages[-1]["content"]
-    assert "core and books" in line and "tool schemas" in line and "unit:2:3:" in line
+    assert "core and body map" in line and "tool schemas" in line and "tool calls and results" in line
+    assert "core and books" not in line
+
+
+def test_book_yields_are_offered_on_each_refused_view_after_the_passes(tmp_path, monkeypatch):
+    """A required handbook's yields follow the two passes, each offered on the view the last retry actually sent
+    (``loop_round_limits.book_yield_due``): a Max start the books rung lowered to Low reaches all three, one per further
+    refusal, while no request of it was read; a view without a required handbook, one a reply read, a delegated
+    child's, or a plan whose Low projection was never composed (the gate reads the plan's own ``low_projection``,
+    ``ContextFitPlan``'s composed field, never the projection callable alone) keeps the two passes as the whole
+    record (#3649, owner 23.11.2026, 1)."""
+    from ouroboros import loop, loop_model_call
+    from ouroboros.transcript_prefix import note_prefix_answer
+
+    for book, read, role, composed in ((40_000, False, None, True), (0, False, None, True), (40_000, True, None, True),
+                                         (40_000, False, "child", True), (40_000, False, None, False)):
+        context = _ctx(tmp_path)  # a Max start: no send recorded
+        context.context_fit_plan.core = SimpleNamespace(
+            delegated_focus=False, required_book_tokens=lambda book=book: book)  # the same in every mode
+        context.context_fit_plan.projection = lambda _mode, role=role: SimpleNamespace(
+            calibration_ratio=1.0, memory_facts={"role": role} if role else {})
+        if composed:  # a first contact composed this Low view: the plan carries it as its own field
+            context.context_fit_plan.low_projection = context.context_fit_plan.projection("low")
+        if read:
+            note_prefix_answer(context.accumulated_usage, {"prompt_tokens": 9_000, "completion_tokens": 10}, "m", False)
+        monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([_fit()]))
+        passes, sends = [], []
+
+        def apply(ctx, steps, *_a, **_kw):
+            passes.append(steps)
+            if steps == loop_model_call.REFUSAL_PASSES[1]:
+                ctx.active_context_mode = ctx.tools._ctx.active_context_mode = "low"  # the books rung lowered it
+            return True
+
+        def dispatch(ctx, _disposition, **_kwargs):
+            sends.append(ctx.active_context_mode)
+            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"  # refused again
+            return None, 0.0
+
+        monkeypatch.setattr(loop_model_call, "_apply_refusal_pass", apply)
+        monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
+        monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: _failed_capture())
+        assert loop_model_call._recover_context_overflow(context, _failed_capture(), 0.0)[0] is None
+        yields = loop_model_call.BOOK_YIELD_PASSES if book and not read and not role and composed else ()
+        assert passes == [*loop_model_call.REFUSAL_PASSES, *yields], (book, read, role, composed)
+        assert sends == ["max", "low", *(["low"] * len(yields))]
+
+
+def test_size_facts_count_each_producer_kind_as_one_part_from_typed_metadata_only():
+    """The facts line and a size refusal's terminal name what occupies the view by producer kind: nineteen small
+    review-decision rows are one part larger than one big tool result (C11, 27.11: the review rows were 47% of the
+    view, yet its largest single row was shown as "user ~36,406"). Kinds come from typed metadata only: a plain row
+    that merely starts with the review heading is an ordinary delivered row. The largest single part stays named. The
+    review rows are the review producer's own (``_index_message``), so the count follows whatever shape it writes."""
+    from ouroboros.context_view_facts import largest_parts, largest_parts_text
+    from ouroboros.review_history_view import _index_message
+
+    messages = [{"role": "system", "content": "Core."}, {"role": "user", "content": "The assignment."},
+                *(_index_message({"open": "d" * 4000}, "commit", f"/copy-{n}") for n in range(19)),
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "big result " * 3000},
+                {"role": "user", "content": "[Current review decisions]\n" + "spoof " * 500}]
+    ctx = SimpleNamespace(messages=messages, accumulated_usage={}, tool_schemas=[], context_fit_plan=None, active_effort="")
+    kinds = largest_parts(ctx, measured=False)
+    assert kinds[0][0] == "review decisions ×19" and kinds[0][1] > kinds[1][1]
+    unit = next(unit for unit in cc.context_units(messages, scope="dialogue") if messages[unit.start].get("tool_calls"))
+    assert kinds[1] == [f"tool calls and results ×2 ({unit.unit_id})", unit.context_size_tokens]  # named once
+    spoofed = largest_parts_text(largest_parts(SimpleNamespace(**{**vars(ctx), "messages": messages[:2] + messages[-1:]}),
+                                               measured=False))
+    assert "review decisions" not in spoofed and "other delivered rows" in spoofed
+
+
+def test_size_facts_name_a_compact_review_row_as_review_decisions():
+    """A resident review row written in the compact envelope (meta ``checkout`` with ``display: 1``: a subject its record
+    repeats and a remark its reason already holds are left out) is still counted as review decisions, through the review
+    producer's own writer (Fable REV3F C-F5, owed by the second of the two PRs to merge)."""
+    from ouroboros.context_view_facts import largest_parts
+    from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, _index_message
+
+    rows = [{"decision_kind": "review_part", "review_record_id": "rec-1", "finding_id": f"f{n}",
+             "subject": {"root": "/copy", "tree": "t1"}, "remark": [f"finding {n} " * 400],
+             "reason": {"findings": [f"finding {n} " * 400]}} for n in range(2)]
+    row = _index_message({"decision_rows": rows}, "commit", "/copy")
+    assert row[REVIEW_CONTEXT_INDEX_KEY].get("display") == 1 and "repo_root" not in row[REVIEW_CONTEXT_INDEX_KEY]
+    messages = [{"role": "system", "content": "Core."}, {"role": "user", "content": "The assignment."}, row]
+    ctx = SimpleNamespace(messages=messages, accumulated_usage={}, tool_schemas=[], context_fit_plan=None, active_effort="")
+    label = largest_parts(ctx, measured=False)[0][0]
+    assert label.startswith("review decisions") and "other delivered rows" not in label
+
+
+def test_facts_line_counts_each_kind_in_rows_and_names_the_largest_part_once(tmp_path):
+    """×N counts what it says, transcript rows: two batches of one call and two results are six rows of tool calls
+    and results (Astra rev1 C3, 27.11: the line said ×2). The largest single part is named once: after the kinds
+    while its kind holds other parts too, else beside its kind, never the same size said twice (rev1 C1)."""
+    from ouroboros.loop_messages import context_facts_line
+
+    context = _ctx(tmp_path)
+    for n, words in ((0, 3000), (1, 200)):
+        ids = [f"c{n}a", f"c{n}b"]
+        context.messages.append({"role": "assistant", "content": "", "tool_calls": [{"id": call, "type": "function",
+                                 "function": {"name": "read_file", "arguments": "{}"}} for call in ids]})
+        context.messages.extend({"role": "tool", "tool_call_id": call, "content": "prior result " * words} for call in ids)
+    big = next(unit for unit in cc.context_units(context.messages, scope="dialogue") if unit.start == 2)
+    line = context_facts_line(context, measured=False)
+    assert "largest by kind tool calls and results ×6 ~" in line
+    assert f"; largest single {big.unit_id} ~{big.context_size_tokens:,}" in line
+    del context.messages[5:]  # one batch left: its unit is its kind's only part
+    line = context_facts_line(context, measured=False)
+    assert f"largest by kind tool calls and results ×3 ({big.unit_id}) ~{big.context_size_tokens:,}" in line
+    assert "largest single" not in line and line.count(big.unit_id) == 1
