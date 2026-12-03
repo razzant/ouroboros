@@ -2936,6 +2936,20 @@ BESIDE_SIDEBAR = """async ({ dir, host, count, unbound }) => {
 }"""
 
 
+# The column read to its end, a finger's tap on the last notice's Retry, then on the × of the notice that is last after
+# it: what ran, what is left, and whether each control stood on the screen where it was tapped.
+TAPPED = """() => { const column = document.getElementById('toast-stack'); column.scrollTop = column.scrollHeight;
+    const last = [...column.querySelectorAll('.toast:not(.is-hiding)')].pop();
+    return { count: column.querySelectorAll('.toast:not(.is-hiding)').length, retried: window.__retried || 0,
+        retry: last?.querySelector('.toast-action')?.getBoundingClientRect().toJSON(),
+        close: last?.querySelector('.toast-dismiss')?.getBoundingClientRect().toJSON(), screen: innerHeight }; }"""
+
+
+def _tap_middle(page, box):
+    page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.wait_for_timeout(400)  # past the notice's leaving
+
+
 def _assert_beside(fact):
     """The bound column and its notices stand clear of the sidebar (a sub-pixel), on the sidebar's side in either
     direction, and the sidebar's own edge takes its press; lifted, the same column crosses it and takes that press."""
@@ -2947,29 +2961,37 @@ def _assert_beside(fact):
     assert bound['sidebar_takes_press'], ("the sidebar's edge is its own", fact)
 
 
-@pytest.mark.parametrize('width,height', [(820, 1180), (844, 390), (1230, 838)], ids=['tablet', 'landscape', 'wide'])
-def test_a_docked_page_notice_and_its_column_clear_the_sidebar(toast_ui, tmp_path, width, height):
+@pytest.mark.parametrize('width,height,touch', [(820, 1180, True), (844, 390, True), (1230, 838, False)],
+                         ids=['tablet', 'landscape', 'wide'])
+def test_a_docked_page_notice_and_its_column_clear_the_sidebar(toast_ui, tmp_path, width, height, touch):
     """Docked, the page's notice column is the room's (DESIGN "Notices"): with the sidebar dragged wide, neither a
     notice nor the column's border box (its shadow room and, once cut, its scrollbar) reaches over the sidebar, in
     either direction, on Telegram's expanded and fullscreen hosts; a press on the sidebar's edge stays the sidebar's.
-    In a wide window the notice keeps its own width."""
-    page = _room(toast_ui, width, height)
+    A tablet and a phone held sideways are pressed by a finger: in the cut column Retry runs once and a × closes its
+    own notice. In a wide window, by a mouse, the notice keeps its own width."""
+    page = _room(toast_ui, width, height, touch=touch)
     name = f'toast-beside-sidebar-{toast_ui["engine"]}-{width}x{height}'
-    facts = []
+    facts = {'cases': []}
     try:
         page.evaluate(SIDEBAR, '500px')
         for direction in ('ltr', 'rtl'):
             for host in ('', 'expanded', 'active'):
                 for count in (1, 8):
                     case = {'dir': direction, 'host': host, 'count': count}
-                    facts.append({**case, 'bound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': False}),
-                                  'unbound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': True})})
+                    facts['cases'].append({**case, 'bound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': False}),
+                                           'unbound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': True})})
         page.evaluate(BESIDE_SIDEBAR, {'dir': 'ltr', 'host': '', 'count': 8, 'unbound': False})
         setup_browser.capture(page, name)
+        if touch:
+            facts['before'] = page.evaluate(TAPPED)
+            _tap_middle(page, facts['before']['retry'])
+            facts['retried'] = page.evaluate(TAPPED)
+            _tap_middle(page, facts['retried']['close'])
+            facts['closed'] = page.evaluate(TAPPED)
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
-    for fact in facts:
+    for fact in facts['cases']:
         bound, unbound = fact['bound'], fact['unbound']
         assert bound['layout'] == 'docked', fact
         if fact['count'] > 1:
@@ -2978,10 +3000,12 @@ def test_a_docked_page_notice_and_its_column_clear_the_sidebar(toast_ui, tmp_pat
             assert bound['notices'] == unbound['notices'] and bound['border'] == unbound['border'], ('as before', fact)
             assert all(abs(notice['width'] - 420) < 0.5 for notice in bound['notices']), ('its own width', fact)
             continue
-        assert unbound['column_clear'] < -40, ('the case: unbounded, the column reaches over the sidebar', fact)
-        assert bound['column_clear'] >= -0.5, ('the column clears the sidebar', fact)
-        assert all(notice['clear'] >= 18 for notice in bound['notices']), ('every notice clears it', fact)
-        assert bound['sidebar_takes_press'] and not unbound['sidebar_takes_press'], ("the sidebar's edge is its own", fact)
+        _assert_beside(fact)
+    if touch:
+        before, retried, closed = facts['before'], facts['retried'], facts['closed']
+        assert before['count'] == 8 and before['retry']['bottom'] <= before['screen'], ('the case: Retry on screen', facts)
+        assert retried['retried'] == 1 and retried['count'] == 7, ('a tap on Retry runs it once and its notice goes', facts)
+        assert closed['retried'] == 1 and closed['count'] == 6, ('a tap on another × closes that notice alone', facts)
 
 
 def test_a_docked_column_clears_the_sidebar_at_another_interface_size(toast_ui, tmp_path):
