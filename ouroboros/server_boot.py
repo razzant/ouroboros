@@ -355,6 +355,71 @@ def wait_supervisor_outcome(ready: threading.Event, error: Callable[[], Optional
         raise RuntimeError(error())
 
 
+def colab_boot_source(server_file: str, configured: pathlib.Path, capture: Callable[..., str]) -> tuple[pathlib.Path, str]:
+    """The entry witness, imported server, configured checkout and post-import HEAD must agree.
+
+    ``capture`` owns this generation's source baseline; on Colab it publishes only that agreed SHA (else unknown),
+    so Updates never shows a later checkout as running. Other checkouts keep their plain baseline."""
+    from ouroboros import _SERVER_ENTRY_SOURCE, _git_head
+    from supervisor.git_ops_updates import colab_checkout_kind
+
+    repo, served = pathlib.Path(server_file).resolve().parent, [""]
+
+    def confirm(after: str) -> str:
+        after = after or _git_head(configured / ".git")  # a ref store the file reader cannot read (reftable)
+        served[0] = after if repo == configured.resolve() and _SERVER_ENTRY_SOURCE == (str(repo), after) else ""
+        return served[0]
+
+    capture(configured, confirm=confirm if colab_checkout_kind(configured) else None)
+    return repo, served[0]
+
+
+def colab_update_bootstrap(ready: threading.Event, done: threading.Event, error: Callable[[], Optional[str]],
+                           stop: threading.Event, bootstrap_ok: Callable[[], Optional[bool]], repo: pathlib.Path,
+                           data: pathlib.Path, branches: Callable[[], tuple[str, str]]) -> Optional[bool]:
+    """Store failure or interruption leaves Update alone; a completed supervisor failure spends a boot attempt.
+    Without a provider, Update can use the checkout smoke after the boot steps finish; adoption cannot."""
+    while (phase := BOOT.phase(supervisor_done=done.is_set())) not in ("ready", "failed"):
+        if stop.wait(0.1):
+            return None
+    if stop.is_set() or phase == "failed":
+        return None
+    ok = bootstrap_ok()
+    if ok is False or error():
+        return False
+    if not ready.is_set():
+        return None
+    if ok is None:
+        from supervisor import git_ops
+
+        try:
+            git_ops.init(repo, data, "", *branches())
+            ok = git_ops.import_test()["ok"]
+        except Exception:
+            log.warning("Colab bootstrap could not smoke the providerless checkout", exc_info=True)
+            return None
+    return None if stop.is_set() else bool(ok)
+
+
+def colab_boot_gate(server: Any, finalize: Callable[..., dict]) -> Optional[tuple]:
+    """``(ready, bootstrap_ok, finalize, supervisor_ready)`` for a Colab boot, ``None`` when Update stays alone.
+
+    Finalization is bound to this generation's entry witness; without one the finalizer reports a mismatch and the
+    pending update waits for a generation that can prove its source. Supervisor startup alone does not prove the newly
+    adopted tree passed its bootstrap, and a providerless smoke never makes adoption ready."""
+    source = server._COLAB_BOOT_SOURCE
+    ready = colab_update_bootstrap(server._supervisor_ready, server._supervisor_init_done, lambda: server._supervisor_error,
+                                   server._supervisor_stop, lambda: server._bootstrap_ok, server.REPO_DIR, server.DATA_DIR,
+                                   server._runtime_branch_defaults) if source[1] else False
+    if ready is None or any(e.is_set() for e in (server._supervisor_stop, server._restart_requested, server._exit_signalled)):
+        return None
+    supervisor_ready = (server._supervisor_ready.is_set() and server._supervisor_init_done.is_set()
+                        and not server._supervisor_error)
+    from functools import partial
+
+    return ready, ready, partial(finalize, boot_source=source), supervisor_ready
+
+
 _head_start: Optional[Future] = None  # the latest provider-ready lifespan's (prepare_event_queue); a done one is inert
 
 

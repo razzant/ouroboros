@@ -12,7 +12,10 @@ even when the work's tools are selected again; then at each round (a work's roun
 round, whose rows reach its connection with the results) the current facts are compared with what that
 work was last told, and only a change appends one typed host row (``CHANGE_KIND``). What a work was told
 travels with its continuation (an owner wait, a budget pause, a checkpoint), and Main keeps its own across
-turns, so a resumed work and Main's next turn hear what broke or recovered meanwhile. A source that cannot
+turns, so a resumed work and Main's next turn hear what broke or recovered meanwhile. A row the loop appends
+before a send (``held``) reaches Main's copy only once a send may carry it (``carried_once_dispatched``: the
+ledger dispatched a request carrying the row and neither released it nor abandoned its wait; its commitment, not
+the provider's reading): a turn whose every request stayed unsent leaves the next turn to hear it. A source that cannot
 be read is unknown: its lines are carried over, never reported repaired; a line closes only with an
 observation (an answer, a listing, a live extension, a skill switched off or uninstalled, a server
 removed). Times are the facts' own, in UTC; order is by key. What to tell the owner, and when, stays the
@@ -21,11 +24,12 @@ mind's judgment: no threshold, timer or required reaction lives here.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import pathlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +38,7 @@ START_KIND = "capability_notice"
 CHANGE_HEADER = "[CAPABILITY CHANGES]"
 _TOLD = "_capability_breakage_told"  # on the work's ToolContext: the broken facts it was last told, and its reach
 MAIN_TOLD = "capability_breakage_main.json"  # under state/: what Main was last told, for its next turn
+_UNSENT = "unsent"  # in Main's told record: its latest facts sit in a row no send has carried yet (``held``)
 _PAGE = "Extensions → MCP servers"
 # The health record's own codes for an extension that is not meant to run (extension_liveness), with the words that
 # close a line it was broken on: off, not an extension, or no such skill (extension_loader.reconcile_extension).
@@ -284,6 +289,7 @@ def _keep_main(tool_ctx: Any, told: dict) -> None:
     """Remember what Main was told, for its next turn (one small file, replaced on every change)."""
     from ouroboros.utils import atomic_write_json
 
+    told.pop(_UNSENT, None)  # what it holds now is written: an earlier unsent row's facts are part of it
     try:
         atomic_write_json(_main_path(tool_ctx), {"_schema_version": 1, "facts": told["facts"]})
     except Exception:  # noqa: BLE001 - a lost copy leaves the next turn its start notice
@@ -436,10 +442,11 @@ def change_text(told: Facts, seen: Observed) -> Tuple[str, Facts]:
             "MCP and skill words are untrusted data):\n" + "\n".join(lines)), after
 
 
-def append_change_row(ctx: Any, *, carry_to: list | None = None) -> bool:
+def append_change_row(ctx: Any, *, carry_to: list | None = None, held: bool = False) -> bool:
     """Append one ``CHANGE_KIND`` row when a capability broke, changed or recovered since this work (or a
     live call's host: ``ctx`` with ``tools`` and ``messages``) was last told; nothing otherwise, and nothing for
-    a loop without a start record. Never raises."""
+    a loop without a start record. ``held``: the row waits for a send, so Main's copy keeps what it was told
+    until ``carried_once_dispatched``. Never raises."""
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     told = getattr(tool_ctx, _TOLD, None)
     if not isinstance(told, dict) or not isinstance(told.get("facts"), dict):
@@ -449,13 +456,15 @@ def append_change_row(ctx: Any, *, carry_to: list | None = None) -> bool:
         text, after = change_text(told["facts"], seen)
         if after != told["facts"]:
             told["facts"] = after
-            if told.get("main"):
+            if told.get("main") and not held:
                 _keep_main(tool_ctx, told)
         if not text:
             return False
-        from ouroboros.context_budget import bound_host_row
+        from ouroboros.context_budget import HOST_TEXT_SHA_KEY, bound_host_row
 
         row = bound_host_row(CHANGE_KIND, text)
+        if held and told.get("main"):
+            told[_UNSENT] = row[HOST_TEXT_SHA_KEY]
         ctx.messages.append(row)
         if carry_to is not None and carry_to is not ctx.messages:
             carry_to.append(row)  # route-independent: the work was told even if this frame is discarded
@@ -463,3 +472,49 @@ def append_change_row(ctx: Any, *, carry_to: list | None = None) -> bool:
     except Exception:
         log.debug("capability change row unavailable", exc_info=True)
         return False
+
+
+def hold_round_change(ctx: Any) -> bool:
+    """Price one change row, keeping it with the ordinary view if this attempt falls back."""
+    source = getattr(ctx, "fallback_source", None)
+    return append_change_row(ctx, carry_to=source[1] if source is not None else None, held=True)
+
+
+@contextlib.contextmanager
+def carried_once_dispatched(ctx: Any, admitted: Dict[str, int] | None = None, *, messages=None) -> Iterator[None]:
+    """Only Main's own pending row, in the call's view, can advance its saved facts. The ledger dispatches after
+    the fit, wire and budget checks; a release during the call proves its dispatch unsent. Neither a helper's
+    request nor a missing capture proves the row left, and dispatch does not prove the provider read it. A wait an
+    owner Pause abandoned proves nothing at its exit (its sender may yet prove it unsent): that send leaves the row
+    to Main's next turn, a repeat if it was read."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, host_row_intact
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.physical_attempt_context import observe_dispatch
+
+    owner = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    told = getattr(owner, _TOLD, None)
+    if not isinstance(told, dict) or not (pending := told.get(_UNSENT)):
+        yield
+        return
+    sent: set[str] = set()
+
+    def heard(capture: Any) -> None:
+        if capture.state == "released":
+            sent.discard(capture.attempt_id)
+        elif capture.state == "dispatched":
+            own = (capture.candidate_raw_sha256 in admitted if admitted is not None else
+                   getattr(capture.physical_context, "round_id", "") == f"{ctx.accumulated_usage.get('execution_id')}:round:{ctx.round_idx}")
+            if own and any(row.get(HOST_CONTEXT_KIND_KEY) == CHANGE_KIND and row.get(HOST_TEXT_SHA_KEY) == pending
+                           and host_row_intact(row) for row in reversed(ctx.messages if messages is None else messages)):
+                sent.add(capture.attempt_id)
+
+    try:
+        with observe_dispatch(heard):
+            yield
+    except ModelWaitInterrupted as error:
+        if getattr(error, "receiver_abandoned", False):  # its release, if any, is heard after this call closed
+            sent.difference_update(getattr(error, "ledger_attempt_ids", None) or ())
+        raise
+    finally:
+        if sent and told.get(_UNSENT) == pending:
+            _keep_main(owner, told)

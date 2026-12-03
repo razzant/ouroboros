@@ -139,6 +139,13 @@ test('the MCP servers list: the client switch is a plain row, each server is a h
     assert.equal(inside(slack, '[data-entry-sign-in]').textContent, 'Sign in');
     assert.equal(inside(head(page.container, 'files'), '[data-entry-sign-in]'), null);
     assert.equal(inside(slack, '[data-entry-switch]').hasAttribute('checked'), true);
+    // Where its press leads is said right after the name; Sign in, when asked for, then the switch end the row, the
+    // switch alone at the very end (#4373 item 10).
+    for (const id of ['slack', 'files']) {
+        const server = head(page.container, id);
+        assert.deepEqual([Boolean(inside(inside(server, '.ui-row-title'), '.ui-door-sign')), inside(inside(server, '.ui-row-actions'), '.ui-door-sign'),
+            inside(server, '.ui-row-actions').children.at(-1).className], [true, null, 'ui-switch'], id);
+    }
     assert.equal(lead(), 'All MCP servers are off. Their settings are kept.', 'the client\'s switch changes what the status says');
     // Pressing a head opens that server's page; Add opens the unsaved one.
     await page.press(inside(slack, '[data-entry-open]'));
@@ -1176,7 +1183,7 @@ test('a lone fallback keeps its chevron and Remove; the order arrows come with a
     await page.press(remove('fallback/2'));
     assert.equal(page.server.values.OUROBOROS_MODEL_FALLBACKS, 'anthropic::claude-a');
     assert.equal(moves('fallback/1').length, 0);
-    assert.ok(inside(head(page.container, 'fallback/1'), '.settings-row-chevron'), 'its door stays');
+    assert.ok(inside(inside(head(page.container, 'fallback/1'), '.ui-row-actions'), '.ui-door-sign'), 'its door stays, at the end: it has no switch');
     assert.equal(toneOf(remove('fallback/1')), 'btn-danger');
     // A second saved elsewhere (its own page, another device): the arrows return.
     page.server.values.OUROBOROS_MODEL_FALLBACKS = 'anthropic::claude-a, openai::gpt-b';

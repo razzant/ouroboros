@@ -321,7 +321,9 @@ class Reply:
             normalized = native_error_body(frame)
             if normalized is frame:
                 normalized = {"error": {"message": str(frame["error"]), "type": "ollama_stream_error"}}
-            raise ProviderStreamError(normalized)
+            error = ProviderStreamError(normalized)
+            error.adapter_typed_body = True  # its code and type are this adapter's reading of the frame's words
+            raise error
         if frame.get("done") is True:
             self.final = frame
             self._terminal_usage(frame)

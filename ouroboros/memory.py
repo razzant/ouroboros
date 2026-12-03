@@ -118,7 +118,10 @@ def _history_timestamp(value: Any, *, field: str = "ts") -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def chat_history_filter(filters: Mapping[str, str], search: str):
+def chat_history_filter(
+    filters: Mapping[str, str], search: str, *, root: pathlib.Path | None = None,
+    matched_card_text: dict[int, str] | None = None,
+):
     exact_transport = {
         key: str(filters.get(key) or "").strip()
         for key in ("provider", "account_id", "conversation_id", "thread_id")
@@ -137,11 +140,6 @@ def chat_history_filter(filters: Mapping[str, str], search: str):
     def matches(entry: Mapping[str, Any]) -> bool:
         if is_a2a_chat_id(entry.get("chat_id")):
             return False
-        if search_lower:
-            from ouroboros.dialogue_provenance import dialogue_text
-
-            if search_lower not in dialogue_text(entry).lower():
-                return False
         transport = entry.get("transport") if isinstance(entry.get("transport"), Mapping) else {}
         if any(value and str(transport.get(key) or "") != value for key, value in exact_transport.items()):
             return False
@@ -162,6 +160,14 @@ def chat_history_filter(filters: Mapping[str, str], search: str):
                 return False
             if date_to is not None and row_ts > date_to:
                 return False
+        if search_lower:
+            from ouroboros.dialogue_provenance import dialogue_text
+
+            text = dialogue_text(entry, root=root)
+            if search_lower not in text.lower():
+                return False
+            if matched_card_text is not None and entry.get("card_press"):
+                matched_card_text[id(entry)] = text  # the matching row itself survives sorting and paging
         return True
 
     return matches
@@ -182,9 +188,9 @@ def normalized_chat_history_query(filters: Mapping[str, str], search: str) -> Di
 
 
 def _chat_history_snapshot_id(
-    coverage: Mapping[str, Any], filters: Mapping[str, str], search: str,
+    coverage: Mapping[str, Any], filters: Mapping[str, str], search: str, *, card_matches: tuple[str, ...] = (),
 ) -> str:
-    """Hash one exact physical generation snapshot plus its normalized query."""
+    """Bind the query to its physical generations and any receipt-dependent substring matches."""
 
     generations = []
     for row in coverage.get("generations") or []:
@@ -196,9 +202,10 @@ def _chat_history_snapshot_id(
             "size": int(row.get("size") or 0),
         })
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,  # substring matching now reads the card's submitted-field projection
         "query": normalized_chat_history_query(filters, search),
         "generations": generations,
+        "card_matches": card_matches,  # a receipt can leave its store while the chat generation stays put
         # Existing consolidator gap blocks are the durable truth that an older
         # span is unknowable after its cursor is rebased.  Their small stable IDs
         # participate in the stateless token; no block-content/full-file hashing
@@ -584,7 +591,8 @@ class Memory:
             # only A2A virtual transport is excluded. The project-task FOCUS lives
             # in the passive default context (build_recent_sections), NOT in this
             # explicit recall tool — the one mind can deliberately recall anything.
-            matches = chat_history_filter(filters, search)
+            matched_card_text: dict[int, str] = {}
+            matches = chat_history_filter(filters, search, root=self.drive_root, matched_card_text=matched_card_text)
             entries, coverage = self.read_chat_generations(
                 exclude_a2a=True,
                 predicate=matches,
@@ -594,14 +602,17 @@ class Memory:
             from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time
             entries = in_reading_order(entries, rooms_read_by_time(self.drive_root, entries))
 
-            current_snapshot = _chat_history_snapshot_id(coverage, filters, search)
+            from ouroboros.chat_chain import source_row_id
+
+            card_matches = tuple(source_row_id(row) for row in entries if row.get("card_press")) if search else ()
+            current_snapshot = _chat_history_snapshot_id(coverage, filters, search, card_matches=card_matches)
             requested_snapshot = str(snapshot or "").strip().lower()
             snapshot_stable = bool(coverage.get("snapshot_stable"))
             if requested_snapshot and (
                 not snapshot_stable or requested_snapshot != current_snapshot
             ):
                 return (
-                    "CHAT_HISTORY_SNAPSHOT_CHANGED: the query or archive/live generations "
+                    "CHAT_HISTORY_SNAPSHOT_CHANGED: the query, archive/live generations or card matches "
                     "changed; no mixed page was returned; restart with offset=0 and no snapshot."
                 )
 
@@ -643,7 +654,8 @@ class Memory:
                         + pagination_note + gap_note
                     )
                 return "(no messages matching query)." + pagination_note
-            lines = [self._format_chat_line(e, compact=False) for e in entries]
+            lines = [self._format_chat_line(e, compact=False, root=self.drive_root, raw_text=matched_card_text.get(id(e)))
+                     for e in entries]
             if gaps:
                 header = (
                     f"Showing {len(entries)} of {total} observed messages; "
@@ -789,10 +801,8 @@ class Memory:
     @staticmethod
     def _format_chat_line(
         e: Dict[str, Any], *, compact: bool, include_room_label: bool = False,
-        room_resolver: Any = None,
+        room_resolver: Any = None, root: pathlib.Path | None = None, raw_text: str | None = None,
     ) -> str:
-        from ouroboros.dialogue_provenance import dialogue_text
-
         room_prefix = ""
         if include_room_label:
             if room_resolver is None:
@@ -804,7 +814,10 @@ class Memory:
         dir_raw = str(e.get("direction", "")).lower()
         ts_full = str(e.get("ts", ""))
         ts = (ts_full[11:16] if len(ts_full) >= 16 else "") if compact else ts_full[:16]
-        raw_text = dialogue_text(e)
+        if raw_text is None:
+            from ouroboros.dialogue_provenance import dialogue_text
+
+            raw_text = dialogue_text(e, root=root)
         if dir_raw in ("out", "outgoing"):
             from ouroboros.dialogue_provenance import dialogue_provenance
 

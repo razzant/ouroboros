@@ -131,7 +131,7 @@ def test_actual_main_context_names_every_room_by_its_registry_label(tmp_path):
 
 @pytest.mark.parametrize("ambiguous", [False, True])
 def test_project_room_and_explicit_history_keep_the_row_author_and_its_body(tmp_path, monkeypatch, ambiguous):
-    monkeypatch.setattr("ouroboros.memory._chat_history_snapshot_id", lambda *_: "fixture")
+    monkeypatch.setattr("ouroboros.memory._chat_history_snapshot_id", lambda *_, **__: "fixture")
     root = _drive(tmp_path)
     projects = [{"id": "alpha", "chat_id": 1500, "name": "Alpha"}]
     if ambiguous:

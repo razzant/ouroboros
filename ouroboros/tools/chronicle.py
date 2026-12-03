@@ -73,7 +73,7 @@ from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem, describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
 from ouroboros.memory_coverage import NotShown, bound_delegated, foldable
-from ouroboros.memory_reading import note_node, note_read, record_of
+from ouroboros.memory_reading import note_node, note_read, record_of, row_window_fingerprint
 from ouroboros.memory_view_account import (quote_line, selection_facts, source_change_lines, told_by, told_map,
                                          told_records)
 from ouroboros.store import StoreError
@@ -492,7 +492,7 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                       first=chat_chain.format_address(covers["first"]) if covers["first"] else None,
                       last=chat_chain.format_address(covers["last"]) if covers["last"] else None,
                       stamp=dict(sorted(statuses.items())), effect=receipts.fold_receipt(
-                          result.record, lambda: receipts.page_lines(result.record, rows)))
+                          result.record, lambda: receipts.page_lines(result.record, rows, root=root)))
 
 
 def _write_part(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
@@ -773,9 +773,10 @@ def _listed(record: Dict[str, Any], periods: Dict[str, memory_inventory.Period],
     return header + "\n" + str(record.get("current_text", record.get("text")) or "")
 
 
-def _row_line(address: Dict[str, Any], row: Dict[str, Any], pos: int, lineage: Dict[str, Any]) -> Tuple[str, str]:
+def _row_line(address: Dict[str, Any], row: Dict[str, Any], pos: int, lineage: Dict[str, Any], *,
+              root: Path | None = None) -> Tuple[str, str]:
     """``(header, text)`` of one chat row: the one memory-row header and its words without JSON."""
-    return memory_row_header(address, row, author=row_author(row, pos=pos, **lineage)), render_row_text(row)
+    return memory_row_header(address, row, author=row_author(row, pos=pos, **lineage)), render_row_text(row, root=root)
 
 
 def _fit(head: str, items: List[str], exhausted: bool, continuation: Callable[[int, bool], str],
@@ -851,7 +852,8 @@ def _read_records(root: Path, room: str, after_seq: int, limit: int) -> str:
     return f"{head}\n{continuation(1, exhausted and len(kept) == 1)}\n{stub}"
 
 
-def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit: int, ctx: Any = None) -> str:
+def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit: int, ctx: Any = None,
+               fingerprint: str = "") -> str:
     """One room's chat rows by address in stored order: from/to and ``next: from=`` bound stored positions
     (``chat_chain.iter_room_rows``). A room holding imported earlier messages reads by send time in its
     view and ``chat_history``; here they stand where they were stored, and every page names the order.
@@ -873,16 +875,24 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         filters.append(f"period {_span({'start': bounds['period'].get('from'), 'end': bounds['period'].get('to')})}")
     head = f"room {room}; rows" + ("; " + "; ".join(filters) if filters else "")
     offset = max(int(start or 0), 0)
-    lines: List[Tuple[str, str]] = []
+    first_header = first_words = first_fingerprint = ""
 
     def render(entry: Any) -> str:
-        header, body = _row_line(*entry, lineage)
-        if not lines and offset:
-            body = f"(chars {min(offset, len(body))}–{len(body)} of {len(body)}) " + body[offset:]
-        lines.append((header, body))
+        nonlocal first_header, first_words, first_fingerprint
+        header, body = _row_line(*entry, lineage, root=root)
+        if not first_header:
+            first_header, first_words = header, body
+            if offset or fingerprint:
+                first_fingerprint = row_window_fingerprint(room, entry, header + " " + body)
+                if fingerprint != first_fingerprint:
+                    raise ValueError("row text or fingerprint changed; restart this row from start=0 without fingerprint")
+            if offset:
+                body = f"(chars {min(offset, len(body))}–{len(body)} of {len(body)}) " + body[offset:]
         return header + " " + body
 
     kept, texts, exhausted = _collect(source, render, limit)
+    if not kept and (offset or fingerprint):
+        raise ValueError("row window no longer resolves; restart from start=0 without fingerprint")
     if gaps:
         from ouroboros.room_appearances import GAP_DETAILS
 
@@ -897,23 +907,23 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         return f"next: from={chat_chain.format_address(kept[k][0])} (same room and filters; {_ROW_ORDER})"
 
     text, shown = _fit(head, texts, exhausted, continuation, limit)
-    total = len(render_row_text(kept[0][1])) if kept else 0  # a first row resumed at ``start`` is one window of it
+    total = len(first_words)
     note_read(ctx, room, [(*kept[i], texts[i]) for i in range(bool(offset), shown)], contiguous=not (
-        task_id or bounds.get("period")), window=(kept[0], offset, total, total, texts[0]) if offset and shown else None)
+        task_id or bounds.get("period")), window=(kept[0], offset, total, total, texts[0], first_fingerprint) if offset and shown else None)
     if shown or not kept:
         return text
-    address, row, _pos = kept[0]  # one row larger than a page: its words by character window
-    header, words = lines[0][0], render_row_text(row)
+    address = kept[0][0]  # one row larger than a page: its words by character window
+    first_fingerprint = first_fingerprint or row_window_fingerprint(room, kept[0], first_header + " " + first_words)
     after = continuation(1, exhausted and len(kept) == 1)
-    resume = f"next: from={chat_chain.format_address(address)} start={len(words)} (same room and filters; {_ROW_ORDER})"
-    marker = f"(chars {len(words)}–{len(words)} of {len(words)}) "
-    room_left = max(limit - len(head) - max(len(resume), len(after)) - len(header) - len(marker) - 3, 0)
-    begin = min(offset, len(words))
-    end = min(begin + room_left, len(words))
-    cont = (f"next: from={chat_chain.format_address(address)} start={end} (same room and filters; {_ROW_ORDER})"
-            if end < len(words) else after)
-    piece = f"{header} (chars {begin}–{end} of {len(words)}) {words[begin:end]}"
-    note_read(ctx, room, [], contiguous=False, window=(kept[0], begin, end, len(words), piece))
+    resume = f"next: from={chat_chain.format_address(address)} start="
+    suffix = f" fingerprint={first_fingerprint} (same room and filters; {_ROW_ORDER})"
+    marker = f"(chars {total}–{total} of {total}) "
+    room_left = max(limit - len(head) - max(len(resume + str(total) + suffix), len(after)) - len(first_header) - len(marker) - 3, 0)
+    begin = min(offset, total)
+    end = min(begin + room_left, total)
+    cont = f"{resume}{end}{suffix}" if end < total else after
+    piece = f"{first_header} (chars {begin}–{end} of {total}) {first_words[begin:end]}"
+    note_read(ctx, room, [], contiguous=False, window=(kept[0], begin, end, total, piece, first_fingerprint))
     return f"{head}\n{cont}\n{piece}"
 
 
@@ -1285,8 +1295,8 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
                                "proposed_selection, members=true (with room_id or node_id), or a room's records")
     if revision and not node_id:
         return _arg_error(ctx, "revision reads one record (node_id) as of that revision")
-    if fingerprint and (proposed_selection is None or not isinstance(fingerprint, str)):
-        return _arg_error(ctx, "fingerprint continues a proposed_selection read or a source's list of versions")
+    if fingerprint and (not isinstance(fingerprint, str) or (proposed_selection is None and not rows)):
+        return _arg_error(ctx, "fingerprint continues a row window, a proposed_selection read, or a source's list of versions")
     if type(after_seq) is not int or after_seq < 0 or type(start) is not int or start < 0:
         return _arg_error(ctx, "after_seq and start are non-negative integers")
     limit = tool_result_limit("memory_read")
@@ -1335,7 +1345,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
             note_node(ctx, node_id, text, start)
         elif rows:
             text = _read_rows(root, _room(ctx, root, room_id), {**bounds, "task_id": task_id, "period": period},
-                              start, limit, ctx)
+                              start, limit, ctx, fingerprint)
         else:
             text = _read_records(root, _room(ctx, root, room_id), after_seq, limit)
     except _NotActivated as exc:
@@ -1532,7 +1542,7 @@ def chronicle_tools() -> List[ToolEntry]:
                                "description": "What chronicle_write kind=selection with these fields would change, read before choosing; nothing is written, a refusal is the write's. My story and room_id's page (default this task's room) now and with it, line by line, then every record the account would tell or stop telling, whole as it acts now, all from one state; continue with start and fingerprint.",
                                "properties": {"target_id": string, "replaces": {"type": "array", "items": string},
                                               "shown": {"type": "boolean"}}},
-        "fingerprint": {"type": "string", "description": "proposed_selection, or a source's list of versions: the document a later page continues, as the read's header names it; a changed one is refused position_mismatch, never joined."},
+        "fingerprint": {"type": "string", "description": "Long chat row (rows=true): required with start>0, use the fingerprint after start= in the previous page. If the rendered row changed, restart at start=0 without it. For proposed_selection or a source's list of versions, use the fingerprint in the read's header; a changed document is refused position_mismatch."},
         "source": {"type": "string", "description": "A memory text: identity, world, workpad (this task's project) or workpad:<project id>."},
         "version": {"type": "string", "description": "source: the revision of the version to read (not a chronicle record's)."},
         "node_id": {"type": "string", "description": "One record: as it acts now — its coverage as counts, its text, the corrections and decisions under it, then the host stamp one line per task and its sources."},

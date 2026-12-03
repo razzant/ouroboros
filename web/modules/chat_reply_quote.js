@@ -106,18 +106,27 @@ export const quoteSignatureOf = (node) => QUOTE_SIGNATURES.get(node) || '';
 /** One quote of a relay (one of the owner's messages passed into a work) as a safe value, or null. */
 function normalizeRelayQuote(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-    const text = String(raw.text ?? '').trim();
-    // His attachments travel with his words (a manifest per file); the panel names them, it does not re-serve them.
-    const files = (Array.isArray(raw.attachments) ? raw.attachments : [])
-        .map((item) => oneSpace(item?.name || item?.display_name || item?.filename || item?.label)).filter(Boolean);
-    // A photo or file sent without a caption is still his message: the panel names the files, never a placeholder.
-    if (!text && !files.length) return null;
+    const inputSource = oneSpace(raw.input_source);
+    const cardId = oneSpace(raw.card_id);
+    const values = raw.submitted_values && typeof raw.submitted_values === 'object' && !Array.isArray(raw.submitted_values)
+        ? raw.submitted_values : null;
+    const cardInput = Boolean(values || cardId || typeof raw.form === 'boolean' || inputSource === 'owner_card_input');
+    const body = String(raw.text ?? '');
+    const text = cardInput ? body : body.trim();
+    // The panel names retained files; it does not re-serve them.
+    const files = (Array.isArray(raw.attachments) ? raw.attachments : Array.isArray(raw.files) ? raw.files : [])
+        .map((item) => typeof item === 'string' ? item : item?.name || item?.display_name || item?.filename || item?.label)
+        .filter((name) => typeof name === 'string' && name.trim()).map((name) => cardInput ? name : oneSpace(name));
+    if (!text.trim() && !files.length && !cardInput) return null;
     const source = raw.source && typeof raw.source === 'object' ? raw.source : {};
-    const chatId = Number(source.chat_id);
-    return { text, files, where: oneSpace(source.label), ts: oneSpace(source.ts),
-        // The host's retained reference to the owner's original message (its row address), so the words a relay
-        // carries can be replied to without minting a second owner message.
-        address: oneSpace(source.address), chatId: Number.isInteger(chatId) ? chatId : 1 };
+    const chatId = Number(source.chat_id ?? raw.chatId);
+    return { text, files, where: oneSpace(source.label ?? raw.where), ts: oneSpace(source.ts ?? raw.ts),
+        address: oneSpace(source.address ?? raw.address), chatId: Number.isInteger(chatId) ? chatId : 1,
+        ...(cardId ? { card_id: cardId } : {}),
+        ...(values ? { submitted_values: values } : {}),
+        ...(Array.isArray(raw.entered_fields) ? { entered_fields: raw.entered_fields.filter((name) => typeof name === 'string' && name) } : {}),
+        ...(typeof raw.form === 'boolean' ? { form: raw.form } : {}),
+        ...(inputSource ? { input_source: inputSource } : {}) };
 }
 
 /** The host's typed `relay` (the owner's words passed into a work): every quote it carries, or null. */
@@ -125,7 +134,7 @@ export function normalizeRelay(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     // `quotes` holds every message the turn passed on; an older stored envelope has only its first, in the singular fields.
     const quotes = (Array.isArray(raw.quotes) && raw.quotes.length ? raw.quotes : [raw]).map(normalizeRelayQuote).filter(Boolean);
-    return quotes.length ? { quotes, relayId: oneSpace(raw.relay_id) } : null;
+    return quotes.length ? { quotes, relayId: oneSpace(raw.relay_id ?? raw.relayId) } : null;
 }
 
 /**
@@ -272,26 +281,69 @@ export function clampWithToggle(text, host, { onDomWrite = (write) => write(), f
     return toggle;
 }
 
-/** One quoted message of a relay: who wrote it, where and when, his words (clamped) and the files that came with them. */
+function submittedFields(values, entered, onDomWrite = (write) => write()) {
+    const details = node('details', 'ui-disclosure chat-quote-files');
+    const summary = node('summary', '', tr('chat.quote.submitted_fields', 'Submitted fields'));
+    const list = node('dl', 'chat-relay-fields');
+    for (const [name, value] of Object.entries(values)) {
+        const entry = node('div', '');
+        const key = node('dt', '', name);
+        const data = node('dd', '', JSON.stringify(value));
+        key.dataset.i18nAuthored = '';
+        data.dataset.i18nAuthored = '';
+        entry.append(key, data);
+        if (entered.has(name)) entry.append(node('dd', '', tr('chat.quote.independently_entered', 'Independently entered')));
+        list.append(entry);
+    }
+    summary.addEventListener('click', (event) => {
+        event.preventDefault();
+        onDomWrite(() => { details.open = !details.open; return true; });
+    });
+    details.append(summary, list);
+    return details;
+}
+
+/** One relayed input: an owner's words or act, with the host's form record and files kept separate. */
 function createRelayPanel(quote, relayId, { onDomWrite, formatTime, card }) {
-    const author = authorOf('user');
+    const values = quote.submitted_values;
+    const form = quote.form === true || Boolean(values);
+    const source = quote.input_source;
+    const act = form || quote.form === false || Boolean(quote.card_id) || source === 'owner_card_input' || source === 'owner_press';
+    const entered = new Set(source === 'owner_card_input' ? [] : (quote.entered_fields || []).filter((name) =>
+        Object.hasOwn(values || {}, name) && typeof values[name] === 'string' && values[name].trim()));
+    const words = !act || (source === 'owner_mailbox' && entered.size > 0 && Boolean(quote.text.trim()));
+    const author = act && words ? tr('chat.quote.your_words', 'Your words') : authorOf(words ? 'user' : 'system');
+    const label = !act ? tr('chat.quote.label', 'Quoted message') : form
+        ? tr('chat.quote.form_submitted', 'Form submitted by you') : tr('chat.quote.card_action', 'Card action by you');
     const place = [quote.where, formatTime(quote.ts)?.short || ''].filter(Boolean);
     const root = node('div', 'chat-quote');
-    root.dataset.author = 'user';
+    root.dataset.author = words ? 'user' : 'system';
     root.dataset.mode = 'relay';
+    if (!words) root.dataset.relayAct = '1';
     if (relayId) root.dataset.relayId = relayId;
+    if (act && quote.address) root.dataset.address = quote.address;
     root.setAttribute('role', 'group');
-    root.setAttribute('aria-label', [tr('chat.quote.label', 'Quoted message'), author, ...place].join(', '));
+    root.setAttribute('aria-label', [label, author, ...place].join(', '));
     const head = node('div', 'chat-quote-head');
-    head.append(node('span', 'chat-quote-author', author));
+    head.append(node('span', 'chat-quote-author', act ? `${label} · ${author}` : author));
     if (place.length) head.append(node('span', 'chat-quote-when', `· ${place.join(' · ')}`));
-    const text = quote.text ? node('div', 'chat-quote-text', quote.text) : null;
+    const legacyForm = form && source === 'owner_mailbox' && quote.entered_fields === undefined;
+    const message = legacyForm
+        ? tr('chat.quote.legacy_form_authorship', 'Form submitted. Independently entered text was not recorded.')
+        : quote.text;
+    const text = message.trim() ? node('div', 'chat-quote-text', message) : null;
+    if (act && text && !legacyForm) text.dataset.i18nAuthored = '';
     root.append(head, ...(text ? [text] : []));
-    if (quote.files.length) root.append(node('div', 'chat-quote-files', fmt('Attached: {names}', { names: quote.files.join(', ') })));
+    if (quote.files.length) {
+        const files = node('div', 'chat-quote-files', fmt('Attached: {names}', { names: quote.files.join(', ') }));
+        if (act) files.dataset.i18nAuthored = '';
+        root.append(files);
+    }
+    if (values && Object.keys(values).length) root.append(submittedFields(values, entered, onDomWrite));
     if (text) {
         if (card) {
             text.classList.add('chat-clamp');
-            fitText(text, quote.text, RELAY_CARD_LINES);
+            fitText(text, message, RELAY_CARD_LINES);
         } else clampWithToggle(text, head, { onDomWrite });
     }
     return root;

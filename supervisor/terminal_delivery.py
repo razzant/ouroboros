@@ -29,7 +29,7 @@ from ouroboros.terminal_outbox import (  # noqa: F401 — shared storage owner; 
 from ouroboros.task_finalization import (
     HOST_AUTHORED_TERMINAL_ORIGINS, TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE,
     TERMINAL_ORIGIN_MODEL_FINAL, artifact_store_roots, rescued_files_fact, rescued_files_sentence,
-    schedule_report_run, server_incident_view,
+    schedule_report_run, terminal_incident_view,
 )
 
 log = logging.getLogger(__name__)
@@ -947,16 +947,16 @@ def project_terminal_result_event(
     if origin in HOST_AUTHORED_TERMINAL_ORIGINS:
         salvage = origin == TERMINAL_ORIGIN_HOST_SALVAGE
         meta = dict(event["progress_meta"]) if isinstance(event.get("progress_meta"), dict) else {}
-        server_line, server_notice = server_incident_view(provider_cause, provider_notice)
+        line, notice_fields = terminal_incident_view(provider_cause, provider_notice)
         if not salvage and (provider_notice != core_text or "notice" in meta):
-            server_line = ""  # a different host notice never acquires the incident's words
-        if server_line:
-            meta.update(server_notice)
+            line = ""  # a different host notice never acquires the incident's words
+        if line:
+            meta.update(notice_fields)
             if not salvage:
-                event.update(text=server_line, log_text=server_line, terminal_record=core_text)
+                event.update(text=line, log_text=line, terminal_record=core_text)
         receipt = _HOST_SALVAGE_RECEIPT
-        if server_line:
-            receipt = server_line + " Intermediate output is saved in the task details."
+        if line:
+            receipt = line + " Intermediate output is saved in the task details."
         elif provider_notice:
             receipt = provider_notice + "\n\nThe full intermediate output and technical details are preserved in the task details."
         event.update({

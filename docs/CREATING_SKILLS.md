@@ -1250,8 +1250,8 @@ also defer a core-only wake decision after capture. Retry the same event on HTTP
 
 Signal logic and its parameters belong to the connector's own settings. The host performs the existing fact
 membership matching, stores no new Place field, and does not match message text. A signal does not manufacture
-`mention`, addressed status or owner identity. The existing bot rule is unchanged: bot events require
-`from_bot` selected, and `from_bot` itself is an OR wake reason, not merely a gate requiring another selected match.
+`mention`, addressed status or owner identity. On `/presence/turn`, checked kinds match text from people and bots alike.
+`from_bot` adds every bot message. A bot needs `from_bot` selected both at `/call/open` and when its voice turn starts.
 
 ```yaml
 facts: [mention, {id: signal.words, label: "Words you chose appear (connector setting)"}]
@@ -1295,7 +1295,9 @@ Each entry has exactly nonblank `id` and `label` strings (at most 200 characters
 Invalid event identity returns 400 `presence_identity_invalid`. The voice line, owner match, focused
 Safety facts and delivery stamp read the event snapshot only; an undeclared event has no identity.
 Outside that focus, Safety and own-wake text use the first valid identity among the place's newest 50
-captured arrivals, or none. The sheet requests its `account_id` on the declared status route, for identity and readiness;
+captured arrivals, or none. Own-account suppression (below) needs `event.identity.sends_as` and the
+actor id; a connector that predates `presence_identity` leaves its own posts to the configured wake
+kinds like any other participant. The sheet requests its `account_id` on the declared status route, for identity and readiness;
 Connect omits it to list instances. Return only that account, never a neighbor. An optional response `account_id`
 must match the query; older responses without it remain supported. The server never dispatches a connector route for a place view, focus, Safety check or own wake.
 Neither carrier adds fields to `places.json`.
@@ -1391,7 +1393,7 @@ Use the connector's ordinary content-hash-bound skill token for:
   relation points at a specific message the watched identity wrote; membership of a thread the
   watched identity started or wrote in is `my_thread`, never `reply_to_me` (a thread root's author
   is not a reply target). A new discussion is not a
-  `new_issue`; `any_message` is the generic alternative. Bots require an explicit bot wake item.
+  `new_issue`; `any_message` is the generic alternative. For text, `from_bot` adds every bot message to the other checked kinds. A bot's voice call requires it.
   The focus frame (`prompts/FOCUS.md`) states these facts to the mind in plain words and never a
   verdict about whom the message is for; that judgment stays with the mind.
 - Optional `event.message.mentions`: `[{"id": str, "name": str|null, "is_self": bool}]`, every account the
@@ -1423,7 +1425,7 @@ Use the connector's ordinary content-hash-bound skill token for:
   Kind `state_change` marks a change, not new words: state-only action (empty `text`) or revision (exact current
   words; another author's ride `forward_origin`); an older connector's `message.previous_source_event_id`
   (the revised observation) reads the same, `edited_at` alone never does. With no actor id a change never wakes,
-  whatever the wake list says: background for a live author or sole reader (a bot's only under `from_bot`), else
+  whatever the wake list says: background for a live author or sole reader, a bot's change the same as a person's, else
   heard (`change_actor_unknown`; `/identity` `presence_change_context: 1`).
 - Optional message facts: `reply_to_message` (`message_id`; author `from`/`sender_chat` with
   `first_name`/`last_name`/`title`/`display_name`/`name`, `username`, `id`; `text`/`caption`; `forward_origin`;
@@ -1452,7 +1454,7 @@ Use the connector's ordinary content-hash-bound skill token for:
   has no id; `kind: user` does not mean the owner. `event.thread_id` is the proven conversation, empty when
   unresolved. Invalid: 400 `presence_reaction_invalid`. After Paused/Off it settles `silent`
   (`reaction_context_only`), never a focus or retry, whatever the wake list says; a live author of a resolved
-  target's conversation hears it as background (a bot only under `from_bot`), which ends no wait and reopens no
+  target's conversation hears it as background, a bot's reaction the same as a person's, which ends no wait and reopens no
   final. `/identity` `presence_reaction_context: 1` (strictly that integer; an older host has no such key) promises
   this for `schema_version: 1` and tells a connector to send it; without it a connector keeps reactions locally and
   never replays them, live or as history: `/presence/history` refuses a whole batch holding one, recording none of
@@ -1562,8 +1564,8 @@ owner-paused and money-paused work receives nothing and is not resumed. Each arr
 holder, recorded on its room row before any mail is written: a retry after a lost answer goes to
 that holder alone, and one whose effect there cannot be proven goes to a focus that is told so,
 never to another work.
-Paused, Off/Panic and a bot event without a bot wake item stay heard only. The mail carries the
-arrival's text, source event id, exact `message` and `conversation` facts, observed `facts` and
+Paused and Off/Panic stay heard only. A bot can wake a live author under the same rules as a person; a wake grants
+no permission to speak. The mail carries the arrival's text, source event id, exact `message` and `conversation` facts, observed `facts` and
 attachments. An attached `transport_queue` keeps every fact but its `events` there, completeness
 included. The mail's `context_source_ref` then names the arrival's room row by its exact address:
 `memory_read(source_ref=…)` returns the facts recorded with it, the whole snapshot included, and the

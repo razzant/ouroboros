@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { openLiveConversation, liveConversationSocket } from '../modules/api_client.js';
 const { CallSession, callAvailability, mediaFailure } = await import('../../skills/live_conversation/ui/call.js');
 const { visionAvailability } = await import('../../skills/live_conversation/ui/call_video.js');
+const { callPresentation } = await import('../../skills/live_conversation/ui/call_capsule.js');
 const { DEFAULT_DEVICE_PREFS } = await import('../../skills/live_conversation/ui/call_devices.js');
 const { decodeFrame, encodeFrame, encodeVideoFrame, followLevel, levelFromRms, LevelMeter, newerEpoch, pcm16, PlaybackBuffer,
     playedMilliseconds, LEVEL_CEILING_DB, LEVEL_FLOOR_DB, MAX_FRAME_PAYLOAD, MAX_VIDEO_FRAME_PAYLOAD, MAX_BUFFER_SECONDS } = await import('../../skills/live_conversation/ui/call_worklet.js');
@@ -367,6 +368,110 @@ test('an unexplained close ends visibly with its own words, not "finished" and n
         g.sockets[0].onclose({ code: 1008, reason: 'Policy violation' });
         assert.deepEqual([g.session.code, g.session.detail], ['socket_closed', 'Policy violation']);
     } finally { g.session.stop(); }
+});
+
+test('a socket the door closed on a call that already ended ends calmly, pointing to the room', async () => {
+    const f = fixture();
+    try {
+        await f.session.start();
+        f.sockets[0].connect();
+        f.state({ state: 'live', detail: 'An earlier phase' });
+        // A frame met the ended call, so the door closed the socket (`call_closed`) and the queued ending never came.
+        f.sockets[0].onclose({ code: 1008, reason: 'call_closed' });
+        assert.deepEqual([f.session.state, f.session.code, f.session.detail, f.session.action],
+            ['closed', 'call_closed', '', '']);
+        assert.equal(f.requests.length, 1);  // nothing reopened on its own
+    } finally { f.session.stop(); }
+});
+
+test('a joining tab uses only a room ending heard before its socket failed, on either side of POST and connection', async () => {
+    const ended = { chat_id: 71, call_id: 'c' };
+    for (const when of ['during POST', 'connecting', 'before first frame', 'other call', 'other room', 'attached']) {
+        const f = fixture({ open: () => {
+            if (when === 'during POST') f.session.roomFinished(ended);
+            return { call_id: 'c', ws_path: '/ws/call/c', joined: true };
+        } });
+        try {
+            await f.session.start();
+            const socket = f.sockets[0];
+            if (when === 'during POST') assert.equal(socket, undefined);
+            if (when === 'connecting') f.session.roomFinished(ended);
+            if (when === 'before first frame') { socket.connect(); f.session.roomFinished(ended); }
+            if (when === 'attached') { socket.connect(); f.state({ state: 'live' }); }
+            if (when === 'other call') f.session.roomFinished({ ...ended, call_id: 'other' });
+            if (when === 'other room') f.session.roomFinished({ ...ended, chat_id: 72 });
+            socket?.onerror?.();
+            if (when === 'attached') {
+                assert.equal(f.session.code, 'socket_closed');
+                f.session.roomFinished(ended);
+            }
+            const known = ['during POST', 'connecting', 'before first frame'].includes(when);
+            assert.deepEqual([f.session.state, f.session.code], known ? ['closed', 'call_closed'] : ['failed', 'socket_closed'], when);
+            // A call known to be over closes in calm words with no Try again; a failure keeps its own words and step.
+            const shown = callPresentation(f.session.view());
+            assert.deepEqual(known ? [shown.title, shown.actions.length] : [shown.tone, shown.actions.map(a => a.kind)],
+                known ? ['The call ended; the room has the details', 0] : ['error', ['retry']], when);
+            assert.equal(f.settled.length, 1, when);
+            assert.equal(f.requests.length, 1, when);
+        } finally { f.session.stop(); }
+    }
+});
+
+test('a tab whose own socket failed first keeps that failure when the call is later heard to have ended', async () => {
+    // The ending, heard only afterwards, does not say whether it caused the failure: nothing is rewritten after the fact.
+    const failures = {
+        'socket error': [socket => socket.onerror(), 'socket_closed', ''],
+        'close without words': [socket => socket.onclose({ code: 1006, reason: '' }), 'socket_closed', ''],
+        'close with words': [socket => socket.onclose({ code: 1008, reason: 'Policy violation' }), 'socket_closed', 'Policy violation'],
+        'no answer': [(socket, f) => [...f.timers.values()][0].fn(), 'socket_silent', ''],
+    };
+    for (const [name, [fail, code, detail]] of Object.entries(failures)) {
+        const f = fixture({ open: () => ({ call_id: 'c', ws_path: '/ws/call/c', joined: true }) });
+        try {
+            await f.session.start();
+            assert.equal(f.sockets[0].readyState, 0, name);  // its own socket never connected
+            fail(f.sockets[0], f);
+            const shown = callPresentation(f.session.view());
+            assert.deepEqual([f.session.state, f.session.code, f.session.detail, shown.actions.map(a => a.kind)],
+                ['failed', code, detail, ['retry']], name);
+            f.session.roomFinished({ chat_id: 71, call_id: 'c' });  // the first tab's End, heard after the failure
+            assert.deepEqual([f.session.state, f.session.code, f.session.detail], ['failed', code, detail], name);
+            assert.deepEqual(callPresentation(f.session.view()), shown, name);
+            assert.equal(f.settled.length, 1, name);
+            assert.equal(f.requests.length, 1, name);  // nothing reopened on its own
+        } finally { f.session.stop(); }
+    }
+});
+
+test('a silent joined socket keeps Retry when its own error bye ends the call', async () => {
+    const f = fixture({ open: () => ({ call_id: 'c', ws_path: '/ws/call/c', joined: true }) });
+    try {
+        await f.session.start();
+        const socket = f.sockets[0];
+        socket.connect();
+        const [bound] = f.timers.values();
+        bound.fn();
+        assert.deepEqual(socket.sent.at(-1), { type: 'bye', reason: 'client_error' });
+        f.session.roomFinished({ chat_id: 71, call_id: 'c' });
+        assert.deepEqual([f.session.state, f.session.code], ['failed', 'socket_silent']);
+        assert.equal(f.settled.length, 1);
+    } finally { f.session.stop(); }
+});
+
+test('a later ending preserves a fresh call failure and a joined socket lost after open', async () => {
+    for (const joined of [false, true]) {
+        const f = joined ? fixture({ open: () => ({ call_id: 'c', ws_path: '/ws/call/c', joined }) }) : fixture();
+        try {
+            await f.session.start();
+            const socket = f.sockets[0];
+            if (joined) socket.connect();  // no first frame
+            socket.readyState = 3;
+            socket.onclose({ code: 1006, reason: '' });
+            f.session.roomFinished({ chat_id: 71, call_id: 'c' });
+            assert.deepEqual([f.session.state, f.session.code], ['failed', 'socket_closed']);
+            assert.equal(f.settled.length, 1);
+        } finally { f.session.stop(); }
+    }
 });
 
 test('admission refusals keep the server code and words; a call uses the engine selected in feature Settings', async () => {

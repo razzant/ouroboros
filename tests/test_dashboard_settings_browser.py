@@ -455,7 +455,9 @@ def test_costs_shows_subscriptions_from_the_passive_view_alone_and_its_doors_ope
     page, _ = _open(ui, tab="costs")
     door = page.locator('#page-costs .costs-subscriptions [data-costs-account="accounts/codex"]')
     door.wait_for()
-    assert " ".join(door.inner_text().split()) == "Codex 2 in rotation · 1 at the limit · next reset in 5h · 1 out of rotation 1 of 2 have room ›"
+    assert " ".join(door.inner_text().split()) == "Codex 2 in rotation · 1 at the limit · next reset in 5h · 1 out of rotation 1 of 2 have room"
+    # It leaves for Settings: its words end, and the drawn ↗ follows them, never read aloud (#4373 item 8).
+    assert door.locator('.ui-door-sign[data-out][aria-hidden="true"] > svg').count() == 1
     assert door.locator(".dashboard-settings-glyph svg").count() == 1
     assert page.quota_reads and all(urlparse(url).query == "view=quota" for url in page.quota_reads)
     assert not [url for url in ui["reads"] if "/api/claudexor/" in url and "view=quota" not in url], "no other account read from this tab"
@@ -755,7 +757,7 @@ def test_a_door_shares_its_row_with_a_long_value_and_keeps_its_chevron_beside_it
             return Object.fromEntries(ids.map((id) => {
                 const row = document.querySelector(`#page-dashboard [data-setting-row="${id}"]`);
                 const r = row.getBoundingClientRect();
-                const [title, meta, actions, value, chevron] = ['.ui-row-title', '.ui-row-meta', '.ui-row-actions', '[data-row-value]', '.settings-row-chevron']
+                const [title, meta, actions, value, chevron] = ['.ui-row-title', '.ui-row-meta', '.ui-row-actions', '[data-row-value]', '.ui-door-sign']
                     .map((s) => row.querySelector(s));
                 const [t, m, a, c] = [title, meta, actions, chevron].map((el) => el.getBoundingClientRect());
                 const v = value && value.getClientRects().length ? value.getBoundingClientRect() : null;
@@ -788,3 +790,13 @@ def test_a_door_shares_its_row_with_a_long_value_and_keeps_its_chevron_beside_it
     assert model["titleLines"] == 1 and model["valueAlign"] == "end", model
     assert model["valueWidth"] > model["rowWidth"] * 0.55 and model["valueLines"] <= 3, model
     assert _sideways(page) == []
+
+    # The shared sign, a chevron or ↗ (Circles leaves), is drawn for left to right and turns with the reading direction.
+    turns = """() => [...document.querySelectorAll('#page-dashboard [data-setting-row] .ui-door-sign > svg')]
+        .map((glyph) => [glyph.parentElement.hasAttribute('data-out'), getComputedStyle(glyph).scale])"""
+    ltr = page.evaluate(turns)
+    page.evaluate("document.documentElement.dir = 'rtl'")
+    rtl = page.evaluate(turns)
+    page.evaluate("document.documentElement.removeAttribute('dir')")
+    assert {out for out, _ in ltr} == {True, False}, ltr
+    assert {scale for _, scale in ltr} == {"none"} and {scale for _, scale in rtl} == {"-1 1"}, (ltr, rtl)

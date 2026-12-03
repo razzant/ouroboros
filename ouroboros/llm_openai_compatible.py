@@ -33,7 +33,7 @@ from ouroboros.llm_capability_policy import (
     normalize_reasoning_effort,
 )
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
-from ouroboros.openrouter_attribution import is_public_openrouter_api
+from ouroboros.openrouter_attribution import apply_chat_compression_policy, disable_context_compression, is_public_openrouter_api
 from ouroboros.provider_models import (
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
@@ -372,6 +372,7 @@ class _OpenAICompatibleLaneMixin:
                 _eb = kwargs.setdefault("extra_body", {})
                 if isinstance(_eb, dict):
                     _eb["cache"] = {"no-cache": True}
+            apply_chat_compression_policy(target.get("base_url"), kwargs)
             apply_processing_preference(target, kwargs)
             return kwargs
 
@@ -473,6 +474,7 @@ class _OpenAICompatibleLaneMixin:
             if supported is not None:
                 note_provider_metadata_drop_fields([param for param in _OPTIONAL_DROPPABLE_PARAMS
                                                     if param not in supported and param in kwargs])
+        apply_chat_compression_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
         if allow_message_cache and cache_model.startswith("anthropic/"):
             self._cache_declared_system_context(messages, kwargs)
@@ -813,8 +815,8 @@ def openrouter_web_search_server_tool(
     as a chat send merges it (``_resolve_or_provider``), so a named connection's restrictions hold and it is
     priced as that connection. Wire policy follows the endpoint and denies redirects. Without a target:
     the public OpenRouter endpoint and supplied ``api_key``.
-    The tier is projected as on any send; the server tool's per-use charge leaves the reservation unknown
-    (``llm_routing.carries_add_on_charge``)."""
+    The tier and the public API's compression opt-out (``disable_context_compression``) ride as on any Chat send;
+    the server tool's per-use charge leaves the reservation unknown (``llm_routing.carries_add_on_charge``)."""
 
     from ouroboros.net_transport import web_search_openai_client
     from ouroboros.model_slots import resolve_processing_preference
@@ -852,6 +854,7 @@ def openrouter_web_search_server_tool(
     routing = _resolve_or_provider(target.get("provider_routing"))
     if routing:
         payload["extra_body"] = {"provider": routing}
+    disable_context_compression(target, payload)  # a Chat request like any other there: the same public-API rule
     apply_processing_preference(target, payload)
     if timeout is not None:
         payload["timeout"] = float(timeout)  # the leg's own bound: each send narrows it, never replaces it (#572)

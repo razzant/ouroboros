@@ -935,12 +935,13 @@ def _call_forced_model_once(
                 "the fresh forced candidate does not fit the admitted balances at its own price")
         return True
 
+    from ouroboros.capability_breakage import carried_once_dispatched
     from ouroboros.working_checkpoint import model_call_scope
 
     # The forced call owns the same write-ahead allowance as an ordinary round.
     # Named residual: reads refused-image memory, never recovers a first refusal.
     previous_call = ctx.accumulated_usage.get("_last_llm_call_meta")
-    with model_call_scope(ctx):
+    with model_call_scope(ctx), carried_once_dispatched(ctx, messages=initial_messages):
         final_msg, _final_cost = _loop().call_llm_with_retry(
             ctx.llm,
             ctx.messages,

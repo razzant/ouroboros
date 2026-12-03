@@ -762,7 +762,7 @@ def _successor_binding_mismatch(row: Mapping[str, Any], task: Mapping[str, Any])
         return "config_mismatch"
     if str(row.get("selected_subagent_id") or "") != str(snapshot.get("selected_subagent_id") or ""):
         return "actor_mismatch"
-    if str(row.get("work_order_fingerprint") or "") != work_order_fingerprint(task):
+    if not work_order_fingerprint(task, expected_sha=str(row.get("work_order_fingerprint") or "")):
         return "work_order_mismatch"
     return ""
 
@@ -909,7 +909,7 @@ def prepare_handoff(
                          "actor_binding_source": ("task_snapshot" if _selected_session(task)
                              and identity["selected_subagent_id"] == _selected_session(task).get("selected_subagent_id")
                              and identity["config_fingerprint"] == _selected_session(task).get("config_fingerprint")
-                             and identity["work_order_fingerprint"] == work_order_fingerprint(task) else "current_custody_holder"),
+                             and work_order_fingerprint(task, expected_sha=identity["work_order_fingerprint"]) else "current_custody_holder"),
                          "settled_terminal": not pending and candidate.settled,
                          "status": "reserved" if binding_valid else "refused",
                          **({} if binding_valid else {"veto_reason": "holder_binding_incomplete_or_foreign"})})

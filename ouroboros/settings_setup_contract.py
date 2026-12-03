@@ -8,6 +8,7 @@ import re
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES
+from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
 from ouroboros.provider_models import (
     DIRECT_PROVIDER_DEFAULTS, MINIMAX_REGION_ENDPOINTS, OPENAI_RESPONSES_DIRECT_DEFAULTS, PROVIDER_KINDS, choice_error,
@@ -494,12 +495,7 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
         local_context_length = int(raw_context_length if raw_context_length not in (None, "") else SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
     except (TypeError, ValueError):
         local_context_length = int(SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"])
-    default_gpu_layers = int(SETTINGS_DEFAULTS["LOCAL_MODEL_N_GPU_LAYERS"])
-    try:
-        raw_gpu_layers = settings.get("LOCAL_MODEL_N_GPU_LAYERS", default_gpu_layers)
-        local_gpu_layers = int(raw_gpu_layers if raw_gpu_layers not in (None, "") else default_gpu_layers)
-    except (TypeError, ValueError):
-        local_gpu_layers = default_gpu_layers
+    launch = local_model_settings(settings)
     budget_state: dict[str, float] = {}
     for field in _BUDGET_FIELDS:
         value, error = parse_budget_setting(field["settingKey"], settings.get(field["settingKey"]), use_default_for_blank=True)
@@ -516,7 +512,8 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
         "localSource": local_source,
         "localFilename": local_filename,
         "localContextLength": local_context_length,
-        "localGpuLayers": local_gpu_layers,
+        "localGpuLayers": launch["LOCAL_MODEL_N_GPU_LAYERS"],
+        "localPort": launch["LOCAL_MODEL_PORT"],
         "localChatFormat": _string(settings.get("LOCAL_MODEL_CHAT_FORMAT")),
         "localRoutingMode": derive_local_routing_mode(settings),
     }

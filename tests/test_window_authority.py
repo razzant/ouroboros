@@ -35,6 +35,23 @@ def test_sglang_size_refusals_keep_reply_room(tmp_path, monkeypatch, text, count
     assert record.usable == 334464
 
 
+@pytest.mark.parametrize("clause,kind", [
+    ("Maximum prompt length is 128000 tokens.", "input"),
+    ("This model's maximum context length is 128000 tokens.", "unknown"),
+])
+def test_all_input_itemization_needs_the_limits_own_qualifier(tmp_path, monkeypatch, clause, kind):
+    from ouroboros.size_refusal import for_usage, refusal_measure
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    usage = {"_last_llm_provider_message": clause + " You requested 140000 tokens "
+             "(115000 in the messages, 25000 in the functions)."}
+    assert for_usage(usage).store_kind == kind
+    assert refusal_measure(usage, 8192) == (128000, 0 if kind == "input" else 8192, 140000)
+    assert record_refusal(usage, SimpleNamespace(route_fp="route")) is (kind == "input")
+    record = resolve_window(ce.CapabilityEvidence(0, "unprobeable", "none", "route"), 8192, root=tmp_path)
+    assert record.total is None and (record.input.tokens if record.input else None) == (128000 if kind == "input" else None)
+
+
 @pytest.mark.parametrize("text", [
     "maximum allowed length (64 characters)", "Request header field exceeds the maximum allowed length (8192)", "Upstream request failed",
 ])

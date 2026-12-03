@@ -131,7 +131,8 @@ def test_frontierharness_deadline_reaches_the_agent_from_task_dir_and_trial_reco
 
     runner_cfg = json.loads((trial / "agent" / "runner-config.json").read_text(encoding="utf-8"))
     handed = runner_cfg["task_timeout"]
-    assert 3600 - 105 - 5 <= handed <= 3600 - 105
+    assert 3600 - 15 - 5 <= handed <= 3600 - 15
+    assert runner_cfg["deadline_safety_sec"] == 15
     assert runner_cfg["wait_starter_skills_sec"] == 20.0
     assert calls[-1]["timeout_sec"] == 3600 + 60
 
@@ -401,6 +402,17 @@ def test_effort_bounds_review_cap_provenance_and_keenable_env(tmp_path, monkeypa
     assert env["OUROBOROS_MAIN_WEB_SEARCH"] == "off"
     assert env["OUROBOROS_CHROMIUM_SANDBOX"] == "off"
     assert env["OUROBOROS_STARTER_SKILLS"] == '["ouroboros/keenable"]'
+    assert env["OUROBOROS_FINALIZATION_GRACE_SEC"] == "15"
+
+    monkeypatch.setenv("OUROBOROS_FINALIZATION_GRACE_SEC", "30")
+    assert agent._container_env()["OUROBOROS_FINALIZATION_GRACE_SEC"] == "30"
+
+    override_agent = tb_agent.OuroborosTerminalBenchAgent(
+        logs_dir=tmp_path / "agent2", ouroboros_model=model,
+        host_settings_path=str(tmp_path / "none.json"),
+    )
+    override_agent._extra_env = {"OUROBOROS_FINALIZATION_GRACE_SEC": "45"}
+    assert override_agent._container_env()["OUROBOROS_FINALIZATION_GRACE_SEC"] == "45"
 
     secret = "secret-invalid-cap-value"
     prov = tb_agent.review_cycles_provenance({}, {"OUROBOROS_REVIEW_MAX_CYCLES": secret})
