@@ -729,10 +729,16 @@ def test_delegation_route_bridges_to_the_typed_target():
 
 
 def test_fallback_chain_consumer_takes_the_dataclass():
-    source = (REPO / "ouroboros" / "loop_model_call.py").read_text(encoding="utf-8")
-    assert "fallback_candidate_targets(" in source
-    assert "get_fallback_models(" not in source
-    assert 'split(","' not in source and 'partition("=")' not in source
+    from inspect import getsource
+
+    from ouroboros import loop_model_call
+
+    # Follow the dispatcher's binding when the candidate builder moves modules.
+    builder = getsource(loop_model_call._route_candidates)
+    assert "fallback_candidate_targets(" in builder
+    for source in (getsource(loop_model_call), builder):
+        assert "get_fallback_models(" not in source
+        assert 'split(","' not in source and 'partition("=")' not in source
 
 
 def test_reviewer_slot_builders_take_the_dataclass():
