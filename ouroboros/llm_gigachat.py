@@ -14,6 +14,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros._usage_response import preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send
 
@@ -439,6 +440,8 @@ class _GigaChatLaneMixin:
         finish_reason = getattr(first, "finish_reason", None) if first is not None else None
         if isinstance(finish_reason, str) and finish_reason.strip():
             usage["response_finish_reason"] = finish_reason.strip()[:64]
+        preserve_round_finish(usage, message, value=finish_reason,
+                              present=sdk_choice_has_finish_reason(completion, finish_reason))
 
         if target.get("processing_preference"):
             from ouroboros._usage_response import processing_receipt

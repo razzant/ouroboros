@@ -226,6 +226,49 @@ TOOL_CALL_FINISH_REASONS = frozenset({"tool_calls", "function_call", "tool_use"}
 # A completed reply its provider marked as intermediate progress, not an answer: Responses' last assistant
 # ``phase`` ``commentary`` (the adapter's label). Healthy: its owner continues it as an ordinary round.
 INTERMEDIATE_FINISH_REASONS = frozenset({"commentary"})
+# Round telemetry uses exact labels only; the admission readers own their own normalization.
+KNOWN_FINISH_REASONS = (OUTPUT_LIMIT_FINISH_REASONS | CONTENT_REFUSAL_FINISH_REASONS | TOOL_CALL_FINISH_REASONS
+                        | INTERMEDIATE_FINISH_REASONS
+                        | frozenset({"stop", "end_turn", "stop_sequence", "pause_turn", "error"}))
+_ROUND_FINISH_OBSERVATION_KEY = "_round_finish_observation"
+
+
+def _project_round_finish(present: bool, value: Any) -> dict:
+    if not present:
+        return {}
+    if value is None or (isinstance(value, str) and value in KNOWN_FINISH_REASONS):
+        return {"finish_reason": value}
+    return {"finish_reason_unrecognized": True}
+
+
+def sdk_choice_has_finish_reason(completion: Any, value: Any) -> bool:
+    """An SDK default is not a report. Without field provenance, a null proves nothing."""
+    choices = getattr(completion, "choices", None) or ()
+    first = choices[0] if choices else None
+    if isinstance(first, Mapping):
+        return "finish_reason" in first
+    fields = getattr(first, "model_fields_set", None)
+    if fields is None:
+        fields = getattr(first, "__fields_set__", None)
+    return "finish_reason" in fields if isinstance(fields, (set, frozenset)) else value is not None
+
+
+def preserve_round_finish(usage: dict, msg: dict, *, present: bool, value: Any) -> None:
+    """Keep only the safe round fact lost by the existing reply projection."""
+    usage.pop(_ROUND_FINISH_OBSERVATION_KEY, None)  # never trust a provider usage extension
+    observed = _project_round_finish(present, value)
+    if observed != _project_round_finish(*response_finish_reason(usage, msg)):
+        usage[_ROUND_FINISH_OBSERVATION_KEY] = observed
+
+
+def finish_reason_field(usage: Any, msg: Any) -> dict:
+    """Project only the bounded observation into llm_round, never into admission."""
+    observed = usage.get(_ROUND_FINISH_OBSERVATION_KEY) if isinstance(usage, dict) else None
+    if isinstance(observed, dict):  # even {} is evidence that no field was observed
+        if observed.get("finish_reason_unrecognized") is True:
+            return {"finish_reason_unrecognized": True}
+        return _project_round_finish("finish_reason" in observed, observed.get("finish_reason"))
+    return _project_round_finish(*response_finish_reason(usage, msg))
 
 
 def reply_usability(finish: Any, status: Any, msg: Any) -> str:

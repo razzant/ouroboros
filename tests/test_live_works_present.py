@@ -193,33 +193,40 @@ def test_roster_discloses_both_unreadable_task_and_project_enrichment(tmp_path, 
                for row in roster["roots"])
 
 
-def test_a_stop_states_its_own_press_once_and_only_where_that_is_proven(tmp_path):
-    """Data as ``owner_pause.next_fence`` records it: the creating press on the fence and again under
-    ``requests[request_id]``. The repeated entry keeps its key and points at the stop; every other shape stays whole."""
-    from ouroboros.live_works import OWN_PRESS, _stop_shown
+def test_a_stop_projects_closed_public_fields_and_preserves_distinct_presses(tmp_path):
+    """Data as ``owner_pause.next_fence`` records it: the creating press on ``stop["by"]``, every other distinct
+    press verbatim in ``other_presses``, and zero raw ``requests`` or internal custody blobs."""
+    from ouroboros.work_stop import stop_view
 
     by = {"actor": "ouroboros", "task_id": "m1", "text": "pausing for the update", "at": "2026-11-20T10:00:00Z"}
-    other = {"by": {"actor": "owner", "text": "", "at": "2026-11-20T10:05:00Z"}, "fence_id": "f2", "generation": 2}
+    other = {"by": {"actor": "owner", "text": "wait for deploy", "at": "2026-11-20T10:05:00Z"}, "fence_id": "f2", "generation": 2}
     earlier = {"fence_id": "f1", "generation": 1}  # an earlier generation's press, recorded without an author
+    same_words = {"by": dict(by), "fence_id": "f2", "generation": 2}  # distinct request_id, same words: kept
     fence = {"by": by, "fence_id": "f2", "request_id": "r2", "state": "paused", "requested_at": by["at"],
-             "generation": 2, "requests": {"r1": earlier, "r2": {"by": by, "fence_id": "f2", "generation": 2}, "r3": other}}
-    shown = _stop_shown(fence)
-    assert shown["requests"] == {"r1": earlier, "r2": OWN_PRESS, "r3": other}  # every key, every other press
-    assert {key: value for key, value in shown.items() if key != "requests"} == {
-        key: value for key, value in fence.items() if key != "requests"}
-    assert _stop_shown({"scope": "installation", "member_stop": fence})["member_stop"] == shown
-    # Not proven, so whole: the own key absent; an own entry that differs; a fence that declares no author, where
-    # nothing may read as one; a later press that filled the author of a fence whose creating press named nobody.
-    absent = {**fence, "requests": {"r1": earlier, "r3": other}}
-    differs = {**fence, "requests": {**fence["requests"], "r2": {**fence["requests"]["r2"], "generation": 1}}}
-    nobody = {key: value for key, value in fence.items() if key != "by"}
-    nobody["requests"] = {"r1": earlier, "r2": {"fence_id": "f2", "generation": 2}}
-    filled = {**nobody, "by": other["by"], "requests": {**nobody["requests"], "r3": other}}
-    for stop in (absent, differs, nobody, filled, {}, None):
-        assert _stop_shown(stop) == stop
-    # Through the roster: the head's record of a paused root carries that one stop.
+             "generation": 2, "park_task": {"id": "t", "text": "x" * 10000}, "checkpoint": {"secret": 1},
+             "requests": {"r1": earlier, "r2": {"by": by, "fence_id": "f2", "generation": 2}, "r3": other, "r4": same_words}}
+    shown = stop_view(fence)
+    assert "requests" not in shown and "park_task" not in shown and "checkpoint" not in shown
+    assert shown["by"] == by
+    assert shown["other_presses"] == [
+        {"request_id": "r1", "fence_id": "f1", "generation": 1},
+        {"request_id": "r3", "by": other["by"], "fence_id": "f2", "generation": 2},
+        {"request_id": "r4", "by": by, "fence_id": "f2", "generation": 2},
+    ]
+    assert stop_view(shown) == shown  # idempotent
+    assert stop_view({"scope": "installation", "member_stop": fence})["member_stop"] == shown
+    # Single creating press matching top-level ``by`` omits ``other_presses`` completely.
+    single = {**fence, "requests": {"r2": {"by": by, "fence_id": "f2", "generation": 2}}}
+    assert "other_presses" not in stop_view(single) and "requests" not in stop_view(single)
+    # Legacy pre-``by`` fence recovers mind attribution before dropping raw ``requests``/``actor``.
+    legacy = {"fence_id": "f9", "request_id": "r9", "state": "paused", "requested_at": "2026-11-20T10:00:00Z",
+              "requests": {"r9": {"actor": "mind", "reason": "legacy pause reason", "fence_id": "f9"}}}
+    assert stop_view(legacy)["by"] == {"actor": "ouroboros", "text": "legacy pause reason", "at": "2026-11-20T10:00:00Z"}
+    assert stop_view({}) == {} and stop_view(None) == {}
+    # Through the roster: the head's record of a paused root carries the closed stop view without custody blobs.
     write_task_result(tmp_path, "t", "running", title="Paused", chat_id=1, owner_pause=fence)
     write_queue_document(tmp_path / "state/queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": [
         {"id": "t", "attempt": 1, "task": {"id": "t", "chat_id": 1}}]})
     [work] = live_works_present(tmp_path)["works"]
-    assert work["stop"]["by"] == by and work["stop"]["requests"] == shown["requests"]
+    assert work["stop"]["by"] == by and work["stop"]["other_presses"] == shown["other_presses"]
+    assert "requests" not in work["stop"] and "park_task" not in work["stop"]

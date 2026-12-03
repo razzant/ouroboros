@@ -48,7 +48,7 @@ Undisclosed cash adds zero only to known totals; `TOTAL_BUDGET` cannot fence it,
 
 #### Nanny, transport and custody
 
-**Nannies.** `agent_session` leaves are unlimited, bounded and nonrecursive, host-verified, without a team cap; tasks own lineage, authority, deadline, money, review and cancellation. Root `requested_depth` narrows by `depth_remaining`. Login: `gateway/claudexor_accounts.py`. Engine-scoped leaves never see owner sessions or courier to them.
+**Nannies.** `agent_session` leaves are unlimited, bounded and nonrecursive, host-verified, without a team cap; tasks own lineage, authority, deadline, money, review and cancellation. The post-preflight `agent_dispatch.dispatch_executor_note` carries the nanny-only charter; SYSTEM keeps common supervision judgment. Root `requested_depth` narrows by `depth_remaining`. Login: `gateway/claudexor_accounts.py`. Engine-scoped leaves never see owner sessions or courier to them.
 
 **Remote engines.** SSH Claudexor `claudexor@<engine>::` is not a linked Ouroboros (§12). Placement and upload consent: CLIENT_CONTRACT §13. `remote_workspace.py` stages the selected folder or bound copy and declared inputs. `remote_collector.py` reads the patch against the staged baseline; `remote_returns.py` records delivery in the capture's `returned.json` before clearing output debts. Debts hold the host copy until verified or released. Renewal runs apart from transfers. The last confirmed deadline still holds offline; an unreadable end stays unknown. An owed run stop stays open until terminal read-back on the bound store. Terminal polls defer facts to collection; live containment reads attempt facts.
 
