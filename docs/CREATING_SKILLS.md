@@ -2108,7 +2108,7 @@ this way, so its first named action needs no schema-enablement reconnect.
 loaded provider and its credential grants. Beta defaults off. No connection duration
 or per-call dollar limit exists; responses share the ordinary spending limit.
 
-`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Additive `prepare_session(options)` (None on older hosts) returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` (canonical arrivals delivered on adoption). Additive `ContextUpdate.respond` (default true; false delivers catch-up history without asking an answer). Providers opt in with `LiveSession.silent_context_updates=True` (absent: sequential renewal); `context_updates_carry_model_role=False`: an answer after a successor's seal earns one refit per renewal. Additive `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; old hosts: false; returned rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received (a fresh fit holds them; a native resume writes them before their pointer; old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
+`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Additive `prepare_session(options)` (None on older hosts) returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` (canonical arrivals delivered on adoption). Additive `ContextUpdate.respond` (default true; false delivers catch-up history without asking an answer). Providers opt in with `LiveSession.silent_context_updates=True` (absent: sequential renewal); `context_updates_carry_model_role=False`: an answer after a successor's seal earns one refit per renewal. Additive `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; old hosts: false; returned mailbox rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received (a fresh fit holds them; a native resume writes them before their pointer; old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
 The host owns admission, current canonical history, ordinary context fitting, tools,
 mailbox, accounting and Stop. The feature owns call state, media, captions, languages
 and session renewal. It calls `session(consume, LiveOptions(...))`; every reopen
@@ -2141,7 +2141,7 @@ them; a connection keeps one valid sample waiting, which takes in its next. A co
 waits for its own samples and fails if one could not be written; the money check reads what
 is written. The host
 settles growth after Stop/budget exhaustion without admitting work or inventing responses;
-response IDs dedupe across the call, including resumed connections. Reservations
+response IDs dedupe across the call and resumed connections. Reservations
 survive reconnects; final call teardown abandons responses without a receipt.
 `billable_audio_seconds` remains evidence.
 The host uses the retained exact LiteLLM quote. Unpriced
