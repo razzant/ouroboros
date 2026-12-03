@@ -816,7 +816,7 @@ def test_task_server_manager_isolates_attempts_and_reaps_clones(tmp_path, monkey
     # Moving seed HEAD after prepare() must NOT break subsequent start_for_attempt (immutable template clone).
     (seed / "README.md").write_text("moved-head\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=seed, check=True)
-    subprocess.run(["git", "commit", "-m", "move head"], cwd=seed, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "move head"], cwd=seed, check=True)
     ports_extra = iter([19103])
     orig_factory = mgr._server_factory
 
