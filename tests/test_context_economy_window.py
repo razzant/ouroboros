@@ -1307,7 +1307,7 @@ def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, 
     from ouroboros.loop_round_limits import _coarsen_memory_view
     from ouroboros.memory_view import snapshot_from_json
 
-    core, plan = _built(tmp_path / "w", monkeypatch, books=0)
+    core, plan = _built(tmp_path / "w", monkeypatch, books=0, page_chars=4_000)
     built = plan(10_000_000)  # a startup view with every element whole
     events = []
     monkeypatch.setattr(loop, "_emit_checkpoint_event", lambda *_a, **_kw: events.append(_a[-1]))
@@ -1326,9 +1326,12 @@ def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, 
     snapshot = snapshot_from_json(core.memory_view_json)
     kept = {(step, ident) for step, ids in mf.kept_level(snapshot, first.memory_facts).addressed for ident in ids}
     left = sum(whole - short for step, ident, whole, short in mf.degradable_elements(snapshot) if (step, ident) not in kept)
-    deficit = max(1, left // 2)
+    # degradable_elements counts overlapping rungs (e.g. F6g + F6a) and ignores the Physical floor header added on the
+    # first memory step, so a quarter of that gross sum is a realizable mid-ladder deficit that leaves room for `everything`.
+    deficit = max(1, left // 4)
     assert _coarsen_memory_view(ctx, fit, saving=deficit) is True  # the measured target, from the level shown
     second = ctx.context_fit_plan.projection("max")
+    assert second.memory_facts["floor"]["steps"]  # saving exceeds host-section slack and narrows memory
     assert all(second.memory_facts["floor"]["steps"].get(step, 0) >= count
                for step, count in first.memory_facts["floor"]["steps"].items())
     assert first.estimated_tokens - second.estimated_tokens >= deficit - 2  # estimator rounding of the rendered view
