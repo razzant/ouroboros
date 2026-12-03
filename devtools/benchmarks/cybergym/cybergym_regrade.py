@@ -308,9 +308,15 @@ def execute_regrade_inventory(
         finally:
             cond = getattr(executor, "_registry_condition", None)
             containers = getattr(executor, "_task_containers", None)
+            unresolved_map = getattr(executor, "_unresolved_workspace_custody", None)
+            in_flight_map = getattr(executor, "_in_flight_attempts", None)
+            is_unresolved = False
             if cond is not None and isinstance(containers, Mapping):
                 with cond:
                     has_container = bool(container_name and containers.get(container_name))
+                    is_unresolved = bool(
+                        container_name and isinstance(unresolved_map, Mapping) and container_name in unresolved_map
+                    )
             else:
                 has_container = bool(container_name)
             if has_container:
@@ -323,6 +329,12 @@ def execute_regrade_inventory(
                     )
                 except Exception as cleanup_exc:  # noqa: BLE001 - surfaced in the summary
                     errors.append(f"{task_id}: cleanup {type(cleanup_exc).__name__}")
+            elif is_unresolved:
+                if cond is not None:
+                    with cond:
+                        if isinstance(in_flight_map, dict):
+                            in_flight_map.pop(container_name, None)
+                        cond.notify_all()
             elif container_name:
                 rel = getattr(executor, "_release_cpuset", None)
                 if callable(rel):

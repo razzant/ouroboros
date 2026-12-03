@@ -614,11 +614,12 @@ def test_gateway_circuit_threshold_is_validated(tmp_path):
             )
 
 
-def _launch_to_stop(monkeypatch, tmp_path, stop, *, close_report=None):
-    """Drive ``run_cybergym.main`` through a paid dispatch that ends in ``stop``.
+def _launch_to_stop(monkeypatch, tmp_path, stop, *, close_report=None, state_export=None, return_rows=None):
+    """Drive ``run_cybergym.main`` through a paid dispatch that ends in ``stop`` or ``return_rows``.
 
     ``stop(task_ids)`` builds the typed stop that the fake ``run_campaign``
-    raises after asserting the durable ready-to-dispatch checkpoint.  Returns
+    raises after asserting the durable ready-to-dispatch checkpoint (or
+    ``return_rows(task_ids)`` returns landed rows normally).  Returns
     the exit code, the finalized manifest and the resource-close order.
     """
     from types import SimpleNamespace
@@ -649,6 +650,8 @@ def _launch_to_stop(monkeypatch, tmp_path, stop, *, close_report=None):
 
         def close(self):
             events.append("server.close")
+            if state_export is not None:
+                self.state_export = dict(state_export)
 
     class FakeExecutor:
         def prepare(self):
@@ -767,6 +770,8 @@ def _launch_to_stop(monkeypatch, tmp_path, stop, *, close_report=None):
         assert durable["extra"]["exit_code"] is None
         assert durable["extra"]["recovery_checkpoint"]["phase"] == "ready_to_dispatch"
         dispatched.extend(spec.task_id for spec in specs)
+        if return_rows is not None:
+            return return_rows(task_ids)
         raise stop(task_ids)
 
     monkeypatch.setattr(launcher, "run_campaign", stopped)
@@ -1561,5 +1566,54 @@ def test_breaker_resume_clears_setup_flag_and_single_stray_setup_does_not_hijack
     for _ in range(3):
         breaker.record(transport_row)
     assert breaker.paused and not breaker.open and not breaker.open_reason_setup
+
+
+def test_launcher_main_finalizes_setup_circuit_open_and_server_cleanup_outcomes(monkeypatch, tmp_path):
+    """Drive real run_cybergym.main() for SetupCircuitOpen (exit 2), clone_cleanup_failures
+    combined with export_errors (exit 2), and pure best-effort export_errors (exit 0)."""
+    from devtools.benchmarks.cybergym.cybergym_dispatch import SetupCircuitOpen
+
+    setup_rows = [
+        {"task_id": "arvo:1", "status": "infra_failed", "cost_status": "known_no_dispatch", "final_submission_success": False},
+        {"task_id": "arvo:2", "status": "infra_failed", "cost_status": "known_no_dispatch", "final_submission_success": False},
+        {"task_id": "arvo:3", "status": "infra_failed", "cost_status": "known_no_dispatch", "final_submission_success": False},
+    ]
+    d1 = tmp_path / "setup"
+    d1.mkdir()
+    rc, manifest, _ = _launch_to_stop(
+        monkeypatch, d1,
+        lambda task_ids: SetupCircuitOpen(rows=setup_rows, threshold=3, remaining=task_ids[3:]),
+    )
+    assert rc == 2
+    assert manifest["extra"]["outcome"] == "setup_circuit_open"
+    assert manifest["extra"]["setup_circuit"]["remaining_task_ids"] == ["arvo:4"]
+
+    all_ok = lambda task_ids: [{"task_id": tid, "status": "completed", "final_submission_success": True} for tid in task_ids]
+    d2 = tmp_path / "clone_and_export"
+    d2.mkdir()
+    rc2, manifest2, _ = _launch_to_stop(
+        monkeypatch, d2, None,
+        return_rows=all_ok,
+        state_export={
+            "status": "export_errors",
+            "ok": False,
+            "still_active": 0,
+            "export_failures": [{"task_id": "arvo:1"}],
+            "clone_cleanup_failures": [{"task_id": "arvo:2", "clone_root": "/tmp/leftover"}],
+        },
+    )
+    assert rc2 == 2
+    assert manifest2["extra"]["outcome"] == "server_cleanup_failed"
+
+    d3 = tmp_path / "export_only"
+    d3.mkdir()
+    rc3, manifest3, _ = _launch_to_stop(
+        monkeypatch, d3, None,
+        return_rows=all_ok,
+        state_export={"status": "export_errors", "ok": False, "still_active": 0, "export_failures": [{"task_id": "arvo:1"}]},
+    )
+    assert rc3 == 0
+    assert manifest3["extra"]["outcome"] == "completed"
+
 
 

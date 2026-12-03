@@ -372,12 +372,12 @@ def test_platform_process_group_id_distinguishes_gone_denied_and_pid_is_zombie_t
 
     gone, denied = object(), object()
     monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
-    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: 4242)
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: 4242, raising=False)
     assert platform_layer.process_group_id(7, gone=gone, denied=denied) == 4242
-    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(ProcessLookupError()))
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(ProcessLookupError()), raising=False)
     assert platform_layer.process_group_id(7, gone=gone, denied=denied) is gone
     assert platform_layer.process_group_id(7) == 0
-    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(PermissionError()))
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(PermissionError()), raising=False)
     assert platform_layer.process_group_id(7, gone=gone, denied=denied) is denied
     assert platform_layer.process_group_id(7) == 0
     monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)

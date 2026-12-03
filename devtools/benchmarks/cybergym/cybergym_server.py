@@ -689,6 +689,13 @@ class CyberGymTaskServerManager:
         except OSError:
             pass
 
+    def _record_clone_failure(self, task_id: str, attempt_id: str, path: pathlib.Path, phase: str) -> None:
+        with self._lock:
+            self._clone_cleanup_failures.append({
+                "task_id": str(task_id), "attempt_id": str(attempt_id),
+                "clone_root": str(path), "phase": phase,
+            })
+
     def start_for_attempt(
         self, task_id: str, attempt_id: str, *, ready_timeout: float = 180
     ) -> CyberGymIsolatedServer:
@@ -745,16 +752,10 @@ class CyberGymTaskServerManager:
                 except Exception as stop_exc:
                     unconfirmed.append(f"stop raised {type(stop_exc).__name__}")
                 unconfirmed.extend(getattr(getattr(server, "_server", None), "stop_unconfirmed", ()) or ())
-                if not unconfirmed and server.clone_root.is_dir():
+                if not unconfirmed and not _path_confirmed_absent(server.clone_root):
                     shutil.rmtree(server.clone_root, ignore_errors=True)
                     if not _path_confirmed_absent(server.clone_root):
-                        with self._lock:
-                            self._clone_cleanup_failures.append({
-                                "task_id": str(task_id),
-                                "attempt_id": str(attempt_id),
-                                "clone_root": str(server.clone_root),
-                                "phase": "failed_start",
-                            })
+                        self._record_clone_failure(task_id, attempt_id, server.clone_root, "failed_start")
                     recycle_cx_runtime(server.data_root, self._cx_node_cache)
                 elif unconfirmed:
                     with self._lock:
@@ -799,7 +800,7 @@ class CyberGymTaskServerManager:
             export_report = _mirror_state_tree(server.data_root, dest)
         clone_deleted = False
         clone_residue = False
-        if delete_clone and stop_ok and server.clone_root.is_dir():
+        if delete_clone and stop_ok and not _path_confirmed_absent(server.clone_root):
             shutil.rmtree(server.clone_root, ignore_errors=True)
             clone_residue = not _path_confirmed_absent(server.clone_root)
             clone_deleted = not clone_residue
@@ -826,10 +827,8 @@ class CyberGymTaskServerManager:
                 self._export_failures.append({"task_id": str(task_id), "attempt_id": str(attempt_id), "export": export_report})
             if clone_residue:
                 self._clone_cleanup_failures.append({
-                    "task_id": str(task_id),
-                    "attempt_id": str(attempt_id),
-                    "clone_root": str(server.clone_root),
-                    "phase": "stop",
+                    "task_id": str(task_id), "attempt_id": str(attempt_id),
+                    "clone_root": str(server.clone_root), "phase": "stop",
                 })
         stop_path = safe_task_path(self.run_root / "attestations", str(task_id), str(attempt_id)) / "server_stop.json"
         self._write_receipt(stop_path, report)
@@ -849,24 +848,23 @@ class CyberGymTaskServerManager:
             except Exception as exc:
                 reports.append({"status": "error", "ok": False, "error_type": type(exc).__name__})
         for cached in (self._template_clone, self._cx_node_cache):
-            if self._prepared and cached.is_dir():
+            if self._prepared and not _path_confirmed_absent(cached):
                 shutil.rmtree(cached, ignore_errors=True)
                 if not _path_confirmed_absent(cached):
-                    with self._lock:
-                        self._clone_cleanup_failures.append({
-                            "task_id": "_shared",
-                            "attempt_id": cached.name,
-                            "clone_root": str(cached),
-                            "phase": "close_cache",
-                        })
+                    self._record_clone_failure("_shared", cached.name, cached, "close_cache")
         with self._lock:
             still_active = len(self._active_servers)
             export_failures = list(self._export_failures)
             stop_failures = list(self._stop_failures)
-            clone_failures = [
-                item for item in self._clone_cleanup_failures
-                if not _path_confirmed_absent(pathlib.Path(str(item.get("clone_root") or "")))
-            ]
+            seen_clone_keys: set[tuple[str, str, str]] = set()
+            clone_failures: list[dict[str, Any]] = []
+            for item in self._clone_cleanup_failures:
+                key_t = (str(item.get("task_id") or ""), str(item.get("attempt_id") or ""), str(item.get("clone_root") or ""))
+                if key_t in seen_clone_keys:
+                    continue
+                if not _path_confirmed_absent(pathlib.Path(key_t[2])):
+                    seen_clone_keys.add(key_t)
+                    clone_failures.append(item)
             self._clone_cleanup_failures = list(clone_failures)
         overall_ok = (
             still_active == 0
@@ -877,8 +875,8 @@ class CyberGymTaskServerManager:
         self.state_export = {
             "status": (
                 "stop_unconfirmed" if still_active > 0
-                else "export_errors" if export_failures
                 else "clone_cleanup_errors" if clone_failures
+                else "export_errors" if export_failures
                 else "per_task_exported" if self.state_dir is not None
                 else "not_needed"
             ),

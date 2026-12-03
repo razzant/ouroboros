@@ -758,8 +758,8 @@ class _LifecycleMixin:
         )
         self._server_observation = observed
         with self._registry_condition:
-            self._closed = False
-            self._waiters_aborted = False
+            if not self._waiters_aborted:
+                self._closed = False
         self.started = True
         self._write_campaign_state(
             {
