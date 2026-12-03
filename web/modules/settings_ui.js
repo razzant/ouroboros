@@ -171,7 +171,7 @@ const mountPermissions = rowsPage('permissions', {
     draw: (row) => {
         const rows = (...ids) => ids.map((id) => settingsRow(row(id))).join('');
         return card({ title: 'What it may change', rows: rows('OUROBOROS_RUNTIME_MODE') })
-            + card({ title: 'Who watches its actions', lead: 'The Safety Supervisor is a second model that reads a step before it runs.',
+            + card({ title: 'Who watches its actions', lead: 'The Safety Supervisor is a second model that checks selected actions before they run. It does not limit what a running program can access.',
                 rows: rows('OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', 'permissions:rules', 'permissions:supervisor', 'permissions:second-check'),
                 after: note('data-safety-skips role="status"') + note('data-safety-spares role="status" hidden') + note('data-safety-exits hidden')
                     + note('data-safety-organization-rules hidden', 'Your organization’s rules apply too; its administrator sets them.') })

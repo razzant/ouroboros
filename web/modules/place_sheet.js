@@ -255,18 +255,19 @@ function accountsHtml(place, ui) {
 
 function notesHtml(place, ui) {
     const safety = {
-        full: 'Ouroboros reads your words every time; the Safety Supervisor reads them before actions.',
-        light: 'Ouroboros reads your words every time; the Safety Supervisor reads them before some actions.',
-        off: 'Ouroboros reads your words every time; the Safety Supervisor is off.',
-    }[place.safetyMode];
-    const honesty = safety ? `${tr(`places.notes.safety.${place.safetyMode}`, safety)} ${tr('places.notes.locks', 'Silent and Paused are locks; words are not.')}` : '';
+        full: () => tr('places.notes.safety.full_coverage', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions or selected commands.'),
+        light: () => tr('places.notes.safety.light_coverage', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions.'),
+        off: () => tr('places.notes.safety.off', 'Ouroboros reads your words every time; the Safety Supervisor is off.'),
+    };
+    const honesty = Object.hasOwn(safety, place.safetyMode)
+        ? `${safety[place.safetyMode]()} ${tr('places.notes.locks', 'Silent and Paused are locks; words are not.')}` : '';
     const placeholder = tr('places.notes.questions', 'Who am I here? What may I do? What calls me at once? What matters here? What must I never do? What do you want to see afterwards?');
     const items = place.notes.map((note) => `<li class="place-note${OWNER_VOICE.has(note.author) ? ' is-owner' : ''}">
             <p data-i18n-authored>${escapeHtml(note.text)}</p>
             <div class="place-note-foot">${chipHtml(authorWord(note.author), 'neutral')}${note.id
                 ? `<button type="button" class="btn btn-danger btn-sm" data-place-act="remove-note" data-note="${escapeHtml(note.id)}">Remove</button>` : ''}</div>
         </li>`).join('');
-    return `${honesty ? '' : '<p class="place-sheet-note">It reads them at every wake here; the Safety Supervisor treats yours as your instructions.</p>'}
+    return `${honesty ? '' : '<p class="place-sheet-note">Ouroboros reads these notes at every wake here. Your notes are instructions for it.</p>'}
         ${items ? `<ul class="place-note-list">${items}</ul>` : ''}
         <label class="ui-field">${tr('places.note.new', 'New note')}<textarea class="ui-control consciousness-owner-words" rows="${place.notes.length ? 2 : 6}" data-place-draft="note" data-i18n-authored spellcheck="false" placeholder="${escapeHtml(placeholder)}">${escapeHtml(ui.drafts.note || '')}</textarea></label>
         <div class="place-sheet-actions"><button type="button" class="btn btn-default btn-sm" data-place-act="add-note">Add note</button></div>

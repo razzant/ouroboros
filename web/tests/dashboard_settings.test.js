@@ -173,7 +173,7 @@ test('the wake range is one row of two numbers; a first number above the second 
     assert.equal(model({ value: 'openai/gpt-6', layer: 'consciousness', local: true }, { OUROBOROS_MODEL_CONSCIOUSNESS: '' }), 'Local model');
     assert.equal(model(null, { OUROBOROS_MODEL_CONSCIOUSNESS: 'anthropic::claude-test' }), '', 'a route that was not read is not guessed from the slot');
     // The Safety door speaks the scale's one list, whatever its words are, and the evolution door the choice's own names.
-    for (const level of SAFETY_LEVELS) assert.equal(words({ OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: level.value })['consciousness-safety'], level.label);
+    for (const level of SAFETY_LEVELS) assert.equal(cardWords({ OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: level.value })['consciousness-safety'].value, level.label);
     assert.deepEqual([[true, 'llm'], ['1', 'every_n:1'], [true, 'every_n:12'], ['false', 'llm']].map(whenName),
         ['After each task', 'Every task', 'Every 12 tasks', 'Never']);
     // The frequency is named Never on its strip, in Undo and on Consciousness' row; the campaign's own status stays Off
@@ -230,7 +230,23 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.equal(rowNode(card, 'consciousness-places').querySelector('[data-row-value]'), null, 'a door with nothing to say says nothing');
     assert.deepEqual(['consciousness-safety', 'consciousness-evolution'].map((id) => [rowNode(card, id).querySelector('.ui-row-title').textContent,
         rowNode(card, id).querySelector('[data-row-value]').textContent]),
-    [['Its actions are checked', SAFETY_LEVELS.find((level) => level.value === 'full').label], ['Improving itself', 'After each task']]);
+    [['Safety checks', '+ Commands'], ['Improving itself', 'After each task']]);
+    const safetyDoor = rowNode(card, 'consciousness-safety');
+    const safetyMeta = safetyDoor.querySelector('.ui-row-meta');
+    const safetyCaption = safetyMeta.querySelector('[data-row-caption]');
+    assert.equal(safetyCaption.textContent, 'Checks selected commands without inspecting the files they run or limiting program access.');
+    assert.equal(safetyDoor.hasAttribute('data-no-meta'), false, 'the caption is shown');
+    for (const [stored, value] of [['light', 'Outgoing'], ['off', 'Off'], ['unrecognized', ''], [undefined, ''], ['full', '+ Commands']]) {
+        if (stored === undefined) delete server.stored.OUROBOROS_CONSCIOUSNESS_SAFETY_MODE;
+        else server.stored.OUROBOROS_CONSCIOUSNESS_SAFETY_MODE = stored;
+        server.window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings' } }));
+        await settle();
+        assert.equal(rowNode(card, 'consciousness-safety'), safetyDoor, 'the same door survives a settings read');
+        assert.equal(safetyMeta.querySelector('[data-row-caption]'), safetyCaption);
+        assert.equal(safetyDoor.querySelector('[data-row-value]').textContent, value);
+        assert.equal(safetyCaption.textContent, stored === 'full' ? 'Checks selected commands without inspecting the files they run or limiting program access.' : '');
+        assert.equal(safetyDoor.hasAttribute('data-no-meta'), stored !== 'full');
+    }
     // The summary's refresh (every 20 s) and a save elsewhere repaint around the card: its nodes and a typed draft stay.
     const tasks = rowNode(card, 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS').querySelector('[data-setting-control]');
     tasks.focus();

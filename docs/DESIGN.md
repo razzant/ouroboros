@@ -2458,8 +2458,8 @@ dash, never $0. A wake's own money keeps the task card's scope and its cents: co
 unavailable amount is “spend unknown”; known parts retain “Tracked:” and “up to”.
 Open accounting keeps “so far”; it is no final total.
 The allowance's “Some calls have no price” and “next check at” promise no admission.
-Visible and accessible words agree. The allowance is edited only in Costs › Budget, behind a door row; its other
-settings are rows of this page.
+Visible and accessible words agree. Edit the allowance only in Costs › Budget; its row opens that page.
+The Safety row opens Permissions and checks; at + Commands its caption distinguishes checking commands from reading files or restricting access.
 
 A held own wake is its own block, apart from the switch: a tray directly under the headline card's head, which keeps
 the position, money and Turn off and leaves the held wake's state to the block (`consciousness_held_wake.js`; the chip's
@@ -2572,10 +2572,9 @@ where it was confirmed.
 
 Empty notes ask: “Who am I here? What may I do? What calls me at once? What matters
 here? What must I never do? What do you want to see afterwards?” Hints are never saved.
-Below notes, + Commands adds “Ouroboros reads your words every time; the Safety Supervisor reads them before
-actions.” Outgoing: “before some actions”; Off: “the Safety Supervisor is off.”
-All add “Silent and Paused are locks; words are not.” Absent Safety keeps the old
-explanation. Notes retain authorship.
+Below notes, say Ouroboros reads the words every time. The Supervisor reads them during outgoing checks (Outgoing)
+or outgoing and selected command checks (+ Commands); Off says it is off. All add “Silent and Paused are locks;
+words are not.” With no known level, explain what Ouroboros reads without naming a Supervisor state. Notes retain authorship.
 
 “What calls it here” lists supported kinds, connector suggestions at Connect and each saved kind with its author:
 “A checked kind calls it here at once, when <Service> reports it.” A saved kind can be unchecked; one no longer

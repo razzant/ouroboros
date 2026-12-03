@@ -1360,6 +1360,9 @@ test('the Models summary keeps provider marks and key warnings on flag-off chat 
     assert.equal(inside(visionRow, '[data-setting-meta]').getAttribute('data-tone'), null);
     assert.equal(inside(page.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]').textContent,
         'Local model · as Main, via Light');
+    const safety = await open(t, 'models/role/safety');
+    assert.equal(safety.container.querySelector('.settings-page-lead').textContent,
+        'Checks selected actions before they run. Empty uses the Light model.');
     modelCatalog.adopt({ items: [], model_sources: [{ id: 'codex', label: 'Codex Renamed', credentialHarness: 'codex' }] });
     await settle();
     assert.match(mainMeta.textContent, /Codex Renamed subscription/);
