@@ -35,7 +35,7 @@ export function payloadFacts(list, picked) {
 function filesList(item, index) {
     const files = item.manual.files;
     return `<details class="activity-history storage-largest storage-free-paths" data-key="payload-files-${index}">
-        <summary data-key="payload-files-${index}-open" data-i18n-fmt="storage.free.payload.files">${text(plural(files.length, 'Show the file that goes', 'Show the {count} files that go'))}</summary>
+        <summary data-key="payload-files-${index}-open" data-i18n-fmt="storage.free.payload.files"><span class="ui-caret" aria-hidden="true"></span>${text(plural(files.length, 'Show the file that goes', 'Show the {count} files that go'))}</summary>
         <ul class="storage-largest-list">${files.map((row) => `<li class="storage-largest-item">
             <span class="storage-largest-name storage-free-path" data-i18n-authored>${text(row.path)}</span>
             <span class="storage-largest-size" data-i18n-fmt="storage.size">${text(formatBytes(row.bytes))}</span>
@@ -46,7 +46,7 @@ function filesList(item, index) {
 function staysList(item, index) {
     const refs = item.manual.retained;
     return `<details class="activity-history storage-largest storage-free-paths" data-key="payload-stays-${index}">
-        <summary data-key="payload-stays-${index}-open" data-i18n-fmt="storage.free.payload.stays">${text(fmt('What stays'))}</summary>
+        <summary data-key="payload-stays-${index}-open" data-i18n-fmt="storage.free.payload.stays"><span class="ui-caret" aria-hidden="true"></span>${text(fmt('What stays'))}</summary>
         <ul class="storage-largest-list">${refs.map((ref) => `<li class="storage-largest-item">
             <span class="storage-largest-name storage-free-path" data-i18n-authored>${text(ref.path === 'task_result' ? fmt('the task’s own answer') : ref.path)}</span>
             <span class="storage-largest-size" data-i18n-fmt="storage.free.payload.ref">${text(fmt(ROLES[ref.role] || ref.role))}</span>

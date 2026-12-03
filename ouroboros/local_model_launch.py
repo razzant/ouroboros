@@ -1,14 +1,18 @@
 """What one launch of the built-in llama-cpp server is made of and what its end means: the values a launch takes from
-settings, the GPU layers it serves, how its process starts, and the error or processor start a server that exited
-leaves."""
+settings, the GPU layers it serves, how its process starts, and the error, the loader's refusal of the model file or
+the processor start a server that exited leaves; and who installs a runtime a launch finds missing or unloadable."""
 
 from __future__ import annotations
 
 import os
 import pathlib
 import re
+import shlex
 import subprocess
+import sys
 from typing import Any, Callable, Tuple
+
+from ouroboros.platform_layer import IS_MACOS, IS_WINDOWS
 
 # Asked only for -1, in a process of its own: a GPU driver that crashes it leaves the model on the processor with that
 # reason, never a missing runtime. ``gpu_offload=1`` names a GPU the installed build can offload layers to.
@@ -27,6 +31,134 @@ _GPU_FAILURE = re.compile(r"failed to (?:allocate|initiali[sz]e|init\b|create)|u
 _GPU_FALLBACK = re.compile(r", (?:using host copies|retrying without pipeline parallelism)\s*$", re.I)
 _WARNING = re.compile(r"(?<![a-z])warning:", re.I)
 _SHOWN_LOG_CHARS = 500
+
+# A model file the loader read and refused: llama.cpp's one line for a load it gave up on names an architecture or
+# tokenizer it does not know, or other tensors than it expects. Any other reason on that line (memory, a GPU, a file
+# that is no GGUF or is cut off, a key the file lacks) is no such refusal. Run on llama-cpp-python 0.3.19 (2026-12-01,
+# headers without weights); read in 0.3.38, which drops "error loading model architecture: ". Recheck on a vendor
+# upgrade: words that changed only hide the update Settings offers.
+_LOADER = "llama_model_load: error loading model: "
+_LOADER_BYTES, _LOADER_LINE_BYTES = _LOADER.encode(), 1024  # the line kept as stderr is read (``loader_line``)
+_GGUF_READER = re.compile(rb"^gguf_\w+: .*?(?:invalid ggml type\b|GGUF file is version\b)")
+_REFUSED = re.compile(r"(?:error loading model \w+: )?(un(?:known|supported) model architecture: .*"
+                      r"|unknown (?:pre-)?tokenizer.*|missing tensor '.*|check_tensor_dims: .*|done_getting_tensors: .*)")
+
+
+_RUNTIME_PACKAGE = "llama-cpp-python[server]"
+_METAL_BUILD = {"CMAKE_ARGS": "-DGGML_METAL=on", "FORCE_CMAKE": "1"}  # macOS: the runtime is built for its GPU
+# A native Windows absolute path: a drive (C:\…, C:/…) or a UNC share (\\server\share\…). No Hugging Face repository id
+# has a ':' or a '\', so on any platform it names a file, never a repository.
+_WINDOWS_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/])")
+
+
+def names_a_local_file(source: str) -> bool:
+    """Whether a model source is written as a path on this computer, there yet or not: POSIX absolute, ``~`` or a
+    native Windows absolute path (a drive or a UNC share). The text alone answers: no disk or share is asked. Start's
+    admission, its fetch and the setup form's save read this one rule; a relative path keeps each one's own reading."""
+    return source.startswith(("/", "~")) or bool(_WINDOWS_ABSOLUTE.match(source))
+
+
+def _get_install_command() -> list:
+    """Return the llama-cpp-python pip install command: it installs or upgrades the runtime."""
+    from ouroboros.platform_layer import pip_install_target_args
+
+    return [sys.executable, "-m", "pip", "install",
+            *pip_install_target_args(sys.executable), "--upgrade", _RUNTIME_PACKAGE]
+
+
+def _get_install_env() -> dict:
+    """Return pip install env, enabling Metal flags on macOS."""
+    env = os.environ.copy()
+    if IS_MACOS:
+        env.update(_METAL_BUILD)
+    return env
+
+
+def _get_runtime_hint() -> str:
+    """The install Settings runs, to type by hand in this computer's shell (PowerShell on Windows, as the host's other
+    copy-paste commands): its own argv (``_get_install_command``: this interpreter, its target, ``--upgrade``), each
+    part quoted, after the variables of ``_get_install_env`` it needs and no other. Those are the macOS build flags and,
+    for a ``--user`` install, the ``PYTHONUSERBASE`` it installs into: the packaged interpreter's is under the data
+    directory (``launcher_bootstrap``), and a terminal without it would install where this server never imports.
+    Those hold for that one command, as a POSIX prefix does: PowerShell sets them in a script block whose ``finally``
+    restores what the terminal had (unset again where it had none), also after Ctrl+C, so a later ``pip install
+    --user`` there never writes into Ouroboros's data directory."""
+    argv = _get_install_command()
+    env = dict(_METAL_BUILD) if IS_MACOS else {}
+    if "--user" in argv and os.environ.get("PYTHONUSERBASE"):
+        env["PYTHONUSERBASE"] = os.environ["PYTHONUSERBASE"]
+    if IS_WINDOWS:
+        def quote(value: str) -> str:  # PowerShell's literal string
+            return "'" + value.replace("'", "''") + "'"
+
+        command = " ".join(["&", *map(quote, argv)])
+        if not env:
+            return command
+        keys = list(env)
+        saved = "; ".join(f"$was{i} = $env:{key}" for i, key in enumerate(keys))
+        held = "; ".join(f"$env:{key} = {quote(env[key])}" for key in keys)
+        back = "; ".join(f"$env:{key} = $was{i}" for i, key in enumerate(keys))
+        return f"& {{ {saved}; try {{ {held}; {command} }} finally {{ {back} }} }}"
+    return " ".join([*(f"{key}={shlex.quote(value)}" for key, value in env.items()), *map(shlex.quote, argv)])
+
+
+class LaunchUnderway(RuntimeError):
+    """An install asked while a launch checks the runtime, downloads or starts: it would replace what that runs."""
+
+
+def launch_checked_model(manager, fields: dict, *, after_install: bool = False) -> str:
+    """Both explicit starts use the same download, launch settings and server after their import probe."""
+    options = {"after_install": True} if after_install else {}
+    model_path = manager.download_model(fields["source"], fields["filename"], **options)
+    manager.start_server(model_path, **fields, runtime_checked=True, **options)
+    return model_path
+
+
+def runtime_install_offer() -> str:
+    """Whether this server installs or updates its own local runtime: "offered", or "managed" when a deployment's
+    administrator provides it (its install refuses with 403 before pip); "" while its policy cannot be read, which
+    offers neither until a read succeeds."""
+    from ouroboros.deployment_policy import body_replacement_refusal
+
+    try:
+        return "managed" if body_replacement_refusal() else "offered"
+    except Exception:
+        return ""
+
+
+def runtime_missing_words(offer: str, load_error: str = "", check_error: str = "") -> str:
+    """The one sentence every door says of a runtime the import check could not use (Start's 412, autostart, Settings,
+    setup): not installed, or failing to load when the check observed its error (``runtime_load_error``), then who
+    installs or updates it, for the ``offer`` of ``runtime_install_offer`` (nobody named while unknown); or neither
+    known, when the check itself did not run or finish (``check_error``): Start checks again."""
+    if check_error:
+        return "The local runtime could not be checked. Start the model to check it again."
+    if load_error:
+        return "The local runtime could not be loaded." + (
+            " Updating it in Settings › Models › Local model may help." if offer == "offered"
+            else " Only your organization’s administrator can update it." if offer == "managed" else "")
+    if offer == "offered":
+        return "The local runtime is not installed. Install it in Settings › Models › Local model."
+    if offer == "managed":
+        return "The local runtime is not installed. Only your organization’s administrator can install it."
+    return "The local runtime is not installed."
+
+
+# Python's last line when the import check found no ``llama_cpp`` at all: the one answer meaning it is not installed.
+# Any other failure, one naming another module (``llama_cpp.server``, ``fastapi``) included, is a failure to load.
+_ABSENT = "ModuleNotFoundError: No module named 'llama_cpp'"
+
+
+def runtime_load_error(probe: Any) -> str:
+    """What a failed import check said, for Details: the end of its output (a broken build, a library or module that
+    is missing), or its exit code when it printed nothing; "" when the check passed or its last line says
+    ``llama_cpp`` itself is not installed."""
+    if probe.returncode == 0:
+        return ""
+    said = str(getattr(probe, "stderr", "") or getattr(probe, "stdout", "") or "").strip()
+    if not said:
+        return f"The import check exited with code {probe.returncode} and printed nothing."
+    return "" if said.splitlines()[-1].strip().startswith(_ABSENT) else said[-_SHOWN_LOG_CHARS:]
 
 
 def _setting_number(values: dict, key: str, default: int) -> int:
@@ -80,21 +212,38 @@ def served_gpu_layers(configured: int, run_probe: Callable[[], Any]) -> Tuple[in
     return 0, "this runtime reports no GPU"
 
 
-def exit_words(returncode: Any, log_text: str, served: int, *, starting: bool) -> str:
-    """The error a server that exited leaves: its exit code and the end of its log. A start that offloaded layers and
-    whose log reports a memory or GPU failure also says how to start with fewer layers or on the processor; any other
-    end keeps only its own words. Only an Auto start whose GPU start failed (``gpu_start_failed``) relaunches, once, on
-    the processor (``PROCESSOR_NOTE``)."""
+def exit_words(returncode: Any, log_text: str, served: int, *, starting: bool, said: str = "") -> tuple[str, str]:
+    """The error a server that exited leaves: its exit code, what its model loader could not read in the file
+    (``loader_refusal`` of the log and the loader's last line ``said``, which the end of the log may not hold), and the
+    end of its log. A start that offloaded layers and whose log reports a memory or GPU failure also says how to start
+    with fewer layers or on the processor; any other end keeps only its own words. Only an Auto start whose GPU start
+    failed (``gpu_start_failed``) relaunches, once, on the processor (``PROCESSOR_NOTE``)."""
     words = (f"Server process exited during startup (code {returncode})" if starting
              else f"Server exited with code {returncode}")
+    summary = words
+    if starting:
+        # The log tail can consist entirely of the Python cleanup traceback. The drain kept the loader's
+        # explanation, including reader version/type diagnostics that do not establish an update would help.
+        if not said:
+            _, kept = loader_line(b"", log_text.encode() + b"\n", b"")
+            said = kept.decode("utf-8", "replace")
+        if refused := loader_refusal(log_text, said):
+            summary += f": the model loader could not read this file ({refused})."
+            words = summary + " Its log ends"
+        elif said:
+            summary += ": " + said.splitlines()[0].removeprefix(_LOADER)
+            if said not in log_text.strip()[-_SHOWN_LOG_CHARS:]:
+                words += f": {said}"
     if tail := log_text.strip()[-_SHOWN_LOG_CHARS:]:
         words += f": {tail}"
     if starting and served and gpu_start_failed(log_text):
         layers = "every layer" if served < 0 else f"{served} layer{'' if served == 1 else 's'}"
-        words += (f" The server was loading {layers} onto the GPU, and its log reports a memory or GPU failure. "
+        advice = (f" The server was loading {layers} onto the GPU, and its log reports a memory or GPU failure. "
                   "Put fewer layers there, or 0 to run on the processor: Settings → Models → Local model → "
                   "More → Layers on the GPU, or GPU Layers during setup. Then start it again.")
-    return words
+        words += advice
+        summary += advice
+    return words, summary
 
 
 # Why an Auto start runs on the processor after its GPU start failed, and the next step while it loads or runs there
@@ -115,6 +264,32 @@ def gpu_start_failed(log_text: str) -> bool:
         elif _GPU_BACKEND.search(line) and _GPU_FAILURE.search(line) and not _WARNING.search(line):
             failed = True
     return failed
+
+
+def loader_refusal(log_text: str, said: str = "") -> str:
+    """What the model loader said of a file it read and refused, in its own words; "" for any other end of a start. The
+    loader's last word decides, at the start of its own line: a model path is not the loader's. A Python traceback of
+    2,000 to over 4,000 bytes follows it, so the log's retained tail may have lost that line: ``said`` is the last
+    loader line this start's own stderr held (``loader_line``), whatever its reason, and a later one in the log wins."""
+    lines = [line for line in f"{said}\n{log_text}".splitlines() if line.startswith(_LOADER)]
+    refused = _REFUSED.fullmatch(lines[-1][len(_LOADER):]) if lines else None
+    return refused.group(1) if refused else ""
+
+
+def loader_line(pending: bytes, chunk: bytes, kept: bytes) -> Tuple[bytes, bytes]:
+    """What a start's server just wrote to stderr (``chunk``) after the line it had begun (``pending``): the line still
+    open and the last loader line (``kept`` when no complete line is the loader's). Only a line's first
+    ``_LOADER_LINE_BYTES`` are kept, so a line of any length costs no more."""
+    *ended, pending = (pending + chunk).split(b"\n")
+    for line in ended:
+        line = line[:_LOADER_LINE_BYTES]
+        if _GGUF_READER.match(line):
+            kept = line
+        elif line.startswith(_LOADER_BYTES):
+            reader = (kept if kept.startswith(b"gguf_") and b"\n" not in kept
+                      and line.startswith(_LOADER_BYTES + b"llama_model_loader: failed to load model") else b"")
+            kept = (reader + b"\n" if reader else b"") + line
+    return pending[:_LOADER_LINE_BYTES], kept
 
 
 def on_processor(cmd: list) -> list:

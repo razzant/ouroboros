@@ -5,16 +5,16 @@
 // a status chip is a flat tint, a status sentence is dot + text, and only the
 // three-dot loop moves.
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { doorNameHtml, strokeIcon } from './page_icons.js';
+import { EXTERNAL_LINK_MARK, doorNameHtml, fluentIcon } from './page_icons.js';
 import * as pageIcons from './page_icons.js';
 import { formatCompactNumber, safeExternalUrl } from './utils.js';
 import { openExternalViaHostBridge } from './ui_helpers.js';
 import { statusMarkHtml } from './status_mark.js';
 
-const OFFICIAL_PATH = '<path d="M3.85 8.62a4 4 0 0 1 4.78-4.77 4 4 0 0 1 6.74 0 4 4 0 0 1 4.78 4.78 4 4 0 0 1 0 6.74 4 4 0 0 1-4.77 4.78 4 4 0 0 1-6.75 0 4 4 0 0 1-4.78-4.77 4 4 0 0 1 0-6.76Z"/><path d="m9 12 2 2 4-4"/>';
-const WARNING_PATH = '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>';
-export const OFFICIAL_GLYPH = strokeIcon(OFFICIAL_PATH, 14);
-export const WARNING_GLYPH = strokeIcon(WARNING_PATH, 14);
+// Marks of a state beside their word (Filled, things): the Official badge and the warning a Skip carries, the
+// warning the one Updates draws (update_status.js).
+export const OFFICIAL_GLYPH = fluentIcon('checkmark-starburst', 14);
+export const WARNING_GLYPH = fluentIcon('warning', 14);
 
 export const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 
@@ -105,7 +105,7 @@ export function buttonHtml(label, { tone = 'default', size = 'sm', attrs = '', d
     return `<button type="button" class="btn btn-${tone}${sizeClass}"${attrs ? ` ${attrs}` : ''}${disabled ? ' disabled' : ''}>${escapeHtml(label)}</button>`;
 }
 
-/** Skip review: a neutral capsule whose stroke glyph carries the warning; the words say what it does. */
+/** Skip review: a neutral capsule whose glyph is the set's warning; the words say what it does. */
 export function skipReviewButtonHtml(attrs = '', label = 'Skip review') {
     return `<button type="button" class="btn btn-default btn-sm skills-skip-btn"${attrs ? ` ${attrs}` : ''}><span class="skills-skip-glyph" aria-hidden="true">${WARNING_GLYPH}</span>${escapeHtml(label)}</button>`;
 }
@@ -193,7 +193,7 @@ export function repoLabel(value) {
 export function externalLinkHtml(url, label) {
     const target = safeExternalUrl(url);
     if (target === '#') return escapeHtml(label);
-    return `<a class="skills-link" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer" data-skill-external>${escapeHtml(label)} ↗</a>`;
+    return `<a class="skills-link" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer" data-skill-external>${escapeHtml(label)} ${EXTERNAL_LINK_MARK}</a>`;
 }
 
 /** Route a press on a `[data-skill-external]` link through the host while the gesture is live; its answer stands where
