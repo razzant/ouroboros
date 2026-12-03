@@ -1,9 +1,15 @@
 """Small text that wraps reads at the scale's leading; compact one-line controls keep theirs (DESIGN "Type scale").
 
 The issue's named captions are laid out in the real page with the product's own sheets, in a column narrow enough to
-wrap them, and the compact controls beside them on one line. Uses the real UI on a static-server fixture; never starts
-the runtime or reads live data."""
+wrap them, beside a chart whose descriptive name makes its data disclosure wrap. The one-line controls are measured
+where their own renderers put them (a delivered file card, the Files list, Skills Browse, first-run setup's starter
+list, the room's bar and its search): each stays on one line, states its context's leading, and is as tall as that
+one line (with its own padding and border) or as its designed control height. Uses the real UI on a static-server
+fixture; never starts the runtime or reads live data."""
 from __future__ import annotations
+
+import json
+import re
 
 import pytest
 
@@ -13,45 +19,50 @@ from tests.test_design_system_gate_browser import save_evidence, seed_page, sett
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 
+WEB = setup_browser.WEB
+
 # Each caption as its renderer composes it: its own classes, the role it shares an element with (a `.ui-status`, a
 # `.ui-field`) and the parent whose leading it sits in, where that matters.
 CAPTIONS = [
-    ('.voice-offer-note', 'p', ''), ('.skills-read-more', 'button', ''), ('.skills-detail-label', 'span', 'skills-detail-row'),
-    ('.skills-browse-status.ui-status', 'p', ''), ('.nav-projects-more', 'button', ''), ('.updates-branch', 'div', ''),
+    ('.voice-offer-note', 'p', ''), ('.skills-browse-status.ui-status', 'p', ''), ('.updates-branch', 'div', ''),
     ('.updates-empty', 'p', ''), ('.chat-file-meta', 'span', ''), ('.room-archive-files', 'div', ''),
-    ('.chat-quiz-more', 'button', ''), ('.available-subagent-purpose.ui-field', 'label', ''),
-    ('.resource-provenance', 'p', ''), ('.files-preview-meta', 'div', ''), ('.skills-load-error', 'div', ''),
+    ('.available-subagent-purpose.ui-field', 'label', ''), ('.resource-provenance', 'p', ''),
+    ('.files-preview-meta', 'div', ''), ('.skills-load-error', 'div', ''),
 ]
-# Compact controls that are one line by design, each in the parent it stands in.
-COMPACT = [
-    ('.status-badge', 'span', ''), ('.msg-time', 'div', 'chat-bubble assistant'), ('.sender', 'div', 'chat-bubble assistant'),
-    ('.chat-live-phase', 'span', ''), ('.filter-chip', 'button', ''), ('.btn.btn-sm', 'button', ''),
-    ('.chat-find-count', 'span', ''),
-]
-LAYOUT = """([captions, compact]) => {
+LAYOUT = """async (captions) => {
     const holder = document.createElement('div');
     holder.style.cssText = 'position:absolute; inset-inline-start:0; top:0; width:170px; visibility:hidden';
     document.body.append(holder);
-    const make = ([classes, tag, parent], text) => {
+    const fact = (node, words, rule) => {
+        const range = document.createRange();
+        range.selectNodeContents(words);
+        const style = getComputedStyle(node);
+        return { rule, size: parseFloat(style.fontSize), leading: style.lineHeight,
+            lines: new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size };
+    };
+    const facts = captions.map(([classes, tag, parent]) => {
         const outer = document.createElement('div');
         if (parent) outer.className = parent;
         const node = document.createElement(tag);
         node.className = classes.split('.').filter(Boolean).join(' ');
-        const words = document.createTextNode(text);
+        const words = document.createTextNode('A long caption with several words at the reader chosen size, in a narrow column. '.repeat(2));
         node.append(words);
         outer.append(node);
         holder.append(outer);
-        const range = document.createRange();
-        range.selectNodeContents(words);
-        const style = getComputedStyle(node);
-        const fact = { rule: classes, size: parseFloat(style.fontSize), leading: style.lineHeight,
-            lines: new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size,
-            height: node.getBoundingClientRect().height };
+        const measured = fact(node, words, classes);
         outer.remove();
-        return fact;
-    };
-    const long = 'A long caption with several words at the reader chosen size, in a narrow column. ';
-    const facts = { captions: captions.map((each) => make(each, long.repeat(2))), compact: compact.map((each) => make(each, 'Ready')) };
+        return measured;
+    });
+    // A declarative chart's data disclosure carries its author's descriptive name (widget_render.js).
+    const { renderComponent } = await import('/static/modules/widget_render.js');
+    const card = document.createElement('section');
+    card.className = 'widgets-card-body';
+    card.style.width = '220px';
+    holder.append(card);
+    card.innerHTML = renderComponent({}, { type: 'chart', aria_label: 'Daily completion time for scheduled tasks by project and model' },
+        { state: {}, visibleKeys: new Set() }, 'components.0');
+    const summary = card.querySelector('summary');
+    facts.push(fact(summary, summary, '.widget-chart-data > summary'));
     holder.remove();
     return facts;
 }"""
@@ -65,25 +76,130 @@ def leading_ui(request, monkeypatch):
     return ui
 
 
-def test_wrapping_small_text_takes_the_meta_leading_and_compact_controls_keep_theirs(leading_ui, tmp_path):
+def test_wrapping_small_text_takes_the_meta_leading(leading_ui, tmp_path):
     page = seed_page(leading_ui, 1230, 838)
-    facts = {}
+    facts = []
     try:
         page.goto(leading_ui['url'] + '/')
         page.wait_for_selector('#chat-input', state='attached')
         settle(page)
-        facts = page.evaluate(LAYOUT, [CAPTIONS, COMPACT])
+        facts = page.evaluate(LAYOUT, CAPTIONS)
     finally:
         save_evidence(tmp_path, f'small-text-leading-{leading_ui["engine"]}', facts)
         page.close()
-    for caption in facts['captions']:
+    assert [fact['rule'] for fact in facts][-1] == '.widget-chart-data > summary', facts
+    for caption in facts:
         assert caption['size'] == 12 and caption['lines'] >= 2, ('the case: small text that wraps', caption)
         assert caption['leading'].endswith('px') and float(caption['leading'][:-2]) == pytest.approx(12 * 1.35, abs=0.05), (
             'its lines at the scale leading', caption)
-    for control in facts['compact']:
-        assert control['lines'] == 1, ('one line by design', control)
-    stated = {control['rule']: control['leading'] for control in facts['compact']}
-    # The leading each states (or its shared part does) keeps the height it had before small text took a leading.
-    assert {rule: stated[rule] for rule in ('.status-badge', '.msg-time', '.sender')} == dict.fromkeys(
-        ('.status-badge', '.msg-time', '.sender'), 'normal'), facts['compact']
-    assert float(stated['.chat-live-phase'][:-2]) == pytest.approx(12 * 1.35, abs=0.05), facts['compact']
+
+
+# One control, where its renderer put it: its lines, the leading it states and the one it would take from its context,
+# and how tall its box is against one line of its own text (an inline-block line of the same font at its leading) with
+# its padding and border, or against its designed control height.
+CONTROL = """(selector) => {
+    const el = [...document.querySelectorAll(selector)].find((n) => n.getClientRects().length && n.offsetHeight);
+    if (!el) return null;
+    const style = getComputedStyle(el);
+    // Its words' lines: the text nodes' boxes (a glyph beside the words is not a line of its own).
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), tops = new Set();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.textContent.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        [...range.getClientRects()].filter((r) => r.width > 0).forEach((r) => tops.add(Math.round(r.bottom)));
+    }
+    const lines = tops.size;
+    const stated = el.style.lineHeight;
+    el.style.lineHeight = 'inherit';
+    const context = getComputedStyle(el).lineHeight;
+    el.style.lineHeight = stated;
+    const ref = document.createElement('span');
+    ref.textContent = 'Ag';
+    Object.assign(ref.style, { display: 'inline-block', position: 'absolute', visibility: 'hidden', padding: '0', border: '0',
+        margin: '0', fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight, lineHeight: style.lineHeight });
+    el.parentElement.append(ref);
+    const line = ref.getBoundingClientRect().height;
+    ref.remove();
+    const box = el.getBoundingClientRect(), px = (v) => parseFloat(v) || 0;
+    return { display: style.display, leading: style.lineHeight, context, lines, height: box.height, line,
+        content: box.height - px(style.paddingTop) - px(style.paddingBottom) - px(style.borderTopWidth) - px(style.borderBottomWidth),
+        control: style.getPropertyValue('--control-h').trim() };
+}"""
+FILE_CARD = """async () => { const { createChatMedia } = await import('/static/modules/chat_media.js');
+    const activity = await import('/static/modules/chat_activity.js');
+    const media = createChatMedia({ ...activity, durableChatMediaUrl: () => '', insertMessageNode: () => {} });
+    const file = media.buildDocumentBubble({ filename: 'Review sample.txt', mime: 'text/plain', size_bytes: 1024,
+        file_base64: 'QQ==', ts: '2026-11-22T12:30:00Z' });
+    const note = media.buildDocumentBubble({ role: 'user', source: 'telegram', sender_label: 'Ana', filename: 'Sample.txt',
+        file_base64: 'QQ==', mime: 'text/plain', ts: '2026-11-22T12:31:00Z' });
+    file.id = 'leading-file'; note.id = 'leading-note';
+    document.querySelector('#chat-messages').append(file, note); }"""
+# Controls stated `inherit` in their own rule: they keep the leading of where they stand.
+OWN_CONTEXT = {'#chat-status', '#leading-file .chat-file-more', '#leading-file .msg-time', '#leading-note .sender',
+               '#files-list .files-entry-meta', '#page-skills .skills-read-more', '.skills-starter-bulk button'}
+# Controls with a designed height of their own (the shared control's size token).
+DESIGNED = {'#page-skills .filter-chip', '.btn.btn-sm'}
+
+
+def _controls(page, selectors):
+    return {selector: page.evaluate(CONTROL, selector) for selector in selectors}
+
+
+def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_path):
+    """A one-line control's box is its one line (plus its own padding and border), or its designed control height,
+    at the leading of its context: a control that grows, shrinks or takes another leading fails here."""
+    engine = leading_ui['engine']
+    facts = {}
+    page = seed_page(leading_ui, 1230, 838, touch=False)
+    catalog = json.loads((WEB / 'tests/fixtures/skills_v4/skill_catalog.json').read_text(encoding='utf-8'))
+    catalog['items'][0]['description'] = 'Two readable lines and a longer description the reader can open for details. ' * 8
+    page.route('**/api/skill-catalog*', lambda route: route.fulfill(json=catalog))
+    page.route('**/api/chat/search?*', lambda route: route.fulfill(json={'candidates': [], 'next_cursor': None,
+                                                                         'has_more': False, 'searched': {'beginning': True}}))
+    try:
+        page.goto(leading_ui['url'] + '/')
+        page.wait_for_selector('#chat-input', state='attached')
+        settle(page)
+        page.evaluate(FILE_CARD)
+        page.keyboard.press('ControlOrMeta+f')
+        page.wait_for_selector('#page-chat .chat-find:not([hidden])')
+        page.locator('#page-chat .chat-find-input').fill('reeds')
+        page.wait_for_selector('#page-chat .chat-find-count')
+        facts.update(_controls(page, ['#chat-status', '#leading-file .chat-file-more', '#leading-file .msg-time',
+                                      '#leading-note .sender', '#page-chat .chat-find-count']))
+        page.keyboard.press('Escape')
+        page.locator('[data-nav-page="files"]').first.click()
+        page.wait_for_selector('#files-list .files-entry-meta')
+        facts.update(_controls(page, ['#files-list .files-entry-meta']))
+        page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {query: ''}}))")
+        page.wait_for_selector('#page-skills .skills-read-more')
+        facts.update(_controls(page, ['#page-skills .skills-read-more', '#page-skills .filter-chip', '.btn.btn-sm']))
+        page.close()
+        # First-run setup's starter list, in the setup page's own sheets (onboarding_template.html).
+        page = leading_ui['new_page'](viewport={'width': 1230, 'height': 838}, has_touch=False)
+        html = (WEB / 'onboarding_template.html').read_text(encoding='utf-8').replace('/onboarding/static/', '/static/')
+        html = re.sub(r'<script[^>]*>.*?</script>', lambda m: m[0] if 'theme.js' in m[0] else '', html, flags=re.S)
+        page.route('**/leading-setup', lambda route: route.fulfill(content_type='text/html', body=html))
+        page.goto(leading_ui['url'] + '/leading-setup')
+        page.evaluate("""async () => { const { createStarterSkillsStep } = await import('/static/modules/onboarding_starter_skills.js');
+            const step = createStarterSkillsStep({ read: async () => (await fetch('/static/tests/fixtures/skills_v4/onboarding_starter_skills.json')).json() });
+            await step.loading;
+            document.querySelector('#root').innerHTML = '<main class="wizard-shell"><section class="wizard-content">' + step.html({}) + '</section></main>';
+            step.mount(document.querySelector('[data-starter-skills]')); }""")
+        page.wait_for_selector('.skills-starter-bulk button')
+        facts.update(_controls(page, ['.skills-starter-bulk button']))
+    finally:
+        save_evidence(tmp_path, f'one-line-controls-{engine}', facts)
+        page.close()
+    missing = [selector for selector, fact in facts.items() if fact is None]
+    assert not missing, ('the case: each control where its renderer put it', missing, facts)
+    for selector, fact in facts.items():
+        assert fact['lines'] == 1, ('one line', selector, fact)
+        if selector in OWN_CONTEXT:
+            assert fact['leading'] == fact['context'], ("its context's leading", selector, fact)
+        if selector in DESIGNED:
+            assert fact['height'] == pytest.approx(float(fact['control'].removesuffix('px')), abs=0.5), (
+                'its designed control height', selector, fact)
+        elif fact['display'] != 'inline':
+            assert fact['content'] == pytest.approx(fact['line'], abs=0.5), ('as tall as its one line', selector, fact)
