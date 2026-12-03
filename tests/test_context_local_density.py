@@ -470,23 +470,26 @@ def test_an_owner_limit_without_a_queue_is_never_counted_beside_a_generation(rou
 
 
 @pytest.mark.parametrize("configured", ["google/gemini-4-hydrogen", "claudexor::codex=gpt-6.2-astra"])
-def test_an_older_local_row_under_the_cloud_name_sizes_neither_its_reviews_nor_claudexor_main(
+def test_an_older_local_row_under_the_cloud_name_sizes_its_reviews_as_there_never_claudexor_main(
         routes, monkeypatch, tmp_path, configured):
     """Before this change a local Main's anchor filed its density under the configured cloud name with the local
-    route's fingerprint; for its 90 days that row sizes neither the model's reviews nor a Claudexor Main (K4)."""
+    route's fingerprint; for its 90 days that row never sizes a Claudexor Main (K4). The model's reviews read it as the
+    development branch does, the densest fresh row of the bucket (S1, r25: that branch's reader, a disclosed property:
+    such a row measured the local tokenizer; K4 had kept it out of reviews too)."""
     from ouroboros.provider_models import normalize_model_identity
 
     local, _remote, _foreign = routes
     for bucket in ("local-model", normalize_model_identity(configured)):  # the settled lane's own row stands beside it
         ce.record_token_density(tmp_path, bucket, prompt_chars=80_000, prompt_tokens=42_000, route_fp=local,
                                 basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
-    assert ce.resolve_review_token_density(tmp_path, configured)[1] == "cold_conservative"
+    as_there = pytest.approx((2.1 * ce.MEASURED_DENSITY_SAFETY_FACTOR, "measured"))  # 42 000 for 20 000 estimated
+    assert ce.resolve_review_token_density(tmp_path, configured) == as_there
     engine = ce.route_fingerprint(provider="claudexor", base_url="", model=configured)
     assert ce.resolve_main_token_density(tmp_path, engine, normalize_model_identity(configured), estimate_tokens=20_000,
                                          view_kind="owner_turn")[1] == "cold_estimate"
     ce.record_token_density(tmp_path, normalize_model_identity(configured), prompt_chars=80_000, prompt_tokens=19_000)
-    density, basis = ce.resolve_review_token_density(tmp_path, configured)  # the model's own review row still counts
-    assert basis == "measured" and density == pytest.approx(0.95 * ce.MEASURED_DENSITY_SAFETY_FACTOR)
+    assert ce.resolve_review_token_density(tmp_path, configured) == as_there  # the densest fresh row, the model's own
+    # lighter one beside it
 
 
 @pytest.mark.parametrize("configured,asked", [
@@ -494,11 +497,12 @@ def test_an_older_local_row_under_the_cloud_name_sizes_neither_its_reviews_nor_c
     ("google/gemini-4-hydrogen", "openrouter::google/gemini-4-hydrogen"),  # another spelling, the same bucket
     ("claudexor::codex=gpt-6.2-astra", "claudexor::codex=gpt-6.2-astra"),
 ])
-def test_an_older_local_row_alone_sizes_neither_its_reviews_nor_claudexor_main(
+def test_an_older_local_row_alone_sizes_its_reviews_as_there_never_claudexor_main(
         routes, monkeypatch, tmp_path, configured, asked):
     """r6 (Astra r2): the older release's row stands alone, the lane's own row beside it gone. Its fingerprint is
     still a local route's: the one a local Main serving under the configured name has (``_active_main_route``), so it
-    sizes neither that model's reviews (it gave 1.575 measured) nor a Claudexor Main (1.5 fresh_model_usage)."""
+    never sizes a Claudexor Main (1.5 fresh_model_usage). That model's reviews read it as the development branch does,
+    1.575 measured (S1, r25: that branch's reader, a disclosed property; r6 had kept it out of reviews too)."""
     from ouroboros.provider_models import capability_base_url, normalize_model_identity
 
     monkeypatch.setenv("OUROBOROS_MODEL", configured)
@@ -506,7 +510,7 @@ def test_an_older_local_row_alone_sizes_neither_its_reviews_nor_claudexor_main(
     ce.record_token_density(tmp_path, normalize_model_identity(configured), prompt_chars=80_000, prompt_tokens=30_000,
                             route_fp=old, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
     assert set(ce._read(tmp_path)["token_density"]) == {normalize_model_identity(asked)}
-    assert ce.resolve_review_token_density(tmp_path, asked)[1] == "cold_conservative"
+    assert ce.resolve_review_token_density(tmp_path, asked) == pytest.approx((1.575, "measured"))  # as there
     engine = ce.route_fingerprint(provider="claudexor", base_url="", model=asked)
     assert ce.resolve_main_token_density(tmp_path, engine, normalize_model_identity(asked), estimate_tokens=20_000,
                                          view_kind="owner_turn")[1] == "cold_estimate"
@@ -974,96 +978,36 @@ def test_an_accepted_wakes_density_crosses_its_routes_new_spelling_as_on_the_dev
     assert plan.projection("nano").calibration_ratio == pytest.approx(accepted if wake else own)
 
 
-@pytest.mark.parametrize("view", ["own_wake", "owner_turn"], ids=["own-wakes", "ordinary-starts"])
-def test_a_cloud_reviewers_receipt_outlives_the_local_wakes_that_fill_its_models_bucket(routes, monkeypatch, tmp_path,
-                                                                                         view):
-    """Astra r22: a cloud reviewer (window 128 000) holds one remote receipt, 48 000 tokens for an estimate of 50 000:
-    its packet limit is 80 000. With local Main on, five own wakes file their accepted requests' density under the
-    configured name (r22, as the development branch does); the fifth evicts that receipt from its view's five, and the
-    reviewer, which reads no local route's row, fell to the cold 1.65 (58 181) and ``plan_slot_fit`` left the seat out
-    of a 60 000-token packet. The receipt is held for the reviewer until it expires, while an own wake reads the same
-    five records as the development branch. Five ordinary starts file in the lane's bucket and never touch it."""
-    import socket
-
-    from ouroboros import context_anchor, reviewer_window
-    from ouroboros.provider_models import normalize_model_identity
-    from ouroboros.tools.plan_review_runtime import plan_slot_fit
-    from tests.test_context_anchor import _plan
-
-    gemini = "google/gemini-4-hydrogen"
-    remote, local = (ce.route_fingerprint(provider=provider, base_url="", model=gemini) for provider in ("openrouter",
-                                                                                                          "local"))
-    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
-    monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda *_args, **_kw: 128_000)
-    monkeypatch.setattr(socket.socket, "connect", lambda *_args: pytest.fail("offline"))
-    seat = SimpleNamespace(slot_id="packet", model=gemini, effort="high", use_local=False, retrieves=False)
-
-    def settled(provider, route_fp, view_kind, estimate, real):
-        plan = replace(_plan(model=gemini, provider=provider, window=80_000 if provider == "local" else 128_000),
-                       view_kind=view_kind, route_fp=route_fp, window_witness_bound=True)
-        context_anchor.record_input_anchor({"_last_round_cache_usage": {"prompt_tokens": real, "provider": provider}},
-                                           plan, round_idx=1, estimate_tokens=estimate)
-
-    def admitted():  # a 240 000-character packet: 60 000 estimated tokens
-        return bool(plan_slot_fit([seat], prompt_chars=240_000, slot_prompt_chars={"packet": 240_000})[0])
-
-    settled("openrouter", remote, "own_wake", 50_000, 48_000)
-    assert admitted()
-    for estimate, real in ((45_000, 67_000), (64_000, 79_000)) * 2 + ((45_000, 67_000),):  # five, each a new density
-        settled("local", local, view, estimate, real)
-    assert admitted()  # the remote receipt's 80 000, never the cold 1.65's 58 181
-    assert ce.resolve_review_token_density(tmp_path, gemini) == pytest.approx((48_000 / 50_000 * 1.05, "measured"))
-    bucket = ce._read(tmp_path)["token_density"][normalize_model_identity(gemini)]
-    if view == "own_wake":  # the development branch's five, the remote receipt held apart for the reviewer
-        assert [pair["route_fp"] for pair in bucket["pairs"]] == [local] * 5
-        assert [pair["route_fp"] for pair in bucket["held"]] == [remote]
-        assert ce.resolve_main_token_density(tmp_path, remote, gemini, estimate_tokens=50_000,
-                                             view_kind="own_wake")[1] == "cold_estimate"  # no other reader sees it
-    else:  # the lane's bucket took the ordinary starts: the receipt never moved
-        assert [pair["route_fp"] for pair in bucket["pairs"]] == [remote] and "held" not in bucket
-
-
 GEMMA_RECEIPTS = ((45_634, 67_973), (49_083, 59_380))  # two accepted local own wakes (estimate, real) Astra replays
+TARGET_REVIEW_DENSITY = 67_973 / 45_634 * 1.05  # the development branch's reviewer after her local wakes: their density
 
 
-@pytest.mark.parametrize("scenario", ["equal", "lower", "return"])
-def test_the_reviewers_own_five_remote_receipts_outlive_every_writer(routes, monkeypatch, tmp_path, scenario):
-    """Astra r23, through both settled-attempt writers and the plan seat's admission. ``held`` kept the densest five
-    rows a LOCAL row dropped. (equal, lower) Five remote receipts were held when a sixth came on day 89 at the same or
-    a lower density; five local wakes later the sort kept the older five, and once they expired the reviewer fell to
-    the cold 1.65 (limit 58 181) and refused a 60 000-token packet the development branch admits at 61 381.
-    (return) A REMOTE writer dropped a denser remote receipt after four local wakes and held nothing, so the reviewer
-    took the lighter receipt's 80 000 and admitted a 70 000 estimate that the pinned Qwen tokenizer counts at 141 487
-    for a 128 000 window (the development branch and r21 refuse it at 61 381 and 64 245). Now the reviewer keeps its
-    own five whoever writes: the densest fresh remote receipt and the four newest of the rest, held where ``pairs``,
-    the development branch's five, no longer has them."""
+def _review_world(monkeypatch, tmp_path, model, start):
+    """A cloud plan seat (window 128 000), both settled-attempt density writers and a controlled clock."""
     import socket
-    from datetime import datetime, timedelta, timezone
+    from datetime import timedelta
 
     from ouroboros import context_anchor, reviewer_window
     from ouroboros.provider_models import normalize_model_identity
     from ouroboros.tools.plan_review_runtime import plan_slot_fit
     from tests.test_context_anchor import _plan
 
-    model = "qwen/qwen3.5-9b" if scenario == "return" else "google/gemini-4-hydrogen"
-    remote, local = (ce.route_fingerprint(provider=provider, base_url="", model=model) for provider in ("openrouter",
-                                                                                                         "local"))
-    start = datetime(2026, 12 if scenario == "return" else 8, 1, tzinfo=timezone.utc)
     clock = [start]
     monkeypatch.setattr(ce, "utc_now", lambda: clock[0])
     monkeypatch.setattr(ce, "utc_now_iso", lambda: clock[0].isoformat())
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda *_args, **_kw: 128_000)
     monkeypatch.setattr(socket.socket, "connect", lambda *_args: pytest.fail("offline"))
+    fps = {provider: ce.route_fingerprint(provider=provider, base_url="", model=model) for provider in ("openrouter",
+                                                                                                         "local")}
     seat = SimpleNamespace(slot_id="packet", model=model, effort="high", use_local=False, retrieves=False)
 
     def at(hours, minutes=0, seconds=0):
         clock[0] = start + timedelta(hours=hours, minutes=minutes, seconds=seconds)
 
-    def settled(provider, estimate, real):  # the attempt's own witness, then its accepted request's anchor
-        route_fp = remote if provider == "openrouter" else local
-        physical = SimpleNamespace(view_kind="own_wake", route_fp=route_fp, window_witness_bound=True,
-                                   window_observation_fp=route_fp, first_contact_plan=None,
+    def settled(provider, view, estimate, real):  # the attempt's own witness, then its accepted request's anchor
+        physical = SimpleNamespace(view_kind=view, route_fp=fps[provider], window_witness_bound=True,
+                                   window_observation_fp=fps[provider], first_contact_plan=None,
                                    response_reserve_tokens=8_192)
         request = SimpleNamespace(provider=provider, model="local-model" if provider == "local" else model,
                                   prompt_tokens_bounded_estimate=estimate, prompt_tokens_estimate=estimate,
@@ -1071,48 +1015,111 @@ def test_the_reviewers_own_five_remote_receipts_outlive_every_writer(routes, mon
         usage = {"prompt_tokens": real, "completion_tokens": 1, "provider": provider}
         ce.observe_token_density(request, usage, drive_root_resolver=lambda _root: tmp_path)
         plan = replace(_plan(model=model, provider=provider, window=80_000 if provider == "local" else 128_000),
-                       view_kind="own_wake", route_fp=route_fp, window_witness_bound=True)
+                       view_kind=view, route_fp=fps[provider], window_witness_bound=True)
         context_anchor.record_input_anchor({"_last_round_cache_usage": usage}, plan, round_idx=1,
                                            estimate_tokens=estimate)
 
-    def admitted(chars):
-        return bool(plan_slot_fit([seat], prompt_chars=chars, slot_prompt_chars={"packet": chars})[0])
+    return SimpleNamespace(
+        at=at, settled=settled, fps=fps,
+        admitted=lambda chars: bool(plan_slot_fit([seat], prompt_chars=chars, slot_prompt_chars={"packet": chars})[0]),
+        bucket=lambda: ce._read(tmp_path).get("token_density", {}).get(normalize_model_identity(model), {}))
 
-    def bucket():
-        return ce._read(tmp_path)["token_density"][normalize_model_identity(model)]
 
-    if scenario == "return":
-        settled("openrouter", 48_779, 69_418)  # 1.4231: a 70 000 estimate is over its limit, 64 245
-        assert not admitted(280_000)
-        for minute, receipt in enumerate(GEMMA_RECEIPTS * 2, 1):
-            at(0, minute)
-            settled("local", *receipt)
-        assert not admitted(280_000)
-        at(0, 5)
-        settled("openrouter", 48_779, 46_852)  # the lighter receipt: 0.9605
-        assert not admitted(280_000)  # 254338ab: its 80 000 admitted a request over the whole window
-        assert ce.resolve_review_token_density(tmp_path, model) == pytest.approx((69_418 / 48_779 * 1.05, "measured"))
-        assert [pair["route_fp"] for pair in bucket()["pairs"]] == [local, remote, local, local, local]
-        assert [pair["prompt_tokens"] for pair in bucket()["held"]] == [69_418]
-        return
-    fresh = 48_000 if scenario == "equal" else 45_500
-    for receipt in range(5):  # five remote receipts, seven hours apart
-        at(7 * receipt)
-        settled("openrouter", 50_000, 48_000)
-    for wake, hours in enumerate((48, 89 * 24)):  # five local wakes after the five, then after a sixth on day 89
-        if wake:
-            at(hours)
-            settled("openrouter", 50_000, fresh)
-        for minute in range(1, 6):
-            at(hours, minute)
-            settled("local", *GEMMA_RECEIPTS[(minute - 1) % 2])
-        assert admitted(240_000)
-    at(90 * 24 + 28, 0, 1)  # the first five expired a second ago; the sixth is 52 hours old
-    assert admitted(240_000)  # 254338ab: the cold 1.65, 58 181, under the 60 000 the development branch admits
-    assert ce.resolve_review_token_density(tmp_path, model) == pytest.approx((fresh / 50_000 * 1.05, "measured"))
-    assert [pair["route_fp"] for pair in bucket()["pairs"]] == [local] * 5  # the development branch's five
-    day89 = (start + timedelta(hours=89 * 24)).isoformat()
-    assert (fresh, day89) in {(pair["prompt_tokens"], pair["observed_at"]) for pair in bucket()["held"]}
+@pytest.mark.parametrize("scenario", ["r22-wakes", "r23-equal", "r23-lower", "r23-return", "r24-cross"])
+def test_a_cloud_reviewer_admits_what_the_development_branch_admits_after_local_wakes(routes, monkeypatch, tmp_path,
+                                                                                       scenario):
+    """S1 (r25): Astra's histories of own wakes, local and cloud, and cloud owner turns under one model name, through
+    both settled-attempt writers and the plan seat's admission. r22 to r24 kept the local rows out of the review density
+    and held the cloud receipts they evicted, and each of three fixes of that ``held`` drew the next finding (r24: four
+    lighter cloud owner turns emptied it, and once a denser one expired the seat admitted a 70 000 estimate the pinned
+    Qwen tokenizer counts at 141 487 for a 128 000 window). The reviewer now reads its model's bucket as the
+    development branch does and admits what it admits: the outcome there is stated per history."""
+    from datetime import datetime, timezone
+
+    model = "qwen/qwen3.5-9b" if scenario in ("r23-return", "r24-cross") else "google/gemini-4-hydrogen"
+    world = _review_world(monkeypatch, tmp_path, model, datetime(2026, 8, 1, tzinfo=timezone.utc))
+
+    def wakes(hours, count=5):  # local own wakes a minute apart, alternating her two receipts
+        for minute in range(1, count + 1):
+            world.at(hours, minute)
+            world.settled("local", "own_wake", *GEMMA_RECEIPTS[(minute - 1) % 2])
+
+    if scenario == "r22-wakes":  # there: a 60 000-token packet admitted at 61 381
+        world.settled("openrouter", "own_wake", 50_000, 48_000)
+        wakes(0)
+        chars, admitted = 240_000, True
+    elif scenario in ("r23-equal", "r23-lower"):  # there: admitted at 61 381 once the first five receipts expired
+        for receipt in range(5):
+            world.at(7 * receipt)
+            world.settled("openrouter", "own_wake", 50_000, 48_000)
+        wakes(48)
+        world.at(89 * 24)
+        world.settled("openrouter", "own_wake", 50_000, 48_000 if scenario == "r23-equal" else 45_500)
+        wakes(89 * 24)
+        world.at(90 * 24 + 28, 0, 1)
+        chars, admitted = 240_000, True
+    elif scenario == "r23-return":  # there: a 70 000 estimate refused at 61 381 after the lighter receipt
+        world.settled("openrouter", "own_wake", 48_779, 69_418)
+        wakes(0, 4)
+        world.at(0, 5)
+        world.settled("openrouter", "own_wake", 48_779, 46_852)
+        chars, admitted = 280_000, False
+    else:  # r24-cross, there: refused at 56 798 while the denser owner turn lives, at 61 381 once it expired
+        world.settled("openrouter", "owner_turn", 48_779, 78_520)
+        world.at(88 * 24)
+        world.settled("openrouter", "own_wake", 48_779, 69_418)
+        wakes(88 * 24)
+        for turn in range(4):
+            world.at(89 * 24 + 7 * turn)
+            world.settled("openrouter", "owner_turn", 48_779, 46_852)
+        assert not world.admitted(280_000)
+        world.at(90 * 24, 0, 1)
+        chars, admitted = 280_000, False  # 304304c4: 80 000, and the 141 487-token packet went to the seat
+    assert world.admitted(chars) is admitted
+    assert ce.resolve_review_token_density(tmp_path, model) == pytest.approx((TARGET_REVIEW_DENSITY, "measured"))
+    assert "held" not in world.bucket()
+
+
+def test_review_density_and_pairs_follow_the_development_branch_whoever_writes(routes, monkeypatch, tmp_path):
+    """S1 (r25), over a random history under one model name of own wakes (local and cloud), cloud owner turns and
+    ordinary local starts, through both writers: after every write the model's bucket keeps the development branch's
+    five of the written view (the densest, the newest of equals, then the four newest) and the reviewer reads its
+    densest fresh row, or the cold 1.65, as there; an ordinary local start's row never enters it (``local-model``)."""
+    import random
+    from datetime import datetime, timezone
+
+    model, rng, minutes = "google/gemini-4-hydrogen", random.Random(4528), 0
+    world = _review_world(monkeypatch, tmp_path, model, datetime(2026, 8, 1, tzinfo=timezone.utc))
+    def density(row):
+        return ce._density_of(row["prompt_chars"], row["prompt_tokens"])
+
+    def fresh(rows):
+        return [row for row in rows if ce._age_seconds(row["observed_at"]) < ce._TOKEN_DENSITY_TTL_SEC]
+
+    def kept(rows, view):  # the development branch's retention of the written view; the other views as stored
+        mine = [row for row in rows if row["view_kind"] == view]
+        order = sorted(range(len(mine)), key=lambda i: (*ce._density_recency_key(mine[i]), i), reverse=True)
+        top = max(order, key=lambda i: density(mine[i]))
+        return [row for row in rows if row["view_kind"] != view] + [mine[i] for i in [top, *[i for i in order
+                                                                                             if i != top][:4]]]
+
+    for _ in range(160):
+        minutes += rng.choice((1, 60, 7 * 60, 24 * 60, 30 * 24 * 60, 91 * 24 * 60))  # some writes outlive the TTL
+        world.at(0, minutes)
+        provider, view = rng.choice((("local", "own_wake"), ("openrouter", "own_wake"), ("openrouter", "owner_turn"),
+                                     ("local", "owner_turn")))
+        before, estimate = world.bucket().get("pairs", []), rng.randint(30_000, 90_000)
+        world.settled(provider, view, estimate, int(estimate * rng.choice((0.9, 1.21, 1.4895, 1.6))))
+        after = world.bucket().get("pairs", [])
+        new = [row for row in after if row not in before]
+        if (provider, view) == ("local", "owner_turn"):  # an ordinary local start files in the lane's bucket
+            assert after == before
+            continue
+        assert len(new) <= 1 and after == (kept(fresh(before) + new, view) if new else before)
+        live = fresh(after)
+        assert ce.resolve_review_token_density(tmp_path, model) == pytest.approx(
+            (max(map(density, live)) * ce.MEASURED_DENSITY_SAFETY_FACTOR, "measured") if live
+            else (ce.COLD_START_TOKEN_DENSITY, "cold_conservative"))
 
 
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}

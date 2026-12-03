@@ -570,16 +570,6 @@ def _density_of(prompt_chars: Any, prompt_tokens: Any) -> float:
     return density if low <= density <= high else 0.0
 
 
-def _densest_and_newest(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The densest row (the newest of equals), then the newest of the rest: five at most, in that order. A view's
-    retention in ``record_token_density``, and the reviewer's own five there."""
-    ordered = sorted(enumerate(rows), key=lambda item: (*_density_recency_key(item[1]), item[0]), reverse=True)
-    if not ordered:
-        return []
-    at, densest = max(ordered, key=lambda item: _density_of(item[1].get("prompt_chars"), item[1].get("prompt_tokens")))
-    return [densest, *[row for index, row in ordered if index != at][:_TOKEN_DENSITY_MAX_PAIRS - 1]]
-
-
 def record_token_density(
     drive_root: Any,
     fingerprint: str,
@@ -665,20 +655,26 @@ def record_token_density(
                 "basis": str(basis or "raw"),
                 "view_kind": view_kind,
             })
-            regular = [*(pair for pair in pairs if str(pair.get("view_kind") or "") != view_kind),
-                       *_densest_and_newest([pair for pair in pairs if str(pair.get("view_kind") or "") == view_kind])]
-            # The reviewer's own five, whichever route writes (Astra r22, r23): the densest fresh remote-tokenizer row
-            # and the four newest of the rest, from ``pairs`` and ``held`` alike. ``pairs`` stays the development
-            # branch's selection; ``held`` keeps the rest of the five (its one reader: resolve_review_token_density).
-            from ouroboros.context_measurement import local_route_fps
-            local = local_route_fps(store, fp)
-            remote = _densest_and_newest([
-                pair for pair in [*(entry.get("held") or []), *pairs] if isinstance(pair, dict)
-                and str(pair.get("route_fp") or "") not in local
-                and _age_seconds(str(pair.get("observed_at") or "")) < _TOKEN_DENSITY_TTL_SEC
-                and _density_of(pair.get("prompt_chars"), pair.get("prompt_tokens")) > 0])
-            held = [pair for pair in remote if pair not in regular]
-            store[fp] = {"pairs": regular, **({"held": held} if held else {})}
+            other_views = [pair for pair in pairs if str(pair.get("view_kind") or "") != view_kind]
+            indexed_pairs = list(enumerate(pair for pair in pairs if str(pair.get("view_kind") or "") == view_kind))
+            densest_index, densest = max(
+                indexed_pairs,
+                key=lambda item: (
+                    _density_of(item[1].get("prompt_chars"), item[1].get("prompt_tokens")),
+                    *_density_recency_key(item[1]),
+                    item[0],
+                ),
+            )
+            newest_rest = [
+                pair
+                for index, pair in sorted(
+                    indexed_pairs,
+                    key=lambda item: (*_density_recency_key(item[1]), item[0]),
+                    reverse=True,
+                )
+                if index != densest_index
+            ][:_TOKEN_DENSITY_MAX_PAIRS - 1]
+            store[fp] = {"pairs": [*other_views, densest, *newest_rest]}
             if _save(drive_root, data):
                 _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars), str(source or ""))
     except Exception:
@@ -711,7 +707,7 @@ def _normalized_density_model(model_id: str) -> str:
 
 
 def _fresh_density_pairs(
-    store: Dict[str, Any], model_id: str = "", *, basis: str = "", held: bool = False,
+    store: Dict[str, Any], model_id: str = "", *, basis: str = "",
 ) -> List[Tuple[Dict[str, Any], float]]:
     # Exact-route lookup spans storage keys: the local lane records "local-model"
     # while the route fingerprint binds the configured model name.
@@ -722,12 +718,12 @@ def _fresh_density_pairs(
     # image routes, so letting it stay authoritative for its 14-day TTL after
     # an upgrade re-poisons exactly what the basis fix cures (the cost is a
     # brief cold start at 1.0). The review resolver passes no basis: its
-    # text-heavy witnesses measure the same on either basis; ``held`` (the reviewer's) adds a bucket's ``held`` rows.
+    # text-heavy witnesses measure the same on either basis.
     entries = [store.get(model_id) or {}] if model_id else list(store.values())
     return [
         (pair, density)
         for entry in entries if isinstance(entry, dict)
-        for pair in [*(entry.get("pairs") or []), *(entry.get("held") or [] if held else [])] if isinstance(pair, dict)
+        for pair in (entry.get("pairs") or []) if isinstance(pair, dict)
         if _age_seconds(str(pair.get("observed_at") or "")) < _TOKEN_DENSITY_TTL_SEC
         and (not basis or str(pair.get("basis") or "") == basis)
         for density in [_density_of(pair.get("prompt_chars"), pair.get("prompt_tokens"))]
@@ -832,17 +828,10 @@ def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float,
     letting the densest foreign pair govern could only push the cap BELOW the
     already-conservative floor (paid run 2026-09-04: a gemini-3.8-flash row at
     1.81 sized gpt-5.6-terra, measured 0.87-0.96, at 1.90 and cut its scope cap
-    from 575,757 to 499,627 of a 1,050,000-token window). A local route's row filed
-    under this model's name (``context_measurement.local_route_fps``) is no witness of it either; this read keeps
-    its own five remote witnesses, those a view's retention dropped being held (``record_token_density``)."""
+    from 575,757 to 499,627 of a 1,050,000-token window)."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
-        from ouroboros.context_measurement import LOCAL_DENSITY_MODEL, local_route_fps
-
-        model = _normalized_density_model(model_id)
-        local = local_route_fps(store, model_id) if model != LOCAL_DENSITY_MODEL else frozenset()
-        exact = [item for item in _fresh_density_pairs(store, model, held=True)
-                 if str(item[0].get("route_fp") or "") not in local]
+        exact = _fresh_density_pairs(store, _normalized_density_model(model_id))
         if exact:
             return max(item[1] for item in exact) * MEASURED_DENSITY_SAFETY_FACTOR, "measured"
     except Exception:
