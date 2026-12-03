@@ -897,25 +897,18 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         take(event);
     });
 
-    onFileDrag('dragenter', () => {
-        state.dragDepth += 1;
-        layoutEl.classList.add('drag-active');
-    });
-
+    // The overlay shows exactly while a file drag is over the page: the count of its enters not yet left.
+    const dragDepth = (depth) => {
+        state.dragDepth = Math.max(0, depth);
+        layoutEl.classList.toggle('drag-active', state.dragDepth > 0);
+    };
+    onFileDrag('dragenter', () => dragDepth(state.dragDepth + 1));
     onFileDrag('dragover', (event) => {
         event.dataTransfer.dropEffect = 'copy';
     });
-
-    onFileDrag('dragleave', () => {
-        state.dragDepth = Math.max(0, state.dragDepth - 1);
-        if (state.dragDepth === 0) {
-            layoutEl.classList.remove('drag-active');
-        }
-    });
-
+    onFileDrag('dragleave', () => dragDepth(state.dragDepth - 1));
     onFileDrag('drop', (event) => {
-        state.dragDepth = 0;
-        layoutEl.classList.remove('drag-active');
+        dragDepth(0);
         hideContextMenu();
         uploadFiles(event.dataTransfer.files).catch(showError);
     });
