@@ -1,0 +1,93 @@
+name: Colab update and reconnect check
+on:
+  push:
+    branches: ['qual/colab-update-f9222693ba84']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      PRODUCT: 'f9222693ba84cce183c2d674f8bd2bc793b76f7f'
+      BASE: 'd331b909b080c36d43eae41ebaebbbbe122e9b93'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Select the product tree and the local browser fixture
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          git merge-base --is-ancestor "$BASE" "$PRODUCT"
+          t="$RUNNER_TEMP/colab-witness"
+          mkdir -p "$t/qa-colab" "$RUNNER_TEMP/results"
+          cp qa-colab/updates_consumer.py qa-colab/reconnect_consumer.py "$t/qa-colab/"
+          ln -s "$GITHUB_WORKSPACE" "$t/development"
+          git switch --detach "$PRODUCT"
+          git diff --exit-code "$PRODUCT"
+          printf 'product=%s\ntree=%s\nbase=%s\nworkflow_commit=%s\n' "$PRODUCT" "$(git rev-parse HEAD^{tree})" "$BASE" "$GITHUB_SHA" > "$RUNNER_TEMP/results/identity.txt"
+      - uses: ./.github/actions/setup-python-env
+        id: product_env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Exercise the Colab launch, boot and status paths on temporary data
+        shell: bash
+        run: |
+          set -eu
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/raw/target" --timeout 300 -- "$(command -v python)" -m pytest -o addopts= -q --tb=short \
+            tests/test_colab_bootstrap.py::test_a_rerun_of_the_launch_cell_writes_over_the_document_the_app_saved_since \
+            tests/test_colab_bootstrap.py::test_an_app_save_during_the_origin_fetch_stops_the_launch_without_writing_over_it \
+            tests/test_recovery_point.py::test_colab_providerless_smoke_defers_to_a_supervisor_onboarding_starts \
+            tests/test_recovery_point.py::test_colab_providerless_smoke_that_cannot_run_leaves_update_alone_once \
+            tests/test_recovery_point.py::test_colab_store_failure_releases_a_restarting_panel_without_reading_it \
+            tests/test_recovery_point.py::test_colab_adoption_without_a_source_witness_waits_for_its_generation_and_its_own_attestation \
+            tests/test_server_shutdown.py::test_boot_update_check_notifies_the_live_ui \
+            --junitxml="$RUNNER_TEMP/results/target.xml"
+      - name: Check size against the explicit product base
+        if: ${{ !cancelled() && steps.product_env.outcome == 'success' }}
+        shell: bash
+        run: |
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/raw/size" --timeout 500 -- env -u GITHUB_EVENT_NAME -u GITHUB_REF OURO_SIZE_RATCHET_BASE_REF="$BASE" "$(command -v python)" -m pytest -o addopts= -q -m size_ratchet tests/test_smoke.py tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py --junitxml="$RUNNER_TEMP/results/size.xml"
+      - name: Install the browser test engines
+        id: browsers
+        if: ${{ !cancelled() && steps.product_env.outcome == 'success' }}
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Verify the Updates controller and inspectable frames
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -eu
+          "$PLAYWRIGHT_NODEJS_PATH" --test web/tests/update_flow.test.js
+          t="$RUNNER_TEMP/colab-witness/qa-colab"
+          python "$t/reconnect_consumer.py" "$t/results"
+          cp "$t/results/"*.png "$t/results/observations.json" "$RUNNER_TEMP/results/"
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os, xml.etree.ElementTree as ET
+          p = Path(os.environ['RUNNER_TEMP']) / 'results'
+          for name, count in [('size', 8), ('target', None)]:
+              cases = ET.parse(p / (name + '.xml')).findall('.//testcase')
+              assert len(cases) == count if count else len(cases) >= 7
+              assert all(all(c.find(t) is None for t in ('error','failure','skipped')) for c in cases)
+          reports = json.loads((p / 'observations.json').read_text())
+          assert len(reports) == 10 and len({(r['engine'],r['order']) for r in reports}) == 10
+          client = hashlib.sha256(Path('web/modules/updates.js').read_bytes()).hexdigest()
+          assert all(r['client_sha256'] == client and r['intercepted_commands'] == 1 and not r['outside_requests'] and not r['page_errors'] for r in reports)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: colab-update-check-${{ github.run_id }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+          retention-days: 7
