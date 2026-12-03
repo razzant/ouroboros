@@ -91,9 +91,10 @@ _CONTAINED = """selector => {
 class FakeCore:
     """The census and the Resume door, synthetic: what each POST is answered with, recorded."""
 
-    def __init__(self, works=WORKS, complete=True):
+    def __init__(self, works=WORKS, complete=True, reason=...):
         self.works = copy.deepcopy(list(works))
         self.complete = complete
+        self.reason = reason                      # `panic_recovery_reason`; ... sends none (an older host)
         self.posts: list[tuple[str, dict]] = []   # Resume requests: (task id, body)
         self.stops: list[tuple[str, dict]] = []   # Stop requests: (task id, body)
         self.writes: list[tuple[str, dict]] = []  # any other write the page made (preferences, read receipts)
@@ -124,7 +125,8 @@ class FakeCore:
                 "current_questions": [], "current_questions_complete": True,
                 "main_attention": self.attention(), "main_attention_complete": True,
                 "works": [], "rooms": {}, "works_complete": True, "works_gaps": [],
-                "panic_recovery": copy.deepcopy(self.works), "panic_recovery_complete": self.complete}
+                "panic_recovery": copy.deepcopy(self.works), "panic_recovery_complete": self.complete,
+                **({} if self.reason is ... else {"panic_recovery_reason": self.reason})}
 
     def resume(self, route, task_id):
         body = route.request.post_data_json
@@ -577,4 +579,58 @@ def test_an_empty_first_list_that_is_not_whole_is_one_notice(spa):
     core.since = "run-2"
     page.locator("#toast-stack .toast").wait_for()
     assert core.posts == [] and core.stops == [], "the notice and its × run nothing"
+    assert errors == []
+
+
+def _reads(page, core, more=2):
+    """Wait until the page has read the state `more` times again (its poll), so a quiet answer is a settled one."""
+    seen, deadline = core.state_reads, 30_000
+    while core.state_reads < seen + more and deadline > 0:
+        page.wait_for_timeout(250)
+        deadline -= 250
+    assert core.state_reads >= seen + more, core.state_reads
+
+
+def _main_left_and_back(page):
+    page.locator('#primary-sidebar [data-nav-page="settings"]').click()
+    page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_only_a_failed_census_read_speaks_and_startup_or_an_unowned_queue_is_quiet(spa, engine):
+    """#4378: the host says why its list is not whole. A ready host's failed read is the notice with Retry; a saved queue
+    not in this host's custody (a boot without a provider, every visit) is quiet and withdraws a notice standing, so a
+    return to Main brings nothing back; an older host's silence, or a reason this page does not know, leaves the flag
+    alone to decide, as before. Nothing here resumes any work."""
+    quiet = FakeCore(works=[], complete=False, reason="queue_unowned")
+    page, errors = spa(quiet, engine=engine, viewport=PHONE, theme="light", touch=True, ready="#chat-input")
+    _reads(page, quiet)
+    assert page.locator("#toast-stack .toast").count() == 0 and page.locator(MESSAGE).count() == 0
+    if engine == "chromium":
+        capture(page, "panic-reason-queue-unowned-quiet", crop=False)
+    page.close()
+
+    core = FakeCore(works=[], complete=False, reason="read_failed")
+    page, errors = spa(core, engine=engine, ready="#toast-stack .toast")
+    toast = page.locator("#toast-stack .toast")
+    assert toast.locator(".toast-words").inner_text() == "Saved work could not be checked for anything waiting to resume."
+    if engine == "chromium":
+        capture(page, "panic-reason-read-failed-notice", crop=False)
+    reads = core.state_reads
+    toast.get_by_role("button", name="Retry").click()
+    page.wait_for_function("() => document.querySelectorAll('#toast-stack .toast:not(.is-hiding)').length === 1")
+    assert core.state_reads > reads, "Retry read the state again"
+    core.reason = "queue_unowned"
+    page.wait_for_function("() => document.querySelectorAll('#toast-stack .toast').length === 0")
+    _main_left_and_back(page)
+    _reads(page, core)
+    core.reason = "not_ready"
+    _reads(page, core)
+    assert page.locator("#toast-stack .toast").count() == 0, "a quiet reason withdrew it; a return brings nothing back"
+    for reason in ("a_reason_from_a_newer_host", ...):  # the flag alone, as before: told again
+        core.reason = "queue_unowned"
+        _reads(page, core, 1)
+        core.reason = reason
+        page.locator("#toast-stack .toast").wait_for()
+    assert core.posts == [] and core.stops == [], "neither the notice nor its Retry resumes anything"
     assert errors == []

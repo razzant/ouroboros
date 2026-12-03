@@ -531,10 +531,16 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
             if (census === 'complete' || records.size) { withdraw(); owed = false; }
             if (census === 'complete') { unread = false; closed.set(''); }
             if (!records.size) {
+                // The host's reason, where it gives one this page knows: startup and a saved queue not in its custody
+                // (of which nothing is known either way) are quiet, and withdraw a notice told or owed, so a return to
+                // Main cannot bring it back; only a failed read speaks. An older host's silence, or a reason this page
+                // does not know, leaves the flag alone to decide.
+                const quiet = ['not_ready', 'queue_unowned'].includes(data.panic_recovery_reason);
+                if (quiet) { unread = false; owed = false; withdraw(); }
                 const seen = typeof data.boot?.since === 'string' ? data.boot.since : '';
                 // A host that restarted inside this tab is a new run: its own episode, told once.
                 if (unread && seen && run && seen !== run) { unread = false; owed = false; withdraw(); }
-                if (listSaid === 'partial' && ready && !unread) {
+                if (listSaid === 'partial' && ready && !unread && !quiet) {
                     unread = true;
                     run = seen;
                     shut = Boolean(run) && closed.get() === run;  // closed in this run before a reload: it stays closed
