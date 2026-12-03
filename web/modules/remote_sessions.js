@@ -338,6 +338,7 @@ function storeFor(api) {
             facts: new Map(),  // run id -> its own RemoteSessionFacts (live, or asked for by id: an ended one's too)
             ambiguous: new Set(),  // run ids more than one listed session carries: neither speaks for a card
             saved: false,  // a computer is saved: the runs still changing are read again on the timer
+            timer: 0,  // the page's one half-minute read (armPoll), set only while it has work
             wanted: new Map() };  // a room -> the run ids its cards show
         stores.set(api, store);
     }
@@ -422,11 +423,29 @@ function readSessions(store, api, { after = 0 } = {}) {
         if (store.reading === reading) store.reading = null;
         store.at = Date.now();
         notify(store);
+        armPoll(store, api);  // an answer can settle the last run still owed one
     })();
     store.reading = reading;
     store.readingSeq = seq;
     store.since = Date.now();
     return reading;
+}
+
+// Whether the half-minute read has work: a computer is saved (its outage line and runs move with the clock), or a card
+// names a run still owed an answer. Pure: the read itself orders what it asks (runsToAsk).
+const pollDue = (store) => store.listeners.size > 0 && (store.saved || [...store.wanted.values()]
+    .some((runs) => [...runs].some((id) => (store.saved ? !settledRun(store, id) : !store.places.has(id)))));
+// One timer for every room of the page, and only while it has work: one per room once kept an idle 30-second callback
+// for each room ever visited, with no computer saved and nothing to ask.
+function armPoll(store, api) {
+    if (pollDue(store) && !store.timer) {
+        store.timer = setInterval(function pollRemoteSessions() {
+            if (pollDue(store)) void readSessions(store, api); else armPoll(store, api);
+        }, READ_EVERY_MS);
+    } else if (!pollDue(store) && store.timer) {
+        clearInterval(store.timer);
+        store.timer = 0;
+    }
 }
 
 /* ---- A room's cards and banner ----------------------------------------------------------------------------------- */
@@ -542,8 +561,20 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         if (entries.length || anyElsewhere) painted.add(record); else painted.delete(record);
     }
 
+    // Main has no status bar (#4366 retired its note strip): the line hangs from a zero-height anchor at the bar's
+    // bottom edge, as the room's work list does, made only while there is a line to say.
+    let anchor = null;
+    function mainAnchor(wanted) {
+        const bar = page.querySelector('.chat-page-header');
+        if (!wanted || !bar) return null;
+        if (!anchor?.isConnected) {
+            anchor = doc.createElement('div');
+            anchor.className = 'remote-outage-anchor';
+            bar.appendChild(anchor);
+        }
+        return anchor;
+    }
     function paintBanner(shown) {
-        const host = page.querySelector('.chat-page-note') || page.querySelector('.chat-panel-statusbar');
         const silent = new Map();  // computer -> its sessions shown here that do not answer
         for (const session of shown) {
             if (!live(session) || !session.unreachable_since) continue;
@@ -553,7 +584,8 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         const lines = [...[...silent].map(([computer, group]) => ({ computer, words: outageWords(group, label(computer)) })),
             ...(store.panicPending ? panicLines(store.panicPending.lines, label) : owedPanicLines(store.owed, store.panic, label))
                 .map((words) => ({ computer: '', words }))];
-        if (!lines.length || !host) { banner?.remove(); banner = null; return; }
+        const host = page.querySelector('.chat-panel-statusbar') || mainAnchor(lines.length > 0);
+        if (!lines.length || !host) { banner?.remove(); banner = null; anchor?.remove(); anchor = null; return; }
         if (!banner) {
             banner = doc.createElement('div');
             banner.className = 'remote-outage';
@@ -641,9 +673,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
     }
     if (store.listeners.size === 1) win?.addEventListener?.('ouro:panic', store.onPanic);
     // While a computer is saved, the runs still changing are read again every half minute and the words move with the
-    // clock; the timer reads by id, never the cards' history.
-    const tick = () => { if (store.saved || runsToAsk(store).length) void readSessions(store, api); };
-    const timer = setInterval(tick, READ_EVERY_MS);
+    // clock; the page's one timer (armPoll) reads by id, never the cards' history.
 
     return {
         update() {
@@ -662,16 +692,18 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             const since = Date.now() - store.at;
             const unasked = [...wanted].some((id) => !store.places.has(id));  // a removed computer's run is asked too
             if ((store.saved && since > READ_EVERY_MS) || (unasked && since > ASK_AGAIN_MS)) void readSessions(store, api);
+            armPoll(store, api);
             if (store.sessions.length || store.places.size || banner || painted.size) paint();
         },
         destroy() {
             destroyed = true;
-            clearInterval(timer);
             store.listeners.delete(paint);
             store.wanted.delete(room);
+            armPoll(store, api);
             if (!store.listeners.size) win?.removeEventListener?.('ouro:panic', store.onPanic);
             page.removeEventListener('click', onClick);
             banner?.remove();
+            anchor?.remove();
         },
     };
 }
