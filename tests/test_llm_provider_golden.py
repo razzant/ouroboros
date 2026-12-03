@@ -384,9 +384,10 @@ def _install_fakes(stack: contextlib.ExitStack, recorder: _Recorder, spec: Dict[
 
     anthropic_module = types.ModuleType("anthropic")
     anthropic_module.Anthropic = _FakeAnthropic  # type: ignore[attr-defined]
-    stack.enter_context(mock.patch.dict(
-        sys.modules, {"gigachat": gigachat_module, "anthropic": anthropic_module}
-    ))
+    # Restore only our SDK doubles; modules first imported by the call must stay registered.
+    sdk_modules = stack.enter_context(pytest.MonkeyPatch.context())
+    sdk_modules.setitem(sys.modules, "gigachat", gigachat_module)
+    sdk_modules.setitem(sys.modules, "anthropic", anthropic_module)
 
     # Deterministic reroute affinity: the production key folds in time_ns().
     stack.enter_context(mock.patch("time.time_ns", lambda: 1_700_000_000_000_000_000))

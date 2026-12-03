@@ -145,6 +145,15 @@ def request_wire_call_scope() -> Iterator[None]:
     token = _WIRE_CALL_STATE.set(_WireCallState(active=True))
     try:
         yield
+    except Exception as error:
+        capture = getattr(error, "physical_attempt_capture", None)
+        if _WIRE_CALL_STATE.get().current and getattr(capture, "provider_status_code", None) in (400, 422):
+            from ouroboros.llm_substitution import request_parameter_refusal
+
+            _, field = request_parameter_refusal(error)
+            if field and (limit := output_limit_evidence(field, capture)):
+                error.refused_output_limit = limit
+        raise
     finally:
         _WIRE_CALL_STATE.reset(token)
 
@@ -645,6 +654,22 @@ def prepare_wire_payload_for_send(
 def current_wire_candidate() -> Optional[WireCandidateManifest]:
     current = _WIRE_CALL_STATE.get().current
     return current.candidate if current is not None else None
+
+
+def output_limit_evidence(field: str, attempt: Any) -> dict:
+    """Read the already-bound wire, not a requested cap, a stale candidate or a new route hash."""
+    state = _WIRE_CALL_STATE.get()
+    candidate = state.current.candidate if state.current else None
+    if candidate is None or candidate.candidate_sha256 != getattr(attempt, "candidate_raw_sha256", None):
+        return {}
+    cap = (state.physical_payload or {}).get(field)
+    if type(cap) is not int or cap <= 0 or cap != attempt.max_completion_tokens:
+        return {}
+    profile, context = candidate.accepted_profile, attempt.physical_context
+    return {"attempt_id": getattr(attempt, "attempt_id", None), "field": field, "value": cap,
+            "binding": [attempt.model, profile.provider, profile.model, profile.endpoint_sha256, profile.api_surface,
+                        profile.contract_headers_sha256, profile.provider_routing_sha256,
+                        getattr(context, "window_observation_fp", ""), getattr(context, "dispatch_account", "")]}
 
 
 def registered_source_payload(payload: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
