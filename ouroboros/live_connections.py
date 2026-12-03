@@ -280,7 +280,10 @@ class PreparedConnection:
                              if capacity is not None else None)
                 evidence['work_room'] = {**view._prepared_view[0]['work_room'], 'remaining_tokens': remaining}
                 evidence['catchup_measurement_wire_sha256'] = evidence['wire_sha256']
-                evidence['wire_sha256'] = view._prepared_view[0]['wire_sha256']
+                # The opened wire's own measurement stays paired with its hash (a fold's sent_fit reads this pair);
+                # the combined estimate keeps its own catch-up hash.
+                opening = view._prepared_view[0]
+                evidence['wire_sha256'], evidence['opening_fit'] = opening['wire_sha256'], opening['fit']
                 view._prepared_view = evidence, manifest
                 view._physical_context = request.physical_context
                 view._selected_raw_estimate = evidence['fit']['measurement']['raw_input_tokens']

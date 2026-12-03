@@ -24,7 +24,8 @@ def record_session_view(host, evidence, manifest_ref):
         host.ctx.emit_progress_fn(evidence['work_room']['detail'])
     receipt = getattr(host.ctx, '_context_view_receipt', None)
     if receipt and receipt.get('status') == 'applied':
-        receipt['sent_fit'] = {**evidence['fit']['measurement'], 'wire_sha256': evidence['wire_sha256']}
+        opening = evidence.get('opening_fit') or evidence['fit']  # the sealed wire's own measurement, beside its hash
+        receipt['sent_fit'] = {**opening['measurement'], 'wire_sha256': evidence['wire_sha256']}
     if not host._session_opened:
         from ouroboros.loop import _note_low_start
         _note_low_start(host.ctx, host.plan, host.ctx.active_context_mode, host.ctx.task_id, host.event_queue)
@@ -90,9 +91,10 @@ def serving_frame(host):
     opts into serving at its host boundary (``state["serving_policy"]``, the bundled call) plans a serving connection
     against the window itself on provider-token routes: the declared total, or once an acceptance superseded it, that
     accepted input plus the route's working reserve (scheduling only: never saved as an admission, never added to a
-    refusal). An estimator route keeps its admission line, the window less its working reserve, unless the connection
-    that serves declares ``serves_past_window`` (Grok): then it has no host size line, (None, 0); its declared window is
-    a planning figure, not an enforced serving limit, and the engine's own refusal or close still acts.
+    refusal). The estimator route keeps its admission line, the window less its working reserve. Checked first: under
+    that policy a serving connection whose session declares ``serves_past_window`` (Grok), on any route, has no host
+    size line, (None, 0); its declared window is a planning figure, not an enforced serving limit, and the engine's own
+    refusal or close still acts.
     """
     facts = host.model.facts
     if host.state.get('serving_policy') and serves_past_window(host):

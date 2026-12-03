@@ -11,7 +11,9 @@ from tests._cases import chosen_rows
 
 
 @pytest.mark.parametrize('engine,thinking', [('openai', False), ('grok', False), ('gemini', False), ('gemini', True)])
-def test_full_stack_host_window_renews_with_pending_canonical_facts(host_world, monkeypatch, engine, thinking):
+def test_full_stack_host_window_growth_carries_pending_canonical_facts(host_world, monkeypatch, engine, thinking):
+    """Provider routes renew past their window and the fresh fit carries the pending fact; Grok, which serves past its
+    window (03.12.2026), takes the same growth and fact on its one connection."""
     async def scenario():
         async with stack(host_world, monkeypatch, engine, thinking=thinking) as run:
             run.wire.say('Synthetic answer before renewal.', complete=False)
@@ -45,7 +47,7 @@ def test_full_stack_host_window_renews_with_pending_canonical_facts(host_world, 
             else:
                 await run.wait(lambda: len(run.provider.connections) > before)
             await run.quiet()
-            assert any('started showing the screen' in str(v) for v in run.wire.sent), 'fresh fit must carry the pending fact'
+            assert any('started showing the screen' in str(v) for v in run.wire.sent), 'the serving connection holds the fact'
             assert sum('started showing the screen' in str(r) for r in run.host.messages) == 1
             run.provider.script.append(('say', 'Synthetic conversation after renewal.'))
             await run.owner_says('Synthetic owner after renewal.')
@@ -579,7 +581,8 @@ def test_a_grok_fold_successor_takes_a_tail_past_its_line(host_world, monkeypatc
                 return
             await run.wait(lambda: call.preparing is not None and call.preparing.done(), 60)
             lease = call.preparing.result()
-            sealed = lease.view._prepared_view[0]['wire_sha256']
+            opened = lease.view._prepared_view[0]  # the sealed opening's evidence, before any catch-up
+            sealed = opened['wire_sha256']
             assert len(run.provider.connections) == 2, 'the successor opened before the excess arrived'
             if excess == 'after-the-seal':
                 run.mail.put({'text': words, 'msg_id': 'grok-excess'})
@@ -594,6 +597,14 @@ def test_a_grok_fold_successor_takes_a_tail_past_its_line(host_world, monkeypatc
             assert not any(words in json.dumps(e) for e in setup) and sum(words in json.dumps(e) for e in items) == 1
             evidence = host._prepared_view[0]
             assert evidence['wire_sha256'] == sealed != evidence['catchup_measurement_wire_sha256'], evidence
+            # Two pairs, never crossed (GROKREV1 Astra 1): the fold's receipt names the opened wire by its own
+            # measurement and hash; the adopted view keeps the combined estimate with its own catch-up hash.
+            size = lambda m: (m['estimated_input_tokens'], m['capacity_deficit_tokens'])
+            receipt = host.ctx._context_view_receipt
+            assert receipt['status'] == 'applied' and receipt['sent_fit']['wire_sha256'] == sealed
+            assert size(receipt['sent_fit']) == size(opened['fit']['measurement']) and size(opened['fit']['measurement'])[1] == 0
+            combined = size(evidence['fit']['measurement'])
+            assert combined[0] > size(opened['fit']['measurement'])[0] and combined[1] > 0, combined
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
