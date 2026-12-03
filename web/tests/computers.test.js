@@ -640,3 +640,36 @@ test('two sessions under one run id from different engines are said as that, nev
         assert.equal(record.footEl.querySelector('.remote-session-line'), null, 'nor a line or a control');
     } finally { remote.destroy(); }
 });
+
+test('every room of a page shares one half-minute read, armed only while a computer is saved or a run is owed an answer', async (t) => {
+    const env = setup(t);
+    const armed = new Set();
+    const realSet = globalThis.setInterval, realClear = globalThis.clearInterval;
+    globalThis.setInterval = (fn, ms) => { const id = realSet(fn, ms); if (ms === 30_000) armed.add(id); return id; };
+    globalThis.clearInterval = (id) => { armed.delete(id); realClear(id); };
+    t.after(() => { for (const id of armed) realClear(id); globalThis.setInterval = realSet; globalThis.clearInterval = realClear; });
+    let state = { computers: { ...STATE.computers, engines: [] } };
+    const api = { engineConnections: async ({ runs: ids = [] } = {}) => ({ connections: [], sessions: [], panic: [],
+        places: ids.map((run_id) => ({ run_id, computer: 'local' })) }) };
+    const rooms = Array.from({ length: 20 }, () => {
+        const { page } = roomPage(env);
+        return createRemoteSessions({ page, records: new Map(), latest: () => state, api, win: null });
+    });
+    try {
+        for (const room of rooms) room.update();
+        await settle();
+        assert.equal(armed.size, 0, 'no computer saved and no run named: twenty rooms keep no idle timer');
+        const { page } = roomPage(env);
+        const owed = createRemoteSessions({ page, records: new Map([['card', cardWithRuns(page, ['run-1'])]]), latest: () => state, api, win: null });
+        rooms.push(owed);
+        owed.update();
+        assert.equal(armed.size, 1, 'a run no answer placed yet arms the one read');
+        await settle();
+        owed.update();
+        assert.equal(armed.size, 0, 'answered and no computer saved: the read stands down');
+        state = STATE;
+        for (const room of rooms) room.update();
+        assert.equal(armed.size, 1, 'a saved computer: one read for every room, never one per room');
+    } finally { for (const room of rooms) room.destroy(); }
+    assert.equal(armed.size, 0, 'the last room gone takes the read with it');
+});
