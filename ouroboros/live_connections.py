@@ -177,7 +177,10 @@ class PreparedConnection:
                 fresh=not self.options.resume_handle, owner_mode=view.plan.preferred_mode, schemas=view.schemas), *tail],
             view.schemas, self.provider['session'], self.options, _room_fact=False, fresh=False, opening_allowance_tokens=(
                 self.session.output_bound_tokens or self.session.selected.output_allowance_tokens)))
-        return None if main_context_fit_refusal(request) is not None else (request, evidence)
+        # An append to an opened candidate is live conversation: on a route that serves past its window (under the
+        # bundled call) it is measured for adoption but never refused for size; the setup itself met the fit ladder.
+        past = self.host.state.get('serving_policy') and getattr(self.session, 'serves_past_window', False)
+        return None if main_context_fit_refusal(request) is not None and not past else (request, evidence)
 
     async def close(self):
         # A healthy candidate dropped unadopted because an answer came after its seal spends its renewal's one such refit
@@ -277,7 +280,10 @@ class PreparedConnection:
                              if capacity is not None else None)
                 evidence['work_room'] = {**view._prepared_view[0]['work_room'], 'remaining_tokens': remaining}
                 evidence['catchup_measurement_wire_sha256'] = evidence['wire_sha256']
-                evidence['wire_sha256'] = view._prepared_view[0]['wire_sha256']
+                # The opened wire's own measurement stays paired with its hash (a fold's sent_fit reads this pair);
+                # the combined estimate keeps its own catch-up hash.
+                opening = view._prepared_view[0]
+                evidence['wire_sha256'], evidence['opening_fit'] = opening['wire_sha256'], opening['fit']
                 view._prepared_view = evidence, manifest
                 view._physical_context = request.physical_context
                 view._selected_raw_estimate = evidence['fit']['measurement']['raw_input_tokens']

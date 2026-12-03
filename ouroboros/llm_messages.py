@@ -41,6 +41,10 @@ SHARED_HEAD_KEY = "_shared_head"
 # its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
 # or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
 STABLE_HEAD_KEY = "_stable_head"
+# Each Main system block's role as its assembler made it (``section_floor._system_blocks``): governance "A", a required
+# handbook "D", identity and story "B", the changing block "C". A local send that joins the blocks records it beside
+# each block's range, so a witness is located only in its own role (``context_assembly_trace``); host-only.
+BLOCK_ROLE_KEY = "_block_role"
 # A reply's display projection, ``{"text", "reasoning"}``, where its history bytes hold both
 # (``llm_local.stamp_display``, the one reader of a local server's reasoning grammar). Progress and salvage read it;
 # no send carries it.
@@ -51,7 +55,7 @@ DISPLAY_KEY = "_display"
 HOST_ONLY_MESSAGE_KEYS = frozenset({
     "_host_context_kind", "_host_text_sha256", TOOL_RESULT_RECORD_KEY,
     REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY, STABLE_HEAD_KEY,
-    "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
+    BLOCK_ROLE_KEY, "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_tool_answer", "_call_frame_source", "_call_frame_digest",
     DISPLAY_KEY,
@@ -435,7 +439,10 @@ def project_local_system_prefix(
     chars = bound.get("chars") if isinstance(bound, dict) else None
     if (isinstance(chars, int) and not isinstance(chars, bool) and 0 < chars < len(tail[0])
             and tail[0][:chars].strip()):
-        kept.append({"type": "text", "text": tail[0][:chars]})
+        head = {"type": "text", "text": tail[0][:chars]}
+        if BLOCK_ROLE_KEY in content[declared]:  # C's head is still C
+            head[BLOCK_ROLE_KEY] = content[declared][BLOCK_ROLE_KEY]
+        kept.append(head)
         tail[0] = tail[0][chars:].removeprefix("\n\n")  # the blank line that joined them belongs to neither
     moved = [text for text in tail if text.strip()]
     if not moved:

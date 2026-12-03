@@ -1061,7 +1061,8 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 531 -> 532: the published review price hint ``state/review_price_table.*.json`` (``review_price``), its own row.
 # 532 -> 533: a Reset's built-in landing stamps its staged copy, ``skills/*/.staging/*-*/.seed-origin``
 # (``skill_source_install._land_release``), under the existing ``skills/<bucket>/.staging/<name>-<id>`` row.
-EXPECTED_SCAN_PATHS = 533
+# 533 -> 534: name the routing journal's compaction hint at its writer.
+EXPECTED_SCAN_PATHS = 534
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts
@@ -1105,6 +1106,8 @@ SENTINELS = frozenset({
     "state/skills/*/repair_admission.json",
     "state/skills/*/auth_token.json",
     "logs/chat_annotations.jsonl",
+    "logs/chat_annotations.compaction.json",
+    "archive/*.json",
 })
 
 # The COMPLETE audited set of paths the scan cannot name, and why. A family

@@ -480,8 +480,8 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
     _install_apart(onboarding)
     good, real_tokens = onboarding.settings_path.read_bytes(), owner_settings.setting_tokens
 
-    def tokens_then_unreadable(document, keys):
-        answer = real_tokens(document, keys)
+    def tokens_then_unreadable(document, keys, *, raw=None):
+        answer = real_tokens(document, keys, raw=raw)
         onboarding.settings_path.write_bytes(good[:-1])
         return answer
 

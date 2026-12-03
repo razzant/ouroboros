@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_members
+from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource, SPEAKERS
 from ouroboros.chronicle_lead import LEAD_RULE
@@ -84,7 +85,6 @@ from ouroboros.tools.registry import ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
 from ouroboros.utils import sha256_text, utc_now_iso
 
-_LINEAGE = ("task_id", "parent_task_id", "root_task_id")
 _ORDER = "older to newer"
 _ROW_ORDER = "stored order"  # chat rows by address (``_read_rows``), whatever order their room reads in
 
@@ -193,42 +193,6 @@ def _published(ctx: Any, result: PublishResult, **extra: Any) -> str:
 
 # --- page coverage, host stamp, quotes (also used by the Light fallback writer) -------------------
 
-def _task_rows(root: Path, room: str, task_ids: Iterable[Any]) -> List[Tuple[Dict[str, Any], Dict[str, Any], int]]:
-    """Rows of these tasks (own, parent or root lineage) plus the owner's words bound to them.
-
-    The binding facts: a task row's ``origin_message_ref``, the project task binding's
-    ``source_ref`` and the latest promote annotation naming the task. Owner messages
-    no fact binds are not here; a ``from``/``to`` range covers them.
-    """
-    from ouroboros.project_dialogue import entry_matches_source_ref, owner_message_entries, owner_message_ref_is_valid
-    from ouroboros.chat_annotations import addressed_chat_annotations
-    from ouroboros.projects_registry import project_task_bindings  # D15->D17 is lazy-only
-
-    wanted = {str(task).strip() for task in task_ids if str(task or "").strip()}
-    if not wanted:
-        raise ValueError("covers.task_ids names at least one task")
-    refs = [row["source_ref"] for task, row in project_task_bindings(root, strict=True).items()  # read now: a sealed
-            if task in wanted and isinstance(row.get("source_ref"), dict)]  # page never silently omits a founding message
-    messages = {address for (_room, _message, address), row in addressed_chat_annotations(root).items()
-                if address and str(row.get("target") or "") in wanted}
-    selected, owner = [], []
-    for address, row, pos in chat_chain.iter_room_rows(root, room):
-        if wanted & {str(row.get(field) or "") for field in _LINEAGE}:
-            selected.append((address, row, pos))
-            if isinstance(row.get("origin_message_ref"), dict):
-                refs.append(row["origin_message_ref"])
-        elif str(row.get("direction") or "") == "in":
-            owner.append((address, row, pos))
-    exact = [ref for ref in refs if "row_sha256" in ref and owner_message_ref_is_valid(ref)]
-    partial = [ref for ref in refs if "row_sha256" not in ref]
-    found = owner_message_entries(root, partial) if partial else {}
-    legacy_rows = {chat_chain.source_row_id(hit.row) for hit in found.values() if hit is not None}
-    selected += [entry for entry in owner if entry[0].get("row_sha256") in legacy_rows
-                 or entry_matches_source_ref(entry[1], exact)
-                 or chat_chain.format_address(entry[0]) in messages]
-    return sorted(selected, key=lambda entry: entry[2])
-
-
 def _note_covers(root: Path, room: str, ids: Any) -> tuple:
     """A page may close selected notes even when no chat row remains open; no mark is affected."""
     if (not isinstance(ids, list) or not ids or any(not isinstance(i, str) or not i.strip() for i in ids)
@@ -297,11 +261,21 @@ def _expand(root: Path, room: str, lineage: Dict[str, Any], *, from_addr: Any = 
     if task_ids is not None:
         if not isinstance(task_ids, (list, tuple)):
             raise ValueError("covers.task_ids is a list of task ids")
-        found, request, mode = _task_rows(root, room, task_ids), {"task_ids": [str(t) for t in task_ids]}, "tasks"
-        # Like {to}: the task's rows still open, so a page after a sweep of the room's open rows takes the rest;
-        # when none is left the full set goes on and the store's refusal names the page(s) that sealed them.
-        still_open = {address["row_sha256"] for address, _meta, _pos in memory_inventory.open_room_rows(root, room)}
-        found = [entry for entry in found if entry[0]["row_sha256"] in still_open] or found
+        from ouroboros.dialogue_store import meta
+        from ouroboros.store_bindings import one_read  # D15->D17 is lazy-only
+
+        with one_read():  # the strict task read also supplies membership to the open-rows check
+            revision = meta(root, "chat_text_revision")  # ``revise_text`` keeps a row's coordinate, not its identity
+            found, request, mode = task_rows(root, room, task_ids), {"task_ids": [str(t) for t in task_ids]}, "tasks"
+            # Like {to}: the task's rows still open; when none is left, the store names the existing seals.
+            still = memory_inventory.open_candidate_rows(root, room, found)
+            if meta(root, "chat_text_revision") != revision:
+                opened = {address["row_sha256"] for address, _row, _pos in memory_inventory.open_room_rows(root, room)}
+                still = [entry for entry in found if entry[0]["row_sha256"] in opened]
+                if not still:  # the full-selection fallback must not name vanished sources
+                    live = chat_chain.held_from(root, room, found, 0)
+                    found = [entry for entry in found if entry[0]["row_sha256"] in live]
+            found = still or found
     elif conversation:  # S3: the whole conversation's open rows, each in its own room, up to the address
         key, picked = _conversation_rows(root, room, to_addr)
         for address, _row, _pos, other in picked:
@@ -436,30 +410,36 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
     ``chat_chain.RowAddressError``; covers that name nothing open raise ``ValueError``. A delegated writer's covers
     (``reader``: its tool context) keep only the rows and notes it was shown whole or read and no running work
     (``memory_coverage.bound_delegated``): ``coverage_facts.left_open`` names the rest, and none left is ``NotShown``."""
-    lineage = row_lineage(root)
-    covers, facts, rows = _expand(root, room, lineage, from_addr=covers_arg.get("from"), to_addr=covers_arg.get("to"),
-                                  task_ids=covers_arg.get("task_ids"), note_ids=covers_arg.get("note_ids"),
-                                  conversation=covers_arg.get("conversation") is True)
-    if reader is not None:
-        covers, rows, left = bound_delegated(root, record_of(reader), room, covers, rows, lineage)
-        facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
-                 **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
-                 "by_author": dict(sorted(Counter(row_author(r, pos=p, **lineage)["kind"] for _a, r, p in rows).items()))}
-    stamp = host_stamp(root, covers["task_ids"], rows=rows)
-    resolver = _quote_resolver(root, lineage, {address["row_sha256"]: pos for address, _r, pos in rows})
-    label = page_room_label(root, room, rows)
-    if covers.get("rooms"):  # a conversation page names the conversation it retells, not one of its rooms
-        from ouroboros.memory_view import room_labeler
-        from ouroboros.memory_view_conversations import conversation_label, conversation_of
+    from contextlib import nullcontext
 
-        place = conversation_of(room, rows, [], memory_inventory.membership_facts(root).project_chat_ids)[1]
-        label = (conversation_label(room_labeler(root), place, [row for _a, row, _p in rows]) if place else label) + (
-            f" (whole conversation, {len(covers['rooms'])} rooms)")
+    from ouroboros.store_bindings import one_read  # D15->D17 is lazy-only
+
+    lineage = row_lineage(root)
+    scope = one_read() if covers_arg.get("task_ids") is not None else nullcontext()
+    with scope:  # use the task page's current binding map through its final room-position read
+        covers, facts, rows = _expand(root, room, lineage, from_addr=covers_arg.get("from"), to_addr=covers_arg.get("to"),
+                                      task_ids=covers_arg.get("task_ids"), note_ids=covers_arg.get("note_ids"),
+                                      conversation=covers_arg.get("conversation") is True)
+        if reader is not None:
+            covers, rows, left = bound_delegated(root, record_of(reader), room, covers, rows, lineage)
+            facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
+                     **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
+                     "by_author": dict(sorted(Counter(row_author(r, pos=p, **lineage)["kind"] for _a, r, p in rows).items()))}
+        stamp = host_stamp(root, covers["task_ids"], rows=rows)
+        resolver = _quote_resolver(root, lineage, {address["row_sha256"]: pos for address, _r, pos in rows})
+        label = page_room_label(root, room, rows)
+        if covers.get("rooms"):  # a conversation page names the conversation it retells, not one of its rooms
+            from ouroboros.memory_view import room_labeler
+            from ouroboros.memory_view_conversations import conversation_label, conversation_of
+
+            place = conversation_of(room, rows, [], memory_inventory.membership_facts(root).project_chat_ids)[1]
+            label = (conversation_label(room_labeler(root), place, [row for _a, row, _p in rows]) if place else label) + (
+                f" (whole conversation, {len(covers['rooms'])} rooms)")
+        terminal_after_pos = -1 if room == LEGACY_ROOM_ID else chat_chain.last_room_position(root, room)
     result = store.publish_page(room_id=room, text=text, covers=covers, author=author, quotes=quotes or (), host_stamp=stamp,
                                 metadata={"coverage_facts": facts, "room_label": label,
                                           **({"lead_rule": lead_rule} if lead_rule is not None else {}),
-                                          "terminal_after_pos": (-1 if room == LEGACY_ROOM_ID else max(
-                                              (pos for _a, _r, pos in chat_chain.iter_room_rows(root, room)), default=-1)),
+                                          "terminal_after_pos": terminal_after_pos,
                                           **({"closes_project": closes_project, "closure_delivery": closure_delivery}
                                              if closes_project else {})},
                                 quote_resolver=resolver, expected_sequence=expected_sequence)

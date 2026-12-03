@@ -201,20 +201,30 @@ def owner_message_ref_is_valid(ref: Any) -> bool:
     )
 
 
+def lens_bindings(bindings: Dict[Any, Any], project_chat_id: Any) -> List[Dict[str, Any]]:
+    """One Project lens's binding rows, in order, by the canonical room rule: a ``project_chat_id`` read as the lens's
+    integer, a legacy numeric string too. A malformed row (raw ``bindings`` keep them; ``project_task_bindings`` drops
+    them), or a room no integer reads, the row's or the lens's, selects none."""
+    same: List[Dict[str, Any]] = []
+    for row in bindings.values():
+        try:
+            if isinstance(row, dict) and int(row.get("project_chat_id") or 0) == int(project_chat_id or 0):
+                same.append(row)
+        except (TypeError, ValueError):
+            continue
+    return same
+
+
+def projectable_ref(binding: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The binding's ``source_ref`` while its opening may show in the Project (``source_projectable``), else None."""
+    return ref if isinstance(ref := binding.get("source_ref"), dict) and binding.get("source_projectable", True) is True else None
+
+
 def source_refs_for_project(drive_root: Any, project_chat_id: int, *, bindings=None) -> List[Dict[str, Any]]:
-    """Canonical owner-row references held by bindings for one Project lens."""
+    """Canonical owner-row references held by bindings for one Project lens (``lens_bindings``)."""
     from ouroboros.projects_registry import project_task_bindings
 
-    same: List[Dict[str, Any]] = []
-    for row in (project_task_bindings(drive_root) if bindings is None else bindings).values():
-        if not isinstance(row, dict):
-            continue  # raw ``bindings`` keep malformed rows; project_task_bindings drops them too
-        try:
-            same_chat = int(row.get("project_chat_id") or 0) == int(project_chat_id or 0)
-        except (TypeError, ValueError):
-            same_chat = False
-        if same_chat:
-            same.append(row)
+    same = lens_bindings(project_task_bindings(drive_root) if bindings is None else bindings, project_chat_id)
     return [dict(ref) for ref in physical_origin_refs(drive_root, same) if ref]
 
 
@@ -222,8 +232,7 @@ def physical_origin_refs(root: Any, bindings: List[Dict[str, Any]]) -> List[Opti
     """Each binding's owner-row address, in order, or None: a physical address by value; an older partial address
     (a room and checksum, with a client id or time when it saved one) only while it resolves to one readable
     original, every such address of the read resolved together (``owner_message_entries``)."""
-    refs = [binding.get("source_ref") if binding.get("source_projectable", True) is True
-            and isinstance(binding.get("source_ref"), dict) else None for binding in bindings]
+    refs = [projectable_ref(binding) for binding in bindings]
     partial = [ref for ref in refs if ref is not None and "row_sha256" not in ref]
     found = owner_message_entries(root, partial) if partial else {}
     return [ref if ref is not None and (owner_message_ref_is_valid(ref) if "row_sha256" in ref

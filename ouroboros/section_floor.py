@@ -192,6 +192,12 @@ def with_program_history(rows, data):
     return tail
 
 
+def stable_roles(handbook: Iterable[Any]) -> Tuple[str, ...]:
+    """The roles of the stable parts ``_system_blocks`` renders, in its order: governance "A", each required handbook
+    "D", identity and story "B" (``llm_messages.BLOCK_ROLE_KEY``); the changing block after them is "C"."""
+    return ("A", *("D" for _ in handbook), "B")
+
+
 def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room: str = "", mode: str = "",
                    addressed: Optional[Mapping[str, str]] = None, story_whole: bool = True,
                    trace: Any = None) -> List[Dict[str, Any]]:
@@ -200,6 +206,9 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     # cache boundary.
     # B declares what of it other works share (``SHARED_HEAD_KEY``): its head, and its story when that is whole.
     # C declares its head (``STABLE_HEAD_KEY``): overview, knowledge, a project's journal and workpad, DESIGN map.
+    # Every block keeps its role (``BLOCK_ROLE_KEY``), so a send that joins them can say which lies where.
+    from ouroboros.llm_messages import BLOCK_ROLE_KEY  # here, as its sibling keys are: no transport at import time
+
     addressed = addressed or {}
     common, *handbook = render_governance(governance, addressed)
     semi = render_sections(core.semi_stable_sections, core.semi_stable_text, addressed)
@@ -208,7 +217,8 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     shared = "\n\n".join(part for part in (semi, connections) if part)
     stable = (common, *handbook, "\n\n".join(part for part in (shared, story) if part))
     head = render_sections(core.dynamic_head_sections, core.dynamic_head_text, addressed)
-    blocks = [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}} for text in stable if text.strip()]
+    blocks = [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}, BLOCK_ROLE_KEY: role}
+              for text, role in zip(stable, stable_roles(handbook)) if text.strip()]
     if shared.strip() and story.strip():
         from ouroboros.llm_messages import SHARED_HEAD_KEY  # here, as its sibling key is: no transport at import time
 
@@ -216,7 +226,7 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     changing = "\n\n".join(part for part in (head, room, dynamic) if part)
     if trace is not None:
         trace((common, handbook, (semi, connections), story, head, room, dynamic, stable, changing))
-    tail = {"type": "text", "text": changing}
+    tail = {"type": "text", "text": changing, BLOCK_ROLE_KEY: "C"}
     if head.strip() and len(changing) > len(head):
         from ouroboros.llm_messages import STABLE_HEAD_KEY
 
