@@ -510,6 +510,7 @@ def test_a_lost_original_start_keeps_its_window_when_recovered(stopped_wave, mon
     from datetime import datetime, timedelta, timezone
 
     from ouroboros import deadline_utils, review_custody, utils
+    from tests._review_session_route_shared import elapse_during_review_preparation
 
     a = stopped_wave
     a.engine.store = "store-a"
@@ -539,9 +540,11 @@ def test_a_lost_original_start_keeps_its_window_when_recovered(stopped_wave, mon
     monkeypatch.setattr(FakeGateway, "store_identity", "store-a", raising=False)
     monkeypatch.setattr(FakeGateway, "operations", lambda self: [{"method": "POST", "path": "/v2/runs/lookup"}], raising=False)
     monkeypatch.setattr(FakeGateway, "lookup_run", lookup, raising=False)
-    first = _wave(a)
-    if not first.get("continuable_seats"):
-        first = _call(a, review_reference=first["review_reference"])
+    with monkeypatch.context() as first_clock:
+        elapse_during_review_preparation(first_clock, 0.0, slot_id="second")
+        first = _wave(a)
+        if not first.get("continuable_seats"):
+            first = _call(a, review_reference=first["review_reference"])
     assert len(a.engine.posts) == 1 and a.engine.posts[0][0]["maxSeconds"] == 30
     held = delegate_custody.replay(a.data)["run-1"]
     assert held.started_ts == now["value"].isoformat(), "publication time is not rewritten as the old request time"

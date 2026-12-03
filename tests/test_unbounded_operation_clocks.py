@@ -23,7 +23,13 @@ from tests._review_session_route_shared import fake_route as __fake_route
 _owned_gateway_uses_each_test_transport = __owned_transport
 fake_route = __fake_route
 
-from tests._review_session_route_shared import FakeGateway, FakeLLM, _agent_request, _agent_slot  # noqa: E402
+from tests._review_session_route_shared import (  # noqa: E402
+    FakeGateway,
+    FakeLLM,
+    _agent_request,
+    _agent_slot,
+    elapse_during_review_preparation,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -146,7 +152,7 @@ class _SlowGateway(FakeGateway):
         return super().get_run(run_id, **kwargs)
 
 
-def _review_session(tmp_path, monkeypatch, fake_route):
+def _review_session(tmp_path, monkeypatch, fake_route, slot_window=None):
     import ouroboros.review_execution as execution
     from ouroboros.review_substrate import run_review_request
 
@@ -158,7 +164,7 @@ def _review_session(tmp_path, monkeypatch, fake_route):
     monkeypatch.setattr(execution, "time", SimpleNamespace(
         monotonic=lambda: real() + (30_000.0 if fake_route.instances and fake_route.instances[0].run_gets
                                     else 0.0), sleep=time.sleep))
-    result = run_review_request(_agent_request(task_id="t-session"), slots=[_agent_slot(timeout_sec=None)],
+    result = run_review_request(_agent_request(task_id="t-session"), slots=[_agent_slot(timeout_sec=slot_window)],
                                 drive_root=tmp_path, llm=FakeLLM())
     return result.actors[0], fake_route.instances[0]
 
@@ -182,6 +188,85 @@ def test_a_finite_lifetime_still_reaches_the_wire_as_max_seconds(tmp_path, monke
     assert 1 <= gateway.start_requests[0]["maxSeconds"] <= 900
     # The jumped clock passes the 900 s window: the slot ends its run through the verified cancel.
     assert ("run-1", "review_slot_timeout") in gateway.cancels
+
+
+@pytest.mark.parametrize("opened,elapsed,slot_window,expected", [
+    pytest.param(124.00000000000013, 0.0, None, 900, id="exact-900"),
+    pytest.param(124.00000000000013, 5.25, None, 895, id="elapsed-is-charged"),
+    pytest.param(63.00000000000006, 0.0, math.nextafter(900, math.inf), 901, id="genuine-ulp-rounds-up"),
+    pytest.param(1024.0, 0.0, math.nextafter(900, math.inf), 901, id="absolute-clock-loses-ulp"),
+    pytest.param(0.0, 0.75 * math.ulp(900), math.nextafter(900, math.inf), 901, id="relative-remainder-loses-ulp"),
+    pytest.param(124.0, 0.0, 0.25, 1, id="positive-subsecond"),
+])
+def test_a_first_review_session_records_the_exact_selected_window_on_the_wire(
+    tmp_path, monkeypatch, fake_route, opened, elapsed, slot_window, expected,
+):
+    from ouroboros import delegate_custody
+
+    elapse_during_review_preparation(monkeypatch, elapsed, opened=opened)
+    if slot_window is None:
+        monkeypatch.setenv("OUROBOROS_TASK_ABS_CEILING_SEC", "900")
+
+    _actor, gateway = _review_session(tmp_path, monkeypatch, fake_route, slot_window)
+    [body] = gateway.start_requests
+    [key] = gateway.start_keys
+    record = delegate_custody.invocation_record(tmp_path, key)
+    assert (body["maxSeconds"], record["max_seconds"], record["request"]["maxSeconds"]) == (expected,) * 3
+    assert ("run-1", "review_slot_timeout") in gateway.cancels
+
+
+def test_first_review_wire_uses_the_reselected_window_after_capacity_wait(tmp_path, monkeypatch, fake_route):
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros import review_custody, review_execution, review_pause
+    from ouroboros.review_substrate import run_review_request
+    from ouroboros.review_wave import review_wave_scope
+
+    clock = [10.0]
+    monkeypatch.setattr(review_custody, "monotonic_now", lambda slot_id: clock[0])
+    monkeypatch.setattr(review_execution, "monotonic_now", lambda: clock[0])
+    monkeypatch.setattr(review_custody, "_logical_timeout", lambda *_: 950.0 if clock[0] == 10.0 else 900.0)
+    polling, release = threading.Event(), threading.Event()
+    get_run = fake_route.get_run
+
+    def hold_first_poll(gateway, run_id, **kwargs):
+        polling.set()  # the fresh request is already recorded by the gateway
+        assert release.wait(10), "the author must return while the worker is held"
+        return get_run(gateway, run_id, **kwargs)
+
+    def expire_after_send(_operation, remaining):
+        if polling.is_set():
+            clock[0] = 1100.0
+            return 0.0
+        return min(remaining, .01)
+
+    monkeypatch.setattr(fake_route, "get_run", hold_first_poll)
+    monkeypatch.setattr(review_pause, "drain_slice", expire_after_send)
+    slot = _agent_slot()
+    other = SimpleNamespace(pause_before_launch=False, event=threading.Event())
+    with review_wave_scope(1) as wave, ThreadPoolExecutor(max_workers=1) as pool:
+        with wave.worker(other) as occupied:
+            assert occupied
+            future = pool.submit(contextvars.copy_context().run, run_review_request,
+                                 _agent_request(task_id="queued-wire"), slots=[slot], drive_root=tmp_path, llm=FakeLLM())
+            try:
+                with wave.condition:
+                    assert wave.condition.wait_for(lambda: len(wave.entries) == 1, timeout=10)
+                    clock[0] = 124.00000000000013
+            finally:
+                other.event.set()
+        try:
+            [actor] = future.result(timeout=10).actors
+            assert actor["error"].startswith("Timeout after 900s;"), actor
+            assert actor["operation_state"] == "in_flight"
+        finally:
+            release.set()
+            with wave.condition:
+                assert wave.condition.wait_for(lambda: wave.running == 0, timeout=10)
+    [gateway] = fake_route.instances
+    [body] = gateway.start_requests
+    assert body["maxSeconds"] == 900
 
 
 MARGIN = 30.0
