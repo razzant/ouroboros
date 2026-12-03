@@ -285,7 +285,8 @@ def _layout_carriers(candidate, row, notice=None, spans=None):
                 for path, text in _text_block(content, index, f'$.{key}[0].content'):
                     yield path, text, 0, len(text), None
             yield from _local_carriers(messages, key, row, notice, spans)
-        if not index or index >= len(messages):
+        # A joined string's blocks lie in it and in the notice its fact declares, never in a later item
+        if spans is not None or not index or index >= len(messages):
             continue
         current = messages[index]
         if not all(isinstance(m, dict) and m.get('role') in role for m in messages[:index]):

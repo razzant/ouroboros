@@ -631,6 +631,32 @@ def test_a_block_is_located_only_in_the_role_this_send_records_beside_its_range(
     assert [span[2] for span in routed['wire_layout']['system_spans']] == list(roles)
 
 
+@pytest.mark.parametrize('form', ['quoted notice', 'quoted notice as a text part', 'separate system message'])
+def test_a_joined_send_holds_its_blocks_only_in_its_string_and_its_declared_notice(form):
+    """Where the sender joined the system blocks into one string and recorded their ranges, nothing after that string
+    carries one of them but the notice its insertion fact declares: a task that quotes an earlier view's cloud notice,
+    as a string or as a text part, and a separate system message after the joined one hold no block. The current view
+    keeps B at its range of the string (Astra, sys-r5: the earlier C was located inside the owner's words or in that
+    second system message, and the real B lost its range to it)."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    older_rows, older = _view(head='H', room='')
+    rows, current = _view(identity='H', room='')
+    if form == 'separate system message':
+        rows.insert(1, {'role': 'system', 'content': 'H'})
+    else:
+        quote = split_leading_system_prefix(older_rows)[0][1]['content']  # the notice an earlier cloud send carried
+        rows[1] = {'role': 'user', 'content': quote if form == 'quoted notice' else [{'type': 'text', 'text': quote}]}
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    assert sent[0]['content'] == 'A\n\nH\n\n' and 'notice' not in routed['wire_layout']
+    found = {name: _layout_of(sent, witnesses, routed['wire_layout'])
+             for name, witnesses in (('current', current), ('earlier', older))}
+    assert [block['status'] for block in found['current']] == ['located'] * len(current), found['current']
+    assert found['current'][1]['prepared_text'] == {'path': '$.messages[0].content', 'start_char': 3, 'end_char': 4}
+    assert [block['status'] for block in found['earlier']] == ['located', 'position_unverified'], found['earlier']
+
+
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():
     core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
                        development_md='Handbook', semi_stable_text='', dynamic_text='', user_content_json='null',
