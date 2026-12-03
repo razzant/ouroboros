@@ -2942,8 +2942,11 @@ BESIDE_SIDEBAR = """async ({ dir, host, count, unbound }) => {
 # The column read to its end, a finger's tap on the last notice's Retry, then on the × of the notice that is last after
 # it: what ran, what is left, and whether each control stood on the screen where it was tapped.
 TAPPED = """() => { const column = document.getElementById('toast-stack'); column.scrollTop = column.scrollHeight;
-    const last = [...column.querySelectorAll('.toast:not(.is-hiding)')].pop();
-    return { count: column.querySelectorAll('.toast:not(.is-hiding)').length, retried: window.__retried || 0,
+    const notices = [...column.querySelectorAll('.toast:not(.is-hiding)')], last = notices[notices.length - 1];
+    // Each notice by its own name, so what a tap removed is known by node, not by count.
+    notices.forEach((toast) => { toast.dataset.probe ||= String((window.__probed = (window.__probed || 0) + 1)); });
+    return { count: notices.length, ids: notices.map((toast) => toast.dataset.probe), last: last?.dataset.probe,
+        retried: window.__retried || 0,
         retry: last?.querySelector('.toast-action')?.getBoundingClientRect().toJSON(),
         close: last?.querySelector('.toast-dismiss')?.getBoundingClientRect().toJSON(), screen: innerHeight }; }"""
 
@@ -3007,8 +3010,9 @@ def test_a_docked_page_notice_and_its_column_clear_the_sidebar(toast_ui, tmp_pat
     if touch:
         before, retried, closed = facts['before'], facts['retried'], facts['closed']
         assert before['count'] == 8 and before['retry']['bottom'] <= before['screen'], ('the case: Retry on screen', facts)
-        assert retried['retried'] == 1 and retried['count'] == 7, ('a tap on Retry runs it once and its notice goes', facts)
-        assert closed['retried'] == 1 and closed['count'] == 6, ('a tap on another × closes that notice alone', facts)
+        gone = lambda earlier, later: [each for each in earlier['ids'] if each != earlier['last']] == later['ids']  # noqa: E731
+        assert retried['retried'] == 1 and gone(before, retried), ('a tap on Retry runs it once and its own notice goes', facts)
+        assert closed['retried'] == 1 and gone(retried, closed), ('a tap on another × closes that notice alone', facts)
 
 
 def test_a_docked_column_clears_the_sidebar_at_another_interface_size(toast_ui, tmp_path):
