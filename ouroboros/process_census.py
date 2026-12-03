@@ -447,12 +447,216 @@ def leader_facts(pid: int) -> Tuple[int, str]:
     return int(pid), ""
 
 
+def live_task_scope_pids(drive_root: Any, task_id: str) -> List[int]:
+    """Live command-scoped PIDs for this task (birth-checked, excluding worker/MCP direct children)."""
+    if _pl.IS_WINDOWS or not drive_root or not task_id:
+        return []
+    from ouroboros.process_scope import _record_markers, scope_members, task_scope_path
+    from ouroboros.utils import read_json_dict
+
+    record = read_json_dict(task_scope_path(drive_root, task_id))
+    if not record or (record.get("cleanup") or {}).get("state") == "kept":
+        return []
+    groups = [g for g in (record.get("groups") or []) if isinstance(g, dict)]
+    markers = set(_record_markers(record))
+    if not groups and not markers:
+        return []
+    table = census(markers, timeout=3.0)
+    if not table:
+        return []
+    self_pid = os.getpid()
+    exclude = {self_pid, os.getppid(), 1}
+    try:
+        exclude.add(os.getpgrp())
+    except OSError:
+        pass
+    # Direct children of the live worker outside recorded command groups (e.g. task-session stdio
+    # MCP servers) and their subtrees are owned by the loop lifecycle, not background shell commands.
+    recorded_pgids = {int(g.get("pgid") or 0) for g in groups} - {0}
+    direct = {pid for pid, row in table.items() if row.ppid == self_pid and row.pgid not in recorded_pgids}
+    frontier = set(direct)
+    while frontier:
+        nxt = {pid for pid, row in table.items() if row.ppid in frontier and pid not in direct}
+        direct |= nxt
+        frontier = nxt
+    exclude |= direct
+    found = scope_members(
+        table, markers=markers, groups=groups,
+        scope_start_epoch=float(record.get("minted_epoch") or 0.0),
+        exclude=exclude,
+    )
+    members = found.get("members") or {}
+    return sorted(pid for pid, row in members.items() if row.state == IDENTITY_ALIVE)
+
+
+def kept_by_service_teardown_outcome(row: Any) -> Optional[Dict[str, Any]]:
+    """Return a settled non-reaping scope outcome when a completed POSIX task explicitly keeps services."""
+    if _pl.IS_WINDOWS or not isinstance(row, dict) or str(row.get("status") or "") != "completed":
+        return None
+    if str((row.get("metadata") or {}).get("service_teardown") or "").strip().lower() != "keep":
+        return None
+    return {
+        "coverage": "kept_by_service_teardown", "ended": [], "already_gone": [], "survivors": [],
+        "unverified": [], "groups_reused": [], "groups_gone": [], "captured_gone": [],
+        "census_failed": False, "settled": True, "kept_by_service_teardown": True,
+    }
+
+
+def _merge_known_members(existing: Any, *batches: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    merged: List[Dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    for batch in (existing or (), *batches):
+        for m in batch:
+            if not isinstance(m, Mapping):
+                continue
+            pid = int(m.get("pid") or 0)
+            birth = str(m.get("birth") or "")
+            key = (pid, canonical_birth(birth))
+            if pid > 1 and key not in seen:
+                seen.add(key)
+                merged.append({"pid": pid, "birth": birth})
+    return merged
+
+
+def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, claimed: Mapping[str, Any],
+                        reason: str, previous_cleanup: Mapping[str, Any], record_fn: Any) -> Optional[Dict[str, Any]]:
+    """If a completed POSIX task explicitly requested service_teardown='keep', pin live (pid, birth) for Panic and drop group reuse."""
+    outcome = kept_by_service_teardown_outcome(row)
+    if outcome is None:
+        return None
+    from ouroboros.process_scope import _record_markers, _retire_record, _saved_members, outcome_digest, scope_members
+    from ouroboros.utils import update_json_locked, utc_now_iso
+
+    marker = str(claimed.get("marker") or "")
+    markers = set(_record_markers(claimed))
+    groups = [g for g in (claimed.get("groups") or []) if isinstance(g, dict)]
+    captured = _saved_members(claimed)
+    table = census(markers, timeout=3.0)
+    live_known: List[Dict[str, Any]] = []
+    unverified_captured: List[Dict[str, Any]] = []
+    has_unverified = False
+    if table is not None:
+        found = scope_members(table, markers=markers, groups=groups, captured=captured,
+                              scope_start_epoch=float(claimed.get("minted_epoch") or 0.0),
+                              exclude={os.getpid(), 1})
+        live_known = [{"pid": int(pid), "birth": r.birth} for pid, r in (found.get("members") or {}).items()
+                      if r.state == IDENTITY_ALIVE and r.birth]
+        unverified_captured = [dict(m) for m in (found.get("captured_unverified") or []) if isinstance(m, Mapping)]
+        has_unverified = bool(unverified_captured) or any(
+            r.state == IDENTITY_ALIVE and not r.birth for r in (found.get("members") or {}).values()
+        )
+    facts = {**outcome, "marker_role": "task", "reason": reason, "settled_at": utc_now_iso()}
+    digest = outcome_digest(outcome)
+    recorded = digest == str(previous_cleanup.get("last_digest") or "") or bool(record_fn(drive_root, task_id, facts))
+    if recorded:
+        if table is not None and not live_known and not has_unverified:
+            _retire_record(path, marker)
+        else:
+            drop_groups = table is not None and not has_unverified
+            kept_state = {"state": "kept", "reason": "service_teardown_keep", "settled_at": facts["settled_at"], "last_digest": digest}
+            try:
+                update_json_locked(
+                    path,
+                    lambda cur: {**cur, "cleanup": kept_state,
+                                 "groups": ([] if drop_groups else cur.get("groups") or []),
+                                 "known_members": (
+                                     _merge_known_members(live_known, unverified_captured)
+                                     if drop_groups
+                                     else _merge_known_members(cur.get("known_members"), live_known, unverified_captured)
+                                 )}
+                    if str((cur or {}).get("marker") or "") == marker else None,
+                )
+            except (OSError, TimeoutError, ValueError):
+                pass
+    return facts
+
+
+def prune_kept_task_scope(path: Any, record: Mapping[str, Any]) -> None:
+    """Retire a kept task-scope record once every pinned (pid, birth) and marker descendant has exited (no signals sent)."""
+    try:
+        _prune_kept_task_scope_inner(path, record)
+    except Exception:
+        pass
+
+
+def _prune_kept_task_scope_inner(path: Any, record: Mapping[str, Any]) -> None:
+    from ouroboros.process_scope import _record_markers, _retire_record, _saved_members, scope_members
+    from ouroboros.utils import update_json_locked
+
+    marker = str(record.get("marker") or "")
+    markers = set(_record_markers(record))
+    groups = [g for g in (record.get("groups") or []) if isinstance(g, dict)]
+    if groups:
+        table = census(markers, timeout=2.0)
+        if table is None:
+            return
+        found = scope_members(table, markers=markers, groups=groups, captured=_saved_members(record),
+                              scope_start_epoch=float(record.get("minted_epoch") or 0.0),
+                              exclude={os.getpid(), 1})
+        unverified_captured = [dict(m) for m in (found.get("captured_unverified") or []) if isinstance(m, Mapping)]
+        live_known = [{"pid": int(pid), "birth": r.birth} for pid, r in (found.get("members") or {}).items()
+                      if r.state == IDENTITY_ALIVE and r.birth]
+        has_unverified = bool(unverified_captured) or any(
+            r.state == IDENTITY_ALIVE and not r.birth for r in (found.get("members") or {}).values()
+        )
+        if has_unverified:
+            return
+        if not live_known:
+            _retire_record(path, marker)
+            return
+        try:
+            update_json_locked(
+                path,
+                lambda cur: {**cur, "groups": [], "known_members": _merge_known_members(live_known)}
+                if str((cur or {}).get("marker") or "") == marker else None,
+            )
+        except (OSError, TimeoutError, ValueError):
+            pass
+        return
+    members = [m for m in (record.get("known_members") or []) if isinstance(m, dict) and int(m.get("pid") or 0) > 1]
+    if members:
+        ids = read_identities([int(m["pid"]) for m in members])
+        if not all(
+            (ident := ids.get(int(m["pid"]))) is not None
+            and (ident.state == IDENTITY_ABSENT or (ident.state in (IDENTITY_ALIVE, IDENTITY_ZOMBIE) and canonical_birth(ident.birth) != canonical_birth(m.get("birth"))))
+            for m in members
+        ):
+            return
+    if markers:
+        table = census(markers, timeout=2.0)
+        if table is None:
+            return
+        found = scope_members(table, markers=markers, groups=(), captured=(),
+                              scope_start_epoch=float(record.get("minted_epoch") or 0.0),
+                              exclude={os.getpid(), 1})
+        if found.get("members") or found.get("captured_unverified"):
+            return
+    _retire_record(path, marker)
+
+
+def live_task_scope_notice(ctx: Any, drive_root: Any, task_id: str) -> str:
+    """One factual finish-door line when task-scoped command processes are still alive (POSIX, non-keep)."""
+    meta = getattr(ctx, "task_metadata", None) or {}
+    if isinstance(meta, dict) and str(meta.get("service_teardown") or "").strip().lower() == "keep":
+        return ""
+    try:
+        scope_drive = (meta.get("budget_drive_root") if isinstance(meta, dict) else None) or getattr(ctx, "budget_drive_root", None) or drive_root
+        pids = live_task_scope_pids(scope_drive, task_id)
+    except Exception:
+        return ""
+    if not pids:
+        return ""
+    listed = ", ".join(str(p) for p in pids[:10]) + (f" (+{len(pids) - 10} more)" if len(pids) > 10 else "")
+    return (f"Live command processes (PIDs {listed}): these end when this task finishes; "
+            "to leave a service running after completion, start it with start_service(keep_alive=true).")
+
+
 __all__ = [
     "IDENTITY_ABSENT", "IDENTITY_ALIVE", "IDENTITY_UNREADABLE", "IDENTITY_ZOMBIE", "INSTALL_SCOPE_PREFIX",
     "LAUNCH_SCOPE_PREFIX", "RUN_SCOPE_PREFIX", "SCOPE_NAME_RE", "SCOPE_VALUE", "TASK_SCOPE_PREFIX", "birth_epoch",
     "birth_text",
     "canonical_birth", "census", "installation_scope_entries", "is_launch_marker", "is_scope_name",
-    "launch_id", "leader_facts",
-    "lstart_text",
+    "launch_id", "kept_by_service_teardown_outcome", "leader_facts", "live_task_scope_notice", "live_task_scope_pids",
+    "lstart_text", "prune_kept_task_scope", "try_keep_task_scope",
     "measure_birth", "mint_marker", "parse_proc_stat", "read_identities", "scope_entries", "shed_scopes",
 ]

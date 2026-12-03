@@ -1481,7 +1481,7 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
         "wake_summary": (not ignored and summary) or None, "fold_read": True if fold_read and not ignored else None,
         "swarm_comparison": arguments.get("swarm_comparison"), "ignored": ignored or None,
         "about_work_task_id": work or None,
-    }, allow_empty=bool(silent))
+    }, allow_empty=bool(silent), had_summary=bool(summary))
 
 
 def staged_request_identity(ctx: ToolContext | None, tool: object, arguments: object) -> tuple:
@@ -1503,7 +1503,7 @@ def stage_completion_request(ctx: ToolContext, request: dict, *, source: str = "
 
 
 def checked_completion_request(ctx: ToolContext | None, request: dict, *, allow_empty: bool = False,
-                               reply_later: bool = False) -> tuple[dict | None, str]:
+                               reply_later: bool = False, had_summary: bool = False) -> tuple[dict | None, str]:
     """The pure half of staging: the normalized request (``None`` fields dropped, ``allow_empty`` set)
     or the argument error; nothing is written."""
     import copy
@@ -1527,7 +1527,11 @@ def checked_completion_request(ctx: ToolContext | None, request: dict, *, allow_
     elif action == "stop" and not str(request.get("rationale") or "").strip():
         error = "stop requires a rationale naming unfinished work"
     elif not reply_later and ((answer is None) == (selector is None)):
-        error = "select exactly one of answer and answer_sha256"
+        hint = (
+            " (pass the complete final response in answer; summary is only a short card/gist, not the answer)"
+            if answer is None and selector is None and (had_summary or request.get("wake_summary")) else ""
+        )
+        error = "select exactly one of answer and answer_sha256" + hint
     elif not reply_later and answer is not None and (not isinstance(answer, str) or (not allow_empty and not answer.strip())):
         error = "answer must be complete nonempty text"
     elif selector is not None and (not isinstance(selector, str) or not selector.strip()):
