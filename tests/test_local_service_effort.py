@@ -1025,3 +1025,29 @@ def test_the_slot_compared_is_the_one_the_turn_itself_runs_on(tmp_path, monkeypa
     assert [(call["use_local"], call["reasoning_effort"]) for call in light.calls] == asked
     stored = results.load_task_result(tmp_path, "chosen")
     assert stored["suggested_name"] == ("Weekly totals" if asked else project_naming.fallback_project_name(request))
+
+
+@pytest.mark.parametrize("entry", ["chat", "chat_async"])
+def test_a_positional_caller_keeps_every_parameter_in_its_place(monkeypatch, tmp_path, entry):
+    """Review gtc-r3, Astra: ``work_role`` follows every parameter the client's entries had, so a caller passing them
+    by position (``chat_async``'s ``response_format`` last among them) binds them as before, and the built-in lane
+    answers."""
+    import inspect
+
+    from ouroboros import llm_local, local_model, usage_accounting
+
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_context_evidence=lambda **_: {}))
+    monkeypatch.setattr(llm_local, "local_context_limits", lambda maximum, evidence=None: (0, maximum))
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=lambda **_payload: SimpleNamespace(model_dump=lambda: _completion("OK"))))))
+    parameters = inspect.signature(getattr(LLMClient, entry)).parameters
+    names = [name for name in parameters if name != "self"]
+    given = {"messages": [{"role": "user", "content": "hi"}], "model": "local", "use_local": True, "max_tokens": 32,
+             "response_format": {"type": "json_object"}}
+    # The entry's parameters as they stood before ``work_role``, every one by position.
+    positional = [given.get(name, parameters[name].default) for name in names if name != "work_role"]
+    call = getattr(client, entry)
+    with usage_accounting.usage_scope(usage_accounting.UsageScope(drive_root=tmp_path, task_id="positional")):
+        reply = asyncio.run(call(*positional)) if entry == "chat_async" else call(*positional)
+    assert reply[0]["content"] == "OK" and names[-1] == "work_role"

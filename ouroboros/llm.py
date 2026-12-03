@@ -409,8 +409,8 @@ class LLMClient(
         caller_dispatch_deadline_ts: Optional[float] = None,
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
-        work_role: str = "",
         response_format: Optional[Dict[str, Any]] = None,
+        work_role: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
 
