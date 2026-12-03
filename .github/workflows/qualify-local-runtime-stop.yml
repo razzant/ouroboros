@@ -1,0 +1,47 @@
+name: Local runtime · installer Stop on Windows
+on:
+  push:
+    branches: ['qualification/local-runtime-stop-dc038947']
+permissions:
+  contents: read
+jobs:
+  installer-stop:
+    name: Stop releases the next launch while output stays open
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the product tree, without this test workflow
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $product = (git rev-parse 'HEAD^1').Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tree = (git rev-parse "$product`^{tree}").Trim()
+          if ($tree -ne 'dc0389477fad8e484878bfd8dcbfc5b6bca7f175') { throw "Unexpected product tree: $tree" }
+          $paths = @(git diff --name-only $product HEAD)
+          if ($paths.Count -ne 1 -or $paths[0] -ne '.github/workflows/qualify-local-runtime-stop.yml') { throw 'The qualification commit must add only this workflow.' }
+          git checkout --detach $product
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Testing product commit $product, tree $tree, on $env:RUNNER_OS"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          profile: test
+          install-project: 'false'
+      - name: Check the single Windows case
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $py = (Resolve-Path '.venv/Scripts/python.exe').Path
+          if ($env:RUNNER_OS -ne 'Windows') { throw 'Requires native Windows.' }
+          $case = 'test_a_stopped_installer_whose_output_stays_open_after_its_exit_frees_the_launch'
+          $xml = Join-Path $env:RUNNER_TEMP 'installer-stop.junit.xml'
+          & $py -I -S scripts/safe_test.py --temp-parent $env:RUNNER_TEMP --timeout 180 -- $py -m pytest '-o' 'addopts=' -p no:cacheprovider -vv --tb=short "--junitxml=$xml" "tests/test_local_server_launch.py::$case"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$report = Get-Content -LiteralPath $xml -Raw
+          $cases = @($report.SelectNodes('//testcase'))
+          if ($cases.Count -ne 1 -or $cases[0].name -ne $case -or $cases[0].SelectSingleNode('failure|error|skipped')) { throw 'Expected exactly one executed, passing installer-stop case.' }
+          Write-Host "Windows, exact case passed: $case"
