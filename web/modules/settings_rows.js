@@ -414,7 +414,7 @@ export const ROWS = [
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_PORT', keys: ['LOCAL_MODEL_PORT'], page: 'models/local', fold: true,
         name: 'Port', meta: 'Where the local model listens on this computer.', more: '',
-        control: { kind: 'number', min: 1, max: 65535 },
+        control: { kind: 'number', min: 1, max: 65535, integer: 'exact' },  // as Start reads it (`launchPort`)
         aliases: ['Local model port'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'LOCAL_MODEL_CHAT_FORMAT', keys: ['LOCAL_MODEL_CHAT_FORMAT'], page: 'models/local', fold: true,
