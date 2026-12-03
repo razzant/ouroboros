@@ -1373,7 +1373,7 @@ preference when it opens and on every reconnect; there is no file watcher.
   (List editors, below). A heading that floats equidistant between two groups
   belongs to neither.
 - **A disclosure shows that it opens.** Its trigger carries a visible open/closed
-  marker — the native triangle, the `▸`/`▾` pair, a caret or button/card chrome —
+  marker — the native triangle, the shared caret (§10 "Icons") or button/card chrome —
   and reads as a control: a summary beside a help line at the same size takes
   control ink (`--text-primary`) and its own line; one that already reads as a
   control may stay in meta ink. Overriding `display` on a summary drops the
@@ -4087,6 +4087,7 @@ filled style for destinations and things (a section, a page's row, a file, a key
 its own: Ouroboros's picture, the Talk wave, the Subagents network, the Context and Effort rings, and the marks of
 the sources and harnesses a model is reached through (Reviews inside task cards); a skill keeps the glyph it names
 from the published catalog (§5 "Skills in the page").
+The shared disclosure caret (`.ui-caret` and `details.ui-disclosure`) uses Fluent `chevron-right`, pointing toward the end of the line when closed (mirrored in RTL) and down when open.
 
 ### Touch and containment
 

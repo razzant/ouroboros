@@ -1,5 +1,5 @@
 import { bindPageHeader, renderPageHeader, revealStripChoice } from './page_header.js';
-import { PAGE_ICONS, SHELL_ICONS, strokeIcon } from './page_icons.js';
+import { PAGE_ICONS, SHELL_ICONS, fileIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { fetchJson, jsonPost } from './api_client.js';
@@ -8,10 +8,9 @@ import { downloadViaHostBridge, setInlineStatus } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
 import { formatBytes } from './storage_format.js';
 
-// A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon; page_icons.js
-// has no file glyph), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
-const FILE_ICON = strokeIcon('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>');
-const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">${type === 'dir' ? PAGE_ICONS.files : FILE_ICON}</span>`;
+// A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon, the file the one
+// every attachment wears), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
+const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">${type === 'dir' ? PAGE_ICONS.files : fileIcon(16)}</span>`;
 const metaLine = (...parts) => parts.filter(Boolean).join(' · ');
 const CHOOSE_A_FILE = 'Choose a file to preview it.';
 // A hidden (dot) entry follows the folder's own ones, in the meta ink (style.css), and Hidden files off leaves it out.

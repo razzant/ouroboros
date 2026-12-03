@@ -169,15 +169,18 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
     const shown = [];
     let reply = null;
     const context = vm.createContext({
-        URLSearchParams, strokeIcon: () => '', PAGE_ICONS: {}, viewRequest: 0, draftRevision: 0, previewEl: null,
+        URLSearchParams, fileIcon: () => '', PAGE_ICONS: {}, viewRequest: 0, draftRevision: 0, previewEl: null,
         document: { createElement: (tag) => new Stub(tag), createTextNode: (text) => ({ nodeType: 3, textContent: text }) },
         state: { selectedPath: '', editorPath: '', rootPath: '/home/me' }, fetchJson: async () => reply,
         canLeaveEditor: async () => true, formatBytes: (size) => `${size} B`, renderEditor: (text) => ({ editor: text }),
         setPreview: (preview) => shown.push(preview), hideContextMenu() {}, renderList() {}, resetEditorState() {},
         updateEditorActions() {}, showPane() {},
     });
-    // The module's own helpers as written, whatever their names, then the one way a file opens.
-    vm.runInContext(source.slice(source.indexOf('\nconst FILE_ICON'), source.indexOf('\nexport function filesPageTemplate')), context);
+    // The module's own helpers as written, whatever their names (everything between its imports and its
+    // first export), then the one way a file opens.
+    const imports = [...source.matchAll(/^import [^;]+;\n/gm)];
+    const helpersFrom = imports.at(-1).index + imports.at(-1)[0].length;
+    vm.runInContext(source.slice(helpersFrom, source.indexOf('\nexport function filesPageTemplate')), context);
     vm.runInContext(source.match(/    async function loadFile\(path\) \{[\s\S]+?\n    \}/)[0], context);
     const open = async (data) => {
         Object.assign(context.state, { selectedPath: '', editorPath: '' });

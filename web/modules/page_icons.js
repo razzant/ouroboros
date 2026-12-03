@@ -21,11 +21,12 @@ export const fillIcon = (body, size = 20) => `<svg width="${size}" height="${siz
 /** A Fluent glyph by its name in the set and its style ('filled' for places and things, 'regular' for actions). */
 export const fluentIcon = (name, size = 20, style = 'filled') => fillIcon(FLUENT[`${name}-20-${style}`] || '', size);
 
+// External addresses use one arrow. The inline wrapper aligns it to prose; a flex control can draw the same SVG directly.
+export const AWAY_ICON = fluentIcon('arrow-up-right', 14, 'regular');
+export const EXTERNAL_LINK_MARK = `<span class="external-link-mark" aria-hidden="true">${AWAY_ICON}</span>`;
+
 const filled = (name) => FLUENT[`${name}-20-filled`];
 const regular = (name) => FLUENT[`${name}-20-regular`];
-// The copied set has no server: two stacked racks with a light each, drawn here on the set's 20×20 filled canvas
-// (its 2px corners and weight); evenodd cuts the lights out of the racks.
-const SERVER_BODY = '<path fill-rule="evenodd" d="M5 3h10a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2m1.5 2.25a.75.75 0 1 0 0 1.5a.75.75 0 0 0 0-1.5M9.25 5.5a.5.5 0 0 0 0 1h4.25a.5.5 0 0 0 0-1zM5 11h10a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a2 2 0 0 1 2-2m1.5 2.25a.75.75 0 1 0 0 1.5a.75.75 0 0 0 0-1.5M9.25 13.5a.5.5 0 0 0 0 1h4.25a.5.5 0 0 0 0-1z"/>';
 
 const PAGE_BODIES = {
     chat: filled('chat'),
@@ -66,7 +67,7 @@ const CONTROL_BODIES = {
     monitor: filled('desktop'),
     // Another computer a Claudexor serves (computers.js): the one server glyph, only beside such a computer's name and
     // on Settings' Claudexor engines row.
-    server: SERVER_BODY,
+    server: filled('server'),
     close: regular('dismiss'),
     chevron: regular('chevron-down'),
     'message-circle': filled('comment'),
@@ -101,11 +102,16 @@ export function renderSkillIcon(spec, { size = 16, className = '' } = {}) {
 // (effort_chip.js wraps it in its own 20×20 filled svg).
 export const PIN_BODY = regular('pin');
 
-// The shell's control glyphs, each once: back (‹), the one close (×), the one more (⋯), the
-// chevron, the magnifier of Find a project, the plus and the minus beside it (the reader's zoom), a Project row's Pin
-// and its slashed Unpin, and the move grip (⠿) of a Widgets card. Fluent Regular (actions inside controls); a control's
-// accessible name says what the glyph does.
+// A file of any kind shown as a thing (a Files row, an attachment staged, sent or not delivered): Filled, never the
+// folder of a directory or the lines of a text document.
+export const fileIcon = (size = 16) => fluentIcon('document', size);
+
+// Fluent Regular for Back, Close, More, Find, +, the reader's zoom minus, fallback order arrows, Pin/Unpin, the Widgets
+// grip and bubble actions; the in-place door sign reuses the right chevron. Reply stays the same in a button and under a
+// moving finger; controls own their accessible names. A fold uses the shared CSS caret (.ui-caret, ui.css).
 export const SHELL_ICONS = {
+    orderUp: fillIcon(regular('arrow-up'), 16),
+    orderDown: fillIcon(regular('arrow-down'), 16),
     search: fillIcon(regular('search'), 18),
     back: fillIcon(regular('chevron-left')),
     close: fillIcon(regular('dismiss')),
@@ -116,6 +122,8 @@ export const SHELL_ICONS = {
     pin: fillIcon(PIN_BODY, 16),
     unpin: fillIcon(regular('pin-off'), 16),
     grip: fillIcon(regular('re-order-dots-vertical'), 16),
+    reply: fillIcon(regular('arrow-reply'), 14),
+    copy: fillIcon(regular('copy'), 14),
 };
 
 // A door's sign after its words (ui.css .ui-door-sign, DESIGN "A navigation row"): the chevron for a move inside its
