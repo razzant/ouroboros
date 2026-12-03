@@ -33,12 +33,16 @@ test('update failure renders the rollback stash disclosure without losing diagno
 
 
 class FakeWS {
-    constructor() { this.listeners = new Map(); }
+    constructor() { this.listeners = new Map(); this.connected = false; }
     on(type, handler) {
         this.listeners.set(type, handler);
         return () => this.listeners.delete(type);
     }
-    emit(type, payload) { this.listeners.get(type)?.(payload); }
+    isConnected() { return this.connected; }
+    emit(type, payload) {
+        if (type === 'open' || type === 'close') this.connected = type === 'open';
+        this.listeners.get(type)?.(payload);
+    }
 }
 
 
@@ -265,6 +269,154 @@ test('restart refresh waits for a real reconnect before honoring boot status', (
     assert.equal(restartReads.length, 2, 'disposed restart listeners are inert');
     assert.equal(ordinaryReads, 2, 'disposed ordinary listener is inert');
 });
+
+test('a reconnect reads a deferred boot from status even when its cue was missed', () => {
+    // server.py: a Colab boot that left Update undecided (e.g. store unpublished) reports it in status while it serves.
+    const ws = new FakeWS();
+    const restartReads = [];
+    const binding = bindUpdateRefreshEvents({
+        ws, getPhase: () => 'restarting', reconcileRestart: (options) => { restartReads.push(options); }, loadStatus: () => {},
+    });
+    binding.beginRestarting();
+    ws.emit('update_progress_changed');  // the cue, sent while this browser was still disconnected
+    ws.emit('open', { previouslyConnected: true });
+    assert.deepEqual(restartReads, [{ afterBootNotice: false }], 'only the reconnect reads status');
+    const pending = { update_tx: { active: true, phase: 'pending_boot_smoke' } };
+    assert.equal(restartStatusCanSettle({ ...pending, boot_deferred: true }, restartReads[0]), true,
+        'the deferred boot, not "Restarting…", then owns the panel');
+    assert.equal(restartStatusCanSettle(pending, restartReads[0]), false, 'a boot still starting keeps Restarting');
+    assert.equal(restartStatusCanSettle({ ...pending, boot_deferred: 'true' }, restartReads[0]), false);
+    assert.equal(restartStatusCanSettle({ ...pending, boot_deferred: true, warnings: ['status_error:down'] },
+        restartReads[0]), false, 'a failed read supplies no result');
+    binding.dispose();
+});
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test('a post-reconnect restart read that proved nothing is read again, status only, with a growing pause', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const ws = new FakeWS();
+    let phase = 'restarting';
+    let unread = true;
+    const reads = [];
+    const binding = bindUpdateRefreshEvents({
+        ws, getPhase: () => phase,
+        reconcileRestart: async (options) => { reads.push(options); return unread; },
+        loadStatus: () => { throw new Error('an ordinary read or command during restarting'); },
+    });
+    const tick = async (ms) => { t.mock.timers.tick(ms); await settle(); };
+    binding.beginRestarting();
+    ws.emit('update_progress_changed');
+    await tick(60000);
+    assert.equal(reads.length, 0, 'no reread before the socket reopened');
+    ws.emit('open', { previouslyConnected: true });
+    await settle();
+    for (const pause of [2000, 3000, 4500, 6750, 10125, 15188, 22782, 30000, 30000]) {
+        const before = reads.length;
+        await tick(pause - 1);
+        assert.equal(reads.length, before, `nothing before ${pause} ms`);
+        await tick(1);
+        assert.equal(reads.length, before + 1, `one reread after ${pause} ms`);
+    }
+    unread = false;
+    await tick(30000);
+    const answered = reads.length;
+    await tick(120000);
+    assert.equal(reads.length, answered, 'a read that answers ends the rereads');
+    unread = true;
+    ws.emit('update_progress_changed');
+    await settle();
+    await tick(2000);
+    assert.equal(reads.length, answered + 2, 'the next unproven read starts again from the shortest pause');
+    phase = '';
+    await tick(3000);
+    assert.equal(reads.length, answered + 2, 'the phase left restarting: the due reread reads nothing');
+    for (const end of [() => binding.beginRestarting(), () => binding.dispose()]) {
+        phase = 'restarting';
+        ws.emit('open', { previouslyConnected: true });
+        await settle();
+        const count = reads.length;
+        end();
+        await tick(120000);
+        assert.equal(reads.length, count, 'a new episode or dispose cancels the pending reread');
+    }
+    assert.ok(reads.every((options) => options.afterBootNotice === false), 'no ready was seen');
+});
+
+// The panel's reconcile closure from this file on a socket; every status read waits for the order's answer, and any
+// other apiClient call (a restart, an apply) is recorded as a command.
+function restartPanel(t) {
+    const src = readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
+    const section = (start, end) => {
+        const from = src.indexOf(start);
+        const to = src.indexOf(end, from + 1);
+        assert.ok(from >= 0 && to > from, start);
+        return src.slice(from, to);
+    };
+    const body = [
+        section('function statusReadFailed(data)', '\n\nfunction '),
+        section('const RESTART_BOOT_PHASES', '// The live `log` frames').replaceAll('export function', 'function'),
+        section('    async function reconcileRestartStatus(', '    let statusRefreshPromise'),
+    ].join('\n');
+    const waiting = [];
+    const commands = [];
+    const apiClient = new Proxy({}, { get: (target, name) => (name === 'updateStatus'
+        ? () => new Promise((resolve, reject) => waiting.push({ resolve, reject }))
+        : (...args) => commands.push([name, args])) });
+    const panel = Function('apiClient', `'use strict'; let phase = 'restarting', latestStatus = null,
+        unrefreshedReceipt = null, restartNeeded = true, restartReconcileInFlight = false,
+        restartReconcileQueued = false, restartReconcileAfterBootNotice = false;
+        const render = () => {}; const setPhase = (next) => { phase = next; }; const retainUnreadLetter = (data) => data;
+        ${body}
+        return { reconcileRestartStatus, phase: () => phase };`)(apiClient);
+    const ws = new FakeWS();
+    const binding = bindUpdateRefreshEvents({ ws, getPhase: panel.phase, reconcileRestart: panel.reconcileRestartStatus,
+        loadStatus: () => { throw new Error('an ordinary read during restarting'); } });
+    binding.beginRestarting();
+    t.after(() => binding.dispose());
+    return { phase: panel.phase, ws, waiting, commands };
+}
+
+const BOOT = { update_tx: { active: true, phase: 'pending_boot_smoke' } };
+const ANSWERS = {
+    fail: (read) => read.reject(new Error('test: status unreachable')),
+    error: (read) => read.resolve({ ...BOOT, boot_deferred: true, warnings: ['status_error:test'] }),
+    pending: (read) => read.resolve(BOOT),
+    deferred: (read) => read.resolve({ ...BOOT, boot_deferred: true }),
+};
+const EVENTS = { open: 'open', close: 'close', ready: 'update_status_ready', progress: 'update_progress_changed' };
+// Played step by step: a socket event, the answer to the oldest waiting read, the reread's pause (wait), then the
+// phase shown (R: still "Restarting…", S: settled) or that no read waits (none).
+const ORDERS = {
+    'a failed read is read again until status answers; an answered boot phase waits for the next cue':
+        'open fail R wait error R wait pending R wait none progress deferred S',
+    'a reread alone reads the deferred boot whose cue was missed': 'open fail wait deferred S',
+    'one socket keeps its ready for a later cue\'s read': 'open pending ready fail progress pending S',
+    'and for its reread': 'open pending ready fail wait pending S',
+    'a reopened socket does not inherit it; its own ready counts':
+        'open pending ready fail close open fail wait pending R ready pending S',
+    'nor does a read made while no socket is open': 'open pending ready fail close wait pending R',
+    'nor a read queued behind an earlier one across the reopen': 'open ready close open fail pending R',
+    'an earlier read\'s late answer does not settle past the reopened socket\'s own read':
+        'open pending ready close open pending R pending R',
+};
+for (const [name, order] of Object.entries(ORDERS)) {
+    test(`restart order: ${name}`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const panel = restartPanel(t);
+        for (const step of order.split(' ')) {
+            if (step === 'R' || step === 'S') assert.equal(panel.phase(), step === 'R' ? 'restarting' : '', `${order}: ${step}`);
+            else if (step === 'none') assert.equal(panel.waiting.length, 0, `${order}: no read waits`);
+            else if (step === 'wait') t.mock.timers.tick(30000);
+            else if (ANSWERS[step]) {
+                assert.ok(panel.waiting.length, `${order}: a read waits for "${step}"`);
+                ANSWERS[step](panel.waiting.shift());
+            } else panel.ws.emit(EVENTS[step], { previouslyConnected: true });
+            await settle();
+        }
+        assert.deepEqual(panel.commands, [], 'nothing but status is read; no restart or apply is sent again');
+    });
+}
 
 test('restart reconciliation waits only for boot-owned transaction phases', () => {
     assert.equal(restartStatusCanSettle(null), false);

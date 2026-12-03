@@ -28,28 +28,12 @@ drive.mount("/content/drive")
 APP_ROOT = pathlib.Path("/content/drive/MyDrive/Ouroboros")
 DATA_DIR = APP_ROOT / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-_existing_settings = {}
 _settings_file = DATA_DIR / "settings.json"
-if _settings_file.exists():
-    try:
-        _existing_settings = json.loads(_settings_file.read_text(encoding="utf-8"))
-    except Exception:
-        _existing_settings = {}
-if not isinstance(_existing_settings, dict):
-    _existing_settings = {}
-_bootstrap_channel = str(
-    os.environ.get("OUROBOROS_UPDATE_CHANNEL")
-    if "OUROBOROS_UPDATE_CHANNEL" in os.environ
-    else _existing_settings.get("OUROBOROS_UPDATE_CHANNEL") or "stable"
-).strip().lower()
 _bootstrap_branches = {
     "stable": "main",
     "qa": "ouroboros-stable",
     "development": "ouroboros",
 }
-if _bootstrap_channel not in _bootstrap_branches:
-    _bootstrap_channel = "stable"
-_initial_source_branch = _bootstrap_branches[_bootstrap_channel]
 _BOOTSTRAP_MANAGED_TAG_NAMESPACE = "refs/ouroboros-managed/tags"
 _BOOTSTRAP_RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
@@ -182,6 +166,57 @@ def _bootstrap_has_pending_update(repo):
                 ("ouroboros-body-adoption", "ouroboros-update-tx.json", "ouroboros-update-intent.json")))
 
 
+def _read_drive_settings():
+    # (present, document), read on every launch: a rerun of this cell must not write an earlier
+    # read over what the app saved since. A file we cannot read is never overwritten.
+    try:
+        raw = _settings_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False, {}
+    except OSError as exc:
+        raise RuntimeError(f"Cannot read {_settings_file}: {exc}. Check that Drive is mounted; "
+                           "the file was left as is.") from exc
+    try:
+        document = json.loads(raw)
+    except ValueError:
+        document = None
+    if not isinstance(document, dict):
+        raise RuntimeError(f"{_settings_file} is not a settings document. Fix or move it, then rerun "
+                           "this cell; it was left as is.")
+    return True, document
+
+
+def _publish_drive_settings(settings, expected):
+    # The app's Save takes the settings lock and no Apply lock. The owner's writer proves the
+    # document unchanged under that same lock, immediately before its bytes land.
+    from ouroboros.config import SETTINGS_PATH
+    from ouroboros.gateway.owner_settings import _owner_write_settings
+    from ouroboros.launch_roots import same_location
+
+    if not same_location(_settings_file, SETTINGS_PATH):
+        raise RuntimeError(f"This checkout resolves its settings at {SETTINGS_PATH}, not {_settings_file}; "
+                           "nothing was written.")
+
+    def unchanged():
+        try:
+            current = _read_drive_settings()
+        except RuntimeError as exc:
+            return str(exc)
+        return "" if current == expected else ("Settings changed while this cell ran; the saved file was left "
+                                               "as is. Rerun this cell to launch with them.")
+
+    _owner_write_settings(dict(settings), authored_keys=tuple(settings), allow_context_lowering=True,
+                          allow_safety_lowering=True, drive_root=DATA_DIR, precondition=unchanged)
+    return _settings_file
+
+
+def _launch_channel(document):
+    # A channel variable this cell finds set is a launch choice; otherwise the one Drive saved last.
+    channel = str(os.environ["OUROBOROS_UPDATE_CHANNEL"] if "OUROBOROS_UPDATE_CHANNEL" in os.environ
+                  else document.get("OUROBOROS_UPDATE_CHANNEL") or "stable").strip().lower()
+    return channel if channel in _bootstrap_branches else "stable"
+
+
 @contextmanager
 def _bootstrap_update_exclusion():
     # Same Linux flock and file as Apply (supervisor.update_merge.acquire_update_lock).
@@ -220,14 +255,14 @@ def _fresh_checkout_imports():
         sys.modules.update(saved)
 
 
-def _bootstrap_checkout():
+def _bootstrap_checkout(channel):
     # Select importable bytes before loading the runtime helper. Caller holds Apply's lock.
     if not (REPO_DIR / ".git").exists():
         _bootstrap_git(
             ["clone", "--no-checkout", "https://github.com/razzant/ouroboros.git", str(REPO_DIR)],
         )
-        _initial_source_ref = f"origin/{_initial_source_branch}"
-        if _bootstrap_channel == "stable":
+        _initial_source_ref = f"origin/{_bootstrap_branches[channel]}"
+        if channel == "stable":
             _bootstrap_git(
                 [
                     "fetch",
@@ -271,12 +306,18 @@ def _colab_launch_options():
     return options
 
 
+def _launch_build_args(present, document):
+    seed = {**document, "OUROBOROS_UPDATE_CHANNEL": _launch_channel(document)}
+    return dict(_colab_launch_options(), existing=seed, drive_document_present=present)
+
+
 # %%
 REPO_DIR = pathlib.Path("/content/ouroboros_repo")
 with _bootstrap_update_exclusion():
     _resume_pending_update = _bootstrap_has_pending_update(REPO_DIR)
     if not _resume_pending_update:
-        _bootstrap_checkout()
+        _bootstrap_channel = _launch_channel(_read_drive_settings()[1])
+        _bootstrap_checkout(_bootstrap_channel)
     os.chdir(REPO_DIR)
     sys.path.insert(0, str(REPO_DIR))
     if not _resume_pending_update:
@@ -286,12 +327,11 @@ with _bootstrap_update_exclusion():
 
             _requested_channel = normalize_update_channel(_bootstrap_channel)
             _source_branch = get_update_branch({"OUROBOROS_UPDATE_CHANNEL": _requested_channel})
-            _settings_seed = {**_existing_settings, "OUROBOROS_UPDATE_CHANNEL": _requested_channel}
             clone_or_update_repo(REPO_DIR, source_branch=_source_branch, local_branch="ouroboros")
 
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", "."], check=True)
 
-settings, settings_path = _existing_settings, _settings_file
+settings_path = _settings_file
 if not _resume_pending_update:
     with _fresh_checkout_imports():
         with _bootstrap_update_exclusion():
@@ -306,25 +346,34 @@ with _fresh_checkout_imports():
         with _bootstrap_update_exclusion():
             _resume_pending_update = _bootstrap_has_pending_update(REPO_DIR)
             if not _resume_pending_update:
-                _build_args = dict(_colab_launch_options(), existing=_settings_seed, drive_document_present=bool(_existing_settings))
+                # This launch's current document: the build, the write and the launch below read it.
+                _drive_settings = _read_drive_settings()
+                if _launch_channel(_drive_settings[1]) != _bootstrap_channel:  # the checkout above followed another
+                    raise RuntimeError("The update channel changed while this cell ran; nothing was written. "
+                                       "Rerun this cell to check out that channel.")
+                _build_args = _launch_build_args(*_drive_settings)
                 with _fresh_checkout_imports():
                     from ouroboros.colab_bootstrap import build_colab_settings, configure_colab_personal_origin
 
                     origin_settings = build_colab_settings(dict(secrets), **deepcopy(_build_args))
                     origin_result = configure_colab_personal_origin(REPO_DIR, DATA_DIR, origin_settings)
-                # A personal FF can change defaults, the writer and the launch ABI. Bind them before unlocking.
+                # A personal FF can change defaults, the writer and the launch ABI. Bind them before unlocking,
+                # with this deployment's roots (export_colab_env's values), so its own writer owns the file.
+                os.environ.update({"OUROBOROS_APP_ROOT": str(DATA_DIR.parent), "OUROBOROS_DATA_DIR": str(DATA_DIR),
+                                   "OUROBOROS_SETTINGS_PATH": str(_settings_file),
+                                   "OUROBOROS_REPO_DIR": str(REPO_DIR)})
                 from ouroboros.colab_bootstrap import (
                     build_colab_settings,
                     ensure_native_telegram_live,
                     export_colab_env,
                     masked_secret_status,
                     server_command,
-                    write_colab_settings,
                 )
 
                 resolved_repo = (origin_result.get("repo") or "") if origin_result.get("ok") else ""
-                settings = build_colab_settings(secrets, github_repo=resolved_repo, **_build_args)
-                settings_path = write_colab_settings(DATA_DIR, settings)
+                settings = build_colab_settings(secrets, github_repo=resolved_repo, **deepcopy(_build_args))
+                # A Save made during the origin fetch would pair with this launch's origin and checkout.
+                settings_path = _publish_drive_settings(settings, _drive_settings)
                 print("Secrets configured:", masked_secret_status(settings))
                 print("Personal origin:", origin_result)
                 export_colab_env(REPO_DIR, DATA_DIR, settings_path)

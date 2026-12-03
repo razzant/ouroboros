@@ -101,6 +101,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
         "update_progress": update_progress.snapshot(tx),
         "letter": letter,
         **status,
+        **({"boot_deferred": True} if update_progress.boot_deferred() else {}),
         **({"managed_by_deployment": _deployment_policy.BODY_STATUS} if _body_refusal() else {}),
     }
 
