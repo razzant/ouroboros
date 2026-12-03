@@ -479,8 +479,29 @@ def test_required_target_is_an_error_then_a_valid_call_has_no_stale_failure(tmp_
     assert not gh_calls
     valid = registry.execute_result(name, {**args, "repo": "owner/selected"})
     assert valid.status == "ok" and not _typed_execution_failure(True, valid)
-    # The checks reader names a hostless OWNER/REPO on its host once, before its first read (one more leg).
-    assert len(gh_calls) == _count + (args["method"] == "checks")
+    if args.get("method") == "checks":
+        # Resolve the hostless repo once, before reading its checks. The fixture returns successful
+        # responses even for a duplicate run view, so count and destination alone do not prove coverage.
+        calls = [argv for argv, _kwargs in gh_calls]
+        assert len(calls) == _count + 1
+        assert calls[0] == ["gh", "repo", "view", "owner/selected", "--json", "nameWithOwner,url"]
+        *pr_reads, runs, jobs, annotations = calls[1:]
+        target = args["target"]
+        is_pr = isinstance(target, int)
+        assert [argv[1:4] for argv in pr_reads] == ([["pr", "view", str(target)]] if is_pr else [])
+        assert jobs[1:6] == ["run", "view", "11", "--attempt", "1"]
+        for argv in [*pr_reads, jobs]:
+            assert argv[-2:] == ["--repo", "github.example/owner/selected"]
+        sha = SHA if is_pr else target  # The PR fixture returns SHA as its head.
+        for argv, route in (
+            (runs, f"repos/owner/selected/actions/runs?head_sha={sha}&per_page=100&exclude_pull_requests=true"),
+            (annotations, "repos/owner/selected/check-runs/55/annotations?per_page=100"),
+        ):
+            assert argv[1] == "api" and "--repo" not in argv and "--input" not in argv
+            assert "--method" not in argv or argv[argv.index("--method") + 1] == "GET"
+            assert _api_parts(argv) == (route, "github.example", {})
+    else:
+        assert len(gh_calls) == _count
 
 
 @pytest.mark.parametrize("repo", [False, 0, 1])

@@ -67,9 +67,11 @@ def main_loop(tmp_path, monkeypatch):
                     target.update({"wire_layout": layout} if layout else {})
                 request = _attempt_request(target, candidate)
                 attempt_id = f"authored-send-{len(f.inputs)}"
-                notice = (target.get("wire_layout") or {}).get("notice")  # sealed as ``_candidate_before_dispatch`` does
+                # sealed as ``_candidate_before_dispatch`` does: the request's notice fact and block ranges, when set
+                facts = {key: value for key, value in (("local_notice", request.local_notice),
+                                                        ("system_spans", request.system_spans)) if value}
                 persisted = persist_physical_candidate(f.ctx.drive_root, task_id="authored-main",
-                    attempt_id=attempt_id, candidate=candidate, candidate_facts={"local_notice": notice} if notice else {})
+                    attempt_id=attempt_id, candidate=candidate, candidate_facts=facts)
                 ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
                     attempt_id, kwargs["model"], "openai", "settled", "canonical_json_v1",
                     candidate_manifest_ref=persisted["manifest_ref"], physical_context=request.physical_context,
@@ -99,6 +101,7 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.llm import LLMClient
     from ouroboros.llm_messages import project_local_system_prefix, split_leading_system_prefix
+    from ouroboros.llm_openai_compatible import project_route_system
     from ouroboros.chat_uploads import store_upload
     from ouroboros.task_results import write_task_result
     from tests.test_doc_context import _make_env_and_memory
@@ -156,13 +159,16 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
             sent, moved = split_leading_system_prefix(source, placement="before_task")
             assert moved, "the fixture's composed system message declares no splittable stable prefix"
             return {**candidate, "messages": sent}, {"system_prefix_split": True, "moved_blocks": moved}
-        if carrier == "local_compatible":  # a local server's /v1 copy: one system row of blocks, then the notice
-            sent, layout = local(source)
-            return {**candidate, "messages": sent}, layout
-        if carrier == "local_after_answer":  # no user row after the system one: the notice is a row of its own
-            sent, layout = local([source[0], {"role": "assistant", "content": "Earlier."}, *source[1:]])
-            assert [row["role"] for row in sent[:3]] == ["system", "user", "assistant"]
-            return {**candidate, "messages": sent}, layout
+        if carrier in ("local_compatible", "local_after_answer"):
+            # the person's own server's /v1 copy: one system string, then the notice; after an answer there is no user
+            # row right after the system one, so the notice is a row of its own
+            answered = carrier == "local_after_answer"
+            shaped = [source[0], {"role": "assistant", "content": "Earlier."}, *source[1:]] if answered else source
+            routed = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:8080/v1"}
+            sent = project_route_system(routed, shaped)
+            assert isinstance(sent[0]["content"], str) and routed["wire_layout"]["system_spans"]
+            assert not answered or [row["role"] for row in sent[:3]] == ["system", "user", "assistant"]
+            return {**candidate, "messages": sent}, routed["wire_layout"]
         if carrier == "local_ollama_native":  # native /api/chat folds that system row's blocks with one newline
             from ouroboros.llm_ollama_wire import native_messages
 

@@ -772,10 +772,15 @@ def migrate_model_value(provider: str, value: str) -> str:
     return text
 
 
+def legacy_openai_base_url(settings: Mapping[str, Any] | None = None) -> str:
+    """The legacy base URL ('' when unset); the built-in OpenAI key then serves that endpoint, not OpenAI."""
+    read = runtime_setting if settings is None else settings.get
+    return str(read("OPENAI_BASE_URL", "") or "").strip()
+
+
 def legacy_openai_base(settings: Mapping[str, Any] | None = None) -> bool:
     """Whether the legacy base URL is set; the built-in OpenAI key then serves that endpoint, not OpenAI."""
-    read = runtime_setting if settings is None else settings.get
-    return bool(str(read("OPENAI_BASE_URL", "") or "").strip())
+    return bool(legacy_openai_base_url(settings))
 
 
 def configured_kinds(settings: Mapping[str, Any] | None = None) -> set[str]:

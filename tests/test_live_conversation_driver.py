@@ -6,84 +6,12 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import call_protocol as cp
-from ouroboros.contracts.live_conversation import LiveConfig, LiveEvent, LiveOptions, Respond, Video
+from ouroboros.contracts.live_conversation import LiveEvent, LiveOptions, Respond, Video
 from ouroboros.contracts.realtime import CatalogModel, RealtimeSetupError
+from tests._grok_openai_wire import providers as providers
+from tests._live_conversation_host import Host, Session, started, until
+from tests._live_conversation_host import Hub as Hub
 from tests._live_wire import Batch
-
-
-class Hub:
-    def __init__(self):
-        self.closed = self.ended_by_owner = self.ended_by_ouroboros = False
-        self.spec = SimpleNamespace(opened_by=cp.OPENED_BY_OWNER, presence_binding_id='')
-        self.events, self.states, self.audio = [], [], []
-
-    def peers(self): return [SimpleNamespace(role=cp.PEER_OWNER, mic=True)]
-    def next_event(self, _timeout): return self.events.pop(0) if self.events else None
-    def send_state(self, *args): self.states.append(args)
-    def set_engine_rates(self, *_args): pass
-    def pause_input(self): pass
-    def send_caption(self, *_args, **_kwargs): pass
-    def send_turn(self, *_args): pass
-    def send_activity(self, *_args): pass
-    def flush(self): pass
-    def play(self, pcm, item): self.audio.append((pcm, item))
-    def end_by_ouroboros(self): self.ended_by_ouroboros = True
-
-
-class Session:
-    renewal_ready = True
-
-    def __init__(self):
-        self.events = asyncio.Queue()
-        self.sent = []
-
-    async def receive(self): return await self.events.get()
-    async def send(self, command): self.sent.append(command)
-    def final_captions(self): return []
-    def emit(self, kind, **data): self.events.put_nowait([LiveEvent(kind, data)])
-
-
-class Host:
-    """No old private host fields/methods exist on this port."""
-    def __init__(self):
-        self.hub, self.state, self.schemas = Hub(), {}, []
-        self.config = LiveConfig(enabled=True, provider='test:engine', voice='test-voice',
-                                 instructions='Owner call instructions.', pause='long', interruptions=False,
-                                 thinking='high', search=True)
-        self.model = CatalogModel('test', 'Test', vision=True, honours=frozenset({'pause', 'interruptions'}))
-        self.opening = 'The owner started a call in this room.'
-        self.sessions, self.options, self.context, self.usage, self.captions = [], [], [], [], []
-        self.due = False
-
-    async def check(self): pass
-    async def session(self, consume, options):
-        self.due = False
-        session = Session()
-        self.sessions.append(session)
-        self.options.append(options)
-        return await consume(session)
-    async def mailbox(self): return []
-    async def tool_batch(self, calls): return Batch()
-    async def caption(self, **row): self.captions.append(row)
-    async def observe_context(self, row): self.context.append(row)
-    def response_started(self, response_id): self.usage.append(('start', response_id))
-    def response_done(self, response_id, **values): self.usage.append(('done', response_id, values))
-    def renewal_due(self): return self.due
-    def context_view_pending(self): return False
-
-
-async def until(predicate):
-    async def wait():
-        while not predicate(): await asyncio.sleep(.005)
-    await asyncio.wait_for(wait(), 2)
-
-
-async def started(host, **kwargs):
-    from skills.live_conversation.driver import run
-    task = asyncio.create_task(run(host, **kwargs))
-    await until(lambda: host.sessions or task.done())
-    if task.done(): await task
-    return task, host.sessions[0]
 
 
 def test_port_greeting_options_usage_and_context():
@@ -277,15 +205,8 @@ def test_language_tool_takes_languages_in_place_or_renews_and_later_calls_start_
         host = Host()
         host.model = replace(host.model, honours=frozenset({'languages'}))
         if engine != 'no method':
-            opened = host.session
-            async def session(consume, options):
-                made = NextConnectionSession if engine == 'next connection' else (lambda: InPlaceSession(answers[engine]))
-                original, globals()['Session'] = Session, made
-                try:
-                    return await opened(consume, options)
-                finally:
-                    globals()['Session'] = original
-            host.session = session
+            host.make_session = (NextConnectionSession if engine == 'next connection'
+                                 else lambda: InPlaceSession(answers[engine]))
         tools = install_tools(host, tmp_path)
         assert not tools['set_call_languages'].silent
         task, session = await started(host, state_dir=tmp_path)
@@ -335,7 +256,7 @@ def test_language_update_written_and_never_answered_switches_to_a_fresh_connecti
     import pathlib
     import sys
     from skills.live_conversation import driver
-    from tests.test_grok_openai_protocol import Wire, selected
+    from tests._grok_openai_wire import Wire, selected
     monkeypatch.setattr(driver, 'LANGUAGE_ECHO_S', .05)
     directory = pathlib.Path(driver.__file__).resolve().parents[2] / 'skills' / (engine + '_realtime')
     spec = importlib.util.spec_from_file_location('_unanswered_' + engine, directory / 'plugin.py',
@@ -1422,7 +1343,6 @@ def test_a_fully_played_item_is_heard_though_its_report_floors_a_millisecond_sho
     assert not call.unheard()  # an interrupted item is never waited for
 
 
-
 @pytest.mark.parametrize('engine', ['gemini-one-batch', 'transcript-after-the-answer', 'response-named-for-the-words',
                                     'never-recognised'])
 def test_history_keeps_speaking_order_between_the_owners_words_and_the_answer(monkeypatch, engine):
@@ -1553,7 +1473,6 @@ def test_an_answer_held_for_newer_words_never_holds_an_older_answer(monkeypatch)
     asyncio.run(scenario())
 
 
-
 def test_a_final_for_an_item_never_matched_closes_no_later_words(monkeypatch):
     """#3633. A final whose item matched no open words (a stray failure while only named words were open) closes
     nothing, and neither does its repeat once newer, unnamed words have begun: they still release their answer only
@@ -1648,7 +1567,8 @@ def test_a_newer_transcript_landing_first_never_releases_an_older_answer(monkeyp
                 session.events.put_nowait([caption('owner', 'asked', 'What time is it?')])
                 expected = ['One more thing.', 'What time is it?', 'Noon.']
             else:
-                host.hub.events.extend([  # the newer words are a meeting participant's
+                await until(lambda: calls[0].words_begun == 2 and not calls[0].input_open)
+                host.hub.events.extend([  # the platform report and frame arrive after the newer recording ended
                     cp.PeerControl('meeting', cp.PEER_MEETING, {'type': 'participant', 'label': 'Alice', 'speaking': True}),
                     cp.PeerAudio('meeting', cp.PEER_MEETING, b'\0\0'),
                     cp.PeerControl('meeting', cp.PEER_MEETING, {'type': 'participant', 'label': 'Alice', 'speaking': False})])
@@ -1662,7 +1582,7 @@ def test_a_newer_transcript_landing_first_never_releases_an_older_answer(monkeyp
             await until(lambda: len(host.captions) == len(expected))
             assert texts(host) == expected
             if recognition == 'older-failed':
-                assert host.captions[-1]['heard'] and host.captions[-1].get('speaker_label') == 'Alice'
+                assert host.captions[-1]['heard'] and 'speaker_label' not in host.captions[-1]
         finally:
             host.hub.ended_by_owner = True
             await asyncio.wait_for(task, 2)
@@ -1692,7 +1612,124 @@ def test_language_results_say_only_what_the_session_reported():
         'Recorded: ru-RU. The engine accepted ru-RU for speech recognition now; later calls start with it.')
     detection = languages_result(several, ())
     assert 'takes one language at a time' in detection and 'detects the language of each utterance' in detection
+    refused = languages_result(('ru-RU',), ())  # #4446: the engine did not take the one recorded code
+    assert 'did not take ru-RU' in refused and 'detects the language of each utterance itself' in refused
+    assert 'later calls start with the list' in refused, 'the saved list survives the refusal'
     assert 'detects the language of each utterance' in languages_result((), ())
     assert 'reconnects now' in languages_result(several, RECONNECTING)
     assert 'only when it starts a fresh connection' in languages_result(several, NEXT_CONNECTION)
     assert languages_result(several, 'unchanged') == 'Recorded: unchanged (ru-RU, en-US); later calls start with it.'
+
+
+def test_one_recorded_language_its_engine_did_not_take_leaves_this_call_detecting(tmp_path, providers):
+    """#4446: the tool records the list -- it stays for the next call -- reports detection for this one and asks
+    for no renewal. The next call opens with that list on the OpenAI adapter, whose transcriber refuses the code:
+    once the echo of the setup asked again with no code confirms detection, the call records that recognition
+    beside the unchanged list, and the call ends as any call does."""
+    import json
+    from skills.live_conversation.call_setup import (call_tools, languages_waiting, recorded_call_languages,
+                                                     session_options)
+    from tests._grok_openai_wire import Wire, selected
+
+    host = SimpleNamespace(state={}, hub=SimpleNamespace(spec=SimpleNamespace(presence_binding_id='')))
+    async def refused_the_code(languages):
+        return ()  # the engine did not take the one code: detection, in place
+    host.state['take_languages'] = refused_the_code
+    tools = {tool.name: tool for tool in call_tools(str(tmp_path))}
+    result = asyncio.run(tools['set_call_languages'].handler(host, {'languages': ['ru-RU']}))
+    assert host.state['languages'] == ('ru-RU',) and host.state['recognition'] == ()
+    assert not host.state.get('refit_after_answer'), 'detection in place needs no renewal'
+    assert not languages_waiting(host.state), 'a fresh connection would answer that list the same'
+    assert 'did not take ru-RU' in result and 'detects the language of each utterance itself' in result
+    assert 'later calls start with the list' in result
+    again = asyncio.run(tools['set_call_languages'].handler(host, {'languages': ['ru-RU']}))
+    assert again == result, 'the same list again says what recognition holds, not merely "unchanged"'
+    help_text = ' '.join(tools['set_call_languages'].description.split())
+    assert 'The list is saved and later calls start with it' in help_text
+    assert 'names detection only once the engine has confirmed it' in help_text
+
+    class RefusedAtSetup(Wire):
+        """The transcriber's answer recorded 28.11.2026 for a code it does not take, naming the setup's event."""
+        async def send(self, raw):
+            event = json.loads(raw)
+            if event.get('event_id') != 'setup_session':
+                return await super().send(raw)
+            self.sent.append(event)
+            self.put({'type': 'error', 'error': {'type': 'invalid_request_error', 'code': 'invalid_value',
+                      'param': 'session.audio.input.transcription.language', 'event_id': 'setup_session'}})
+
+    async def scenario():
+        call = Host()
+        call.model = replace(call.model, honours=frozenset({'languages'}))
+        wires = []
+        async def open_real(consume, options):
+            wires.append(wire := RefusedAtSetup())
+            session = providers['openai'].session(selected(tools=call.schemas), options, connect=wire.connect,
+                                                  observe=lambda *_: None)
+            call.sessions.append(session)
+            call.options.append(options)
+            await session.open()
+            try:
+                return await consume(session)
+            finally:
+                await session.close()
+        call.session = open_real
+        task, session = await started(call, state_dir=tmp_path)
+        try:
+            await until(lambda: call.state.get('recognition') == ())  # the record a fresh open made was the list
+            assert call.options[0].languages == ('ru-RU',) and session.recognition_held == ()
+            assert not languages_waiting(call.state), 'the list its engine answered waits for no fresh connection'
+            assert call.state['languages'] == ('ru-RU',) == recorded_call_languages(tmp_path)
+            assert session_options(call).languages == ('ru-RU',), 'a fresh connection still opens with the list'
+        finally:
+            call.hub.ended_by_owner = True
+            await asyncio.wait_for(task, 2)
+        assert len(call.sessions) == 1 and wires[0].closed
+    asyncio.run(scenario())
+
+
+def test_returning_to_a_previously_refused_language_is_reported_if_renewal_fails(tmp_path):
+    from skills.live_conversation.call_setup import call_tools, languages_waiting, recorded_call_languages
+    from skills.live_conversation.driver import _Call
+
+    async def scenario():
+        host = Host()
+        call = _Call(host)
+        call.connected.set()
+        host.state["recognition"] = ()
+        requested, notices = [], []
+        answers = iter(((), (), None))  # confirmed fallback, accepted detection, then no update applied
+
+        async def update(languages):
+            requested.append(languages)
+            return next(answers)
+
+        async def refuse(_options):
+            raise RealtimeSetupError('rate_limit', 'synthetic candidate refusal')
+
+        async def record_fact(text):
+            notices.append(text)
+
+        host.prepare_session, host.record_fact = refuse, record_fact
+        incumbent = call.session = SimpleNamespace(update_languages=update, silent_context_updates=True)
+        call.delivered_catalog = tuple(host.schemas)
+        tool = next(tool for tool in call_tools(tmp_path) if tool.name == 'set_call_languages')
+        language = {'languages': ['bn-BD']}
+
+        fallback = await tool.handler(host, language)
+        assert 'did not take bn-BD' in fallback and 'now detects' in fallback
+        assert await tool.handler(host, language) == fallback
+        assert not languages_waiting(host.state), 'the unchanged selection retains its confirmed fallback'
+        assert 'now detects' in await tool.handler(host, {'languages': []})
+        assert 'next pause' in await tool.handler(host, language)
+        assert requested == [('bn-BD',), (), ('bn-BD',)]
+        assert recorded_call_languages(tmp_path) == ('bn-BD',) and host.state['recognition'] == ()
+        assert host.state['refit_after_answer'] and not call.language_switch
+
+        call.request_renewal()
+        await asyncio.gather(call.preparing, return_exceptions=True)
+        await call.check_preparation()
+        assert call.session is incumbent and not call.renewing
+        assert sum('the recorded recognition languages' in notice for notice in notices) == 1, notices
+
+    asyncio.run(scenario())
