@@ -113,7 +113,12 @@ def test_actual_main_context_names_every_room_by_its_registry_label(tmp_path):
     assert "] UNKNOWN" not in block, block  # a row this room holds is not repeated among the others
     assert "PROJECT" not in changing  # an unsigned outgoing row is a task fact there: counted, with its reader
     assert "task facts 1, ~7 chars; no page of that room yet; memory_read(room_id='1500', rows=true)" in block
-    assert "HIDDEN" not in changing and "A2A EXCLUDED" not in changing
+    # The hidden partition is not Main's: its row never enters this room. A standalone host System row stays visible to
+    # every integrating focus in its own room among the other conversations (DESIGN.md, ``host_notice``), once.
+    assert "HIDDEN" not in room and "A2A EXCLUDED" not in changing
+    hidden = block.split("### Hidden [chat_id=0]\n", 1)[1].split("\n\n", 1)[0]
+    assert "host notices 1, task facts 0" in hidden and changing.count("; host; row:0@") == 1
+    assert hidden.splitlines()[-1].endswith("] HIDDEN") and changing.count("HIDDEN") == 1
     reader = SimpleNamespace(drive_root=root)
     directory = _memory_read(reader, room_id="*", start=0)
     assert directory.startswith("Open rooms: 4 in 4 conversations")  # the directory has no focus: Main too

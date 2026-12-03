@@ -567,8 +567,11 @@ def test_openai_class_probe_is_one_minimal_attempt(monkeypatch, model, settings,
     assert payload["messages"] == [{"role": "user", "content": "Reply OK"}]
     for forbidden in ("tools", "reasoning", "reasoning_effort", "temperature", "response_format", "web_search"):
         assert forbidden not in payload
-    if model == "openai/test":
-        assert payload["extra_body"] == {"provider": {"allow_fallbacks": False}}
+    if model == "openai/test":  # the provider selection, and the public API's compression opt-out a Chat sends (#3578)
+        assert payload["extra_body"] == {"provider": {"allow_fallbacks": False},
+                                         "plugins": [{"id": "context-compression", "enabled": False}]}
+    else:  # a private endpoint keeps its payload: the opt-out is the public API's only
+        assert "plugins" not in payload.get("extra_body", {})
     request, scope = observed[0]
     assert request.max_completion_tokens == 16
     assert request.source == "provider_test"

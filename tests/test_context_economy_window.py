@@ -1302,7 +1302,7 @@ def test_a_dominant_window_excess_still_leaves_room_for_the_facts_row(tmp_path, 
 
 def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, monkeypatch):
     from ouroboros import loop
-    from ouroboros import memory_floor as mf
+    from ouroboros import memory_floor as mf, memory_view as mv
     from ouroboros.context_fit import measure_main_fit
     from ouroboros.loop_round_limits import _coarsen_memory_view
     from ouroboros.memory_view import snapshot_from_json
@@ -1324,8 +1324,11 @@ def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, 
     assert [e["checkpoint_kind"] for e in events] == ["context_memory_coarsened"]
     # A measured deficit is saved in full, from the level the refused view showed: nothing it addressed comes back.
     snapshot = snapshot_from_json(core.memory_view_json)
-    kept = {(step, ident) for step, ids in mf.kept_level(snapshot, first.memory_facts).addressed for ident in ids}
-    left = sum(whole - short for step, ident, whole, short in mf.degradable_elements(snapshot) if (step, ident) not in kept)
+    # Half of what memory can still give from that level: the same walk asked for everything. A sum of element savings
+    # is no bound, since forms nest (a group's F6g inside its F6a, rows inside an aggregate).
+    shown = mf.kept_level(snapshot, first.memory_facts)
+    texts = lambda level: mf.tokens_of(mv.story_chars(snapshot, level)) + mf.tokens_of(mv.room_chars(snapshot, level))
+    left = texts(shown) - texts(mf.fit_memory_view(snapshot, {}, kept=shown, saving=math.inf))
     deficit = max(1, left // 2)
     assert _coarsen_memory_view(ctx, fit, saving=deficit) is True  # the measured target, from the level shown
     second = ctx.context_fit_plan.projection("max")

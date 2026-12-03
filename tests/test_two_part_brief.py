@@ -225,19 +225,25 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # Since the packet's own room settles what the inline share selected (``governance_context.settled_by_fit``,
 # razzant/ouroboros#4419), a packet too large with that selection gives its units up in the share's order before
 # it is refused: ``SELECTED`` holds the units each such size carries, and the refusal is the irreducible packet's.
+# Re-measured 3 Dec 2026 against the target at e915c1724d: the DESIGN.md text every body packet inlines (its heading
+# map and the design bible section) changed with the DESIGN edits merged since razzant/ouroboros#4557 restored these
+# rows; the irreducible packet is about three fixture lines (~60 tokens) smaller, the design bible section 217
+# characters longer. Each boundary moved one line on (three for the refusal), named beside each row as before.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
     (150, 220, 100_000, "diff"),
-    (150, 280, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then refused)
-    (150, 281, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
+    (150, 281, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then
+                                     # refused; ca7009c149c1: 280)
+    (150, 282, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 584, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+    (150, 587, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
-                                     # to 583; the target's shorter DESIGN.md and chapters gave one line back)
-    (150, 585, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
-    (286, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311)
+                                     # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
+                                     # ca7009c149c1)
+    (150, 588, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (287, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286)
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
@@ -245,13 +251,13 @@ _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
-    (150, 280): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 281): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 281): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 282): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
-    (150, 584): _RULES,
+    (150, 587): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 280): None, (150, 400): None, (150, 584): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 281): None, (150, 400): None, (150, 587): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
