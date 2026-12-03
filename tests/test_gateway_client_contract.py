@@ -169,7 +169,7 @@ def test_ws_shapes_cover_the_frozen_ws_index_and_name_the_right_frames():
 
 
 _CLIENT_LOCAL_EVENTS = {"open", "close", "message", "outbound_dropped", "outbound_sent"}
-_DOM_EVENTS = {"change", "click", "dragstart", "submit"}
+_DOM_EVENTS = {"change", "click", "dragstart", "input", "submit"}
 
 
 def test_every_ws_type_the_builtin_client_consumes_is_published():
