@@ -57,9 +57,12 @@ from ouroboros.gateway.update_contracts import (  # noqa: F401 -- public re-expo
     UpdateDescriptionLatestResponse, UpdateDescriptionRequest, UpdateDescriptionResponse, UpdateMergePlan,
     UpdatePreflightRequest, UpdatePreflightResponse, UpdateProgressChangedOutbound, UpdateStatusReadyOutbound,
 )
+from ouroboros.gateway.local_model_contracts import (  # noqa: F401 -- public re-exports
+    LocalModelInstallRequest, LocalModelRuntimeMissingResponse, LocalModelStartRequest, LocalModelStartResponse,
+    LocalModelStatusResponse, LocalModelTestResponse,
+)
 from ouroboros.gateway.management_contracts import (  # noqa: F401 -- public re-exports
-    ClaudexorLoginJobProblem,
-    ExtensionsIndexResponse, LocalModelStatusResponse, MarketplaceInstalledResponse, MarketplaceSearchResponse,
+    ClaudexorLoginJobProblem, ExtensionsIndexResponse, MarketplaceInstalledResponse, MarketplaceSearchResponse,
     McpStatusResponse, ModelCatalogResponse, OpenAICompatibleModelsResponse, SkillLifecycleQueueResponse,
 )
 from ouroboros.gateway.schedule_contracts import (  # noqa: F401 -- public re-exports
@@ -1547,7 +1550,7 @@ __all__ = [
     "SkillLifecycleQueueResponse",
     "MarketplaceSearchResponse",
     "MarketplaceInstalledResponse",
-    "LocalModelStatusResponse",
+    "LocalModelInstallRequest", "LocalModelStatusResponse",
     "McpStatusResponse",
     "ModelCatalogResponse", "OpenAICompatibleModelsResponse",
     "ProviderTestRequest", "ProviderTestResponse",

@@ -1,5 +1,6 @@
 """The managed launch of the built-in llama-cpp server: last-position logits unless its environment chooses, every
-layer on a GPU the runtime reports unless the owner saved a number, and one honest record of a server that ended.
+layer on a GPU the runtime reports unless the owner saved a number, and one honest record of a server that ended,
+with what its loader said of a model file it refused.
 
 Keyless and model-free: ``Popen`` records instead of starting a process, the runtime and GPU probes are stand-ins (or
 the real probe texts run against a stand-in ``llama_cpp`` package), and no model file is read.
@@ -34,6 +35,11 @@ class _StandIn(SimpleNamespace):
 
 def _answer(stdout="gpu_offload=1\n", returncode=0):
     return lambda: subprocess.CompletedProcess(["python"], returncode, stdout, "")
+
+
+# Python's own words for an import check that found no ``llama_cpp`` at all: the one answer that it is not installed.
+_ABSENT = subprocess.CompletedProcess(["python"], 1, "", "Traceback (most recent call last):\n  File \"<string>\", "
+                                      "line 1, in <module>\nModuleNotFoundError: No module named 'llama_cpp'\n")
 
 
 def _launch(monkeypatch, *, gpu=_answer(), n_gpu_layers=-1, exits=False, runtime_checked=False, port=8123):
@@ -391,15 +397,22 @@ class _EndedServer:
         return 1
 
 
-def _crashed_start(monkeypatch, *, close_stderr_after=0.0, during_custody=lambda manager: None):
-    """A real ``start_server`` whose stand-in server has already exited (code 1) with the GPU failure on a real stderr
-    pipe that the real drain reads; the pipe ends ``close_stderr_after`` seconds after the custody record, which runs
-    ``during_custody`` while the start still holds the manager. The health wait takes its first step only once
-    ``gate`` opens; ``settled`` says it has returned."""
+def _crashed_start(monkeypatch, *, log=_GPU_LOG, n_gpu_layers=12, close_stderr_after=0.0,
+                   during_custody=lambda manager: None):
+    """A real ``start_server`` whose stand-in server has already exited (code 1) with ``log`` (the GPU failure) on a real
+    stderr pipe that the real drain reads; the pipe ends ``close_stderr_after`` seconds after the custody record, which
+    runs ``during_custody`` while the start still holds the manager. The health wait takes its first step only once
+    ``gate`` opens; ``settled`` says it has returned. A writer thread fills the pipe, whose buffer can be 4 KiB."""
     from ouroboros import process_custody
 
     read_end, write_end = os.pipe()
-    os.write(write_end, _GPU_LOG)
+    def write():
+        left = memoryview(log)
+        while left:
+            left = left[os.write(write_end, left):]
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
     proc = _EndedServer(os.fdopen(read_end, "rb"))
     manager, gate, settled = local_model.LocalModelManager(), threading.Event(), threading.Event()
     health = manager._wait_for_healthy
@@ -411,8 +424,12 @@ def _crashed_start(monkeypatch, *, close_stderr_after=0.0, during_custody=lambda
         finally:
             settled.set()
 
+    def close():
+        writer.join(5)
+        os.close(write_end)
+
     def custody(*args, **kwargs):
-        threading.Timer(close_stderr_after, os.close, (write_end,)).start()
+        threading.Timer(close_stderr_after, close).start()
         during_custody(manager)
 
     def not_listening():
@@ -425,7 +442,7 @@ def _crashed_start(monkeypatch, *, close_stderr_after=0.0, during_custody=lambda
     monkeypatch.setattr(local_model, "terminate_process_tree", lambda child: None)
     monkeypatch.setattr(manager, "_wait_for_healthy", gated)
     monkeypatch.setattr(manager, "health_check", not_listening)
-    manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=12, n_ctx=80000)  # the owner's number
+    manager.start_server("/models/fixture.gguf", port=8123, n_gpu_layers=n_gpu_layers, n_ctx=80000)
     return manager, gate, settled, proc.stderr
 
 
@@ -1115,10 +1132,13 @@ def test_status_and_settings_reads_do_not_wait_for_a_starts_probes():
 
 class _Body:
     def __init__(self, body):
-        self.body = body
+        self.payload = body
 
     async def json(self):
-        return self.body
+        return self.payload
+
+    async def body(self):
+        return json.dumps(self.payload).encode()
 
 
 _REPO_START = {"source": "unsloth/Qwen3.5-9B-GGUF", "filename": "Qwen3.5-9B-Q4_K_M.gguf"}
@@ -1173,7 +1193,7 @@ def test_a_start_while_another_lists_its_files_gets_409_and_the_first_keeps_its_
     launcher.start()
     try:
         assert listing.wait(10) and manager.status_dict()["status"] == "offline"
-        model = tmp_path / "other.gguf"
+        model = tmp_path / "other.stub"  # a file that is there; never read
         model.write_bytes(b"")
         second = asyncio.run(models.api_local_model_start(_Body({"source": str(model)})))
         assert second.status_code == 409 and "already starting" in json.loads(second.body)["error"], second.body
@@ -1201,7 +1221,7 @@ def test_a_start_whose_request_goes_away_keeps_its_launch_and_its_claim_to_the_e
     from ouroboros.gateway import models
 
     manager, launches, listing, listed = _a_launch_that_lists_slowly(monkeypatch)
-    model = tmp_path / "other.gguf"
+    model = tmp_path / "other.stub"  # a file that is there; never read
     model.write_bytes(b"")
 
     async def two_starts():
@@ -1337,8 +1357,1507 @@ def test_a_stop_whose_server_outlives_its_kill_answers_an_error_and_no_late_read
     monkeypatch.setattr(manager, "health_check", _ready_health())
     monkeypatch.setattr(server_process, "record_service_binding", lambda *args, **kwargs: bindings.append(args))
     local_model.LocalModelManager._wait_for_healthy(manager, timeout=1, proc=proc)
-    status = manager.status_dict()
-    assert status["status"] == "error" and bindings == [] and not manager.serving_context_evidence()["confirmed"]
+    status = _status_answer(monkeypatch, manager)  # what both screens read: Stop stays theirs to press again
+    assert (status["status"], status["stoppable"]) == ("error", True) and "did not stop" in status["error"]
+    assert bindings == [] and not manager.serving_context_evidence()["confirmed"]
     proc.poll, proc.wait = (lambda: -9), (lambda timeout=None: -9)
+    assert _status_answer(monkeypatch, manager)["stoppable"], "its end is the second Stop's to record"
     answer = asyncio.run(models.api_local_model_stop(SimpleNamespace()))
-    assert json.loads(answer.body) == {"status": "stopped"} and manager.status_dict()["status"] == "offline"
+    assert json.loads(answer.body) == {"status": "stopped"}
+    assert {key: manager.status_dict()[key] for key in ("status", "stoppable")} == {"status": "offline", "stoppable": False}
+
+
+# --- a model file the installed loader read and refused ---
+
+_PARITY = json.loads((pathlib.Path(__file__).resolve().parents[1] / "web" / "tests" / "fixtures"
+                       / "local_model_refusal_parity.json").read_text(encoding="utf-8"))
+_REFUSALS = _PARITY["cases"]
+_SAID = "llama_model_load: error loading model: "
+_REFUSED_LOG = "\n".join(_REFUSALS[0]["log"]).encode()
+
+
+def _status_answer(monkeypatch, manager, *, managed=False):
+    """``GET /api/local-model/status`` of this manager, on a deployment its administrator manages when ``managed``
+    (tests/test_deployment_policy_body.py reads that from the real policy)."""
+    import asyncio
+
+    from ouroboros import local_model_launch
+    from ouroboros.gateway import models
+
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    monkeypatch.setattr(local_model_launch, "runtime_install_offer", lambda: "managed" if managed else "offered")
+    monkeypatch.setattr(models, "load_settings", lambda: {})
+    return json.loads(asyncio.run(models.api_local_model_status(SimpleNamespace())).body)
+
+
+@pytest.mark.parametrize("case", _REFUSALS, ids=lambda case: case["name"])
+def test_what_the_loader_could_not_read_reaches_the_status_from_the_ended_servers_own_stderr(monkeypatch, case):
+    """The stand-in server leaves the vendor's log on a real pipe; the real drain and health wait record the end and the
+    gateway answers exactly what the page's own test is given. An Auto start: a file the loader could not read is no GPU
+    failure, so nothing starts on the processor. The end of a whole log does not hold the loader's words; the error
+    says them before it."""
+    log = "\n".join(case["log"]).encode()
+    manager, gate, settled, stderr = _crashed_start(monkeypatch, log=log, n_gpu_layers=-1)
+    try:
+        assert _status_answer(monkeypatch, manager)["status"] == "loading"
+    finally:
+        gate.set()
+        assert settled.wait(5)
+        manager._stderr_thread.join(5)
+        stderr.close()
+    manager._runtime_status = "ok"  # as the launch's runtime check left it
+    answer = _status_answer(monkeypatch, manager, managed=case["managed"])
+    assert {key: answer[key] for key in case["answer"]} == case["answer"]
+    assert answer["gpu"] == {"layers": -1, "note": ""} and manager._proc is None
+    if len(log) > 2000:
+        assert _SAID not in log.decode().strip()[-500:] and "(missing tensor 'blk.64.ssm_conv1d.weight')" in answer["error"]
+
+
+@pytest.mark.parametrize("said, words", [
+    ("missing tensor 'blk.64.ssm_conv1d.weight'", "missing tensor 'blk.64.ssm_conv1d.weight'"),
+    ("error loading model architecture: unknown model architecture: 'fixture'", "unknown model architecture: 'fixture'"),
+    ("unknown model architecture: 'fixture'", "unknown model architecture: 'fixture'"),
+    ("unsupported model architecture: 'fixture'", "unsupported model architecture: 'fixture'"),
+    ("error loading model vocabulary: unknown pre-tokenizer type: 'fixture'", "unknown pre-tokenizer type: 'fixture'"),
+    ("error loading model vocabulary: unknown tokenizer: 'fixture'", "unknown tokenizer: 'fixture'"),
+    ("check_tensor_dims: tensor 'token_embd.weight' has wrong shape; expected 32, 16, got 16, 16",
+     "check_tensor_dims: tensor 'token_embd.weight' has wrong shape; expected 32, 16, got 16, 16"),
+    ("done_getting_tensors: wrong number of tensors; expected 13, got 12",
+     "done_getting_tensors: wrong number of tensors; expected 13, got 12"),
+    # Not the file's contents: what is no GGUF, is cut off, lacks a key, or did not fit.
+    ("llama_model_loader: failed to load model from /models/missing tensor 'a'/unknown model architecture: 'b'.gguf", ""),
+    ("tensor 'token_embd.weight' data is not within the file bounds, model is corrupted or incomplete", ""),
+    ("error loading model hyperparameters: key not found in model: llama.context_length", ""),
+    ("error loading model vocabulary: cannot find tokenizer merges in model file", ""),
+    ("unable to allocate MTL0 buffer", ""),
+    ("CLIP cannot be used as main model, use it with --mmproj instead", ""),
+])
+def test_the_loaders_last_word_says_what_it_could_not_read_in_a_file_and_nothing_else_does(said, words):
+    """llama.cpp's words for a file (run on llama-cpp-python 0.3.19, the unwrapped architecture from 0.3.38's source), on
+    its own line. The same words in a path or another program's line are not it."""
+    from ouroboros.local_model_launch import loader_refusal
+
+    rest = "llama_model_load_from_file_impl: failed to load model\nValueError: Failed to load model from file: /m.gguf\n"
+    assert loader_refusal(f"load_tensors: loading\n{_SAID}{said}\n{rest}") == words
+    assert loader_refusal(f"ValueError: Failed to load model from file: /models/{_SAID}{said}\n") == ""
+    assert loader_refusal(f"fixture: {_SAID}{said}\n{rest}") == ""
+
+
+def test_the_loaders_last_line_decides_whatever_its_line_ends():
+    """Of two loads, the later loader line decides, and Windows line ends change nothing (a line split across reads is
+    ``test_the_drain_keeps_only_the_start_of_the_loaders_last_complete_line``)."""
+    from ouroboros.local_model_launch import loader_refusal
+
+    said = "missing tensor 'blk.64.ssm_conv1d.weight'"
+    rest = "llama_model_load_from_file_impl: failed to load model\r\nValueError: Failed to load model from file: /m.gguf\r\n"
+    assert loader_refusal(f"load_tensors: loading\r\n{_SAID}{said}\r\n{rest}") == said
+    buffer = f"{_SAID}unable to allocate CPU buffer\n"
+    assert loader_refusal(f"{_SAID}{said}\n{rest}{buffer}") == ""
+    assert loader_refusal(f"{buffer}{rest}{_SAID}{said}\n") == said
+
+
+@pytest.mark.parametrize("before, after, refused", [
+    ("missing tensor 'blk.64.ssm_conv1d.weight'", "", True),
+    ("missing tensor 'blk.64.ssm_conv1d.weight'", "unable to allocate CPU buffer", False),
+    ("tensor 'token_embd.weight' data is not within the file bounds, model is corrupted or incomplete", "", False),
+])
+def test_the_loaders_line_decides_when_a_long_traceback_pushed_it_out_of_the_kept_tail(monkeypatch, before, after, refused):
+    """On the shipped Python 3.12 the vendor's traceback runs past the 4 KiB tail the error shows: the drain keeps the
+    loader's last line as it reads the real pipe, the tail stays as it was, and a later loader line of another reason
+    (a buffer it could not allocate) still decides."""
+    site = "/Applications/Ouroboros.app/Contents/Resources/python-standalone/lib/python3.12/site-packages/llama_cpp"
+    frames = "".join(f'  File "{site}/frame_{i}.py", line {i}, in load\n    model = load(path)\n' for i in range(40))
+    later = f"{_SAID}{after}\n" if after else ""
+    log = (f"{_SAID}{before}\nTraceback (most recent call last):\n{frames}{later}"
+           "ValueError: Failed to load model from file: /models/fixture.gguf\n").encode()
+    manager, gate, settled, stderr = _crashed_start(monkeypatch, log=log, n_gpu_layers=-1)
+    manager._stderr_thread.join(5)  # the whole log read while the server is still the manager's
+    gate.set()
+    assert settled.wait(5)
+    stderr.close()
+    manager._runtime_status = "ok"
+    assert len(log) > 5000 and len(manager._stderr_buf) == 4096 and b"missing tensor" not in manager._stderr_buf
+    answer = _status_answer(monkeypatch, manager)
+    assert answer["runtime_status"] == ("model_refused" if refused else "ok")
+    assert (after or before) in answer["error"] and (after or before) in answer["error_summary"]
+    assert "frame_" not in answer["error_summary"] and "frame_" in answer["error"]
+
+
+@pytest.mark.parametrize("reader", ["this GGUF file is version N but this software only supports up to version M",
+                                     "tensor … has invalid ggml type N. should be in [0, M)"])
+def test_gguf_reader_diagnostic_survives_generic_loader_error_without_offering_update(reader):
+    from ouroboros.local_model_launch import exit_words, loader_line, loader_refusal
+
+    generic = _SAID + "llama_model_loader: failed to load model from /models/fixture.gguf"
+    _, kept = loader_line(b"", f"gguf_init_from_file_impl: {reader}\n{generic}\n".encode(), b"")
+    said = kept.decode()
+    error, summary = exit_words(1, "ValueError: Failed to load model from file", 0, starting=True, said=said)
+    assert reader in error and reader in summary and "ValueError" not in summary
+    assert not loader_refusal("", said)
+
+
+def test_the_drain_keeps_only_the_start_of_the_loaders_last_complete_line():
+    """A line split across reads counts once complete; an endless line costs at most its first kilobyte."""
+    from ouroboros.local_model_launch import loader_line
+
+    pending, kept = loader_line(b"", f"load_tensors: x\n{_SAID}missing ten".encode(), b"")
+    assert kept == b""
+    pending, kept = loader_line(pending, b"sor 'a'\r\nnext", kept)
+    assert (pending, kept) == (b"next", f"{_SAID}missing tensor 'a'\r".encode())
+    pending, kept = loader_line(b"", f"{_SAID}{'x' * 5000}".encode(), kept)
+    assert len(pending) == 1024 and kept == f"{_SAID}missing tensor 'a'\r".encode()
+    pending, kept = loader_line(pending, b"y" * 5000 + b"\n", kept)
+    assert pending == b"" and kept == f"{_SAID}{'x' * (1024 - len(_SAID))}".encode()
+
+
+def _refused(monkeypatch, **launch):
+    """A launch whose server ended on a file its loader could not read, recorded by its health wait."""
+    manager, launches, _probes = _launch(monkeypatch, exits=True, **launch)
+    manager._runtime_status, manager._stderr_buf = "ok", _REFUSED_LOG
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    assert manager.status_dict()["runtime_status"] == "model_refused"
+    return manager, launches
+
+
+def test_only_the_launch_that_ended_on_the_file_says_it(monkeypatch):
+    """A GPU failure starts an Auto launch once on the processor and says nothing of the file; the processor start's own
+    end decides. A server that was ready, however its log ends, was read: its end says nothing of the file."""
+    from ouroboros import server_process
+
+    manager, launches, _probes = _launch(monkeypatch, exits=True)
+    manager._runtime_status, manager._stderr_buf = "ok", _GPU_LOG
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    status = manager.status_dict()
+    assert (status["status"], status["runtime_status"]) == ("loading", "ok")
+    assert [_served(launch) for launch in launches] == ["-1", "0"]
+    manager._stderr_buf = _REFUSED_LOG
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    status = manager.status_dict()
+    assert (status["status"], status["runtime_status"]) == ("error", "model_refused") and len(launches) == 2
+    assert status["gpu"] == {"layers": 0, "note": "the GPU ran out of memory or failed to load it"}
+    assert "could not read this file (missing tensor 'blk.64.ssm_conv1d.weight')" in status["error"]
+
+    manager, launches = _refused(monkeypatch)
+    assert [_served(launch) for launch in launches] == ["-1"], "no GPU failure: no processor start"
+    manager, _launches, _probes = _launch(monkeypatch)
+    manager._runtime_status = "ok"
+    monkeypatch.setattr(manager, "health_check", _ready_health())
+    monkeypatch.setattr(server_process, "record_service_binding", lambda *args, **kwargs: None)
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    manager._proc.poll, manager._proc.returncode, manager._stderr_buf = (lambda: 1), 1, _REFUSED_LOG
+    status = manager.status_dict()
+    assert (status["status"], status["runtime_status"]) == ("error", "ok") and "could not read" not in status["error"]
+
+
+@pytest.mark.parametrize("log", [_GPU_LOG, b"", f"{_SAID}unable to allocate CPU buffer\n".encode()])
+def test_the_next_launch_ends_the_refusal_whatever_its_own_end_is(monkeypatch, log):
+    """A start that loads, is ready or ends in another error says nothing of the last one's file; nor does a Stop."""
+    manager, _launches = _refused(monkeypatch, n_gpu_layers=12)
+    assert manager.check_runtime() and manager.status_dict()["runtime_status"] == "ok", "a Start checks the runtime first"
+    manager, _launches = _refused(monkeypatch, n_gpu_layers=12)
+    manager.start_server("/models/other.gguf", port=8123, n_gpu_layers=12, n_ctx=80000)
+    assert (manager.status_dict()["status"], manager.status_dict()["runtime_status"]) == ("loading", "ok")
+    manager._stderr_buf = log
+    local_model.LocalModelManager._wait_for_healthy(manager, timeout=1)
+    status = manager.status_dict()
+    assert (status["status"], status["runtime_status"]) == ("error", "ok"), status
+    manager, _launches = _refused(monkeypatch, n_gpu_layers=12)
+    manager.stop_server()
+    assert (manager.status_dict()["status"], manager.status_dict()["runtime_status"]) == ("offline", "ok")
+
+
+def test_a_server_that_could_not_be_created_shows_its_own_error_without_the_last_refusal(monkeypatch):
+    manager, _launches = _refused(monkeypatch)
+
+    def no_process(*args, **kwargs):
+        raise OSError("fixture: no process")
+
+    monkeypatch.setattr(local_model.subprocess, "Popen", no_process)
+    with pytest.raises(RuntimeError, match="fixture: no process"):
+        manager.start_server("/models/other.gguf", port=8123, n_ctx=80000)
+    status = manager.status_dict()
+    assert (status["status"], status["runtime_status"]) == ("error", "ok") and "fixture: no process" in status["error"]
+
+
+def test_a_start_that_fails_before_its_server_shows_its_own_error_without_the_last_refusal(monkeypatch):
+    """The real Start: a missing file, a filename a repository needs, a failed download and a runtime that no longer
+    imports each end the offer, in its answer and in the status every later read gives. ``/models/gone.gguf`` is a
+    local path on every platform, as a Windows drive or UNC path is
+    (``test_a_windows_drive_or_unc_path_is_a_missing_file_never_a_repository``)."""
+    import asyncio
+    import sys
+
+    from ouroboros.gateway import models
+
+    def no_download(**kwargs):
+        raise RuntimeError("connection reset")
+
+    hub = SimpleNamespace(list_repo_files=lambda source: [_REPO_START["filename"]], hf_hub_download=no_download)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setitem(sys.modules, "tqdm.auto", SimpleNamespace(tqdm=object))
+    for body, code, error, shown, runtime in (
+            ({"source": "/models/gone.gguf"}, 500, "not found", "Local model file not found: /models/gone.gguf", "ok"),
+            ({"source": _REPO_START["source"]}, 500, "filename is required", "filename is required", "ok"),
+            (_REPO_START, 500, "connection reset", "Download failed: connection reset", "ok"),
+            (_REPO_START, 412, "runtime_missing", "The local runtime is not installed.", "missing")):
+        with monkeypatch.context() as patch:
+            manager, launches = _refused(patch)
+            patch.setattr(local_model, "get_manager", lambda: manager)
+            if code == 412:
+                patch.setattr(local_model, "_run_runtime_probe", lambda script="": _ABSENT)
+            answer = asyncio.run(models.api_local_model_start(_Body(body)))
+            assert answer.status_code == code and error in json.loads(answer.body)["error"], answer.body
+            status = _status_answer(patch, manager)
+            assert (status["status"], status["runtime_status"], len(launches)) == ("error", runtime, 1), status
+            assert status["error"].startswith(shown) and "could not read" not in status["error"], status["error"]
+
+
+@pytest.mark.parametrize("pip, imports, runtime", [(1, True, "install_error"), (0, True, "install_ok"),
+                                                   (0, False, "install_error")])
+def test_an_install_says_its_own_state_and_starts_nothing(monkeypatch, pip, imports, runtime):
+    """The update is the same upgrading install: while pip runs, after it fails and after it ends, the status says the
+    install's own state in place of the refusal, none of that start's error (the page is given this answer,
+    ``after_refusal``), and the manager starts nothing; the next launch asks the loader."""
+    manager, launches = _refused(monkeypatch)
+    during = []
+
+    def pip_process(cmd, **kwargs):
+        during.append((cmd[1:4], "--upgrade" in cmd, manager.status_dict()["runtime_status"]))
+        return _StandIn(poll=lambda: pip, returncode=pip, stdout=None, pid=None, wait=lambda timeout=None: pip)
+
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": pip_process}))
+    monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script="": _answer("", 0 if imports else 1)())
+    manager.install_runtime()
+    deadline = time.monotonic() + 10
+    while manager._runtime_status != runtime and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert during == [(["-m", "pip", "install"], True, "installing")]
+    status = _status_answer(monkeypatch, manager)
+    shown = _PARITY["after_refusal"][runtime]
+    assert {key: status.get(key) for key in shown} == shown and "error_summary" not in status and len(launches) == 1
+
+
+def test_both_install_forms_refuse_an_active_model_before_pip(monkeypatch):
+    import asyncio
+    from ouroboros.gateway import models
+
+    manager = local_model.LocalModelManager()
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    monkeypatch.setattr("ouroboros.deployment_policy.body_replacement_refusal", lambda: "")
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=lambda **kw: pytest.fail("installer started")))
+    for manager._status in ("downloading", "loading", "ready"):
+        for body in ({}, {"start_after_install": _REPO_START}):
+            answer = asyncio.run(models.api_local_model_install_runtime(_Body(body)))
+            assert answer.status_code == 409 and not manager._launch_claim.locked()
+
+
+@pytest.mark.parametrize("outcome", ["refused again", "installer failed", "import failed", "stop at import",
+                                     "stop during fetch", "stop after spawn", "install only"])
+def test_install_owns_one_optional_start_until_stopped(monkeypatch, outcome):
+    """Drive the real routes, installer and server launch with controlled completion and inert processes.
+    No client remains connected to trigger the handover."""
+    import asyncio
+    from ouroboros import deployment_policy
+    from ouroboros.gateway import models
+
+    manager, launches = _refused(monkeypatch)
+    commands = []
+    model_popen = local_model.subprocess.Popen
+    fields = {**_REPO_START, "n_gpu_layers": 7, "n_ctx": 8192, "port": 8772, "chat_format": "chatml"}
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+
+    def post(body):
+        return asyncio.run(models.api_local_model_install_runtime(_Body(body)))
+
+    def stop():
+        answer = asyncio.run(models.api_local_model_stop(_Body({})))
+        assert json.loads(answer.body) == {"status": "stopped"}
+
+    # Defer just the installer thread. Its target runs to completion after both POSTs have returned.
+    def thread(**kw):
+        if kw["name"] == "llama-install":
+            return SimpleNamespace(start=lambda: commands.append(kw["target"]))
+        return threading.Thread(**kw)
+
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+
+    def popen(cmd, **kw):
+        if cmd[1:3] != ["-m", "pip"]:
+            return model_popen(cmd, **kw)
+        rc = int(outcome == "installer failed")
+        return _StandIn(pid=None, stdout=None, returncode=rc, wait=lambda: rc)
+
+    monkeypatch.setattr(local_model.subprocess, "Popen", popen)
+
+    def probe(script=local_model.RUNTIME_PROBE):
+        if outcome == "stop at import" and manager._runtime_status == "installing":
+            stop()
+        return _answer("", int(outcome == "import failed"))()
+
+    monkeypatch.setattr(local_model, "_run_runtime_probe", probe)
+
+    # Stop from inside the first transfer. The hub is a stub and the paths are labels only.
+    import sys
+    fetched = []
+
+    def fetch(**options):
+        fetched.append(options["filename"])
+        if outcome == "stop during fetch":
+            stop()
+            assert manager.get_status() == "stopping" and manager.status_dict()["pending_start"] is None
+            assert not manager.claim_launch()
+        return "/cache/selected.gguf"
+
+    if outcome == "stop during fetch":
+        fields["filename"] = "test-00001-of-00003.gguf"
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=fetch))
+    monkeypatch.setitem(sys.modules, "tqdm.auto", SimpleNamespace(tqdm=object))
+    monkeypatch.setattr(manager, "_resolve_hf_path", lambda source, filename: filename)
+    assert manager.claim_launch()
+    assert post({"start_after_install": fields}).status_code == 409
+    manager.release_launch()
+    first = None if outcome == "install only" else fields
+    assert json.loads(post({"start_after_install": first or {"source": " "}}).body) == {"status": "installing"}
+    assert json.loads(post({"start_after_install": {**fields, "source": "another"}}).body) == {"status": "already_installing"}
+    assert _status_answer(monkeypatch, manager)["pending_start"] == first
+    assert not manager.claim_launch() and len(commands) == 1
+    commands.pop()()
+    if outcome in ("refused again", "stop after spawn"):
+        assert len(launches) == 2
+        assert launches[-1]["cmd"][3:] == ["--model", "/cache/selected.gguf", "--port", "8772", "--n_gpu_layers", "7",
+                                           "--chat_format", "chatml", "--n_ctx", "8192"]
+        if outcome == "stop after spawn":
+            ended = []
+            proc = manager._proc
+            proc.returncode = None
+            proc.poll = lambda: proc.returncode
+
+            def end(child):
+                ended.append(child)
+                child.returncode = 0
+            monkeypatch.setattr(manager, "_end", end)
+            stop()
+            assert ended == [proc]
+        else:
+            manager._stderr_buf = b"llama_model_load: error loading model: unknown model architecture: 'new'\n"
+            manager._record_process_exit(manager._proc)
+    last = _status_answer(monkeypatch, manager)
+    assert last["pending_start"] is None
+    if outcome == "stop during fetch":
+        assert fetched == [fields["filename"]]
+    if outcome.startswith("stop"):
+        assert (last["status"], last["error"]) == ("offline", None)
+    elif outcome == "refused again":
+        assert last["runtime_status"] == "model_refused_after_update" and "'new'" in last["error"]
+    else:
+        assert last["runtime_status"] == ("install_ok" if first is None else "install_error")
+    assert len(launches) == (2 if outcome in ("refused again", "stop after spawn") else 1)
+    assert manager.claim_launch()
+    manager.release_launch()
+
+
+@pytest.mark.parametrize("taken", ["before the probe", "while the probe runs"])
+def test_a_runtime_probe_never_writes_over_an_installs_end(monkeypatch, taken):
+    """A status read's deferred probe that begins while an install runs, or before one is taken, still answers its
+    bool, but the install's own end stands."""
+    manager, _launches = _refused(monkeypatch)
+    monkeypatch.setattr(manager, "_install_and_start", lambda: None)
+    if taken == "before the probe":
+        manager.install_runtime()
+
+    def probe(script=""):  # the install is taken (if not yet) and ends while this probe runs
+        if taken == "while the probe runs":
+            manager.install_runtime()
+        manager._runtime_status = "install_ok"
+        return _answer("", 1)()
+
+    monkeypatch.setattr(local_model, "_run_runtime_probe", probe)
+    assert manager.check_runtime() is False and manager.status_dict()["runtime_status"] == "install_ok"
+
+
+# --- The runtime check, the install request and its stop ---
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_a_runtime_that_fails_to_import_says_so_with_its_own_error(monkeypatch, tmp_path, managed):
+    """The real import check against a stand-in ``llama_cpp`` that raises while it loads: the status read, Start's 412
+    and autostart say it could not be loaded, in the words the page shows (``unloadable``), and keep its error for
+    Details; the 412 keeps its code and hint. So does one whose server needs a module that is missing. Only
+    ``llama_cpp`` itself missing is not installed."""
+    import asyncio
+
+    from ouroboros import local_model_autostart
+    from ouroboros.gateway import models
+
+    offer = "managed" if managed else "offered"
+    root = tmp_path / "runtime"
+    (root / "llama_cpp").mkdir(parents=True)
+    (root / "llama_cpp" / "__init__.py").write_text("raise ImportError('broken runtime')\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    manager = local_model.LocalModelManager()
+    status = _status_answer(monkeypatch, manager, managed=managed)
+    assert (status["status"], status["runtime_status"]) == ("offline", "missing")
+    assert status["runtime_load_error"].endswith("ImportError: broken runtime")
+    answer = asyncio.run(models.api_local_model_start(_Body({"source": "/models/fixture.gguf"})))
+    body = json.loads(answer.body)
+    assert answer.status_code == 412 and body["error"] == "runtime_missing"
+    assert body["message"] == _PARITY["unloadable"][offer]
+    assert body["runtime_load_error"].endswith("ImportError: broken runtime")
+    assert body["hint"] == ("" if managed else local_model._get_runtime_hint())  # as rendered for this platform
+    assert (manager.status_dict()["status"], manager._error) == ("error", _PARITY["unloadable"][offer])
+    manager._error = None
+    local_model_autostart.auto_start_local_model({"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"})
+    assert manager._error.startswith(_PARITY["unloadable"][offer])
+    # A ``llama_cpp`` whose server needs a module that is not there: it could not be loaded, never "not installed".
+    found = tmp_path / "runtime-without-a-dependency"
+    (found / "llama_cpp" / "server").mkdir(parents=True)
+    files = {"__init__.py": "", "server/__init__.py": "", "server/app.py": "import absent_server_dependency\n"}
+    for name, text in files.items():
+        (found / "llama_cpp" / name).write_text(text, encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(found))
+    answer = asyncio.run(models.api_local_model_start(_Body({"source": "/models/fixture.gguf"})))
+    body = json.loads(answer.body)
+    assert answer.status_code == 412 and body["message"] == _PARITY["unloadable"][offer]
+    assert body["runtime_load_error"].endswith("ModuleNotFoundError: No module named 'absent_server_dependency'")
+    assert body["hint"] == ("" if managed else local_model._get_runtime_hint()) and "runtime_check_error" not in body
+    assert _status_answer(monkeypatch, manager, managed=managed)["runtime_load_error"] == body["runtime_load_error"]
+    monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script="": _ABSENT)
+    answer = asyncio.run(models.api_local_model_start(_Body({"source": "/models/fixture.gguf"})))
+    body = json.loads(answer.body)
+    assert answer.status_code == 412 and body["message"] == _PARITY["missing"][offer] and "runtime_load_error" not in body
+    assert _status_answer(monkeypatch, manager, managed=managed)["runtime_load_error"] == ""
+
+
+def test_an_import_check_that_did_not_run_or_finish_never_says_the_runtime_is_absent(monkeypatch):
+    """The check's own failure (here its timeout) is no answer about the runtime: the status and Start's 412 say it
+    could not be checked (``unchecked``) and keep why for Details; the 412 keeps its code but gives no pip line, since
+    Start checks it again rather than upgrading on a guess. A check that failed without a word did run,
+    and Python names a module it cannot find: its exit code is a load failure's Details."""
+    import asyncio
+
+    from ouroboros import local_model_launch
+    from ouroboros.gateway import models
+
+    def timed_out(script=""):
+        raise subprocess.TimeoutExpired(["python", "-c", script], 15)
+
+    manager = local_model.LocalModelManager()
+    monkeypatch.setattr(local_model, "_run_runtime_probe", timed_out)
+    status = _status_answer(monkeypatch, manager)
+    assert (status["runtime_status"], status["runtime_load_error"]) == ("missing", "")
+    assert status["runtime_check_error"].startswith("TimeoutExpired: ")
+    answer = asyncio.run(models.api_local_model_start(_Body({"source": "/models/fixture.gguf"})))
+    body = json.loads(answer.body)
+    assert answer.status_code == 412 and body["error"] == "runtime_missing" and body["hint"] == ""
+    assert body["message"] == manager._error == _PARITY["unchecked"]["offered"] and "runtime_load_error" not in body
+    assert body["runtime_check_error"] == status["runtime_check_error"]
+    silent = subprocess.CompletedProcess(["python"], -11, "", "")
+    assert local_model_launch.runtime_load_error(silent) == "The import check exited with code -11 and printed nothing."
+
+
+def test_an_install_request_it_cannot_read_or_could_never_start_is_refused_before_pip(monkeypatch, tmp_path):
+    """The decoder's RecursionError, raised here by the request itself, answers 400 as any unreadable body does, never
+    500; zero bytes install only. A repository named without its file could never start, so it is refused before the
+    installer runs; a local file needs no filename, whether or not it is there yet."""
+    import asyncio
+
+    from ouroboros import deployment_policy
+    from ouroboros.gateway import models
+
+    installs = []
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(
+        install_runtime=lambda launch: installs.append(launch) or True))
+
+    class _Unreadable:
+        def __init__(self, error, raw):
+            self.error, self.raw = error, raw
+
+        async def json(self):
+            raise self.error
+
+        async def body(self):
+            return self.raw
+
+    def post(request):
+        answer = asyncio.run(models.api_local_model_install_runtime(request))
+        return answer.status_code, json.loads(answer.body)
+
+    code, body = post(_Unreadable(RecursionError("maximum recursion depth exceeded while decoding"), b"{}"))
+    assert (code, installs) == (400, []) and body["error"].startswith("Invalid local model settings")
+    assert post(_Unreadable(ValueError("Expecting value"), b"")) == (200, {"status": "installing"}) and installs == [None]
+    for launch in ({"source": "org/model-GGUF"}, {"source": "org/model-GGUF", "filename": " "}):
+        code, body = post(_Body({"start_after_install": launch}))
+        assert code == 400 and "filename is required" in body["error"] and installs == [None]
+    local = tmp_path / "model.stub"  # a file that is there; never read
+    local.write_bytes(b"")
+    for source in (str(local), "/models/absent.gguf"):
+        assert post(_Body({"start_after_install": {"source": source}})) == (200, {"status": "installing"})
+    assert [launch and launch["source"] for launch in installs] == [None, str(local), "/models/absent.gguf"]
+
+
+def test_a_stopped_install_holds_the_launch_until_its_worker_ends_and_then_admits_the_next(monkeypatch):
+    """On the real routes and manager with an inert installer. Stop during pip answers stopped at once, but the worker
+    still ends its installer and holds the launch: the status says stopping, a read checks no runtime meanwhile, and
+    Start and install answer 409 with that reason. Once the worker has ended, the next read checks the runtime as
+    usual and an install is admitted."""
+    import asyncio
+
+    from ouroboros import deployment_policy
+    from ouroboros.gateway import models
+
+    manager, workers, probes, may_end = local_model.LocalModelManager(), [], [], threading.Event()
+
+    def thread(**kw):
+        workers.append(threading.Thread(**kw))
+        return workers[-1]
+
+    def pip(cmd, **kw):  # no process starts: the stand-in has no pid, and nothing signals one
+        child = _StandIn(pid=None, stdout=None, returncode=None)
+
+        def wait(timeout=None):
+            if timeout is None:  # the worker's own wait: the installer exits when the test lets it
+                assert may_end.wait(5)
+            child.returncode = -15
+            return -15
+
+        child.wait, child.poll = wait, (lambda: child.returncode)
+        return child
+
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
+    monkeypatch.setattr(local_model, "IS_WINDOWS", False)  # this stand-in models the POSIX stop, with no Job
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": pip}))
+    for name in ("terminate_process_tree", "kill_process_tree"):
+        monkeypatch.setattr(local_model, name, lambda child: None)
+    monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script="": probes.append(script) or _answer("", 0)())
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    monkeypatch.setattr(models, "load_settings", lambda: {})
+
+    def call(route, body=None):
+        answer = asyncio.run(route(_Body(body)))
+        return answer.status_code, json.loads(answer.body)
+
+    try:
+        assert call(models.api_local_model_install_runtime, {}) == (200, {"status": "installing"})
+        deadline = time.monotonic() + 5
+        while manager._install_proc is None and time.monotonic() < deadline:  # pip has started: Stop signals it
+            time.sleep(0.01)
+        assert manager._install_proc is not None
+        assert call(models.api_local_model_stop) == (200, {"status": "stopped"})
+        status = call(models.api_local_model_status)[1]
+        assert (status["status"], status["runtime_status"], status["pending_start"]) == ("stopping", "unknown", None)
+        assert probes == [], "no runtime check while the stopped install's worker still runs"
+        for route, body in ((models.api_local_model_install_runtime, {}),
+                            (models.api_local_model_start, {"source": "/models/fixture.gguf"})):
+            code, refused = call(route, body)
+            assert code == 409 and "stopping" in refused["error"], refused
+        may_end.set()
+        workers[0].join(5)
+        assert not workers[0].is_alive() and not manager._launch_claim.locked()
+        status = call(models.api_local_model_status)[1]
+        assert (status["status"], status["runtime_status"], len(probes)) == ("offline", "ok", 1), status
+        assert call(models.api_local_model_install_runtime, {}) == (200, {"status": "installing"})
+        workers[1].join(5)
+        assert manager.status_dict()["runtime_status"] == "install_error" and not manager._launch_claim.locked()
+    finally:  # a failed check leaves no worker waiting on its installer
+        may_end.set()
+        for worker in workers:
+            worker.join(5)
+
+
+# --- Windows paths, the install's own import check and the installer's stop ---
+
+@pytest.mark.parametrize("source", ["C:\\models\\gone.gguf", "C:/models/gone.gguf", "\\\\server\\share\\gone.gguf"])
+def test_a_windows_drive_or_unc_path_is_a_missing_file_never_a_repository(monkeypatch, source):
+    """A native Windows absolute path, a drive or a UNC share, names a local file on every platform:
+    admission takes it without a filename, it is its own identity, the setup form saves it so, and the real Start says
+    the file is not found. Whether it is there is answered here, so no disk or share is asked. A repository id and a
+    relative path still need their file, as before."""
+    import asyncio
+
+    from ouroboros.gateway import models
+    from ouroboros.settings_setup_contract import validate_setup_payload
+
+    real = os.path.isfile
+    monkeypatch.setattr(os.path, "isfile", lambda path: False if path == source else real(path))
+    assert local_model.missing_repo_filename(source) == "" and local_model.local_artifact_key(source) == source
+    form = {"OPENROUTER_API_KEY": "sk-or-v1-abcdefghijklmnop", "OUROBOROS_MODEL": "openai/gpt-5.6-luna"}  # fictitious
+    for path in (source, "/models/gone.gguf", "~/models/gone.gguf"):  # saved without a filename, there or not
+        saved, refused = validate_setup_payload({**form, "LOCAL_MODEL_SOURCE": path}, {})
+        assert (refused, saved["LOCAL_MODEL_SOURCE"]) == (None, path)
+    for repository in ("org/model-GGUF", "models/relative.gguf"):
+        assert local_model.missing_repo_filename(repository).startswith("filename is required")
+        assert validate_setup_payload({**form, "LOCAL_MODEL_SOURCE": repository}, {})[1] == (
+            "Local HuggingFace sources need a GGUF filename.")
+    manager, launches = _refused(monkeypatch)
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    answer = asyncio.run(models.api_local_model_start(_Body({"source": source})))
+    assert answer.status_code == 500 and json.loads(answer.body)["error"] == f"Local model file not found: {source}"
+    assert len(launches) == 1, "nothing started after the refused launch"
+
+
+_NOT_A_PORT = ("abc", "8_888", "\uff18\uff18\uff18\uff18", "0x22b8", "8 888", "8888.0", "65535.000000000001", "1e400", 8888.0)
+
+
+@pytest.mark.parametrize("port", [65536, 0, -1, "70000", *_NOT_A_PORT])
+def test_a_port_nothing_can_bind_is_refused_before_any_install_or_start(monkeypatch, port):
+    """Start and an install's start refuse malformed or out-of-range ports before the runtime check, pip or a launch.
+    Text is a port only as plain ASCII digits: the Port row refuses ``8_888`` and other scripts' digits, which Python's
+    int() alone would read as 8888, and sends what it accepts (``8888.0``, ``8.888e3``) as a JSON number
+    (``launchPort``), so no text it leaves for this 400 starts a model on another reading."""
+    import asyncio
+
+    from ouroboros import deployment_policy
+    from ouroboros.gateway import models
+
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
+    monkeypatch.setattr(local_model, "get_manager", lambda: pytest.fail("the manager was reached"))
+    launch = {"source": "/models/fixture.gguf", "port": port}
+    for route, body in ((models.api_local_model_start, launch),
+                        (models.api_local_model_install_runtime, {"start_after_install": launch})):
+        answer = asyncio.run(route(_Body(body)))
+        reason = "be a whole number" if port in _NOT_A_PORT else "be between 1 and 65535"
+        assert (answer.status_code, json.loads(answer.body)["error"]) == (400, f"Invalid local model settings: port must {reason}")
+    for given, taken in ((None, 8766), ("", 8766), (1, 1), ("8801", 8801), (" +8801 ", 8801), (65535, 65535)):
+        assert models._local_start_fields({"source": "/models/fixture.gguf", "port": given})["port"] == taken
+
+
+@pytest.mark.parametrize("check, said", [
+    ("did not finish", "Install succeeded, but its import check did not finish: TimeoutExpired: Command "
+                       "'['python', '-c', 'import llama_cpp, llama_cpp.server.app']' timed out after 15 seconds"),
+    ("import raised", "Install succeeded, but the runtime still fails to import: "
+                      "ImportError: dlopen(libllama.dylib, 0x0006): symbol not found"),
+])
+def test_an_install_whose_import_check_failed_says_how_and_starts_nothing(monkeypatch, check, said):
+    """pip succeeded, but the install's own import check did not pass. A check that did not finish and an
+    import that raised end the install's log differently, the latter with the exception's last line; both are an
+    install error, and the model the install was to start is not started."""
+    manager, launches = _refused(monkeypatch)
+    pip = _StandIn(poll=lambda: 0, returncode=0, stdout=None, pid=None, wait=lambda timeout=None: 0)
+
+    def probe(script=""):
+        if check == "did not finish":
+            raise subprocess.TimeoutExpired(["python", "-c", local_model.RUNTIME_PROBE], 15)
+        return subprocess.CompletedProcess(["python"], 1, "", "Traceback (most recent call last):\n  File \"<string>\""
+                                           ", line 1, in <module>\nImportError: dlopen(libllama.dylib, 0x0006): "
+                                           "symbol not found\n")
+
+    pip_subprocess = SimpleNamespace(**{**vars(subprocess), "Popen": lambda cmd, **kw: pip})  # Popen gives pip
+    monkeypatch.setattr(local_model, "subprocess", pip_subprocess)
+    inline = SimpleNamespace(Thread=lambda **kw: SimpleNamespace(start=kw["target"]))  # the worker runs in the call
+    monkeypatch.setattr(local_model, "threading", inline)
+    monkeypatch.setattr(local_model, "_run_runtime_probe", probe)
+    launch = {"source": "/models/fixture.gguf", "filename": "", "port": 8123, "n_gpu_layers": -1, "n_ctx": 0,
+              "chat_format": ""}
+    assert manager.install_runtime(launch) is True  # its worker runs here, to its end
+    status = manager.status_dict()
+    assert (status["runtime_status"], status["pending_start"], len(launches)) == ("install_error", None, 1)
+    assert status["runtime_install_log"].endswith(said), status["runtime_install_log"]
+    assert not manager._launch_claim.locked()
+
+
+def test_a_stop_during_the_installers_creation_ends_it_as_stop_ends_one_and_a_second_stop_completes(monkeypatch):
+    """A Stop that ran while the installer was being created never saw it. The worker ends it as a Stop
+    ends an installer it sees, a signal and after the grace a kill, and keeps it the install's: here it outlives that
+    kill, so the status says stopping and Stop is offered again. The second Stop signals and kills it again, it ends,
+    and the worker frees the launch."""
+    manager, workers, signals, ended = local_model.LocalModelManager(), [], [], threading.Event()
+    child = _StandIn(pid=None, stdout=None, returncode=None)
+
+    def end(code):
+        child.returncode = code
+        ended.set()
+
+    def wait(timeout=None):  # a bounded wait times out at once while it runs; the worker's own wait waits for its end
+        if child.returncode is None and timeout is not None:
+            raise subprocess.TimeoutExpired(["pip"], timeout)
+        assert ended.wait(10), "the installer was never ended"
+        return child.returncode
+
+    def kill(proc):
+        signals.append("kill")
+        if signals.count("kill") == 2:  # it outlived the worker's kill; the second Stop's ends it
+            end(-9)
+
+    def thread(**kw):
+        workers.append(threading.Thread(**kw))
+        return workers[-1]
+
+    def pip(cmd, **kw):  # a Stop runs while the installer is being created: it cannot see this child yet
+        assert manager.stop_server() is None
+        return child
+
+    child.wait, child.poll = wait, (lambda: child.returncode)
+    monkeypatch.setattr(local_model, "IS_WINDOWS", False)  # this stand-in models the POSIX process tree
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": pip}))
+    monkeypatch.setattr(local_model, "terminate_process_tree", lambda proc: signals.append("term"))
+    monkeypatch.setattr(local_model, "kill_process_tree", kill)
+    try:
+        assert manager.install_runtime() is True
+        deadline = time.monotonic() + 5
+        while signals != ["term", "kill"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stopping = (signals, manager.get_status(), manager.status_dict()["stoppable"])
+        assert stopping == (["term", "kill"], "stopping", True)
+        assert not manager.claim_launch()
+        assert manager.stop_server() is None  # Stop again
+        workers[0].join(5)
+        assert not workers[0].is_alive() and signals == ["term", "kill", "term", "kill"]
+        assert (manager.get_status(), manager.status_dict()["stoppable"], child in manager._stopping) == (
+            "offline", False, False)
+        assert manager.claim_launch()
+        manager.release_launch()
+    finally:  # a failed check leaves no worker waiting on its installer
+        end(-9)
+        for worker in workers:
+            worker.join(5)
+
+
+@pytest.mark.parametrize("taken", ["before the check runs", "while the check runs"])
+def test_a_status_check_queued_before_an_install_neither_probes_nor_publishes_while_its_worker_holds_it(monkeypatch,
+                                                                                                         taken):
+    """A status read found the runtime unknown and queued its check. An install was taken and stopped
+    before that check ran (or while it ran), so the runtime is unknown again while the stopped install's worker still
+    holds the launch and its pip may still be replacing the runtime. The queued check neither probes then nor
+    publishes what it saw; once the worker has ended, the first idle read checks the runtime itself."""
+    manager, workers, probes, may_end = local_model.LocalModelManager(), [], [], threading.Event()
+
+    def thread(**kw):
+        workers.append(threading.Thread(**kw))
+        return workers[-1]
+
+    def pip(cmd, **kw):  # no process starts: the stand-in has no pid, and nothing signals one
+        child = _StandIn(pid=None, stdout=None, returncode=None)
+
+        def wait(timeout=None):
+            if timeout is None:  # the worker's own wait: the installer exits when the test lets it
+                assert may_end.wait(5)
+            child.returncode = -15
+            return -15
+
+        child.wait, child.poll = wait, (lambda: child.returncode)
+        return child
+
+    def take_and_stop():
+        assert manager.install_runtime() is True
+        deadline = time.monotonic() + 5
+        while manager._install_proc is None and time.monotonic() < deadline:  # pip has started: Stop signals it
+            time.sleep(0.01)
+        assert manager.stop_server() is None
+        assert (manager.get_status(), manager._runtime_status) == ("stopping", "unknown")
+
+    def probe(script=""):
+        probes.append(script)
+        if taken == "while the check runs" and len(probes) == 1:
+            take_and_stop()
+            return _answer("", 1)()  # what it saw before the install was taken is no answer after it
+        return _answer("", 0)()
+
+    monkeypatch.setattr(local_model, "IS_WINDOWS", False)  # this stand-in models the POSIX process tree
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": pip}))
+    for name in ("terminate_process_tree", "kill_process_tree"):
+        monkeypatch.setattr(local_model, name, lambda child: None)
+    monkeypatch.setattr(local_model, "_run_runtime_probe", probe)
+    try:
+        if taken == "before the check runs":
+            take_and_stop()
+        manager.check_runtime(only_if_unknown=True)  # the read's queued check runs now
+        assert (len(probes), manager._runtime_status) == (0 if taken == "before the check runs" else 1, "unknown")
+        may_end.set()
+        workers[0].join(5)
+        assert not workers[0].is_alive() and not manager._launch_claim.locked()
+        status = _status_answer(monkeypatch, manager)  # the first idle read
+        assert (status["status"], status["runtime_status"], len(probes)) == (
+            "offline", "ok", 1 if taken == "before the check runs" else 2)
+    finally:  # a failed check leaves no worker waiting on its installer
+        may_end.set()
+        for worker in workers:
+            worker.join(5)
+
+
+def test_an_installer_that_outlives_two_stops_stays_stoppable_until_its_exit_is_seen(monkeypatch):
+    """A Stop that sees the installer: one that outlives the signal and the kill stays the install's until
+    its exit is seen. Stop answers 500 with that, never stopped; the status says stopping and Stop is offered, so the
+    second Stop signals it again, and it outlives that one too. Once it has exited, a Stop signals it no more and
+    answers stopped while the worker still ends, as a Stop during pip does; the worker then frees the launch."""
+    import asyncio
+
+    from ouroboros.gateway import models
+
+    manager, workers, signals = local_model.LocalModelManager(), [], []
+    waiting, reaped = threading.Event(), threading.Event()
+    child = _StandIn(pid=None, stdout=None, returncode=None)
+
+    def wait(timeout=None):  # a Stop's bounded wait times out while it runs; the worker's waits for its reaping
+        if timeout is not None:
+            if child.returncode is None:
+                raise subprocess.TimeoutExpired(["pip"], timeout)
+            return child.returncode
+        waiting.set()
+        assert reaped.wait(10), "the installer was never reaped"
+        return child.returncode
+
+    def thread(**kw):
+        workers.append(threading.Thread(**kw))
+        return workers[-1]
+
+    def stop():
+        answer = asyncio.run(models.api_local_model_stop(SimpleNamespace()))
+        return answer.status_code, json.loads(answer.body)
+
+    child.wait, child.poll = wait, (lambda: child.returncode)
+    monkeypatch.setattr(local_model, "IS_WINDOWS", False)  # this stand-in models the POSIX process tree
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": lambda cmd, **kw: child}))
+    monkeypatch.setattr(local_model, "terminate_process_tree", lambda proc: signals.append("term"))
+    monkeypatch.setattr(local_model, "kill_process_tree", lambda proc: signals.append("kill"))
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    try:
+        assert manager.install_runtime() is True
+        assert waiting.wait(5), "pip never ran"
+        for stops in (1, 2):
+            assert stop() == (500, {"error": "The local runtime installer did not stop when it was killed"})
+            assert signals == ["term", "kill"] * stops and child in manager._stopping
+            assert (manager.get_status(), manager.status_dict()["stoppable"], manager._install_proc) == (
+                "stopping", True, child)
+        child.returncode = -9  # it has exited; its worker has not yet reaped it
+        assert stop() == (200, {"status": "stopped"}) and signals == ["term", "kill"] * 2
+        assert (manager.get_status(), manager.status_dict()["stoppable"]) == ("stopping", False)
+        reaped.set()
+        workers[0].join(5)
+        assert not workers[0].is_alive() and child not in manager._stopping
+        assert (manager.get_status(), manager.status_dict()["stoppable"]) == ("offline", False)
+        assert manager.claim_launch()
+        manager.release_launch()
+    finally:  # a failed check leaves no worker waiting on its installer
+        child.returncode = -9
+        reaped.set()
+        for worker in workers:
+            worker.join(5)
+
+
+def test_a_windows_installer_whose_compiler_outlives_pip_stays_stoppable_until_its_job_is_empty(monkeypatch):
+    """On Windows a Stop's signal ends pip alone, and a compiler it started keeps running.
+    pip is born into a Job of its own, and its exit is not the installer's end while that Job still runs something:
+    two Stops whose kill the compiler outlives answer 500, the status says stopping, Stop stays offered, and each runs
+    the signal, the 5 s grace and the kill again. The worker that has reaped pip still holds the installer; the Stop
+    that empties the Job answers stopped, and the worker frees the launch."""
+    import asyncio
+
+    from ouroboros.gateway import models
+    from ouroboros.tools import shell_process
+
+    manager, workers, signals, born = local_model.LocalModelManager(), [], [], []
+    running, reaped, clock = {"pip", "compiler"}, threading.Event(), [0.0]
+    child = _StandIn(pid=None, stdout=None, returncode=None, _ouroboros_job="job")
+
+    def wait(timeout=None):  # a Stop's bounded wait sees pip's own exit; the worker's waits until the test reaps it
+        if timeout is None:
+            assert reaped.wait(10), "the installer was never reaped"
+        elif child.returncode is None:
+            raise subprocess.TimeoutExpired(["pip"], timeout)
+        return child.returncode
+
+    def term(proc):  # Windows: the signal is TerminateProcess, which ends pip and nothing it started
+        signals.append(("term", clock[0]))
+        running.discard("pip")
+        child.returncode = 1
+
+    def kill(proc):  # the Job's termination, which the compiler outlives twice
+        signals.append(("kill", clock[0]))
+        if [name for name, _at in signals].count("kill") == 3:
+            running.clear()
+
+    def sleep(seconds):  # a grace passes at once on this clock; a waiting loop still yields
+        clock[0] += seconds
+        time.sleep(0.001)
+
+    def thread(**kw):
+        workers.append(threading.Thread(**kw))
+        return workers[-1]
+
+    def stop():
+        answer = asyncio.run(models.api_local_model_stop(SimpleNamespace()))
+        return answer.status_code, json.loads(answer.body)
+
+    def stop_signals():  # the signals of the last Stop, and how long each waited after its signal
+        last = signals[-2:]
+        return [name for name, _at in last], round(last[1][1] - last[0][1], 6)
+
+    def outside(cmd, **kw):  # no real process ever starts here, and none outside the installer's Job
+        raise AssertionError("the installer started outside its Job")
+
+    child.wait, child.poll = wait, (lambda: child.returncode)
+    monkeypatch.setattr(local_model, "IS_WINDOWS", True)
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": outside}))
+    monkeypatch.setattr(shell_process, "contained_popen",
+                        lambda popen, cmd, **kw: born.append((popen, cmd[1:4])) or child)
+    monkeypatch.setattr(local_model, "job_has_running_member", lambda job: job == "job" and bool(running))
+    monkeypatch.setattr(local_model, "time",
+                        SimpleNamespace(**{**vars(time), "monotonic": lambda: clock[0], "sleep": sleep}))
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "terminate_process_tree", term)
+    monkeypatch.setattr(local_model, "kill_process_tree", kill)
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    try:
+        assert manager.install_runtime() is True
+        deadline = time.monotonic() + 5
+        while manager._install_proc is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert born == [(outside, ["-m", "pip", "install"])]  # pip, born into its Job
+        for stops in (1, 2):
+            started = clock[0]
+            assert stop() == (500, {"error": "The local runtime installer did not stop when it was killed"})
+            assert stop_signals()[0] == ["term", "kill"] and stop_signals()[1] >= 5  # the grace before the kill
+            assert len(signals) == 2 * stops and 10 <= round(clock[0] - started, 6) < 11  # one after it: bounded
+            assert (manager.get_status(), manager.status_dict()["stoppable"], manager._install_proc) == (
+                "stopping", True, child)
+            assert child in manager._stopping and running == {"compiler"}
+        reaped.set()  # the worker reaps pip; the compiler still runs in its Job
+        time.sleep(0.1)
+        assert workers[0].is_alive() and manager._install_proc is child
+        assert (manager.get_status(), manager.status_dict()["stoppable"]) == ("stopping", True)
+        assert stop() == (200, {"status": "stopped"}) and stop_signals()[0] == ["term", "kill"] and not running
+        workers[0].join(5)
+        assert not workers[0].is_alive() and child not in manager._stopping
+        assert (manager.get_status(), manager.status_dict()["stoppable"], manager._install_proc) == (
+            "offline", False, None)
+        assert manager.claim_launch()
+        manager.release_launch()
+    finally:  # a failed check leaves no worker waiting on its installer
+        running.clear()
+        child.returncode = 1
+        reaped.set()
+        for worker in workers:
+            worker.join(5)
+
+
+@pytest.mark.parametrize("job", [None, "unreadable"], ids=["no-job", "unreadable-job"])
+def test_a_windows_installer_without_a_readable_job_cannot_confirm_stop_but_releases_the_claim(monkeypatch, job):
+    """The gateway must not turn the pip leader's exit into proof of descendant exit. Neither mode says the
+    installer did not stop: nothing was seen running, nothing could tell. Each frees the launch at pip's exit. Without a
+    Job a later Stop has nothing left to signal; a Job whose members cannot be read stays the manager's (Stop is
+    offered, Panic reaches it) and each Stop ends that Job again, until a read finds it empty and the Stop says so."""
+    import asyncio
+
+    from ouroboros.gateway import models
+    from ouroboros.tools import shell_process
+
+    manager, workers = local_model.LocalModelManager(), []
+    waiting, may_reap = threading.Event(), threading.Event()
+    signals, waits, sleeps = [], [], []
+    clock = [0.0]
+    child = _StandIn(pid=None, stdout=None, returncode=None)
+    if job is not None:
+        child._ouroboros_job = job
+
+    def wait(timeout=None):
+        if timeout is None:
+            waiting.set()
+            assert may_reap.wait(5), "the test never let the worker reap pip"
+        else:
+            waits.append(timeout)
+            if child.returncode is None:
+                clock[0] += timeout
+                raise subprocess.TimeoutExpired("fake installer", timeout)
+        return child.returncode
+
+    def kill(proc):
+        assert proc is child
+        signals.append("kill")
+        child.returncode = -9
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+        assert seconds == 0.05, "only Stop's bounded wait may poll an unreadable Job"
+
+    def thread(**kw):
+        workers.append(threading.Thread(**kw))
+        return workers[-1]
+
+    def no_spawn(*args, **kwargs):
+        pytest.fail("no real installer or probe may run")
+
+    def stop():
+        answer = asyncio.run(models.api_local_model_stop(SimpleNamespace()))
+        return answer.status_code, json.loads(answer.body)
+
+    child.wait, child.poll = wait, lambda: child.returncode
+    monkeypatch.setattr(local_model, "IS_WINDOWS", True)
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": no_spawn, "run": no_spawn}))
+    monkeypatch.setattr(shell_process, "contained_popen", lambda popen, *args, **kw: child)
+    monkeypatch.setattr(local_model, "_run_runtime_probe", no_spawn)
+    members = [None]  # what a read of the Job's members answers: unreadable until the test lets one see it empty
+    monkeypatch.setattr(local_model, "job_has_running_member", lambda handle: members[0])
+    monkeypatch.setattr(local_model, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "terminate_process_tree", lambda proc: signals.append("term"))
+    monkeypatch.setattr(local_model, "kill_process_tree", kill)
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    unconfirmed = (500, {"error": "Could not confirm that all local runtime installer processes stopped"})
+    try:
+        assert manager.install_runtime() is True and waiting.wait(5)
+        assert stop() == unconfirmed
+        assert (signals, waits, child.poll()) == (["term", "kill"], [5, 5], -9)
+        assert manager.get_status() == "stopping" and not manager.claim_launch()
+        assert stop() == unconfirmed  # not a new acknowledgement while the worker still owns this install
+        # Without a Job the exited leader is never signalled again; its own Job is ended again whatever reads say.
+        assert signals == (["term", "kill"] if job is None else ["term", "kill"] * 2)
+        may_reap.set()
+        workers[0].join(5)
+        assert not workers[0].is_alive() and 0.2 not in sleeps  # the worker never waited on an unreadable Job
+        assert manager._install_proc is None and manager.claim_launch()  # the launch is free in both modes
+        manager.release_launch()
+        if job is not None:  # kept, not let go: Stop stays offered and ends that Job again; Panic's set holds it
+            assert child in manager._stopping
+            assert (manager.get_status(), manager.status_dict()["stoppable"]) == ("offline", True)
+            assert stop() == unconfirmed and signals == ["term", "kill"] * 3
+            members[0] = False  # a read now sees the Job empty: the next Stop says stopped and lets it go
+        assert stop() == (200, {"status": "stopped"})
+        assert child not in manager._stopping
+        assert (manager.get_status(), manager.status_dict()["stoppable"]) == ("offline", False)
+        assert signals == (["term", "kill"] if job is None else ["term", "kill"] * 3)  # nothing left to signal
+    finally:
+        may_reap.set()
+        for worker in workers:
+            worker.join(5)
+
+
+@pytest.mark.parametrize("first", ["stop", "worker"], ids=["stop-reads-first", "worker-retires-first"])
+def test_a_stop_without_a_job_never_confirms_an_install_its_worker_took_as_stopped(monkeypatch, first):
+    """Windows, no Job: pip has exited by itself, so nothing can show what it started has ended. Two steps meet under
+    the manager's lock: the worker retiring pip and the Stop cancelling the install with its read of the installer.
+    Whichever takes the lock first, an install the worker took as stopped was read by that Stop, which cannot confirm
+    its exit; a Stop after the worker retired pip finds an install that ended unstopped, and its 200 stops nothing new.
+    No order lets a cancellation reach the worker before the Stop reads what it cancels. A later Stop signals nothing."""
+    from ouroboros.tools import shell_process
+
+    manager, workers, signals, answers = local_model.LocalModelManager(), [], [], []
+    waiting, reap = threading.Event(), threading.Event()
+    child = _StandIn(pid=None, stdout=None, returncode=0)
+
+    def wait(timeout=None):  # pip has exited 0 by itself; the worker reaps it when the test lets it
+        if timeout is None:
+            waiting.set()
+            assert reap.wait(5), "the test never let the worker reap pip"
+        return 0
+
+    def thread(**kw):
+        workers.append(threading.Thread(**kw))
+        return workers[-1]
+
+    def outside(cmd, **kw):
+        raise AssertionError("no real installer may run")
+
+    class Ordered:  # the manager's lock: its first taker in the chosen order lets the other step run whole first
+        def __init__(self, lock):
+            self.lock, self.armed = lock, False
+
+        def __enter__(self):
+            if self.armed and (threading.current_thread() in workers) == (first == "stop"):
+                self.armed = False
+                if first == "stop":  # the worker is about to retire pip: the Stop runs whole before it
+                    answers.append(manager.stop_server())
+                else:  # the Stop is about to cancel: the worker reaps pip and ends whole before it
+                    reap.set()
+                    workers[0].join(5)
+            return self.lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self.lock.__exit__(*exc)
+
+    child.wait, child.poll = wait, (lambda: 0)
+    monkeypatch.setattr(local_model, "IS_WINDOWS", True)
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": outside}))
+    monkeypatch.setattr(shell_process, "contained_popen", lambda popen, cmd, **kw: child)  # born without a Job
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script=local_model.RUNTIME_PROBE: _answer("", 0)())
+    monkeypatch.setattr(local_model, "terminate_process_tree", lambda proc: signals.append(("term", proc.pid)))
+    monkeypatch.setattr(local_model, "kill_process_tree", lambda proc: signals.append(("kill", proc.pid)))
+    try:
+        assert manager.install_runtime() is True and waiting.wait(5)
+        manager._lock = Ordered(manager._lock)
+        manager._lock.armed = True
+        if first == "stop":
+            reap.set()
+        else:
+            answers.append(manager.stop_server())
+        workers[0].join(5)
+        assert not workers[0].is_alive() and not manager._lock.armed
+        took_as_stopped = manager._runtime_status != "install_ok"  # an unstopped install publishes its own end
+        assert answers[0] is not None or not took_as_stopped, "a Stop confirmed an install its worker took as stopped"
+        assert (answers, manager._runtime_status) == (
+            ([local_model._INSTALL_UNCONFIRMED], "unknown") if first == "stop" else ([None], "install_ok"))
+        assert signals == []  # pip had exited: no signal reached its PID
+        assert manager.stop_server() is None and signals == []  # a later Stop has nothing to signal
+        assert manager._install_proc is None and child not in manager._stopping
+        assert manager.claim_launch()
+        manager.release_launch()
+    finally:
+        reap.set()
+        for worker in workers:
+            worker.join(5)
+
+
+def test_a_windows_install_nothing_stopped_ends_at_pips_own_exit_whatever_idle_helper_its_job_holds(monkeypatch):
+    """Without a Stop, pip's own exit ends the install, as it did before its Job: a source build leaves idle helpers in
+    that Job (an MSBuild node kept for reuse, a PDB server) that outlive a successful pip by minutes. The worker never
+    waits for them: its own import check runs, the runtime is installed and the launch is free while the Job still
+    lists that member, which nothing signals."""
+    from ouroboros.tools import shell_process
+
+    manager, workers, probes, waited = local_model.LocalModelManager(), [], [], []
+    lingering = {"MSBuild.exe"}
+    child = _StandIn(pid=None, stdout=None, returncode=0, _ouroboros_job="job")
+    child.wait, child.poll = (lambda timeout=None: 0), (lambda: 0)
+
+    def sleep(seconds):  # a wait for the Job: recorded, then the helper goes, so a waiting worker would still finish
+        waited.append(seconds)
+        lingering.clear()
+
+    def thread(**kw):
+        workers.append(threading.Thread(**kw))
+        return workers[-1]
+
+    def outside(cmd, **kw):  # no real process ever starts here, and none outside the installer's Job
+        raise AssertionError("the installer started outside its Job")
+
+    def signal(proc):
+        raise AssertionError("nothing stopped this install")
+
+    monkeypatch.setattr(local_model, "IS_WINDOWS", True)
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": outside}))
+    monkeypatch.setattr(shell_process, "contained_popen", lambda popen, cmd, **kw: child)
+    monkeypatch.setattr(local_model, "job_has_running_member", lambda job: job == "job" and bool(lingering))
+    monkeypatch.setattr(local_model, "time", SimpleNamespace(**{**vars(time), "sleep": sleep}))
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script=local_model.RUNTIME_PROBE: (
+        probes.append(script) or _answer("", 0)()))
+    monkeypatch.setattr(local_model, "terminate_process_tree", signal)
+    monkeypatch.setattr(local_model, "kill_process_tree", signal)
+    try:
+        assert manager.install_runtime() is True
+        workers[0].join(5)
+        assert not workers[0].is_alive()
+        assert (waited, lingering, probes) == ([], {"MSBuild.exe"}, [local_model.RUNTIME_PROBE])  # no wait; its check
+        assert (manager.get_status(), manager._runtime_status, manager.status_dict()["stoppable"]) == (
+            "offline", "install_ok", False)
+        assert manager._install_proc is None and child not in manager._stopping
+        assert manager.claim_launch()
+        manager.release_launch()
+    finally:
+        lingering.clear()
+        for worker in workers:
+            worker.join(5)
+
+
+def test_a_stop_just_before_an_installs_import_check_leaves_the_runtime_to_the_next_idle_read(monkeypatch):
+    """The Stop lands after pip has exited 0 and before the install's own import check begins,
+    so the runtime is unknown again when that check runs. The check is the install's alone: what it saw (here that
+    the runtime is missing) is published nowhere and starts nothing, and the first idle read checks the runtime."""
+    manager, probes, stopped = local_model.LocalModelManager(), [], []
+    pip = _StandIn(poll=lambda: 0, returncode=0, stdout=None, pid=None, wait=lambda timeout=None: 0)
+    check = manager.check_runtime
+
+    def stop_first(**kw):  # the install's own check: the Stop comes first
+        if not stopped:
+            stopped.append(manager.stop_server())
+        return check(**kw)
+
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": lambda cmd, **kw: pip}))
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=lambda **kw: SimpleNamespace(start=kw["target"])))
+    monkeypatch.setattr(local_model, "_run_runtime_probe",
+                        lambda script="": probes.append(script) or (_ABSENT if len(probes) == 1 else _answer("", 0)()))
+    monkeypatch.setattr(manager, "check_runtime", stop_first)
+    assert manager.install_runtime({"source": "/models/fixture.gguf", "filename": "", "port": 8123}) is True
+    status = manager.status_dict()  # its worker ran here, to its end
+    assert (stopped, len(probes), status["status"], status["runtime_status"], status["pending_start"]) == (
+        [None], 1, "offline", "unknown", None)
+    status = _status_answer(monkeypatch, manager)  # the first idle read
+    assert (status["status"], status["runtime_status"], len(probes)) == ("offline", "ok", 2), status
+
+
+def _hold_installer_output(monkeypatch, held, born):
+    """The installer's real ``Popen`` (on Windows its own Job, ``contained_popen``) writes into a pipe whose second
+    write end the test keeps open, as a process that outlives the installer would: its output has no end until the
+    test closes that end (``held``). Only the installer's own creation is redirected; nothing else starts. ``born``
+    gets that exact ``Popen`` as it is created, so the test can end and wait for its own process whatever fails."""
+    import sys
+
+    from ouroboros.tools import shell_process
+
+    def with_held_output(create, cmd, **kw):
+        if list(cmd[1:3]) != ["-c", _INERT_INSTALLER]:
+            raise AssertionError(f"only the inert installer may start here: {cmd!r}")
+        read_end, write_end = os.pipe()
+        held.append(write_end)
+        try:
+            proc = create(cmd, **{**kw, "stdout": write_end})
+        except BaseException:
+            os.close(read_end)
+            raise
+        born.append(proc)
+        proc.stdout = os.fdopen(read_end, "rb", buffering=0)
+        return proc
+
+    monkeypatch.setattr(local_model, "_get_install_command", lambda: [sys.executable, "-c", _INERT_INSTALLER])
+    monkeypatch.setattr(local_model, "_get_install_env", lambda: dict(os.environ))
+    if local_model.IS_WINDOWS:  # the genuine Popen, so the installer is born into its own Job as pip is
+        contained = shell_process.contained_popen
+        monkeypatch.setattr(shell_process, "contained_popen",
+                            lambda popen, cmd, **kw: with_held_output(
+                                lambda c, **k: contained(popen, c, **k), cmd, **kw))
+    else:
+        genuine = subprocess.Popen
+        monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(
+            **{**vars(subprocess), "Popen": lambda cmd, **kw: with_held_output(genuine, cmd, **kw)}))
+
+
+# An installer that does nothing but wait to be stopped: it writes nothing, installs nothing and starts nothing.
+_INERT_INSTALLER = "import time; time.sleep(60)"
+
+
+def test_a_stopped_installer_whose_output_stays_open_after_its_exit_frees_the_launch(monkeypatch):
+    """A real, inert installer process (Windows: in its own Job, as pip is) whose output the test keeps open past its
+    exit. Stop comes only once the worker has begun reading that output, past the branch for a Stop that came during
+    the installer's creation; it ends the installer and answers stopped, and the worker then frees the launch at once,
+    without waiting for an end of output that has not come: the status leaves stopping and the next launch is admitted
+    while the pipe is still open. Every signal reaches this installer alone (Windows: its own Job, read running before
+    the Stop and empty after it); the test closes its own pipe end and ends the installer's tree whatever happens."""
+    manager, threads, held, touched, born = local_model.LocalModelManager(), [], [], [], []
+    reading, read_tail = threading.Event(), local_model._read_tail
+
+    def thread(**kw):  # the real threads, recorded: the install's worker, then its output's drain
+        threads.append(threading.Thread(**kw))
+        return threads[-1]
+
+    def witnessed_read(stream, limit, publish=None):  # the real read to the output's end; its start is witnessed
+        if stream is getattr(manager._install_proc, "stdout", None):
+            reading.set()
+        return read_tail(stream, limit, publish)
+
+    def recorded(signal_tree):  # the real signal, its target recorded
+        def signal(target):
+            touched.append(target)
+            return signal_tree(target)
+        return signal
+
+    def no_probe(*args, **kwargs):
+        raise AssertionError("a stopped install runs no import check")
+
+    _hold_installer_output(monkeypatch, held, born)
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "_read_tail", witnessed_read)
+    monkeypatch.setattr(local_model, "_run_runtime_probe", no_probe)
+    for name in ("terminate_process_tree", "kill_process_tree"):
+        monkeypatch.setattr(local_model, name, recorded(getattr(local_model, name)))
+    try:
+        assert manager.install_runtime() is True
+        assert reading.wait(15), "the worker never began reading the installer's output"
+        proc, worker = manager._install_proc, threads[0]
+        assert born == [proc] and proc.poll() is None, "the inert installer is not the one running"
+        if local_model.IS_WINDOWS:  # native evidence: born into its own Job, which a read shows running it
+            job = vars(proc).get("_ouroboros_job")
+            assert job is not None, "the installer was not assigned its own Job"
+            assert local_model.job_has_running_member(job) is True
+        else:  # it leads its own process group, so the group's signal reaches nothing else
+            assert os.getpgid(proc.pid) == proc.pid
+        stopped_at = time.monotonic()
+        assert manager.stop_server() is None  # its own tree ended and seen to end
+        assert proc.poll() is not None
+        assert touched and all(target is proc for target in touched), "a signal reached something else"
+        if local_model.IS_WINDOWS:
+            assert local_model.job_has_running_member(job) is False  # its Job read empty
+        worker.join(15)
+        freed_after = round(time.monotonic() - stopped_at, 1)
+        assert not worker.is_alive(), "the worker still waits for the end of an output something holds open"
+        assert [drain.name for drain in threads[1:]] == ["llama-install-drain"] and threads[1].is_alive(), (
+            "the output reached its end, so this run did not keep it open")
+        assert (manager.get_status(), manager.status_dict()["stoppable"], manager._install_proc) == (
+            "offline", False, None)
+        assert manager.claim_launch(), f"the launch is still held {freed_after} s after Stop"
+        manager.release_launch()
+        assert freed_after < 15
+    finally:
+        for end in held:  # the test's own end of the pipe: the drain reads the end of the output and stops
+            os.close(end)
+        for owned in born:  # only the installer this test started, its own tree (Windows: its own Job)
+            if owned.poll() is None:
+                local_model.kill_process_tree(owned)
+            try:
+                owned.wait(10)
+            except subprocess.TimeoutExpired:
+                pass
+        for t in threads:
+            t.join(10)
+        for owned in born:
+            if owned.stdout is not None and not any(t.is_alive() for t in threads):
+                owned.stdout.close()  # never under a read still blocked on it
+
+
+def test_an_installer_nothing_stopped_ends_at_its_exit_when_its_output_stays_open(monkeypatch):
+    """Without a Stop, pip's exit ends the install even when something it left keeps its output open: after a bounded
+    wait the worker runs its own import check, publishes the tail it read with a line saying the output stayed
+    open, and frees the launch. The drain alone stays until the output ends."""
+    manager, threads, probes = local_model.LocalModelManager(), [], []
+    read_end, write_end = os.pipe()
+    pip = _StandIn(poll=lambda: 0, returncode=0, pid=None, wait=lambda timeout=None: 0,
+                   stdout=os.fdopen(read_end, "rb", buffering=0))
+    os.write(write_end, b"Successfully installed llama-cpp-python\n")
+
+    def thread(**kw):
+        threads.append(threading.Thread(**kw))
+        return threads[-1]
+
+    monkeypatch.setattr(local_model, "IS_WINDOWS", False)
+    monkeypatch.setattr(local_model, "_OUTPUT_GRACE", 0.2)
+    monkeypatch.setattr(local_model, "subprocess",
+                        SimpleNamespace(**{**vars(subprocess), "Popen": lambda *_a, **_k: pip}))
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "_run_runtime_probe", lambda script=local_model.RUNTIME_PROBE: (
+        probes.append(script) or _answer("", 0)()))
+    try:
+        assert manager.install_runtime() is True
+        threads[0].join(5)
+        worker, drain = threads
+        worker.join(5)
+        assert not worker.is_alive() and drain.is_alive()
+        status = manager.status_dict()
+        assert (status["status"], status["runtime_status"], probes) == (
+            "offline", "install_ok", [local_model.RUNTIME_PROBE])
+        assert status["runtime_install_log"] == (
+            "Successfully installed llama-cpp-python\n"
+            "\nThe installer exited, but its output stayed open for 0.2 s; its last lines may be missing.")
+        assert manager.claim_launch()
+        manager.release_launch()
+    finally:
+        os.close(write_end)
+        for t in threads:
+            t.join(5)
+        pip.stdout.close()
+
+
+def test_a_stop_during_the_bounded_output_wait_reaches_the_installers_job_and_keeps_it_until_empty(monkeypatch):
+    """pip has exited and the worker waits a bounded while for the end of its output, which a build helper in pip's
+    Job still holds open. The installer stays published meanwhile: a Stop then reaches that Job. Its kill ends the
+    helper, and with it the output, but a compiler outlives it, so Stop answers 500, the status says stopping and Stop
+    stays offered: the worker keeps the installer and the launch while that Job is seen running. The Stop that
+    empties it answers stopped, and the worker frees the launch. Fake process, Job and clock; a real pipe the test
+    owns."""
+    from ouroboros.tools import shell_process
+
+    manager, threads, signals, clock = local_model.LocalModelManager(), [], [], [0.0]
+    read_end, write_end = os.pipe()
+    held, running = [write_end], {"helper", "compiler"}  # the Job after pip's exit; the helper holds pip's output
+    child = _StandIn(pid=None, returncode=0, _ouroboros_job="job", stdout=os.fdopen(read_end, "rb", buffering=0))
+    child.wait, child.poll = (lambda timeout=None: 0), (lambda: 0)
+    collecting, kept, drain_aside = threading.Event(), threading.Event(), local_model._drain_aside
+
+    def witnessed_drain(stream):  # the real drain and its bounded wait, whose start is witnessed
+        collect = drain_aside(stream)
+
+        def witnessed(grace):
+            collecting.set()
+            return collect(grace)
+        return witnessed
+
+    def term(proc):  # Windows: TerminateProcess of pip, which has already exited
+        assert proc is child
+        signals.append("term")
+
+    def kill(proc):  # the Job's termination: the first ends the helper and so the output; the compiler outlives it
+        assert proc is child
+        signals.append("kill")
+        if "helper" in running:
+            running.discard("helper")
+            os.close(held.pop())
+        else:
+            running.clear()
+
+    def sleep(seconds):  # a grace passes at once on this clock; only the worker's custody of a running Job waits 0.2 s
+        clock[0] += seconds
+        if seconds == 0.2:
+            kept.set()
+        time.sleep(0.001)
+
+    def thread(**kw):
+        threads.append(threading.Thread(**kw))
+        return threads[-1]
+
+    def outside(*args, **kwargs):
+        raise AssertionError("no process starts outside the installer's Job, and no import check runs")
+
+    monkeypatch.setattr(local_model, "IS_WINDOWS", True)
+    monkeypatch.setattr(local_model, "_OUTPUT_GRACE", 30)
+    monkeypatch.setattr(local_model, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": outside}))
+    monkeypatch.setattr(shell_process, "contained_popen", lambda popen, cmd, **kw: child)
+    monkeypatch.setattr(local_model, "job_has_running_member", lambda job: job == "job" and bool(running))
+    monkeypatch.setattr(local_model, "time",
+                        SimpleNamespace(**{**vars(time), "monotonic": lambda: clock[0], "sleep": sleep}))
+    monkeypatch.setattr(local_model, "threading", SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(local_model, "_drain_aside", witnessed_drain)
+    monkeypatch.setattr(local_model, "terminate_process_tree", term)
+    monkeypatch.setattr(local_model, "kill_process_tree", kill)
+    monkeypatch.setattr(local_model, "_run_runtime_probe", outside)
+    outlived = "The local runtime installer did not stop when it was killed"
+    try:
+        assert manager.install_runtime() is True
+        assert collecting.wait(5), "the worker never began its bounded wait for pip's output"
+        assert (manager._install_proc, manager.status_dict()["stoppable"]) == (child, True)  # published meanwhile
+        assert manager.stop_server() == outlived
+        assert (signals, running) == (["term", "kill"], {"compiler"})  # it reached the Job; the output ended
+        assert kept.wait(5), "the worker let go of an installer whose Job still runs"
+        worker = threads[0]
+        assert worker.is_alive() and manager._install_proc is child and child in manager._stopping
+        assert (manager.get_status(), manager.status_dict()["stoppable"]) == ("stopping", True)
+        assert not manager.claim_launch()
+        assert manager.stop_server() is None and signals == ["term", "kill"] * 2 and not running
+        worker.join(5)
+        assert not worker.is_alive() and child not in manager._stopping
+        assert (manager.get_status(), manager.status_dict()["stoppable"], manager._install_proc) == (
+            "offline", False, None)
+        assert manager.claim_launch()
+        manager.release_launch()
+    finally:
+        running.clear()
+        for end in held:
+            os.close(end)
+        for t in threads:
+            t.join(5)
+        if not any(t.is_alive() for t in threads):
+            child.stdout.close()
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_the_hand_install_line_is_the_install_settings_runs(monkeypatch, windows):
+    """The line to type by hand is the argv Settings runs (its interpreter, here in a folder with a space,
+    its --user target and --upgrade), never a bare pip of whatever Python a shell finds, quoted for this computer's
+    shell, after only what that install needs: the macOS build flags and the userbase a --user install writes into,
+    for that command alone (PowerShell restores the terminal's own). The server's other environment, a key among it,
+    stays out; a target without --user names no userbase."""
+    import shlex
+
+    from ouroboros import local_model_launch
+
+    python = "C:\\Program Files\\Ouroboros\\python.exe" if windows else "/Applications/Our App.app/bin/python3"
+    userbase = "C:\\Users\\o\\Ouroboros\\state\\python-userbase" if windows else "/Users/o/Our data/python-userbase"
+    argv = [python, "-m", "pip", "install", "--user", "--upgrade", "llama-cpp-python[server]"]
+    monkeypatch.setattr(local_model_launch, "_get_install_command", lambda: list(argv))
+    monkeypatch.setattr(local_model_launch, "IS_WINDOWS", windows)
+    monkeypatch.setattr(local_model_launch, "IS_MACOS", not windows)
+    monkeypatch.setenv("PYTHONUSERBASE", userbase)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-fictitious-never-shown")
+    hint = local_model_launch._get_runtime_hint()
+    if windows:  # the userbase holds for this install alone: the terminal's own value returns, also after Ctrl+C
+        install = f"& '{python}' '-m' 'pip' 'install' '--user' '--upgrade' 'llama-cpp-python[server]'"
+        assert hint == (f"& {{ $was0 = $env:PYTHONUSERBASE; try {{ $env:PYTHONUSERBASE = '{userbase}'; {install} }} "
+                        "finally { $env:PYTHONUSERBASE = $was0 } }")
+    else:
+        assert shlex.split(hint) == ["CMAKE_ARGS=-DGGML_METAL=on", "FORCE_CMAKE=1", f"PYTHONUSERBASE={userbase}", *argv]
+    assert "sk-or-v1-fictitious" not in hint and not hint.startswith("pip")
+    argv.remove("--user")  # a virtual environment's interpreter installs into itself
+    assert "PYTHONUSERBASE" not in local_model_launch._get_runtime_hint()
