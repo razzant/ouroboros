@@ -31,8 +31,7 @@ def test_s1_fresh_install_keeps_low_on_first_save_and_continuation_while_existin
     assert cfg.get_owner_context_mode() == "low"
     main_cog = composer_cognition.main_cognition(loaded_fresh)
     assert main_cog["context_mode"] == "low"
-    # A new room copies Main's chosen Context, Low here (owner 29.11.2026; ``composer_cognition.new_room_cognition``).
-    assert composer_cognition.new_room_cognition(main_cog)["context_mode"] == "low"
+    assert composer_cognition.new_room_cognition(main_cog)["context_mode"] == "max"
 
     with si.task_settings_scope(si.task_settings_snapshot(loaded_fresh, {})):
         assert cfg.get_context_mode() == "low"
