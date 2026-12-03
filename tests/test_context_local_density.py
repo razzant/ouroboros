@@ -14,6 +14,7 @@ from tests._memory_view_context import world
 from tests.test_context_comparable_density import _witness
 
 MODEL = "local-fixture"
+ASTRA = "claudexor::codex=gpt-6.2-astra"  # an engine model's name a local route carries (Astra r21)
 
 
 @pytest.fixture
@@ -930,6 +931,47 @@ def test_a_cold_own_wake_under_a_configured_claude_name_prices_its_start_as_the_
     density = sample and sample["prompt_tokens"] / (sample["prompt_chars"] / 4)
     assert (sample is None) == wake  # an ordinary start's cold count prices it; a wake's start takes none
     assert plan.projection("nano").calibration_ratio == pytest.approx(4 / 2.7 if wake else density)
+
+
+@pytest.mark.parametrize("window,estimate,density", [(80_000, 45_000, 1.4895), (128_000, 64_965, 1.4689)],
+                         ids=["same-window", "from-128k"])
+@pytest.mark.parametrize("wake", [True, False], ids=["own-wake", "ordinary"])
+def test_an_accepted_wakes_density_crosses_its_routes_new_spelling_as_on_the_development_branch(
+        routes, monkeypatch, tmp_path, wake, window, estimate, density):
+    """Owner 02.12 (r22, Astra r21): an own wake reads and files its density as the development branch does
+    (``context_measurement.TARGET_DENSITY_VIEWS``). A settled own wake on the local route spelled with " (local)" files
+    its accepted request's density under the configured model's name; an update drops the suffix (another route
+    fingerprint, the same normalized name), and the next own wake finds it in that model's bucket and sends the
+    readable exact input pointer with a 20 000 reply, from the same 80k window or from 128k. r21 filed it in the
+    lane's bucket and left the bucket's local-route rows out: 1.0, two attempts over the input limit, nothing sent.
+    An ordinary start keeps the lane's bucket; the next start under the other spelling is priced by its own count."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context_anchor import record_input_anchor
+
+    old, new = (ce.route_fingerprint(provider="local", base_url="", model=spelled) for spelled in (ASTRA + " (local)",
+                                                                                                    ASTRA))
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=220, work=12_000, shape=_own_wake() if wake else None)
+    _instance(monkeypatch, _exact(_uniform([], 1.45), window=80_000), window=80_000)
+    prior = _start(env, core, task, old, model=ASTRA + " (local)", window=window)()  # the settled wake, before it
+    record_input_anchor({"_last_round_cache_usage": {"prompt_tokens": round(estimate * density), "provider": "local"}},
+                        prior, round_idx=1, estimate_tokens=estimate)
+    plan = _start(env, core, task, new, model=ASTRA)()
+    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1 and message["content"] == "Reply."
+    if wake:  # the development branch's delivery: the readable pointer and the reply its round leaves
+        head = "[Exact task input source]\nThe complete original user input"
+        row = next(row["content"] for row in sent[0]["messages"] if head in str(row["content"]))
+        source = json.loads(row[row.index(head):].split("\n\n")[0].rsplit("\n", 1)[1])  # the wake's line follows
+        assert read_actor_source_bytes(env.drive_root, task["id"], source) == core.user_content_json.encode()
+        assert sent[0]["max_tokens"] == 20_000
+    filed = {key for key, entry in ce._read(tmp_path)["token_density"].items()
+             if any(pair.get("source") == "dispatch_usage" and pair.get("route_fp") == old for pair in entry["pairs"])}
+    assert filed == {ASTRA if wake else "local-model"}  # the configured name's bucket, or the lane's
+    counted = [pair for pair in _start_witnesses(tmp_path) if pair["route_fp"] == new]
+    assert len(counted) == (not wake)  # an ordinary start under the new spelling counts its own request
+    own = counted[0]["prompt_tokens"] / (counted[0]["prompt_chars"] / 4) if counted else None
+    accepted = round(estimate * density) / estimate  # the settled request's own density, before the update
+    assert plan.projection("nano").calibration_ratio == pytest.approx(accepted if wake else own)
 
 
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}

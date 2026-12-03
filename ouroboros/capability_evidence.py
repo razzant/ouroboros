@@ -749,7 +749,9 @@ def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
                             view_kind: Optional[str], *, include_parent_turn: bool = False) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
     """Fresh ``MAIN_DENSITY_BASIS`` witnesses of ``view_kind`` (plus ``owner_turn`` when ``include_parent_turn``; None:
     any view of this exact route), of any size: ``(this exact route's, its model bucket's)``. Only a Claudexor model
-    has a bucket: its accounts share one engine, serializer and tokenizer; a local route's row in it is not one of them."""
+    has a bucket: its accounts share one engine, serializer and tokenizer; a local route's row in it is not one of them,
+    except for a view the development branch's rules read (``context_measurement.TARGET_DENSITY_VIEWS``)."""
+    from ouroboros.context_measurement import TARGET_DENSITY_VIEWS
     route = str(route_fp or "").strip()
     allowed = {view_kind, "owner_turn"} if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
 
@@ -758,7 +760,8 @@ def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
                    if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
-    local = _local_route_fps(store, model_id) if _engine_route(model_id) else frozenset()
+    local = (_local_route_fps(store, model_id) if _engine_route(model_id) and view_kind not in TARGET_DENSITY_VIEWS
+             else frozenset())
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
                    if _engine_route(model_id) and item[0].get("route_fp") and same_view(item)
                    and str(item[0]["route_fp"]) not in local]

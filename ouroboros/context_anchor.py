@@ -143,10 +143,11 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
                                transmitted=int(getattr(candidate, "max_completion_tokens", 0)  # what was sent, else planned
                                                or usage.get("_context_reply_allowance_tokens") or 0),
                                read_sequence=order)
-        from ouroboros.context_measurement import density_model  # a local route's is the lane's, never the cloud model's
-        record_token_density(root, normalize_model_identity(density_model(getattr(plan, "provider", ""), plan.model)),
-                             prompt_chars=estimate * 4, prompt_tokens=real, route_fp=plan.route_fp,
-                             basis=MAIN_DENSITY_BASIS, view_kind=getattr(plan, "view_kind", ""))
+        from ouroboros.context_measurement import density_model  # a local route's is the lane's, an own wake's not
+        view_kind = getattr(plan, "view_kind", "")
+        bucket = density_model(getattr(plan, "provider", ""), plan.model, view_kind)
+        record_token_density(root, normalize_model_identity(bucket), prompt_chars=estimate * 4, prompt_tokens=real,
+                             route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=view_kind)
 
 
 def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,

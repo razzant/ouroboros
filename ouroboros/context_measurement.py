@@ -119,14 +119,19 @@ def messages_carry_native_images(messages: Any) -> bool:
 #: The built-in lane's usage model (``llm_local``): the bucket its settled witnesses take (``observe_token_density``).
 #: A local route still carries the configured cloud model's name, whose bucket a review or Claudexor Main reads.
 LOCAL_DENSITY_MODEL = "local-model"
+#: The views whose density this branch leaves exactly as the development branch reads and files it (owner 02.12, Astra
+#: r19-r21): an own wake. No local-lane bucket (``density_model``), no cold sample (``cold_start_witness``) and no
+#: local-route exclusion (``capability_evidence._main_density_witnesses``): its witnesses go under the configured
+#: model's name, and are read there by route, then by that model's bucket, then its family estimate.
+TARGET_DENSITY_VIEWS = frozenset({"own_wake"})
 
 
 def density_model(provider: Any, model: Any, view_kind: Any = "") -> str:
-    """The witness bucket a route's density is recorded and resolved in: the local lane's own, else the model's. An
-    own wake resolves under the configured model's name, as the development branch does: its route's measurements
-    under any name, else that model's family estimate (owner 02.12; Astra r20: a cold local wake under a Claude
-    name priced its start at 1.0 and sent nothing where 4 / 2.7 sends the pointer); it still records in the lane's."""
-    return LOCAL_DENSITY_MODEL if str(provider or "") == "local" and view_kind != "own_wake" else str(model or "")
+    """The witness bucket a route's density is recorded and resolved in: the local lane's own, else the model's; a
+    ``TARGET_DENSITY_VIEWS`` view's is always the model's (Astra r20: a cold local wake under a Claude name priced
+    its start at 1.0 and sent nothing where 4 / 2.7 sends the pointer; r21: one filed in the lane's was lost)."""
+    local = str(provider or "") == "local" and view_kind not in TARGET_DENSITY_VIEWS
+    return LOCAL_DENSITY_MODEL if local else str(model or "")
 
 
 def local_twin_fps(model: Any) -> frozenset:
@@ -174,7 +179,7 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     wake asks nothing: it plans on the density its route has accumulated, else its model's estimate (``density_model``;
     owner 02.12; Astra r19: a sample's density priced the wake's whole request of another make-up)."""
     route, forms, usable = local or ({}, None, None)
-    if str((route or {}).get("provider") or "") != "local" or view_kind == "own_wake":
+    if str((route or {}).get("provider") or "") != "local" or view_kind in TARGET_DENSITY_VIEWS:
         return density_model((route or {}).get("provider"), model, view_kind)
     try:
         with calibration():
