@@ -330,7 +330,7 @@ test('a card: name opens the sheet, Official only on endorsed entries, unknown p
     assert.match(long, /data-browse-purpose-preview/);
     assert.doesNotMatch(long, /data-fold-clipped/, 'layout, not text length, decides whether content is clipped');
     assert.ok(long.includes(`${description}</p>`), 'the card markup keeps the catalog text');
-    assert.match(long, />Read more ›</);
+    assert.match(long, />Read more<span class="ui-door-sign" aria-hidden="true"><svg /, 'its sheet opens over the page: the chevron');
     assert.doesNotMatch(weather, /data-browse-purpose-preview|data-fold-clipped|Read more/);
 });
 

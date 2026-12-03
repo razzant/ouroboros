@@ -15,12 +15,16 @@ import { buttonsIn } from './helpers/button_html.js';
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
 import { installCardDom } from './helpers/card_dom.js';
+import { doorIn, drawnDoor } from './helpers/door_sign.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 
 const FIXTURE = JSON.parse(fs.readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
 const { places } = normalizePlacesResponse(FIXTURE.places);
 const [slack, community, mail] = places;
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+// A door's sign after its words (the shared ui-door-sign): the chevron for a move inside the sheet, ↗ out of it.
+const IN = false, OUT = true;
 
 test('the subtitle says only what the title does not: the service and the state, never the label again or a raw id', () => {
     assert.equal(placeSheetMetaText(slack, 'Acme'), 'Slack · active');
@@ -842,7 +846,8 @@ test('a cause that keeps the place quiet is said under the strip with its door; 
     const note = 'Consciousness is off: it only hears here, and nothing here wakes it until you turn it on.';
     const off = (place) => ({ ...place, quiet: { cause: 'off', word: 'Hears only · consciousness off', note, door: 'consciousness' } });
     const active = placeSheetBodyHtml(off(slack));
-    assert.match(active, new RegExp(`<p class="place-state-note">${note.replace(/\./g, '\\.')} <button[^>]*data-place-act="open-consciousness"[^>]*>Consciousness ›</button></p>`));
+    assert.match(active, new RegExp(`<p class="place-state-note">${note.replace(/\./g, '\\.')} <button[^>]*data-place-act="open-consciousness"[^>]*>[^]*?</button></p>`));
+    assert.deepEqual(doorIn(active, 'data-place-act="open-consciousness"'), drawnDoor('Consciousness', OUT));
     assert.doesNotMatch(active, /Lives here: listens/);
     // «A checked kind calls it here at once» stays the rule; the exception under it says Off suspends it, as Paused does.
     assert.match(active, /While consciousness is off, nothing here wakes it\./);
@@ -852,7 +857,7 @@ test('a cause that keeps the place quiet is said under the strip with its door; 
     assert.doesNotMatch(active, /data-place-act="start"|>Start<|>Turn on</);
     assert.doesNotMatch(placeSheetBodyHtml(slack), /open-consciousness/);
     const spent = placeSheetBodyHtml({ ...slack, quiet: { cause: 'allowance', word: 'Waits · allowance spent', note: 'Its allowance…', door: 'costs' } });
-    assert.match(spent, /data-place-act="open-costs"[^>]*>Costs ›</);
+    assert.deepEqual(doorIn(spent, 'data-place-act="open-costs"'), drawnDoor('Costs', OUT));
     assert.doesNotMatch(spent, /While consciousness is off/, 'only the switch and Panic suspend the wakes here');
     const silent = placeSheetBodyHtml(off(community));
     assert.match(silent, /While consciousness is off, nothing here wakes it\./);
@@ -1112,7 +1117,7 @@ test('the context section: the circle as a choice, its words with both origins, 
     assert.match(first, /<p class="place-circle-text" data-i18n-authored>Help the team by the facts\.\nKeep money out\.<\/p>/, 'the words whole in the DOM; CSS clamps them');
     assert.match(strip(first), /written by you · placed here by you/);
     assert.doesNotMatch(first, /keep-circle/, 'my human\'s own placement needs no keeping');
-    assert.match(first, /data-place-act="edit-circle">Edit in circle ›</);
+    assert.deepEqual(doorIn(first, 'data-place-act="edit-circle"'), drawnDoor('Edit in circle', OUT), 'Circles is another section: ↗');
     // Ouroboros placed it: both origins named, and my human may make the placement theirs without a pending state.
     const placed = placeSheetBodyHtml(inCircle('team', 'ouroboros'), { circles: CIRCLES });
     assert.match(strip(placed), /written by you · placed here by Ouroboros · Keep it in Team/);
@@ -1132,9 +1137,13 @@ test('the place\'s own notes in brief keep each author\'s voice; the full Notes 
     assert.match(brief, /<div class="place-note place-note-preview is-owner"><p data-i18n-authored>Owner words<\/p><\/div>/);
     assert.match(brief, /<div class="place-note place-note-preview"><p data-i18n-authored>My own record<\/p><div class="place-note-foot">/,
         'Ouroboros\'s note is never painted in my human\'s voice');
-    assert.match(strip(brief), /2 notes of its own · All notes ›/);
+    assert.match(strip(brief), /2 notes of its own · All notes/);
+    assert.doesNotMatch(html, /›/, 'no door\'s words carry a typed mark');
+    assert.deepEqual(doorIn(brief, 'data-place-act="show-notes"'), drawnDoor('All notes', IN), 'its Notes are in this sheet: the chevron');
     assert.match(html, /data-place-section="notes"/);
-    assert.match(strip(placeSheetBodyHtml({ ...slack, notes: [] }, { circles: CIRCLES })), /No notes of its own yet\. Add a note ›/);
+    const none = placeSheetBodyHtml({ ...slack, notes: [] }, { circles: CIRCLES });
+    assert.match(none, /No notes of its own yet\. <button[^>]*data-place-act="show-notes">/);
+    assert.deepEqual(doorIn(none, 'data-place-act="show-notes"'), drawnDoor('Add a note', IN));
 });
 
 test('the description is its own optional line: empty until written, never a note\'s first line, saved and cleared alone', () => {
@@ -1156,6 +1165,23 @@ test('the description is its own optional line: empty until written, never a not
     assert.equal(placeChangeFor('circle', inCircle('team'), { value: 'team' }), null);
 });
 
+// An owner who translated the sheet's doors before their sign was drawn (#4373 item 8): their words, saved under the
+// earlier label or with a typed mark, show once, the drawn sign beside them (i18n.js keeps pinned door words).
+test("a door's words an owner saved with a typed sign show once, beside the drawn sign", (t) => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'fr', english: false, revision: 2, entries: {
+        'All {n} ›': { text: 'Mes {n} conversations', provenance: 'owner' },
+        'code:places.notes.all': { text: 'Mes notes ›', provenance: 'owner' },
+    } });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const room = (id) => ({ room_chat_id: id, address: `room ${id}`, unanswered_count: 0, label: `Room ${id}`,
+        last_at: `2026-11-0${id}T00:00:00Z`, conversation_id: `c${id}`, thread_id: '' });
+    const roomIndex = { rooms: [1, 2, 3, 4].map(room), coverage: { discovery: 'arrivals', importing: false, gaps: false } };
+    const html = placeSheetBodyHtml(slack, { circles: CIRCLES, roomIndex });
+    assert.deepEqual([doorIn(html, 'data-place-act="all-rooms"'), doorIn(html, 'data-place-act="show-notes"')],
+        [drawnDoor('Mes 4 conversations', IN), drawnDoor('Mes notes', IN)]);
+});
+
 test('conversations: one door to the newest, three recent rows, the rest on request', () => {
     const room = (id, at) => ({ room_chat_id: id, address: `room ${id}`, unanswered_count: 0, label: `Room ${id}`, last_at: at, conversation_id: `c${id}`, thread_id: '' });
     const rooms = [room(1, '2026-11-01T00:00:00Z'), room(2, '2026-11-03T00:00:00Z'), room(3, '2026-11-02T00:00:00Z'), room(4, '2026-11-04T00:00:00Z')];
@@ -1164,7 +1190,7 @@ test('conversations: one door to the newest, three recent rows, the rest on requ
     const html = placeSheetBodyHtml(slack, { circles: CIRCLES, roomIndex: { rooms, coverage } });
     const section = html.slice(html.indexOf('data-place-section="conversations"'), html.indexOf('data-place-section="readiness"'));
     assert.match(section, /data-primary data-place-act="open-latest">Open conversation</);
-    assert.match(section, /data-place-act="all-rooms">All 4 ›</);
+    assert.deepEqual(doorIn(section, 'data-place-act="all-rooms"'), drawnDoor('All 4', IN), 'the rest of the list opens here: the chevron');
     assert.equal((section.match(/data-place-room=/g) || []).length, 3);
     const all = placeSheetBodyHtml(slack, { circles: CIRCLES, roomIndex: { rooms, coverage }, allRooms: true });
     assert.equal((all.match(/data-place-room=/g) || []).length, 4);

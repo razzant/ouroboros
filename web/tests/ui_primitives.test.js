@@ -11,7 +11,8 @@ import * as existing from '../modules/ui_helpers.js';
 import { escapeHtmlAttr } from '../modules/utils.js';
 import { appendHtml, domDouble } from './dom_double.js';
 import { countedFilterFaults, moreTriggerFaults } from './helpers/shared_parts.js';
-import { SHELL_ICONS } from '../modules/page_icons.js';
+import { doorSignHtml, doorSignNode, SHELL_ICONS } from '../modules/page_icons.js';
+import { FLUENT } from '../modules/fluent_glyphs.js';
 
 const settingsCss = await readFile(new URL('../settings.css', import.meta.url), 'utf8');
 const onboardingCss = await readFile(new URL('../onboarding.css', import.meta.url), 'utf8');
@@ -379,6 +380,58 @@ test('ui.css lists every shared part once, and the list and the sheet agree both
     // Comments, at-rules and keyframe steps hold no selector; a file name in a comment is not a class.
     assert.deepEqual([...selectedClasses('/* .ui-x see ui.js */ @keyframes k { 0%, 52.5% { opacity: 0; } } .ui-y::before { content: "."; }')],
         ['ui-y']);
+});
+
+// A door's sign is the shared drawn one after its words (ui.css .ui-door-sign; DESIGN "A navigation row"; #4373 item 8,
+// owner decision 27.11.2026): a typed › never ends a door's words, its translation's English or its markup, where a
+// screen reader would say it and every translation would carry it. A breadcrumb's ` › ` between two names is a path.
+const TYPED_DOOR = /(?<=[\s>])›(?=['"`<])/g;
+
+function typedDoorFaults(modules) {
+    const faults = [];
+    for (const [name, source] of Object.entries(modules)) {
+        const code = source.split('\n').filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line)).join('\n');
+        for (const match of code.matchAll(TYPED_DOOR)) faults.push(`${name}: ${code.slice(Math.max(0, match.index - 24), match.index + 2).trim()}`);
+    }
+    return faults;
+}
+
+test("a door's sign is the shared drawn sign, never a › typed into its words (#4373 item 8)", () => {
+    assert.deepEqual(typedDoorFaults(moduleSources), []);
+    // Each typed form is caught: in a label, a translation's English, a composed string, markup and a sign of its own.
+    assert.deepEqual(typedDoorFaults({
+        'a.js': "door('Costs ›', 'costs');",
+        'b.js': "tr('places.circle.edit', 'Edit in circle ›')",
+        'c.js': 'mind.textContent = `${text} ›`;',
+        'd.js': '`<button type="button">Read more ›</button>`',
+        'e.js': '`<span class="sign" aria-hidden="true">›</span>`',
+    }).map((fault) => fault.split(':')[0]), ['a.js', 'b.js', 'c.js', 'd.js', 'e.js']);
+    // ...and what stays: the shared sign after the words, a breadcrumb's path, and the mark named in a comment.
+    assert.deepEqual(typedDoorFaults({
+        'a.js': "door('Costs', 'costs'); button.append(doorSignNode(doc, true));",
+        'b.js': "`${tr('places.circle.edit', 'Edit in circle')}${doorSignHtml(true)}`",
+        'c.js': "title: ['Settings', ...origin.map((level) => level.name)].join(' › '),",
+        'd.js': "// `Costs ›` stood here before the sign was drawn\n * a door's › once typed",
+    }), []);
+});
+
+// The sign's two kinds are two drawings (#4373 item 8): a move inside its place draws the shell's chevron, a door out
+// the up-right arrow of the same glyph set; the string and the element a DOM-built door appends say the same.
+test("a door's sign draws the chevron inside its place and the up-right arrow out of it, as markup and as an element", () => {
+    const pathOf = (markup) => [...String(markup).matchAll(/\sd="([^"]+)"/g)].map((match) => match[1]);
+    const CHEVRON = pathOf(SHELL_ICONS.chevron), OUT = pathOf(FLUENT['arrow-up-right-20-regular']);
+    assert.ok(CHEVRON.length === 1 && OUT.length === 1 && CHEVRON[0] !== OUT[0], 'two drawings');
+    const { doc } = domDouble();
+    const read = (sign) => ({ out: sign.hasAttribute('data-out'), hidden: sign.getAttribute('aria-hidden'), glyph: pathOf(sign.innerHTML) });
+    // The markup's own span, read apart: its out mark, its hidden state and the glyph inside it.
+    const parsed = (markup) => {
+        const tag = /^<span\b([^>]*)>([\s\S]*)<\/span>$/.exec(markup);
+        return { out: /\sdata-out(?=[\s>=]|$)/.test(tag[1]), hidden: /\saria-hidden="([^"]*)"/.exec(tag[1])?.[1] ?? null, glyph: pathOf(tag[2]) };
+    };
+    assert.deepEqual([parsed(doorSignHtml()), parsed(doorSignHtml(true))],
+        [{ out: false, hidden: 'true', glyph: CHEVRON }, { out: true, hidden: 'true', glyph: OUT }]);
+    assert.deepEqual([read(doorSignNode(doc)), read(doorSignNode(doc, true))],
+        [{ out: false, hidden: 'true', glyph: CHEVRON }, { out: true, hidden: 'true', glyph: OUT }]);
 });
 
 test('a hidden or closed shared dialog, and a hidden round button, stay hidden where ui.css is the only sheet (an author frame)', () => {

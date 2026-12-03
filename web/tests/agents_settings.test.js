@@ -163,6 +163,13 @@ test('the list draws one head per agent with its switch, and the roster\'s own s
     assert.deepEqual(page.heads(), ['reviewer', 'recheck', 'scout']);
     assert.deepEqual(page.heads().map((id) => isOn(page.toggle(id))), [true, true, true]);
     assert.match(page.head('reviewer').querySelector('.ui-row-title').textContent, /^gpt-testReviewer/);
+    // Where a head's press leads is said right after its name, before its chips, and its switch alone ends the row
+    // (#4373 item 10): a tap at the row's end can only switch.
+    const title = page.head('reviewer').querySelector('.ui-row-title');
+    assert.deepEqual([title.children[0].textContent, Boolean(title.children[0].querySelector('.ui-door-sign')), title.children[1]?.textContent],
+        ['gpt-test', true, 'Reviewer']);
+    assert.deepEqual(page.heads().map((id) => [page.head(id).querySelector('.ui-row-actions').querySelector('.ui-door-sign'),
+        Boolean(page.toggle(id))]), [[null, true], [null, true], [null, true]]);
     assert.equal(page.head('scout').querySelector('.ui-row-meta').textContent, 'API · OpenAI');
     assert.equal(page.head('scout').querySelector('.agents-head-use').textContent, 'scout notes');
     assert.equal(page.head('scout').querySelectorAll('textarea').length, 0, 'a head holds no form');
@@ -214,7 +221,7 @@ test('the list\'s first open draws an OpenRouter key\'s own rates and each progr
     assert.equal(page.head('a').querySelector('.agents-head-use').hasAttribute('data-i18n-authored'), true);
     // The source label (product text + the user connection name) is authored, never a translation key; the rate stays
     // one `model price` template beside it.
-    const metaLabel = page.head('a').querySelector('[data-i18n-authored]');
+    const metaLabel = page.head('a').querySelector('[data-subagent-identity]').querySelector('[data-i18n-authored]');
     assert.match(metaLabel.textContent, /OpenRouter/, 'the connection name lives in the authored span, out of translation');
     assert.equal(page.head('a').querySelector('[data-subagent-rate]').hasAttribute('data-i18n-fmt'), true);
     const mark = (id) => page.head(id).querySelector('[data-harness-identity]').dataset.harnessIdentity;
@@ -373,12 +380,17 @@ test('a late session verdict reaches the mounted list: the warning, the Unavaila
         },
     });
     assert.equal(fromAll.container.querySelector('[data-agents-filter="unavailable"]'), null, 'inactive zero-count Unavailable chip is omitted');
+    const sessionHead = fromAll.head('s');
     const allChip = fromAll.container.querySelector('[data-agents-filter="all"]');
     allChip.focus();
     await new Promise((resolve) => setTimeout(resolve, 140));
     await settle();
     assert.equal(fromAll.container.querySelector('[data-agents-filter="all"]'), allChip, 'surviving filter retains its element');
     assert.equal(globalThis.document.activeElement, allChip, 'surviving filter retains focus');
+    // The verdict rewrote that head's title in place: its name keeps the sign after it, the new chip comes after both.
+    const patched = fromAll.head('s').querySelector('.ui-row-title');
+    assert.deepEqual([fromAll.head('s') === sessionHead, Boolean(patched.children[0].querySelector('.ui-door-sign')),
+        /Unavailable/.test(patched.children.at(-1).textContent)], [true, true, true], 'a patched title keeps the sign after the name');
     const appearedChip = fromAll.container.querySelector('[data-agents-filter="unavailable"]');
     assert.ok(appearedChip, 'Unavailable filter chip appears once verdict turns positive');
     assert.deepEqual(chipSays(appearedChip), ['Unavailable', '1']);

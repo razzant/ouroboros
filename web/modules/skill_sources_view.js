@@ -4,7 +4,7 @@
 // chose once, the health sentence in the meta line is live evidence — two axes,
 // never merged. Changing a row's trust never rewrites what is already installed.
 import { bindMenu } from './ui_interactions.js';
-import { SHELL_ICONS } from './page_icons.js';
+import { doorSignHtml, SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { skillSourcesApi } from './api_client.js';
 import { fmt } from './i18n.js';
@@ -79,7 +79,7 @@ export function renderSourceRow(source, { items = null, health = null, installed
     return `<div class="skills-source-row" data-source-row="${id}">
         <div class="skills-source-main"><strong>${escapeHtml(source.name)}</strong>${marks}</div>
         <div class="skills-source-actions">
-            <button type="button" class="skills-trust-value${suggested ? ' is-suggested' : ''} ui-hit-area" data-source-action="trust" data-source-id="${id}" aria-label="${escapeHtml(`${source.name}: ${trustValueText(source)}${suggested ? ' (suggested)' : ''}. Change`)}">${escapeHtml(trustValueText(source))}${suggested ? ' (suggested)' : ''} ›</button>
+            <button type="button" class="skills-trust-value${suggested ? ' is-suggested' : ''} ui-hit-area" data-source-action="trust" data-source-id="${id}" aria-label="${escapeHtml(`${source.name}: ${trustValueText(source)}${suggested ? ' (suggested)' : ''}. Change`)}">${escapeHtml(trustValueText(source))}${suggested ? ' (suggested)' : ''}${doorSignHtml()}</button>
             <div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="${more}" title="${more}" aria-haspopup="menu" aria-expanded="false" data-source-menu="${id}">${SHELL_ICONS.more}</button></div>
         </div>
         <div class="skills-source-meta">
@@ -135,9 +135,9 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         if (!pane.querySelector('.skills-sources-card')) pane.innerHTML = `
             <section class="ui-card skills-card skills-sources-card"></section>
             <div class="skills-sources-foot">
-                <p><span data-source-made-copy data-i18n-skip></span> <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="made_here">Publish one to share it ›</button></p>
-                <p>Automatic keys for skills that may run: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="auto_grant">Permissions and checks ›</button></p>
-                <p>The skills folder on this computer and the ClawHub address: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="skill_sources">Skill sources ›</button></p>
+                <p><span data-source-made-copy data-i18n-skip></span> <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="made_here">Publish one to share it${doorSignHtml()}</button></p>
+                <p>Automatic keys for skills that may run: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="auto_grant">Permissions and checks${doorSignHtml(true)}</button></p>
+                <p>The skills folder on this computer and the ClawHub address: <button type="button" class="skills-link-quiet ui-hit-area" data-source-action="skill_sources">Skill sources${doorSignHtml()}</button></p>
             </div>`;
         const card = pane.querySelector('.skills-sources-card');
         const active = document.activeElement;

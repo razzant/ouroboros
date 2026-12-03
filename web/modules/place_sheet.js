@@ -9,7 +9,7 @@ import { shellLayers } from './layers.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { renderSegmentedField } from './page_header.js';
-import { SHELL_ICONS } from './page_icons.js';
+import { doorSignHtml, SHELL_ICONS } from './page_icons.js';
 import { chipHtml, skillIconHtml } from './skill_presentation.js';
 import { tr, fmt } from './i18n.js';
 import { fetchJson } from './api_client.js';
@@ -60,7 +60,7 @@ function conversationsHtml(ui) {
     const rooms = index.rooms ? recentRooms(index.rooms) : null;
     const shown = rooms && !ui.allRooms ? rooms.slice(0, 3) : rooms;
     const more = rooms && rooms.length > 3 && !ui.allRooms
-        ? `<span class="place-sheet-note"><button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="all-rooms">${escapeHtml(fmt('All {n} ›', { n: rooms.length }))}</button></span>` : '';
+        ? `<span class="place-sheet-note"><button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="all-rooms">${escapeHtml(fmt('All {n}', { n: rooms.length }))}${doorSignHtml()}</button></span>` : '';
     // No room yet: the list under the door says so (placeRoomsHtml), once.
     return `<div class="ui-action-row"><button type="button" class="btn btn-default btn-sm" data-primary data-place-act="open-latest"${rooms?.length ? '' : ' data-disabled'}>${tr('places.rooms.open', 'Open conversation')}</button>${more}</div>
         ${placeRoomsHtml({ ...index, rooms: shown })}`;
@@ -70,12 +70,12 @@ function conversationsHtml(ui) {
  *  and the way to the whole Notes section; no notes yet shows the way to writing the first one. */
 function notesPreviewHtml(place) {
     const notes = place.notes || [];
-    const door = (words) => `<button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="show-notes">${words}</button>`;
-    if (!notes.length) return `<p class="place-sheet-note">${tr('places.notes.none', 'No notes of its own yet.')} ${door(tr('places.notes.add', 'Add a note ›'))}</p>`;
+    const door = (words) => `<button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="show-notes">${words}${doorSignHtml()}</button>`;
+    if (!notes.length) return `<p class="place-sheet-note">${tr('places.notes.none', 'No notes of its own yet.')} ${door(tr('places.notes.add', 'Add a note'))}</p>`;
     const block = (list, owner) => (list.length ? `<div class="place-note place-note-preview${owner ? ' is-owner' : ''}"><p data-i18n-authored>${list.map((note) => escapeHtml(note.text)).join('\n')}</p>${owner
         ? '' : `<div class="place-note-foot">${chipHtml(listWords([...new Set(list.map((note) => authorWord(note.author)))]), 'neutral')}</div>`}</div>` : '');
     return `${block(notes.filter((note) => OWNER_VOICE.has(note.author)), true)}${block(notes.filter((note) => !OWNER_VOICE.has(note.author)), false)}
-        <p class="place-sheet-note">${escapeHtml(fmt(notes.length === 1 ? '{n} note of its own' : '{n} notes of its own', { n: notes.length }))} · ${door(tr('places.notes.all', 'All notes ›'))}</p>`;
+        <p class="place-sheet-note">${escapeHtml(fmt(notes.length === 1 ? '{n} note of its own' : '{n} notes of its own', { n: notes.length }))} · ${door(tr('places.notes.all', 'All notes'))}</p>`;
 }
 
 /** The circle this place is in, as a choice (another circle, or none, moves the place), the circle's words (the
@@ -89,7 +89,7 @@ function circleHtml(place, ui) {
     const choice = circles ? `<select class="ui-control" data-place-circle aria-label="${escapeHtml(tr('places.circle', 'Circle'))}">${options.map((option) =>
         `<option value="${escapeHtml(option.value)}"${option.value === (circle?.id || '') ? ' selected' : ''}${option.authored ? ' data-i18n-authored' : ''}>${escapeHtml(option.label)}</option>`).join('')}</select>`
         : ui.circlesFailed ? '' : `<span class="place-sheet-note" role="status">${tr('circles.reading', 'Reading circles…')}</span>`;
-    const edit = circle ? `<button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="edit-circle">${tr('places.circle.edit', 'Edit in circle ›')}</button>` : '';
+    const edit = circle ? `<button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="edit-circle">${tr('places.circle.edit', 'Edit in circle')}${doorSignHtml(true)}</button>` : '';
     // A failed read of the circles says so beside the way to read them again (any circles read before stay chosen).
     const failed = ui.circlesFailed ? `${statusLine({ text: tr('circles.unavailable', 'Circles could not be read.'), tone: 'warn' })}
         <div class="place-sheet-actions"><button type="button" class="btn btn-default btn-sm" data-place-act="read-circles">${escapeHtml(tr('places.retry', 'Try again'))}</button></div>` : '';
@@ -126,12 +126,12 @@ function stateHtml(place, ui) {
     // is changed; the stored choice stays chosen in the strip above it. Active with no kind checked claims no wake
     // (the list says that setting).
     const quiet = place.quiet;
-    const door = quiet?.door === 'costs' ? ['open-costs', tr('places.costs.door', 'Costs ›')]
-        : quiet ? ['open-consciousness', tr('places.consciousness.door', 'Consciousness ›')] : null;
+    const door = quiet?.door === 'costs' ? ['open-costs', tr('places.costs.door', 'Costs')]
+        : quiet ? ['open-consciousness', tr('places.consciousness.door', 'Consciousness')] : null;
     const note = quiet ? tr(quiet.note, quiet.note)
         : place.state === 'active' && noKindChecked(place) ? tr('places.state.active.unchecked', ACTIVE_UNCHECKED_NOTE)
             : state?.note || 'Its state could not be read.';
-    const doorHtml = door ? ` <button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="${door[0]}">${escapeHtml(door[1])}</button>` : '';
+    const doorHtml = door ? ` <button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="${door[0]}">${escapeHtml(door[1])}${doorSignHtml(true)}</button>` : '';
     return `<div class="settings-effort-card place-state">
             <label id="place-state-label">What it does here</label>
             ${group}

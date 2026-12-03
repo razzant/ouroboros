@@ -7,6 +7,7 @@ import { harnessIdentityMarkup, identityPartsHtml, META_PART_SEPARATOR } from '.
 import { DEFAULT_API_PROVIDER, connectionParts, routeModelFields } from './route_editor_primitives.js';
 import { modelTariffText, rowIdentity, rowStatus } from './subagent_status_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
+import { doorNameHtml } from './page_icons.js';
 
 export const FILTERS = [
     ['all', 'All'],
@@ -44,7 +45,7 @@ export function listRate(row, state) {
 /**
  * A list head's facts a read can change: its name and its marks, the mark of its source, and the
  * identity line with the rate. The list draws them and patches them from here, so the two never
- * disagree.
+ * disagree. The door's sign follows the name, before its chips: the head's switch alone ends the row.
  */
 export function listHeadFacts(row, state, name) {
     const identity = rowIdentity(row, state);
@@ -56,7 +57,7 @@ export function listHeadFacts(row, state, name) {
         : '';
     return {
         name,
-        title: `${escapeHtml(name)}${row.review_eligible === true ? chip('Reviewer') : ''}`
+        title: `<span>${doorNameHtml(name)}</span>${row.review_eligible === true ? chip('Reviewer') : ''}`
             + `${status.tone === 'warn' ? chip(status.label, 'warn') : ''}`,
         mark: harnessIdentityMarkup(identity.harnessId, {
             label: identity.label,

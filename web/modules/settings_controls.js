@@ -3,6 +3,7 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './consciousness_api.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import { isDoorId, settingsDoorName } from './settings_pages.js';
+import { doorSignHtml } from './page_icons.js';
 import { rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
 import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
@@ -716,9 +717,9 @@ function parseTyped(row, text, unit = null) {
     return { value: factor === 1 ? number : Math.round(number * factor) };
 }
 
-/** The sign at the end of a row that leads somewhere, one for every page (settings.css draws it as the home's two
- *  glyphs): › opens a page of Settings, ↗ (`data-out`) leaves Settings. `to` is a Settings path or a door id. */
-export const doorSign = (to = '') => `<span class="settings-row-chevron" aria-hidden="true"${isDoorId(to) ? ' data-out' : ''}>›</span>`;
+/** The sign at the end of a row that leads somewhere, the shared door sign (ui.css .ui-door-sign): the chevron opens a
+ *  page of Settings, ↗ leaves Settings. `to` is a Settings path or a door id. */
+export const doorSign = (to = '') => doorSignHtml(isDoorId(to));
 
 function controlHtml(row, control, ctx) {
     const id = rowDomId(row);

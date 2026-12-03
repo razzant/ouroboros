@@ -47,6 +47,21 @@ test('Sources keeps a door focused during a pending return read, without taking 
     view.destroy();
 });
 
+// Where each footer door leads (#4373 item 8): Made here and the skills folder's own page stay in Extensions (the
+// chevron), Permissions and checks leaves for Settings (↗).
+test("Sources' footer doors say where each leads: two stay in Extensions, Permissions leaves", async (t) => {
+    const { mount } = setup(t);
+    const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
+        catalog: async () => CATALOG, installedSkills: () => [] } });
+    await view.show({});
+    const kind = (action) => {
+        const sign = mount.querySelector(`[data-source-action="${action}"]`).querySelector('.ui-door-sign');
+        return sign ? (sign.hasAttribute('data-out') ? 'out' : 'in') : 'none';
+    };
+    assert.deepEqual(['made_here', 'auto_grant', 'skill_sources'].map(kind), ['in', 'out', 'in']);
+    view.destroy();
+});
+
 test('Sources translates its Made here sentence on language and dictionary changes without replacing its doors', async (t) => {
     const { mount, document, window } = setup(t);
     document.documentElement = new NodeStub('html');
@@ -146,9 +161,9 @@ test('a row a build supplied says so; it keeps its trust value and ⋯ like any 
 
 test('trust is a setting on the right, marked suggested until the owner confirms the hub rows', () => {
     const suggested = renderSourceRow(source('ouroboros'), {});
-    assert.match(suggested, /class="[^"]*skills-trust-value is-suggested[^"]*" data-source-action="trust" data-source-id="ouroboros"[^>]*>Installs without review \(suggested\) ›</);
+    assert.match(suggested, /class="[^"]*skills-trust-value is-suggested[^"]*" data-source-action="trust" data-source-id="ouroboros"[^>]*>Installs without review \(suggested\)<span class="ui-door-sign" aria-hidden="true"><svg /);
     const confirmed = renderSourceRow(source('clawhub'), {});
-    assert.match(confirmed, /class="[^"]*skills-trust-value[^"]*" data-source-action="trust"[^>]*>Reviews each skill ›</);
+    assert.match(confirmed, /class="[^"]*skills-trust-value[^"]*" data-source-action="trust"[^>]*>Reviews each skill<span class="ui-door-sign" aria-hidden="true"><svg /);
     assert.deepEqual(unconfirmedHubRows(SOURCES).map((row) => row.id), ['ouroboros', 'ouroboros-community']);
     assert.deepEqual(unconfirmedHubRows(SOURCES.map((row) => ({ ...row, confirmed: true }))), []);
 });

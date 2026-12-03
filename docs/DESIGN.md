@@ -2476,9 +2476,9 @@ room: Resume continues it). A passed deadline drops those sentences, that advice
 work's projection offers, on the shared task controls: Resume, Stop now after the shared confirmation, Close for a
 passed deadline. They stay, disabled, while the socket is closed or the newest state read failed, and a press of one
 disables the others until it settles; a press made on another surface shows at the next state read, and every press
-checks again. `Costs ›` stands while the next step is a limit Costs edits (the allowance and the total budget open
-their rows; the limit it started with opens the tab; a work's own cap is raised in chat); while the total budget holds
-it with nothing left `Costs ›` is the primary and Resume a neutral capsule that stays pressable, and with room again
+checks again. The `Costs` door stands while the next step is a limit Costs edits (the allowance and the total budget
+open their rows; the limit it started with opens the tab; a work's own cap is raised in chat); while the total budget
+holds it with nothing left that door is the primary and Resume a neutral capsule that stays pressable, and with room again
 Resume leads. The task door “Open in Main ↗” ends the row; the controls wrap and, under a finger, each reaches the touch
 minimum. A keyboard opening of the Shade lands on the block's first control, and its confirmation keeps the Shade open.
 
@@ -2552,10 +2552,10 @@ and never makes that Connect eligible to be sent again.
 ##### Place sheet
 
 Title: the row's name; meta: service and state. First the context: the circle as a choice (a
-change moves the place), “Edit in circle ›”, its words in two lines with who wrote them and who
+change moves the place), the door “Edit in circle”, its words in two lines with who wrote them and who
 placed the place (an Ouroboros placement offers “Keep it in {circle}”), the place's own notes in
 brief in their authors' voices and the description; then “Open conversation”, three recent rows,
-“All N ›”. More › Model holds only the place's own model: empty, its placeholder and help say what
+“All N”. More › Model holds only the place's own model: empty, its placeholder and help say what
 it uses, “Uses {circle}'s model: {model}” or “Uses the consciousness model: {model}”, and clearing
 the field returns the place to that.
 
@@ -2586,7 +2586,7 @@ Beside the kinds, explain an unfinished import or older choice with unchecked su
 Checked kinds apply equally to text from people and bots. The bot kind adds every bot message and is required
 for voice calls from bots. At its own wake the mind decides which other events to read.
 A cause that keeps the place quiet (the host's `quiet`: the switch off, Panic, the allowance spent, Advises) is the
-meta line's state and one sentence under the state strip with its door (`Consciousness ›`, or `Costs ›` for the
+meta line's state and one sentence under the state strip with its door (`Consciousness`, or `Costs` for the
 allowance; no second switch); the strip keeps the stored choice chosen, the wake note says nothing here wakes it
 while consciousness is off, and the conversation's state card says the same sentence. With no kind checked Active's
 note claims no wake; the wake note and state card say an ongoing conversation can still wake it (owner 16.11: the full
@@ -4047,8 +4047,8 @@ its controls (Dashboard › Consciousness), “Its own wakes” then
 “Wakes in places” (three rows each, Dashboard's empty sentences, one coverage or failure above both; a place's row is a
 door to that place's sheet (Active · Silent · Paused there), read from the places at the press: a
 failed read says so on that line, a place gone since disables its row; an own wake's row is a door to its card in Main),
-`Dashboard ›`, `Costs ›` while the allowance is the next step and no held wake's block says so,
-and, during a campaign, `Evolution ›`
+the doors `Dashboard`, `Costs` while the allowance is the next step and no held wake's block says so,
+and, during a campaign, `Evolution`
 (`web/modules/consciousness_status.js`). Evolve and Review live in Dashboard › Evolution (`Run review…` opens
 `/review`'s picker).
 **A computer that stops answering** is said under the bar, in flow, its height reserved so nothing is covered, on the
