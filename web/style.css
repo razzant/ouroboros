@@ -7860,16 +7860,19 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 .toast > .toast-dismiss { --control-pad-x: 0; grid-column: 2; grid-row: 1 / span 2; width: var(--control-h); color: var(--text-meta); }
 .toast > .toast-dismiss:not(:disabled):hover { background: transparent; color: var(--text-primary); }
 .toast > .toast-dismiss > svg { width: 16px; height: 16px; }
-/* The page's stack ends 18 px above the screen's bottom, as it keeps from its right, and the notices it keeps scroll
-   there as one column: every word and close button is reached by wheel, touch or keyboard (toast.js names it a region
-   once cut). A scrolling box clips what it holds, so its padding is the toasts' shadow room (the float shadow, 18px
-   down and 44px of blur): left and below them, and the 18 px to the right edge that `right` kept before. Room notices
-   keep their own place. */
+/* The page's stack ends 18 px above the screen's bottom, as it keeps from its right (below an open room sheet, at that
+   room's composer where it stands higher: toast.js --toast-lift), and the notices it keeps scroll there as one column:
+   every word and close button is reached by wheel, touch or keyboard (toast.js names it a region once cut). A
+   scrolling box clips what it holds, so its padding is the toasts' shadow room (the float shadow, 18px down and 44px
+   of blur): left and below them, and the 18 px to the right edge that `right` kept before; below them never more than
+   the column's own room, since a box is never shorter than its padding and the column ends where it must (a composer
+   under an open sheet). Room notices keep their own place. */
 #toast-stack {
     inset-inline-end: 0;
     box-sizing: border-box;
-    max-height: calc(var(--vvh) - var(--toast-top) - var(--inset-bottom) - 18px);
-    padding-block: 0 62px;
+    --toast-room: calc(var(--vvh) - var(--toast-top) - var(--inset-bottom) - 18px - var(--toast-lift, 0px));
+    max-height: var(--toast-room);
+    padding-block: 0 min(62px, var(--toast-room));
     padding-inline: 44px 18px;
     overflow-y: auto;
     overscroll-behavior: contain;
