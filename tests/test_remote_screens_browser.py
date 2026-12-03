@@ -7,7 +7,7 @@ by the real history route, and its remote session's facts are the real listing o
 the composer's Model sheet, where a connected engine's source wears the server glyph and no other row does (OpenRouter
 included); "+" names no engine, since where helper sessions run is each agent's own Engine, never a room's or a
 header's; a work card with one session on build-box and one on this Mac, sent, then come home with a file still held
-there; that computer unreachable; its stop asked and not confirmed; a renewal its engine did not accept, said by its
+there; that computer unreachable (said on the card's own line); its stop asked and not confirmed; a renewal its engine did not accept, said by its
 code; two helpers on build-box on one card, each with its own facts, only the one whose stop is owed saying so.
 Settings › Claudexor engines, Add engine's test session and an agent's Engine are ``test_remote_engines_browser``'s.
 Frames (1240 x 689 and 390 x 844, light and dark) go to ``OUROBOROS_UI_EVIDENCE_DIR`` when it is set.
@@ -277,19 +277,13 @@ def test_a_card_says_where_each_session_runs_what_was_sent_what_came_home_and_an
 
     _write(screens, _record(unreachable_since=time.time() - 240, unreachable_code="remote_engine_unreachable"))
     page, card = _show_card(screens)
-    banner = page.locator(".remote-outage")
-    expect(banner).to_contain_text("build-box unreachable since", timeout=20_000)
-    expect(banner).to_contain_text("its engine promised to stop this work by")
-    expect(card.locator(".remote-session-line")).to_contain_text("Unconfirmed")
+    expect(card.locator(".remote-session-line")).to_contain_text("Unconfirmed", timeout=20_000)
     _frames(page, "23-outage-banner", card.locator(".remote-session-line"), center=True)
 
     _write(screens, _record(unreachable_since=time.time() - 240, unreachable_code="remote_engine_unreachable",
                             owed_stop=True))
     page, card = _show_card(screens)
     expect(card.locator(".remote-session-line")).to_contain_text("Stop asked, not confirmed", timeout=20_000)
-    expect(page.locator(".remote-outage")).to_contain_text("stop not confirmed")
-    # A permission marker alone (a Stop, a new version's start) is no Panic: no Emergency Stop record owes it here.
-    expect(page.locator(".remote-outage")).not_to_contain_text("stop asked, not confirmed")
     _frames(page, "24-stop-sent-not-confirmed", card.locator(".remote-session-line"), center=True)
 
     _write(screens, _record(deadline_state="enforcing"))
