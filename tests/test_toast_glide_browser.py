@@ -2912,7 +2912,7 @@ BESIDE_SIDEBAR = """async ({ dir, host, count, unbound }) => {
     if (host) root.dataset.telegramFullscreen = host; else delete root.dataset.telegramFullscreen;
     let lift = document.getElementById('lift-docked-bound');
     if (!lift) { lift = document.createElement('style'); lift.id = 'lift-docked-bound'; document.head.append(lift); }
-    lift.textContent = unbound ? 'html[data-layout="docked"]:has(#primary-sidebar) #toast-stack { max-inline-size: none; }' : '';
+    lift.textContent = unbound ? 'html[data-layout="docked"] #toast-stack { max-inline-size: none; }' : '';
     const stack = document.getElementById('toast-stack');
     stack?.querySelectorAll('.toast').forEach((toast) => toast.dispose());
     const { showToast } = await import('/static/modules/toast.js');
