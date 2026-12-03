@@ -259,7 +259,7 @@ def test_a_later_page_of_a_proposal_whose_state_changed_is_refused_never_joined(
     _pages, again = _proposal(tmp_path, **proposal)
     assert f"acting selection now: {chosen['node_id']} (shown=True, replaces 2)" in again
     assert _memory_read(ctx, node_id=g, fingerprint=fingerprint).startswith(
-        "⚠️ TOOL_ARG_ERROR: fingerprint continues a proposed_selection read")
+        "⚠️ TOOL_ARG_ERROR: fingerprint continues a row window, a proposed_selection read")
 
 
 def test_a_complete_first_proposal_still_names_the_fingerprint_an_explicit_later_range_needs(tmp_path, monkeypatch):
