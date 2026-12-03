@@ -33,10 +33,11 @@ export function setting(items = [apiRow(), sessionRow()]) {
 // A small event surface for the real editor binder. Only the controls these
 // tests operate are parsed; rendered geometry/chooser behavior is browser QA.
 export function accessEditorDom() {
-    const field = (name) => ({
-        dataset: { subagentField: name }, attributes: {}, listeners: {},
+    const field = (name, attributes = {}) => ({
+        dataset: { subagentField: name }, attributes, listeners: {},
         addEventListener(type, handler) { this.listeners[type] = handler; },
         setAttribute(name, value) { this.attributes[name] = value; },
+        hasAttribute(name) { return name in this.attributes; },
         emit(type, value, event = {}) { this.listeners[type]({ target: { value }, ...event }); },  // event: a pick's detail, a paste's inputType
         toggle(checked) { this.listeners.change({ target: { checked } }); },
     });
@@ -56,8 +57,9 @@ export function accessEditorDom() {
         set innerHTML(html) {
             markup = html;
             rows = [...html.matchAll(/<article[^>]*data-subagent-row="([^"]+)"[^>]*>([\s\S]*?)<\/article>/g)].map((match) => {
-                const fields = new Map([...match[2].matchAll(/data-subagent-field="([^"]+)"/g)]
-                    .map((entry) => [entry[1], field(entry[1])]));
+                // Each control with the description its markup states (a field with words of its own names them there).
+                const fields = new Map([...match[2].matchAll(/<[^>]*data-subagent-field="([^"]+)"[^>]*>/g)].map((entry) => [entry[1],
+                    field(entry[1], Object.fromEntries([...entry[0].matchAll(/(aria-describedby)="([^"]+)"/g)].map(([, name, value]) => [name, value])))]));
                 const duplicate = field('duplicate');
                 const meta = { dataset: {}, toggleAttribute() {}, textContent: '' };
                 const facts = { textContent: '' };
@@ -75,8 +77,6 @@ export function accessEditorDom() {
                         if (selector === '[data-subagent-status]') return status;
                         if (selector === '[data-subagent-status-reason]') return reason;
                         if (selector === '[data-subagent-last-review]') return lastReview;
-                        const id = selector.match(/^\[id="([^"]+)"\]$/)?.[1];  // a description the row's markup holds
-                        if (id) return match[2].includes(`id="${id}"`) ? { id } : null;
                         return fields.get(selector.match(/data-subagent-field="([^"]+)"/)?.[1]) || null;
                     },
                     querySelectorAll: (selector) => selector === '[data-subagent-field]' ? [...fields.values()] : [],

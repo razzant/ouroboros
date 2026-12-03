@@ -472,8 +472,8 @@ function rowDetailsHtml(row, state, rowKey) {
 }
 
 // An on/off that writes at once is the shared switch; one that is a field of a form with its own Save is a checkbox.
-export function toggleHtml(field, label, checked, live, recheckId = '') {
-    const attrs = `type="checkbox" data-subagent-field="${field}"${recheckId ? ` data-recheck-mark="${escapeHtml(recheckId)}"` : ''} aria-label="${escapeHtml(label)}"${checked ? ' checked' : ''}`;
+export function toggleHtml(field, label, checked, live, recheckId = '', described = '') {
+    const attrs = `type="checkbox" data-subagent-field="${field}"${recheckId ? ` data-recheck-mark="${escapeHtml(recheckId)}"` : ''} aria-label="${escapeHtml(label)}"${described ? ` aria-describedby="${described}"` : ''}${checked ? ' checked' : ''}`;
     return live ? `<label class="ui-switch"><input ${attrs} role="switch" aria-checked="${checked}"${field === 'enabled' ? ' data-entry-switch' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>`
         : `<input class="ui-checkbox" ${attrs}>`;
 }
@@ -567,11 +567,11 @@ function subagentFormParts(row, state, index) {
                     ? field('Account', selectHtml(`data-subagent-field="account" aria-label="Account for Subagent ${ordinal}"`, [{ label: '', options: profileOptions }], row.route.credential_profile_id || ''))
                     : ''}
                 ${field('Reasoning effort', `<span class="available-subagent-effort-facet" data-subagent-effort-facet data-named="${escapeHtml(namedRowEffort(row))}">${effortFacetHtml(row, ordinal)}</span>`)}
-                ${session ? field('Access', selectHtml(`id="actor-${escapeHtml(rowKey)}-access" data-subagent-field="access" aria-label="Access for Subagent ${ordinal}"`, [{ label: '', options: ACCESS_CHOICES }], row.access || 'full')) : ''}
+                ${session ? field('Access', selectHtml(`id="actor-${escapeHtml(rowKey)}-access" data-subagent-field="access" aria-label="Access for Subagent ${ordinal}" aria-describedby="actor-${escapeHtml(rowKey)}-meta actor-${escapeHtml(rowKey)}-access-help"`, [{ label: '', options: ACCESS_CHOICES }], row.access || 'full')) : ''}
                 ${reviewDeliveryHtml(row, state, index)}
             </div>`,
         purpose: (label, asked = false) => `<label class="available-subagent-purpose ui-field">${label}
-                <textarea class="ui-control" data-subagent-field="recommended_use" rows="1" aria-label="Description for Subagent ${ordinal}"${asked ? '' : ` placeholder="${ASK_PURPOSE}"`}>${escapeHtml(row.recommended_use)}</textarea>
+                <textarea class="ui-control" data-subagent-field="recommended_use" rows="1" aria-label="Description for Subagent ${ordinal}"${asked ? ` aria-describedby="actor-${escapeHtml(rowKey)}-meta actor-${escapeHtml(rowKey)}-recommended_use-help"` : ` placeholder="${ASK_PURPOSE}"`}>${escapeHtml(row.recommended_use)}</textarea>
                 ${asked ? `<span class="ui-field-help" id="actor-${escapeHtml(rowKey)}-recommended_use-help">${ASK_PURPOSE}</span>` : ''}</label>`,
         meta: `<div id="actor-${escapeHtml(rowKey)}-meta" class="available-subagent-meta ui-field-help" data-subagent-meta${meta.qualifier ? ' data-availability-qualifier' : ''}${meta.tone ? ` data-tone="${escapeHtml(meta.tone)}"` : ''}${meta.text ? '' : ' hidden'}>${escapeHtml(meta.text)}</div>`,
         more: `${processingDetailsHtml(`data-subagent-field="processing_preference" aria-label="Processing for Subagent ${ordinal}"`, row.processing_preference, state.processingPreference, { helper: true })}
@@ -606,10 +606,11 @@ function agentPageHtml(row, state, index, live) {
     const recheck = saved?.rechecks_flags === true
         || (saved?.route.kind === ROUTE_KIND_API_MODEL && saved.delivery === 'packet' && saved.enabled !== false);
     const use = (field, title, meta, checked) => {
-        const box = toggleHtml(field, title, checked, live, field === 'rechecks_flags' ? row.subagent_id : '');
+        const id = `actor-${escapeHtml(row._uiKey || row.subagent_id)}`;
+        const box = toggleHtml(field, title, checked, live, field === 'rechecks_flags' ? row.subagent_id : '', `${id}-meta ${id}-${field}-help`);
         const tag = live ? 'div' : 'label';  // a draft's box is a field of the form, so its whole row is its label
         return `<${tag} class="ui-row settings-row agent-use" data-kind="switch"${meta ? '' : ' data-no-meta'}><span class="ui-row-title">${title}</span>
-            <span class="ui-row-meta" id="actor-${escapeHtml(row._uiKey || row.subagent_id)}-${field}-help"><span>${escapeHtml(meta)}</span></span>${live ? `<div class="ui-row-actions">${box}</div>` : box}</${tag}>`;
+            <span class="ui-row-meta" id="${id}-${field}-help"><span>${escapeHtml(meta)}</span></span>${live ? `<div class="ui-row-actions">${box}</div>` : box}</${tag}>`;
     };
     const card = (title, body, lead = '') => `<section class="ui-card settings-card"><h3 class="settings-card-title agents-card-title">${title}</h3>
         ${lead ? `<p class="settings-card-lead">${lead}</p>` : ''}${body}</section>`;
@@ -831,8 +832,7 @@ export function createAvailableSubagentsEditor({
             if (processingSummary) processingSummary.textContent = processingIntentLabel(row.processing_preference, state.processingPreference, { helper: true });
             el.toggleAttribute('data-invalid', judged);
             el.querySelectorAll('[data-subagent-field]').forEach((field) => {
-                const ids = ['meta', `${field.dataset.subagentField}-help`].map((part) => `actor-${row._uiKey || row.subagent_id}-${part}`);
-                field.setAttribute('aria-describedby', ids.filter((id) => el.querySelector(`[id="${id}"]`)).join(' '));  // the row's meta, then the field's own words
+                if (!field.hasAttribute('aria-describedby')) field.setAttribute('aria-describedby', `actor-${row._uiKey || row.subagent_id}-meta`);  // a field with words of its own names them and the meta where it is rendered
                 if (field.dataset.subagentField !== 'recommended_use') field.setAttribute('aria-invalid', String(judged));
             });
             const status = rowStatus(row, state);
