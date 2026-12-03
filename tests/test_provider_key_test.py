@@ -568,7 +568,14 @@ def test_openai_class_probe_is_one_minimal_attempt(monkeypatch, model, settings,
     for forbidden in ("tools", "reasoning", "reasoning_effort", "temperature", "response_format", "web_search"):
         assert forbidden not in payload
     if model == "openai/test":
-        assert payload["extra_body"] == {"provider": {"allow_fallbacks": False}}
+        assert payload["extra_body"] == {
+            "provider": {"allow_fallbacks": False},
+            "plugins": [{"id": "context-compression", "enabled": False}],
+        }
+        assert payload["extra_body"]["plugins"][0]["enabled"] is False
+        assert payload["extra_body"]["provider"]["allow_fallbacks"] is False
+    else:
+        assert "extra_body" not in payload
     request, scope = observed[0]
     assert request.max_completion_tokens == 16
     assert request.source == "provider_test"
