@@ -1400,3 +1400,32 @@ def test_only_the_readers_own_call_ids_replay_as_objects(call_id, own):
             render = _vendor_render(path)
             vendor = {"messages": rows, "tools": [_tool("get_time", {"zone": {"type": "string"}})], "enable_thinking": False}
             assert served_formatter_call(render)(None, **vendor) == _the_targets_formatter_call(render)(None, **vendor), name
+
+
+@pytest.mark.parametrize("key", ["room ", " room"], ids=["trailing-space", "leading-space"])
+def test_a_bare_key_with_whitespace_at_its_edge_keeps_the_call_text(tmp_path, monkeypatch, key):
+    """Review gtc-r3, Astra: the template prints every key bare (``escape_keys=False``), so an argument named
+    ``"room "`` comes back as ``{room :2}`` and ``" room"`` as ``{ room:2}``; read as ``room`` the call would reach the
+    tool under another name. Whitespace between a brace or comma and a bare key, or between a bare key and its colon,
+    keeps the reply text, as the quoted spellings of those names already do."""
+    tools = [_tool("shape", {"headers": {"type": "object"}})]
+    printed = _gemma4_turn(_vendor_render(GEMMA4_TEMPLATE), [("shape", {"headers": {key: 2}})])
+    quoted = f"<|tool_call>call:shape{{headers:{{{Q}{key}{Q}:2}}}}<tool_call|>"
+    ask = _local_lane(tmp_path, monkeypatch, [printed, quoted])
+    for reply in (printed, quoted):
+        message, _payload = ask([{"role": "user", "content": "go"}], tools)
+        assert _shown(message) == (reply, "", []), reply
+
+
+@pytest.mark.parametrize("arguments,read", [
+    ("{room:2}", {"room": 2}), ("{a:1,b:2}", {"a": 1, "b": 2}), (f"{{a:1,{Q}b{Q}:2}}", {"a": 1, "b": 2}),
+    (f"{{ {Q}b{Q}:2}}", {"b": 2}), ("{a: 1 ,b:2 }", {"a": 1, "b": 2}), ("{ }", {}),
+    ("{a:1, b:2}", None), ("{ a:1}", None), ("{a :1}", None), ("{a:1,b\t:2}", None), ("{a:1,\nb:2}", None),
+], ids=["bare", "two-bare", "quoted-after-comma", "space-before-quoted", "space-around-values", "empty-object",
+        "space-before-second-bare", "space-before-first-bare", "space-before-colon", "tab-before-colon",
+        "newline-before-bare"])
+def test_whitespace_is_formatting_only_where_no_bare_key_can_hold_it(arguments, read):
+    """Around a value, or before a quoted key, whitespace cannot belong to a name and is formatting; at a bare key's
+    edges it could, so the call stays text there."""
+    reply = f"<|tool_call>call:shape{arguments}<tool_call|>"
+    assert _read(reply, declared=("shape",)) == (("", "", [("shape", read)]) if read is not None else (reply, "", []))

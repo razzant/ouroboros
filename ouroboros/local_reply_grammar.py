@@ -147,9 +147,12 @@ def _gemma4_value(text: str, i: int) -> Tuple[Any, int]:
 def _gemma4_object(text: str, i: int) -> Tuple[Dict[str, Any], int]:
     """The object at ``text[i] == "{"``: keys bare as the template writes them or quoted (``<|"|>``, ``"``, ``'``) as
     the model sometimes does (gemma4.cpp:35-41). A key given twice, or one the template cannot print back as itself
-    (``_bare``: its replay would name other keys), makes the writing unreadable."""
+    (``_bare``: its replay would name other keys), makes the writing unreadable; so does whitespace at a bare key's
+    edges, which the template never prints and which could be the name's own. Around values and before a quoted key
+    whitespace is formatting."""
     out: Dict[str, Any] = {}
-    i = _SPACE.match(text, i + 1).end()
+    start = i + 1
+    i = _SPACE.match(text, start).end()
     if text.startswith("}", i):
         return out, i + 1
     while True:
@@ -162,9 +165,9 @@ def _gemma4_object(text: str, i: int) -> Tuple[Dict[str, Any], int]:
                 break
         else:
             bare = _BARE_KEY.match(text, i)
-            if not bare:
-                raise ValueError(f"key at {i}")
-            key, i = bare.group(0).strip(), bare.end()
+            if not bare or i > start or bare.group(0) != bare.group(0).rstrip():
+                raise ValueError(f"bare key at {start} with whitespace at its edge, or none")
+            key, i = bare.group(0), bare.end()
         if not text.startswith(":", i) or key in out or not _bare(key):
             raise ValueError(f"key {key!r} at {i}")
         out[key], i = _gemma4_value(text, _SPACE.match(text, i + 1).end())
@@ -173,7 +176,8 @@ def _gemma4_object(text: str, i: int) -> Tuple[Dict[str, Any], int]:
             return out, i + 1
         if not text.startswith(",", i):
             raise ValueError(f"object member ends at {i}")
-        i = _SPACE.match(text, i + 1).end()
+        start = i + 1
+        i = _SPACE.match(text, start).end()
 
 
 def _gemma4_call_at(text: str, i: int) -> Tuple[str, Dict[str, Any], int]:
