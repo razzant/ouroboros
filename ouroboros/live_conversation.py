@@ -19,7 +19,9 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 from ouroboros.contracts.live_conversation import LiveConfig, LiveOptions
-from ouroboros.contracts.realtime import RealtimeSetupError, canonical_json
+from ouroboros.contracts.realtime import RealtimeControl, RealtimeSetupError, canonical_json
+from ouroboros.realtime_credentials import (credential_apis, granted_credential_values, provider_endpoint,
+                                            require_credential_source)
 from ouroboros.realtime_setup import (CALL_ENDED_UNSTARTED, _LoopWork, call_ending, loaded_provider, rows_for_engine,
                                       ending_notice)
 from ouroboros.realtime_session import joined
@@ -77,14 +79,13 @@ def call_offer(config: LiveConfig) -> dict:
     try:
         provider = loaded_provider(config.provider)
         provider["catalog"].model(config.model)
+        required, endpoint = provider["catalog"].credential_settings, provider_endpoint(provider)
+        require_credential_source(required, endpoint=endpoint)
+        available = any(all(values.get(key) for key in required) for values in (
+            granted_credential_values(api, required, endpoint) for api in credential_apis(provider)))
     except RealtimeSetupError as exc:
         return {"offered": False, "reason": exc.code, "detail": str(exc).removeprefix(exc.code + ": ")}
-    from ouroboros.extension_registry_state import _extensions, _lock
-    with _lock:
-        bundle = _extensions.get(provider["skill"])
-        apis = tuple(getattr(bundle, "api_instances", ()))
-    required = provider["catalog"].credential_settings
-    if not any(all(values.get(key) for key in required) for values in (api.get_settings(required) for api in apis)):
+    if not available:
         return {"offered": False, "reason": "credential", "detail": "Grant this engine its credential in Skills."}
     return {"offered": True, "reason": "", "detail": ""}
 
@@ -511,7 +512,7 @@ class ConversationHost:
                 self._cancelled_mail = rows_for_engine(rows, vision=self.model.vision, schemas=self.schemas)
                 raise
             if controls.get("finalize_now") or controls.get("owner_stop"):
-                raise RealtimeSetupError("owner_stop", "ordinary owner control ended the call")
+                raise RealtimeControl("owner_stop", "ordinary owner control ended the call")
             # A live delta reaches the engine as it can take it: an image attached in the room is a caption for a
             # blind engine (R15-1); the canonical rows above keep the image.
             return rows_for_engine(rows, vision=self.model.vision, schemas=self.schemas)
@@ -564,7 +565,7 @@ class ConversationHost:
             try:
                 reason = waiter.control_reason(strict_current=True)
                 if reason:
-                    raise RealtimeSetupError(reason, "ordinary task control ended the call")
+                    raise RealtimeControl(reason, "ordinary task control ended the call")
             except StoreBusy as exc:
                 if exc.reason != "contention":
                     raise
@@ -579,7 +580,7 @@ class ConversationHost:
 
         while True:
             if self._end_reason is not None:
-                raise RealtimeSetupError(*self._end_reason)
+                raise RealtimeControl(*self._end_reason)
             if self._connection_ledger.failure is not None:  # connected time that could not be recorded ends the call
                 raise self._connection_ledger.failure
             reading = asyncio.create_task(asyncio.to_thread(probe))
@@ -597,7 +598,7 @@ class ConversationHost:
                     raise
                 await asyncio.sleep(.05)
             except BudgetExceeded as exc:
-                raise RealtimeSetupError("budget_exhausted", "The shared spending limit has been reached.") from exc
+                raise RealtimeControl("budget_exhausted", "The shared spending limit has been reached.") from exc
 
     async def watch_controls(self):
         while True:

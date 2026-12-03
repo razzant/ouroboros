@@ -12,6 +12,11 @@ const select = (name, label, rows, value) => {
     if (value && !choices.some(row => row.value === value)) choices.push({ value, label: `${value} (not available)` });
     return field(name, label, 'select', choices);
 };
+const credentialNote = (catalogs, provider) => {
+    const issue = catalogs?.find(row => row.id === provider)?.credential_issue;
+    return issue?.code === 'credential_source' ? issue.detail : '';
+};
+let formNumber = 0;
 
 export function callSettingsHtml(config) {
     const catalogs = config.catalogs || [];
@@ -45,8 +50,10 @@ export function callSettingsHtml(config) {
         : model?.facts?.basis === 'provider' ? 'provider tokens' : 'tokens';
     const memory = window ? `${catalog.label}: a declared window of about ${Number(window).toLocaleString('en-US')} ${unit}.`
         : 'The memory window for this selection is not known.';
+    const credential = credentialNote(catalogs, config.provider);
     return `<div class="settings-section-copy">Calls use this room’s ordinary memory and tools. Changes apply to the next call.</div>
         ${!catalog ? '<p class="settings-inline-note">The selected engine is not available. Choose another engine or check its status in Skills.</p>' : ''}
+        <p class="settings-inline-note" data-call-credential-note data-tone="warn" role="status"${credential ? '' : ' hidden'}>${esc(credential)}</p>
         <div class="form-grid two">${fields.map(spec => renderSafeField(spec, config, {fieldClass:'form-field'})).join('')}</div>
         ${notes.join('')}<p class="settings-inline-note" data-call-privacy>${esc(catalog?.privacy || '')}</p>
         <p class="settings-inline-note" data-call-memory>${esc(memory)} ${esc(model?.facts?.source || '')}</p>`;
@@ -74,7 +81,8 @@ export function mountCallSettings(form, { skill, env = globalThis, read = () => 
     const fields = form.querySelector('.form-grid');
     const save = form.querySelector('button[type="submit"]');
     const status = form.querySelector('[data-extension-settings-status]');
-    let disposed = false, draft, devices = null;
+    const noteId = 'call-credential-note-' + ++formNumber;
+    let disposed = false, draft, availability, devices = null;
     let stopDevices = () => {};
     // The declarative controls are placeholders until the catalog arrives. A failed catalog read must not strand a draft.
     form.dataset.extensionSettingsBlocked = '1';
@@ -82,8 +90,45 @@ export function mountCallSettings(form, { skill, env = globalThis, read = () => 
     save.disabled = true;
     const autosave = scheduleSave(form, save, env);
     function paint() {
+        const focused = form.ownerDocument.activeElement;
+        const name = fields.contains(focused) && focused.name;
         fields.classList.remove('two');
-        fields.innerHTML = callSettingsHtml(draft);
+        const note = fields.querySelector('[data-call-credential-note]');
+        if (note) {
+            // The live status is the mounted node itself: redraw the section around it so neither it nor an ancestor is ever removed from the document.
+            const template = fields.ownerDocument.createElement('template');
+            template.innerHTML = callSettingsHtml(draft);
+            const freshNote = template.content.querySelector('[data-call-credential-note]');
+            for (const child of Array.from(fields.childNodes)) if (child !== note) child.remove();
+            // Fresh nodes that precede the fresh note go before the mounted one; the rest follow it.
+            let anchor = note, behindNote = false;
+            for (const node of Array.from(template.content.childNodes)) {
+                if (node === freshNote) { behindNote = true; continue; }
+                if (!behindNote) fields.insertBefore(node, note);
+                else { fields.insertBefore(node, anchor.nextSibling); anchor = node; }
+            }
+        } else {
+            fields.innerHTML = callSettingsHtml(draft);
+        }
+        updateCredentialNote();
+        if (name) form.elements.namedItem(name)?.focus({preventScroll:true});
+    }
+    function updateCredentialNote() {
+        const note = fields.querySelector('[data-call-credential-note]');
+        const engine = form.elements.namedItem('provider');
+        const message = credentialNote(draft.catalogs, draft.provider);
+        note.id = noteId;
+        if (note.textContent !== message) note.textContent = message;
+        note.hidden = !message;
+        if (message) engine.setAttribute('aria-describedby', noteId);
+        else engine.removeAttribute('aria-describedby');
+    }
+    function refreshAvailability(catalogs) {
+        if (disposed || !Array.isArray(catalogs)) return;
+        availability = catalogs;
+        if (!draft) return;
+        draft.catalogs = catalogs;
+        updateCredentialNote();
     }
     const changed = event => {
         if (!draft || !autosaves(event.target.name)) return;
@@ -91,8 +136,6 @@ export function mountCallSettings(form, { skill, env = globalThis, read = () => 
             Object.assign(draft, collectSafeFieldValues(form, CONFIG_FIELDS));
             if (event.target.name === 'provider') draft.model = '';
             draft.voice = '';
-            const catalog = draft.catalogs?.find(row => row.id === draft.provider);
-            const model = catalog?.models.find(row => draft.model ? row.id === draft.model : row.default);
             draft.thinking = '';  // a new engine or model starts at its own default level
             paint();
         }
@@ -102,7 +145,7 @@ export function mountCallSettings(form, { skill, env = globalThis, read = () => 
     const ready = read().then(config => {
         if (disposed) return;
         if (!Array.isArray(config?.catalogs)) throw new Error('No call settings catalog');
-        draft = config;
+        draft = {...config, catalogs: availability ?? config.catalogs};
         paint();
         devices = form.ownerDocument.createElement('div');
         devices.innerHTML = devicesHtml();
@@ -114,7 +157,7 @@ export function mountCallSettings(form, { skill, env = globalThis, read = () => 
     }).catch(() => {
         if (!disposed) status.textContent = 'Call settings could not be read. Open this page again to retry.';
     });
-    return { ready, dispose() {
+    return { ready, refreshAvailability, dispose() {
         disposed = true;
         autosave.cancel();
         form.removeEventListener('change', changed);

@@ -1221,6 +1221,9 @@ class PluginAPIImpl:
             return self._runtime_closing or self._runtime_closed or self._skill in _unloading
 
     def get_settings(self, keys: Sequence[str]) -> Dict[str, Any]:
+        return self._get_settings(keys)
+
+    def _get_settings(self, keys: Sequence[str], *, validate=None) -> Dict[str, Any]:
         from ouroboros.realtime_credentials import session_settings
 
         with self._api_lock:
@@ -1230,9 +1233,11 @@ class PluginAPIImpl:
                 # Missing permission fails closed without leaking key presence.
                 return {}
             document = self._current_settings()
-            settings = session_settings(self, document)
             if self._runtime_unloading():
                 return {}
+            if validate is not None:
+                validate(document)
+            settings = session_settings(self, document)
             from ouroboros.telegram_owner_bot import hand_settings  # one bot, one local reader (its docstring)
             return hand_settings(self._skill, {key: settings[key] for key in self._readable_settings_keys(keys, document)
                                                if key in settings}, self._drive_root, claim=self._claim_bot_on_read)
