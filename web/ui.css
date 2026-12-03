@@ -2376,7 +2376,8 @@ html[data-layout="stack"] { --search-h: 44px; }
     overflow-y: auto;
     resize: vertical;
 }
-.available-subagent-meta { overflow-wrap: anywhere; }
+/* The card's lines under its fields break a word longer than the card is wide (a narrow, enlarged, translated card). */
+.available-subagent-meta, .available-subagent-purpose > .ui-field-help { overflow-wrap: anywhere; }
 /* A current exception in words (a specific refusal, a marked row switched off): the status title needs a hover a
    phone lacks. */
 .available-subagent-status-reason {
