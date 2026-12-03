@@ -152,7 +152,7 @@ test('the outage line and the Panic lines say when, and only what the engine con
 test('a room\'s card shows its session\'s facts by its delegated run, the foot line while unconfirmed, and the outage under the bar', async (t) => {
     const env = setup(t);
     const page = new NodeStub('div');
-    const note = new NodeStub('div'); note.className = 'chat-page-header';  // Main's bar: the outage line hangs under it
+    const note = new NodeStub('div'); note.className = 'chat-page-note';
     page.appendChild(note);
     env.document.body.appendChild(page);
     const card = (runId) => {
@@ -217,7 +217,7 @@ function cardWithRuns(page, runs) {
 }
 function roomPage(env) {
     const page = new NodeStub('div');
-    const note = new NodeStub('div'); note.className = 'chat-page-header';  // Main's bar: the outage line hangs under it
+    const note = new NodeStub('div'); note.className = 'chat-page-note';
     page.appendChild(note);
     env.document.body.appendChild(page);
     return { page, note };
@@ -723,20 +723,3 @@ test('only a state body carrying the list says a computer is saved: a room witho
     assert.equal(armed.size, 0, 'the last room closed takes the read with it');
 });
 
-test('a line kept while Main\'s bar is drawn anew hangs under the new bar', async (t) => {
-    const env = setup(t);
-    const { page, note: bar } = roomPage(env);
-    const api = { engineConnections: async () => ({ sessions: [], places: [], panic: [],
-        connections: [{ name: 'vps', owed_stops: { runs: 1, starts: 0 } }] }) };
-    const remote = createRemoteSessions({ page, records: new Map(), latest: () => STATE, api, win: null });
-    try {
-        remote.update();
-        await settle();
-        assert.ok(bar.querySelector('.remote-outage'));
-        bar.remove();
-        const fresh = new NodeStub('div'); fresh.className = 'chat-page-header';
-        page.appendChild(fresh);
-        remote.update();
-        assert.ok(fresh.querySelector('.remote-outage'), 'the kept line goes under the bar drawn anew');
-    } finally { remote.destroy(); }
-});

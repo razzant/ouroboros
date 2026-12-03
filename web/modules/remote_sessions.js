@@ -561,20 +561,8 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         if (entries.length || anyElsewhere) painted.add(record); else painted.delete(record);
     }
 
-    // Main has no status bar (#4366 retired its note strip): the line hangs from a zero-height anchor at the bar's
-    // bottom edge, as the room's work list does, made only while there is a line to say.
-    let anchor = null;
-    function mainAnchor(wanted) {
-        const bar = page.querySelector('.chat-page-header');
-        if (!wanted || !bar) return null;
-        if (!anchor || !bar.contains(anchor)) {  // none yet, or a bar drawn anew
-            anchor = doc.createElement('div');
-            anchor.className = 'remote-outage-anchor';
-            bar.appendChild(anchor);
-        }
-        return anchor;
-    }
     function paintBanner(shown) {
+        const host = page.querySelector('.chat-page-note') || page.querySelector('.chat-panel-statusbar');
         const silent = new Map();  // computer -> its sessions shown here that do not answer
         for (const session of shown) {
             if (!live(session) || !session.unreachable_since) continue;
@@ -584,14 +572,13 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         const lines = [...[...silent].map(([computer, group]) => ({ computer, words: outageWords(group, label(computer)) })),
             ...(store.panicPending ? panicLines(store.panicPending.lines, label) : owedPanicLines(store.owed, store.panic, label))
                 .map((words) => ({ computer: '', words }))];
-        const host = page.querySelector('.chat-panel-statusbar') || mainAnchor(lines.length > 0);
-        if (!lines.length || !host) { banner?.remove(); banner = null; anchor?.remove(); anchor = null; return; }
+        if (!lines.length || !host) { banner?.remove(); banner = null; return; }
         if (!banner) {
             banner = doc.createElement('div');
             banner.className = 'remote-outage';
             banner.setAttribute('role', 'status');
+            host.append(banner);
         }
-        if (banner.parentElement !== host) host.append(banner);  // a host made anew (Main's anchor) takes the line kept
         const html = lines.map(({ computer, words }) => `<p class="remote-outage-line">${computer ? `<span class="computer-mark-glyph" aria-hidden="true">${controlIcon('server', 12)}</span>` : ''}`
             + `<span>${esc(words)}</span>${computer ? `<button type="button" class="btn btn-default btn-sm" data-remote-check="${esc(computer)}">Check</button>` : ''}</p>`).join('');
         if (banner.dataset.html !== html) { banner.innerHTML = html; banner.dataset.html = html; }
@@ -705,7 +692,6 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             if (!store.listeners.size) win?.removeEventListener?.('ouro:panic', store.onPanic);
             page.removeEventListener('click', onClick);
             banner?.remove();
-            anchor?.remove();
         },
     };
 }

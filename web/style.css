@@ -5294,18 +5294,11 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .remote-session-files { margin: 0; padding: 0; list-style: none; }
 /* Each delegated row's own computer, once one of the card's sessions runs on another computer. */
 .remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); }
-/* Under the room's bar (a Project's status bar is in the column; Main's line hangs from a zero-height anchor at its
-   bar's bottom edge, below the room's work list when that opens): the product's floating surface, the computer's
-   glyph, the line, Check at its end. */
+/* Under the room's bar, in flow (Main's note reserves its height; a Project's status bar is in the column): the
+   product's floating surface, the computer's glyph, the line, Check at its end. */
 .remote-outage { display: flex; flex-direction: column; gap: var(--space-1); }
-.chat-page-header > .remote-outage-anchor { position: absolute; left: 0; right: 0; top: 100%; height: 0; z-index: 29; }
-.remote-outage-anchor > .remote-outage {
-    position: absolute;
-    top: var(--space-2);
-    inset-inline: var(--room-gutter, var(--page-header-padding-x));
-    pointer-events: auto;
-}
-:is(.chat-panel-statusbar, .remote-outage-anchor) > .remote-outage {
+.chat-page-note > .remote-outage { display: flex; }
+.chat-panel-statusbar > .remote-outage {
     flex: 1 1 100%;
     padding: 6px 12px;
     border-radius: var(--radius-inner);
