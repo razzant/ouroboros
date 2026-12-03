@@ -535,6 +535,18 @@ def test_service_teardown_keep_preserves_command_child_on_completed_but_reaps_on
         write_task_result(tmp_path, "t-keep-empty", "completed", result="done", metadata={"service_teardown": "keep"})
         ps.wait_for_cleanups()
         assert ps.task_scope_record(tmp_path, "t-keep-empty") is None
+        # Fallback when keep-time census fails: groups stay until the next readable sweep retires the empty record.
+        import ouroboros.process_census as pc
+        _run(tmp_path, "t-keep-fallback", "true")
+        orig_census = pc.census
+        monkeypatch.setattr(pc, "census", lambda *a, **kw: None)
+        write_task_result(tmp_path, "t-keep-fallback", "completed", result="done", metadata={"service_teardown": "keep"})
+        ps.wait_for_cleanups()
+        fb_rec = ps.task_scope_record(tmp_path, "t-keep-fallback")
+        assert fb_rec is not None and (fb_rec.get("cleanup") or {}).get("state") == "kept" and fb_rec.get("groups")
+        monkeypatch.setattr(pc, "census", orig_census)
+        ps.settle_task_scopes(tmp_path, set())
+        assert ps.task_scope_record(tmp_path, "t-keep-fallback") is None
     finally:
         for pid, birth in tracked:
             if birth and ps.canonical_birth(ps.measure_birth(pid)) == ps.canonical_birth(birth):

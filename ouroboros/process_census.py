@@ -502,6 +502,22 @@ def kept_by_service_teardown_outcome(row: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def _merge_known_members(existing: Any, *batches: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    merged: List[Dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    for batch in (existing or (), *batches):
+        for m in batch:
+            if not isinstance(m, Mapping):
+                continue
+            pid = int(m.get("pid") or 0)
+            birth = str(m.get("birth") or "")
+            key = (pid, canonical_birth(birth))
+            if pid > 1 and key not in seen:
+                seen.add(key)
+                merged.append({"pid": pid, "birth": birth})
+    return merged
+
+
 def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, claimed: Mapping[str, Any],
                         reason: str, previous_cleanup: Mapping[str, Any], record_fn: Any) -> Optional[Dict[str, Any]]:
     """If a completed POSIX task explicitly requested service_teardown='keep', pin live (pid, birth) for Panic and drop group reuse."""
@@ -517,6 +533,7 @@ def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, clai
     captured = _saved_members(claimed)
     table = census(markers, timeout=3.0)
     live_known: List[Dict[str, Any]] = []
+    unverified_captured: List[Dict[str, Any]] = []
     has_unverified = False
     if table is not None:
         found = scope_members(table, markers=markers, groups=groups, captured=captured,
@@ -524,7 +541,8 @@ def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, clai
                               exclude={os.getpid(), 1})
         live_known = [{"pid": int(pid), "birth": r.birth} for pid, r in (found.get("members") or {}).items()
                       if r.state == IDENTITY_ALIVE and r.birth]
-        has_unverified = bool(found.get("unverified")) or any(
+        unverified_captured = [dict(m) for m in (found.get("captured_unverified") or []) if isinstance(m, Mapping)]
+        has_unverified = bool(unverified_captured) or any(
             r.state == IDENTITY_ALIVE and not r.birth for r in (found.get("members") or {}).values()
         )
     facts = {**outcome, "marker_role": "task", "reason": reason, "settled_at": utc_now_iso()}
@@ -541,7 +559,11 @@ def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, clai
                     path,
                     lambda cur: {**cur, "cleanup": kept_state,
                                  "groups": ([] if drop_groups else cur.get("groups") or []),
-                                 "known_members": live_known or cur.get("known_members") or []}
+                                 "known_members": (
+                                     _merge_known_members(live_known, unverified_captured)
+                                     if drop_groups
+                                     else _merge_known_members(cur.get("known_members"), live_known, unverified_captured)
+                                 )}
                     if str((cur or {}).get("marker") or "") == marker else None,
                 )
             except (OSError, TimeoutError, ValueError):
@@ -551,10 +573,46 @@ def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, clai
 
 def prune_kept_task_scope(path: Any, record: Mapping[str, Any]) -> None:
     """Retire a kept task-scope record once every pinned (pid, birth) and marker descendant has exited (no signals sent)."""
-    from ouroboros.process_scope import _record_markers, _retire_record, scope_members
+    try:
+        _prune_kept_task_scope_inner(path, record)
+    except Exception:
+        pass
 
-    if record.get("groups"):
-        return  # fallback record kept when census was unreadable/unverified: leave for Panic
+
+def _prune_kept_task_scope_inner(path: Any, record: Mapping[str, Any]) -> None:
+    from ouroboros.process_scope import _record_markers, _retire_record, _saved_members, scope_members
+    from ouroboros.utils import update_json_locked
+
+    marker = str(record.get("marker") or "")
+    markers = set(_record_markers(record))
+    groups = [g for g in (record.get("groups") or []) if isinstance(g, dict)]
+    if groups:
+        table = census(markers, timeout=2.0)
+        if table is None:
+            return
+        found = scope_members(table, markers=markers, groups=groups, captured=_saved_members(record),
+                              scope_start_epoch=float(record.get("minted_epoch") or 0.0),
+                              exclude={os.getpid(), 1})
+        unverified_captured = [dict(m) for m in (found.get("captured_unverified") or []) if isinstance(m, Mapping)]
+        live_known = [{"pid": int(pid), "birth": r.birth} for pid, r in (found.get("members") or {}).items()
+                      if r.state == IDENTITY_ALIVE and r.birth]
+        has_unverified = bool(unverified_captured) or any(
+            r.state == IDENTITY_ALIVE and not r.birth for r in (found.get("members") or {}).values()
+        )
+        if has_unverified:
+            return
+        if not live_known:
+            _retire_record(path, marker)
+            return
+        try:
+            update_json_locked(
+                path,
+                lambda cur: {**cur, "groups": [], "known_members": _merge_known_members(live_known)}
+                if str((cur or {}).get("marker") or "") == marker else None,
+            )
+        except (OSError, TimeoutError, ValueError):
+            pass
+        return
     members = [m for m in (record.get("known_members") or []) if isinstance(m, dict) and int(m.get("pid") or 0) > 1]
     if members:
         ids = read_identities([int(m["pid"]) for m in members])
@@ -564,7 +622,6 @@ def prune_kept_task_scope(path: Any, record: Mapping[str, Any]) -> None:
             for m in members
         ):
             return
-    markers = set(_record_markers(record))
     if markers:
         table = census(markers, timeout=2.0)
         if table is None:
@@ -572,9 +629,9 @@ def prune_kept_task_scope(path: Any, record: Mapping[str, Any]) -> None:
         found = scope_members(table, markers=markers, groups=(), captured=(),
                               scope_start_epoch=float(record.get("minted_epoch") or 0.0),
                               exclude={os.getpid(), 1})
-        if found.get("members") or found.get("unverified"):
+        if found.get("members") or found.get("captured_unverified"):
             return
-    _retire_record(path, str(record.get("marker") or ""))
+    _retire_record(path, marker)
 
 
 def live_task_scope_notice(ctx: Any, drive_root: Any, task_id: str) -> str:
