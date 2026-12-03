@@ -1278,6 +1278,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/cards.py" = "D11"
 "ouroboros/gateway/history_deliveries.py" = "D11"
 "ouroboros/gateway/update_contracts.py" = "D11"
+"ouroboros/gateway/local_model_contracts.py" = "D11"
 "ouroboros/gateway/schedule_contracts.py" = "D11"
 "ouroboros/gateway/health_contracts.py" = "D11"
 "ouroboros/node_runtime.py" = "D18"

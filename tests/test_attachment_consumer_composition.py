@@ -48,6 +48,7 @@ from tests.test_chat_attachments_browser import (
 )
 from tests.test_ui_document_reader_browser import (
     BRIEF,
+    FILE_CARD,
     KEPT_ROOM,
     LEFT_BEHIND,
     NOTHING_LEFT,
@@ -58,6 +59,8 @@ from tests.test_ui_document_reader_browser import (
     _deliver,
     _enter_room,
     _open,
+    file_card_end,
+    set_glyph,
 )
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
@@ -978,8 +981,20 @@ def test_telegram_host_refuses_a_parked_path_outside_the_skill_state(host_servic
 # ---------------------------------------------------------------------------------------------
 
 _DIALOG_TITLE = "() => document.querySelector('.chat-file-dialog[open] .chat-file-dialog-title')?.textContent ?? null"
-_MORE = """sel => Object.fromEntries([...document.querySelectorAll(sel)].map(card => [
-    card.querySelector('.chat-file-name').textContent, card.querySelector('.chat-file-more').textContent]))"""
+# A card's end says Read or View, or wears exactly the shell's More (the set's path, no text) where the file opens a
+# dialog; its own glyph is exactly the set's document (file_card_end).
+_CARDS = f"""sel => Object.fromEntries([...document.querySelectorAll(sel)].map(card => [
+    card.querySelector('.chat-file-name').textContent, ({FILE_CARD})(card)]))"""
+
+
+def _more(page, sel: str) -> dict:
+    return {name: file_card_end(facts) for name, facts in page.evaluate(_CARDS, sel).items()}
+
+
+# A staged file wears the same document as the sent and delivered card; a photo its thumbnail.
+_STAGED = """() => Object.fromEntries([...document.querySelectorAll('#chat-attachment-preview .attach-badge')].map(badge => [
+    badge.querySelector('.attach-name').textContent,
+    badge.querySelector('.attach-thumb') ? 'thumb' : [...badge.querySelectorAll(':scope > svg > path')].map(p => p.getAttribute('d'))]))"""
 _SAME_GRID = """names => new Set(names.map(name => [...document.querySelectorAll('#chat-messages .chat-bubble.assistant .chat-file-card')]
     .find(card => card.querySelector('.chat-file-name').textContent === name)?.closest('.chat-file-grid'))).size === 1"""
 _SETTLED = """sel => { const b = [...document.querySelectorAll(sel)].at(-1);
@@ -1043,6 +1058,8 @@ def test_owner_uploads_and_delivered_documents_keep_their_own_doors(direct_serve
                 {"name": "own-notes.md", "mimeType": "text/markdown", "buffer": b"# My notes\n"},
                 {"name": "own-plan.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%own\n"}])
             page.wait_for_function("() => document.querySelectorAll('#chat-attachment-preview .attach-badge').length === 3")
+            file_glyph = [set_glyph("document-20-filled")]
+            assert page.evaluate(_STAGED) == {"own-photo.png": "thumb", "own-notes.md": file_glyph, "own-plan.pdf": file_glyph}
             _deliver(page, monkeypatch, [data / "delivered" / "report.md", data / "delivered" / "report.pdf"], calls,
                      composer="#chat-input", send="#chat-send", feed="#chat-messages")
             own = page.locator(f"#chat-messages {_BUBBLE}").last
@@ -1050,8 +1067,8 @@ def test_owner_uploads_and_delivered_documents_keep_their_own_doors(direct_serve
                                    arg=own.element_handle(), timeout=30_000)
             assert own.evaluate("b => [...b.querySelectorAll('img.chat-photo')].map(i => i.alt)") == ["own-photo.png"]
             # Markdown and text read whoever sent them (#2007); a PDF, the owner's or delivered, keeps the dialog.
-            assert page.evaluate(_MORE, f"#chat-messages {_BUBBLE} .chat-file-card") == {"own-notes.md": "Read", "own-plan.pdf": "•••"}
-            assert page.evaluate(_MORE, "#chat-messages .chat-bubble.assistant .chat-file-card") == {"report.md": "Read", "report.pdf": "•••"}
+            assert _more(page, f"#chat-messages {_BUBBLE} .chat-file-card") == {"own-notes.md": "Read", "own-plan.pdf": "more"}
+            assert _more(page, "#chat-messages .chat-bubble.assistant .chat-file-card") == {"report.md": "Read", "report.pdf": "more"}
             assert page.evaluate(_SAME_GRID, ["report.md", "report.pdf"]), "one task's files group under its first bubble"
             _capture(page, own, evidence / f"owner-and-delivered-{engine}.png")
 

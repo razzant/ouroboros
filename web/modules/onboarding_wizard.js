@@ -1,5 +1,7 @@
 // The served wizard shares the SPA's escaping, request, login and status owners.
 import { fetchJson } from './api_client.js';
+import { fmt, tx } from './i18n.js';
+import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
 import {
     accessRowState, agentsStepHtml, mainSourceReason,
     EARLIER_SAVE_KEPT_TEXT,
@@ -79,10 +81,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         localSourceOpen: Boolean(INITIAL_STATE.localSource),
         moreProvidersOpen: PROVIDER_FIELDS.some((field) => field.group === 'more' && field.inputType === 'password'
             && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && Boolean(INITIAL_STATE[field.stateKey])),
-        localStatusText: 'Status: Offline',
+        localStatusText: tx('Status: Offline'),
+        localDiagnostic: '',
         localStatusTone: 'muted',
         localTestResult: '',
         localTestTone: 'muted',
+        localTestRuntime: '',  // the runtime state a result belongs to ('missing' for the 412's pip line), '' if none
         localRuntimeReady: false,
         // Agents step: what the step OBSERVED (never a guess), the owner's
         // explicit "finish without agent defaults" choice, and the typed reason
@@ -109,7 +113,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     let localStatusPollStarted = false;
     const savedSettings = onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim });
     savedSettings.LOCAL_MODEL_PORT = INITIAL_STATE.localPort;
-    let localHold = localCapabilityHold(), statusRead = 0, localChanges = 0;
+    let localHold = localCapabilityHold(), localChanges = 0;
+    let localStatusSequence = 0;  // a Start's or Stop's generation: a read begun before either, or answered after the reply of one it began in, never shows
+    let localStatusReads = 0, localStatusShown = 0;  // every status read's number, and the newest shown: an older one never
+    let localRefused = null;  // a Start's 412: its pip line, for the first status read begun after it (`updateLocalStatus`)
     let agentsStep = null;
     let modelSources = [];
     let sourceRead = {};
@@ -557,6 +564,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const stopButton = document.getElementById('wizard-local-stop');
         const testButton = document.getElementById('wizard-local-test');
         const resultEl = document.getElementById('wizard-local-test-result');
+        const diagnostic = document.getElementById('wizard-local-diagnostics');
+        const raw = diagnostic && document.getElementById('wizard-local-diagnostic-text');
+        if (diagnostic) diagnostic.hidden = !state.localDiagnostic;
+        if (raw && raw.textContent !== state.localDiagnostic) raw.textContent = state.localDiagnostic || '';
         if (statusEl) {
             statusEl.textContent = state.localStatusText || 'Status: Offline';
             statusEl.dataset.tone = state.localStatusTone || 'muted';
@@ -570,9 +581,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
     }
 
-    function setLocalTestResult(text, tone = 'muted') {
+    function setLocalTestResult(text, tone = 'muted', runtime = '') {
         state.localTestResult = text || '';
         state.localTestTone = tone;
+        state.localTestRuntime = text ? runtime : '';
         renderLocalStatus();
     }
 
@@ -585,7 +597,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     function beginLocalChange() {
         localChanges++;
-        statusRead++;
+        localStatusSequence++;
         adoptLocalStatus(null);
     }
 
@@ -595,28 +607,45 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     async function updateLocalStatus() {
         if (!LOCAL_RUNTIME_CONTROLS) return;
-        const read = ++statusRead;
+        const mine = ++localStatusReads, stops = localStatusSequence;
+        // Shown when no Start or Stop began after the read and no newer read's answer is on screen: a slow answer still lands.
+        const shows = () => {
+            if (disposed || stops !== localStatusSequence || mine < localStatusShown) return false;
+            localStatusShown = mine;
+            return true;
+        };
         try {
             const data = await apiRequest('/api/local-model/status', { cache: 'no-store' });
-            if (read !== statusRead || disposed) return;
+            if (!shows()) return;
             adoptLocalStatus(data);
             const isReady = data.status === 'ready';
-            let text = 'Status: ' + ((data.status || 'offline').charAt(0).toUpperCase() + (data.status || 'offline').slice(1));
-            if (data.status === 'ready' && data.context_length) text += ` (ctx: ${data.context_length})`;
-            const gpu = data.gpu || {};  // why an Auto start runs on the processor
-            if (gpu.note && ['ready', 'loading', 'error'].includes(data.status)) text += ` · on the processor: ${gpu.note}`;
-            if (data.status === 'downloading' && data.download_progress) text += ` ${Math.round(data.download_progress * 100)}%`;
-            if (data.error) text += ` - ${data.error}`;
+            const words = localModelStatusWords(data, { setup: true });
             state.localRuntimeReady = isReady;
-            state.localRuntimeRunning = isReady || data.status === 'loading';
-            state.localStatusText = text;
-            state.localStatusTone = isReady ? 'ok' : (data.status === 'error' ? 'error' : 'muted');
+            state.localRuntimeRunning = isReady || data.status === 'loading' || data.runtime_status === 'installing'
+                || !!data.pending_start || data.stoppable === true;  // still its own, also a process a Stop could not end
+            state.localStatusText = fmt('Status: {state}', { state: words.text });
+            state.localStatusTone = words.tone === 'danger' ? 'error' : words.tone;
+            state.localDiagnostic = localModelDiagnostic(data);
+            // The first read begun after a Start's 412 shows its pip line, only while that read still says what the 412 said.
+            if (localRefused && mine > localRefused.after) {
+                if (localRefused.hint && data.runtime_status === 'missing' && data.runtime_install === 'offered'
+                    && !data.runtime_check_error) {
+                    Object.assign(state, { localTestResult: localRefused.hint, localTestTone: 'error', localTestRuntime: 'missing' });
+                }
+                localRefused = null;
+            }
+            // The pip line stands while the runtime is missing, its install offered and its check answered (else Start checks).
+            if (state.localTestRuntime && (state.localTestRuntime !== data.runtime_status || data.runtime_install !== 'offered'
+                || data.runtime_check_error)) {
+                state.localTestResult = state.localTestRuntime = '';
+            }
             renderLocalStatus();
         } catch (error) {
-            if (read !== statusRead || disposed) return;
+            if (!shows()) return;
             adoptLocalStatus(null);
             state.localRuntimeReady = state.localRuntimeRunning = false;
-            state.localStatusText = `Status: Error - ${error.message}`;
+            state.localStatusText = fmt('Status unavailable: {reason}', { reason: error.message });
+            state.localDiagnostic = '';
             state.localStatusTone = 'error';
             renderLocalStatus();
         }
@@ -647,9 +676,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 <button type="button" class="btn btn-ghost" id="wizard-local-start">Start local runtime</button>
                 <button type="button" class="btn btn-ghost" id="wizard-local-stop" disabled>Stop</button>
                 <button type="button" class="btn btn-ghost" id="wizard-local-test" disabled>Test tool calling</button>
-                <span id="wizard-local-status" class="wizard-runtime-status" role="status">Status: Offline</span>
+                <span id="wizard-local-status" class="wizard-runtime-status" data-i18n-skip role="status">Status: Offline</span>
             </div>
-            <div id="wizard-local-test-result" class="wizard-test-result" role="status"></div>
+            <details class="ui-disclosure" id="wizard-local-diagnostics" hidden><summary>Details</summary>
+                <pre class="ui-result-details" id="wizard-local-diagnostic-text"></pre></details>
+            <div id="wizard-local-test-result" class="wizard-test-result" data-i18n-skip role="status"></div>
         `;
     }
 
@@ -1199,6 +1230,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 }
                 beginLocalChange();
                 setLocalTestResult('', 'muted');
+                localRefused = null;
                 try {
                     const resp = await fetch('/api/local-model/start', {
                         method: 'POST',
@@ -1207,44 +1239,43 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     });
                     const data = await resp.json().catch(() => ({}));
                     if (resp.status === 412 && data.error === 'runtime_missing') {
-                        setLocalTestResult(
-                            'Local runtime (llama-cpp-python) is not installed.\n' +
-                            'Go to Settings › Models › Local model\n' +
-                            'and press "Install the local runtime".\n\n' +
-                            'Manual: ' + (data.hint || 'pip install llama-cpp-python[server]'),
-                            'error'
-                        );
+                        // The next status read tells it, a pip line only where this server may run pip and its check answered.
+                        localRefused = { hint: data.hint || '', after: localStatusReads };
                     } else if (data.error) {
-                        setLocalTestResult(`Start failed: ${data.error}`, 'error');
+                        setLocalTestResult(fmt('Start failed: {reason}', { reason: data.error }), 'error');
                     }
                 } catch (error) {
-                    setLocalTestResult(`Start failed: ${error.message}`, 'error');
+                    setLocalTestResult(fmt('Start failed: {reason}', { reason: error.message }), 'error');
                 } finally {
-                    endLocalChange();
+                    localStatusSequence += 1;  // a read begun while the server started it answers for the state before
+                    endLocalChange();  // the last change to end reads the status
                 }
             });
             document.getElementById('wizard-local-stop')?.addEventListener('click', async () => {
-                beginLocalChange();
+                beginLocalChange();  // a read begun before the press answers for the state before it
+                localRefused = null;  // Stop clears the result line: a 412's pip line not yet shown stays unshown
                 try {
                     await apiRequest('/api/local-model/stop', { method: 'POST' });
+                    localStatusSequence += 1;  // and one begun while the server stopped it
                     setLocalTestResult('', 'muted');
                 } catch (error) {
-                    setLocalTestResult(`Stop failed: ${error.message}`, 'error');
+                    localStatusSequence += 1;
+                    setLocalTestResult(fmt('Stop failed: {reason}', { reason: error.message }), 'error');
                 } finally {
                     endLocalChange();
                 }
             });
             document.getElementById('wizard-local-test')?.addEventListener('click', async () => {
-                setLocalTestResult('Running tests...', 'muted');
+                setLocalTestResult(tx('Running tests...'), 'muted');
                 try {
                     const result = await apiRequest('/api/local-model/test', { method: 'POST' });
                     const lines = [];
-                    lines.push(`${result.chat_ok ? '✓' : '✗'} Basic chat${result.tokens_per_sec ? ` (${result.tokens_per_sec} tok/s)` : ''}`);
-                    lines.push(`${result.tool_call_ok ? '✓' : '✗'} Tool calling`);
+                    lines.push(`${result.chat_ok ? '✓' : '✗'} ${tx('Basic chat')}${result.tokens_per_sec ? fmt(' ({speed} tok/s)', { speed: result.tokens_per_sec }) : ''}`);
+                    lines.push(`${result.tool_call_ok ? '✓' : '✗'} ${tx('Tool calling')}`);
                     if (result.details && !result.success) lines.push(result.details);
                     setLocalTestResult(lines.join('\n'), result.success ? 'ok' : 'warn');
                 } catch (error) {
-                    setLocalTestResult(`Test failed: ${error.message}`, 'error');
+                    setLocalTestResult(fmt('Test failed: {reason}', { reason: error.message }), 'error');
                 }
             });
         }

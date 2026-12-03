@@ -86,19 +86,41 @@ _SVG_INK = re.compile(r"(?:fill|stroke|stop-color|flood-color|color)\s*[=:]\s*['
 _GEOMETRY_INKS = {"none", "black", "%23000", "%23000000"}
 
 
+_TOKEN_DECLARATION = re.compile(r"(--[\w-]+)\s*:\s*url\(\"data:image/svg\+xml")
+_TOKEN_USE = re.compile(r"([\w-]+)\s*:[^;{}]*var\((--[\w-]+)\)")
+_MASK_PROPERTY = re.compile(r"(?:-webkit-)?mask(?:-image)?")
+
+
+def _mask_only_tokens(css: str) -> set[str]:
+    """Custom properties holding SVG geometry that the sheet only ever uses as a mask (the shared `--ui-caret`)."""
+    uses: dict[str, set[str]] = {}
+    for prop, token in _TOKEN_USE.findall(css):
+        uses.setdefault(token, set()).add(prop)
+    return {token for token, props in uses.items() if all(_MASK_PROPERTY.fullmatch(prop) for prop in props)}
+
+
 def _baked_svg_lines(css: str) -> list[str]:
-    """Inline SVG lines that fix a colour: neither the `--select-arrow` token nor black mask geometry."""
+    """Inline SVG lines that fix a colour: neither the `--select-arrow` token nor black mask geometry, the latter
+    written on a mask itself or held by a token the sheet uses only as a mask."""
+    masks = _mask_only_tokens(css)
+
+    def geometry(line: str) -> bool:
+        uncoloured = {ink.lower() for ink in _SVG_INK.findall(line)} <= _GEOMETRY_INKS
+        token = _TOKEN_DECLARATION.search(line)
+        return uncoloured and bool(_MASK_DECLARATION.match(line) or (token and token.group(1) in masks))
+
     return [line for line in css.splitlines() if "data:image/svg+xml" in line and "--select-arrow:" not in line
-            and not (_MASK_DECLARATION.match(line) and {ink.lower() for ink in _SVG_INK.findall(line)} <= _GEOMETRY_INKS)]
+            and not geometry(line)]
 
 
 def test_the_select_arrow_is_a_theme_token_not_a_baked_colour():
     ui = _read("web/ui.css")
     dark, light = ui.split(':root[data-theme="light"]', 1)
     assert "--select-arrow:" in dark and "--select-arrow:" in light
-    # Two DIFFERENT inks: the pale arrow on a white field was the reported defect.
-    dark_ink = re.search(r"--select-arrow:.*?stroke='(%23[0-9a-fA-F]{6})'", dark).group(1)
-    light_ink = re.search(r"--select-arrow:.*?stroke='(%23[0-9a-fA-F]{6})'", light).group(1)
+    # Two DIFFERENT inks: the pale arrow on a white field was the reported defect. The arrow is the set's filled
+    # chevron, so its visible ink is its fill (a stroked arrow would carry it as its stroke).
+    ink = r"--select-arrow:.*?(?:fill|stroke)='(%23[0-9a-fA-F]{6})'"
+    dark_ink, light_ink = re.search(ink, dark).group(1), re.search(ink, light).group(1)
     assert dark_ink.lower() != light_ink.lower()
     for rel in ("web/ui.css", "web/settings.css", "web/style.css", "web/onboarding.css"):
         baked = _baked_svg_lines(_read(rel))
@@ -114,6 +136,12 @@ _SVG = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3C
     (f"    -webkit-mask-image: {_SVG.format('black')};", False),
     (f"    background-image: {_SVG.format('black')};", True),
     (f"    mask-image: {_SVG.format('black').replace('/%3E', ' style=%22fill:%23888%22/%3E')};", True),
+    # A geometry token is a mask only where the sheet uses it as one; unused or painted as a background it is baked,
+    # and a tone inside it is baked wherever it is used.
+    (f":root {{ --caret: {_SVG.format('black')}; }}\n.x {{ mask: var(--caret) center / contain no-repeat; }}", False),
+    (f":root {{ --caret: {_SVG.format('black')}; }}", True),
+    (f":root {{ --caret: {_SVG.format('black')}; }}\n.x {{ mask: var(--caret); background-image: var(--caret); }}", True),
+    (f":root {{ --caret: {_SVG.format('%23888')}; }}\n.x {{ mask: var(--caret); }}", True),
 ])
 def test_inline_svg_guard_separates_token_paint_and_mask_geometry_from_baked_colour(line, baked):
     assert bool(_baked_svg_lines(line)) is baked
