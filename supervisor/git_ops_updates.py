@@ -1,9 +1,10 @@
 """Managed-update status, official tags and update preparation, split out of
 ``supervisor/git_ops.py`` (module-size discipline, v7 G1 split).
 
-Owns the read side of the managed-update surface — version/commit listings, the
-official update remote, the UI Update panel divergence status — and the explicit
-hard-reset preparation that arms the update intent against an exact disclosure.
+Owns update status, official tags, Colab checkout identity (``read_managed_repo_record``,
+``colab_checkout_kind``, ``colab_update_pending``, ``colab_boot_source_matches``) and its
+recovery-point endorsement (``advance_colab_recovery_point``); explicit hard-reset
+preparation arms the intent against an exact disclosure.
 The parent keeps the rebindable module state (``init`` REBINDS REPO_DIR/BRANCH_*
 and friends), the capture plumbing, the marker/meta probes and the update_source
 bindings, and re-exports every name here, so ``supervisor.git_ops`` stays the
@@ -14,7 +15,10 @@ this module saw at import time.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import pathlib
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -37,6 +41,81 @@ def _go():
 # The parent's logger name is pinned so moved log records keep their `%(name)s`
 # in server.log/stdout — the same logger object the parent binds.
 log = logging.getLogger("supervisor.git_ops")
+
+UPDATE_TX_MARKER_NAME = "ouroboros-update-tx.json"
+LEGACY_COLAB_REPO_DIR = pathlib.Path("/content/ouroboros_repo")
+COLAB_BOOT_KINDS = frozenset({"legacy_here", "bound"})
+FOREIGN_COLAB_CHECKOUT = ("Managed update belongs to another Colab checkout. Return to its original folder "
+                          "or use a separate clean installation; leave this copy intact.")
+
+
+def read_managed_repo_record(repo: pathlib.Path) -> dict[str, Any]:
+    """Metadata for diagnostics and classification, even when it names another checkout."""
+    try:
+        raw = json.loads((repo / ".git" / _go().MANAGED_REPO_META_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def colab_checkout_kind(repo: pathlib.Path, record: dict[str, Any] | None = None) -> str:
+    """Pathless records keep local update authority; automatic boot proof needs a location."""
+    raw = read_managed_repo_record(repo) if record is None else record
+    if raw.get("colab_source_mode") is not True:
+        return ""
+    git_dir, bound = repo / ".git", "managed_repo_dir" in raw
+    try:
+        here = repo.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        here = None
+    physical = here is not None and not git_dir.is_symlink() and git_dir.is_dir() and not (
+        git_dir / _go().MANAGED_REPO_META_NAME).is_symlink()
+    if bound:
+        return "bound" if physical and raw["managed_repo_dir"] == str(here) else "foreign"
+    branch, sha = raw.get("source_branch"), raw.get("source_sha")
+    if (physical and here == LEGACY_COLAB_REPO_DIR and raw.get("schema_version") == 1
+            and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha)
+            and branch in ("main", "ouroboros-stable", "ouroboros") and raw.get("managed_remote_branch") == branch
+            and raw.get("managed_remote_name") == "managed" and raw.get("managed_remote_stable_branch") == "ouroboros-stable"
+            and raw.get("managed_local_stable_branch") == "ouroboros-stable"
+            and all(isinstance(raw.get(key), str) and raw[key].strip() for key in ("managed_remote_url", "managed_local_branch"))):
+        return "legacy_here"
+    return "legacy"
+
+
+def managed_checkout_record(repo: pathlib.Path) -> dict[str, Any]:
+    raw = read_managed_repo_record(repo)
+    return {} if colab_checkout_kind(repo, raw) == "foreign" else raw
+
+
+def colab_update_pending(repo: pathlib.Path) -> bool:
+    """Check local markers without importing the update engine before notebook setup."""
+    return any(os.path.lexists(repo / ".git" / name) for name in
+               (UPDATE_TX_MARKER_NAME, _go().UPDATE_INTENT_MARKER_NAME))
+
+
+def colab_boot_source_matches(repo: pathlib.Path, served_sha: str) -> bool:
+    """Compare the executing generation with the Git checkout under the update lock."""
+    return bool(served_sha and _go().current_repo_dir().resolve() == repo
+                and _go().git_capture(["git", "rev-parse", "--verify", "HEAD"])[:2] == (0, served_sha))
+
+
+def advance_colab_recovery_point(repo: pathlib.Path, served_sha: str, result: dict) -> None:
+    """Under the finalizer's update lock, endorse the independently smoked SHA of an idle or matching applied boot."""
+    from ouroboros.deployment_policy import body_replacement_refusal
+    from ouroboros.store_switch import INTENT_REL
+
+    try:
+        if (colab_checkout_kind(repo) not in COLAB_BOOT_KINDS or colab_update_pending(repo) or body_replacement_refusal()
+                or os.path.lexists(_go().current_drive_root() / INTENT_REL)
+                or os.environ.get("OUROBOROS_DISABLE_MANAGED_UPDATES", "").strip() == "1"):
+            return
+        seen = result.get("observed") or {}
+        if (not seen and result.get("reason") == "no pending update" or
+                result.get("finalized") is True and seen.get("outcome") == "applied" and seen.get("commit") == served_sha):
+            _go().advance_recovery_point(True, served_sha=served_sha)
+    except Exception:
+        log.warning("Colab recovery point not confirmed after boot finalization", exc_info=True)
 
 
 def list_versions(max_count: int = 50) -> List[Dict[str, Any]]:
@@ -112,6 +191,8 @@ def ensure_official_update_remote() -> Tuple[bool, str]:
     (the configured ``managed_remote_url``, else the official repository)."""
     # Honor the manifest-selected managed remote name (default "managed") so the
     # repaired/added remote matches the one _managed_update_target fetches from.
+    if colab_checkout_kind(_go().current_repo_dir()) == "foreign":
+        return False, FOREIGN_COLAB_CHECKOUT
     meta = _go()._read_managed_repo_meta()
     remote_name = _go()._managed_remote_name(meta)
     remote_url = _go().managed_update_remote_url(meta)
@@ -460,6 +541,8 @@ def prepare_managed_update(
             "error": "Recovery requires the exact base and target SHA from a fresh preflight.",
             "reason": "missing_update_pins",
         }
+    if colab_checkout_kind(_go().current_repo_dir()) == "foreign":
+        return False, {"error": FOREIGN_COLAB_CHECKOUT, "reason": "foreign_colab_checkout"}
     if not _go()._read_managed_repo_meta():
         return False, {"error": "Managed updates are unavailable for this checkout."}
     from ouroboros.update_channels import get_update_channel
