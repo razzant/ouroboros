@@ -32,13 +32,14 @@ from ouroboros.context_budget import BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKEN
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
+from ouroboros.loop_routes import fallback_candidates as _route_candidates
 from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.loop_round_limits import (_coarsen_memory_view, _measure_trial_candidate, _record_presend_fit_refusal,
                                          _run_emergency_address_pass, _shorten_book_map, book_yield_due, pre_admission_size_refusal, start_unread)
 from ouroboros.observability import new_execution_id
 from ouroboros.primary_route_observation import (
-    _record_authoring_handover as _record_authoring_handover, failed_attempt_facts,
-    observe_authoring_response, tell_failed_attempt, unasked_refusal_row, with_refusal_facts,
+    _record_authoring_handover as _record_authoring_handover, failed_attempt_facts, observe_authoring_response,
+    project_fallback_trial, tell_failed_attempt, tell_fallback_trial, unasked_refusal_row, with_refusal_facts,
 )
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch, rewrite_view, with_attempt_prefix
@@ -65,7 +66,7 @@ def _adopt_fallback_route(ctx: Any, candidate: _RoundModelCallContext, messages:
     The loop and discovery still hold the resident list by reference. The accepted call already recorded the
     measured facts; never replace them with a raw estimate or replay its reasoning to another family unsanitized."""
     ctx.active_model, ctx.active_use_local = candidate.active_model, candidate.active_use_local
-    messages[:] = candidate.messages
+    messages[:] = candidate.messages  # the selection's sent facts are history, distinct from the adopted route
     if tool_schemas is not None:
         tool_schemas[:] = candidate.tool_schemas
     plan, slot = candidate.context_fit_plan, candidate.tools._ctx
@@ -84,35 +85,6 @@ def _fallback_rows(source, model, slot=None):
     rows = copy.deepcopy(messages) if rows is messages else rows
     carry_contributions(slot, messages, rows)
     return plan, rows, None if schemas is None else list(schemas), mode
-
-
-def _route_candidates(tool_ctx: Any, active_model: str, active_use_local: bool, acting_role: str,
-                      waiter: Any) -> List[Tuple[str, str, bool, bool]]:
-    """Configured routes other than the acting binding: ``(model, role, use_local, is_primary)``.
-
-    The task's primary binding comes first whenever another route is acting (a failing
-    adopted fallback may return to it; the owner never duplicates Main in the chain), then
-    the ordered chain. Identity is the complete binding (``model_slots.route_binding``), so
-    a chain entry with Main's model on another account is a real alternative.
-    """
-    from ouroboros.config import fallback_candidate_targets
-    from ouroboros.model_slots import route_binding
-
-    overrides = waiter.overrides if waiter is not None else None
-    chain_local = runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1")
-    primary = getattr(tool_ctx, "primary_route", None)
-    rows = ([(primary["model"], primary["role"], bool(primary["use_local"]), True)]
-            if isinstance(primary, dict) and primary.get("model") else [])
-    rows += [(target.model_id, f"fallback:{index}", chain_local, False)
-             for index, target in enumerate(fallback_candidate_targets(preserve_slots=True))]
-    role = acting_role or (primary["role"] if rows and rows[0][3] and rows[0][0] == active_model else "main")
-    seen, candidates = {route_binding(active_model, active_use_local, role, overrides=overrides)}, []
-    for model, row_role, use_local, is_primary in rows:
-        binding = route_binding(model, use_local, row_role, overrides=overrides)
-        if binding not in seen:
-            seen.add(binding)
-            candidates.append((model, row_role, use_local, is_primary))
-    return candidates
 
 
 def _run_cross_model_fallback_chain(
@@ -197,8 +169,11 @@ def _run_cross_model_fallback_chain(
 
     def prepare(model, use_local, role, is_primary, predecessor, *, account=None, defer=True):
         basis, rows, schemas, mode = _fallback_rows(source, model, slot)
+        trial = None
         if is_primary is not None:
             tell_failed_attempt(rows, predecessor, fallback_route_words(slot, model, use_local, role, waiter, pin_note=True))
+            trial = tell_fallback_trial(rows, tool_ctx=slot, model=model, use_local=use_local, role=role, waiter=waiter,
+                is_primary=is_primary, usage=accumulated_usage, round_idx=round_idx)
         plan, mode = _loop()._rebind_context_fit_plan(basis, tools, rows, model=model, use_local=use_local,
             start_mode=mode, tool_schemas=schemas, model_role=role, model_route={}, credential_profile_id=account,
             publish=is_primary is None)
@@ -217,7 +192,7 @@ def _run_cross_model_fallback_chain(
             attempt_cap=1 if recovering_output else attempt_cap, model_role=role, emit_progress=emit_progress,
             defer_resource_wait=defer, output_recovery_fallback=recovering_output,
             fallback_is_primary=is_primary, fallback_source=source if is_primary is not None else None,
-            fallback_predecessor=predecessor, fallback_entry_failure=entry_failure,
+            fallback_trial=trial, fallback_predecessor=predecessor, fallback_entry_failure=entry_failure,
             fallback_held_override=held_choices.get(role) if is_primary is not None else None)
 
     def adopt(call, mode, own_call, *, answered, fresh=True):
@@ -351,6 +326,10 @@ def _run_cross_model_fallback_chain(
                 retry_call, retry_mode, own_call, answered=answered)
         elif deferred_candidate is not None:
             restore_acting_view()
+            from ouroboros.llm_substitution import received_parameter_refusal
+
+            if received_parameter_refusal(entry_failure) or received_parameter_refusal(failure_facts(accumulated_usage)):
+                accumulated_usage["_acting_route_failure"] = entry_failure
         else:
             active_model, active_use_local = retry_call.active_model, retry_call.active_use_local
             context_fit_plan, active_context_mode = retry_call.context_fit_plan, retry_mode
@@ -670,6 +649,7 @@ class _RoundModelCallContext:
     physical_send_claim: Optional[Callable[[Any], None]] = None
     fallback_is_primary: Optional[bool] = None  # None: this is not a provisional configured-route frame
     fallback_source: Optional[tuple] = None  # acting plan, rows, schemas, mode and model, before the route walk
+    fallback_trial: Optional[dict] = None  # this preparation's mutable row, only until its first admission
     fallback_predecessor: Optional[dict] = None
     fallback_entry_failure: Optional[dict] = None
     fallback_held_override: Any = None  # pre-card role override; a newer entry identity means this trial switched
@@ -760,6 +740,8 @@ def _measure_round_main_fit(
     *,
     automatic_pass_used: bool,
 ) -> Any:
+    if trial := getattr(ctx, "fallback_trial", None):
+        ctx.fallback_trial = project_fallback_trial(ctx.messages, ctx.tool_schemas, trial)
     plan = ctx.context_fit_plan
     if plan is None or str(ctx.active_model or "") != str(getattr(plan, "model", "") or ""):
         return forget_attempt_prefix(ctx)  # unmeasured: no fact, and no earlier candidate waits for this answer
@@ -827,6 +809,8 @@ def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Op
             if ctx is not None:
                 (on_admit := getattr(ctx, "_on_presend_admit", None)) and on_admit()
                 ctx.accumulated_usage.pop(FRESH_FACTS_KEY, None)
+                if getattr(ctx, "fallback_trial", None) is not None:
+                    ctx.fallback_trial = None  # the emitted projection now belongs to that request's history
             if admitted is not None and request.candidate_raw_sha256:
                 admitted[request.candidate_raw_sha256] = int(request.prompt_tokens_bounded_estimate or 0)
         return refused is None
@@ -957,12 +941,12 @@ def _dispatch_round_model(
         if primary and not waiter.waits_allowed:  # typed at once: the terminal may come before any chain
             ctx.accumulated_usage[RESOURCE_REFUSAL_KEY] = deferral.terminal(fallbacks_tried=[], owner_wait="not_allowed")
     from ouroboros.primary_route_observation import own_call_record, record_round_route_result
+    call = own_call_record(ctx.accumulated_usage, True, previous_call, None) if result[0] is not None else {}
     if result[0] is not None:
-        call = own_call_record(ctx.accumulated_usage, True, previous_call, None)
         author = call.get("model") or ctx.active_model
         observe_authoring_response(ctx.tools._ctx, author)
         ctx.tools._ctx._completion_observation["model"] = author
-    record_round_route_result(ctx, role, accepted=result[0] is not None)
+    record_round_route_result(ctx, role, accepted=result[0] is not None, own_call=call)
     observed = ctx.accumulated_usage.get("_model_route")
     if (plan is not None and isinstance(observed, dict)
             and observed != getattr(plan, "model_route", {})):
@@ -1009,6 +993,9 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
         ctx.context_fit_plan, ctx.active_context_mode = plan, mode
         tell_failed_attempt(prepared, ctx.fallback_predecessor, fallback_route_words(
             ctx.tools._ctx, model, use_local, role, current_model_wait(), pin_note=True))
+        ctx.fallback_trial = tell_fallback_trial(prepared, tool_ctx=ctx.tools._ctx, model=model, use_local=use_local, role=role,
+            waiter=current_model_wait(), is_primary=ctx.fallback_is_primary,
+            usage=ctx.accumulated_usage, round_idx=ctx.round_idx)
     else:
         prepared = LLMClient.sanitize_reasoning_on_model_switch(ctx.messages, ctx.active_model, model)
         carry_contributions(ctx.tools._ctx, ctx.messages, prepared, adopt=True)  # the acting rows' copies replace them

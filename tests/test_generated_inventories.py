@@ -123,6 +123,46 @@ def test_fixed_translated_selection_and_menu_actions_are_in_the_inventory():
     assert "| Select text | `(no class)` | modules/chat_row_menu.js |" in text
 
 
+def test_inventory_lists_fixed_names_of_decorative_glyph_controls():
+    text = inv.build_ui_control_inventory()[0]
+    for label, classes, rel in (
+        ("More actions", "chat-plus-btn ui-hit-area", "modules/composer.js"),
+        ("Move fallback up", "btn btn-default", "modules/model_roles.js"),
+        ("Repeat", "btn btn-default btn-sm", "modules/chat_media.js"),
+        ("Photo actions", "btn btn-float btn-sm", "modules/chat_media.js"),
+        # A member of the shell's shared map (SHELL_ICONS) in a source that imports it.
+        ("New project", "nav-projects-add", "modules/pages.js"),
+        ("Move widget: drag or use arrow keys", "btn btn-ghost btn-sm widgets-card-drag", "modules/widgets.js"),
+        ("Close project thread", "shell-icon-control project-panel-close", "app.js"),
+    ):
+        assert f"| [icon] {label} | `{classes}` | {rel} |" in text
+
+
+def test_inventory_does_not_treat_interpolated_words_as_a_decorative_glyph():
+    from scripts.ui_control_inventory import scan_controls
+
+    rows, interpolated = scan_controls("""
+        const label = isReady ? fluentIcon('copy') : subjectName;
+        const FIXED_MARK = fluentIcon('copy');
+        <button aria-label="Copy">${label}</button>
+        <button aria-label="Next">${other.label}</button>
+        <button aria-label="Next">${fluentIcon('copy') + subjectName}</button>
+        <button aria-label="${subjectName}" title="Next">${FIXED_MARK}</button>
+        <button aria-label="${escapeHtmlAttr(tr('button.copy', 'Copy'))}">${FIXED_MARK}</button>
+    """)
+    assert rows == [("[icon] Copy", "(no class)")]
+    assert interpolated == 4
+    # The shared map counts only where it is imported and only for its own members; a name said at run time stays so.
+    shared = """
+        <button aria-label="New project">${SHELL_ICONS.plus}</button>
+        <button aria-label="Next">${SHELL_ICONS.sparkle}</button>
+        <button aria-label="${name}">${SHELL_ICONS.back}</button>
+    """
+    imported = "import { SHELL_ICONS } from './page_icons.js';"
+    assert scan_controls(imported + shared) == ([("[icon] New project", "(no class)")], 2)
+    assert scan_controls(shared) == ([], 3)
+
+
 def test_row_menu_entries_are_listed_however_the_menu_is_built():
     """A row menu's [key, label, action] entry is the same control whether the menu appends it,
     unshifts it or splices it in at an index: the inventory lists all three. The push-only
@@ -214,6 +254,7 @@ def test_ui_control_scan_names_a_shared_glyph_control_by_its_fixed_name():
     from scripts.ui_control_inventory import scan_controls
 
     rows, interpolated = scan_controls(
+        "import { SHELL_ICONS } from './page_icons.js';\n"
         """
         <button type="button" class="btn btn-default btn-glyph" data-zoom aria-label="Zoom out" title="Zoom out">${SHELL_ICONS.minus}</button>
         <button type="button" class="btn btn-glyph" data-close aria-label="${escapeHtml(tr('places.close', 'Close'))}">${SHELL_ICONS.close}</button>

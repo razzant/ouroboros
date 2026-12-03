@@ -93,7 +93,9 @@ function inertDocument() {
 // Import the wizard once under the stand-ins (cache-busting query on the
 // import URL — an ES module is evaluated once per URL) and keep them installed
 // while `body` drives it; the exact prior descriptors are restored afterwards.
-async function withWizard(bootstrap, query, body, { fetch, location, prepare, setInterval = () => 0 } = {}) {
+async function withWizard(bootstrap, query, body, {
+    fetch, location, prepare, intervals, setInterval = (fn) => { intervals?.push(fn); return 0; },
+} = {}) {
     const doc = inertDocument();
     prepare?.(doc);  // stand-ins a step binds at import time (its choice buttons, a held note)
     const listeners = new Map();
@@ -106,6 +108,7 @@ async function withWizard(bootstrap, query, body, { fetch, location, prepare, se
         addEventListener(type, listener) { listeners.set(listener, type); },
         removeEventListener(type, listener) { listeners.delete(listener); },
         dispatchEvent(event) { for (const [listener, type] of [...listeners]) if (type === event.type) listener(event); return true; },
+        // A test that drives a poll itself gets its callbacks (`intervals`, or its own `setInterval`); none fires by itself.
         setTimeout: () => 0, clearTimeout() {}, setInterval, clearInterval() {},
         requestAnimationFrame: (fn) => setTimeout(fn, 0), getComputedStyle: () => ({}),
         matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
@@ -629,6 +632,303 @@ test('setup says why the built-in model runs on the processor, offers Stop while
         assert.equal(doc.getElementById('wizard-local-stop').disabled, false, 'Stop ends a model that is still loading');
     }, { fetch });
     assert.match(html, /id="local-context"[^>]*step="1"/, 'any whole window, 80,000 included, is a valid step');
+    const { EXCLUDE_SELECTOR } = await import('../modules/i18n.js');
+    const { NodeStub } = await import('./dashboard_dom_fixture.js');
+    const rendered = new NodeStub();
+    rendered.innerHTML = html;
+    assert.ok(rendered.querySelector('#wizard-local-status').matches(EXCLUDE_SELECTOR));
+    const details = rendered.querySelector('#wizard-local-diagnostics');
+    assert.ok(details.querySelector('#wizard-local-diagnostic-text').matches(EXCLUDE_SELECTOR));
+    assert.equal(details.querySelector('summary').closest(EXCLUDE_SELECTOR), null);
+});
+
+test('setup keeps the ready status and edited source after a failed Stop', async () => {
+    for (const [snapshot, expected] of [
+        [{ status: 'ready', context_length: 16384 }, 'Status: Ready (ctx: 16384)'],
+        [{ status: 'ready', context_length: 16384, config_file_override: true, gpu: { layers: -1 } }, 'Status: Ready'],
+    ]) {
+        let runtime = snapshot, stops = 0;
+        const fetch = async (url) => {
+            if (String(url).endsWith('/stop')) {
+                stops += 1;
+                if (stops === 1) return Response.json({ error: 'Runtime could not be stopped' }, { status: 500 });
+                runtime = { status: 'offline' };
+                return Response.json({ status: 'stopped' });
+            }
+            return Response.json(String(url).endsWith('/status') ? runtime : {});
+        };
+        await withWizard({ ...BOOTSTRAP, supportsLocalRuntimeControls: true }, 'local=' + encodeURIComponent(expected), async ({ doc }) => {
+            await settle();
+            const source = doc.getElementById('local-source');
+            const stop = doc.getElementById('wizard-local-stop');
+            const status = doc.getElementById('wizard-local-status');
+            const result = doc.getElementById('wizard-local-test-result');
+            source.value = '/tmp/owner-model.gguf';
+            source.fire('input');
+            stop.fire('click');
+            await settle();
+            assert.equal(status.textContent, expected);
+            assert.match(result.textContent, /^Stop failed:/);
+            assert.equal(stop.disabled, false);
+            stop.fire('click');
+            await settle();
+            assert.equal(status.textContent, 'Status: Offline');
+            assert.equal(result.hidden, true);
+            assert.equal(source.value, '/tmp/owner-model.gguf');
+        }, { fetch });
+    }
+});
+
+test('setup can stop a pending start and shows the managed 412 without a pip hint', async () => {
+    const calls = [];
+    const status = { status: 'downloading', runtime_status: 'ok', pending_start: { source: 'org/model' } };
+    const fetch = async (url, init) => {
+        const endpoint = String(url);
+        let body = {}, code = 200;
+        if (endpoint.endsWith('/status')) body = status;
+        if (endpoint.endsWith('/stop')) { calls.push('stop'); body = { status: 'stopped' }; }
+        if (endpoint.endsWith('/start')) {
+            calls.push(JSON.parse(init.body).source);
+            code = 412;
+            body = { error: 'runtime_missing', runtime_install: 'managed', hint: 'pip install example' };
+            // What the server recorded of its check before it answered (`_record_unusable_runtime`).
+            Object.assign(status, { status: 'error', runtime_status: 'missing', runtime_install: 'managed', error: 'not installed' });
+        }
+        return { ok: code === 200, status: code, json: async () => body, text: async () => JSON.stringify(body) };
+    };
+    await withWizard({ ...BOOTSTRAP, supportsLocalRuntimeControls: true,
+        initialState: { ...BOOTSTRAP.initialState, localSource: 'org/model' } }, 'local=pending', async ({ doc }) => {
+        await settle();
+        const stop = doc.getElementById('wizard-local-stop');
+        assert.equal(stop.disabled, false);
+        Object.assign(status, { status: 'offline', pending_start: null });
+        stop.fire('click');
+        await settle();
+        assert.equal(stop.disabled, true);
+        doc.getElementById('wizard-local-start').fire('click');
+        await settle();
+        assert.deepEqual(calls, ['stop', 'org/model']);
+        assert.match(doc.getElementById('wizard-local-status').textContent, /^Status: Error · .*administrator/);
+        assert.equal(doc.getElementById('wizard-local-test-result').textContent, '');
+    }, { fetch });
+});
+
+const RUNTIME_WORDS = JSON.parse(readFileSync(new URL('./fixtures/local_model_refusal_parity.json', import.meta.url), 'utf8'));
+const LOCAL = { ...BOOTSTRAP, supportsLocalRuntimeControls: true,
+    initialState: { ...BOOTSTRAP.initialState, localSource: '/models/local-test.gguf' } };
+const localRoute = (url, name) => String(url).includes(`/api/local-model/${name}`);
+
+test('setup paints a status read only for the state it began in: one begun before or during Stop never repaints it', async () => {
+    for (const late of ['answers', 'fails']) {
+        const reads = [], intervals = [];
+        let stopped;
+        const fetch = async (url) => {
+            if (localRoute(url, 'status')) return new Promise((resolve, reject) => reads.push({ resolve, reject }));
+            if (localRoute(url, 'stop')) return new Promise((resolve) => { stopped = resolve; });
+            return Response.json({});
+        };
+        await withWizard(LOCAL, `local=fenced-${late}`, async ({ doc }) => {
+            await settle();
+            const poll = intervals.find((fn) => fn.name === 'updateLocalStatus');
+            const [status, stop] = ['wizard-local-status', 'wizard-local-stop'].map((id) => doc.getElementById(id));
+            const answer = (read, body) => (late === 'answers' ? read.resolve(Response.json(body)) : read.reject(new TypeError('Failed to fetch')));
+            reads[0].resolve(Response.json({ status: 'ready', context_length: 16384 }));
+            await settle();
+            assert.deepEqual([status.textContent, stop.disabled], ['Status: Ready (ctx: 16384)', false]);
+            poll();  // a read begun before the press
+            stop.fire('click');
+            await settle();
+            answer(reads[1], { status: 'loading' });
+            await settle();
+            assert.equal(status.textContent, 'Status: Ready (ctx: 16384)', `a read from before Stop ${late} for the state before it`);
+            poll();  // a read begun while the server stops it
+            stopped(Response.json({ status: 'stopped' }));
+            await settle();
+            reads[3].resolve(Response.json({ status: 'offline' }));
+            await settle();
+            answer(reads[2], { status: 'ready', context_length: 16384 });
+            await settle();
+            assert.deepEqual([status.textContent, stop.disabled, reads.length], ['Status: Offline', true, 4]);
+        }, { fetch, intervals });
+    }
+});
+
+test('setup offers Stop again while a server that outlived its kill is still the manager\'s', async () => {
+    const failure = 'The local model server did not stop when it was killed';
+    let runtime = { status: 'loading', stoppable: true }, stops = 0;
+    const fetch = async (url) => {
+        if (localRoute(url, 'stop')) {
+            stops += 1;
+            if (stops === 1) {
+                runtime = { status: 'error', error: `${failure}.`, stoppable: true };  // GET after the 500
+                return Response.json({ error: failure }, { status: 500 });
+            }
+            runtime = { status: 'offline', stoppable: false };
+            return Response.json({ status: 'stopped' });
+        }
+        return Response.json(localRoute(url, 'status') ? runtime : {});
+    };
+    const intervals = [];
+    await withWizard(LOCAL, 'local=outlived', async ({ doc }) => {
+        await settle();
+        const poll = intervals.find((fn) => fn.name === 'updateLocalStatus');
+        const [status, stop] = ['wizard-local-status', 'wizard-local-stop'].map((id) => doc.getElementById(id));
+        assert.equal(stop.disabled, false);
+        stop.fire('click');
+        await settle();
+        poll();  // the poll's next read
+        await settle();
+        assert.equal(status.textContent, `Status: Error · ${failure}.`);
+        assert.match(doc.getElementById('wizard-local-test-result').textContent, /^Stop failed:/);
+        assert.equal(stop.disabled, false, 'its process is still the manager\'s: Stop can be pressed again');
+        stop.fire('click');
+        await settle();
+        assert.deepEqual([status.textContent, stop.disabled, stops], ['Status: Offline', true, 2]);
+    }, { fetch, intervals });
+});
+
+test('setup says the runtime could not load, keeps its error in Details, and keeps the pip line only while it is still missing', async () => {
+    const hint = 'pip install llama-cpp-python[server]';
+    const loaded = 'Traceback (most recent call last):\nImportError: broken runtime';
+    let runtime = { status: 'offline', runtime_status: 'missing', runtime_install: 'offered', runtime_load_error: loaded };
+    const intervals = [];
+    const fetch = async (url) => {
+        if (localRoute(url, 'start')) {
+            runtime = { ...runtime, status: 'error', error: RUNTIME_WORDS.unloadable.offered };  // the server's record
+            return Response.json({ error: 'runtime_missing', message: RUNTIME_WORDS.unloadable.offered, hint,
+                runtime_install: 'offered', runtime_load_error: loaded }, { status: 412 });
+        }
+        if (localRoute(url, 'stop')) return Response.json({ error: 'Runtime could not be stopped' }, { status: 500 });
+        return Response.json(localRoute(url, 'status') ? runtime : {});
+    };
+    await withWizard(LOCAL, 'local=unloadable', async ({ doc }) => {
+        await settle();
+        const poll = intervals.find((fn) => fn.name === 'updateLocalStatus');
+        const [status, result, details, raw] = ['wizard-local-status', 'wizard-local-test-result', 'wizard-local-diagnostics',
+            'wizard-local-diagnostic-text'].map((id) => doc.getElementById(id));
+        assert.deepEqual([status.textContent, details.hidden, raw.textContent], [`Status: Offline · ${RUNTIME_WORDS.unloadable.offered}`, false, loaded]);
+        doc.getElementById('wizard-local-start').fire('click');
+        await settle();
+        assert.deepEqual([status.textContent, details.hidden, raw.textContent, result.textContent],
+            [`Status: Error · ${RUNTIME_WORDS.unloadable.offered}`, false, loaded, hint]);
+        poll();
+        await settle();
+        assert.equal(result.textContent, hint, 'still missing and installable here: the pip line stands');
+        runtime = { status: 'offline', runtime_status: 'installing', runtime_install: 'offered' };  // Settings installs it
+        poll();
+        await settle();
+        assert.deepEqual([result.textContent, result.hidden, details.hidden], ['', true, true]);
+        doc.getElementById('wizard-local-stop').fire('click');
+        await settle();
+        runtime = { status: 'offline', runtime_status: 'install_ok', runtime_install: 'offered' };
+        poll();
+        await settle();
+        assert.match(result.textContent, /^Stop failed:/, 'a result of its own belongs to no runtime state: a read keeps it');
+    }, { fetch, intervals });
+});
+
+test('setup says a runtime check that did not run or finish could not check it, as Settings does, keeps why in Details and gives no pip line', async () => {
+    const hint = 'pip install llama-cpp-python[server]';
+    const why = "TimeoutExpired: Command '['python', '-c', 'import llama_cpp, llama_cpp.server.app']' timed out after 15 seconds";
+    let runtime = { status: 'offline', runtime_status: 'missing', runtime_install: 'offered', runtime_check_error: why };
+    const fetch = async (url) => {
+        if (localRoute(url, 'start')) {
+            runtime = { ...runtime, status: 'error', error: RUNTIME_WORDS.unchecked.offered };  // the server's record
+            return Response.json({ error: 'runtime_missing', message: RUNTIME_WORDS.unchecked.offered, hint,
+                runtime_install: 'offered', runtime_check_error: why }, { status: 412 });
+        }
+        return Response.json(localRoute(url, 'status') ? runtime : {});
+    };
+    await withWizard(LOCAL, 'local=unchecked', async ({ doc }) => {
+        await settle();
+        const [status, result, details, raw] = ['wizard-local-status', 'wizard-local-test-result', 'wizard-local-diagnostics',
+            'wizard-local-diagnostic-text'].map((id) => doc.getElementById(id));
+        assert.deepEqual([status.textContent, details.hidden, raw.textContent], [`Status: Offline · ${RUNTIME_WORDS.unchecked.offered}`, false, why]);
+        doc.getElementById('wizard-local-start').fire('click');
+        await settle();
+        // Start checks it again; nothing upgrades on a guess, whatever the 412 carries.
+        assert.deepEqual([status.textContent, details.hidden, raw.textContent, result.textContent],
+            [`Status: Error · ${RUNTIME_WORDS.unchecked.offered}`, false, why, '']);
+    }, { fetch });
+});
+
+test('setup tells a Start refused before another window began the install by the status after it, never by the 412', async () => {
+    // The 412 left the server's record of its check; Settings in another window then installed the runtime: the late
+    // 412 paints neither the missing runtime nor its pip line over the install.
+    const hint = 'pip install llama-cpp-python[server]';
+    let runtime = { status: 'offline', runtime_status: 'missing', runtime_install: 'offered' }, answer;
+    const intervals = [];
+    const fetch = async (url) => {
+        if (localRoute(url, 'start')) {
+            runtime = { ...runtime, status: 'error', error: RUNTIME_WORDS.missing.offered };  // the server's record
+            return new Promise((resolve) => { answer = resolve; });
+        }
+        return Response.json(localRoute(url, 'status') ? runtime : {});
+    };
+    await withWizard(LOCAL, 'local=late-412', async ({ doc }) => {
+        await settle();
+        const poll = intervals.find((fn) => fn.name === 'updateLocalStatus');
+        const [status, result] = ['wizard-local-status', 'wizard-local-test-result'].map((id) => doc.getElementById(id));
+        doc.getElementById('wizard-local-start').fire('click');
+        await settle();
+        runtime = { status: 'offline', runtime_status: 'installing', runtime_install: 'offered',
+            pending_start: { source: '/models/local-test.gguf', filename: '' } };  // the other window's Install
+        poll();
+        await settle();
+        answer(Response.json({ error: 'runtime_missing', message: RUNTIME_WORDS.missing.offered, hint, runtime_install: 'offered' },
+            { status: 412 }));
+        await settle();
+        assert.deepEqual([status.textContent, result.textContent, result.hidden],
+            ['Status: Installing the local runtime. Then starting /models/local-test.gguf.', '', true]);
+    }, { fetch, intervals });
+});
+
+test('setup shows each slow status answer although the next 3-second poll began before it arrived', async () => {
+    // Every read outlasts the poll interval, so a newer read has always begun when an answer arrives.
+    const reads = [], intervals = [];
+    const fetch = async (url) => (localRoute(url, 'status') ? new Promise((resolve) => reads.push(resolve)) : Response.json({}));
+    await withWizard(LOCAL, 'local=slow-reads', async ({ doc }) => {
+        await settle();
+        const poll = intervals.find((fn) => fn.name === 'updateLocalStatus');
+        const [status, stop] = ['wizard-local-status', 'wizard-local-stop'].map((id) => doc.getElementById(id));
+        for (let n = 0; n < 5; n += 1) {
+            poll();  // the next tick, while the read before it is still out
+            await settle();
+            reads[n](Response.json({ status: 'ready', context_length: 16384 + n }));
+            await settle();
+            assert.deepEqual([status.textContent, stop.disabled], [`Status: Ready (ctx: ${16384 + n})`, false], `answer ${n + 1}`);
+        }
+        poll();
+        await settle();
+        reads[6](Response.json({ status: 'loading' }));  // a newer read answers first
+        await settle();
+        reads[5](Response.json({ status: 'ready', context_length: 16384 }));  // the older one, late, is stale
+        await settle();
+        assert.deepEqual([status.textContent, reads.length], ['Status: Loading', 7]);
+    }, { fetch, intervals });
+});
+
+test('setup says what may help with a model file the loader could not read, in the phrase Settings shows', async () => {
+    // One phrase for both screens, by who updates the runtime; none for a file the loader read.
+    const { localModelRefusal } = await import('../modules/local_model_status.js');
+    const retried = { status: 'error', runtime_status: 'model_refused_after_update', runtime_install: 'offered',
+        error: 'Server process exited during startup (code 1)', error_summary: 'Server process exited during startup (code 1)' };
+    const named = { ...retried, config_file_override: true };  // CONFIG_FILE chose the model: the file it names
+    for (const [name, answer] of [...RUNTIME_WORDS.cases.map((row) => [row.name, row.answer]), ['after an update', retried],
+        ['after an update, under CONFIG_FILE', named]]) {
+        const fetch = async (url) => Response.json(localRoute(url, 'status') ? answer : {});
+        await withWizard(LOCAL, `local=refused-${encodeURIComponent(name)}`, async ({ doc }) => {
+            await settle();
+            const advice = localModelRefusal(answer).text;
+            assert.equal(doc.getElementById('wizard-local-status').textContent,
+                ['Status: Error', answer.error_summary, advice].filter(Boolean).join(' · '), name);
+        }, { fetch });
+    }
+    const [offered, managed, read] = RUNTIME_WORDS.cases.map(({ answer }) => localModelRefusal(answer));
+    assert.deepEqual([offered.kind, managed.kind, read.kind, localModelRefusal(retried).kind], ['update', 'managed', '', 'retried']);
+    assert.match(offered.text, /Updating it in Settings › Models › Local model may help/);
+    assert.match(managed.text, /Only your organization’s administrator can update it/);
+    assert.match(localModelRefusal(named).text, /the model file CONFIG_FILE names\. Check that file, or name another one in CONFIG_FILE/);
 });
 
 test('local Apply waits for a fresh status after Start and Stop on the saved port', async () => {
@@ -722,6 +1022,66 @@ test('local Apply waits for a fresh status after Start and Stop on the saved por
         field.value = '8192'; field.fire('input', { target: field }); apply.fire('click'); await settle();
         assert.deepEqual(acks.map(({ provider, model, route_fp, max_output_tokens }) => [provider, model, route_fp, max_output_tokens]),
             [['local', 'local', 'saved-A-9000', 8192]]);
+    }, { fetch, prepare, setInterval });
+});
+
+test('a status read begun during Start and answered after its reply never releases Apply before a fresh read', async () => {
+    const field = inertElement(), apply = inertElement(), main = inertElement(), group = inertElement();
+    field.validity = { badInput: false };
+    const controls = { '[data-response-limit]': field, '[data-response-apply]': apply };
+    main.querySelector = selector => controls[selector] || inertElement();
+    group.querySelector = selector => selector === '[data-model-role="main"]' ? main : null;
+    const prepare = doc => {
+        const nodes = { '[data-model-role]': main, '[data-model-role="main"]': main, '[data-model-role-group="main"]': group };
+        const root = doc.getElementById('root');
+        main.isConnected = true;
+        doc.getElementById('onboarding-model-roles').querySelector = selector =>
+            root.innerHTML.includes('id="onboarding-model-roles"') ? nodes[selector] || null : null;
+    };
+    const status = [], commands = [], reads = [], acks = [];
+    const offline = { status: 'offline', settings_application: stoppedSettingsApplication('offline') };
+    const cap = { source: 'owner_ack', route_fp: 'saved-A-9000', max_output_tokens: 2048 };
+    const reply = body => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+    const fetch = async (url, init = {}) => {
+        const { pathname, searchParams } = new URL(url, 'http://fixture.test');
+        if (pathname === '/api/local-model/status') return new Promise(resolve => status.push(body => resolve(reply(body))));
+        if (pathname === '/api/local-model/start') return new Promise(resolve => commands.push(() => resolve(reply({}))));
+        if (searchParams.has('response_limit_preview')) {
+            reads.push([searchParams.get('role'), searchParams.get('local')]);
+            return reply({ route: { provider: 'local', model: 'local' }, response_limit: { ...cap } });
+        }
+        if (pathname === '/api/owner/capability-ack') { acks.push(JSON.parse(init.body)); return reply({ ok: true, ack: { ...cap } }); }
+        return reply({});
+    };
+    let poll;
+    const setInterval = (fn, ms) => { if (ms === 3000) poll = fn; return 1; };
+    const initialState = { ...BOOTSTRAP.initialState, mainModel: 'fixture/main', automaticModels: [],
+        localSource: '/models/A.gguf', localPort: 9000, localRoutingMode: 'all' };
+    await withWizard({ ...BOOTSTRAP, supportsLocalRuntimeControls: true, initialState }, 'local=late-start-read', async ({ doc }) => {
+        const click = async id => { doc.getElementById(id).fire('click'); await settle(); };
+        const statusText = () => doc.getElementById('wizard-local-status').textContent;
+        await settle();
+        status.shift()(offline);
+        await settle();
+        await click('wizard-local-start');
+        poll(); await settle(); const duringStart = status.shift();  // begun while the server starts the model
+        commands.shift()(); await settle();  // Start answers; its own fresh read is now out
+        const fresh = status.shift();
+        assert.equal(typeof fresh, 'function', 'the end of Start reads the status again');
+        await click('next-btn');
+        const before = [reads.length, acks.length];
+        duringStart(offline); await settle();  // late: what the server said before the model started
+        assert.deepEqual([field.value, field.disabled, apply.disabled], ['', true, true]);
+        apply.fire('click'); await settle();
+        assert.deepEqual([reads.length, acks.length], before, 'a late read releases no Apply');
+        await click('back-btn');
+        assert.equal(statusText(), 'Status: Offline', 'nor does it repaint the status');
+        fresh({ status: 'loading' }); await settle();
+        assert.equal(statusText(), 'Status: Loading');
+        poll(); await settle(); status.shift()(offline); await settle();  // a slow ordinary read with no command still shows
+        assert.equal(statusText(), 'Status: Offline');
+        await click('next-btn');
+        assert.deepEqual([field.value, field.disabled, apply.disabled], ['2048', false, false]);
     }, { fetch, prepare, setInterval });
 });
 

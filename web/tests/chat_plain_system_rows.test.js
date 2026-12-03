@@ -9,6 +9,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import { createChatInstance } from '../modules/chat.js';
+import { fluentIcon } from '../modules/page_icons.js';
 import { applyPayload, flushMisses, setMissTransport } from '../modules/i18n.js';
 import { PREVIEW_SCOPE, TextStub, installDom as installHistoryDom } from './chat_dom_fixture.js';
 
@@ -280,14 +281,15 @@ const PLAIN_ROW = {
     ts: '2026-08-31T00:00:00Z',
 };
 
-// The stub DOM does not aggregate descendant text, so a reference is read by its own parts.
+// The stub DOM does not aggregate descendant text, so a reference is read by its own parts; the arrow is a glyph.
 const referenceShape = (node) => ({
     intent: node?.dataset?.intent,
     pill: Boolean(node?.classList?.contains('chat-quiz-project')),
     parts: (node?.children || []).map((child) => child.textContent),
+    arrow: node?.children?.[2]?.innerHTML === fluentIcon('arrow-up-right', 14, 'regular'),
     spoken: node?.getAttribute?.('aria-label'),
 });
-const LAUNCH_REFERENCE = { intent: 'open-project', pill: true, parts: ['', 'Launch', '↗'], spoken: 'Open project Launch' };
+const LAUNCH_REFERENCE = { intent: 'open-project', pill: true, parts: ['', 'Launch', ''], arrow: true, spoken: 'Open project Launch' };
 
 for (const systemType of ['project_handoff', 'project_started']) {
     for (const missing of ['task_id', 'project_id']) {

@@ -169,3 +169,139 @@ def test_owned_metadata_handshake_and_catalog_share_one_non_generating_budget(mo
         assert calls[1:3] == [('operations', {'timeout_sec': 2}),
                               ('catalog', {'requested_model': 'future', 'timeout_sec': 2})]
         assert calls[-1][0] == 'closed'
+
+
+# -- the selected alternate's own first input (#3169) --------------------------------------------------------------
+
+TRIAL_FALLBACK = "fb/one"
+
+
+def _trial(*, usage=None, round_idx=2, model=TRIAL_FALLBACK, primary=PRIMARY, is_primary=False, chosen_by=""):
+    """The rows a selected alternate's request gains before its fit, from the host's record of the turn alone."""
+    ctx = SimpleNamespace(primary_route={"model": primary, "use_local": False, "role": "main"}, task_metadata={},
+                          task_model_override=primary if chosen_by else "", task_route_source=chosen_by)
+    rows: list = []
+    observation.tell_fallback_trial(rows, tool_ctx=ctx, model=model, use_local=False, role="fallback:0", waiter=None,
+                                    is_primary=is_primary, usage=dict(usage or {}), round_idx=round_idx)
+    return rows
+
+
+def test_a_selected_alternate_reads_its_role_the_primary_and_each_bindings_payment_before_its_first_send():
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, host_row_intact
+
+    earlier = {"execution_id": "exec", "_last_llm_failure": {"failure_code": "auth_error", "error": "fixture 401 words"}}
+    [row] = _trial(usage=earlier)
+    text = row["content"]
+    assert row[HOST_CONTEXT_KIND_KEY] == observation.FALLBACK_TRIAL_KIND and host_row_intact(row)
+    assert f"{TRIAL_FALLBACK} as the fallback (role fallback:0)" in text and f"primary then was {PRIMARY}" in text
+    # Each payment basis is its own binding's, never a price or an earlier answer's money.
+    assert f"The primary's payment: {observation._payment_basis(PRIMARY, False)}." in text
+    assert f"The selected route's payment: {observation._payment_basis(TRIAL_FALLBACK, False)}." in text
+    assert "$" not in text and "answered" not in text
+    # The earlier failure admits nothing here: neither its class nor its words are repeated.
+    assert "auth_error" not in text and "fixture 401 words" not in text
+    [earlier] = _trial(round_idx=1)
+    before = dict(earlier)
+    for choices in (("return", "wait"), ("return",), ("wait",), (), None):
+        schemas = [{"type": "function", "function": {"name": "switch_model", "parameters": {
+            "properties": {"primary": {"enum": choices}}}}}] if choices is not None else []
+        rows = [earlier, row]
+        assert observation.project_fallback_trial(rows, schemas, row) is row
+        assert host_row_intact(row) and earlier == before
+        assert ('switch_model(primary="return")' in row["content"]) is ("return" in (choices or ()))
+        assert ('switch_model(primary="wait")' in row["content"]) is ("wait" in (choices or ()))
+        assert ("whether it accepted the request" in row["content"]) is bool(choices)
+    assert observation.project_fallback_trial([earlier], [], row) is None
+    assert earlier == before
+
+
+BILLED_PRIMARY = "claudexor::codex=example"
+
+
+@pytest.mark.parametrize("model,local,pin,reported", [
+    pytest.param(BILLED_PRIMARY, False, "", True, id="same"),
+    pytest.param(BILLED_PRIMARY, False, "old-account", False, id="other-pin"),
+    pytest.param(BILLED_PRIMARY, True, "", False, id="other-locality"),
+    pytest.param("another/model", False, "", False, id="other-model"),
+])
+def test_previous_primary_payment_requires_the_same_binding(monkeypatch, model, local, pin, reported):
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, "{}")
+    monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: "2026-01-01T00:00:00Z")
+    prior = {"request_binding": [model, local, pin], "billing": "subscription_entitlement", "cost": 37}
+    [row] = _trial(primary=BILLED_PRIMARY, usage={observation.PRIMARY_CALL_KEY: prior})
+    assert ("The engine reported subscription entitlement billing for the last accepted call" in row["content"]) is reported
+    assert "37" not in row["content"]
+
+
+@pytest.mark.parametrize("chosen_by,named", [("owner", "set by my human for this work"), ("", None)])
+def test_the_primarys_chooser_is_named_only_where_the_host_recorded_it(chosen_by, named):
+    [row] = _trial(chosen_by=chosen_by)
+    chooser = row["content"].split("(role main", 1)[1].split("). The primary's payment", 1)[0]
+    assert chooser == (f"; {named}" if named else "")
+
+
+@pytest.mark.parametrize("stop,told", [
+    pytest.param({"failure_code": "content_filter"}, False, id="filtered-reply"),
+    pytest.param({"failure_code": "auth_error", "stream_403_display_kind": "content_filter"}, False, id="policy-403"),
+    pytest.param({"failure_code": "auth_error", "stream_403_display_kind": "access_refused"}, True, id="plain-403"),
+    pytest.param({"failure_code": "content_filter", "round": 1, "round_id": "exec:round:1"}, True, id="earlier-round"),
+    pytest.param({"failure_code": "content_filter", "round_id": "earlier-exec:round:2"}, True, id="earlier-execution"),
+])
+def test_a_round_that_met_a_content_stop_offers_no_route_choice_over_it(stop, told):
+    usage = {"execution_id": "exec", "llm_call_refs": [{"llm_call_id": "c1", "round": 2, "round_id": "exec:round:2", **stop}]}
+    assert bool(_trial(usage=usage)) is told
+
+
+def test_only_a_configured_alternate_adds_a_selection_record():
+    assert _trial(is_primary=True) == [] and _trial(is_primary=None) == [] and _trial(model=PRIMARY) == []
+    [trial] = _trial()
+    assert "while preparing this request in round 2" in trial["content"]
+    assert "not a later route decision or instruction" in trial["content"]
+
+
+@pytest.mark.parametrize("pin,later,attributed", [
+    pytest.param("account-a", "account-b", False, id="changed-pin"),
+    pytest.param("account-a", "account-a", True, id="same-pin"),
+    pytest.param("", "", True, id="auto-remains-auto"),
+    pytest.param("", "account-b", False, id="auto-to-pin"),
+    pytest.param(None, "", False, id="unrecorded-is-not-auto"),
+])
+def test_primary_billing_uses_the_accepted_requests_pin_not_later_settings(monkeypatch, pin, later, attributed):
+    import json
+
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    owner = SimpleNamespace(primary_route={"model": BILLED_PRIMARY, "use_local": False, "role": "main"})
+    receipt = {"round": 1, "llm_call_id": "call-1", "model": BILLED_PRIMARY, "use_local": False,
+               "requested_profile": pin, "observed_route": {"credentialProfileId": "served-account"}}
+    call = {"round": 1, "billing": "subscription_entitlement"}
+    usage = {"_last_round_cache_usage": call, "_last_llm_call_meta": receipt}
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner), active_model=BILLED_PRIMARY,
+                          active_use_local=False, round_idx=1, accumulated_usage=usage)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": later}))
+    observation.record_round_route_result(ctx, "main", accepted=True, own_call=receipt)
+    prior = usage[observation.PRIMARY_CALL_KEY]
+    assert prior["request_binding"] == ([BILLED_PRIMARY, False, pin] if pin is not None else None)
+    [row] = _trial(primary=BILLED_PRIMARY, usage=usage)
+    assert ("The engine reported subscription entitlement billing" in row["content"]) is attributed
+    assert "served-account" not in row["content"]
+
+
+def test_a_zai_notice_names_the_selected_connections_plan_without_inferring_a_charge(monkeypatch):
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    settings = {"ZAI_PLAN": "", CONNECTIONS_KEY: [
+        {"kind": "zai", "name": "coding-fixture", "plan": "coding", "api_key": "synthetic"},
+        {"kind": "zai", "name": "unconfigured-fixture", "plan": "coding"},
+    ]}
+    monkeypatch.setattr("ouroboros.provider_connections.runtime_setting", settings.get)
+    [row] = _trial(primary="zai@coding-fixture::glm", model="zai::glm")
+    text = row["content"]
+    assert "The primary's payment: configured Z.ai Coding Plan endpoint" in text
+    assert "The selected route's payment: configured Z.ai pay-as-you-go endpoint" in text
+    assert text.count("does not establish the individual call's charge") == 2
+    assert "api.z.ai" not in text
+    [row] = _trial(primary="zai@unconfigured-fixture::glm", model="zai::glm")
+    assert "its configured payment plan could not be read" in row["content"] and "Coding Plan" not in row["content"]

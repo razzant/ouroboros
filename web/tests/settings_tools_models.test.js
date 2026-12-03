@@ -13,7 +13,9 @@ import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presenta
 import { modelCatalog } from '../modules/model_catalog_store.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
 import { forgetSettingRows, outcomeLine, readSettings } from '../modules/settings_controls.js';
-import { launchGpuLayers, localModelStatusWords } from '../modules/settings_local_model.js';
+import { launchGpuLayers, launchPort } from '../modules/settings_local_model.js';
+import { localModelDiagnostic, localModelRefusal, localModelStatusWords } from '../modules/local_model_status.js';
+import { applyPayload, EXCLUDE_SELECTOR, flushMisses, pendingMisses } from '../modules/i18n.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
@@ -1415,6 +1417,15 @@ test('the local model says where it computes, and a cleared GPU layers field sta
     assert.equal(words({ layers: null, note: '' }), 'Ready · context 65536',
         "the server's CONFIG_FILE sets the layers: nothing is said about the GPU or the processor");
     assert.deepEqual(['', ' ', 'many', '-1', '0', '12'].map(launchGpuLayers), [-1, -1, -1, -1, 0, 12]);
+    // Only an empty port takes the default. The server validates the range and rejects malformed text;
+    // hex, octal and fractions that double precision erases are malformed text, not silent integers, exponent or not.
+    assert.deepEqual(
+        ['', '0', '8888', '8888.0', '8.888e3', '88880e-1', '080', 'abc', '-1', '9007199254740993',
+         '0x22b8', '0b1011', '0o17', '65535.000000000001', '65535.000000000001e0', '65535000000000001e-12', '6553.55e1',
+         '1e400', '0e-400', '8_888'].map(launchPort),
+        [8766, 0, 8888, 8888, 8888, 8888, 80, 'abc', -1, '9007199254740993',
+         '0x22b8', '0b1011', '0o17', '65535.000000000001', '65535.000000000001e0', '65535000000000001e-12', '6553.55e1',
+         '1e400', 0, '8_888']);  // text the row refuses stays text: the server reads no number in it either
     assert.match(rowById('LOCAL_MODEL_N_GPU_LAYERS').meta, /-1 puts every layer there when the runtime finds a GPU; 0 keeps the model on the processor/);
 });
 
@@ -1427,6 +1438,383 @@ test('Stop ends a local model that is still loading, as well as a ready one', as
         page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/local' } });
         await settle(30);
         assert.equal(stop.disabled, !offered, status);
+    }
+});
+
+// What GET /api/local-model/status answers when the installed loader could not read a model file: the Python half of the
+// fixture makes these answers from the ended server's own stderr (tests/test_local_server_launch.py).
+const PARITY = JSON.parse(readFileSync(new URL('./fixtures/local_model_refusal_parity.json', import.meta.url), 'utf8'));
+const REFUSALS = PARITY.cases;
+const REFUSED = REFUSALS[0].answer;
+const SUMMARY = 'Local model settings are not applied to a ready model. Use the local model controls to start it.';
+const LOCAL_MODEL = { LOCAL_MODEL_SOURCE: 'org/model-GGUF', LOCAL_MODEL_FILENAME: 'm.gguf', LOCAL_MODEL_PORT: 8766, LOCAL_MODEL_N_GPU_LAYERS: -1,
+    LOCAL_MODEL_CONTEXT_LENGTH: 80000, LOCAL_MODEL_CHAT_FORMAT: '' };
+const LAUNCH = { source: 'org/model-GGUF', filename: 'm.gguf', port: 8766, n_gpu_layers: -1, n_ctx: 80000, chat_format: '' };
+const state = (status, runtimeStatus, extra = {}) => ({ status, runtime_status: runtimeStatus, error: null, ...extra });
+
+/** Drive the mounted Local model page with recorded HTTP requests and server status snapshots. */
+async function localModelPage(t, { managed = false } = {}) {
+    const meta = managed ? { policy_state: { deployment: { source: 'file', version: 1 } } } : {};
+    const page = await open(t, 'models/local', { values: LOCAL_MODEL, meta });
+    const find = page.container.querySelector.bind(page.container);  // the stub knows no `a b`: the fields Start reads
+    page.container.querySelector = (selector) => selector.split(' ').reduce((node, part) => node && (node === page.container ? find(part) : inside(node, part)), page.container);
+    const install = page.container.querySelector('#btn-local-install-runtime');
+    const asked = [];
+    const offer = managed ? 'managed' : 'offered';
+    let current = state('offline', 'ok', { runtime_install: offer });
+    const doors = { start: async () => response({ status: 'starting' }) };
+    page.routes.set('/api/local-model/status', async () => response(current));
+    page.routes.set('/api/local-model/install-runtime', async (_url, init) => {
+        const body = JSON.parse(init.body);
+        asked.push(body);
+        current = { ...current, runtime_status: 'installing', pending_start: body.start_after_install };
+        return response({ status: 'installing' });
+    });
+    page.routes.set('/api/local-model/start', async (_url, init) => { asked.push(JSON.parse(init.body)); return doors.start(); });
+    // A Start whose runtime check failed: the server records what it found (`_record_unusable_runtime`), then answers
+    // 412 with it, after `late` when given; a status read answers that record until something newer replaces it.
+    const refuse = (said, late = null) => {
+        doors.start = async () => {
+            current = { ...state('error', 'missing', { error: said.message, runtime_load_error: said.runtime_load_error || '',
+                runtime_check_error: said.runtime_check_error || '' }), runtime_install: said.runtime_install };
+            await late;
+            return response({ error: 'runtime_missing', ...said }, 412);
+        };
+    };
+    return { ...page, install, asked, doors, refuse,
+        status: async (answer) => {
+            current = 'runtime_install' in answer ? answer : { runtime_install: offer, ...answer };
+            page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/local' } });
+            await settle(30);
+        },
+        press: async (button) => {
+            assert.deepEqual([button.hidden, button.disabled], [false, false]);
+            await button.fire('click');
+            await settle();
+        },
+        field: (key) => page.container.querySelector(`[data-setting-row="${key}"] [data-setting-control]`),
+        offered: () => (install.hidden ? '' : install.textContent),
+        words: () => page.container.querySelector('#local-model-status').textContent,
+        action: () => page.container.querySelector('#local-model-action-status').textContent,
+        pending: () => { const node = page.container.querySelector('[data-local-model-pending]'); return node.hidden ? '' : node.textContent; },
+        note: () => page.container.querySelectorAll('[data-local-model-runtime-note]').filter((node) => !node.hidden) };
+}
+
+for (const { name, answer, managed, shown } of REFUSALS) {
+    test(`a start that ended on ${name}: the page offers what this installation may do and keeps the loader's words`, async (t) => {
+        const page = await localModelPage(t, { managed });
+        await page.status(answer);
+        assert.equal(page.offered(), shown.button);
+        assert.deepEqual(page.note().map((node) => node.dataset.localModelRuntimeNote), shown.note ? [shown.note] : []);
+        // The phrase setup shows in its status (onboarding_wizard_render.test.js), here beside the Update it names.
+        assert.deepEqual(page.note().map((node) => node.textContent), shown.note ? [localModelRefusal(answer).text] : []);
+        assert.equal(page.words(), `Error · ${answer.error_summary}`);
+        assert.ok(page.container.querySelector('#local-model-status').matches(EXCLUDE_SELECTOR));
+        const details = page.container.querySelector('#local-model-diagnostics');
+        const raw = details.querySelector('#local-model-diagnostic-text');
+        assert.equal(raw.textContent, answer.error);
+        assert.ok(raw.matches(EXCLUDE_SELECTOR));
+        assert.equal(details.querySelector('summary').closest(EXCLUDE_SELECTOR), null);
+        assert.equal(details.hidden, false);
+        await page.status(state('loading', 'ok'));
+        assert.deepEqual([page.offered(), page.note()], ['', []]);
+        assert.equal(page.container.querySelector('#local-model-diagnostics').hidden, true);
+        assert.deepEqual(page.asked, [], 'nothing installs or starts by itself');
+    });
+}
+
+test('an answer that does not say who installs the runtime offers nothing until one says it', async (t) => {
+    const page = await localModelPage(t);
+    // The key named but empty: the helper leaves it out of the answer, as an internal failure's answer has none.
+    for (const answer of [{ ...REFUSED, runtime_install: undefined }, { ...state('offline', 'missing'), runtime_install: undefined }]) {
+        await page.status(answer);
+        assert.deepEqual([page.offered(), page.note()], ['', []], answer.runtime_status);
+    }
+    await page.status(REFUSED);
+    assert.equal(page.offered(), 'Update runtime and start model again', 'the next answer that says it gives the choice back');
+});
+
+test('Update sends the selected model once and can leave Settings immediately', async (t) => {
+    const page = await localModelPage(t);
+    await page.status({ ...REFUSED, settings_application: { summary: SUMMARY, pending_keys: [] } });
+    assert.equal(page.pending(), '', 'beside the refused file\'s own advice and its Update, no reminder to start the model');
+    const selected = { ...LAUNCH, port: 8801, n_ctx: 16384, n_gpu_layers: 0, chat_format: 'chatml' };
+    for (const [key, value] of Object.entries({ LOCAL_MODEL_PORT: selected.port, LOCAL_MODEL_CONTEXT_LENGTH: selected.n_ctx,
+        LOCAL_MODEL_N_GPU_LAYERS: selected.n_gpu_layers, LOCAL_MODEL_CHAT_FORMAT: selected.chat_format })) page.field(key).value = String(value);
+    await page.press(page.install);
+    assert.deepEqual(page.asked, [{ start_after_install: selected }]);
+    assert.equal(page.words(), 'Installing the local runtime. Then starting org/model-GGUF · m.gguf.');
+    await page.status(state('loading', 'ok'));
+    assert.deepEqual(page.asked, [{ start_after_install: selected }], 'a read never sends Start');
+});
+
+test('the reminder to start the model gives way to a refused model file, and a difference from the running model never does', async (t) => {
+    const page = await localModelPage(t);
+    const differ = 'Saved local model settings differ from the running model. Use Stop, then Start to apply them.';
+    const reminder = { summary: SUMMARY, pending_keys: [] };
+    for (const [answer, shown] of [[{ ...REFUSED, settings_application: reminder }, ''],
+        [state('error', 'model_refused_after_update', { settings_application: reminder }), ''],
+        [state('offline', 'ok', { settings_application: reminder }), SUMMARY],
+        [state('ready', 'ok', { settings_application: { summary: differ, pending_keys: ['LOCAL_MODEL_PORT'] } }), differ],
+        [{ ...REFUSED, settings_application: { summary: differ, pending_keys: ['LOCAL_MODEL_PORT'] } }, differ]]) {
+        await page.status(answer);
+        assert.equal(page.pending(), shown, `${answer.status} ${answer.runtime_status}`);
+    }
+});
+
+test('a Start refused before another window began the install is told by the status after it, never painted over it', async (t) => {
+    // The 412 left the server's record of its check; Settings in another window then installed the runtime: the 412
+    // that arrives late paints neither the missing runtime, nor Install, nor its pip line over the install.
+    const page = await localModelPage(t);
+    await page.status(state('offline', 'missing'));
+    const late = deferred();
+    page.refuse({ message: PARITY.missing.offered, hint: 'pip install llama-cpp-python[server]', runtime_install: 'offered' },
+        late.promise);
+    await page.press(page.container.querySelector('#btn-local-start'));
+    await page.status(state('offline', 'installing', { pending_start: LAUNCH }));  // the other window's Install
+    late.resolve();
+    await settle();
+    assert.deepEqual([page.words(), page.offered(), page.container.querySelector('#local-model-test-result').textContent],
+        ['Installing the local runtime. Then starting org/model-GGUF · m.gguf.', '', '']);
+    assert.deepEqual(page.asked, [LAUNCH]);
+});
+
+test('Start and Update send the same normalized port and leave rejection to the server', async (t) => {
+    const page = await localModelPage(t);
+    await page.status(REFUSED);
+    const reply = (port, status) => !Number.isInteger(port) || port < 1 || port > 65535
+        ? response({ error: 'Invalid local model settings: invalid port' }, 400) : response({ status });
+    page.doors.start = async () => reply(page.asked.at(-1).port, 'starting');
+    page.routes.set('/api/local-model/install-runtime', async (_url, init) => {
+        const body = JSON.parse(init.body);
+        page.asked.push(body);
+        return reply(body.start_after_install.port, 'installing');
+    });
+    for (const [text, port] of [['', 8766], ['0', 0], ['8888', 8888], ['8888.0', 8888], ['8.888e3', 8888], ['abc', 'abc']]) {
+        const invalid = port === 0 || port === 'abc';
+        page.field('LOCAL_MODEL_PORT').value = text;
+        await page.press(page.container.querySelector('#btn-local-start'));
+        assert.match(page.action(), invalid ? /^The model could not start\..*invalid port$/ : /^$/, text);
+        await page.press(page.install);
+        assert.match(page.action(), invalid ? /^Installation failed\..*invalid port$/ : /^$/, text);
+        assert.deepEqual(page.asked.splice(0), [{ ...LAUNCH, port }, { start_after_install: { ...LAUNCH, port } }], text);
+    }
+});
+
+test('the Port row saves only text that names a port exactly, as Start reads it', async (t) => {
+    // Leaving the field saves through the rows' one number parser: here it reads `exactInteger`, so neither hex nor a
+    // fraction a double rounds away is saved as another port that a later Start or Update would send.
+    const page = await localModelPage(t);
+    const field = page.field('LOCAL_MODEL_PORT');
+    for (const text of ['65535.000000000001e0', '0x22b8', '8888.5', '0']) {
+        field.value = text;
+        await page.change(field);
+        assert.equal(page.container.querySelector('#setting-LOCAL_MODEL_PORT-result').textContent,
+            'Not saved. Enter a number from 1 to 65535.', text);
+    }
+    for (const text of ['8.888e3', '9000.0']) {
+        field.value = text;
+        await page.change(field);
+    }
+    assert.deepEqual(page.server.posts.map(({ settings }) => settings), [{ LOCAL_MODEL_PORT: 8888 }, { LOCAL_MODEL_PORT: 9000 }]);
+});
+
+test('a file the loader refused under CONFIG_FILE is the file CONFIG_FILE names, never one to choose in Settings', async (t) => {
+    const retried = state('error', 'model_refused_after_update', { runtime_install: 'offered' });
+    for (const answer of [REFUSED, REFUSALS[1].answer, retried]) {
+        const { kind, text } = localModelRefusal({ ...answer, config_file_override: true });
+        assert.equal(kind, localModelRefusal(answer).kind, answer.runtime_status);
+        assert.match(text, /the model file CONFIG_FILE names/);
+        assert.doesNotMatch(text, /choose another|selected model file|this model file/);
+    }
+    assert.match(localModelRefusal({ ...REFUSED, config_file_override: true }).text, /If that file is incomplete, download it again/);
+    const page = await localModelPage(t);
+    await page.status({ ...retried, error: 'Unknown tokenizer for selected model', config_file_override: true });
+    assert.deepEqual(page.note().map((node) => [node.dataset.localModelRuntimeNote, node.textContent]),
+        [['retried', 'After installation, the runtime could not read the model file CONFIG_FILE names. Check that file, or name another one in CONFIG_FILE.']]);
+    assert.equal(page.offered(), '', 'no automatic second update');
+});
+
+test('a freshly opened window can stop the pending model and discards a late status after Stop', async (t) => {
+    const observer = await localModelPage(t);
+    const selected = { ...LAUNCH, source: 'org/another-model' };
+    await observer.status(state('offline', 'installing', { pending_start: selected, settings_application: { summary: SUMMARY } }));
+    assert.equal(observer.words(), 'Installing the local runtime. Then starting org/another-model · m.gguf.');
+    assert.equal(observer.pending(), '');
+    const stop = observer.container.querySelector('#btn-local-stop');
+    const late = deferred();
+    const poll = observer.routes.get('/api/local-model/status');
+    observer.routes.set('/api/local-model/status', () => late.promise);
+    await observer.status(state('offline', 'ok'));
+    observer.routes.set('/api/local-model/status', poll);
+    observer.routes.set('/api/local-model/stop', async () => response({ status: 'stopped' }));
+    await observer.press(stop);
+    late.resolve(response(state('offline', 'installing', { pending_start: selected })));
+    await settle();
+    assert.equal(stop.disabled, true);
+    assert.equal(observer.words(), 'Offline');
+    await observer.status(PARITY.after_refusal.install_ok);  // the server's own shape after an install
+    await observer.status(state('error', 'model_refused_after_update', { error: 'Unknown tokenizer for selected model' }));
+    assert.deepEqual([observer.offered(), observer.note()[0].dataset.localModelRuntimeNote], ['', 'retried']);
+    assert.match(observer.words(), /Unknown tokenizer for selected model/);
+    assert.deepEqual(observer.asked, []);
+});
+
+test('clearing the source changes the update button before the press and asks only for an install', async (t) => {
+    const page = await localModelPage(t);
+    await page.status(REFUSED);
+    const source = page.field('LOCAL_MODEL_SOURCE');
+    source.value = '';
+    await page.container.fire('input', { target: source });
+    assert.equal(page.offered(), 'Update the local runtime');
+    await page.press(page.install);
+    assert.deepEqual(page.asked, [{}]);
+    await page.status({ ...PARITY.after_refusal.install_error, runtime_install_log: 'installer failed' });
+    assert.equal(page.container.querySelector('#local-model-diagnostic-text').textContent, 'installer failed');
+    assert.equal(page.offered(), 'Retry runtime installation');
+});
+
+test('a managed deployment offers no install or update, says whose runtime it is and gives no pip to run', async (t) => {
+    const page = await localModelPage(t, { managed: true });
+    for (const answer of [{ ...REFUSED, runtime_install: 'managed' }, state('offline', 'missing'), state('error', 'install_error', { runtime_install_log: 'earlier' })]) {
+        await page.status(answer);
+        assert.equal(page.offered(), '', answer.runtime_status);
+    }
+    page.refuse({ message: PARITY.missing.managed, runtime_install: 'managed' });
+    await page.press(page.container.querySelector('#btn-local-start'));
+    assert.equal(page.words(), 'Error · ' + PARITY.missing.managed);
+    assert.deepEqual([page.action(), page.note()], ['', []]);
+    assert.equal(page.offered(), '');
+    assert.doesNotMatch(page.container.querySelector('#local-model-test-result').textContent, /pip/);
+    assert.deepEqual(page.asked, [LAUNCH]);
+});
+
+test('another window owns the accepted install and a fresh retry keeps its own label', async (t) => {
+    const page = await localModelPage(t);
+    await page.status(state('error', 'install_error'));
+    assert.equal(page.offered(), 'Retry installation and start model');
+    page.routes.set('/api/local-model/install-runtime', async () => response({ status: 'already_installing' }));
+    await page.press(page.install);
+    await page.status(state('offline', 'installing', { pending_start: LAUNCH, config_file_override: true }));
+    assert.match(page.action(), /not queued/);
+    assert.match(page.words(), /CONFIG_FILE/);
+    assert.ok(!page.words().includes(LAUNCH.source));
+    assert.deepEqual(page.asked, []);
+});
+
+test("an install's own record outranks the last start's error, in its words, its tone and its Details", async (t) => {
+    // An older server's answer still carries the refused start's error beside the install's state.
+    for (const [runtime, text, tone, log] of [['installing', 'Installing the local runtime…', 'muted', ''],
+        ['install_ok', 'Offline · runtime installed', 'muted', ''], ['install_error', 'Offline · the runtime install failed', 'danger', 'pip said no']]) {
+        const stale = { ...REFUSED, runtime_status: runtime, runtime_install_log: log };
+        assert.deepEqual(localModelStatusWords(stale), { text, tone }, runtime);
+        assert.equal(localModelDiagnostic(stale), log, runtime);
+        const shown = PARITY.after_refusal[runtime];  // what this server answers: tests/test_local_server_launch.py
+        if (shown) assert.deepEqual(localModelStatusWords({ ...shown, runtime_install_log: log }), { text, tone }, runtime);
+    }
+    const page = await localModelPage(t);
+    await page.status(REFUSED);
+    await page.status({ ...REFUSED, runtime_status: 'install_ok' });
+    assert.equal(page.words(), 'Offline · runtime installed');
+    assert.equal(page.container.querySelector('#local-model-diagnostics').hidden, true, 'no Details of the earlier start');
+});
+
+test('a server that outlived its kill is still offered Stop, and a later Stop that ends it takes Stop away', async (t) => {
+    const page = await localModelPage(t);
+    const stop = page.container.querySelector('#btn-local-stop');
+    const failure = 'The local model server did not stop when it was killed';
+    await page.status(state('loading', 'ok', { stoppable: true }));
+    page.routes.set('/api/local-model/stop', async () => response({ error: failure }, 500));
+    await page.press(stop);
+    assert.match(page.action(), /Stop failed/);
+    await page.status(state('error', 'ok', { error: `${failure}.`, stoppable: true }));  // GET after the 500
+    assert.equal(page.words(), `Error · ${failure}.`);
+    assert.equal(stop.disabled, false, 'the process is still the manager\'s: Stop can be pressed again');
+    page.routes.set('/api/local-model/stop', async () => response({ status: 'stopped' }));
+    page.routes.set('/api/local-model/status', async () => response(state('offline', 'ok', { stoppable: false, runtime_install: 'offered' })));
+    await page.press(stop);
+    assert.deepEqual([page.words(), stop.disabled], ['Offline', true]);
+});
+
+test('a runtime that does not load says so, keeps its error in Details and is offered an update', async (t) => {
+    const page = await localModelPage(t);
+    const loaded = 'Traceback (most recent call last):\n  File "<string>", line 1, in <module>\nImportError: broken runtime';
+    const details = () => [page.container.querySelector('#local-model-diagnostics').hidden,
+        page.container.querySelector('#local-model-diagnostic-text').textContent];
+    await page.status(state('offline', 'missing', { runtime_load_error: loaded }));
+    assert.equal(page.words(), `Offline · ${PARITY.unloadable.offered}`);
+    assert.deepEqual(details(), [false, loaded]);
+    assert.equal(page.offered(), 'Update runtime and start model');
+    await page.status(state('offline', 'missing', { runtime_load_error: '' }));
+    assert.deepEqual([page.words(), page.offered(), details()[0]], [`Offline · ${PARITY.missing.offered}`, 'Install runtime and start model', true]);
+    page.refuse({ message: PARITY.unloadable.offered, hint: 'pip install llama-cpp-python[server]', runtime_install: 'offered',
+        runtime_load_error: loaded });
+    await page.press(page.container.querySelector('#btn-local-start'));
+    assert.equal(page.words(), `Error · ${PARITY.unloadable.offered}`);
+    assert.deepEqual(details(), [false, loaded]);
+    assert.equal(page.offered(), 'Update runtime and start model');
+    assert.equal(page.container.querySelector('#local-model-test-result').textContent, 'pip install llama-cpp-python[server]');
+    assert.deepEqual(page.asked, [LAUNCH], 'nothing installs by itself');
+});
+
+test('a runtime check that did not run or finish never says the runtime is absent and keeps why in Details', async (t) => {
+    const page = await localModelPage(t);
+    const why = "TimeoutExpired: Command '['python', '-c', 'import llama_cpp, llama_cpp.server.app']' timed out after 15 seconds";
+    const shown = () => [page.words(), page.container.querySelector('#local-model-diagnostics').hidden,
+        page.container.querySelector('#local-model-diagnostic-text').textContent];
+    await page.status(state('offline', 'missing', { runtime_check_error: why }));
+    assert.deepEqual(shown(), [`Offline · ${PARITY.unchecked.offered}`, false, why]);
+    // The check, not the runtime, failed: Start checks it again, and nothing upgrades on a guess.
+    assert.equal(page.offered(), '');
+    page.refuse({ message: PARITY.unchecked.offered, hint: 'pip install llama-cpp-python[server]', runtime_install: 'offered',
+        runtime_check_error: why });
+    await page.press(page.container.querySelector('#btn-local-start'));
+    assert.deepEqual(shown(), [`Error · ${PARITY.unchecked.offered}`, false, why]);
+    assert.deepEqual([page.offered(), page.container.querySelector('#local-model-test-result').textContent], ['', ''],
+        'whatever the 412 carries');
+});
+
+test('a slow status answer lands although the next read began before it, and an older answer never repaints a newer', async (t) => {
+    // As setup reads it: every read outlasts the 3-second poll, so a newer one has always begun.
+    const page = await localModelPage(t);
+    const reads = [];
+    page.routes.set('/api/local-model/status', () => { const read = deferred(); reads.push(read); return read.promise; });
+    const poll = async () => {
+        page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/local' } });
+        await settle(30);
+    };
+    await poll();
+    for (let n = 0; n < 3; n += 1) {
+        await poll();  // the next read, while the one before it is still out
+        reads[n].resolve(response(state('ready', 'ok', { context_length: 16384 + n })));
+        await settle();
+        assert.equal(page.words(), `Ready · context ${16384 + n}`, `answer ${n + 1}`);
+    }
+    await poll();
+    reads[4].resolve(response(state('loading', 'ok')));  // a newer read answers first
+    await settle();
+    reads[3].resolve(response(state('ready', 'ok', { context_length: 16384 })));  // the older one, late, is stale
+    await settle();
+    assert.deepEqual([page.words(), reads.length], ['Loading', 5]);
+});
+
+test('translation fills the pending file locally and keeps loader output out of translation requests', async (t) => {
+    // Words, not a page: this test opens none, so the overlay must not walk a page an earlier test left behind (a test
+    // that opens two restores them in t.after in opening order, and the first page's document outlives it). The
+    // overlay's own exclusion of the loader's words is checked on the page above, against EXCLUDE_SELECTOR.
+    const leftover = globalThis.document;
+    globalThis.document = undefined;
+    t.after(() => { globalThis.document = leftover; });
+    const key = 'Installing the local runtime. Then starting {model}.';
+    applyPayload({ language: 'de', entries: { [key]: { text: 'Installation. Danach startet {model}.' } } });
+    try {
+        const words = localModelStatusWords({ runtime_status: 'installing', pending_start: LAUNCH }).text;
+        assert.equal(words, 'Installation. Danach startet org/model-GGUF · m.gguf.');
+        assert.ok(localModelStatusWords(REFUSED).text.includes(REFUSED.error_summary));
+        assert.ok(pendingMisses().every((key) => !/org\/model|m\.gguf|missing tensor|Traceback/.test(key)));
+    } finally {
+        applyPayload({ language: 'en' });
+        await flushMisses();  // English clears the test's in-memory misses without a transport call
     }
 });
 

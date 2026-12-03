@@ -4,7 +4,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { PAGE_ICONS } from '../modules/page_icons.js';
+import { PAGE_ICONS, fluentIcon } from '../modules/page_icons.js';
+
+const AWAY = fluentIcon('arrow-up-right', 14, 'regular');
 import { nameProjectReference, projectReference } from '../modules/project_reference.js';
 
 const WEB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -66,7 +68,7 @@ test('one intent, one control: both forms are the same node with the same name a
         // The name is text: a Project name can never inject markup.
         for (const node of [inline, footer]) assert.equal(node.children[1].textContent, 'OpenClaw 2.0 <b>x</b>');
         // The arrow alone says "opens", in both forms.
-        for (const node of [inline, footer]) assert.equal(node.children[2].textContent, '↗');
+        for (const node of [inline, footer]) assert.equal(node.children[2].innerHTML, AWAY);
         // Phones and the Telegram shell have no hover: the accessible name says everything the pixels do.
         for (const node of [inline, footer]) {
             assert.equal(node.attributes['aria-label'], 'Open project OpenClaw 2.0 <b>x</b>');
@@ -92,7 +94,7 @@ test('a question reference opens that exact question; any other layout or a stat
         for (const [layout, state] of [['bar', 'background'], ['sidebar', 'paused']]) {
             const odd = projectReference({ id: 'launch', name: 'Launch' }, { layout, state });
             assert.equal(odd.className, 'chat-live-project-card-btn chat-quiz-project ui-hit-area');
-            assert.equal(odd.children[2].textContent, '↗');
+            assert.equal(odd.children[2].innerHTML, AWAY);
             assert.equal(odd.attributes['aria-label'], 'Open project Launch');
             assert.equal(odd.dataset.state, undefined);
         }

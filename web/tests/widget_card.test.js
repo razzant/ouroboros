@@ -17,6 +17,7 @@ import {
 } from '../modules/widget_card.js';
 import { WIDGET_WIDTH_STEPS } from '../modules/widget_size.js';
 import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
+import { FLUENT } from '../modules/fluent_glyphs.js';
 
 function tab(render, overrides = {}) {
     return { key: 'demo:main', skill: 'demo', tab_id: 'main', title: 'Demo', render, ...overrides };
@@ -157,7 +158,9 @@ test('framed cards carry Start/Stop and the launch policy; every card carries th
         // The width steps are one radio group; Reset is a plain item, never checked.
         assert.match(markup, /<div role="group" aria-label="Size">/);
         for (const { w, label } of WIDGET_WIDTH_STEPS) {
-            assert.match(markup, new RegExp(`role="menuitemradio"[^>]*data-widget-size="${w}" aria-checked="false"><span class="widgets-menu-check" aria-hidden="true">✓</span>${label}<`));
+            // A radio's mark is exactly the set's check, its words after it.
+            const check = markup.match(new RegExp(`role="menuitemradio"[^>]*data-widget-size="${w}" aria-checked="false"><span class="widgets-menu-check" aria-hidden="true"><svg [^>]*>(.*?)</svg></span>${label}<`));
+            assert.equal(check?.[1], FLUENT['checkmark-20-regular'], label);
         }
         assert.match(markup, /role="menuitem" class="skills-menu-item widgets-menu-item" data-widget-size="reset"><span class="widgets-menu-check" aria-hidden="true"><\/span>Reset size</);
         assert.match(markup, /data-widget-size-note hidden>Widths apply when the list is wide\.</);

@@ -15,6 +15,7 @@ import re
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros._usage_response import preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
@@ -212,6 +213,8 @@ class _LocalLaneMixin:
         # of the text prompt and name the lane, never the model.
         clean_messages = self._replace_image_blocks_with_placeholder(clean_messages, "local llama.cpp")
         from ouroboros.local_model import get_manager
+        from ouroboros.local_model_server import LOCAL_WIRE_MODEL
+
         manager = get_manager()
         expected_port = _endpoint_port(base_url)
         if base_url:
@@ -234,7 +237,7 @@ class _LocalLaneMixin:
         clean_tools = None
         if tools:
             clean_tools = [{k: v for k, v in t.items() if k != "cache_control"} for t in tools]
-        kwargs: Dict[str, Any] = {"model": "local-model", "messages": clean_messages, "max_tokens": local_max}
+        kwargs: Dict[str, Any] = {"model": LOCAL_WIRE_MODEL, "messages": clean_messages, "max_tokens": local_max}
         if clean_tools:
             kwargs["tools"] = clean_tools
             kwargs["tool_choice"] = tool_choice
@@ -243,7 +246,7 @@ class _LocalLaneMixin:
 
         from ouroboros.model_slots import resolve_processing_preference
         preference = resolve_processing_preference(override=processing_preference)
-        target = {"provider": "local", "resolved_model": "local-model", "usage_model": "local-model",
+        target = {"provider": "local", "resolved_model": LOCAL_WIRE_MODEL, "usage_model": LOCAL_WIRE_MODEL,
                   "processing_preference": preference, "context_window_tokens": evidence.get("context_window"),
                   "context_window_confirmed": evidence.get("confirmed") is True,
                   "window_instance_id": str(evidence.get("process_id") or "")}
@@ -414,6 +417,8 @@ class _LocalLaneMixin:
         finish_reason = first_choice.get("finish_reason")
         if isinstance(finish_reason, str) and finish_reason.strip():
             usage["response_finish_reason"] = finish_reason.strip()[:64]
+        preserve_round_finish(usage, msg, value=finish_reason, present="finish_reason" in first_choice and (
+            sdk_choice_has_finish_reason(resp, finish_reason)))
         from ouroboros.llm_attempt import attach_processing_receipt
 
         attach_processing_receipt(local_target, usage)

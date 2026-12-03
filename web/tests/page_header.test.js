@@ -320,8 +320,9 @@ test('a room\'s bar ends in one group of capsules, the consciousness chip first,
     assert.doesNotMatch(css.match(/\.chat-budget-pill \{([^}]*)\}/)[1], /flex-direction: column/);
 });
 
-test('a page\'s own navigation starts its bar on a desk and goes back under the row in the stack layout', () => {
-    // A small DOM: comment marks, and an engine that drops focus from a node it moves.
+test('a page\'s own navigation starts its bar on a desk and goes back under the row in the stack layout', async () => {
+    // A small DOM: comment marks, an engine that drops focus from a node it moves, and events a node hears.
+    const tick = () => new Promise((resolve) => setTimeout(resolve));
     const doc = { activeElement: null, createComment: () => el('#comment') };
     function el(name, ...kids) {
         const node = { name, children: [], parentNode: null, attrs: new Set(), ownerDocument: doc, isConnected: true,
@@ -349,6 +350,10 @@ test('a page\'s own navigation starts its bar on a desk and goes back under the 
                 return walk(node);
             },
             toggleAttribute(attr, on) { if (on) node.attrs.add(attr); else node.attrs.delete(attr); },
+            heard: new Map(),
+            addEventListener(type, fn) { node.heard.set(type, new Set([...(node.heard.get(type) || []), fn])); },
+            removeEventListener(type, fn) { node.heard.get(type)?.delete(fn); if (!node.heard.get(type)?.size) node.heard.delete(type); },
+            fire(type) { for (const fn of node.heard.get(type) || []) fn({ type, target: node, currentTarget: node }); },
             focus() { doc.activeElement = node; } };
         node.classList = new ClassList(node);
         node.classList.add(name);
@@ -385,26 +390,58 @@ test('a page\'s own navigation starts its bar on a desk and goes back under the 
         assert.equal(strip.parentNode, lead);
         dispose();
         assert.equal(listeners.size, 0);
-        // Files: its location leads; its own actions join the bar's end before Refresh, and go home with it.
-        const location = el('files-breadcrumb');
-        const actions = el('files-browser-actions');
-        const home = el('files-browser-header', location, actions);
+        // Files: its location leads the desk's bar, where its actions already stand. On a phone (the stack layout) its
+        // filter joins the location under the row and its Hidden files switch ends the row's actions (owner decision
+        // 27.11.2026: two rows above the list); a desk and Telegram's fullscreen row take both home, to the list's head.
+        const location = el('files-breadcrumb'), filter = el('ui-search'), hidden = el('ui-switch-field');
+        const row = el('files-browser-header', location), listHead = el('files-toolbar', filter, hidden);
         const filesLead = el('app-page-lead');
-        const toolbar = el('app-page-toolbar', el('refresh'));
+        const toolbar = el('app-page-toolbar', el('new-file'), el('refresh'));
         const filesHeader = el('app-page-header', el('app-page-title-block', filesLead), toolbar);
-        el('page', filesHeader, el('files-layout', home));
-        filesHeader.clientWidth = 440;
-        const off = bindPageHeader(filesHeader, { lead: location, actions });
-        assert.deepEqual([names(filesLead), names(toolbar), names(home)], [['files-breadcrumb'], ['files-browser-actions', 'refresh'], []]);
-        actions.focus();
-        filesHeader.clientWidth = 175;
-        layout('docked');
-        assert.deepEqual([names(home), names(toolbar)], [[], ['files-browser-actions', 'refresh']],
-            'a narrow column keeps the same one band; the navigation rail yields to actions');
-        assert.equal(doc.activeElement, actions);
+        const band = el('app-page-tabs', row);
+        el('page', filesHeader, band, el('files-layout', listHead));
+        const off = bindPageHeader(filesHeader, { lead: location, stack: [[filter, row], [hidden, toolbar]] });
+        const places = () => [names(filesLead), names(toolbar), names(row), names(listHead)];
+        const desk = [['files-breadcrumb'], ['new-file', 'refresh'], [], ['ui-search', 'ui-switch-field']];
+        const phone = [[], ['new-file', 'refresh', 'ui-switch-field'], ['files-breadcrumb', 'ui-search'], []];
+        assert.deepEqual(places(), desk);
+        assert.equal(band.hidden, true, 'a desk puts the band under the row away');
+        filter.focus();
         layout('stack');
-        assert.deepEqual([names(home), names(toolbar)], [['files-breadcrumb', 'files-browser-actions'], ['refresh']]);
+        assert.deepEqual(places(), phone, 'two rows: the actions and the switch in the header\'s, the location and the filter under it');
+        assert.equal(band.hidden, false);
+        assert.equal(doc.activeElement, filter, 'the same filter keeps focus through the move (a turned phone)');
+        layout('docked');
+        assert.deepEqual(places(), desk);
+        assert.equal(doc.activeElement, filter);
+        // Telegram's fullscreen row keeps the desk's places in the stack layout; leaving it gives the phone's back.
+        doc.documentElement = { dataset: { telegramFullscreen: 'active' } };
+        layout('stack');
+        assert.deepEqual(places(), desk);
+        doc.documentElement.dataset.telegramFullscreen = 'expanded';
+        layout('stack');
+        assert.deepEqual(places(), phone);
+        // A phone turned while the filter composes (an input method's letters not yet committed): an engine ends the
+        // composition of a node it moves and keeps those letters before the committed text, so nothing moves until the
+        // commit; then the placement current at that moment, and the filter keeps focus.
+        filter.fire('compositionstart');
+        globalThis.window.ouroLayout.layout = 'docked';
+        layout('docked');
+        assert.deepEqual(places(), phone, 'a composing filter holds the placement where it stands');
+        filter.fire('compositionend');
+        assert.deepEqual(places(), phone, 'the commit finishes before anything moves');
+        await tick();
+        assert.deepEqual(places(), desk, 'after the commit, the turned layout\'s places');
+        assert.equal(doc.activeElement, filter);
+        filter.fire('compositionstart');  // turned and turned back before the commit: nothing to move
+        globalThis.window.ouroLayout.layout = 'stack'; layout('stack');
+        globalThis.window.ouroLayout.layout = 'docked'; layout('docked');
+        filter.fire('focusout');  // focus leaving the field ends its composition too
+        await tick();
+        assert.deepEqual(places(), desk);
         off();
+        assert.equal(filter.heard.size + hidden.heard.size + location.heard.size, 0, 'the binder lets go of what it heard');
+        delete doc.documentElement;
         // A header that holds the place's name alone (Widgets, owner 27.11.2026) is the desk band too; nothing moves.
         const nameOnly = el('app-page-header', el('app-page-title-block'));
         const offName = bindPageHeader(nameOnly);

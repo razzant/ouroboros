@@ -18,8 +18,8 @@ import {
     reviewReady,
     safeExternalHrefAttr as safeExternalUrl,
 } from './utils.js';
+import { EXTERNAL_LINK_MARK, SHELL_ICONS } from './page_icons.js';
 import { installedTime } from './ui_helpers.js';
-import { SHELL_ICONS } from './page_icons.js';
 import { revealPastFade } from './scroll_fade.js';
 import { HELD_LINES } from './holds.js';
 import { hasSemanticVerdict, lifecycleMeta } from './review_presentation.js';
@@ -763,7 +763,7 @@ function provenanceRows(skill) {
     if (prov.slug) parts.push(`slug <code>${escapeHtml(prov.slug)}</code>`);
     if (prov.license) parts.push(`license ${escapeHtml(prov.license)}`);
     const href = safeExternalUrl(prov.homepage);
-    if (href) parts.push(`<a href="${href}" target="_blank" rel="noopener noreferrer" data-skill-external>homepage ↗</a>`);
+    if (href) parts.push(`<a href="${href}" target="_blank" rel="noopener noreferrer" data-skill-external>homepage ${EXTERNAL_LINK_MARK}</a>`);
     const warnings = (prov.adapter_warnings || []).map((msg) => `<li>${escapeHtml(msg)}</li>`).join('');
     return detailRow('ClawHub', parts.join(' · '))
         + (warnings ? `<details class="ui-disclosure skills-card-warnings"><summary>Adapter warnings</summary><ul>${warnings}</ul></details>` : '');

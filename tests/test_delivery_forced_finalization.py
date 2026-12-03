@@ -746,7 +746,7 @@ def test_provider_unavailable_without_model_answer_stamps_host_notice(
 
     text, usage, _returned_trace = loop._handle_provider_unavailable(limit_ctx)
 
-    assert "provider returned no usable response" in text
+    assert "The model request ended without a usable response." in text
     assert usage["terminal_origin"] == "host_notice"
     assert text == usage["terminal_provider_notice"]
 
@@ -1153,6 +1153,31 @@ def test_forced_owner_arrival_gets_one_complete_refresh(tmp_path, monkeypatch):
     ).hexdigest()
     assert len(registry._ctx._owner_directives) == 1
     assert returned_trace["delivery_candidate"]["acceptance_binding"]["authoritative"] is False
+
+
+def test_forced_owner_refresh_keeps_words_without_resending_rejected_tools(tmp_path, monkeypatch):
+    incoming = queue.Queue()
+    loop, registry, ctx, _trace = _forced_test_context(tmp_path, incoming=incoming)
+    calls = []
+
+    def rejected(_llm, messages, *_args, **_kwargs):
+        calls.append(str(messages))
+        assert len(calls) == 1, "the same tool schema must not be sent for a refresh"
+        ctx.accumulated_usage["_last_llm_failure"] = {
+            "model": ctx.active_model, "use_local": ctx.active_use_local, "status_code": 400,
+            "failure_code": "bad_request", "request_parameter_code": "unsupported_parameter",
+            "attempt_custody_state": "settled", "attempt_end_known": True,
+        }
+        incoming.put("also include the new calibration result")
+        return None, 0.0
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", rejected)
+    text, _usage, trace = loop._forced_final_answer(
+        ctx, prompt="finalize", fallback_text="fallback", reason_code="finalization_grace")
+    assert len(calls) == 1 and trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+    assert "Your directive is saved" in text
+    assert len(registry._ctx._owner_directives) == 1
+    assert any("new calibration result" in str(row) for row in ctx.messages)
 
 
 def test_a_forced_replacement_never_keeps_an_earlier_answers_result_review_current(tmp_path, monkeypatch):

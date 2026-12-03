@@ -6,9 +6,9 @@
 // verifier; a client secret typed here is sent once and never shown back. Fixed words go through `tr`; the skill's own
 // words (its service label, permission labels and notes) and account names are shown as written (data-i18n-authored).
 import { fetchJson, jsonPost } from './api_client.js';
-import { tr } from './i18n.js';
+import { stripExternalLinkDecoration, tr, translateNow } from './i18n.js';
 import { bindMenu } from './ui_interactions.js';
-import { SHELL_ICONS } from './page_icons.js';
+import { EXTERNAL_LINK_MARK, SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml, setResult } from './ui_primitives.js';
 import { copyTextToClipboard, openExternalViaHostBridge, revealNewRow } from './ui_helpers.js';
 import { safeExternalUrl } from './utils.js';
@@ -296,13 +296,23 @@ export function signInRowsHtml(service, { results = new Map(), confirm = null } 
     }).join('') || `<p class="settings-card-note">${html('none', 'No account is signed in.')}</p>`;
 }
 
+// A catalog answer owns this link, even when its words equal the legacy overlay key.
+const OPEN_LINK = 'Open the sign-in page';
+function signInLinkLabel() {
+    const label = tr('skills.sign_in.open_link', OPEN_LINK, null);
+    return label === null ? null : stripExternalLinkDecoration(label);
+}
+
 /** The sign-in editor (account, client, permissions, the return note, Open) and, once begun, its waiting state with the paste. */
 export function signInEditorHtml(service, editor, pageHost = '') {
     const values = { provider: providerOf(service) };
     if (editor.kind === 'waiting') {
         const link = safeExternalUrl(editor.url);
+        const label = link === '#' ? null : signInLinkLabel();
+        // The sentence's own span keeps the link out of its inline translation slots;
+        // the link stays a direct child so its saved `.skills-tray-text > a` scope resolves.
         return `<div class="skills-tray" data-sign-in-editor="waiting"><div class="settings-rows">
-            <p class="skills-tray-text">${html('waiting', 'Waiting for you to finish at {provider}…', values)}${link === '#' ? '' : ` <a class="skills-link" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer" data-sign-in-link>${html('open_link', 'Open the sign-in page')} ↗</a>`}</p>
+            <p class="skills-tray-text"><span>${html('waiting', 'Waiting for you to finish at {provider}…', values)}</span>${link === '#' ? '' : ` <a class="skills-link" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer" data-sign-in-link${label === null ? '' : ' data-i18n-skip'}>${escapeHtml(label ?? OPEN_LINK)} ${EXTERNAL_LINK_MARK}</a>`}</p>
             <p class="skills-tray-note">${html('if_error', 'If {provider} showed an error instead of coming back here, this client or a permission isn’t allowed for that account: choose another client or clear an optional permission, and start again.', values)}</p>
             ${service.notes?.refused ? `<p class="skills-tray-note">${authored(service.notes.refused)}</p>` : ''}
             <details class="ui-disclosure"${floorShown(pageHost, editor.clientReturn) ? ' open' : ''}><summary>${html('details', 'Details')}</summary>
@@ -909,8 +919,27 @@ export function mountSkillSignIn(container, skillName, { status = null, reload =
         }
     }
 
+    // Keep the mounted link, arrow and any unsubmitted paste while the catalog changes.
+    const onLanguageChanged = () => {
+        const links = container.querySelectorAll('[data-sign-in-link]');
+        if (!links.length) return;
+        const label = signInLinkLabel();
+        for (const link of links) {
+            const owned = link.dataset.i18nSkip !== undefined;
+            if (label === null && !owned) continue; // Still translated by the existing scoped overlay.
+            const text = `${label ?? OPEN_LINK} `;
+            const node = link.childNodes[0];
+            if (!owned || label === null || node.nodeValue !== text) link.replaceChild(doc.createTextNode(text), node);
+            if (label !== null) link.dataset.i18nSkip = '';
+            else {
+                delete link.dataset.i18nSkip;
+                translateNow(link); // Apply the legacy label now, not on the next observed frame.
+            }
+        }
+    };
     const onStatus = (event) => update(event.detail);
     win?.addEventListener(SIGN_IN_STATUS_EVENT, onStatus);
+    win?.addEventListener('ouro:language-changed', onLanguageChanged);
     container.addEventListener('click', onClick);
     container.addEventListener('change', onEdit);
     container.addEventListener('input', onEdit);
@@ -926,6 +955,7 @@ export function mountSkillSignIn(container, skillName, { status = null, reload =
         disarm?.();
         lifetime.abort();
         win?.removeEventListener(SIGN_IN_STATUS_EVENT, onStatus);
+        win?.removeEventListener('ouro:language-changed', onLanguageChanged);
         container.removeEventListener('click', onClick);
         container.removeEventListener('change', onEdit);
         container.removeEventListener('input', onEdit);

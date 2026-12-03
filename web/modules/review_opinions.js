@@ -9,6 +9,7 @@ import {
     seatOwed, seatStateView,
 } from './review_record_card.js';
 import { statusMarkHtml } from './status_mark.js';
+import { fluentIcon } from './page_icons.js';
 
 const text = value => String(value ?? '').trim();
 const list = value => (Array.isArray(value) ? value : []).filter(item => item && typeof item === 'object');
@@ -24,10 +25,12 @@ const GAP_WORDS = {
 };
 // The adapters' tones on the shared status sentence (`.ui-status[data-tone]`); live work draws the moving mark.
 const STATUS_TONES = { done: 'ok', ok: 'ok', warn: 'warn', error: 'error' };
-const CHEVRON = '<svg class="review-chevron" width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false">'
-    + '<path d="M5 7.5 10 12.5 15 7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg>';
-const CHEVRON_RIGHT = '<svg class="review-chevron-right" width="12" height="12" viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false">'
-    + '<path d="M7.5 5 12.5 10 7.5 15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path></svg>';
+// A reviewer's panel opens below its head and turns its own chevron up (style.css); Read goes to the reader. Both
+// are the set's glyphs, classed for their own motion; the record's facts fold with the shared caret.
+const classed = (svg, className) => svg.replace('<svg ', `<svg class="${className}" `);
+const CHEVRON = classed(fluentIcon('chevron-down', 14, 'regular'), 'review-chevron');
+const CHEVRON_RIGHT = classed(fluentIcon('chevron-right', 12, 'regular'), 'review-chevron-right');
+const FACTS_CARET = '<span class="ui-caret" aria-hidden="true"></span>';
 
 /** One state: a status sentence (its dot and word) for a fact; live work is the moving mark beside its word. */
 export function reviewStateMarkup(word, tone) {
@@ -370,7 +373,7 @@ function recordFacts(view) {
     });
     const items = shown.map(([label, value]) => (label
         ? `<dt>${escape(label)}</dt><dd>${escape(value)}</dd>` : `<dd class="review-facts-note">${escape(value)}</dd>`)).join('');
-    return `<details class="review-facts" data-review-facts="${escape(view.id)}"><summary class="review-facts-summary">${CHEVRON_RIGHT}Record facts</summary>`
+    return `<details class="review-facts" data-review-facts="${escape(view.id)}"><summary class="review-facts-summary">${FACTS_CARET}Record facts</summary>`
         + `<div class="review-facts-body scroll-fade-y" data-review-attempt-detail="${escape(view.id)}:facts" tabindex="0" role="group" aria-label="Record facts">`
         + `<dl class="review-facts-list">${items || '<dd class="review-facts-note">No saved detail.</dd>'}</dl></div></details>`;
 }
