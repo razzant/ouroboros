@@ -876,9 +876,9 @@ def test_a_responses_body_carries_the_same_line_as_its_last_input_message(tickin
 def test_an_alternating_copy_carries_its_line_in_its_last_user_turn(ticking):
     """On the copy whose turns alternate (``llm_messages.alternating_turns``) the line joins the last user turn after
     the separator (a string's end, a list's two last parts) or follows a tool round after a one-space bridge, as the
-    next request's projection of its canonical row puts it. It is read back there, the clock-free copy being the same
-    projection without it, replaced rather than stacked, and the attempt's clock-free identity is that copy's; an
-    ordinary reader does not take a joined line for its own."""
+    next request's projection of its canonical row puts it. It is read back from the copy it was stamped in, the
+    clock-free copy being the same projection without it, replaced rather than stacked, and the attempt's clock-free
+    identity is that copy's; a copy the scope did not stamp keeps text that merely ends like a line (a quote)."""
     from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, TURN_BRIDGE, TURN_SEPARATOR, alternating_turns
 
     call = {"id": "a1b2c3d4e", "type": "function", "function": {"name": "read", "arguments": "{}"}}
@@ -899,14 +899,16 @@ def test_an_alternating_copy_carries_its_line_in_its_last_user_turn(ticking):
                     "parts": tail["content"][-2:] == [{"type": "text", "text": TURN_SEPARATOR}, {"type": "text", "text": note}],
                     "tool round": stamped["messages"][-2:] == [TURN_BRIDGE, {"role": "user", "content": note}],
                     "answer": stamped["messages"] == [*rows, {"role": "user", "content": note}]}[case], case
-            assert sc.split_clock_note(stamped, alternating=True) == (note, payload), case
+            assert sc.split_clock_note(stamped) == (note, payload), case
             again = sc.stamp_clock_note(stamped, alternating=True)
             assert note not in json.dumps(again, ensure_ascii=False) and len(again["messages"]) == len(stamped["messages"])
             request = _attempt_request(target, again)
             assert request.candidate_clock_free_sha256 == _digest(payload), case
             assert clock.by_candidate[request.candidate_raw_sha256] == clock.notes[-1], case
-        joined = sc.stamp_clock_note({"model": "m", "messages": [task]}, alternating=True)
-        assert sc.split_clock_note(joined) == (None, joined)  # an ordinary copy's line is a row of its own
+        quoted = {"model": "m", "messages": [{"role": "user", "content": "task" + TURN_SEPARATOR + clock.notes[-1]}]}
+        assert sc.split_clock_note(quoted) == (None, quoted)  # the person's quote of a line is no line of the host's
+        restamped = sc.stamp_clock_note(quoted, alternating=True)["messages"][0]["content"]
+        assert restamped == quoted["messages"][0]["content"] + TURN_SEPARATOR + clock.notes[-1]
 
 
 def test_the_answered_line_of_an_alternating_copy_is_where_the_next_request_puts_its_row(ticking):

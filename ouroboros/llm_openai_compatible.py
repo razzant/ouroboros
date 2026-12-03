@@ -169,11 +169,8 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     the readers of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the
     range after them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first
     that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
-    folds its own copy (``llm_local``). A route whose server refused the ordinary copy's turn order
-    (``local_role_order.alternating_route``) gets the copy whose turns alternate, its fact on ``wire_layout``
-    (``llm_messages.alternating_turns``); its system message and notice stay as they are."""
-    from ouroboros.local_role_order import alternating_route
-
+    folds its own copy (``llm_local``). The turn order a strict template accepts is joined later, on the send copy's
+    rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``)."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
@@ -189,11 +186,26 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
             layout["system_cache_marks"] = len(marks)
         if (hour := next((i for i, mark in enumerate(marks) if mark.get("ttl") == "1h"), None)) is not None:
             layout["system_cache_first_1h"] = hour  # the first of those marks that asked for an hour
-    if alternating_route(target):
-        projected, layout[ALTERNATING_TURNS_KEY] = alternating_turns(projected)
     if layout:
         target["wire_layout"] = layout
     return projected
+
+
+def _tool_cache_marks(messages: List[Dict[str, Any]]) -> List[list]:
+    """The marks a local server's tool results no longer carry (#4691), each ``[n, mark]``: the mark of a result with
+    text (an empty one carried none in its list form either) after ``n`` marks the send copy renders on user rows,
+    so the send-time finalizer counts it in its own slot with its own hour (``LLMClient._normalize_payload_cache_ttl``)."""
+    from ouroboros.tool_result_record import logical_tool_result_text
+
+    gone, rendered = [], 0
+    for message in messages:
+        mark = message.get("cache_control") if isinstance(message, dict) else None
+        if isinstance(mark, dict) and message.get("role") == "tool":
+            if (logical_tool_result_text(message.get("content")) or "").strip():
+                gone.append([rendered, dict(mark)])
+        elif isinstance(mark, dict) and message.get("role") == "user":
+            rendered += 1
+    return gone
 
 
 def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[list], List[Dict]]:
@@ -330,11 +342,10 @@ class _OpenAICompatibleLaneMixin:
             # recovery on that exact route. The other direct lanes keep their strip.
             # The person's own server reads no hints: its tool results stay strings,
             # which a template printing ``content|string`` prints as text (#4691); the
-            # marks those rows carried still count where the send-time finalizer decides
-            # a schema's mark, as their list form did (``wire_layout["tool_cache_marks"]``).
+            # marks those rows' text carried keep their slots and hours where the send-time
+            # finalizer decides a schema's mark, the cap and the hour, as their list form did.
             compatible, local = provider == "openai-compatible", local_server_route(target)
-            if local and (gone := sum(m.get("role") == "tool" and isinstance(m.get("cache_control"), dict)
-                                      for m in messages)):
+            if local and (gone := _tool_cache_marks(messages)):
                 target.setdefault("wire_layout", {})["tool_cache_marks"] = gone
             clean_messages = self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
@@ -368,6 +379,12 @@ class _OpenAICompatibleLaneMixin:
                     if isinstance(_msg, dict) and _msg.get("role") == "assistant":
                         if not isinstance(_msg.get("reasoning_content"), str):
                             _msg["reasoning_content"] = ""
+            from ouroboros.local_role_order import alternating_route
+
+            if local and alternating_route(target):  # a strict template's turn order (``local_role_order``), joined
+                # on these rows as its first repair joins them, so a turn already answered keeps its bytes
+                clean_messages, fact = alternating_turns(clean_messages)
+                target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
             requested_effort = normalize_reasoning_effort(reasoning_effort)
             # Direct OpenAI Chat custom-ladder candidates normalize function rungs in
             # ``request_wire_receipts._derive_physical_payload`` so custom rungs keep raw ``custom.input``.

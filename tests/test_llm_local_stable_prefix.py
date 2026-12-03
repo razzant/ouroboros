@@ -375,6 +375,24 @@ def test_a_strict_template_shows_a_v1_tool_result_as_its_text(tmp_path, monkeypa
     assert qwen(before) == qwen(wire) and "<tool_response>\n42\n</tool_response>" in qwen(wire)
 
 
+def test_an_accepting_template_printing_a_tool_result_as_a_string_now_prints_its_text(tmp_path, monkeypatch,
+                                                                                    install_http, data_root):
+    """The one change #4691 makes for an accepting template, and on purpose: one that prints a tool result with
+    ``content|string`` (Unsloth's Devstral Small 2507 among them; 15 of 34 accepting templates sampled print the
+    result differently, every value kept) printed the sealed result's list of parts as a Python list literal and now
+    prints its text; a template that renders parts and strings alike (Qwen 3.5) reads the same bytes."""
+    jinja2 = pytest.importorskip("jinja2")
+    printing = jinja2.Environment().from_string(
+        "{% for m in messages %}{% if m.role == 'tool' %}[TOOL_RESULTS]{{ m.content|string }}[/TOOL_RESULTS]"
+        "{% endif %}{% endfor %}")
+    [(wire, _usage)] = _send(monkeypatch, install_http, data_root, _rounds(_turns(tmp_path, monkeypatch))[:1])[
+        "llama.cpp /v1"]
+    before = [*wire[:-1], {**wire[-1], "content": [{"type": "text", "text": "42", "cache_control": {"type": "ephemeral"}}]}]
+    assert printing.render(messages=wire) == "[TOOL_RESULTS]42[/TOOL_RESULTS]"
+    assert printing.render(messages=before).startswith("[TOOL_RESULTS][{") and "'text': '42'" in printing.render(
+        messages=before)
+
+
 def test_a_single_send_to_the_persons_own_server_marks_no_schema_its_system_blocks_left_no_room_for(monkeypatch,
                                                                                                      install_http):
     """Main with its required handbook marks three stable system blocks and the seal marks the task: no slot is left
@@ -532,12 +550,13 @@ def test_the_estimate_counts_the_one_system_string_the_persons_server_is_sent(tm
 @pytest.mark.parametrize("provider,base_url", [("openai-compatible", "http://127.0.0.1:8080/v1"), ("local", "")])
 def test_the_estimate_counts_the_alternating_copy_a_strict_route_is_sent(tmp_path, monkeypatch, provider, base_url):
     """After a route's server refused the ordinary turn order (``local_role_order``), its fit counts the copy its
-    sender then builds (``project_route_system``): the task and the answered clock line one user turn, a bridge before
-    the facts after the tool round. Read by provider and address, which is what the estimate knows of the route."""
+    sender then builds (``project_route_system``, its turns joined as the verdict asks): the task and the answered
+    clock line one user turn, a bridge before the facts after the tool round. Read by provider and address, which is
+    what this estimate knows of the route."""
     from ouroboros import local_role_order
     from ouroboros.context_budget import bound_host_row
     from ouroboros.context_fit import estimate_context_prompt_tokens
-    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, TURN_BRIDGE
+    from ouroboros.llm_messages import TURN_BRIDGE, alternating_turns
     from ouroboros.llm_openai_compatible import project_route_system
     from ouroboros.send_clock import CLOCK_ROW_NAME
 
@@ -548,11 +567,11 @@ def test_the_estimate_counts_the_alternating_copy_a_strict_route_is_sent(tmp_pat
     local_role_order.remember_alternating({"provider": provider, "base_url": base_url, "resolved_model": "mock-model"})
     try:
         target = {"provider": provider, "base_url": base_url}
-        sent = project_route_system(target, copy.deepcopy(rows))
+        sent, fact = alternating_turns(project_route_system(target, copy.deepcopy(rows)))
         priced = estimate_context_prompt_tokens(rows, TOOLS, provider=provider, base_url=base_url)
     finally:
         local_role_order._verdicts.clear()
-    assert target["wire_layout"][ALTERNATING_TURNS_KEY] == {"user_merges": 1, "assistant_merges": 0, "bridges": [4]}
+    assert fact == {"user_merges": 1, "assistant_merges": 0, "joined": [1], "bridges": [4]}
     assert [row["role"] for row in sent] == ["system", "user", "assistant", "tool", "assistant", "user"]
     assert sent[4] == TURN_BRIDGE and priced == estimate_context_prompt_tokens(sent, TOOLS) != ordinary
 

@@ -556,29 +556,52 @@ def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating
     invocation rejoins never enter this preparation seam. ``alternating``: the
     line's place in the copy a strict template accepts (``send_clock.stamp_clock_note``).
     """
-    from ouroboros.send_clock import split_clock_note, stamp_clock_note
+    from ouroboros.send_clock import adopt_stamp, split_clock_note, stamp_clock_note
 
     digest, shape = physical_candidate_sha256(payload), {"blocks": api_surface == "messages", "alternating": alternating}
-    registered = next((item for item in reversed(_WIRE_CALL_STATE.get().registered)
-                       if item.candidate.candidate_sha256 == digest), None)
+    registered = _registered(digest)
     if registered is None:
         return stamp_clock_note(payload, **shape)
     source = stamp_clock_note(dict(registered.source_payload), **shape)
     if source == registered.source_payload:
         return payload  # no Main policy, or the clock sample is byte-identical
+    refreshed = _rebind(registered, source)
+    physical = refreshed.physical_payload()
+    adopt_stamp(physical, source)
+    note, clock_free = split_clock_note(physical)
+    if note != split_clock_note(source)[0] or clock_free != split_clock_note(payload)[1]:
+        raise ValueError("clock refresh changed unrelated physical input")
+    register_wire_candidate(refreshed, source_payload=source, target=registered.target)
+    return physical
+
+
+def _registered(digest: str) -> Optional[_RegisteredCandidate]:
+    return next((item for item in reversed(_WIRE_CALL_STATE.get().registered)
+                 if item.candidate.candidate_sha256 == digest), None)
+
+
+def _rebind(registered: _RegisteredCandidate, source: Mapping[str, Any]) -> WireCandidateManifest:
+    """``registered``'s wire form bound again from ``source``: its candidate spec and the actions already applied."""
     prior = registered.candidate
-    refreshed = bind_wire_candidate(
+    return bind_wire_candidate(
         target=registered.target, api_surface=prior.source_profile.api_surface,
         source_payload=source, candidate_spec=prior.candidate_spec,
         requested_effort=prior.requested_effort, ladder_ordinal=prior.ladder_ordinal,
         applied_actions=prior.applied_actions,
     )
-    physical, place = refreshed.physical_payload(), {"alternating": alternating}
-    note, clock_free = split_clock_note(physical, **place)
-    if note != split_clock_note(source, **place)[0] or clock_free != split_clock_note(payload, **place)[1]:
-        raise ValueError("clock refresh changed unrelated physical input")
-    register_wire_candidate(refreshed, source_payload=source, target=registered.target)
-    return physical
+
+
+def rebind_registered_source(payload: Mapping[str, Any], transform: Any) -> Optional[Dict[str, Any]]:
+    """The registered wire form of ``payload`` bound again from ``transform(its source)``, the repairs already applied
+    to it kept (``applied_actions``: a learned one is learned again on success), registered; None for a payload no
+    registration holds (a carrierless send). A strict template's turn order (``local_role_order``) is repaired here."""
+    registered = _registered(physical_candidate_sha256(payload))
+    if registered is None:
+        return None
+    source = transform(copy.deepcopy(dict(registered.source_payload)))
+    rebound = _rebind(registered, source)
+    register_wire_candidate(rebound, source_payload=source, target=registered.target)
+    return rebound.physical_payload()
 
 
 def prepare_wire_payload_for_send(
@@ -640,6 +663,9 @@ def prepare_wire_payload_for_send(
         return detached
     register_wire_candidate(candidate, source_payload=detached, target=target,
                             logical_payload=logical_payload)
+    from ouroboros.send_clock import adopt_stamp
+
+    adopt_stamp(candidate.physical_payload(), detached)  # the wire form carries its source's clock line
     return candidate.physical_payload()
 
 

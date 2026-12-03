@@ -146,7 +146,7 @@ def _native(source, status):
         answers.append((body, shown, 200))
         return completed()
 
-    return OllamaHTTP(reply=reply), answers
+    return OllamaHTTP(reply=reply, template_source="gguf_chat_template"), answers
 
 
 def _built_in(data_root, monkeypatch, source):
@@ -264,12 +264,15 @@ def _inside_inst(shown, text):
                          ids=["Mistral Small 3.2", "alternate or raise", "system in the last user turn"])
 def test_a_strict_template_takes_two_turns_on_every_local_lane_after_one_refusal(
         tmp_path, monkeypatch, install_http, data_root, source, status):  # noqa: F811
-    """One refusal per route, then every send is taken: the /v1 and native servers refuse the first request (its task
-    and clock line two user turns) before generation and take the same call's alternating copy, a verdict the route's
-    later sends and the second turn use at once; the built-in model's formatter refuses the first count and counts the
+    """One refusal per route (two where the template refuses with 500: a 5xx alone is no verdict until met again),
+    then every send is taken: the /v1 and native servers refuse the first request (its task and clock line two user
+    turns) before generation and take the same call's alternating copy, a verdict the route's later sends and the
+    second turn use at once; the built-in model's formatter refuses the first count and counts the
     alternating copy, which is sent. Every rendering holds the system text, the catalogue, every tool result and every
     user line, the person's words inside ``[INST]`` with their image after them, never inside a tool result; a
-    template that prints the system prompt only inside a final user turn prints it in every send."""
+    template that prints the system prompt only inside a final user turn prints it in every send. (The real Nemo
+    2407 template prints ``content`` as a string: llama.cpp flattens a list of text parts into it joined by "\n", so
+    a joined turn's separator part gains a line feed on each side there; the synthetic one renders the parts.)"""
     starts = _turns(tmp_path, monkeypatch)
     kept = [[block["text"] for block in split_local_system_prefix(start)[0][0]["content"]] for start in starts]
     for lane, (sends, answers, *counts) in _lanes(monkeypatch, install_http, data_root, source, status, starts).items():
@@ -277,7 +280,10 @@ def test_a_strict_template_takes_two_turns_on_every_local_lane_after_one_refusal
             assert counts[0][0] is None and None not in counts[0][1:] and len(counts[0]) == len(sends) + 1, lane
             assert [answer[2] for answer in answers] == [200] * len(sends), lane
         else:
-            assert [answer[2] for answer in answers] == [status] + [200] * len(sends), lane
+            expected = [status] + [200] * len(sends)
+            if status >= 500:  # met again, a 5xx makes the verdict: the second send is refused once more
+                expected.insert(2, status)
+            assert [answer[2] for answer in answers] == expected, lane
         taken = [answer for answer in answers if answer[2] == 200]
         for (turn, rows, note, usage), (body, shown, _status) in zip(sends, taken, strict=True):
             assert isinstance(usage["wire_layout"][ALTERNATING_TURNS_KEY], dict), lane
@@ -557,3 +563,515 @@ def test_the_projection_keeps_every_text_once_and_alternates_for_three_hundred_t
         answered = [*rows, {"role": "assistant", "content": "", "tool_calls": [CALLS[0]]},
                     {"role": "tool", "tool_call_id": CALLS[0]["id"], "content": "r"}, {"role": "user", "content": "u"}]
         assert alternating_turns(answered)[0][:len(sent)] == sent
+
+
+# --- The first review wave on #4770 (r2): physical sends, the repair contract, the copy and its readers ---------------
+
+def _send(rows, *, asynchronous=False, stream=False, max_tokens=64):
+    """Main's send of ``rows`` under its clock, through ``chat`` or ``chat_async``."""
+    import asyncio
+
+    client, args = LLMClient(), (copy.deepcopy(rows), "openai-compatible::mock-model")
+    options = dict(tools=TOOLS, reasoning_effort="high", max_tokens=max_tokens, no_proxy=True, stream=stream)
+    with sc.main_send_scope(POLICY, []):
+        return asyncio.run(client.chat_async(*args, **options)) if asynchronous else client.chat(*args, **options)
+
+
+def _v1_replies(install_http, monkeypatch, reply):  # noqa: F811
+    """A /v1 server answering each chat request with ``reply(n)`` (an ``httpx.Response``, or None to take it)."""
+    posts = []
+
+    def server(request):
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            posts.append(json.loads(request.content))
+            return reply(len(posts)) or _chat_completion("ok")
+        return LlamaCppHTTP()(request)
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    return posts
+
+
+def _sse(*frames):
+    return httpx.Response(200, content="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode(),
+                          headers={"Content-Type": "text/event-stream"})
+
+
+def _status_of(error):
+    return getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
+
+
+def _users(body):
+    return sum(row["role"] == "user" for row in body["messages"])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("scope", ["letter", "timeout repeat"])
+@pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
+def test_a_one_send_scope_sends_once_and_its_refusal_is_the_servers(tmp_path, monkeypatch, install_http, data_root,
+                                                                    lane, scope, asynchronous):  # noqa: F811
+    """A strict one-send scope (a late result's letter, a timeout repeat, a restored round's Resume:
+    ``transport_custody.single_physical_send``) gets no second send on either lane that repairs after a refusal: a
+    strict route without a live verdict fails with its server's own refusal, as before this change, never with the
+    scope's accounting refusal; the route learns nothing (disclosed, not built: a later fix may renew the verdict)."""
+    from ouroboros.transport_custody import single_physical_send
+
+    rows = _first_request(tmp_path, monkeypatch)
+    if lane == "/v1":
+        posts = _strict_v1(install_http, monkeypatch, lambda n: (400, ROLES))
+    else:
+        server, posts = _native(STRICT, 400)
+        install_http(server)
+        _compatible_target(monkeypatch, OLLAMA)
+    claims = []
+
+    def claim(reservation):
+        claims.append(reservation)
+        if scope == "timeout repeat" and len(claims) > 1:
+            raise ua.PhysicalAttemptPreconditionFailed("timeout repeat already dispatched")
+
+    with single_physical_send(claim), pytest.raises(Exception) as refused:
+        _send(rows, asynchronous=asynchronous)
+    assert len(posts) == 1 and len(claims) == 1 and not local_role_order._verdicts
+    assert not isinstance(refused.value, ua.UsageAccountingError) and _status_of(refused.value) == 400
+
+
+def test_the_built_in_model_in_a_one_send_scope_sends_once_the_copy_its_counts_admit(tmp_path, monkeypatch, data_root):  # noqa: F811
+    """The built-in model chooses before it sends, by its exact counts, so a one-send scope changes nothing there: one
+    send, of the copy its formatter counts (the alternating one on a strict template)."""
+    from ouroboros.transport_custody import single_physical_send
+
+    rows = _first_request(tmp_path, monkeypatch)
+    client, answers, counts = _built_in(data_root, monkeypatch, STRICT)
+    with single_physical_send(lambda _reservation: None), ua.usage_scope(_scope(data_root)), \
+            ua.bind_physical_attempt_context(_nano(65_536)), sc.main_send_scope(POLICY, []):
+        _message, usage = client._chat_local(copy.deepcopy(rows), TOOLS, max_tokens=4096, tool_choice="auto")
+    assert len(answers) == 1 and counts[0] is None and counts[1] is not None
+    assert isinstance(usage["wire_layout"][ALTERNATING_TURNS_KEY], dict)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("second", ["refusal", "size"])
+def test_an_error_body_on_the_alternating_send_is_a_second_refusal(tmp_path, monkeypatch, install_http, data_root,
+                                                                   second, asynchronous):  # noqa: F811
+    """An HTTP 200 whose body is an error, answering the alternating copy, is that copy's refusal: no verdict, no
+    alternating fact, and the first refusal goes out as it would have; a body that states a size goes out itself (a
+    smaller request answers it). The route's next call is sent the ordinary copy."""
+    import openai
+
+    from ouroboros.llm_attempt import is_size_refusal
+
+    rows = _first_request(tmp_path, monkeypatch)
+    body = {"refusal": {"error": {"code": 400, "message": "still refused", "type": "invalid_request_error"}},
+            "size": SIZE}[second]
+    posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(400, json=ROLES) if n == 1 else
+                        httpx.Response(200, json=body) if n == 2 else None)
+    with pytest.raises(Exception) as refused:
+        _send(rows, asynchronous=asynchronous)
+    assert len(posts) == 2 and not local_role_order._verdicts
+    if second == "size":
+        assert is_size_refusal(refused.value, any_status=True)
+    else:
+        assert isinstance(refused.value, openai.BadRequestError) and "roles must alternate" in str(refused.value)
+    _send(rows, asynchronous=asynchronous)
+    assert len(posts) == 3 and _users(posts[2]) == _users(posts[0])
+
+
+@pytest.mark.parametrize("case", ["a 500 whose usage counts output", "a usage frame with output before the error frame",
+                                  "a call in a 500 body", "the reply budget named by error.param",
+                                  "a typed rate limit in a 200 stream", "405", "407", "415", "501"])
+def test_a_refusal_that_shows_generation_or_names_another_cause_earns_no_second_send(
+        tmp_path, monkeypatch, install_http, data_root, case):  # noqa: F811
+    """No repair when the refused attempt shows generation (its usage counts output, a stream reported usage with
+    output before its error frame, its body carries a call) or its structured fields name another cause (the reply
+    budget by ``error.param``, a typed rate limit even in an HTTP 200 stream frame), nor for statuses that name no
+    template (405, 407, 415, 501). Read from structured fields only, never from the error's words."""
+    rows = _first_request(tmp_path, monkeypatch)
+    usage = {"prompt_tokens": 31, "completion_tokens": 4, "total_tokens": 35}
+    cap = json.loads((pathlib.Path(__file__).parent / "fixtures" / "size_refusals" / "bodies" /
+                      "ctl-max-tokens-cap.body.json").read_text(encoding="utf-8"))
+    cap["error"]["param"] = "max_tokens"
+    call = {"id": "call_1", "type": "function", "function": {"name": "get_value", "arguments": "{}"}}
+    reply = {
+        "a 500 whose usage counts output": lambda: httpx.Response(500, json={
+            "error": {"code": 500, "message": "stub"}, "usage": usage}),
+        "a usage frame with output before the error frame": lambda: _sse(
+            {"id": "gen1", "object": "chat.completion.chunk", "choices": [], "usage": usage},
+            {"error": {"code": 500, "message": "stub"}}),
+        "a call in a 500 body": lambda: httpx.Response(500, json={
+            "error": {"code": 500, "message": "stub"}, "choices": [{"index": 0, "message": {"tool_calls": [call]}}]}),
+        "the reply budget named by error.param": lambda: httpx.Response(400, json=cap),
+        "a typed rate limit in a 200 stream": lambda: _sse({"error": {"type": "rate_limit_error", "message": "stub"}}),
+    }.get(case) or (lambda: httpx.Response(int(case), json={"error": {"code": int(case), "message": "stub"}}))
+    posts = _v1_replies(install_http, monkeypatch, lambda n: reply())
+    with pytest.raises(Exception):
+        _send(rows, stream="frame" in case or "stream" in case,
+              max_tokens=100_000 if "budget" in case else 64)
+    assert len(posts) == 1 and not local_role_order._verdicts
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_second_send_that_began_its_answer_surfaces_its_own_failure(tmp_path, monkeypatch, install_http, data_root,
+                                                                      asynchronous):  # noqa: F811
+    """When the alternating copy's send began its answer and was cut off, that attempt's own failure goes out (its
+    receipt: output received, an outcome no same-request retry may repeat), never the first refusal; the first stays
+    primary only after a second refusal confirmed before generation."""
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    rows = _first_request(tmp_path, monkeypatch)
+    chunk = {"id": "gen-a", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": "partial"}}]}
+    posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(
+        500, json={"error": {"code": 500, "message": "template failed"}}) if n == 1 else _sse(chunk))
+    with pytest.raises(Exception) as caught:
+        _send(rows, asynchronous=asynchronous, stream=True)
+    assert len(posts) == 2 and not local_role_order._verdicts
+    assert (getattr(caught.value, "stream_receipt", None) or {}).get("model_output_received") is True
+    assert classify_llm_exception(caught.value).retry_same_request is False
+
+
+@pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
+def test_a_5xx_teaches_the_route_only_when_it_meets_it_again(tmp_path, monkeypatch, install_http, data_root, lane):  # noqa: F811
+    """A 4xx refusal before generation answered by the alternating copy is a verdict at once; a 5xx or a stream's
+    error frame is no proof alone (Ollama and llama.cpp answer 500 for a runner's crash too): its call is sent the
+    alternating copy, so the round is not lost, but only the same answer met again within the verdict's term makes
+    the verdict. An accepting route after one transient 500 is sent the ordinary copy again on its next call; a
+    template that refuses with 500 costs one cheap refusal per verdict term."""
+    rows = _first_request(tmp_path, monkeypatch)
+    for strict in (False, True):
+        local_role_order._verdicts.clear()
+        local_role_order._marks.clear()
+        if lane == "/v1":
+            server = _V1(ALTERNATE, 500) if strict else None
+            posts = server.answers if strict else _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(
+                500, json={"error": {"code": 500, "message": "runner stopped", "type": "server_error"}}) if n == 1 else None)
+            if strict:
+                install_http(server)
+                _compatible_target(monkeypatch, V1)
+        else:
+            if strict:
+                server, posts = _native(ALTERNATE, 500)
+            else:
+                posts = []
+                server = OllamaHTTP(reply=lambda body: posts.append(body) or (httpx.Response(
+                    500, json={"error": "model runner has unexpectedly stopped"}) if len(posts) == 1 else completed()),
+                    template_source="gguf_chat_template")
+            install_http(server)
+            _compatible_target(monkeypatch, OLLAMA)
+        sent = []
+        for _call in range(3 if strict else 2):
+            before = len(posts)
+            _send(rows)
+            sent.append(len(posts) - before)
+        assert sent == ([2, 2, 1] if strict else [2, 1]), (lane, strict, sent)
+        assert bool(local_role_order._verdicts) is strict
+
+
+def test_calls_sharing_one_bound_share_its_one_repair(install_http, monkeypatch, data_root):  # noqa: F811
+    """The host's repair widens a caller's bound once, however many coroutines share it: two calls in one
+    ``physical_attempt_limit(2)`` against a strict server make three sends between them, not four."""
+    import asyncio
+
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (400, ROLES))
+
+    async def call(label):
+        with sc.main_send_scope(POLICY, []):
+            return await LLMClient().chat_async([{"role": "user", "content": label}], "openai-compatible::mock-model",
+                                                tools=TOOLS, max_tokens=64, reasoning_effort="high", no_proxy=True)
+
+    async def both():
+        with ua.physical_attempt_limit(2):
+            await asyncio.gather(call("first"), call("second"), return_exceptions=True)
+            state = ua._PHYSICAL_LIMIT.get()
+            return state.maximum, state.used
+
+    assert asyncio.run(both()) == (3, 3) and len(posts) == 3
+
+
+def test_the_role_order_repair_keeps_a_wire_repair_already_made(tmp_path, monkeypatch, install_http, data_root):  # noqa: F811
+    """A server that refuses the schema's cache mark and then the turn order takes the request with both repairs; the
+    alternating copy is bound to the wire source with the repair already applied, so the call learns the mark's
+    removal and the next call (alternating at once) never sends the refused mark again: four requests in all."""
+    from ouroboros import request_wire_contract as wire
+    from tests.test_compatible_cache_hints import TOOL_MARKER, _learned
+
+    monkeypatch.setattr(wire, "canonical_wire_evidence_root", lambda: tmp_path)
+    seen = []
+
+    def server(request):
+        if request.method != "POST" or not request.url.path.endswith("/chat/completions"):
+            return LlamaCppHTTP()(request)
+        body = json.loads(request.content)
+        marked, adjacent = any("cache_control" in tool for tool in body.get("tools") or []), _users(body) > 1
+        seen.append((marked, adjacent))
+        return (httpx.Response(400, json=TOOL_MARKER if marked else ROLES) if marked or adjacent
+                else _chat_completion("ok"))
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    learned = []
+    for _call in range(2):
+        with ua.usage_scope(ua.UsageScope(drive_root=tmp_path / "task", task_id="role-order")):
+            _send([{"role": "user", "content": "task"}])
+        learned.append(_learned(tmp_path))
+    assert learned[0] == ["tools.cache_control"] and len(seen) == 4 and seen[-1] == (False, False)
+
+
+def test_native_ollama_offers_no_repair_on_a_go_template(monkeypatch, install_http, data_root):  # noqa: F811
+    """Ollama states the template it chose (``/api/show`` ``template_source``): a Go template joins turns itself, so
+    only the GGUF-template path is offered the alternating copy; a refused Go-template request goes out as before."""
+    server = OllamaHTTP(reply=lambda body: httpx.Response(500, json={"error": "runtime failure"}),
+                        template_source="go_template")
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    with pytest.raises(Exception):
+        _send([{"role": "user", "content": "task"}])
+    assert len(server.posts) == 1 and not local_role_order._verdicts
+
+
+def test_a_rebuilt_ollama_tag_does_not_inherit_the_old_builds_verdict(monkeypatch, install_http, data_root):  # noqa: F811
+    """The native route's key names the build Ollama serves (the model digest of its record): a strict build's verdict
+    stays with it, and the accepting build pulled under the same tag is sent the ordinary copy."""
+    digest = ["old"]
+
+    def reply(body):
+        if digest[0] == "old" and _users(body) > 1:
+            return httpx.Response(400, json={"error": "conversation roles must alternate"})
+        return completed()
+
+    class Rebuilt(OllamaHTTP):
+        def __call__(self, request):
+            answer = super().__call__(request)
+            if request.url.path == "/api/ps":
+                document = answer.json()
+                document["models"][0]["digest"] = "sha256:" + digest[0]
+                return httpx.Response(200, json=document)
+            return answer
+
+    server = Rebuilt(reply=reply, template_source="gguf_chat_template")
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    _send([{"role": "user", "content": "task"}])
+    assert len(server.posts) == 2 and local_role_order._verdicts
+    digest[0] = "new"
+    _send([{"role": "user", "content": "task"}])
+    assert len(server.posts) == 3 and _users(server.posts[-1]) == 2
+
+
+def test_the_built_in_model_chooses_by_the_counts_of_one_instance(monkeypatch, data_root):  # noqa: F811
+    """Both counts and the verdict bind to the one serving instance they were made on: when the process answering the
+    count changes between them, the new one's ordinary copy is counted before choosing, and an accepting new process
+    is sent the ordinary copy with no verdict."""
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "1")
+    pid, counts, answers = [101], [], []
+
+    def evidence(**_kw):
+        return {"confirmed": True, "context_window": 65_536, "source": "published_server_arguments",
+                "process_id": pid[0], "port": 1}
+
+    def measure(payload, **_kw):
+        instance = pid[0]
+        counts.append((instance, sum(row["role"] == "user" for row in payload["messages"])))
+        common = {"context_window": 65_536, "process_id": instance, "native_input_sha256": input_fingerprint(payload)}
+        if instance == 101:
+            pid[0] = 202  # the answer is bound to 101; the next reading finds a new process
+            return {**common, "supported": False, "input_is_exact": False,
+                    "reason": "formatter_measurement_failed:TemplateError"}
+        return {**common, "supported": True, "input_is_exact": True, "input_tokens": 10, "output_limit_enforced": True,
+                "reasoning_included_in_limit": True}
+
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_context_evidence=evidence,
+                                                                            measure_prepared_input=measure))
+    client = LLMClient(api_key="unused")
+
+    def create(**body):
+        answers.append((pid[0], sum(row["role"] == "user" for row in body["messages"])))
+        return _Response()
+
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(
+        base_url="http://127.0.0.1:1/v1", chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    for _call in range(2):
+        with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)), \
+                sc.main_send_scope(POLICY, []):
+            client._chat_local([{"role": "user", "content": "hello"}], None, max_tokens=64, tool_choice="auto")
+    assert not local_role_order._verdicts and [users for _pid, users in answers] == [2, 2]
+
+
+def test_the_persons_quote_of_a_clock_line_survives_a_retry(monkeypatch, install_http, data_root):  # noqa: F811
+    """The host takes its clock line only from the copy it put it in: the person's words that quote a clock line,
+    byte for byte the one the first attempt carried, survive the alternating copy's rebuild, its own line after."""
+    import datetime
+
+    when = datetime.datetime(2026, 12, 3, 9, 12, 1, tzinfo=datetime.timezone.utc)
+    now = [when]
+    monkeypatch.setattr(sc, "_now", lambda: now[0])
+    quoted = "Explain this line" + TURN_SEPARATOR + sc.render_clock_note(POLICY, when)
+
+    def reply(n):
+        if n == 1:
+            now[0] += datetime.timedelta(seconds=1)
+            return httpx.Response(400, json=ROLES)
+        return None
+
+    posts = _v1_replies(install_http, monkeypatch, reply)
+    _send([{"role": "user", "content": quoted}])
+    sent = posts[1]["messages"][0]["content"]
+    assert sent.startswith(quoted + TURN_SEPARATOR) and sent.endswith(sc.render_clock_note(POLICY, now[0]))
+
+
+def test_joined_answers_keep_their_retained_reasoning_in_order(tmp_path, monkeypatch, install_http, data_root):  # noqa: F811
+    """Two adjacent answers without calls become one turn with the reasoning each retained, in order, in the
+    route's own field (``reasoning_content`` on /v1): a host receipt beside an answer never drops the answer's."""
+    rows = [{"role": "user", "content": "start"}, {"role": "assistant", "content": "receipt", "reasoning_content": "one"},
+            {"role": "assistant", "content": "answer", "reasoning_content": "two"}, {"role": "user", "content": "next"}]
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (400, ROLES) if n == 1 else None)
+    _send(rows)
+    answers = [row for row in posts[1]["messages"] if row["role"] == "assistant"]
+    assert len(answers) == 1 and answers[0]["content"] == "receipt" + TURN_SEPARATOR + "answer"
+    assert answers[0]["reasoning_content"].index("one") < answers[0]["reasoning_content"].index("two")
+
+
+def test_an_answered_turn_keeps_its_bytes_from_the_first_repair_to_the_verdict_sends(
+        monkeypatch, install_http, data_root):  # noqa: F811
+    """The turns are joined at one stage of the send copy, for the first repair and for the sends of the verdict
+    alike, so the turns already answered are sent byte for byte the same (text, text, then text with an image)."""
+    from ouroboros.context_fit import seal_task_transcript
+
+    server = _V1(STRICT, 400)
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    rows = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"}, {"role": "user", "content": [{"type": "text", "text": "photo"}, IMAGE]}]
+    for call in range(2):
+        seal_task_transcript(rows, min_prefix_tokens=0)
+        with sc.main_send_scope(POLICY, rows):
+            LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS,
+                             reasoning_effort="high", max_tokens=64, no_proxy=True)
+        if call == 0:
+            rows.extend([{"role": "assistant", "content": "ok"}, {"role": "user", "content": "after"}])
+    def unmarked(row):  # the transcript's seal moves to the newest row each round, as on the ordinary copy
+        return {**row, "content": [{k: v for k, v in part.items() if k != "cache_control"} for part in row["content"]]}
+
+    taken = [body for body, _shown, status in server.answers if status == 200]
+    assert len(taken) == 2 and unmarked(taken[0]["messages"][1]) == unmarked(taken[1]["messages"][1])
+
+
+def test_the_trace_locates_no_row_at_a_turn_the_copy_joined(monkeypatch):
+    """Bytes alone never place a row: two earlier user rows joined into one turn read exactly like the person's later
+    words, yet the trace locates those words only at their own place, never at the joined turn."""
+    from ouroboros.context_assembly_trace import bind_contribution_input, verified_contributions
+    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.llm_openai_compatible import project_route_system
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    target = {"provider": "openai-compatible", "base_url": V1, "resolved_model": "strict"}
+    rows = [{"role": "user", "content": "A"}, {"role": "user", "content": "B"}, {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "A" + TURN_SEPARATOR + "B", HOST_CONTEXT_KIND_KEY: OWNER_WORDS_KIND},
+            {"role": "user", "content": "tail"}]
+    fit = PhysicalAttemptContext("owner_max", "max", "cold_estimate", "", "", None, None, False, False)
+    fit = bind_contribution_input(fit, {"messages": rows}, rows, SimpleNamespace())
+    sent, fact = alternating_turns(project_wire_messages(project_route_system(target, rows)))
+    assert fact["joined"] == [0, 2] and sent[0]["content"] == rows[3]["content"]  # the joined turn reads like the words
+    owner = next(entry for entry in verified_contributions(
+        {"messages": sent}, fit.contribution_input, joined=[*fact["joined"], *fact["bridges"]])["entries"]
+        if entry["family"] == "protected_input")
+    assert owner["status"] == "position_unverified" and "path" not in owner
+
+
+def test_the_estimate_reads_the_verdict_of_its_own_model():
+    """The estimator names the model (and instance) it prices when it knows them: a strict model's verdict at an
+    address prices that model's alternating copy, never another model's ordinary one."""
+    from ouroboros.context_measurement import estimate_context_prompt_tokens as estimate
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    route = {"provider": "openai-compatible", "base_url": V1}
+    rows = [{"role": "user", "content": "task"}, {"role": "user", "content": "clock"}]
+    local_role_order.remember_alternating({**route, "resolved_model": "strict"})
+    priced = {}
+    for model in ("strict", "accepting"):
+        sent = project_route_system({**route, "resolved_model": model}, rows)
+        sent = alternating_turns(sent)[0] if model == "strict" else sent
+        priced[model] = estimate(rows, **route, route={**route, "resolved_model": model})
+        assert priced[model] == estimate(sent), model
+    assert priced["strict"] != priced["accepting"]
+
+
+def test_the_native_estimate_counts_the_native_copy(monkeypatch):
+    """On native Ollama the estimator prices the native lane's own copy (each image beside its text, the bridge
+    between two such rows on a strict route), as that lane sends it."""
+    from ouroboros.context_measurement import estimate_context_prompt_tokens as estimate
+    from ouroboros.llm_ollama_wire import image_context, payload_for
+
+    route = {"provider": "openai-compatible", "base_url": OLLAMA}
+    target = {**route, "resolved_model": "m", "ollama_record": {"protocol": "ollama", "template_source": "gguf_chat_template"}}
+    images = ["data:image/png;base64,QQ==", "data:image/png;base64,Qg=="]
+    rows = [{"role": "user", "content": [{"type": "text", "text": f"look {n}"}, {"type": "image_url", "image_url": {"url": url}}]}
+            for n, url in enumerate(images)]
+    for strict in (False, True):
+        if strict:
+            local_role_order.remember_alternating(target)
+        urls = []
+        body = payload_for(dict(target), rows, None, "high", 64, "auto", None, stream=False, response_format=None,
+                           window=0, image_urls=urls)
+        assert estimate(rows, **route, route=target) == estimate(image_context(body, urls)["messages"]), strict
+
+
+def test_a_forced_final_admits_the_alternating_copy_without_a_live_verdict(monkeypatch, tmp_path, install_http):  # noqa: F811
+    """The forced final's admission binds the clock-free copy up to the turn order a strict template accepts, so a
+    lookahead priced without a verdict admits that copy's send: one refusal, then the alternating copy, no drift."""
+    import queue
+
+    from ouroboros import loop_forced_finalization as forced, task_pacing
+    from ouroboros.context_view_facts import CONTEXT_FACTS_NAME as FACTS
+    from ouroboros.loop_llm_call import call_llm_with_retry
+    from tests.test_send_clock import MOSCOW, _forced_predicate
+    from tests.test_wrapup_real_send_parity import _TOOLS
+
+    call = {"id": "a1b2c3d4e", "type": "function", "function": {"name": "probe", "arguments": "{}"}}
+    rows = [{"role": "system", "content": "policy"}, {"role": "user", "content": "wrap up"},
+            bound_host_row(sc.CLOCK_ROW_NAME, "[Host clock at this request: 2026-09-26T14:00:05Z UTC]"),
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "a1b2c3d4e", "name": "probe", "content": "42"},
+            bound_host_row(FACTS, "[Host fact; not owner words]\nRound 1: one read.")]
+    server = _V1(STRICT, 400)
+
+    def streaming(request):
+        from tests._openai_sse import streamed_reply
+
+        answer = server(request)
+        if (request.method == "POST" and request.url.path == "/v1/chat/completions" and answer.status_code == 200
+                and json.loads(request.content).get("stream")):
+            return streamed_reply()
+        return answer
+
+    install_http(streaming)
+    _compatible_target(monkeypatch, V1)
+    client, model = LLMClient(api_key="unused"), "openai-compatible::mock-model"
+    (tmp_path / "logs").mkdir()
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="forced", root_task_id="forced")):
+        with sc.MainSendClock(MOSCOW).bound():
+            admitted = task_pacing.prospective_wrapup_attempt_request(
+                llm=client, messages=copy.deepcopy(rows), model=model, reasoning_effort="high", tools=_TOOLS)
+        message, _cost = call_llm_with_retry(client, copy.deepcopy(rows), model, _TOOLS, "high", 1, tmp_path / "logs",
+                                             "forced", 1, queue.Queue(), {}, initial_messages=copy.deepcopy(rows),
+                                             send_clock_policy=MOSCOW,
+                                             candidate_predicate=_forced_predicate(forced, admitted))
+    assert [status for _body, _shown, status in server.answers] == [400, 200] and message is not None
+
+
+@pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
+def test_the_repair_and_its_verdict_reach_the_async_lanes(tmp_path, monkeypatch, install_http, data_root, lane):  # noqa: F811
+    """``chat_async`` repairs as ``chat`` does (``_create_chat_completion_with_retries_async``,
+    ``chat_ollama_async`` with ``alternating_sent_async``): one refusal, the alternating copy taken in the same call,
+    the verdict, and the next call sent that copy at once."""
+    rows = _first_request(tmp_path, monkeypatch)
+    if lane == "/v1":
+        server = _V1(STRICT, 400)
+        answers = server.answers
+    else:
+        server, answers = _native(STRICT, 400)
+    install_http(server)
+    _compatible_target(monkeypatch, V1 if lane == "/v1" else OLLAMA)
+    for _call in range(2):
+        _message, usage = _send(rows, asynchronous=True)
+        assert isinstance(usage["wire_layout"][ALTERNATING_TURNS_KEY], dict)
+    assert [status for _body, _shown, status in answers] == [400, 200, 200] and local_role_order._verdicts

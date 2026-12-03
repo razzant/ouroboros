@@ -285,6 +285,7 @@ class AttemptRequest:
     prompt_count_basis: str = "prompt"  # evaluated includes backend padding; empty skips calibration
     local_notice: Optional[Dict[str, Any]] = None  # the local projection's insertion fact (``wire_layout``)
     system_spans: Optional[list] = None  # each block's range in a system message sent as one string (``wire_layout``)
+    joined_turns: Optional[list] = None  # rows a strict template's copy joined or bridged (``local_role_order``)
 
     def settlement_policy(self) -> dict:
         return {key: True for key in ("provider_reported_cost_only", "unpriced_add_on") if getattr(self, key)}

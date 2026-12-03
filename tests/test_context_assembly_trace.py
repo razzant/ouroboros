@@ -657,7 +657,7 @@ def test_a_joined_send_holds_its_blocks_only_in_its_string_and_its_declared_noti
     assert [block['status'] for block in found['earlier']] == ['located', 'position_unverified'], found['earlier']
 
 
-def test_an_alternating_send_locates_no_row_it_joined_and_every_other_row_at_its_own_place(monkeypatch):
+def test_an_alternating_send_locates_no_row_it_joined_and_every_other_row_at_its_own_place():
     """The copy a strict chat template is sent once it refused the turn order (``llm_messages.alternating_turns``)
     joins a user row with the user row after it, the send's clock line with the last user row, and puts a one-space
     answer before a user row that follows a tool round. Its system string and the notice its insertion fact declares
@@ -668,7 +668,7 @@ def test_an_alternating_send_locates_no_row_it_joined_and_every_other_row_at_its
 
     from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
     from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
-    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, project_wire_messages
+    from ouroboros.llm_messages import alternating_turns, project_wire_messages
     from ouroboros.llm_openai_compatible import project_route_system
     from ouroboros.physical_attempt_context import PhysicalAttemptContext
     from ouroboros.send_clock import MainSendClock, SendClockPolicy, stamp_clock_note
@@ -694,21 +694,22 @@ def test_an_alternating_send_locates_no_row_it_joined_and_every_other_row_at_its
         fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
         fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
         for strict in (False, True):
-            monkeypatch.setattr('ouroboros.local_role_order.alternating_route', lambda _target, on=strict: on)
             routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
-            sent = project_route_system(routed, canonical)
+            sent, fact = project_route_system(routed, canonical), None
+            if strict:  # the send copy's turns joined as the route's verdict asks (``_build_remote_kwargs``)
+                sent, fact = alternating_turns(sent)
             with MainSendClock(SendClockPolicy()).bound():
                 messages = stamp_clock_note({'messages': project_wire_messages(sent)}, alternating=strict)['messages']
             layout = routed['wire_layout']
             entries = verified_contributions({'messages': messages}, fit.contribution_input, notice=layout['notice'])
-            found[name, strict] = (layout.get(ALTERNATING_TURNS_KEY), _layout_of(messages, witnesses, layout),
+            found[name, strict] = (fact, _layout_of(messages, witnesses, layout),
                                    [(row['family'], row.get('path', row['status'])) for row in entries['entries']])
     for name in ('first', 'later'):
         assert found[name, True][1] == found[name, False][1], name
         assert [block['status'] for block in found[name, True][1]] == ['located'] * len(witnesses), found[name, True]
     assert [found[name, True][0] for name in ('first', 'later')] == [
-        {'user_merges': 0, 'assistant_merges': 0, 'bridges': []},
-        {'user_merges': 1, 'assistant_merges': 0, 'bridges': [4, 8, 12]}]
+        {'user_merges': 0, 'assistant_merges': 0, 'joined': [], 'bridges': []},
+        {'user_merges': 1, 'assistant_merges': 0, 'joined': [5], 'bridges': [4, 8, 12]}]
     assert found['first', False][2] == [('attachment_manifest', '$.messages[1]')]
     assert found['first', True][2] == [('attachment_manifest', 'position_unverified')]
     at = [f'$.messages[{i}]' for i in range(14)]

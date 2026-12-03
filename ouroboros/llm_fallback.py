@@ -22,7 +22,7 @@ from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import _plain, failed_chat_completion_shows_work, provider_body_error, refusal_failure_payload
 from ouroboros.llm_ollama import limit_compatible_send
-from ouroboros.local_role_order import remember_alternating, role_order_retry, role_order_unlearned
+from ouroboros.local_role_order import body_refusal, remember_alternating, role_order_retry, role_order_unlearned
 
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -615,8 +615,11 @@ class _RecoveryLadderMixin:
                         current_failure = retry_exc
                         current_response = None
                     else:
+                        if role_send and (refused := _response_body_error(self, current_response)) is not None:
+                            # an error body answering the alternating copy is its refusal in another form
+                            role_order_unlearned(target, role_order, body_refusal(current_response, refused))
                         if role_send:
-                            remember_alternating(target)
+                            remember_alternating(target, role_order)
                 if current_failure is not None:
                     raise current_failure
                 return current_response
@@ -821,8 +824,11 @@ class _RecoveryLadderMixin:
                         current_failure = retry_exc
                         current_response = None
                     else:
+                        if role_send and (refused := _response_body_error(self, current_response)) is not None:
+                            # an error body answering the alternating copy is its refusal in another form
+                            role_order_unlearned(target, role_order, body_refusal(current_response, refused))
                         if role_send:
-                            remember_alternating(target)
+                            remember_alternating(target, role_order)
                 if current_failure is not None:
                     raise current_failure
                 return current_response

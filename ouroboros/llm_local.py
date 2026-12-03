@@ -342,6 +342,15 @@ class _LocalLaneMixin:
                     and alternating_turns(candidate["messages"])[0] is not candidate["messages"]):
                 strict_target, strict = prepared(alternating=True)
                 strict = self._finalize_local_candidate(strict_target, stamp_clock_note(strict, alternating=True))
+                if strict_target.get("window_instance_id") != target.get("window_instance_id"):
+                    # Another process answered the second count: both counts and the verdict bind to one
+                    # instance, so its own ordinary copy is counted before the choice.
+                    target, payload = prepared()
+                    candidate = self._finalize_local_candidate(
+                        target, stamp_clock_note(payload, alternating=alternating_layout(target)))
+                    if strict_target.get("window_instance_id") != target.get("window_instance_id") or not str(
+                            target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed"):
+                        return target, candidate
                 if strict_target.get("local_input_measurement"):
                     remember_alternating(strict_target)
                     return strict_target, strict

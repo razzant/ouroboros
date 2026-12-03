@@ -124,14 +124,17 @@ def estimate_context_prompt_tokens(
     reasoning_effort: str = "",
     chars: bool = False,
     base_url: str = "",
+    route: Optional[Dict[str, Any]] = None,
 ) -> int:
     """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters).
 
     A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
     own predicate) is sent a declared leading system message as one system message and a notice opening the task,
     that system message as one string on the person's own server (``llm_openai_compatible.project_route_system``,
-    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given
-    included, is priced as it is sent, without the notice."""
+    the sender's own copy), and is priced so (``_local_copy``: native Ollama's own rows, and the turn order the
+    route's verdict asks, read for the model and instance ``route``, the per-call target, names where the caller
+    knows them); any other route, a compatible one whose address is not given included, is priced as it is sent,
+    without the notice."""
     from ouroboros.anthropic_native_custody import (
         context_custody_proxy,
         custody_private_key,
@@ -192,12 +195,40 @@ def estimate_context_prompt_tokens(
 
     shapes = _request_shapes(visible(messages), tools, provider, reasoning_effort)
     if sends_local_copy(provider, base_url):  # from the declarations visible() drops
-        from ouroboros.llm_openai_compatible import project_route_system
-
-        local = project_route_system({"provider": provider, "base_url": base_url}, messages)
+        local = _local_copy(messages, {"provider": provider, "base_url": base_url, **(route or {})})
         shapes = ((visible(local), shapes[0][1]),) if local is not messages else shapes
     longest = max(len(serialized(*shape)) for shape in shapes)
     return longest if chars else max(1, (longest + 3) // 4)
+
+
+def _local_copy(messages: List[Dict[str, Any]], target: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The copy a local route sends of ``messages``: native Ollama's own rows where the route's record names Ollama
+    (each image beside its text: ``llm_ollama_wire.native_copy``), else the /v1 projection, each in the turn order the
+    route's verdict asks (``local_role_order``)."""
+    from ouroboros.llm_messages import alternating_turns
+    from ouroboros.llm_openai_compatible import project_route_system
+    from ouroboros.local_role_order import alternating_route
+
+    if (target.get("ollama_record") or {}).get("protocol") == "ollama":
+        from ouroboros.llm_ollama_wire import image_context, native_copy
+
+        urls: List[str] = []
+        rows = native_copy(dict(target), messages, urls)[1]
+        return (image_context({"messages": rows}, urls) or {"messages": rows})["messages"]
+    local = project_route_system(dict(target), messages)
+    return alternating_turns(local)[0] if alternating_route(target) else local
+
+
+def send_shape(route: Dict[str, Any]) -> Tuple[str, str, Tuple[Any, ...]]:
+    """``(provider, address, key)`` of a route's request, the key naming the copy it goes out as (a local server's,
+    native Ollama's, the turn order its verdict asks), so a start walk measures each copy once (#4620)."""
+    from ouroboros.local_role_order import alternating_route
+
+    provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
+    target = {"provider": provider, "base_url": base_url, **(route.get("_resolved_target") or {})}
+    local = sends_local_copy(provider, base_url)
+    native = local and (target.get("ollama_record") or {}).get("protocol") == "ollama"
+    return provider, base_url, (provider, base_url, local, native, local and alternating_route(target))
 
 
 def sends_local_copy(provider: str, base_url: str) -> bool:

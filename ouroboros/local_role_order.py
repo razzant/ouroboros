@@ -9,9 +9,9 @@ refusal before generation of a copy with that shape earns the same call ONE more
 alternate (``llm_messages.alternating_turns``), the host's own repair (``llm_attempt.grant_host_repair_send``); its
 success is a verdict this process keeps for the route a bounded time (``alternating_route``), so the route's later
 calls, their counts and their estimates build that copy at once. A second refusal teaches nothing and the first
-error goes out as it would have, unless the alternating copy is past the window (``role_order_unlearned``). The
-built-in model decides before sending, by its exact counts of both copies (``llm_local``). Council S4, three
-rounds, 5 of 5 (01.12.2026).
+error goes out as it would have, unless the alternating copy is past the window or its send began its answer
+(``role_order_unlearned``). The built-in model decides before sending, by its exact counts of both copies
+(``llm_local``). Council S4, three rounds, 5 of 5 (01.12.2026); its first review wave on #4770 (03.12.2026).
 """
 
 from __future__ import annotations
@@ -28,22 +28,35 @@ from ouroboros.send_clock import alternating_layout
 # by use: a strict model swapped for an accepting one behind the same address is sent the ordinary copy again then.
 _VERDICT_TTL_SEC = 600.0
 _verdicts: "OrderedDict[Tuple[str, str, str, str], float]" = OrderedDict()  # route identity -> monotonic expiry
+# A route whose 5xx or stream error frame the alternating copy answered once (``remember_alternating``): alone no
+# proof, since Ollama and llama.cpp answer 500 for a runner's crash too; met again within a verdict's term, the verdict.
+_marks: "OrderedDict[Tuple[str, str, str, str], float]" = OrderedDict()
 _verdicts_lock = Lock()
-# No refusal of the template: auth, payment, a missing route, a timeout, a conflict, a size or rate limit, a gateway.
-_NOT_TEMPLATE_REFUSALS = frozenset({401, 402, 403, 404, 408, 409, 413, 425, 429, 502, 503, 504})
+# No refusal of the template: auth, payment, a missing route or method, a proxy, a timeout, a conflict, a size, a
+# media type, a rate limit, a server that implements no such request, a gateway.
+_NOT_TEMPLATE_REFUSALS = frozenset({401, 402, 403, 404, 405, 407, 408, 409, 413, 415, 425, 429, 501, 502, 503, 504})
+# Structured fields that name another cause, never prose: the reply budget a refusal names as its ``error.param``,
+# and the documented types of a limit of the account or the server (``error.type`` or ``code``).
+_REPLY_BUDGET_PARAMS = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict"})
+_OTHER_CAUSE_TYPES = frozenset({"rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "authentication_error",
+                                "invalid_api_key", "permission_error", "billing_error", "model_not_found",
+                                "not_found_error", "overloaded_error", "timeout_error"})
 
 
 def _identity(target: Dict[str, Any]) -> Tuple[str, str, str, str]:
-    """``(provider, endpoint, resolved model, serving instance)``; a part the target does not know is ``""``."""
+    """``(provider, endpoint, resolved model, serving instance)``; a part the target does not know is ``""``. The
+    instance is the serving process (``window_instance_id``) or, on native Ollama, the build its record names (the
+    model digest), so a tag rebuilt under the same name inherits no verdict."""
     from ouroboros.request_wire_contract import normalize_endpoint
 
     address = target.get("local_dispatch_base_url") or target.get("base_url")
+    record = target.get("ollama_record") if isinstance(target.get("ollama_record"), dict) else {}
     return (str(target.get("provider") or "").strip().lower(), normalize_endpoint(address) if address else "",
-            str(target.get("resolved_model") or ""), str(target.get("window_instance_id") or ""))
+            str(target.get("resolved_model") or ""), str(target.get("window_instance_id") or record.get("digest") or ""))
 
 
 def _same(known: Tuple[str, ...], asked: Tuple[str, ...]) -> bool:
-    """One route, read by the parts both name (the estimator names provider and address only)."""
+    """One route, read by the parts both name (an estimate that names fewer parts reads the route by those)."""
     return known[0] == asked[0] and all(not a or not b or a == b for a, b in zip(known[1:], asked[1:]))
 
 
@@ -55,15 +68,35 @@ def alternating_route(target: Dict[str, Any]) -> bool:
         return any(expiry > now and _same(known, asked) for known, expiry in _verdicts.items())
 
 
-def remember_alternating(target: Dict[str, Any]) -> None:
-    """Keep the verdict of a success of the alternating copy for this route; another instance's goes."""
-    known = _identity(target)
+def _keep(store: "OrderedDict[Tuple[str, str, str, str], float]", key: Tuple[str, str, str, str], now: float) -> None:
+    store[key] = now + _VERDICT_TTL_SEC
+    store.move_to_end(key)
+    while len(store) > 128:
+        store.popitem(last=False)
+
+
+def remember_alternating(target: Dict[str, Any], refusal: Optional[BaseException] = None) -> None:
+    """Keep the verdict of a success of the alternating copy for this route; another instance's goes. ``refusal``:
+    the one that copy answered. A 4xx is the template's at once (as is a count the formatter refused: None); a 5xx or
+    a stream's error frame makes the verdict only when this route met one before within a verdict's term (a mark),
+    so an accepting route after one crashed runner is sent the ordinary copy again on its next call, and a template
+    that refuses with 500 costs one cheap refusal per verdict term."""
+    from ouroboros.llm_stream import ProviderStreamError
+
+    known, now = _identity(target), time.monotonic()
+    status = _status(refusal) if refusal is not None else None
+    definite = refusal is None or not isinstance(refusal, ProviderStreamError) and type(status) is int and status < 500
     with _verdicts_lock:
+        if not definite and not (_marks.pop(known, 0.0) > now):
+            _keep(_marks, known, now)
+            return
         for other in [key for key in _verdicts if key[:3] == known[:3]]:
             _verdicts.pop(other)
-        _verdicts[known] = time.monotonic() + _VERDICT_TTL_SEC
-        while len(_verdicts) > 128:
-            _verdicts.popitem(last=False)
+        _keep(_verdicts, known, now)
+
+
+def _status(error: Any) -> Any:
+    return getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
 
 
 def _states_size(error: BaseException) -> bool:
@@ -75,38 +108,86 @@ def _states_size(error: BaseException) -> bool:
     return is_size_refusal(error, any_status=True) or size_refusal.from_exception(error) is not None
 
 
+def _generated(error: BaseException) -> bool:
+    """Whether the refused attempt shows generation, read as ``_usage_response.refusal_conflicts`` reads work: the
+    receipt's output facts, the stream's frames before its error (their usage), the received body (its usage, an
+    answer, a call). Not that check's billing rules: a template refusal's capture is unresolved, and a stream frame
+    names a code its HTTP 200 does not, so they would hold every template refusal for work."""
+    from ouroboros._usage_response import _reply_shows_work, refusal_body_conflicts, refusal_failure_payload
+
+    receipt = getattr(error, "stream_receipt", None)
+    receipt = receipt if isinstance(receipt, dict) else {}
+    if receipt.get("model_output_received") or receipt.get("refusal_prior_work") or receipt.get("generation_conflict"):
+        return True
+    prior = getattr(error, "stream_prior_usage", None)
+    frames = prior if prior is not None else ({"usage": getattr(error, "stream_usage", None)},)
+    return refusal_body_conflicts(refusal_failure_payload(error)) or any(
+        _reply_shows_work(frame) for frame in frames if isinstance(frame, dict))
+
+
+def _framed(error: BaseException) -> bool:
+    """A stream's own error frame, before any output."""
+    from ouroboros.llm_stream import ProviderStreamError
+
+    receipt = getattr(error, "stream_receipt", None)
+    return isinstance(error, ProviderStreamError) and isinstance(receipt, dict) and receipt.get(
+        "model_output_received") is False
+
+
+def _refused_without_output(error: BaseException) -> bool:
+    """A refusal this send's own facts settle before any output: the server's status, or a stream's error frame
+    before output, and nothing the attempt generated. Never an interrupted stream, a timeout, an abandoned receiver
+    or an outcome unknown."""
+    if (getattr(error, "explicit_timeout", False) or getattr(error, "receiver_abandoned", False)
+            or getattr(error, "code", "") == "model_outcome_unknown" or _generated(error)):
+        return False
+    framed = _framed(error)
+    if getattr(error, "stream_incomplete", False) and not framed:
+        return False
+    status = _status(error)
+    return type(status) is int and (framed or 400 <= status < 600)
+
+
+def _other_cause(error: BaseException) -> bool:
+    """Whether the error's structured fields name a cause the turn order is not: the reply budget (``error.param``)
+    or a typed limit of the account or server (``error.type``/``code``), in an HTTP 200 stream frame too."""
+    from ouroboros._usage_response import refusal_failure_payload
+
+    body = refusal_failure_payload(error)
+    inner = body.get("error", body) if isinstance(body, dict) else None
+    return isinstance(inner, dict) and (inner.get("param") in _REPLY_BUDGET_PARAMS or any(
+        isinstance(inner.get(key), str) and inner[key] in _OTHER_CAUSE_TYPES for key in ("type", "code")))
+
+
 def refused_before_generation(error: BaseException) -> bool:
     """A server's refusal the template may have made, read from the error's typed facts and never its words: the
-    server's own answer with an HTTP 4xx or 5xx no other cause names by its status, or a stream's own error frame
-    before any output (``stream_receipt``). Never a size or reply-budget refusal, a policy or processing refusal, a
-    timeout, an abandoned receiver, a stream that ended without its error frame or one whose answer began."""
+    server's own answer with an HTTP 4xx or 5xx no other cause names by its status or structured fields, or a
+    stream's own error frame before any output (``stream_receipt``), with nothing generated. Never a size or
+    reply-budget refusal, a policy, processing or typed rate refusal, a timeout, an abandoned receiver, a stream that
+    ended without its error frame or one whose answer began."""
     from ouroboros.llm_attempt import _is_provider_policy_refusal
-    from ouroboros.llm_stream import ProviderStreamError
     from ouroboros.transport_custody import is_processing_refusal
 
     if (_is_provider_policy_refusal(error) or is_processing_refusal(error) or _states_size(error)
-            or getattr(error, "explicit_timeout", False) or getattr(error, "receiver_abandoned", False)):
+            or not _refused_without_output(error) or _other_cause(error)):
         return False
-    receipt = getattr(error, "stream_receipt", None)
-    framed = isinstance(error, ProviderStreamError) and isinstance(receipt, dict) and receipt.get(
-        "model_output_received") is False
-    if getattr(error, "stream_incomplete", False) and not framed:
-        return False
-    status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
-    return type(status) is int and (framed and status == 200
-                                    or 400 <= status < 600 and status not in _NOT_TEMPLATE_REFUSALS)
+    status = _status(error)
+    return _framed(error) and status == 200 or 400 <= status < 600 and status not in _NOT_TEMPLATE_REFUSALS
 
 
 def role_order_refused(target: Dict[str, Any], sent: Any, error: BaseException) -> bool:
     """Whether ``error`` answers the ordinary copy ``sent`` (the physical body, clock line included) of a local
     route with a turn order the alternating copy changes, so ONE more send of that copy is due; that send is
-    then claimed as the host's own repair, and False if the caller's bound has no send left for it."""
+    then claimed as the host's own repair, and False if the caller's bound has no send left for it. A strict
+    one-send scope (``transport_custody.single_physical_send``: a letter, a timeout repeat, a Resume) gets none."""
     from ouroboros.llm_attempt import grant_host_repair_send, physical_attempt_headroom
     from ouroboros.llm_openai_compatible import local_server_route
+    from ouroboros.transport_custody import single_physical_send_active
 
     messages = sent.get("messages") if isinstance(sent, dict) else None
-    if (alternating_layout(target) or not local_server_route(target) or not isinstance(messages, list)
-            or not refused_before_generation(error) or alternating_turns(messages)[0] is messages):
+    if (single_physical_send_active() or alternating_layout(target) or not local_server_route(target)
+            or not isinstance(messages, list) or not refused_before_generation(error)
+            or alternating_turns(messages)[0] is messages):
         return False
     grant_host_repair_send()
     headroom = physical_attempt_headroom()
@@ -115,37 +196,60 @@ def role_order_refused(target: Dict[str, Any], sent: Any, error: BaseException) 
 
 def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any],
                      error: BaseException) -> Optional[Dict[str, Any]]:
-    """The alternating copy of the ladder's ``candidate`` for the one more send ``role_order_refused`` grants, its
-    fact on the per-call target, else None. Built without this call's clock line: the send stamps a fresh one in
-    its alternating place."""
+    """The alternating copy for the one more send ``role_order_refused`` grants, its fact on the per-call target,
+    else None. Built from the refused send's registered wire source with the repairs already applied to it kept
+    (``request_wire_recovery.rebind_registered_source``), else from the ladder's ``candidate``; joined at the stage
+    a verdict's send joins it (the send copy's rows) and without this call's clock line, which the send stamps."""
+    from ouroboros.request_wire_recovery import rebind_registered_source
     from ouroboros.send_clock import split_clock_note
 
     if not role_order_refused(target, sent, error):
         return None
-    clock_free = split_clock_note(candidate)[1]
-    messages, fact = alternating_turns(list(clock_free.get("messages") or []))
-    target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
-    return {**clock_free, "messages": messages}
+    facts = []
+
+    def alternate(payload: Dict[str, Any]) -> Dict[str, Any]:
+        clock_free = split_clock_note(payload)[1]
+        messages, fact = alternating_turns(list(clock_free.get("messages") or []))
+        facts.append(fact)
+        return {**clock_free, "messages": messages}
+
+    retry = rebind_registered_source(sent, alternate)
+    retry = alternate(candidate) if retry is None else retry
+    target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: facts[-1]}
+    return retry
 
 
 def role_order_unlearned(target: Dict[str, Any], first: BaseException, second: BaseException) -> NoReturn:
-    """The alternating copy was refused too: no verdict, the target keeps no alternating fact, and the first
-    refusal goes out as it would have, the second as its cause; unless the second states a size (the copy the
-    template takes, or its reply, is past the window: ``_states_size``), the one fact a smaller request can answer,
-    which then goes out itself."""
+    """The alternating copy's send failed: no verdict, the target keeps no alternating fact. The first refusal goes
+    out as it would have, the second as its cause, only when the second is a refusal confirmed before generation;
+    a second that states a size (the copy the template takes, or its reply, is past the window: ``_states_size``)
+    goes out itself, the one fact a smaller request can answer, and so does one whose send began its answer, was
+    interrupted or ended unknown: its own receipt then says what no same-request retry may repeat."""
     layout = target.get("wire_layout")
     if isinstance(layout, dict):
         layout.pop(ALTERNATING_TURNS_KEY, None)
         if not layout:
             target.pop("wire_layout", None)
-    if _states_size(second):
+    if _states_size(second) or not _refused_without_output(second):
         raise second
     raise first from second
 
 
+def body_refusal(response: Any, error: Dict[str, Any]) -> BaseException:
+    """An HTTP 200 whose body is an error (``error``, the provider body error) as the exception a refusal is, for
+    ``role_order_unlearned``: the alternating copy's second refusal in another form."""
+    from ouroboros._usage_response import _plain
+
+    refused = RuntimeError(str(error.get("message") or "The server answered with an error"))
+    refused.status_code, refused.body = error.get("status_code", error.get("code")), _plain(response)
+    refused.response, refused.response_body_error = response, True
+    return refused
+
+
 def alternating_sent(target: Dict[str, Any], refusal: BaseException, execute: Any) -> Any:
-    """``execute()``'s send of the alternating copy, once: its success is the route's verdict; its refusal goes out
-    as ``role_order_unlearned`` says. An accounting refusal (no send, a precondition) is its own."""
+    """``execute()``'s send of the alternating copy, once: its success is the route's verdict (``refusal`` decides
+    when: ``remember_alternating``); its failure goes out as ``role_order_unlearned`` says. An accounting refusal
+    (no send, a precondition) is its own."""
     from ouroboros.usage_accounting import UsageAccountingError
 
     try:
@@ -154,7 +258,7 @@ def alternating_sent(target: Dict[str, Any], refusal: BaseException, execute: An
         raise
     except Exception as second:
         role_order_unlearned(target, refusal, second)
-    remember_alternating(target)
+    remember_alternating(target, refusal)
     return response
 
 
@@ -168,5 +272,5 @@ async def alternating_sent_async(target: Dict[str, Any], refusal: BaseException,
         raise
     except Exception as second:
         role_order_unlearned(target, refusal, second)
-    remember_alternating(target)
+    remember_alternating(target, refusal)
     return response

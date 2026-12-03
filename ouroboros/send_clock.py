@@ -28,6 +28,8 @@ a line of its own sample, so it is advice only: equal width is not equal
 tokens. The final admission reads the FRESH request — its clock-free digest
 (``AttemptRequest.candidate_clock_free_sha256``) must match the lookahead's,
 and its OWN price must fit (``loop_forced_finalization._forced_admission_predicate``).
+The host takes a line back only from the copy it put it in (``MainSendClock.stamped``, the rows it stamped and the
+bound copies made of them), never text that merely reads like a line: the person's quote of one survives a retry.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import datetime as _dt
+import hashlib
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -107,6 +111,7 @@ class MainSendClock:
     policy: Optional[SendClockPolicy]
     notes: List[str] = field(default_factory=list)
     by_candidate: Dict[str, str] = field(default_factory=dict)
+    stamped: Dict[str, Tuple[str, bool]] = field(default_factory=dict)  # a stamped copy's rows -> its line, its layout
 
     @contextlib.contextmanager
     def bound(self) -> Iterator["MainSendClock"]:
@@ -228,16 +233,55 @@ def _rows_key(payload: Any) -> str:
     return "messages"
 
 
-def split_clock_note(payload: Any, *, alternating: bool = False) -> Tuple[Optional[str], Any]:
-    """``(line, payload without it)`` for a line this call stamped, else ``(None, payload)``; ``alternating`` as
-    ``stamp_clock_note`` takes it."""
+def _rows_digest(rows: List[Any]) -> str:
+    """A copy's rows as sent (host-only keys aside, ``llm_attempt._physical_candidate``): how a scope knows a copy."""
+    from ouroboros.llm_attempt import _physical_candidate
+
+    projected = _physical_candidate({"messages": list(rows)})["messages"]
+    return hashlib.sha256(json.dumps(projected, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def _own_line(scope: MainSendClock, messages: List[Any]) -> Tuple[List[str], bool]:
+    """``([the line], its layout)`` this scope put in exactly this copy, else ``([], False)``."""
+    found = scope.stamped.get(_rows_digest(messages)) if messages else None
+    return ([found[0]], found[1]) if found else ([], False)
+
+
+def split_clock_note(payload: Any) -> Tuple[Optional[str], Any]:
+    """``(line, payload without it)`` for the line this scope stamped into this very copy (``stamp_clock_note``, or a
+    bound copy of a stamped one: ``adopt_stamp``), else ``(None, payload)``: text that reads like a line, a quote of
+    one by the person included, is never taken."""
     scope = _SCOPE.get()
     key = _rows_key(payload)
     messages = payload.get(key) if isinstance(payload, dict) else None
     if scope is None or not isinstance(messages, list):
         return None, payload
-    note, rest = _tail_note(messages, scope.notes, alternating)
+    note, rest = _tail_note(messages, *_own_line(scope, messages))
     return (None, payload) if note is None else (note, {**payload, key: rest})
+
+
+def one_turn_order(payload: Any, target: Any) -> Any:
+    """``payload`` with its rows in the turn order a strict template accepts when ``target`` is a local route: there
+    the ordinary copy and the alternating one (``local_role_order``) are one candidate's two forms, so a clock-free
+    identity (the forced final's admission, ``AttemptRequest.candidate_clock_free_sha256``) reads them as one and real
+    content drift stays visible."""
+    from ouroboros.llm_messages import alternating_turns
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    rows = payload.get("messages") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not isinstance(target, dict) or not local_server_route(target):
+        return payload
+    return {**payload, "messages": alternating_turns(rows)[0]}
+
+
+def adopt_stamp(bound: Any, source: Any) -> None:
+    """A copy bound from a stamped ``source`` (``request_wire_recovery``: its wire form, a repaired form) carries the
+    source's line: the scope knows it there as well."""
+    scope = _SCOPE.get()
+    rows, origin = (value.get(_rows_key(value)) if isinstance(value, dict) else None for value in (bound, source))
+    if scope is not None and isinstance(rows, list) and isinstance(origin, list) and (
+            found := scope.stamped.get(_rows_digest(origin))) is not None:
+        scope.stamped[_rows_digest(rows)] = found
 
 
 def record_candidate(raw_sha256: Optional[str], note: Optional[str]) -> None:
@@ -257,15 +301,16 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternati
     the copy of these rows with the line as a user turn of its own, so it joins a
     last user turn after the separator, or follows a tool round after a bridge, as
     the next request's projection of its canonical row puts it. A pending line is
-    replaced, never stacked; previously consumed lines belong to earlier scopes and
-    remain history. The input payload is not mutated.
+    replaced, never stacked, when this is the copy it was stamped in; previously
+    consumed lines belong to earlier scopes and remain history. The input payload
+    is not mutated; the stamped copy is recorded as this scope's (``split_clock_note``).
     """
     scope = _SCOPE.get()
     key = _rows_key(payload)
     messages = payload.get(key) if isinstance(payload, dict) else None
     if scope is None or scope.policy is None or not isinstance(messages, list):
         return payload
-    _found, rest = _tail_note(messages, scope.notes, alternating)
+    _found, rest = _tail_note(messages, *_own_line(scope, messages))
     note = render_clock_note(scope.policy, _now())
     scope.notes.append(note)
     last = rest[-1] if rest else None
@@ -278,4 +323,5 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternati
         rest[-1] = {**last, "content": [*last["content"], {"type": "text", "text": note}]}
     else:
         rest.append({"role": "user", "content": note})  # a Responses ``input`` takes the same user message
+    scope.stamped[_rows_digest(rest)] = (note, alternating)
     return {**payload, key: rest}

@@ -469,6 +469,8 @@ def project_local_system_prefix(
 TURN_SEPARATOR = "\n\n---\n\n"
 TURN_BRIDGE: Dict[str, Any] = {"role": "assistant", "content": " "}
 ALTERNATING_TURNS_KEY = "alternating_turns"  # ``wire_layout``'s fact of that copy: its merges and where its bridges stand
+# The fields an answer keeps the reasoning it retained in, by route: Chat's string, a native Ollama row's, a gateway's.
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking", "reasoning_details")
 
 
 def _turn(message: Any) -> str:
@@ -489,10 +491,19 @@ def _joined(earlier: Dict[str, Any], later: Dict[str, Any]) -> Optional[Dict[str
     """Two adjacent turns of one role as one, or None where they cannot be one. Strings join by ``TURN_SEPARATOR``;
     else the parts stay parts, a separator part between them, an image in its place. A native Ollama row carrying
     images (``llm_ollama_wire``) takes no later text, which Ollama would print before its images. The later turn's
-    images and seal mark stay with the text they followed."""
+    images and seal mark stay with the text they followed. Two answers keep the reasoning each retained, in order,
+    in the field the route carries it in (strings joined by a blank line); a pair whose reasoning is no string
+    (a gateway's list) is never one turn, so nothing it retained is dropped."""
     first, second = earlier.get("content"), later.get("content")
     if "images" in earlier:
         return None
+    thought = {}
+    for key in _REASONING_FIELDS:
+        values = [row[key] for row in (earlier, later) if row.get(key) not in (None, "")]
+        if values and not all(isinstance(value, str) for value in values):
+            return None
+        if values:
+            thought[key] = "\n\n".join(values)
     if (first is None or isinstance(first, str)) and (second is None or isinstance(second, str)):
         content: Any = (first or "") + TURN_SEPARATOR + (second or "")
     else:
@@ -501,7 +512,7 @@ def _joined(earlier: Dict[str, Any], later: Dict[str, Any]) -> Optional[Dict[str
             return None
         content = [*head, {"type": "text", "text": TURN_SEPARATOR}, *tail]
     return {**earlier, "content": content, **{key: copy.deepcopy(later[key]) for key in ("images", "cache_control")
-                                              if key in later}}
+                                              if key in later}, **thought}
 
 
 def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
@@ -515,9 +526,10 @@ def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
     template that prints the system message only inside a final user turn keeps it (Nemo). A turn of a shape no turn
     has, or after a native row with images, is bridged instead of merged. Roles, order and every text stay; no user
     turn is invented. Pure, idempotent, and unchanged input comes back as the same list: the canonical transcript is
-    never touched. ``fact``: ``user_merges``, ``assistant_merges`` and ``bridges`` (their indices in the copy)."""
+    never touched. ``fact``: ``user_merges``, ``assistant_merges``, and the indices in the copy of the turns it joined
+    (``joined``) and of its ``bridges``: places the copy made, where no row of the transcript stands whole."""
     out: List[Any] = []
-    fact: Dict[str, Any] = {"user_merges": 0, "assistant_merges": 0, "bridges": []}
+    fact: Dict[str, Any] = {"user_merges": 0, "assistant_merges": 0, "joined": [], "bridges": []}
     last = ""
     for message in messages:
         turn = _turn(message)
@@ -526,6 +538,7 @@ def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
             if joined is not None:
                 out[-1] = joined
                 fact[f"{turn}_merges"] += 1
+                fact["joined"] += [] if fact["joined"][-1:] == [len(out) - 1] else [len(out) - 1]
                 continue
             if turn == "user":
                 fact["bridges"].append(len(out))

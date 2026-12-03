@@ -111,6 +111,7 @@ def test_cold_resume_and_admitted_forced_send_keep_the_scoped_ollama_load(instal
     from ouroboros import loop_forced_finalization as forced
     from ouroboros.llm import LLMClient
     from ouroboros.llm_attempt import _canonical_candidate_bytes
+    from ouroboros.llm_messages import alternating_turns
     from ouroboros.loop_round_limits import _RoundLimitContext
     from datetime import datetime, timezone
     from ouroboros import send_clock
@@ -209,5 +210,7 @@ def test_cold_resume_and_admitted_forced_send_keep_the_scoped_ollama_load(instal
     clock_free = {**post, "messages": post["messages"][:-1]}
     assert clock_at_post == [(post["messages"][-1]["content"], clock_free)]
     assert capture.candidate_raw_sha256 == sha256(_canonical_candidate_bytes(post)).hexdigest()
-    assert request.candidate_clock_free_sha256 == sha256(_canonical_candidate_bytes(clock_free)).hexdigest()
+    # a local route's clock-free identity reads the one turn order a strict template accepts (``send_clock.one_turn_order``)
+    turn_free = {**clock_free, "messages": alternating_turns(clock_free["messages"])[0]}
+    assert request.candidate_clock_free_sha256 == sha256(_canonical_candidate_bytes(turn_free)).hexdigest()
     assert {"role": "system", "content": "Runtime notice"} in original

@@ -52,6 +52,7 @@ _identity_lock = Lock()
 _REJECTION_TTL_SEC = 600.0
 _REPLACED = {"protocol": "openai-compatible", "replaced": "ollama"}
 _SHOW_FIELDS = {"details": dict, "model_info": dict, "capabilities": list, "modelfile": str, "template": str}
+_GGUF_TEMPLATE = "gguf_chat_template"  # the record's ``template_source`` on the one path a turn order is refused
 #: The ``/v1`` verdict a read left for the one physical send that follows it (``limit_compatible_send``).
 _VERDICT = "route_verdict"
 #: The accounting wait generation at preparation; a later wait entry expires the verdict.
@@ -266,10 +267,13 @@ def _metadata(target, path, body=None):
 
 
 def _model_record(shown, digest, version):
+    """``template_source``: the template Ollama chose (``/api/show``): only a GGUF's Jinja one may refuse a turn
+    order (``_GGUF_TEMPLATE``); a Go template joins turns itself."""
     from ouroboros.utils import utc_now_iso
+    source = {"template_source": shown["template_source"]} if isinstance((shown or {}).get("template_source"), str) else {}
     return {"protocol": "ollama", "version": version, "source": "/api/version+/api/ps+/api/show",
             **({"thinking_mode": thinking_mode_from_show(shown), "maximum": ollama_model_maximum(shown),
-                "digest": digest, "shown_at": utc_now_iso()} if shown is not None else {})}
+                "digest": digest, "shown_at": utc_now_iso(), **source} if shown is not None else {})}
 
 
 def _missing_model(doc, target):
@@ -395,7 +399,8 @@ def _load_window(target, requested, *, sizing_only=False):
         if not recognized:
             raise OllamaRouteUnsettledError("Ollama returned invalid model metadata; request not sent")
         updated = _model_record(shown, digest, version)
-        if record and (any(record.get(key) != updated.get(key) for key in ("version", "digest", "maximum", "thinking_mode"))
+        if record and (any(record.get(key) != updated.get(key) for key in ("version", "digest", "maximum", "thinking_mode",
+                                                                            "template_source"))
                        or bool(shown) != bool(record.get("shown_at")) or shown is not None and not fresh):
             _remember(target, updated)
         record = updated
@@ -864,7 +869,8 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
         try:
             response = execute()
         except Exception as error:  # a Jinja template from a GGUF may refuse the turn order (``local_role_order``)
-            if not role_order_refused(target, payload, error):
+            if (target.get("ollama_record") or {}).get("template_source") != _GGUF_TEMPLATE or not role_order_refused(
+                    target, payload, error):
                 raise
             payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                         temperature, stream, response_format, window, alternating=True)
@@ -936,7 +942,8 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
         try:
             response = await execute()
         except Exception as error:  # as ``chat_ollama``
-            if not role_order_refused(target, payload, error):
+            if (target.get("ollama_record") or {}).get("template_source") != _GGUF_TEMPLATE or not role_order_refused(
+                    target, payload, error):
                 raise
             payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                         temperature, stream, response_format, window, alternating=True)
