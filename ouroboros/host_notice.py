@@ -49,6 +49,11 @@ STEPS: Dict[str, str] = {
     "inspect_task": "Open the task's details before you start another run.",
     "open_calls": ("Calls (beta) in Extensions › Skills shows the selected model's window and lets you choose another "
                    "voice engine."),
+    "larger_window": ("Choose a model with a larger window and send the request again: in the app, the model button under "
+                      "the message box sets it for this chat, and Settings › Models sets the default for chats that "
+                      "follow Main."),
+    "required_book": ("Choose a route with a larger window, change the Context mode, or start a new task without this "
+                      "requirement."),
     "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),
@@ -131,11 +136,15 @@ def stored(row: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def mind_text(row: Mapping[str, Any]) -> str:
-    """What the mind reads beside a notice row's phrase: its step and its details, in English (BIBLE P1: the raw text
-    an older row carried in its words stays in view)."""
+    """What the mind reads beside a notice row's phrase: its step, instruction and details, in English
+    (BIBLE P1: the raw text an older row carried in its words stays in view)."""
     notice = notice_of(row)
     step = STEPS.get(str(notice.get("step") or ""), "")
-    return (f"\n[Step: {step}]" if step else "") + (f"\n[Details: {notice['details']}]" if notice.get("details") else "")
+    return (
+        (f"\n[Step: {step}]" if step else "")
+        + (f"\n[Instruction: {notice['instruction']}]" if notice.get("instruction") else "")
+        + (f"\n[Details: {notice['details']}]" if notice.get("details") else "")
+    )
 
 
 def notice_line(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root: Optional[pathlib.Path] = None,
@@ -236,3 +245,176 @@ def _miss(key: str, tag: str, context: Dict[str, Any], drive_root: Optional[path
     if not accepted:
         with _MISSES_LOCK:
             _MISSES.get(tag, set()).discard(key)
+
+
+# --- standalone System rows & lossless machine-repeat coalescing ------------------------------
+
+# Signed/authored System rows whose words belong to their author/signer and never coalesce.
+SIGNED_HOST_TYPES = frozenset({"reminder", "safety_notice", "skill_notice"})
+
+# System/host row types that already have a dedicated task, card, portal, quiz or transport carrier.
+_NON_STANDALONE_HOST_TYPES = frozenset({
+    "task_summary", "project_completion_summary", "project_started", "project_handoff",
+    "project_question_pointer", "relay_entry", "routing_options", "origin_omission",
+    "quiz_answer", "quiz_closed", "presence_delivery", "cancel_receipt", "custody_notice",
+    "acceptance_late_settlement", "call_open",
+})
+
+
+# Standalone conversation System rows whose ``task_id`` names their subject (never a task card).
+_SUBJECT_TASK_HOST_TYPES = frozenset({
+    "terminal_incident", "task_not_started", "task_start_unconfirmed", "steer_not_delivered",
+})
+
+
+def standalone_host_row(row: Mapping[str, Any], author: Mapping[str, Any]) -> bool:
+    """Whether a chat row is a standalone host System notice shown in the conversation feed.
+
+    Shared SSOT across ``dialogue_provenance.row_class`` (room/other-room memory views) and
+    ``consciousness_wake._row_kind`` so unknown future standalone host types default to visible
+    without hardcoding a per-type allowlist.
+    """
+    if author.get("kind") != "host":
+        return False
+    kind = str(row.get("type") or row.get("system_type") or "")
+    if kind in _NON_STANDALONE_HOST_TYPES or author.get("type") == "call_open" or author.get("via") == "secret_request":
+        return False
+    from ouroboros.subagent_messages import is_conversation_card_content
+
+    if is_conversation_card_content(row, kind) or row.get("card_row") is True:
+        return False
+    task = str(row.get("root_task_id") or row.get("task_id") or "").strip()
+    if task and kind not in _SUBJECT_TASK_HOST_TYPES:
+        return False
+    if "text_chars" in row:
+        return bool(int(row.get("text_chars") or 0) or row.get("notice") or kind in _SUBJECT_TASK_HOST_TYPES)
+    return bool(str(row.get("text") or row.get("content") or "").strip() or notice_of(row) or kind in _SUBJECT_TASK_HOST_TYPES)
+
+
+def is_coalescible_machine_notice(row: Mapping[str, Any], author: Mapping[str, Any]) -> bool:
+    """Strict eligibility for lossless repeat coalescing: pure machine host notices only.
+
+    Human/owner/Ouroboros/child/agent rows, signed words (reminder/safety/skill), untyped
+    legacy prose, and templated phrases carrying authored values are never coalesced.
+    """
+    if not standalone_host_row(row, author):
+        return False
+    kind = str(row.get("type") or row.get("system_type") or "")
+    if kind in SIGNED_HOST_TYPES:
+        return False
+    notice = notice_of(row)
+    if not notice or notice.get("template") or notice.get("values"):
+        return False
+    return True
+
+
+def machine_notice_payload_key(row: Mapping[str, Any]) -> str:
+    """Canonical SHA-256 over the full stored row minus occurrence ``ts`` (type, text, Details, instruction, etc.)."""
+    import hashlib
+    import json
+
+    canonical = {str(k): v for k, v in row.items() if k != "ts"}
+    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def coalesce_room_host_items(
+    pairs: list[tuple[str, Dict[str, Any]]],
+    texts: Mapping[str, Dict[str, Any]],
+) -> list[Dict[str, Any]]:
+    """Collapse non-adjacent identical machine host notices within one open room, anchored at newest.
+
+    Preserves all non-coalescible rows verbatim in place. For any group with N > 1 occurrences,
+    only the newest occurrence is emitted (keeping its own ``pos``/``address``/``ts`` so read
+    accounting credits only the shown representative) while ``positions`` keeps all raw positions
+    for honest span breaks and ``occurrences`` records N.
+    """
+    groups: Dict[str, list[int]] = {}
+    for idx, (row_sha, item) in enumerate(pairs):
+        if item.get("kind") != "host" or item.get("again"):
+            continue
+        raw = texts.get(row_sha)
+        if not isinstance(raw, Mapping) or not is_coalescible_machine_notice(raw, {"kind": "host"}):
+            continue
+        groups.setdefault(machine_notice_payload_key(raw), []).append(idx)
+
+    skip: set[int] = set()
+    anchor_meta: Dict[int, list[int]] = {}
+    for indices in groups.values():
+        if len(indices) > 1:
+            skip.update(indices[:-1])
+            anchor_meta[indices[-1]] = indices
+
+    out: list[Dict[str, Any]] = []
+    for idx, (_row_sha, item) in enumerate(pairs):
+        if idx in skip:
+            continue
+        if idx in anchor_meta:
+            members = [pairs[i][1] for i in anchor_meta[idx]]
+            first, last = members[0], members[-1]
+            stored_low = min(members, key=lambda m: m["pos"])
+            stored_high = max(members, key=lambda m: m["pos"])
+            first_ts = str(first.get("ts") or "time not recorded")
+            last_ts = str(last.get("ts") or "time not recorded")
+            note = (
+                f"\n  [Repeated ×{len(members)}, {first_ts} → {last_ts}; "
+                f"first {first['address']} .. last {last['address']}; interleaved rows remain in place]"
+            )
+            item = {
+                **item,
+                "line": item["line"] + note,
+                "first": stored_low["address"],
+                "first_ts": str(stored_low.get("ts") or ""),
+                "first_pos": stored_low["pos"],
+                "last": stored_high["address"],
+                "last_ts": str(stored_high.get("ts") or ""),
+                "last_pos": stored_high["pos"],
+                "stored_bounds": (stored_low["address"], stored_high["address"]),
+                "positions": tuple(m["pos"] for m in members),
+                "occurrences": len(members),
+            }
+        out.append(item)
+    return out
+
+
+def coalesce_wake_host_events(
+    events: tuple[tuple[str, Optional[int], str], ...],
+    host_rows: Mapping[int, Mapping[str, Any]],
+) -> list[tuple[str, Optional[int], str]]:
+    """Collapse identical machine ``host_notice`` occurrences in one wake's display, anchored at newest."""
+    from ouroboros.chat_chain import format_address, row_address
+
+    groups: Dict[Tuple[str, str], list[int]] = {}
+    for idx, (kind, offset, _line) in enumerate(events):
+        if kind != "host_notice" or offset is None:
+            continue
+        raw = host_rows.get(offset)
+        if not isinstance(raw, Mapping) or not is_coalescible_machine_notice(raw, {"kind": "host"}):
+            continue
+        key = (str(raw.get("chat_id") or ""), machine_notice_payload_key(raw))
+        groups.setdefault(key, []).append(idx)
+
+    skip: set[int] = set()
+    anchor_meta: Dict[int, list[int]] = {}
+    for indices in groups.values():
+        if len(indices) > 1:
+            skip.update(indices[:-1])
+            anchor_meta[indices[-1]] = indices
+
+    out: list[tuple[str, Optional[int], str]] = []
+    for idx, (kind, offset, line) in enumerate(events):
+        if idx in skip:
+            continue
+        if idx in anchor_meta:
+            first_row = host_rows[events[anchor_meta[idx][0]][1]]  # type: ignore[index]
+            last_row = host_rows[events[anchor_meta[idx][-1]][1]]  # type: ignore[index]
+            first_ts = str(first_row.get("ts") or "time not recorded")
+            last_ts = str(last_row.get("ts") or "time not recorded")
+            first_addr = format_address(row_address(first_row))
+            last_addr = format_address(row_address(last_row))
+            line = (
+                f"{line}\n  [Repeated ×{len(anchor_meta[idx])} in this wake window, {first_ts} → {last_ts}; "
+                f"first {first_addr} .. last {last_addr}]"
+            )
+        out.append((kind, offset, line))
+    return out

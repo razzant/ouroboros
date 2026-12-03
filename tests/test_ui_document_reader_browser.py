@@ -55,6 +55,7 @@ READER_STATE = """() => {
         status: body.querySelector('.document-reader-status')?.textContent || '',
         retry: Boolean(body.querySelector('[data-reader-action="retry"]')),
         views: !dialog.querySelector('.document-reader-views').hidden,
+        chosen: [...dialog.querySelectorAll('.document-reader-views .ui-segment.active')].map((b) => b.dataset.readerView),
         markdown: md ? md.innerText : null,
         source: body.querySelector('.document-reader-source')?.textContent ?? null,
         paragraphs: md ? [...md.querySelectorAll('p')].map((p) => ({ text: p.textContent, breaks: p.querySelectorAll('br').length })) : [],
@@ -294,9 +295,11 @@ def test_delivered_documents_open_in_the_reader_live_and_after_reload(direct_ser
             for _ in range(8):
                 page.keyboard.press("Tab")
                 assert _reader(page)["activeInside"], "Tab stays inside the reader"
+            assert state["chosen"] == ["formatted"], state
             page.locator('[data-reader-view="source"]').click()
             source_state = _reader(page)
             assert source_state["source"] == BRIEF and source_state["markdown"] is None
+            assert source_state["chosen"] == ["source"], source_state
             assert page.locator(".document-reader-source").get_attribute("contenteditable") is None
             page.locator('[data-reader-view="formatted"]').click()
             _close_with_escape(page)
@@ -874,7 +877,8 @@ TRANSLATED_STATE = """() => {
         heading: md.querySelector('h1, .md-h1')?.textContent || '',
         link_title: md.querySelector('a[href="https://example.com/"]')?.getAttribute('title'),
         image_title: md.querySelector('.md-image-ref')?.getAttribute('title'),
-        close: [button('[data-reader-action="close"]').textContent, button('[data-reader-action="close"]').getAttribute('aria-label')],
+        close: [button('[data-reader-action="close"]').textContent, button('[data-reader-action="close"]').getAttribute('aria-label'),
+            button('[data-reader-action="close"]').getAttribute('title')],
         download: button('[data-reader-action="download"]').textContent,
         views: [...dialog.querySelectorAll('[data-reader-view]')].map((node) => node.textContent),
         region: dialog.querySelector('.document-reader-body').getAttribute('aria-label'),
@@ -947,13 +951,13 @@ def test_reader_in_a_translated_ui_and_copy_without_async_clipboard(direct_serve
                 assert card.locator(".chat-file-more").inner_text() == "Читать"
 
                 _open(page, "guide.md", ready=".document-reader-markdown")
-                page.wait_for_function("() => document.querySelector('dialog.document-reader [data-reader-action=\"close\"]').textContent === 'Закрыть'")
+                page.wait_for_function("() => document.querySelector('dialog.document-reader [data-reader-action=\"close\"]').title === 'Закрыть документ'")
                 state = page.evaluate(TRANSLATED_STATE)
                 # The document stays as written, a name the dictionary knows included.
                 assert state["title"] == "guide.md" and state["meta"].startswith("MD · "), state
                 assert (state["heading"], state["link_title"], state["image_title"]) == ("Settings", "Download", "Quarterly chart"), state
                 # Its chrome is translated.
-                assert state["close"] == ["Закрыть", "Закрыть документ"] and state["download"] == "Скачать", state
+                assert state["close"] == ["", "Закрыть документ", "Закрыть документ"] and state["download"] == "Скачать", state
                 assert state["views"] == ["Оформленный", "Исходный"] and state["region"] == "Текст документа", state
                 assert state["copy"] == "Копировать", state
                 page.screenshot(path=str(evidence / f"{engine}-{viewport['width']}-{scheme}-translated-reader.png"))

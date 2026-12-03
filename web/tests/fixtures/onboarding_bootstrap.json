@@ -518,6 +518,7 @@
     "localContextLength": 80000,
     "localFilename": "",
     "localGpuLayers": -1,
+    "localPort": 8766,
     "localPreset": "",
     "localRoutingMode": "cloud",
     "localSource": "",

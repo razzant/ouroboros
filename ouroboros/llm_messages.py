@@ -14,6 +14,8 @@ transform copies before touching.
 from __future__ import annotations
 
 import copy
+import json
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
@@ -39,6 +41,10 @@ SHARED_HEAD_KEY = "_shared_head"
 # its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
 # or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
 STABLE_HEAD_KEY = "_stable_head"
+# Each Main system block's role as its assembler made it (``section_floor._system_blocks``): governance "A", a required
+# handbook "D", identity and story "B", the changing block "C". A local send that joins the blocks records it beside
+# each block's range, so a witness is located only in its own role (``context_assembly_trace``); host-only.
+BLOCK_ROLE_KEY = "_block_role"
 # A reply's display projection, ``{"text", "reasoning"}``: where its history bytes hold both (``llm_local.stamp_display``
 # reads a local server's reasoning out of them), or neither: a built-in Gemma 4 call's words, which its template has no
 # place for (``local_reply_grammar``). Progress and salvage read it; no send carries it.
@@ -49,7 +55,7 @@ DISPLAY_KEY = "_display"
 HOST_ONLY_MESSAGE_KEYS = frozenset({
     "_host_context_kind", "_host_text_sha256", TOOL_RESULT_RECORD_KEY,
     REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY, STABLE_HEAD_KEY,
-    "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
+    BLOCK_ROLE_KEY, "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_tool_answer", "_call_frame_source", "_call_frame_digest",
     DISPLAY_KEY,
@@ -79,6 +85,142 @@ def project_wire_messages(messages, *, delivery_marks=False):
             for key in ROW_ONLY_HOST_KEYS:  # row metadata; same-named native fields stay opaque
                 message.pop(key, None)
     return projected
+
+
+def _reject_non_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _utf8_ok(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _safe_raw_text(value: Any) -> str:
+    try:
+        text = value if isinstance(value, str) else repr(value)
+    except RecursionError:
+        return "<unrepresentable nested arguments>"
+    return text if _utf8_ok(text) else json.dumps(text, ensure_ascii=True)
+
+
+def _strict_json_dumps(value: Any) -> Optional[str]:
+    """Emit strict UTF-8 RFC 8259 JSON (no NaN/Infinity/lone surrogates), else None."""
+    try:
+        dumped = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        dumped.encode("utf-8")
+        return dumped
+    except (TypeError, ValueError, RecursionError, UnicodeEncodeError):
+        return None
+
+
+def _strict_json_value_ok(value: Any) -> bool:
+    """Confirm a decoded or caller-supplied Python object emits strict UTF-8 RFC 8259 JSON."""
+    return _strict_json_dumps(value) is not None
+
+
+def _decode_strict_json(raw: str) -> Tuple[bool, Any]:
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_non_json_constant)
+    except (ValueError, RecursionError):
+        return False, None
+    if isinstance(parsed, float) and not math.isfinite(parsed):
+        return False, None
+    return (_strict_json_value_ok(parsed), parsed)
+
+
+def normalize_tool_call_arguments_object(raw_args: Any) -> Dict[str, Any]:
+    """Project historical function tool-call arguments to a strict-JSON object mapping on a send copy.
+
+    Canonical history stays untouched. Empty/missing text becomes ``{}``; valid non-object JSON becomes
+    ``{"value": parsed}``; truncated, malformed, non-finite (NaN/Infinity/overflow), lone-surrogate, or
+    overly deep inputs become ``{"raw": raw_text}`` without losing the original bytes.
+    """
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, dict):
+        dumped = _strict_json_dumps(raw_args)
+        if dumped is not None:
+            try:
+                return json.loads(dumped)
+            except (ValueError, RecursionError):
+                pass
+        return {"raw": _safe_raw_text(raw_args)}
+    if isinstance(raw_args, str):
+        if not raw_args.strip():
+            return {}
+        ok, parsed = _decode_strict_json(raw_args)
+        if not ok:
+            return {"raw": _safe_raw_text(raw_args)}
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    dumped = _strict_json_dumps(raw_args)
+    if dumped is not None:
+        try:
+            return {"value": json.loads(dumped)}
+        except (ValueError, RecursionError):
+            pass
+    return {"raw": _safe_raw_text(raw_args)}
+
+
+def normalize_tool_call_arguments_json(raw_args: Any) -> str:
+    """Project historical function tool-call arguments to a strict UTF-8 JSON-object string on a send copy.
+
+    A string that already decodes as a strict UTF-8 JSON object is returned byte-identical so valid tool
+    calls never shift prompt-cache prefixes. Empty/missing text becomes ``"{}"``; invalid/non-finite/
+    lone-surrogate/deep inputs become ``{"raw": ...}``; valid non-object JSON becomes ``{"value": ...}``.
+    """
+    if raw_args is None:
+        return "{}"
+    if isinstance(raw_args, str):
+        if not raw_args.strip():
+            return "{}"
+        ok, parsed = _decode_strict_json(raw_args)
+        if ok and isinstance(parsed, dict) and _utf8_ok(raw_args):
+            return raw_args
+        envelope = {"value": parsed} if ok else {"raw": _safe_raw_text(raw_args)}
+        return _strict_json_dumps(envelope) or json.dumps(envelope, ensure_ascii=True, allow_nan=False)
+    obj = normalize_tool_call_arguments_object(raw_args)
+    return _strict_json_dumps(obj) or json.dumps(obj, ensure_ascii=True, allow_nan=False)
+
+
+def normalize_replayed_tool_call_arguments(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return a copy of ``messages`` whose historical assistant function-call arguments are strict JSON objects.
+
+    Valid JSON-object strings, non-function (``type="custom"``) calls and canonical inputs stay untouched.
+    """
+    out: List[Dict[str, Any]] = []
+    changed_any = False
+    for msg in messages:
+        calls = msg.get("tool_calls") if isinstance(msg, dict) and msg.get("role") == "assistant" else None
+        if not isinstance(calls, list) or not calls:
+            out.append(msg)
+            continue
+        new_calls: List[Any] = []
+        msg_changed = False
+        for call in calls:
+            if not isinstance(call, dict) or call.get("type") not in (None, "", "function"):
+                new_calls.append(call)
+                continue
+            fn = call.get("function")
+            if not isinstance(fn, dict):
+                new_calls.append(call)
+                continue
+            raw_args = fn.get("arguments")
+            norm_args = normalize_tool_call_arguments_json(raw_args)
+            if isinstance(raw_args, str) and norm_args == raw_args:
+                new_calls.append(call)
+            else:
+                new_calls.append({**call, "function": {**fn, "arguments": norm_args}})
+                msg_changed = True
+        if msg_changed:
+            out.append({**msg, "tool_calls": new_calls})
+            changed_any = True
+        else:
+            out.append(msg)
+    return out if changed_any else messages
 
 
 def own_lane_image_marker(lane: str, caption: str = "") -> str:
@@ -297,7 +439,10 @@ def project_local_system_prefix(
     chars = bound.get("chars") if isinstance(bound, dict) else None
     if (isinstance(chars, int) and not isinstance(chars, bool) and 0 < chars < len(tail[0])
             and tail[0][:chars].strip()):
-        kept.append({"type": "text", "text": tail[0][:chars]})
+        head = {"type": "text", "text": tail[0][:chars]}
+        if BLOCK_ROLE_KEY in content[declared]:  # C's head is still C
+            head[BLOCK_ROLE_KEY] = content[declared][BLOCK_ROLE_KEY]
+        kept.append(head)
         tail[0] = tail[0][chars:].removeprefix("\n\n")  # the blank line that joined them belongs to neither
     moved = [text for text in tail if text.strip()]
     if not moved:
@@ -540,16 +685,14 @@ class _MessageShapingMixin:
         deep copy; the canonical transcript is untouched.
 
         ``reasoning_content`` is the OpenAI-compatible direct-provider field name
-        (GLM / Z.AI / cloud.ru Foundation Models, legacy vLLM) — distinct from the
-        OpenRouter/Anthropic ``reasoning``/``reasoning_details`` shapes. Strict
-        OpenAI-compatible servers (vLLM/SGLang) reject an echoed ``reasoning_content``
-        with HTTP 400 ``Extra inputs are not permitted``, so it must be scrubbed on
-        the cloudru / openai-compatible / local lanes too. DeepSeek is the third
-        class — a server that REQUIRES its own echo (tool-bearing requests 400
-        without the previous turns' ``reasoning_content``) — so its lane passes
-        ``keep_reasoning_content=True`` to retain that one field while every
-        other round-trip artifact is still stripped. Direct MiniMax retains both
-        ``reasoning_details`` and ``reasoning_content`` for same-route continuation,
+        (GLM / Z.AI / cloud.ru Foundation Models, llama.cpp, vLLM, SGLang) — distinct
+        from the OpenRouter/Anthropic ``reasoning``/``reasoning_details`` shapes.
+        Direct cloudru, Z.ai, OpenAI and built-in local lanes scrub it by default.
+        Generic ``openai-compatible`` retains string ``reasoning_content`` on same-route
+        continuation and lets ``request_wire_recovery`` drop ``messages.reasoning_content``
+        if a strict server rejects it with 400/422. DeepSeek REQUIRES its own echo
+        (tool-bearing requests 400 without the previous turns' ``reasoning_content``),
+        and direct MiniMax retains both ``reasoning_details`` and ``reasoning_content``
         without converting either carrier. Cross-family switches still scrub them
         (``sanitize_reasoning_on_model_switch``); retention alone proves no
         cross-route portability."""
@@ -773,7 +916,10 @@ class _MessageShapingMixin:
         the FAMILY produces (and alone can validate) a thinking-block signature."""
         norm = (normalize_model_identity(str(model or "")) or str(model or "")).strip().lower().lstrip("~")
         if "/" in norm:
-            return norm.split("/", 1)[0]
+            prefix = norm.split("/", 1)[0]
+            if prefix == "openai-compatible" or prefix.startswith("openai-compatible@"):
+                return norm
+            return prefix
         return norm
 
     @classmethod

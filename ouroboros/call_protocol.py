@@ -216,11 +216,17 @@ class PeerLeft:
 
 @dataclass(frozen=True)
 class PeerAudio:
-    """Mic audio of one peer, already converted to the engine input rate (PCM16 mono)."""
+    """Mic audio of one peer, already converted to the engine input rate (PCM16 mono). ``speaking``: the
+    ``(label, report number)`` speaking reports its peer had in force when any of these samples arrived, or None
+    where the hub records none; a report queued after the samples never names them. ``unnamed``: some of these
+    samples arrived under no report, or blend one that did with a named one; the hub's own fact for the driver, never
+    a peer's message."""
 
     peer_id: str
     role: str
     pcm: bytes
+    speaking: frozenset | None = None
+    unnamed: bool = False
 
 
 @dataclass(frozen=True)

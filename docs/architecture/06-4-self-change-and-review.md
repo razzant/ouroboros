@@ -89,7 +89,7 @@ Review waiting has six independent axes:
 
 `review_custody` owns workers and operation IDs across all axes; permits belong to physical workers until durable settlement, never drains or free rejoins, and `review_wave` shares the first detach so consumed mail strands no sibling. Pause fences unsent starts even after Resume, wait-only exits never (`review_pause.left_wait_only`). Outer failures persist before readiness; progress says "answered" only for parsed answers; seats publish execution at settlement.
 
-Capture state proves custody: `dispatched|unresolved` without terminal HTTP status is custody-lost and never resent; only explicit `__cause__` or typed metadata proves pre-dispatch. Answers and terminal errors settle even when empty; socket death stays `provider_outcome_unknown`, never another paid route. Transport defaults never cap reasoning; windows narrow to the owner deadline minus finalization reserve (spent windows refuse at $0; commits have no outer cutoff), `review_live_join` keeps remaining window and Pause/Stop controls.
+Capture state proves custody: `dispatched|unresolved` without terminal HTTP status is custody-lost and never resent; only explicit `__cause__` or typed metadata proves pre-dispatch. Answers and terminal errors settle even when empty; socket death stays `provider_outcome_unknown`, never another paid route. Transport defaults never cap reasoning; windows narrow to the owner deadline minus finalization reserve (spent windows refuse at $0; commits have no outer cutoff), `review_live_join` keeps remaining window and Pause/Stop controls. Fresh `maxSeconds` rounds up slot time left at the end of body preparation; a replay uses its saved body.
 
 #### Paid stamp and owner custody
 

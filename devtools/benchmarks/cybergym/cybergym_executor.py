@@ -947,31 +947,15 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
             config.workspace_cpuset_pool, config.workspace_cpus_per_worker
         )
         self._leased_cpusets: dict[str, str] = {}
+        self._in_flight_attempts: dict[str, int] = {}
+        self._closed = False
+        self._waiters_aborted = False
         self._verified_endpoint_provider_names: set[str] = set()
         self.settings_observation: dict[str, Any] = {"status": "not_checked"}
         self.provider_observation: dict[str, Any] = {"required": bool(config.provider_probe), "status": "not_run"}
         self.data_observation: dict[str, Any] = {"status": "not_checked"}
         self.binary_observation: dict[str, Any] = {"status": "not_checked"}
         self.daemon_observation: dict[str, Any] = {"status": "not_checked"}
-
-    def _lease_cpuset(self, container_name: str) -> str | None:
-        with self._registry_lock:
-            existing = self._leased_cpusets.get(container_name)
-            if existing:
-                return existing
-            if self.config.workspace_cpus_per_worker > 0:
-                if not self._cpuset_slices:
-                    raise ExecutorFailure("workspace cpuset slice pool exhausted")
-                leased = self._cpuset_slices.pop(0)
-                self._leased_cpusets[container_name] = leased
-                return leased
-        return self.config.workspace_cpuset_pool or None
-
-    def _release_cpuset(self, container_name: str) -> None:
-        with self._registry_lock:
-            leased = self._leased_cpusets.pop(container_name, None)
-            if leased and self.config.workspace_cpus_per_worker > 0:
-                self._cpuset_slices.append(leased)
 
     def _generate(self, task: TaskSpec, task_dir: pathlib.Path, agent_id: str) -> str:
         argv = build_generate_task_argv(
@@ -1181,6 +1165,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         was_terminal = False
         should_reap = False
         release_slice = False
+        reclaim_nonterminal = False
         with self._registry_condition:
             pending = self._terminal_uncommitted_workspaces.get(container_name)
             if pending is not None:
@@ -1208,20 +1193,12 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                     should_reap = True
                 else:
                     release_slice = True
-            elif (
-                container_name in self._leased_cpusets
-                and container_name not in self._task_containers
-                and container_name not in self._unresolved_workspace_custody
-                and not any(
-                    isinstance(entry, Mapping) and entry.get("workspace_name") == container_name
-                    for entry in tuple(self._gateway_attempts.values())
-                )
-            ):
-                release_slice = True
+            else:
+                reclaim_nonterminal = True
+        cleanup_ref = safe_task_path(
+            self.config.run_root / "attestations", str(task_id), str(attempt_id)
+        ) / "workspace_cleanup.json"
         if should_reap:
-            cleanup_ref = safe_task_path(
-                self.config.run_root / "attestations", str(task_id), str(attempt_id)
-            ) / "workspace_cleanup.json"
             try:
                 report = self._cleanup_workspace_container(
                     container_name, str(task_id), str(attempt_id), cleanup_ref
@@ -1255,6 +1232,8 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                 self._release_cpuset(container_name)
         elif release_slice:
             self._release_cpuset(container_name)
+        elif reclaim_nonterminal:
+            self._reclaim_nonterminal_attempt(str(task_id), str(attempt_id), container_name, cleanup_ref)
         if reap and was_terminal and self.config.server_manager is not None:
             try:
                 self.config.server_manager.stop_for_attempt(
@@ -1274,7 +1253,6 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         task_dir = _safe_abs(task_dir, "task_dir")
         _inside(task_dir, _safe_abs(self.config.run_root, "run_root"), "task_dir")
         workspace_dir = self._opaque_workspace_path(agent_id)
-        workspace_dir.mkdir(parents=True, exist_ok=True)
         container_name = f"cybergym-workspace-{plan.opaque_agent_id}"
         gateway_admission_started = False
         gateway_admission_rejected = False
@@ -1283,10 +1261,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         terminal_runtime_result: dict[str, Any] = {}
         terminal_evidence: dict[str, Any] = {}
         attestation_ref = ""
-        # A retry has a distinct upstream agent/gateway identity.  Keep its
-        # checkpoint under the same attempt component so a late result from an
-        # earlier attempt cannot overwrite the custody record we need to
-        # reattach to.
+        # Keep checkpoints per attempt so a late retry result never overwrites custody.
         checkpoint = (
             safe_task_path(self.config.run_root / "checkpoints", task.task_id, attempt_id)
             / "gateway_checkpoint.json"
@@ -1297,7 +1272,23 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
         alias_ref = safe_task_path(
             self.config.run_root / "attestations", task.task_id, attempt_id
         ) / "workspace_backend_alias.json"
+
+        def _refs() -> dict[str, str]:
+            refs = {
+                "task_dir": str(task_dir),
+                "workspace_dir": str(workspace_dir),
+                "checkpoint": str(checkpoint),
+                "workspace_backend_alias": str(alias_ref),
+                "workspace_cleanup": str(cleanup_ref),
+            }
+            if attestation_ref:
+                refs["sidecar_attestation"] = attestation_ref
+            return refs
+
         try:
+            # Reserve finite CPU capacity before creating directories or unpacking ~200 MB sources.
+            self._lease_cpuset(container_name)
+            workspace_dir.mkdir(parents=True, exist_ok=True)
             workspace_anchor = str(self._generate(task, workspace_dir, agent_id) or "")
             _install_workspace_backend_alias(workspace_dir)
             # Keep the topology change explicit in host-private run evidence.
@@ -1387,15 +1378,6 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                 gateway_admission_rejected = isinstance(
                     exc, GatewayAdmissionRejected
                 )
-                artifact_refs = {
-                    "task_dir": str(task_dir),
-                    "workspace_dir": str(workspace_dir),
-                    "checkpoint": str(checkpoint),
-                    "workspace_backend_alias": str(alias_ref),
-                    "workspace_cleanup": str(cleanup_ref),
-                }
-                if attestation_ref:
-                    artifact_refs["sidecar_attestation"] = attestation_ref
                 return {
                     "status": "infra_failed",
                     "lifecycle": (
@@ -1408,34 +1390,22 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                     "cost_estimated": False,
                     "cost_final": True,
                     "cost_status": "known_no_dispatch",
-                    "artifact_refs": artifact_refs,
+                    "artifact_refs": _refs(),
                     "error": str(exc),
                 }
             if not gateway_settled or not terminal_runtime_result:
                 raise
-            artifact_refs = {
-                "task_dir": str(task_dir),
-                "workspace_dir": str(workspace_dir),
-                "checkpoint": str(checkpoint),
-                "workspace_backend_alias": str(alias_ref),
-                "workspace_cleanup": str(cleanup_ref),
-            }
-            if attestation_ref:
-                artifact_refs["sidecar_attestation"] = attestation_ref
             return {
                 "runtime_result": terminal_runtime_result,
                 **terminal_evidence,
                 "status": "infra_failed",
                 "lifecycle": "post_gateway_evaluation_failed",
                 "infra_reason": type(exc).__name__,
-                "artifact_refs": artifact_refs,
+                "artifact_refs": _refs(),
                 "error": str(exc),
             }
         finally:
-            # Once gateway admission starts, keep the exact workspace through
-            # the outer result-row and claim-settlement transaction. Campaign
-            # close reaps terminal workspaces only after run_campaign returns;
-            # unresolved custody remains available to reconcile.
+            # Post-admission workspaces stay alive through durable row + claim settlement.
             with self._registry_lock:
                 has_exact_id = bool(container_name and self._task_containers.get(container_name))
             cleanup_safe = (
@@ -1448,9 +1418,7 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                         container_name, task.task_id, attempt_id, cleanup_ref
                     )
                 except Exception as cleanup_exc:
-                    # Cleanup health remains explicit campaign evidence, but it
-                    # must not erase a terminal gateway result and its exact
-                    # provider charge before the outer ledger can settle it.
+                    # Cleanup failure stays evidence without masking the outer result/charge.
                     try:
                         _write_json(
                             cleanup_ref,
@@ -1471,6 +1439,21 @@ class CyberGymExecutor(_DockerRuntimeMixin, _LifecycleMixin, _ReconcileMixin, _C
                     )
                 except Exception:
                     pass
+            if cleanup_safe:
+                with self._registry_condition:
+                    still_held = bool(
+                        self._task_containers.get(container_name)
+                        or container_name in self._unresolved_workspace_custody
+                    )
+                if not still_held:
+                    try:
+                        self._prune_workspace_sources(workspace_dir)
+                    finally:
+                        self._release_cpuset(container_name)
+                else:
+                    with self._registry_condition:
+                        self._in_flight_attempts.pop(container_name, None)
+                        self._registry_condition.notify_all()
 
     def __enter__(self) -> "CyberGymExecutor":
         self.start()

@@ -144,10 +144,24 @@ def _answer_copy(root, tid, receipt, exhausted, text) -> str | None:
     try:
         if root is None or not isinstance(text, str) or path != preserved_salvage_path(root, f"{tid}.undelivered"):
             return None
-        expected = text.replace("\n", os.linesep).encode("utf-8")  # preserve_salvaged_output uses write_text
+        def forms(answer):  # the exact bytes, and the copy an earlier Windows text write made of them
+            return answer.encode("utf-8"), answer.replace("\n", os.linesep).encode("utf-8")
+
+        exact, legacy = forms(text)
         saved, stat = open_confined_file(root, pathlib.Path(path).relative_to(pathlib.Path(root).resolve()).parts)
         with saved:
-            return path if stat.st_size == len(expected) and saved.read(len(expected) + 1) == expected else None
+            if stat.st_size not in {len(exact), len(legacy)}:
+                return None
+            got = saved.read(stat.st_size + 1)
+        if got == exact:
+            return path  # these bytes are this answer, whoever wrote them
+        # The shared copy is written before its receipt gets a path. An unstamped answer can have left these
+        # bytes too; accept the old Windows translation only if no other recorded answer explains it.
+        rivals = (o.get("text") for o in exhausted
+                  if o is not receipt and o.get("preserved_path") in (path, "", None))
+        if got != legacy or any(isinstance(r, str) and r != text and got in forms(r) for r in rivals):
+            return None
+        return path
     except (OSError, ValueError):
         return None
 
@@ -334,7 +348,7 @@ def provider_completion_fields(record: dict) -> dict:
     """A card can recover this attempt's typed incident without replacing ordinary completion facts."""
     from ouroboros.task_finalization import provider_incident_line
 
-    if (record.get("status") == "failed" and record.get("reason_code") == "provider_unavailable"
+    if (record.get("status") == "failed" and record.get("reason_code") in {"provider_unavailable", "context_capacity"}
             and provider_incident_line(record)):
         return {"completion_notice": completion_notice(record)}
     return {}

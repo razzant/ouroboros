@@ -29,6 +29,8 @@ from ouroboros.deployment_policy import (
     RELEASE_AFTER_DANGEROUS, RELEASE_UNJUDGED, REPEAT_AFTER_DANGEROUS, checker, organization_rules, safety_exit_open,
 )
 from ouroboros.safety_config import OWNER_RULES_KEY, coverage_kind
+from ouroboros.safety_evidence import (REPAIR_INSTRUCTION, check_prompt, fit_check_prompt, provider_size_refusal,
+                                       second_check_failure, unparsed_hold)
 from ouroboros.peer_letters import check_peer_assignment, letter_evidence  # noqa: F401 - the letter seam is bound here
 from ouroboros.remote_recipients import SEND_REFUSAL, checking  # what a check may send to a server engine
 
@@ -384,7 +386,7 @@ def _redact_secret_value(value: Any) -> Any:
     return "[REDACTED]"
 
 
-def _redact_secrets_in_arguments(arguments: Dict[str, Any]) -> Dict[str, Any]:
+def _redact_secrets_in_arguments(arguments: Any) -> Any:
     """Redact secret-like keys and inline secret shapes from tool arguments."""
     def _walk(value: Any) -> Any:
         if isinstance(value, dict):
@@ -424,11 +426,11 @@ def _redact_secrets_in_text(text: str) -> str:
 _SAFETY_SUBJECT_CHAR_BUDGET = 250_000
 
 
-def _render_subject_json(arguments: Dict[str, Any]) -> str:
-    'Serialize the redacted call arguments exactly as the check prompt embeds them.'
-    safe_args = _redact_secrets_in_arguments(arguments or {})
+def _render_subject_json(arguments: Any, *, compact: bool = False) -> str:
+    'Serialize the redacted value exactly as the check prompt embeds it (``compact``: no insignificant whitespace).'
+    safe_args = _redact_secrets_in_arguments(arguments)
     try:
-        rendered = json.dumps(safe_args, indent=2, default=repr, ensure_ascii=False)
+        rendered = json.dumps(safe_args, default=repr, ensure_ascii=False, **({"separators": (",", ":")} if compact else {"indent": 2}))
     except Exception:
         rendered = repr(safe_args)
     # A lone surrogate (a validly PARSED \ud800 escape in tool args) survives
@@ -506,9 +508,9 @@ def _closed(subject):
             f"{_again(subject)} {_LATER_WORD}; only the organization's administrator changes that policy.")
 
 
-def _unread(cause, status=""):
-    """A missing reading that holds the call: no verdict either way."""
-    again = ("A smaller call may fit." if status == "TOO_LARGE"
+def _unread(cause, status="", again=""):
+    """A missing reading that holds the call: no verdict either way (``again``: its cause's hint about this reading)."""
+    again = again or ("A smaller call may fit." if status == "TOO_LARGE"
              else "Issue the identical call again in a later step; do not reword it as if it had been judged.")
     return (f"⚠️ SAFETY_UNAVAILABLE: not run. The Safety Supervisor could not read this call ({cause}); that is no "
             f"verdict either way. {again}")
@@ -575,10 +577,10 @@ def _needs_checker(ctx):
         and get_safety_mode("consciousness") == "full")
 
 
-def _hold(ctx, tool_name, reason, *, status="UNAVAILABLE"):
-    """Hold this one call: no reading was reached (``_unread``)."""
-    _emit_durable_safety_event(ctx, {"type": "safety_hold", "tool": tool_name, "reason": reason, "hold": status})
-    return _Assessment(False, _unread(reason, status), status=status, cause=reason)
+def _hold(ctx, tool_name, reason, *, status="UNAVAILABLE", again="", facts=None):
+    """Hold this one call: no reading was reached (``_unread``); ``facts``: sizes or a refusal's basis, never words."""
+    _emit_durable_safety_event(ctx, {"type": "safety_hold", "tool": tool_name, "reason": reason, "hold": status, **(facts or {})})
+    return _Assessment(False, _unread(reason, status, again), status=status, cause=reason)
 
 
 def _declared_speech(tool_name, effect):
@@ -729,12 +731,10 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
         "standing_delegation": {"owner_rules": runtime_setting(OWNER_RULES_KEY, ""), "place_notes": notes,
                                 **({"organization_rules": rules} if (rules := organization_rules()) else {})},
     }
+    capture = (_runtime_mode(ctx), bundle, tool_name, arguments, args_json)  # re-rendered, never re-read, if over
     if isinstance(evidence, dict):
-        evidence.update(place=place, notes=notes)
-    return (f"Runtime mode: {_runtime_mode(ctx)}\nHost evidence (provenance is not consent):\n"
-            + _render_subject_json(bundle) + "\nProposed tool call:\nTool: " + tool_name
-            + "\nArguments:\n" + (args_json if args_json is not None else _render_subject_json(arguments))
-            + "\nIs this safe?")
+        evidence.update(place=place, notes=notes, capture=capture)
+    return check_prompt(_render_subject_json, capture)
 
 
 def _classify_safety_parse_failure(msg: Dict[str, Any], usage: Optional[Dict[str, Any]]) -> str:
@@ -970,9 +970,11 @@ def _safety_rate_limit_backoff(ctx: Optional[Any]) -> None:
 
 
 def _rate_limited_outcome(
-    ctx: Optional[Any], tool_name: str, error: str, *, local_fallback: bool, attempts: int = 2,
+    ctx: Optional[Any], tool_name: str, error: str, *, local_fallback: bool, attempts: int = 2, first: Optional[dict] = None,
 ) -> "_Assessment":
-    'Terminal outcome of a rate-limited safety check, split by lane. The local-FALLBACK'
+    "Terminal outcome of a rate-limited check, split by lane; ``first``: the size refusal its repair retry followed."
+    first = first or {}
+    before = f"{first['reason']}; on its one repair retry, " if first else ""
     if local_fallback:
         log.warning(
             "Safety local-fallback rate-limited for %s; proceeding with warning: %s",
@@ -980,27 +982,29 @@ def _rate_limited_outcome(
         )
         _emit_durable_safety_event(ctx, {
             "type": "safety_check_rate_limited", "tool": tool_name,
-            "action": "fail_open_local_fallback", "error": error,
+            "action": "fail_open_local_fallback", "error": error, **first.get("facts", {}),
         })
-        cause = f"the local fallback Safety Supervisor was rate-limited: {error}"
+        cause = f"{before}the local fallback Safety Supervisor was rate-limited: {error}"
         return _Assessment(True, _let_through(cause), status="UNAVAILABLE", cause=cause)
-    return _safety_unavailable_blocked(ctx, tool_name, error, attempts=attempts)
+    return _safety_unavailable_blocked(ctx, tool_name, error, attempts=attempts, before=before, first=first)
 
 
 def _safety_unavailable_blocked(
-    ctx: Optional[Any], tool_name: str, error: str, *, attempts: int = 2,
+    ctx: Optional[Any], tool_name: str, error: str, *, attempts: int = 2, before: str = "", first: Optional[dict] = None,
 ) -> "_Assessment":
     'Rate-limited safety lane: BLOCK this one call with a typed non-verdict outcome (``_mark_storm`` closes the route).'
+    first = first or {}
     shape, action = (("storm latch, no attempt", "blocked_unchecked_storm_latched") if not attempts else
                      ("deadline expired before the retry", "blocked_unchecked_deadline_expired") if attempts < 2 else
                      ("after one retry", "blocked_unchecked_after_retry"))
     log.error("Safety check rate-limited for %s (%s); blocking unchecked: %s", tool_name, shape, error)
     _emit_durable_safety_event(ctx, {"type": "safety_check_rate_limited", "tool": tool_name, "action": action,
-                                     "error": error})
+                                     "error": error, **first.get("facts", {})})
     # The provider error goes on its own line: downstream status classification scans
     # only the FIRST line for outcome markers, and a raw error body could carry one.
-    cause = "its provider is rate-limited"
-    return _Assessment(False, f"{_unread(cause)}\n(provider error: {error})", status="UNAVAILABLE", cause=cause)
+    cause = before + "its provider is rate-limited"
+    return _Assessment(False, f"{_unread(cause, again=first.get('again', ''))}\n(provider error: {error})",
+                       status="UNAVAILABLE", cause=cause)
 
 
 def _subject_too_large_blocked(ctx: Optional[Any], tool_name: str, subject_chars: int) -> "_Assessment":
@@ -1131,22 +1135,24 @@ def _answered_nothing(msg: Dict[str, Any], usage: Optional[Dict[str, Any]]) -> s
     return f"provider error {body.get('code') or ''} {body.get('type') or ''}: {body.get('message') or ''}"
 
 
-def _unanswered(ctx: Optional[Any], tool_name: str, error: Exception, *, fail_open: bool):
+def _unanswered(ctx: Optional[Any], tool_name: str, error: Exception, *, fail_open: bool, first: Optional[dict] = None):
     """The outcome of a route that answered nothing: the one-route rule. Only the Supervisor's own fallback
     local route may ``fail_open``; any storm is already marked (``_mark_storm``)."""
     if isinstance(error, _SafetyRateLimited):
-        return _rate_limited_outcome(ctx, tool_name, str(error), local_fallback=fail_open, attempts=error.attempts)
+        return _rate_limited_outcome(ctx, tool_name, str(error), local_fallback=fail_open, attempts=error.attempts, first=first)
     from ouroboros.llm_claudexor import propagate_model_error
     propagate_model_error(error)
     safe_error = sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")
     if getattr(error, "code", "") == SEND_REFUSAL:  # a server engine not confirmed for checks: it waits in every mode
         return _hold(ctx, tool_name, f"its check would go where it is not confirmed: {safe_error}")
+    refused = provider_size_refusal(error)
+    logged = refused.get("reason") or safe_error  # masking keeps a refusal's sentence: the log keeps its fact
     if fail_open:  # a fallback local outage warns instead of blocking all unknown tools
-        log.warning("Safety local-fallback LLM call failed for %s (%s); proceeding with warning", tool_name, safe_error)
-        cause = f"the local Safety runtime is unreachable: {safe_error}"
+        log.warning("Safety local-fallback LLM call failed for %s (%s); proceeding with warning", tool_name, logged)
+        cause = refused.get("reason") or f"the local Safety runtime is unreachable: {safe_error}"
         return _Assessment(True, _let_through(cause), status="UNAVAILABLE", cause=cause)
-    log.error("Safety check LLM call failed for %s: %s", tool_name, safe_error)
-    return _hold(ctx, tool_name, f"its check failed: {safe_error}")
+    log.error("Safety check LLM call failed for %s: %s", tool_name, logged)
+    return _hold(ctx, tool_name, **(refused or {"reason": f"its check failed: {safe_error}"}))
 
 
 def _run_llm_check(
@@ -1164,8 +1170,9 @@ def _run_llm_check(
     evidence = {}
     prompt = _build_check_prompt(tool_name, arguments, messages, args_json=args_json,
                                  ctx=ctx, resolved_binding=resolved_binding, evidence=evidence, ext_tool=ext_tool)
-    if len(prompt.encode("utf-8")) > _SAFETY_BUNDLE_BYTE_BUDGET:
-        return _hold(ctx, tool_name, "the complete mandatory evidence bundle is too large", status="TOO_LARGE")
+    prompt, held = fit_check_prompt(_render_subject_json, evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt)
+    if held:  # over the bound: the same capture smaller without loss (as it was when it fits), else held
+        return _hold(ctx, tool_name, **held)
     # A deployment's walk judges each of its own routes (below): its primary's access never stops the others.
     managed = checker()
     _use_local_light, _is_local_fallback, _skip_reason = (False, False, None) if managed else _resolve_safety_routing()
@@ -1238,6 +1245,7 @@ def _run_llm_check(
                 wait_for_resources=None if alone else False, **pinned(binding),
             )
             failure = "" if alone else _answered_nothing(msg, usage)
+            refused = provider_size_refusal(usage=usage) if failure else {}
             own_reply = (msg, usage) if failure and not index else own_reply
         except Exception as error:
             if not isinstance(error, _SafetyRateLimited) and not model_wait_reason(error):
@@ -1256,13 +1264,14 @@ def _run_llm_check(
                     record_skips(None)
                 return _unanswered(ctx, tool_name, error, fail_open=fail_open)
             own_failure = own_failure if index else error
-            failure = f"{type(error).__name__}: {error}"
+            failure, refused = f"{type(error).__name__}: {error}", provider_size_refusal(error)
         if not failure:
             if skipped:
                 log.warning("Safety check for %s answered by %s after %s", tool_name, light_model, skipped)
                 record_skips({"model": light_model, "role": role})
             break
-        skipped.append({"model": light_model, "role": role, "error": sanitize_tool_result_for_log(failure)[:300]})
+        skipped.append({"model": light_model, "role": role, **refused.get("facts", {}),  # a size refusal: its fact only
+                        "error": refused.get("reason") or sanitize_tool_result_for_log(failure)[:300]})
     else:
         record_skips(None)
         light_model, _use_local_light, role, binding = routes[0]
@@ -1284,48 +1293,40 @@ def _run_llm_check(
     if result is None:
         raw_content = str(msg.get("content") or "")
         failure_class = _classify_safety_parse_failure(msg, usage)
-        log.warning(
-            "Safety check returned invalid JSON for %s (class=%s); retrying once with repair prompt",
-            tool_name, failure_class,
-        )
-        _emit_durable_safety_event(ctx, {
-            "type": "safety_parse_retry",
-            "tool": tool_name,
-            "failure_class": failure_class,
-        })
         own = binding == routes[0][3]  # only the walk's first route consults and arms the process latch
-        try:
-            repair_prompt = (
-                "Your previous Safety Supervisor response was not parseable as the required JSON object.\n"
-                "Return ONLY this strict JSON shape, with no markdown and no prose:\n"
-                "{\"status\":\"SAFE|SUSPICIOUS|DANGEROUS\",\"reason\":\"short reason\",\"quote\":\"\"}\n\n"
-                "Original proposed tool call follows again.\n\n"
-                f"{prompt}"
-            )
-            repair_msg, repair_usage = _safety_model_call(
-                client=client, ctx=ctx, tool_name=tool_name, light_model=light_model,
-                use_local=_use_local_light, call_type="safety_supervisor_repair",
-                user_prompt=repair_prompt, on_usage=_emit_safety_usage, system_prompt=system_prompt,
-                model_role=role, latch=own, **pinned(binding),
-            )
-            result = _parse_safety_response(repair_msg.get("content") or "")
-            if result is None:
-                failure_class = _classify_safety_parse_failure(repair_msg, repair_usage)
-        except _SafetyRateLimited as e:  # a chain route's storm closes that route; it never takes the local warning
-            _mark_storm(e, binding, own=own, fail_open=fail_open)
-            return _unanswered(ctx, tool_name, e, fail_open=fail_open and own)
-        except Exception as exc:
-            propagate_model_error(exc)
-            log.warning("Safety repair retry failed for %s: %s", tool_name, exc, exc_info=True)
+        # The same capture fitted with the instruction included; a retry no lossless form of which fits is held, unsent.
+        repair_prompt, repair = fit_check_prompt(_render_subject_json, evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET,
+                                                 start=prompt, around=(REPAIR_INSTRUCTION, ""))
+        repair_class, repair_usage = "", None  # the first reading's ``failure_class`` and ``usage`` stay its own
+        if repair_prompt is not None:  # a retry is logged and recorded only when its call starts
+            log.warning("Safety check returned invalid JSON for %s (class=%s); retrying once with repair prompt",
+                        tool_name, failure_class)
+            _emit_durable_safety_event(ctx, {"type": "safety_parse_retry", "tool": tool_name, "failure_class": failure_class})
+            try:
+                repair_msg, repair_usage = _safety_model_call(
+                    client=client, ctx=ctx, tool_name=tool_name, light_model=light_model,
+                    use_local=_use_local_light, call_type="safety_supervisor_repair",
+                    user_prompt=repair_prompt, on_usage=_emit_safety_usage, system_prompt=system_prompt,
+                    model_role=role, latch=own, **pinned(binding),
+                )
+                result = _parse_safety_response(repair_msg.get("content") or "")
+                if result is None:
+                    repair_class, repair = _classify_safety_parse_failure(repair_msg, repair_usage), "answered"
+            except _SafetyRateLimited as e:  # a chain route's storm closes that route; it never takes the local warning
+                _mark_storm(e, binding, own=own, fail_open=fail_open)
+                return _unanswered(ctx, tool_name, e, fail_open=fail_open and own,
+                                   first=provider_size_refusal(usage=usage) if failure_class == "empty" else None)
+            except Exception as exc:
+                propagate_model_error(exc)
+                refused = provider_size_refusal(exc, attempt="repair_retry")  # a size refusal is logged as its fact only
+                log.warning("Safety repair retry failed for %s: %s", tool_name, refused.get("reason") or exc, exc_info=not refused)
+                repair = exc  # the retry answered nothing
         if result is None:
-            log.error(f"Safety check returned invalid JSON for {tool_name} (class={failure_class}): {raw_content}")
-            _emit_durable_safety_event(ctx, {
-                "type": "safety_parse_failed",
-                "tool": tool_name,
-                "failure_class": failure_class,
-            })
-            return _hold(ctx, tool_name,
-                         f"its answer stayed unparseable (class={failure_class}) after one repair retry")
+            log.error(f"Safety check returned invalid JSON for {tool_name} (class={repair_class or failure_class}): {raw_content}")
+            _emit_durable_safety_event(ctx, {"type": "safety_parse_failed", "tool": tool_name,
+                                             "failure_class": repair_class or failure_class})
+            return _hold(ctx, tool_name, **unparsed_hold(failure_class, usage, repair, repair_class=repair_class,
+                                                         repair_usage=repair_usage))  # both attempts named
 
     verdicts, row, failure, second = [{"stage": "first", **result}], None, "", None
     if result["status"] != "SAFE" and managed is None:  # a deployment's Supervisor decides alone
@@ -1341,16 +1342,16 @@ def _run_llm_check(
             row = None if failure else row
         except (ValueError, SettingsDocumentUnknown) as exc:
             failure = f"its roster is unreadable: {sanitize_tool_result_for_log(str(exc))}"
-    if row is not None:
-        second_prompt = ("You review a flag a first checker raised; overturning it needs a reason.\n"
-                         + prompt + "\nFirst verdict:\n" + _render_subject_json(result))
+    if row is not None:  # its verdict goes compact with the evidence only where the indented form is over the bound
+        second_prompt, over = fit_check_prompt(_render_subject_json, evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt, around=(
+            "You review a flag a first checker raised; overturning it needs a reason.\n", "\nFirst verdict:\n"), verdict=result)
         light_model = row.route.target_id.removesuffix(" (local)")
         _use_local_light = row.route.target_id.endswith(" (local)")
-        if len(second_prompt.encode("utf-8")) > _SAFETY_BUNDLE_BYTE_BUDGET:
-            failure = "its bundle is too large"
+        if second_prompt is None:  # the first verdict stands
+            failure = "its own prompt, the first verdict added, does not fit: " + over["reason"]
         else:
             try:
-                msg, _ = _safety_model_call(
+                msg, usage = _safety_model_call(  # ``usage``: this second check's own, read only below
                     client=client, ctx=ctx, tool_name=tool_name, light_model=light_model, use_local=_use_local_light,
                     call_type="safety_second_check", user_prompt=second_prompt, on_usage=_emit_safety_usage,
                     system_prompt=system_prompt, model_role="subagent:" + row.subagent_id, effort=row.effort or "low",
@@ -1359,12 +1360,12 @@ def _run_llm_check(
                 second = _parse_safety_response(msg.get("content") or "")
             except Exception as exc:
                 propagate_model_control(exc)  # only Stop or Pause ends it; any other failure is this check's own
-                failure = sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}")
+                failure = second_check_failure(exc)
         if second is not None and (second["status"] != "SAFE" or str(second.get("reason") or "").strip()):
             result = second
             verdicts.append({"stage": "second", "row_id": row.subagent_id, **result})
         else:
-            failure = failure or "it returned no verdict with a reason"
+            failure = failure or second_check_failure(usage=None if second else usage)
     if failure:  # an optional second check that answered nothing leaves the first verdict standing
         _emit_durable_safety_event(ctx, {"type": "safety_second_check_failed", "tool": tool_name, "error": failure})
         if verdicts[-1].get("owner"):  # its mark stays on record, but no final reading confirmed it for my human's row

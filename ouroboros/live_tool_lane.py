@@ -16,7 +16,7 @@ import json
 import logging
 
 from ouroboros.contracts.live_conversation import ToolBatch
-from ouroboros.contracts.realtime import RealtimeSetupError, canonical_json, sha256
+from ouroboros.contracts.realtime import RealtimeControl, RealtimeSetupError, canonical_json, sha256
 from ouroboros.realtime_session import joined
 
 log = logging.getLogger(__name__)
@@ -26,6 +26,7 @@ CALL_END = "the call's end"
 
 class CallEnded(Exception):
     """End reached an effect that had not begun: recorded as a control is, but no failure of the call."""
+    control_reason = CALL_END
 
 
 def _recorded_end(host):
@@ -45,7 +46,9 @@ async def _dispatch_refusal(host):
         await host.check()
     except Exception as exc:  # unreadable authority admits no effect either
         return exc
-    return CallEnded() if _recorded_end(host) else None
+    if reason := _recorded_end(host):
+        return CallEnded() if reason == CALL_END else RealtimeControl(reason, "The call ended before dispatch.")
+    return None
 
 
 def record_request(host, call):
@@ -124,6 +127,7 @@ async def _effect(host, fresh, cached, silent):
     from ouroboros.loop import _append_or_merge_user_content, _measure_tool_result_batch, _resolve_loop_max_rounds
     from ouroboros.loop_tool_execution import process_tool_results
     from ouroboros.realtime_setup import rows_for_engine
+    from ouroboros.tool_call_log import TOOL_NOT_STARTED
     from ouroboros.tools.tool_discovery import bind_resident_schemas
     from ouroboros.capability_breakage import append_change_row
     async with host._tools_lock:
@@ -150,8 +154,10 @@ async def _effect(host, fresh, cached, silent):
             results, failure = await joined(asyncio.to_thread(_ordinary_batch, host, ordinary, lane))
     finally:
         host.ctx.messages, host.ctx._issued_views = host.messages, {}
-    if isinstance(failure, PhysicalDispatchInterrupted):  # refused as it began: say why in the call's own terms
-        failure = await _dispatch_refusal(host) or failure
+    if isinstance(failure, PhysicalDispatchInterrupted):
+        call_end = await _dispatch_refusal(host)
+        if call_end is not None and getattr(call_end, "control_reason", None) == failure.control_reason:
+            failure = call_end  # translate the same control to the call's terms
     before, version, replies, ran = None, None, [], []
     if any(call["function"]["name"] in host.call_tools for call in fresh):
         async with host._tools_lock:
@@ -175,11 +181,17 @@ async def _effect(host, fresh, cached, silent):
             unit = {"role": "assistant", "content": "", "tool_calls": fresh}
             host.messages.append(unit)
             start = len(host.messages)
-            if results:  # on current history, so the batch's image eviction and projection see what is there now
-                await joined(asyncio.to_thread(process_tool_results, results, host.messages, host.trace,
+            unreached = [i for i, row in enumerate(results)
+                         if (row.get("result_meta") or {}).get("status") == TOOL_NOT_STARTED]
+            reached = [row for i, row in enumerate(results) if i not in unreached]
+            if reached:  # on current history, so the batch's image eviction and projection see what is there now
+                await joined(asyncio.to_thread(process_tool_results, reached, host.messages, host.trace,
                     host.ctx.emit_progress_fn, tools=host.tools, tool_schemas=host.schemas,
                     project_results=functools.partial(project_call_tool_results, host), fit_candidate=functools.partial(
                         _measure_tool_result_batch, host.ctx, round_id=host.ctx.task_id + ":call-tools")))
+            for i in unreached:  # no attempt, so no result: answered in request order, never a trace row
+                host.messages.insert(start + i, _unreached(results[i]["tool_call_id"], results[i]["result"],
+                                                           results[i]["result_meta"]))
             host.trace["tool_calls"].extend(ran)
             host.messages[start + len(results):start + len(results)] = replies  # adjacent, before trailing rows
             host.messages.extend(own)
@@ -255,31 +267,69 @@ def _receipts(host):
     return tuple(sha256(canonical_json(row)) for row in host.messages)
 
 
+def _unreached(call_id, text, facts):
+    """A call the batch never reached had no attempt: its answer with a host-known non-start, never a trace row."""
+    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_not_started_tool_result_record
+    return {"role": "tool", "tool_call_id": call_id, "content": text,
+            TOOL_RESULT_RECORD_KEY: make_not_started_tool_result_record(call_id, text, facts=facts)}
+
+
 async def _call_tools(host, fresh, failure):
     """Run the batch's call tools in order, outside the history lock: a handler may record facts and captions may land.
-    After a failure, ordinary or their own, or once the call has ended, none starts."""
-    from ouroboros.tool_call_log import invocation_scope
+    After a failure, ordinary or their own, or once the call has ended, none starts. A call tool keeps its plain row
+    unless a control interrupted its handler or its own start check failed in the host (``batch_member_settlement``);
+    one the call never reached is only answered (``_unreached``)."""
+    from ouroboros.tool_call_log import (HOST_INTERRUPTED, batch_member_settlement, invocation_fields,
+                                         invocation_scope, new_invocation)
+    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
     replies, ran = [], []
     for call in fresh:
         tool = host.call_tools.get(call["function"]["name"])
         if tool is None:
             continue
-        if failure is None:
+        own = failure is None  # this call's own start check, not a failure an earlier member left
+        if own:
             failure = await _dispatch_refusal(host)
+        facts = None
         if failure is not None:
-            ended = isinstance(failure, (CallEnded, RealtimeSetupError))
-            why = "the call ended first" if ended else "an earlier call in this batch failed"
+            facts = batch_member_settlement(failure, started=False, skipped=not own)
+            if reason := facts.get("control_reason"):
+                why = "the call ended first" if reason == CALL_END else f"the call ended first ({reason})"
+            elif own:
+                reason = (getattr(failure, "control_reason", None) or getattr(failure, "code", None)
+                          or type(failure).__name__)
+                why = f"its start check failed ({reason})"
+            else:
+                why = "an earlier call in this batch failed"
             result = f"Call tool did not run: {why}."
-        else:
+            if isinstance(failure, RealtimeSetupError):  # the exact check's reason, including a technical refusal
+                facts["control_reason"] = failure.code
+            if facts["status"] != "host_error":  # not its own failure: nothing of it began
+                replies.append(_unreached(call["id"], result, facts))
+                continue
+        invocation = new_invocation(call["id"], getattr(host.ctx, "_current_llm_call_meta", None) or {},
+                                    getattr(host.ctx, "task_attempt", None))
+        if failure is None:
             try:
                 args = json.loads(call["function"]["arguments"])
                 if not isinstance(args, dict): raise ValueError("arguments must be an object")
-                with invocation_scope({"tool_call_id": call["id"]}):
+                with invocation_scope(invocation):
                     result = await tool.handler(host, args)
-            except (ValueError, TypeError) as exc:
-                result = f"Call tool argument error: {exc}"
             except Exception as exc:
-                failure, result = exc, f"Call tool failed: {type(exc).__name__}"
-        replies.append({"role": "tool", "tool_call_id": call["id"], "content": str(result)})
-        ran.append({"name": tool.name, "call_id": call["id"], "result": str(result)})
+                settlement = batch_member_settlement(exc, started=True)
+                if settlement["status"] == HOST_INTERRUPTED:
+                    facts, failure = settlement, exc
+                    result = f"Call tool interrupted ({facts['control_reason']}). Its effect is unknown."
+                elif isinstance(exc, (ValueError, TypeError)) and not getattr(exc, "control_reason", None):
+                    result = f"Call tool argument error: {exc}"
+                else:
+                    failure, result = exc, f"Call tool failed: {type(exc).__name__}"
+        reply = {"role": "tool", "tool_call_id": call["id"], "content": str(result)}
+        replies.append(reply)
+        if facts:  # interrupted handler or failed start check, counted on the same evidence as its trace
+            from ouroboros.task_pacing import record_tool_activity
+            reply[TOOL_RESULT_RECORD_KEY] = make_tool_result_record(invocation, reply["content"], facts=facts)
+            record_tool_activity(host.ctx, {"fn_name": tool.name, "is_error": facts["is_error"], "result_meta": facts})
+        ran.append({"name": tool.name, "call_id": call["id"], "result": str(result),
+                    **({"tool": tool.name, **invocation_fields(invocation), **facts} if facts else {})})
     return replies, ran, failure

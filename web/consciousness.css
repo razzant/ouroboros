@@ -1,8 +1,8 @@
 /* Consciousness, places and the owner's safety choices: Dashboard › Consciousness, Circles, the place sheet and the
-   Add flow, Settings › Behavior › Consciousness and Safety Supervisor, the Agents second-check mark and a connector's
-   icon on Skills cards. Composition over ui.css tokens and the existing recipes (the Dashboard tab body, the §6 account
-   row, the Settings segmented tray, the document-reader dialog, .ui-chip, .ui-status, .btn tones, the status mark);
-   no value of its own. Narrow layouts follow their own container, never the viewport (DESIGN §10). */
+   Add flow, Settings › Behavior › Consciousness and Safety Supervisor, and a connector's icon on Skills cards.
+   Composition over ui.css tokens and the existing recipes (the Dashboard tab body, the §6 account row, the Settings
+   segmented tray, the document-reader dialog, .ui-chip, .ui-status, .btn tones, the status mark); no value of its
+   own. Narrow layouts follow their own container, never the viewport (DESIGN §10). */
 
 /* ---- shared pieces ------------------------------------------------------------------------------------------------ */
 .place-glyph { display: inline-flex; flex: 0 0 auto; color: var(--text-primary); }
@@ -160,17 +160,6 @@ textarea.ui-control.consciousness-owner-words {
 .consciousness-place-name { min-width: 0; font-size: var(--type-body); line-height: var(--line-body); font-weight: 600; overflow-wrap: anywhere; }
 .consciousness-place-facts { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); text-align: end; }
 
-/* ---- Agents: the second-check mark beside Reviewer ------------------------------------------------------------- */
-.available-subagent-recheck {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--checkbox-gap);
-    min-height: 34px;
-    color: var(--text-primary);
-    font-size: var(--type-body);
-    cursor: pointer;
-}
-
 /* ---- Dashboard › Consciousness (consciousness_dashboard.js) on the Dashboard tab body ------------------------------- */
 /* The headline card is the shared .dashboard-hero: the state in the host's words with its one status mark, the money of
    the last 24 hours and the own-task count as its meta, Start/Stop beside them; the rest is that card's Details. */
@@ -232,7 +221,7 @@ textarea.ui-control.consciousness-owner-words {
 .circles-directory > .circle-fold:first-child { padding-top: 0; }
 .circles-directory > .circle-fold:last-child { padding-bottom: 0; }
 /* The head: the name, under it its words in one line in the reading ink, the count at the end of the name's line (the
-   caret too); open, the line gives way to the words whole below. A count the name's line cannot hold beside the
+   caret too); open, the line gives way to the words below. A count the name's line cannot hold beside the
    name (a long model name, a long circle name) goes under it, still at the line's end, and wraps there: nothing in
    the head is ever wider than the head. */
 .circle-fold.ui-disclosure > summary.circle-head { align-items: flex-start; flex-wrap: wrap; }
@@ -245,8 +234,21 @@ textarea.ui-control.consciousness-owner-words {
 /* The body starts where the head's name starts: past the caret (6px and its 1.5px border), its margins and the gap. */
 .circle-body { display: flex; flex-direction: column; gap: var(--space-3); padding-inline-start: calc(7.5px + 2px + var(--space-1) + var(--space-2)); }
 .circle-words { display: flex; flex-direction: column; gap: var(--space-2); }
-/* A circle's words read whole, their lines kept, in their author's voice (a note's material, .place-note). */
+/* A circle's words, their lines kept, in their author's voice (a note's material, .place-note). An open circle folds
+   them to three lines while they run longer: the last fades on the shared edge, one line deep (circles.js marks the
+   clipped words, never the note), and More beside them shows them whole in place; Edit holds them whole. A line is
+   the words' own line box (1lh), as circles.js measures it, so a reader's own spacing or minimum font size folds
+   three whole lines; an engine without the unit keeps the body type's line. */
 .circle-words-text > p { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+.circle-words-text > [data-circle-words] {
+    --circle-words-line: calc(var(--type-body) * var(--line-body));
+    --circle-words-lines: 3;
+}
+@supports (height: 1lh) {
+    .circle-words-text > [data-circle-words] { --circle-words-line: 1lh; }
+}
+.circle-words-text > [data-circle-words]:not([data-unfolded]) { max-height: calc(var(--circle-words-line) * var(--circle-words-lines)); overflow: hidden; }
+.circle-words-text > [data-fold-clipped] { --scroll-fade-edge: var(--circle-words-line); }
 .circle-editor-end { margin-inline-start: auto; }
 .place-rows { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 /* The one place row: the §6 identity anatomy as one door. Its name, the service as a quiet label and the facts share
@@ -335,7 +337,6 @@ a.btn.place-connect-link { display: inline-flex; align-items: center; text-decor
 .place-field-row .ui-control { flex: 1 1 auto; min-width: 0; }
 .place-field-row .ui-model-chooser { flex: 1 1 auto; min-width: 0; }
 .place-field-row .btn { flex: 0 0 auto; }
-.place-disconnect-confirm { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4); border-radius: var(--radius-inner); background: var(--surface-tray); }
 /* The sheet's context: its circle as a choice the width of its name, the circle's words in two lines (whole in the
    circle) and the place's own notes in brief, three lines, each in its author's voice (All notes shows them whole). */
 .place-circle-row > select.ui-control { flex: 0 1 auto; width: auto; }

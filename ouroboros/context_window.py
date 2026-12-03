@@ -78,17 +78,23 @@ class WindowRecord:
         return self.floor if self.total and self.total.source not in _REPLY_INSIDE else None
 
     def input_room(self, reply: int = 0, *, under_way: bool = False) -> Optional[int]:
-        """Compare the input limit whole, and charge any extra wire reserve only to a total.
+        """Input available for this request under its binding limit."""
+        return self.input_bound(reply, under_way=under_way)[0]
+
+    def input_bound(self, reply: int = 0, *, under_way: bool = False) -> tuple[Optional[int], Optional[WindowLimit], int]:
+        """Return the input available, the limit that decided it, and the reply charged to that limit.
 
         A total with unknown reply semantics keeps its existing under-way floor: a larger
         actual reply costs only what the admitting frame didn't already reserve.
         """
-        limits = [self.input.tokens] if self.input else []
         if self.total:
             floor = (min(self.reserve, self.admitted_floor) if under_way and self.admitted_floor is not None
                      else self.reserve)
-            limits.append(max(0, self.total.tokens - floor) - max(0, reply - self.reserve))
-        return min(limits) if limits else None
+            extra = max(0, reply - self.reserve)
+            room = max(0, self.total.tokens - floor) - extra
+            if self.input is None or room < self.input.tokens:
+                return room, self.total, floor + extra
+        return (self.input.tokens, self.input, 0) if self.input else (None, None, 0)
 
     @property
     def boundary(self) -> Optional[int]:
@@ -883,7 +889,8 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     A refusal recognised only by HTTP 413 or by a cited number equal to a declared limit (``UNTAUGHT_BASES``)
     writes nothing, the measured size included: neither states a unit, and the host's estimate is no provider
     limit. A refusal typed only by the Z.ai 1261 pair while stating no token window (#3858, ``SizeRefusal.retry_only``)
-    records nothing at any size either. Below an accepted input, a token limit teaches only a single-server route
+    records nothing at any size either, nor does a number the refusal leaves between an input limit and a total
+    (#3334). Below an accepted input, a token limit teaches only a single-server route
     (local or custom OpenAI-compatible): that server may have restarted smaller. A gateway scope does not name the
     serving endpoint; its smaller statement sizes only this round (``loop_model_call._refusal_window``).
     False means the refusal did not qualify for a window observation or rebind."""
@@ -903,9 +910,12 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
         return False
     scope = observation_scope(plan)
     # A native Ollama refusal teaches only the load statement it was dispatched under, on its own scope.
-    if refusal.ollama_scope and (refusal.ollama_scope != scope or refusal.ollama_read_sequence is None):
+    if (refusal.nominal_window is not None or refusal.ollama_scope) and (
+            not scope or refusal.ollama_scope != scope or refusal.ollama_read_sequence is None):
         return False
     limit = refusal.token_window
+    if limit and refusal.store_kind == "unknown":
+        return False
     if not limit and refusal.retry_only:
         return False
     if not limit:

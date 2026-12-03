@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import task_pacing, routing_wait
 from ouroboros import loop_output_exhaustion as output_recovery
+from ouroboros.capability_breakage import carried_once_dispatched, hold_round_change
 from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _restore_context_fit_usage, _snapshot_context_fit_usage,
                                       cited_limit_refusal, main_input_anchor, measured_units, record_input_anchor,
                                       refused_request_density, reservation_refusal, reserve_retry_smaller, sent_reply_tokens)
@@ -32,8 +33,8 @@ from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, REBOUND_PHYSICAL_CONTEXT_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY
-from ouroboros.loop_round_limits import (_coarsen_memory_view, _record_presend_fit_refusal, _run_emergency_address_pass,
-                                         _shorten_book_map, book_yield_due, pre_admission_size_refusal, start_unread)
+from ouroboros.loop_round_limits import (_coarsen_memory_view, _measure_trial_candidate, _record_presend_fit_refusal,
+                                         _run_emergency_address_pass, _shorten_book_map, book_yield_due, pre_admission_size_refusal, start_unread)
 from ouroboros.observability import new_execution_id
 from ouroboros.primary_route_observation import (
     _record_authoring_handover as _record_authoring_handover, failed_attempt_facts,
@@ -669,7 +670,7 @@ class _RoundModelCallContext:
     fallback_entry_failure: Optional[dict] = None
     fallback_held_override: Any = None  # pre-card role override; a newer entry identity means this trial switched
     refused_density: Optional[float] = None  # the size refusal in recovery: its own density, until the recovery sends
-    refusal_policy: Optional[Dict[str, bool]] = None  # a refusal pass's bodies view: did a provider start the round (06.11)
+    refusal_policy: Optional[Dict[str, int]] = None  # current pass's memory bound and source-view permissions
 
 
 def _route_follows(candidates: List[Tuple[str, str, bool, bool]]) -> bool:
@@ -826,7 +827,8 @@ def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Op
         return refused is None
 
     try:
-        yield admit
+        with carried_once_dispatched(ctx, admitted):  # Main's held change row: told only once a request of this call is dispatched
+            yield admit
     except PhysicalAttemptPreconditionFailed:
         unsent = True  # refused before dispatch: no admitted candidate carried a still-fresh facts row
         if refused is None or ctx is None:
@@ -846,17 +848,16 @@ def _dispatch_round_model(
     candidate_predicate: Optional[Callable[[Any], Any]] = None,
     max_tokens: Optional[int] = None,  # the strict-shrink retry's ceiling: the failed attempt's sent allowance
     carry_letter: bool = True,
+    tell_changes: bool = True,  # False: a size retry carries the change its passes priced (``_recover_context_overflow``)
 ) -> Tuple[Any, float]:
     from ouroboros.model_wait import current_model_wait
     from ouroboros.loop_messages import _pending_owner_input_kinds, append_context_facts
     from ouroboros.loop_transport import emit_model_substitution, emit_route_notice
     from ouroboros.send_clock import main_clock_policy
     from ouroboros.subagent_bootstrap import is_configured_api_child
-    from ouroboros.capability_breakage import append_change_row
 
     _loop()._retire_main_reasoning(ctx)
-    source = getattr(ctx, "fallback_source", None)
-    changed = append_change_row(ctx, carry_to=source[1] if source is not None else None)
+    changed = tell_changes and hold_round_change(ctx)
     if append_context_facts(ctx) or changed:
         disposition = _loop()._measure_round_main_fit(
             ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))
@@ -933,12 +934,12 @@ def _dispatch_round_model(
     if letter_skipped:
         return _dispatch_round_model(ctx, adopt_ordinary_first_contact(ctx, disposition) if hint.rebound else disposition,
                                      attempt_cap=attempt_cap, candidate_predicate=candidate_predicate,
-                                     max_tokens=max_tokens, carry_letter=False)
+                                     max_tokens=max_tokens, carry_letter=False, tell_changes=tell_changes)
     ctx.accumulated_usage.pop(REBOUND_PHYSICAL_CONTEXT_KEY, None)  # consumed by the call's later attempts, if any
     emit_route_notice(ctx.accumulated_usage, getattr(ctx, "emit_progress", None))
     if hint.rebound:  # a start hint read for another scope went unsent: its ordinary view goes instead, once
         return _dispatch_round_model(ctx, adopt_ordinary_first_contact(ctx, disposition), attempt_cap=attempt_cap,
-                                     candidate_predicate=candidate_predicate, max_tokens=max_tokens, carry_letter=False)
+                                     candidate_predicate=candidate_predicate, max_tokens=max_tokens, carry_letter=False, tell_changes=tell_changes)
     capture = _loop().last_physical_attempt_capture()  # the answer's own receipt, as ``send_clock`` reads it
     if result[0] is not None:  # an accepted request is this conversation's next size anchor: the bytes it answered
         for key in (CONTEXT_REFUSAL_ROUND_KEY, SIZE_REFUSAL_KEY):  # an answer ends the round's refusal (review r2)
@@ -1367,8 +1368,8 @@ REBOUND_VIEW_STEP = "rebound_view"  # or the view the refusal's route rebind nar
 RESERVE_REPLY_STEP = "reserve_reply"  # or, its reply raised past the reserve (#4392), the same view at the reserve
 
 
-def _refusal_window(ctx: _RoundModelCallContext, fit: Any,
-                    refused: Any = None) -> Tuple[Optional[int], int, int, int, int]:
+def _refusal_window(ctx: _RoundModelCallContext, fit: Any, refused: Any = None, *,
+                    own: bool = False) -> Tuple[Optional[int], int, int, int, int]:
     """``(stated limit or None, the refused input, the return-after-fold slack, the reply it reserved, sent)``.
 
     A provider's stated limit (OpenAI, OpenRouter, Anthropic and Gemini wordings) with its own count of the
@@ -1377,23 +1378,29 @@ def _refusal_window(ctx: _RoundModelCallContext, fit: Any,
     refused attempt's own bytes (``sent``: its capture's count, 0 without one), else the round's estimate,
     stands. The return-after-fold eighth (L33 2=A) uses the stated window, else the admitted frame, then the
     reading or acceptance. ``_refusal_target`` uses the physical boundary once a numberless excess is measured.
+    ``own`` reads only the refusal's number. A native load or a reply reservation may still size the passes.
     """
+    from ouroboros.context_window import load_order, observation_scope
     from ouroboros.size_refusal import refusal_measure
 
     measurement = fit.measurement
-    stated, reply, provider_size = refusal_measure(ctx.accumulated_usage, sent_reply_tokens(refused) or measurement.reply_allowance_tokens)
+    plan = ctx.context_fit_plan
+    load = ((observation_scope(plan), load_order(plan))
+            if not own and getattr(getattr(plan, "window_record", None), "load", None) is not None else None)
+    allowance = sent_reply_tokens(refused) or measurement.reply_allowance_tokens
+    stated, reply, provider_size = refusal_measure(ctx.accumulated_usage, allowance, response_only=own, load_statement=load)
     sent = int(getattr(refused, "prompt_tokens_bounded_estimate", 0) or 0)  # the refused attempt's own bytes, in this
     sent = math.ceil(sent * measurement.measurement_density) if sent else 0  # measurement's units, never a rebound view
-    # The provider's own count of the refused request beats the estimate when it states both; a stated limit
-    # beside a COLD estimate measures nothing (chars/4 under-counts code and Cyrillic): unknown, as before.
-    if stated and not provider_size and measurement.anchor_input_tokens is None:
+    # A limit alone answers whether the provider named one. Sizing the excess also needs its input count
+    # or an anchored estimate of the refused request.
+    if not own and not provider_size and measurement.anchor_input_tokens is None:
         stated = None
     size = provider_size or sent or measurement.estimated_input_tokens
     exact_window, exact_input = (int(getattr(refused, key, 0) or 0) for key in ("context_window_tokens", "input_tokens"))
     if exact_window and exact_input:  # the instance's own counts, beside the reply its exact request reserved (above)
         stated, size = exact_window, exact_input
-    if not stated and measurement.probes_reply_reservation:  # numberless, inside the reply reservation: the stated
-        stated = int(measurement.window["tokens"])  # total's own refusal is measured against that total
+    if not stated and measurement.probes_reply_reservation and not own:  # numberless, inside the reply reservation:
+        stated = int(measurement.window["tokens"])  # the stated total's own refusal is measured against that total
     window = stated or measurement.capacity_total_tokens or max(
         measurement.window_reading_tokens or 0, measurement.accepted_input_tokens or 0) or None
     return stated, size, reclaim_low_water_margin(None, window) if window else 0, reply, sent
@@ -1450,14 +1457,20 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         return None, cost, ctx.active_context_mode
     target, slack = _refusal_target(ctx, fit, failed_capture, rebound=prepared == REBOUND_VIEW_STEP)
     fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=False) or fit) if ctx.refused_density else fit
-    real = getattr(failed_capture, "predicted_free_tokens", None) is None  # the round's start: a provider's, not an estimate
+    # A change known now is priced once in the refused line (#4207).
+    if hold_round_change(ctx) and (told := _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)):
+        target, fit = None if target is None else target + told.measurement.estimated_input_tokens - fit.measurement.estimated_input_tokens, told
+    provider_started = getattr(failed_capture, "predicted_free_tokens", None) is None
     for steps in ((prepared,),) * bool(prepared) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
         if steps != (prepared,):
             key = (fit.measurement.round_id, "+".join(steps))  # once per round, never re-armed for a route
             if key in done or steps in BOOK_YIELD_PASSES and not book_yield_due(ctx):  # a yield: due on this view
                 continue
             done.add(key)
-            if not _apply_refusal_pass(ctx, steps, fit, target, slack, real, earlier_change=fit.measurement.round_id in changed):
+            numberless = (steps == REFUSAL_PASSES[0] and not getattr(failed_capture, "refused_before_dispatch", False)
+                          and _refusal_window(ctx, fit, failed_capture, own=True)[0] is None)
+            if not _apply_refusal_pass(ctx, steps, fit, target, slack, provider_started, earlier_change=fit.measurement.round_id in changed,
+                                       numberless=numberless):
                 continue
             changed.add(fit.measurement.round_id)  # a fallback's re-entry of this round reads it too
         density, ctx.refused_density = ctx.refused_density, None  # the retry is measured and sent ordinarily
@@ -1466,7 +1479,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         try:
             retry_msg, retry_cost = _loop()._dispatch_round_model(
                 ctx, fit, attempt_cap=1,
-                candidate_predicate=_strict_context_shrink_predicate(failed_capture),
+                candidate_predicate=_strict_context_shrink_predicate(failed_capture), tell_changes=False,  # a later change waits for an ordinary send
                 max_tokens=min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS),
             )
         except PhysicalAttemptPreconditionFailed:  # the changed, unsent view is not the refused request
@@ -1495,7 +1508,8 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
 
 
 def _apply_refusal_pass(ctx: _RoundModelCallContext, steps: Tuple[str, ...], fit: Any, target: Optional[int],
-                        slack: Optional[int] = None, refused: bool = False, *, earlier_change: bool = False) -> bool:
+                        slack: Optional[int] = None, refused: bool = False, *, earlier_change: bool = False,
+                        numberless: bool = False) -> bool:
     """Apply a pass's steps in order until together they shed ``target``; True when the candidate changed.
 
     Each step is sized by what the earlier ones left: host copies that freed the room leave every body in place,
@@ -1505,24 +1519,30 @@ def _apply_refusal_pass(ctx: _RoundModelCallContext, steps: Tuple[str, ...], fit
     (``refused``): for the measured target left, or against an unknown one when nothing in the round changed
     (``earlier_change``, owner 2A). No step pays for a directly required handbook (owner 1.11): an excess it alone
     explains, or an unknown one beside it, stops the pass; an unread start yields one map for it (owner 23.11, 1).
-    A ``BOOK_YIELD_PASSES`` step changes nothing else.
+    A ``BOOK_YIELD_PASSES`` step changes nothing else. ``numberless``: the first pass holds memory at my tellings.
     """
     changed, remaining, charged = False, target, 0
-    ctx.refusal_policy = {"provider_refused": bool(refused)}  # a shown chosen read yields only to a provider
+    ctx.refusal_policy = {"provider_refused": bool(refused),  # a shown chosen read yields only to a provider
+                          "tellings_only": numberless}
+    ceiling = fit.measurement.estimated_input_tokens - target if target is not None else None
     for step in (*steps, "memory_rest") if "unseen_bodies" in steps else steps:  # memory before a chosen read (2A)
         if remaining is not None and remaining <= 0:
             break
-        if getattr(ctx.context_fit_plan, "window_record", None) is not None:
+        if getattr(ctx.context_fit_plan, "window_record", None) is not None or ctx.refusal_policy.get("facts_priced"):
             fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         if not (step == "books" and ctx.active_context_mode == "max") and (book := getattr(fit.measurement, "required_book_tokens", 0) - charged):
             if remaining is None or remaining - (slack or 0) <= book:
                 return changed or _shorten_book_map(ctx)
             remaining, charged = remaining - book, charged + book
+        if ceiling is not None:
+            ctx.refusal_policy["input_ceiling"] = ceiling + charged
         shed = _apply_refusal_step(ctx, step, fit, remaining, slack)
         if shed is not None:
             changed = True
             remaining = None if remaining is None else remaining - shed
     if refused and "unseen_bodies" in steps and (not (changed or earlier_change) if remaining is None else remaining > 0):
+        if ctx.refusal_policy.get("facts_priced"):
+            fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         changed |= _run_emergency_address_pass(ctx, fit, rung="chosen_bodies", goal_tokens=remaining).status == "applied"
     return changed
 
@@ -1537,7 +1557,9 @@ def _apply_refusal_step(ctx: _RoundModelCallContext, step: str, fit: Any, target
     only memory detail and ordinary host forms pay, a whole-or-outline section (``memory_floor``) only a measured
     excess: granularity changes, coverage stays (BIBLE P1). Unknown, it asks a known window's deficit, else that
     window's slack, else memory detail alone. A measured floor takes the Body Map's parts if tellings miss (from Max:
-    the Low frame); the second pass's books rung remains for an unmeasured first pass, and memory's rest can then ask everything.
+    the Low frame); the second pass's books rung remains for an unmeasured first pass, and memory's rest can then ask
+    everything. A numberless refusal's floor (``refusal_policy``) holds memory at my tellings, the Map whole.
+    A measured rest also bounds the retry, its facts row included, at the refused request's own line (#4207).
     """
     slack = _refusal_window(ctx, fit)[2] if slack is None else slack
     if step in ("host_copies", "bodies", "unseen_bodies"):
@@ -1548,12 +1570,16 @@ def _apply_refusal_step(ctx: _RoundModelCallContext, step: str, fit: Any, target
         return max(0, int(receipt.reclaimed_tokens or 0)) if receipt.status == "applied" else None
     if step not in ("floor", "memory_rest", "books"):
         return None
-    current = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) if step == "books" else fit
-    before = (current or fit).measurement.estimated_input_tokens
-
     def shed_since_before() -> int:
+        policy = getattr(ctx, "refusal_policy", None) or {}
+        if target is not None and (ceiling := policy.get("input_ceiling")) is not None:
+            after = _measure_trial_candidate(ctx, ctx.messages, refresh_facts=True)
+            if after is None:
+                return 0
+            policy["facts_priced"] = True
+            return target - (after.measurement.estimated_input_tokens - ceiling)
         after = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True)
-        return max(0, before - after.measurement.estimated_input_tokens) if after is not None else 0
+        return max(0, fit.measurement.estimated_input_tokens - after.measurement.estimated_input_tokens) if after else 0
 
     if step == "books":  # contributes only where the Map really stepped to its parts, in whatever frame
         held = (ctx.context_fit_plan, ctx.active_context_mode)
@@ -1566,4 +1592,8 @@ def _apply_refusal_step(ctx: _RoundModelCallContext, step: str, fit: Any, target
     excess, asked = ((max(0, target - slack), min(slack, target)) if target else (deficit, slack) if deficit
                      else (WHOLE_CATEGORY, 0) if step == "memory_rest" else (0, slack or WHOLE_CATEGORY))
     order = {"telling_floor": True} if step == "floor" and target is not None else {}
+    if step == "floor" and (getattr(ctx, "refusal_policy", None) or {}).get("tellings_only"):
+        order = {"tellings_only": True}
+    if target:  # the refusal measured this rest on its request, whose line then bounds the retry beside any window
+        order["measured"] = True
     return shed_since_before() if _coarsen_memory_view(ctx, fit, saving=excess, slack=asked, **order) else None

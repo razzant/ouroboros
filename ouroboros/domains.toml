@@ -88,7 +88,7 @@ D12 = ["docs/architecture/07-configuration.md"]
 D13 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/10-key-invariants.md"]
 D14 = ["docs/architecture/13-external-skills-layer.md", "docs/CREATING_SKILLS.md", "docs/WIDGET_HOST_PROTOCOL.md"]
 D15 = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-1-loop-tools-and-safety.md", "docs/PERSISTENCE.md"]
-D16 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/USAGE_STORE.md", "docs/MODEL_SEND_OBSERVABILITY.md"]
+D16 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/USAGE_STORE.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/PERSISTENCE.md"]
 D17 = ["docs/architecture/06-5-planning-memory-and-skills.md", "docs/architecture/06-1-loop-tools-and-safety.md", "docs/PERSISTENCE.md"]
 D18 = ["docs/architecture/01-high-level-architecture.md", "docs/architecture/02-startup-onboarding-flow.md", "docs/DEPLOYMENT.md"]
 D19 = ["docs/architecture/11-frozen-contracts-v1.md", "docs/CLIENT_CONTRACT.md"]
@@ -304,6 +304,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/chat_chain.py" = "D15"
 "ouroboros/chronicle_store.py" = "D15"
 "ouroboros/chronicle_quotes.py" = "D15"
+"ouroboros/chronicle_task_coverage.py" = "D15"
 "ouroboros/memory_reader.py" = "D15"  # the extensions' supported memory read (PluginAPI read_memory)
 "ouroboros/chronicle_import.py" = "D15"
 "ouroboros/late_review_marks.py" = "D15"  # late reviewer feedback kept in view as a host mark in its owning room
@@ -659,6 +660,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/process_logging.py" = "D16"
 "ouroboros/source_retention.py" = "D16"
 "ouroboros/evidence_packs.py" = "D16"
+"ouroboros/evidence_xz.py" = "D16"
 "ouroboros/evidence_packer.py" = "D16"
 "ouroboros/unpack_evidence.py" = "D16"  # the standalone restore script written beside the packs
 "ouroboros/onboarding_wizard.py" = "D12"
@@ -1592,6 +1594,7 @@ lazy_only = [
   "D12->D16",
   "D12->D17",
   "D12->D19",
+  "D13->D03",
   "D13->D05",
   "D13->D06",
   "D13->D07",

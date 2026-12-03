@@ -147,6 +147,12 @@ test('what this page finds itself, and surfaces that cannot hold a call, get wor
     const refusal = failed('call_model_missing', { words: 'No live model is set for this engine in Settings (Models, Live calls).' });
     assert.deepEqual([refusal.title, refusal.actions.map(a => [a.kind, a.path])],
         ['No live model is set for this engine in Settings (Models, Live calls).', [['settings', 'skill/live_conversation']]]);
+    // A key that belongs to another server: a retry repeats the refusal, Calls names the remedies.
+    const source = failed('credential_source', { words: 'The OpenAI key is assigned to a compatible server.' });
+    assert.deepEqual([source.title, source.actions.map(a => [a.kind, a.label, a.path])],
+        ['The OpenAI key is assigned to a compatible server.', [['settings', 'Open Calls', 'skill/live_conversation']]]);
+    assert.deepEqual(failed('credential_source', { detail: 'The OpenAI key is assigned to a compatible server.' })
+        .actions.map(a => a.label), ['Open Calls']);
     const noKey = failed('missing_credential_google', { words: 'Calls need a selected engine’s API key — add it in Settings' });
     assert.deepEqual([noKey.title, noKey.actions.map(a => [a.kind, a.path])],
         ['Calls need a selected engine’s API key — add it in Settings', [['settings', 'accounts']]]);
@@ -734,6 +740,39 @@ test('a refusal that arrived while this page held the call folds into its one li
     assert.equal(card().querySelector('.call-card-title').textContent, sentence);
     const copied = card().querySelector('.call-card-details').querySelector('.ui-disclosure');
     assert.ok(copied && copied !== details && copied.textContent === details.textContent);
+});
+
+test('a call that spoke and then ended keeps its notice\'s Details under that notice, through every rescan', () => {
+    const { feed, cards, card, lines, row } = feedFixture({ live: () => '' });
+    row('system', 'The owner has just opened this call and can hear you now. Engine: Grok · xAI, grok-voice-3.0; no screen vision.',
+        { clientMessageId: 'call:c8:open', systemType: 'call_open', rowAddress: 'row:1@t#8' }, 1000);
+    row('user', 'A synthetic owner word.', { clientMessageId: 'call:c8:item1', taskId: 't8' }, 2000);
+    const sentence = 'The call on Grok · xAI ended: this room needs 93,857 tokens of input.';
+    const notice = row('system', sentence, { taskId: 't8' }, 3000);
+    const details = new FakeNode('details', feed.ownerDocument);
+    details.className = 'ui-disclosure';
+    details.textContent = 'Stage: the open call\'s next connection was prepared.';
+    notice.append(details);
+    cards.scan();
+    assert.equal(card().dataset.callCard, 'ended');
+    assert.deepEqual(card().querySelector('.call-card-details').children, []);  // the head carries no notice's Details
+    assert.deepEqual(lines().map(([kind]) => kind), ['call-line owner', 'call-line notice']);
+    const line = card().querySelector('.call-card-lines').children.at(-1);
+    const copied = line.querySelector('.ui-disclosure');
+    assert.ok(copied && copied !== details && copied.textContent === details.textContent);
+    copied.setAttribute('open', '');  // the reader opened them
+    cards.scan();  // any row arriving: the lines are folded again
+    const again = card().querySelector('.call-card-lines').children.at(-1);
+    assert.notEqual(again, line);
+    assert.equal(again.querySelector('.ui-disclosure'), copied);
+    assert.equal(copied.attributes.open, '');
+    assert.deepEqual(lines().map(([kind]) => kind), ['call-line owner', 'call-line notice']);
+});
+
+test('a call whose socket the door closed after it ended is a calm fact pointing to the room', () => {
+    const shown = callPresentation(ended('call_closed'));
+    assert.deepEqual([shown.mode, shown.title, shown.tone, shown.light, shown.actions],
+        ['sheet', 'The call ended; the room has the details', '', 'still', []]);
 });
 
 test('obsolete time caps have no ending words or action; a deliberate goodbye names Ouroboros', () => {

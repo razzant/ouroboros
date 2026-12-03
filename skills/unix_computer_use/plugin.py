@@ -34,7 +34,7 @@ from types import MappingProxyType
 from typing import Any
 
 from . import mac_input
-from .capture import CaptureMixin
+from .capture import CaptureMixin, display_capture_receipt
 from .place import PlaceMixin
 from .remote import (  # noqa: F401 - re-exported names the tests and the key/hold_key remote branches use
     _MAX_REMOTE_SHOT_BYTES,
@@ -906,7 +906,7 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                     + scale_note
                     + (" Multi-display scale is approximate; prefer ax_tree marks." if approx else "")
                 )
-        return _json(mac_input.proved(result, "screen_recording") if display.get("screen_recording") == "granted" else result)
+        return _json(display_capture_receipt(result, display.get("screen_recording")) if plat == "macos" else result)
 
     # ------------------------------------------------------------------
     # pointer actions
@@ -1152,8 +1152,13 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
         return self._exec_input(cmd, timeout=18, app=app, raise_policy=raise_policy, connection=connection)
 
     @staticmethod
-    def _parse_combo(combo):
+    def _parse_combo(combo, *, macos=False):
+        if macos and combo == "+":
+            return [], "+"
         parts = [p.strip() for p in combo.split("+")]
+        if macos and combo.endswith("++"):
+            # The first trailing '+' is a separator; the second is the base key.
+            parts[-2:] = ["+"]
         if not all(parts):
             raise ValueError("keys requires non-empty tokens")
         mods = [p.lower() for p in parts[:-1]]
@@ -1192,7 +1197,7 @@ class _ComputerUse(CaptureMixin, PlaceMixin, RemoteBackends):
                 raise ValueError("no supported key backend found")
         prepared, remote_tokens = [], []
         for combo in steps:
-            mods, base = self._parse_combo(combo)
+            mods, base = self._parse_combo(combo, macos=backend in ("macos", "ssh_macos"))
             low = base.lower()
             # A capital under a held modifier would add an unnamed Shift (cmd+S = cmd+s); OSWorld keeps its pyautogui letter.
             base = low if mods and len(low) == 1 and backend != "osworld_http" else base
@@ -1575,8 +1580,9 @@ def register(api: Any) -> None:
     api.register_tool("mouse_up", impl.mouse_up, description="Release a held mouse button at the pointer without coordinates or observation_id. With screenshot-space coordinates, observation_id is required unless raw=true. Never changes which app is in front.", schema={"type": "object", "properties": {**_xy, "button": {"type": "string", "default": "left"}}}, timeout_sec=60)
     api.register_tool("cursor_position", lambda: impl.cursor_position(), description="Report the current pointer position in native input coordinates.", schema={"type": "object", "properties": {}}, timeout_sec=10)
     api.register_tool("type_text", impl.type_text, description="Type text into the focused field of the frontmost app, or of app=. raise_policy=never requires app already in front and never activates it. On a local or SSH Mac text goes as Unicode key events in any layout (method, chars_sent, override_only say how); via=paste writes the clipboard and pastes there instead (long text, or an app that ignores typed text; the clipboard is replaced); an OSWorld guest pastes such text through its clipboard by itself.", schema={"type": "object", "properties": {"text": {"type": "string"}, "interval_ms": {"type": "integer", "default": 0}, **_input_app, "via": {"type": "string", "default": ""}}, "required": ["text"]}, timeout_sec=180)
-    api.register_tool("key", impl.key, description="Press keys in the front app or app= (verified; else nothing sent). Result: who was in front, not that the app reacted. Combos with '+', sequences with spaces (cmd+s, ctrl+l, page-down, 'down down return'); on a Mac, Command plus one character presses the key giving it under Command (cmd+g, not a layout's own cmd+п), other combos the key giving the character alone or with Shift/Option, media names (play-pause, volume-up, mute, brightness-up, keys-light-up, ...) the system key; all steps are validated before activation/input, their characters after the switch in the target's layout and before the first key and a targeted sequence stops when its app leaves the front. raise_policy=never requires app already in front and never activates it. Scriptable apps are better driven by their own commands through run_command.", schema={"type": "object", "properties": {"keys": {"type": "string"}, **_input_app}, "required": ["keys"]}, timeout_sec=90)
-    api.register_tool("hold_key", impl.hold_key, description="Hold a key or modifier combo for a duration (50-10000 ms). " + _targeted, schema={"type": "object", "properties": {"keys": {"type": "string"}, "duration_ms": {"type": "integer", "default": 500}, **_input_app}, "required": ["keys"]}, timeout_sec=90)
+    _mac_plus = " On a local or SSH Mac, '+' and 'ctrl++' name the plus sign; 'num-plus' and 'num-multiply' name keypad keys."
+    api.register_tool("key", impl.key, description="Press keys in the front app or app= (verified; else nothing sent). Result: who was in front, not that the app reacted. Combos with '+', sequences with spaces (cmd+s, ctrl+l, page-down, 'down down return'); on a Mac, Command plus one character presses the key giving it under Command (cmd+g, not a layout's own cmd+п), other combos the key giving the character alone or with Shift/Option, media names (play-pause, volume-up, mute, brightness-up, keys-light-up, ...) the system key; all steps are validated before activation/input, their characters after the switch in the target's layout and before the first key and a targeted sequence stops when its app leaves the front. raise_policy=never requires app already in front and never activates it. Scriptable apps are better driven by their own commands through run_command." + _mac_plus, schema={"type": "object", "properties": {"keys": {"type": "string"}, **_input_app}, "required": ["keys"]}, timeout_sec=90)
+    api.register_tool("hold_key", impl.hold_key, description="Hold a key or modifier combo for a duration (50-10000 ms). " + _targeted + _mac_plus, schema={"type": "object", "properties": {"keys": {"type": "string"}, "duration_ms": {"type": "integer", "default": 500}, **_input_app}, "required": ["keys"]}, timeout_sec=90)
     api.register_tool("scroll", impl.scroll, description="Scroll 1-20 wheel steps; app= acts in that app (verified first, else nothing is sent). up/down/left/right (Wayland: up/down); on macOS the window under the pointer receives the wheel, app= only checks who is in front (move the pointer over the window first). The result names who was in front at dispatch.", schema={"type": "object", "properties": {"clicks": {"type": "integer", "default": 3}, "direction": {"type": "string", "default": "down"}, **_input_app}}, timeout_sec=90)
     api.register_tool("wait", impl.wait, description="Sleep up to 10s so the UI can settle before the next observation.", schema={"type": "object", "properties": {"ms": {"type": "integer", "default": 500}}}, timeout_sec=12)
     api.register_tool("activate_app", impl.activate_app, description="Bring a running application to the front (name, bundle id / WM_CLASS, or pid:<n> from window_list; resolved from the running list, never launched) and report who is in front afterwards. Inputs with app= do this themselves; use this to switch before several inputs or to check that a switch works.", schema={"type": "object", "properties": {"app": {"type": "string"}, "wait_ms": {"type": "integer", "default": 2000}}, "required": ["app"]}, timeout_sec=90)

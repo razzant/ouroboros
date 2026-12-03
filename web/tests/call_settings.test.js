@@ -82,6 +82,15 @@ test('an unavailable engine offers status guidance without making manual grants 
     assert.match(available, /ordinary memory and tools/);
 });
 
+test('a source refusal appears only for the selected engine, even when calls are off', () => {
+    const blocked = {...catalog, id:'fixture:direct', credential_issue:{code:'credential_source', detail:'Choose an engine or fix <source> in Accounts and keys.'}};
+    const config = {provider:blocked.id, catalogs:[blocked,catalog], enabled:false};
+    assert.match(callSettingsHtml(config), /data-call-credential-note[^>]*>Choose an engine or fix &lt;source&gt; in Accounts and keys\./);
+    assert.match(callSettingsHtml({...config,provider:catalog.id}), /data-call-credential-note[^>]* hidden><\/p>/);
+    assert.match(callSettingsHtml({...config,catalogs:[{...blocked,credential_issue:null},catalog]}), /data-call-credential-note[^>]* hidden><\/p>/);
+    assert.match(callSettingsHtml(config), /value="fixture:direct" selected/);
+});
+
 test('a call setting saves itself through the host Save, once per burst and after a Save in flight', () => {
     const timers = new Map(); let next = 0;
     const env = { setTimeout: (fn) => { timers.set(++next, fn); return next; }, clearTimeout: id => timers.delete(id) };

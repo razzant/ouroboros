@@ -29,16 +29,23 @@ from __future__ import annotations
 import logging
 import pathlib
 import shutil
+import stat
 import threading
 import uuid
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.skill_install_record import (
     clear_install_record,
     discard_update_snapshot,
+    drop_starter_publication,
     install_basis_fields,
+    install_record_path,
+    journal_starter_publication,
     read_install_record,
     keep_previous_payload,
+    own_publication,
+    published_starter_claim,
     settle_pending_update,
     restore_update_snapshot,
     retain_update_snapshot,
@@ -51,6 +58,7 @@ from ouroboros.skill_source_catalog import (
     find_item,
     installed_index,
     installed_release_digest,
+    read_manifest,
     record_matches_row,
     row_for_record,
     tree_release_digest,
@@ -60,6 +68,7 @@ from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
 
 BUCKETS = {"builtin": "native", "hub": "ouroboroshub", "git": "ouroboroshub"}
+REGISTRY_BUCKET = "clawhub"  # where a registry install lands (``marketplace.install``)
 
 
 class SkillInstallError(RuntimeError):
@@ -102,7 +111,8 @@ def _select_check(plan: Dict[str, Any], **options: Any) -> None:
 def plan_install(drive_root: pathlib.Path, item_id: str, *, replace: bool = False,
                  rows: Optional[List[Dict[str, Any]]] = None,
                  repo_dir: Optional[pathlib.Path] = None,
-                 expected_source_key: str = "", expected_digest: str = "") -> Dict[str, Any]:
+                 expected_source_key: str = "", expected_digest: str = "",
+                 starter_reset_id: str = "", starter_adopt: bool = False) -> Dict[str, Any]:
     """Resolve an install from local data and refuse what cannot happen; nothing is written.
 
     ``expected_source_key``/``expected_digest`` are the selectors the shown card holds: when present, the
@@ -110,6 +120,8 @@ def plan_install(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
     re-plans from a fresh card. The same check runs before queueing and again in the lane on selection.
     A registry item carries no digest at plan time; its landed bytes are checked against
     ``expected_digest`` at landing."""
+    if starter_reset_id and replace:
+        raise SkillInstallError("name_taken", "A starter selection cannot replace an installed skill.")
     try:
         row, item, snapshot = find_item(drive_root, item_id, rows=rows, repo_dir=repo_dir)
     except LookupError as exc:
@@ -141,13 +153,84 @@ def plan_install(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
                                            "source_key": str(item.get("source_key") or "")})
     plan = {"row": row, "item": item, "snapshot": snapshot, "name": item.get("name", ""), "basis": row["trust"],
             "occupant": None, "already_installed": False}
-    occupant = installed_index(drive_root).get(item["name"]) if item.get("name") else None
+    registry_retry = starter_reset_id and row["kind"] == "registry"
+    index = installed_index(drive_root) if item.get("name") or registry_retry else {}
+    if registry_retry:
+        from ouroboros.marketplace.provenance import read_provenance
+        from ouroboros.skill_sources import effective_registry_url
+
+        origin = effective_registry_url(row.get("url"))
+        for name, held in index.items():
+            record = held.get("record") or {}
+            source = record.get("source") or {}
+            if (origin and held["locations"] == ["clawhub"] and source.get("id") == row["id"]
+                    and source.get("kind") == "registry" and record.get("starter_reset_id") == starter_reset_id
+                    and record.get("entry") == item.get("registry_slug")):
+                installed_origin = (read_provenance(drive_root, name) or {}).get("registry_url")
+                if installed_origin and effective_registry_url(installed_origin) == origin:
+                    plan.update(name=name, own_landing=record)
+                    return plan
+        if origin and (published := _registry_publication(drive_root, row, item, starter_reset_id, origin)):
+            plan.update(name=published[0], registry_landing=published[1])
+            return plan
+    name = item.get("name")
+    occupant = index.get(name)
+    bucket = BUCKETS.get(row["kind"])
+    reset_target = pathlib.Path(drive_root) / "skills" / bucket / name if (
+        starter_reset_id and bucket and name) else None
     if not occupant:
+        if reset_target and (reset_target.is_symlink() or reset_target.exists()):
+            raise SkillInstallError("name_taken", f"The folder for {name} is already taken; it was left unchanged.",
+                                    occupant={"name": name, "source": "", "locations": []})
         return plan
     record = occupant.get("record")
-    same = bool(record and record_matches_row(record, row) and record.get("entry") == item["name"])
+    same = bool(record and record_matches_row(record, row) and record.get("entry") == name)
     holder = ((record or {}).get("source") or {}).get("name") or ", ".join(occupant["locations"])
-    facts = {"occupant": {"name": item["name"], "source": holder, "locations": list(occupant["locations"])}}
+    facts = {"occupant": {"name": name, "source": holder, "locations": list(occupant["locations"])}}
+    if reset_target:
+        if occupant["locations"] == [bucket] and pathlib.Path(occupant["skill_dir"]).resolve() == (
+                pathlib.Path(drive_root).resolve() / "skills" / bucket / name):
+            source = (record or {}).get("source") or {}
+            own = bool(same and source.get("id") == row["id"] and source.get("kind") == row["kind"]
+                       and source.get("part") == row.get("part") and record.get("starter_reset_id") == starter_reset_id)
+            resumed = own and (record.get("release") or {}).get("digest") == item["digest"]
+            marker = ".seed-origin" if row["kind"] == "builtin" else ".ouroboroshub.json"
+            pending = _pending_starter_record(drive_root, reset_target, row, item, starter_reset_id)
+            # This Reset's own landing of an earlier release (the catalog moved on after a stop before its review
+            # was recorded): that one local payload, checked against the release it recorded, is finished and
+            # reviewed; the newer release stays for Update.
+            earlier = None if row["kind"] == "builtin" or resumed or pending else record if own else (
+                None if record is not None else _pending_starter_record(drive_root, reset_target, row, item,
+                                                                        starter_reset_id, any_release=True))
+            if earlier and _holds_recorded_release(reset_target, earlier, bucket):
+                plan.update({"own_landing" if earlier is record else "journal_landing": earlier})
+                return plan
+            if resumed and row["kind"] == "builtin":
+                seed = entry_payload_dir(drive_root, row, snapshot, name, repo_dir=repo_dir)
+                if _matches_retained_release(seed, reset_target, item["digest"], bucket=bucket):
+                    plan["own_landing"] = record
+                    return plan
+            elif resumed or (pending and (record is None or record.get("converted_from") == marker)):
+                plan.update(retained=reset_target, retained_record=record if resumed else pending, resumed=resumed,
+                            pending_landing=bool(pending))
+                return plan
+            elif (record or {}).get("converted_from") == marker:
+                # A built-in copy is the app's own release only when its bytes are (the landing compares them);
+                # a Hub or Git copy is adopted only on an explicit tick.
+                if starter_adopt or row["kind"] == "builtin":
+                    plan.update(retained=reset_target)
+                else:
+                    plan.update(not_adopted=record)
+                return plan
+            elif ((starter_adopt or row["kind"] == "builtin") and record is None
+                  and (row["kind"] != "builtin" or (reset_target / marker).is_file())):
+                try:
+                    install_record_path(drive_root, name).lstat()
+                except FileNotFoundError:
+                    plan.update(retained=reset_target)
+                    return plan
+        raise SkillInstallError("name_taken", f"The folder for {name} is already taken; it was left unchanged.",
+                                **facts)
     if same and (record.get("release") or {}).get("digest") == item["digest"]:
         plan["already_installed"] = True
         return plan
@@ -173,7 +256,9 @@ def _install_record(plan: Dict[str, Any], *, actor: str, reason: str, task_id: s
     entry = next((e for e in snapshot.get("entries") or [] if e.get("name") == item["name"]), {})
     source = entry.get("source") or {}
     release: Dict[str, Any] = {"version": item.get("version", ""), "digest": item["digest"]}
-    if source.get("kind") == "git":
+    if row["kind"] == "builtin":
+        release["path"] = f"skills/{item['name']}"
+    elif source.get("kind") == "git":
         release.update(commit=source.get("commit", ""), repo=source.get("repo", ""), path=source.get("path", ""))
     elif row["kind"] in {"hub", "git"}:
         prefix = str(snapshot.get("path") or "")
@@ -279,14 +364,106 @@ def _land_builtin(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[s
     return read_install_record(pathlib.Path(drive_root), name) or {}
 
 
+def _pending_starter_record(drive_root: pathlib.Path, target: pathlib.Path, row: Dict[str, Any],
+                            item: Dict[str, Any], reset_id: str, *,
+                            any_release: bool = False) -> Optional[Dict[str, Any]]:
+    """The install record this Reset's publication journal holds for ``target`` (published, record not yet written)
+    when it names this row and entry, at the offered release (or, ``any_release``, at the one it recorded)."""
+    claim = published_starter_claim(drive_root, target)
+    record = (claim or {}).get("record")
+    if not isinstance(record, dict):
+        return None
+    source = record.get("source") or {}
+    if (record.get("starter_reset_id") != reset_id or source.get("id") != row["id"]
+            or source.get("kind") != row["kind"] or source.get("part") != row.get("part")
+            or not record_matches_row(record, row) or record.get("entry") != item["name"]
+            or not (any_release or (record.get("release") or {}).get("digest") == item["digest"])):
+        return None
+    return record
+
+
+def _holds_recorded_release(target: pathlib.Path, record: Dict[str, Any], bucket: str) -> bool:
+    """Whether the one local payload at ``target`` is exactly the release ``record`` names."""
+    recorded = str((record.get("release") or {}).get("digest") or "")
+    try:
+        return bool(recorded) and tree_release_digest(target, bucket=bucket) == recorded
+    except Exception:  # noqa: BLE001 — an unreadable payload is no release
+        return False
+
+
+def _registry_publication(drive_root: pathlib.Path, row: Dict[str, Any], item: Dict[str, Any], reset_id: str,
+                          origin: str) -> Optional[tuple]:
+    """A registry starter folder this Reset's choice published before a stop, whose provenance and install record
+    were not written yet: (name, journal), found only by its own journal and directory."""
+    from ouroboros.skill_sources import effective_registry_url
+
+    bucket = pathlib.Path(drive_root) / "skills" / REGISTRY_BUCKET
+    try:
+        folders = sorted(path for path in bucket.iterdir() if not path.name.startswith("."))
+    except OSError:
+        return None
+    for target in folders:
+        claim = published_starter_claim(drive_root, target)
+        record = (claim or {}).get("record") or {}
+        source = record.get("source") or {}
+        provenance = (claim or {}).get("provenance")
+        if (claim and isinstance(provenance, dict) and record.get("starter_reset_id") == reset_id
+                and source.get("id") == row["id"] and source.get("kind") == "registry"
+                and record.get("entry") == item.get("registry_slug")
+                and effective_registry_url(provenance.get("registry_url")) == origin
+                and not install_record_path(drive_root, target.name).exists()):
+            return target.name, claim
+    return None
+
+
+def _finish_starter_landing(drive_root: pathlib.Path, target: pathlib.Path, record: Dict[str, Any]) -> Dict[str, Any]:
+    if not own_publication(drive_root, target, record):  # right before the record: only this landing's own folder
+        raise SkillInstallError("name_taken", f"The folder for {target.name} changed before its install record.")
+    try:
+        written = write_install_record(drive_root, target.name, record)
+    except OSError as exc:
+        raise SkillInstallError("landing_pending", f"The install record for {target.name} will be retried.") from exc
+    drop_starter_publication(drive_root, target)
+    return written
+
+
+def _finish_registry_publication(drive_root: pathlib.Path, name: str, claim: Dict[str, Any]) -> Dict[str, Any]:
+    """Complete the provenance and the install record of this choice's own published registry folder."""
+    from ouroboros.marketplace.provenance import write_provenance
+
+    target = pathlib.Path(drive_root) / "skills" / REGISTRY_BUCKET / name
+    if published_starter_claim(drive_root, target) != claim:  # right before the provenance; the record checks again
+        raise SkillInstallError("name_taken", f"The folder for {name} changed during recovery.")
+    try:
+        write_provenance(drive_root, name, claim["provenance"])
+    except OSError as exc:
+        raise SkillInstallError("landing_pending", f"The provenance of {name} will be retried.") from exc
+    return _finish_starter_landing(drive_root, target, claim["record"])
+
+
+def _publish_starter_landing(drive_root: pathlib.Path, staging: pathlib.Path, target: pathlib.Path,
+                             record: Dict[str, Any]) -> Dict[str, Any]:
+    from ouroboros.platform_file_rename import rename_exclusive
+
+    journal_starter_publication(drive_root, staging, target, record)
+    try:
+        rename_exclusive(staging, target)
+    except FileExistsError as exc:
+        drop_starter_publication(drive_root, target)
+        raise SkillInstallError("name_taken", f"The folder for {target.name} is already taken.") from exc
+    # A process death here leaves the exact published directory and manifest bound to this Reset.
+    return _finish_starter_landing(drive_root, target, record)
+
+
 def _land_release(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[str, Any], *,
                   repo_dir: Optional[pathlib.Path], progress: Optional[Callable[[str], None]]) -> Dict[str, Any]:
     from ouroboros.config import ensure_data_skills_dir
     from ouroboros.marketplace.fetcher import FetchError, copy_tree_checked, land_staged_tree
     from ouroboros.marketplace.install import snapshot_payload_state
+    from ouroboros.skill_builtin import SHIPPED_IGNORE
 
     row, item, name = plan["row"], plan["item"], plan["name"]
-    if row["kind"] == "builtin":
+    if row["kind"] == "builtin" and not record.get("starter_reset_id"):
         return _land_builtin(drive_root, plan, record, repo_dir=repo_dir, progress=progress)
     bucket = ensure_data_skills_dir(pathlib.Path(drive_root)) / BUCKETS[row["kind"]]
     target = bucket / name
@@ -297,7 +474,11 @@ def _land_release(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[s
         raise SkillInstallError("fetch_failed", f"{name} could not be read from {row['name']}: {exc}", 502) from exc
     staging = bucket / ".staging" / f"{name}-{uuid.uuid4().hex[:12]}"
     try:
-        copy_tree_checked(folder, staging)
+        if row["kind"] == "builtin":
+            # Preserve the executable bits and layout of the app's shipped files as the native installer does.
+            shutil.copytree(folder, staging, ignore=SHIPPED_IGNORE)
+        else:
+            copy_tree_checked(folder, staging)
     except (FetchError, OSError) as exc:
         raise SkillInstallError("payload_refused", f"{name} was not installed: {exc}") from exc
     try:
@@ -309,7 +490,35 @@ def _land_release(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[s
         shutil.rmtree(staging, ignore_errors=True)
         raise SkillInstallError("digest_mismatch", f"The copy of {name} does not match its release digest; "
                                                    "nothing was installed.", expected=item["digest"], actual=digest)
+    if retained := plan.get("retained"):
+        try:
+            expected = pathlib.Path(drive_root).resolve() / "skills" / BUCKETS[row["kind"]] / name
+            if (retained.resolve() != expected or target.resolve() != expected
+                    or not _matches_retained_release(staging, target, item["digest"], bucket=BUCKETS[row["kind"]])):
+                raise SkillInstallError("name_taken", f"The retained copy of {name} does not match this release; "
+                                                      "it was left unchanged.")
+            if plan.get("resumed"):
+                return plan["retained_record"]  # its environment was built for this adoption: keep it
+            if plan.get("pending_landing"):
+                pending = _pending_starter_record(drive_root, target, row, item, record["starter_reset_id"])
+                if pending != plan["retained_record"]:
+                    raise SkillInstallError("name_taken", f"The folder for {name} changed during recovery.")
+                return _finish_starter_landing(drive_root, target, pending)
+            _drop_retained_environment(target)  # rebuilt from the checked release's declarations
+            from ouroboros.work_skill_payloads import drop_work_environment
+
+            drop_work_environment(name, item["digest"])  # a managed skill's real dependency build: this release's own
+            return write_install_record(drive_root, name, record)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     _note(progress, f"Installing {name}…")
+    if record.get("starter_reset_id"):
+        try:
+            if row["kind"] == "builtin":
+                (staging / ".seed-origin").write_text("seeded_from=skills\nsource=builtin\n", encoding="utf-8")
+            return _publish_starter_landing(drive_root, staging, target, record)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     occupant_dir = pathlib.Path((plan.get("occupant") or {}).get("skill_dir") or target)
     was_live, rollback, aside = False, None, None
     try:
@@ -331,10 +540,92 @@ def _land_release(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[s
     return written
 
 
+def _dependency_environment(retained: pathlib.Path, path: pathlib.Path) -> bool:
+    """The isolated dependency environment the installer builds inside an unmanaged copy (never part of a release):
+    the real ``.ouroboros_env`` folder, and the ``node_modules`` link into it."""
+    from ouroboros.marketplace.isolated_deps import ENV_DIRNAME
+
+    info = path.lstat()
+    if path.name == ENV_DIRNAME:
+        return stat.S_ISDIR(info.st_mode)
+    if path.name == "node_modules" and stat.S_ISLNK(info.st_mode):
+        env = retained / ENV_DIRNAME
+        return (env.is_dir() and not env.is_symlink()
+                and path.resolve() == (env / "node" / "node_modules").resolve())
+    return False
+
+
+def _drop_retained_environment(retained: pathlib.Path) -> None:
+    """Before adopting a matched copy, remove the environment its pre-Reset installation built (link first)."""
+    from ouroboros.marketplace.isolated_deps import ENV_DIRNAME
+
+    link = retained / "node_modules"
+    if link.is_symlink():
+        link.unlink()
+    env = retained / ENV_DIRNAME
+    if env.is_dir() and not env.is_symlink():
+        shutil.rmtree(env)
+
+
+def _bundled_bytecode(path: pathlib.Path) -> bool:
+    """A name in the app's bundled tree a built-in landing never copies (``__pycache__``, ``*.pyc``): the bundled
+    release digest leaves it out too (``bundled_release_digest``), so the comparison skips it on that side alone."""
+    from ouroboros.skill_builtin import SHIPPED_IGNORE
+
+    return bool(SHIPPED_IGNORE(str(path.parent), [path.name]))
+
+
+def _same_plain_tree(staged: pathlib.Path, retained: pathlib.Path, *, bucket: str = "", top: bool = True) -> bool:
+    """Only exact ordinary files qualify; at the top, allow the legacy Hub note and the dependency environment.
+    For a built-in (``native``) the bundled side may carry Python's bytecode, which is skipped there only: the
+    retained side is compared strictly."""
+    from ouroboros.marketplace.fetcher import _MAX_PER_FILE_BYTES
+
+    left, right = staged.lstat(), retained.lstat()
+    if stat.S_ISDIR(left.st_mode) and stat.S_ISDIR(right.st_mode):
+        children = {path.name: path for path in staged.iterdir()
+                    if not (bucket == "native" and _bundled_bytecode(path))}
+        for path in retained.iterdir():
+            original = children.pop(path.name, None)
+            if original is None and top and bucket and path.name == (
+                    ".seed-origin" if bucket == "native" else ".ouroboroshub.json"):
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_size <= _MAX_PER_FILE_BYTES:
+                    continue
+            if original is None and top and bucket and _dependency_environment(retained, path):
+                continue
+            if original is None or not _same_plain_tree(
+                    original, path, bucket="native" if bucket == "native" else "", top=False):
+                return False
+        return not children
+    if (stat.S_ISREG(left.st_mode) and stat.S_ISREG(right.st_mode) and left.st_size == right.st_size):
+        with staged.open("rb") as source, retained.open("rb") as local:
+            return all(local.read(len(block)) == block for block in iter(lambda: source.read(65536), b"")) and not local.read(1)
+    return False
+
+
+def _matches_retained_release(staged: pathlib.Path, retained: pathlib.Path, digest: str, *, bucket: str) -> bool:
+    from ouroboros.skill_dependencies import payload_declared_install_specs
+    from ouroboros.skill_loader import SkillPayloadUnreadable
+
+    try:
+        if not _same_plain_tree(staged, retained, bucket=bucket):
+            return False
+        manifest = read_manifest(staged)  # the two manifest files agree byte for byte
+        if manifest is None or tree_release_digest(retained, manifest, bucket=bucket) != digest:
+            return False
+        # Hub installs use the payload resolver, not the state provenance for ClawHub. The release hash can
+        # bind a sidecar's raw declaration while the dependency installer actually sees its normalized auto list.
+        return (payload_declared_install_specs(SimpleNamespace(skill_dir=retained, manifest=manifest))
+                == payload_declared_install_specs(SimpleNamespace(skill_dir=staged, manifest=manifest)))
+    except (OSError, ValueError, TypeError, AttributeError, SkillPayloadUnreadable):
+        return False
+
+
 def _install_registry(drive_root: pathlib.Path, plan: Dict[str, Any], *, actor: str, reason: str, task_id: str,
                       turn_on_when_ready: bool, repo_dir: Optional[pathlib.Path],
                       progress: Optional[Callable[[str], None]], expected_digest: str = "",
-                      version: str = "") -> Dict[str, Any]:
+                      version: str = "", starter_reset_id: str = "") -> Dict[str, Any]:
     from ouroboros.config import REPO_DIR
     from ouroboros.marketplace.install import install_skill
 
@@ -345,14 +636,17 @@ def _install_registry(drive_root: pathlib.Path, plan: Dict[str, Any], *, actor: 
               **({"reason": str(reason)[:500]} if reason else {}), **({"task_id": task_id} if task_id else {})}
     if plan.get("check"):
         record["check"] = plan["check"]
+    if starter_reset_id:
+        record["starter_reset_id"] = starter_reset_id  # the landing of a post-Reset starter list (see plan_install)
     result = install_skill(pathlib.Path(drive_root), pathlib.Path(repo_dir or REPO_DIR),
                            slug=item["registry_slug"], version=str(version or "") or None, auto_review=False,
                            progress_callback=progress,
                            install_record=record, registry_url=row.get("url") or None,
                            expected_digest=str(expected_digest or ""))
     if not result.ok:
-        raise SkillInstallError("registry_install_failed", result.error or "install failed",
-                                int(result.error_status or 400))
+        code = result.error_code if result.error_code in {"name_taken", "landing_pending", "owner_uninstalled"} \
+            else "registry_install_failed"
+        raise SkillInstallError(code, result.error or "install failed", int(result.error_status or 400))
     plan["name"] = result.sanitized_name  # the adapter decides the local name (it may avoid a clash)
     return read_install_record(pathlib.Path(drive_root), result.sanitized_name) or {}
 
@@ -450,7 +744,7 @@ def run_in_lane(drive_root: pathlib.Path, kind: str, target: str, runner: Callab
 
 def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[pathlib.Path] = None,
                  reviewers: Optional[List[str]] = None, reason: str = "", chosen_by: str = "owner", panel: Any = None,
-                 ctx: Any = None) -> None:
+                 ctx: Any = None) -> threading.Thread:
     """Start the ordinary review job of an install in the background.
 
     The review lends the lifecycle lane out while its panel reads the frozen payload; when it leaves no
@@ -508,7 +802,9 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
                     run_in_lane(drive_root, "update_settle", name, lambda: settle_pending_update(
                         drive_root, name, expected_digest=digest))
 
-    threading.Thread(target=caller_context.run, args=(_run,), daemon=True, name=f"skill-install-review-{name}").start()
+    thread = threading.Thread(target=caller_context.run, args=(_run,), daemon=True, name=f"skill-install-review-{name}")
+    thread.start()
+    return thread
 
 
 def settle_pending_updates_at_startup(drive_root: pathlib.Path) -> None:
@@ -552,44 +848,75 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
                  progress: Optional[Callable[[str], None]] = None,
                  check: str = "review", check_notes: str = "",
                  expected_source_key: str = "", expected_digest: str = "",
-                 version: str = "") -> Dict[str, Any]:
+                 version: str = "", starter_reset_id: str = "", starter_adopt: bool = False) -> Dict[str, Any]:
     """Install one catalog item (inside the lane). A ``review`` result carries ``needs_review``.
 
     ``expected_source_key``/``expected_digest`` re-check the card's selectors here, on actual selection,
     after the same check before queueing. ``version`` pins a registry offer's disclosed release (registry
-    rows only; empty keeps the previous latest-release behavior)."""
+    rows only; empty keeps the previous latest-release behavior). ``starter_reset_id`` binds a landing to the
+    post-Reset starter list that asked for it (a retry resumes that landing); ``starter_adopt``, for an explicit
+    tick, also allows adopting a matching retained copy in place. Neither allows replacement."""
+    starter_reset_id = starter_reset_id if actor == "owner" else ""
     plan = plan_install(drive_root, item_id, replace=replace, rows=rows, repo_dir=repo_dir,
-                        expected_source_key=expected_source_key, expected_digest=expected_digest)
+                        expected_source_key=expected_source_key, expected_digest=expected_digest,
+                        starter_reset_id=starter_reset_id, starter_adopt=bool(starter_adopt and starter_reset_id))
     row, item = plan["row"], plan["item"]
     base = {"ok": True, "id": item["id"], "source": _source_fields(row), "basis": plan["basis"],
             "official": bool(item.get("official"))}
+    if held := plan.get("not_adopted"):
+        return {**base, "name": plan["name"], "not_adopted": True, "basis": held["basis"]}
     if plan["already_installed"]:
         return {**base, "name": plan["name"], "already_installed": True, "version": item.get("version", "")}
+    from ouroboros.skill_uninstall_state import starter_folder_uninstalled
+
+    bucket = BUCKETS.get(row["kind"], "")  # a registry folder is final only in its writer, which checks it there
+    if starter_reset_id and bucket and starter_folder_uninstalled(drive_root, bucket, plan["name"], starter_reset_id):
+        raise SkillInstallError("owner_uninstalled", "The owner uninstalled this skill; the Reset does not install "
+                                                     "it again.")  # by its folder: before anything lands
     from ouroboros.deployment_extensions import install_refusal
 
     if managed := install_refusal(drive_root, plan["name"]):  # before settling, landing or replacing anything
         raise SkillInstallError("managed_by_deployment", managed, 403)
     _select_check(plan, check=check, check_notes=check_notes, task_id=task_id)
-    if plan.get("occupant"):
+    if plan.get("occupant") and not plan.get("retained"):
         settle_before_replacement(drive_root, plan["name"])
-    if row["kind"] == "registry":
+    if plan.get("registry_landing") is not None:  # this choice's own folder, published before a stop
+        record = _finish_registry_publication(drive_root, plan["name"], plan["registry_landing"])
+    elif plan.get("own_landing") is not None:
+        record = plan["own_landing"]  # a retry of this choice's own built-in or registry landing: nothing lands
+    elif plan.get("journal_landing") is not None:  # its own earlier release, published before its record
+        target = pathlib.Path(drive_root) / "skills" / BUCKETS[row["kind"]] / plan["name"]
+        if _pending_starter_record(drive_root, target, row, item, starter_reset_id,
+                                   any_release=True) != plan["journal_landing"]:
+            raise SkillInstallError("name_taken", f"The folder for {plan['name']} changed during recovery.")
+        record = _finish_starter_landing(drive_root, target, plan["journal_landing"])
+    elif row["kind"] == "registry":
         record = _install_registry(drive_root, plan, actor=actor, reason=reason, task_id=task_id,
                                    turn_on_when_ready=turn_on_when_ready, repo_dir=repo_dir, progress=progress,
-                                   expected_digest=expected_digest, version=version)
+                                   expected_digest=expected_digest, version=version,
+                                   starter_reset_id=starter_reset_id)
     else:
-        record = _land_release(drive_root, plan, _install_record(plan, actor=actor, reason=reason, task_id=task_id,
-                                                                 turn_on_when_ready=turn_on_when_ready),
-                               repo_dir=repo_dir, progress=progress)
+        new_record = _install_record(plan, actor=actor, reason=reason, task_id=task_id,
+                                     turn_on_when_ready=turn_on_when_ready)
+        if starter_reset_id:
+            new_record["starter_reset_id"] = starter_reset_id  # a retry of this choice resumes, never skips review
+        record = _land_release(drive_root, plan, new_record, repo_dir=repo_dir, progress=progress)
     release = record.get("release") or {}
     basis = str(record.get("basis") or plan["basis"])  # the basis the record holds is what the gate reads
     result = {**base, "name": plan["name"], "basis": basis, "version": release.get("version", item.get("version", "")),
-              "digest": release.get("digest", ""), "replaced": bool(plan.get("occupant"))}
+              "digest": release.get("digest", ""), "replaced": bool(plan.get("occupant") and not plan.get("retained"))}
     if basis == "trusted" and (check != "review" or check_notes):
         result["check_ignored"] = "This source is trusted; no additional check is needed."
     if basis in {"trusted", "self_check", "owner_skip"}:
         result["acceptance"] = accept_and_turn_on(drive_root, result["name"], repo_dir=repo_dir)
     else:
+        from ouroboros.skill_review_runner import review_job_recorded
+
         result["needs_review"] = True
+        if ((plan.get("resumed") or any(plan.get(key) is not None
+                                        for key in ("own_landing", "registry_landing", "journal_landing")))
+                and review_job_recorded(drive_root, result["name"], result["digest"])):
+            result["needs_review"] = False  # do not replay this release's existing or interrupted job
     return result
 
 
@@ -802,7 +1129,7 @@ def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
     if loaded.location == "clawhub" and (skill_dir / ".clawhub.json").is_file():
         from ouroboros.marketplace.install import uninstall_skill
 
-        result = uninstall_skill(pathlib.Path(drive_root), sanitized_name=name)
+        result = uninstall_skill(pathlib.Path(drive_root), sanitized_name=name)  # its mark notes the starter list
         if not result.ok:
             raise SkillInstallError("uninstall_failed", result.error)
         return {"ok": True, "name": name, "source": "clawhub"}
@@ -814,7 +1141,8 @@ def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
     (skill_state_dir_path(pathlib.Path(drive_root), name) / DEPS_STATE_FILENAME).unlink(missing_ok=True)
     source = str(((record or {}).get("source") or {}).get("id") or loaded.location)
     clear_install_record(pathlib.Path(drive_root), name)
-    write_uninstall_tombstone(pathlib.Path(drive_root), name, source=source)
+    # The durable mark first, then the starter list's and the cards' note: newer than a Reset's unsettled choice.
+    write_uninstall_tombstone(pathlib.Path(drive_root), name, source=source, removed=record, bucket=loaded.location)
     return {"ok": True, "name": name, "source": source}
 
 

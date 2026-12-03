@@ -787,7 +787,7 @@ def test_subagent_and_reusable_ids_get_no_row_or_no_controls(branch_ui):
     rw.capture(page, "subagent-reusable-main")
     rw.open_project(page, rw.PROJECT)
     rw.trigger(page, "project").click()
-    latest = rw.wait_facts(page, "project", lambda f: f["groups"] == ["Latest task"] and len(f["rows"]) == 1,
+    latest = rw.wait_facts(page, "project", lambda f: f["groups"] == ["Latest task", "Room commands"] and len(f["rows"]) == 1,
                            "the Project's latest root", timeout=30)
     out["project_latest"] = latest
     if latest["rows"][0]["id"] != "p-root":

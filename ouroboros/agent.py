@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ouroboros.task_carrier import conversation_origin, inline_execution
+from ouroboros.task_carrier import conversation_origin, execution_kind, inline_execution
 
 from ouroboros.config import runtime_setting
 
@@ -1278,9 +1278,9 @@ class OuroborosAgent:
             return events
 
         except (MinimumViewUnfit, OllamaUpgradeRequired) as refusal:
-            if inline_execution(task):
-                raise  # a direct turn or a call reports its own refusal (``worker_chat_lane``)
-            # A pooled start's known incompatibility is its outcome, never a worker crash. No model ran this
+            if inline_execution(task) and (getattr(self, "_realtime_turn", None) is not None or execution_kind(task) == "presence"):
+                raise  # an inline call or Presence body reports its own refusal (``inline_carrier``, ``presence_runner``)
+            # Any other start's known incompatibility is its outcome (#3206), never a crash. No model ran this
             # attempt, so nothing to synthesize; what earlier attempts saved or started keeps its own owners.
             task["_skip_post_task_synthesis"] = True
             return finished(*_start_refusal_terminal(refusal), self.tools._ctx)

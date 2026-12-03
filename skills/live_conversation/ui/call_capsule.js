@@ -87,12 +87,13 @@ const ENDINGS = {
     backpressure: { words: 'The call fell behind the voice stream', action: 'retry' },
     engine_refused: { words: 'The call could not start: {detail}', bare: 'The call could not start',
         action: 'settings', settings: MODEL },
-    // The room does not fit the engine's window: a fact. Only the start refusal (its closed state sends
-    // `action: 'settings'`) leaves the numbers in the room's System line; a serving call that could not renew does not.
+    // The room does not fit the engine's window: a fact. A refusal the host measured, at the start or at an open call's
+    // next connection, sends `action: 'settings'` and leaves the numbers in the room's System line; one without does not.
     context_capacity: { words: 'This room does not fit the selected voice engine; the room has the numbers', calm: true,
         action: 'settings', settings: MODEL },
     // Admission refusals the server words itself; the table adds only the next step.
     call_model_missing: { action: 'settings', settings: MODEL },
+    credential_source: { action: 'settings', settings: MODEL },  // Calls explains the key's source and both remedies
     permission_denied: { sheet: true, words: 'Allow the microphone for Ouroboros in System Settings → Privacy & Security → '
         + 'Microphone (or in the browser’s site settings), then press Talk again.' },
     no_microphone: { sheet: true, words: 'No microphone was found. Connect one, then press Talk again.' },
@@ -106,6 +107,8 @@ const ENDINGS = {
     slow_uplink: { words: 'The connection is too slow to send live audio', action: 'retry' },
     socket_silent: { words: 'The call service did not answer', action: 'retry' },
     socket_closed: { words: 'The call connection closed: “{detail}”', bare: 'The call ended unexpectedly', action: 'retry' },
+    // The call ended before its closing state reached this page (the door closed the socket): its row is in the room.
+    call_closed: { words: 'The call ended; the room has the details', calm: true },
     protocol_mismatch: { words: 'This page could not read the call; reload Ouroboros and try again' },
     call_failed: { words: 'The call could not start', action: 'retry' },
     old_app: { sheet: true, actions: ['open_browser', 'get_app'], words: 'This version of the Ouroboros app can’t use the '

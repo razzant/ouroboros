@@ -114,6 +114,16 @@ def test_unknown_and_legacy_evidence_keep_absence_distinct_from_zero(tmp_path, m
     assert all(wire[1][key] is None for key in ("tool_calls", "tool_errors", "routing_tool_calls", "completion_tool_calls", "tool_call_counts"))
 
 
+def test_trace_summary_keeps_the_admission_error_and_counts_zero_executions():
+    trace = {"tool_calls": [{"tool": "read_label", "status": "host_error", "is_error": True,
+                             "invocation_not_started": True}]}
+    metrics = task_tool_metrics(trace)
+    assert (metrics["tool_calls"], metrics["tool_errors"], metrics["tool_call_counts"]) == (0, 1, {})
+    title, detail = build_trace_summary(trace).splitlines()
+    assert title == "## Tool trace (0 calls, 1 errors)"
+    assert "read_label" in detail and "invocation_not_started=True" in detail
+
+
 def test_completion_metrics_require_the_host_fact_and_success():
     calls = [{"tool": "finish_task"}, {"tool": "task_acceptance_review", "completion_control": True},
              {"tool": "finish_task", "completion_control": True, "is_error": True}]

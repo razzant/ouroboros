@@ -21,7 +21,10 @@ from ouroboros.llm_attempt import (
     _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
     openai_family_route, supports_message_cache_control,
 )
-from ouroboros.llm_messages import project_declared_system_prefix, project_local_system_prefix
+from ouroboros.llm_messages import (
+    BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, normalize_replayed_tool_call_arguments, project_declared_system_prefix,
+    project_local_system_prefix,
+)
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -33,7 +36,7 @@ from ouroboros.llm_capability_policy import (
     normalize_reasoning_effort,
 )
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
-from ouroboros.openrouter_attribution import is_public_openrouter_api
+from ouroboros.openrouter_attribution import apply_chat_compression_policy, disable_context_compression, is_public_openrouter_api
 from ouroboros.provider_models import (
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
@@ -161,14 +164,72 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     A local server (``local_server_route``) gets one system message and the notice before the task
     (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
     OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
-    that family."""
+    that family. The person's own server is sent that system message as one string whatever moved
+    (``_one_system_string``), each block's place in it and its role stamped as ``wire_layout["system_spans"]`` for
+    the readers of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the
+    range after them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first
+    that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
+    folds its own copy (``llm_local``)."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
     projected, moved_blocks, notice = project_local_system_prefix(messages)
-    if moved_blocks:
-        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice}
+    layout = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice} if moved_blocks else {}
+    if str(target.get("provider") or "").strip().lower() != "local":
+        projected, spans, marks = _one_system_string(projected)
+        if spans:
+            layout["system_spans"] = spans
+            if notice is not None:  # where C starts in the string: after the declared stable blocks
+                notice["stable_blocks"] = int(messages[0][STABLE_PREFIX_BLOCKS_KEY])
+        if marks:
+            layout["system_cache_marks"] = len(marks)
+        if (hour := next((i for i, mark in enumerate(marks) if mark.get("ttl") == "1h"), None)) is not None:
+            layout["system_cache_first_1h"] = hour  # the first of those marks that asked for an hour
+    if layout:
+        target["wire_layout"] = layout
     return projected
+
+
+def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[list], List[Dict]]:
+    """``messages`` with a leading system message of text blocks as one string, each block's ``[start, end]`` in it
+    (then the role its assembler gave the block, ``BLOCK_ROLE_KEY``, where it gave one, so a reader locates a block
+    only in its own role), and the cache marks those blocks carried on non-empty text, in order (the marks the
+    compatible lane's send copy kept, ``_copy_messages_with_cache_policy``); any other shape comes back as it is,
+    with no spans and no marks.
+
+    llama.cpp hands a list of parts as it is to a template that iterates them, and a template that also takes a
+    string may print only the first part (Mistral Small 3.2, Magistral, Devstral, Gemma 3: 18 of 110 templates
+    surveyed on 01.12.2026; Main's system message shrank to its first 257 of about 7,000 characters, silently) or
+    every part with no seam between them (Qwen 3.5: "…`docs/DEVELOPMENT.md`.## Available subagents"). The blocks
+    are joined by the blank line they were composed with, as the built-in model's sender joins them. Their cache
+    hints go with the list (a local server reads none), but the finalizer still counts them in their slots, with the
+    hour one of them asked for (``LLMClient._normalize_payload_cache_ttl``): a server that refuses a schema mark is
+    sent none where the blocks left it no room, and the marks that stay keep the hour they had beside the list."""
+    leading = messages[0] if messages and isinstance(messages[0], dict) else {}
+    blocks = leading.get("content")
+    if leading.get("role") != "system" or not isinstance(blocks, list) or not blocks or not all(
+            isinstance(block, dict) and str(block.get("type") or "text") == "text"
+            and isinstance(block.get("text"), str) for block in blocks):
+        return messages, [], []
+    spans, start = [], 0
+    for block in blocks:
+        spans.append([start, start + len(block["text"]), *([block[BLOCK_ROLE_KEY]] if BLOCK_ROLE_KEY in block else [])])
+        start = spans[-1][1] + 2  # the blank line before the next block
+    marks = [block["cache_control"] for block in blocks
+             if isinstance(block.get("cache_control"), dict) and block["text"].strip()]
+    return [{**leading, "content": "\n\n".join(block["text"] for block in blocks)}, *messages[1:]], spans, marks
+
+
+def _joined_blocks_read_back(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``messages`` with a leading system string this route joined read back as its blocks, by the ranges it recorded
+    (``wire_layout["system_spans"]``), for the affinity key alone: ``_prompt_cache_identity`` names the first
+    non-empty block, as before the join, so the rounds of one review keep one key while the server gets the string."""
+    spans = (target.get("wire_layout") or {}).get("system_spans")
+    content = messages[0].get("content") if messages and isinstance(messages[0], dict) else None
+    if not spans or not isinstance(content, str):
+        return messages
+    blocks = [{"type": "text", "text": content[span[0]:span[1]]} for span in spans]
+    return [{**messages[0], "content": blocks}, *messages[1:]]
 
 
 def _bounded_response_metadata_label(value: Any) -> Optional[str]:
@@ -271,9 +332,17 @@ class _OpenAICompatibleLaneMixin:
                     flatten_non_user_content_blocks=provider == "deepseek",
                     allow_cache_ttl=compatible,
                 ),
-                keep_reasoning_content=provider == "minimax" or bool(target.get("requires_reasoning_echo")),
+                keep_reasoning_content=(
+                    provider in {"minimax", "openai-compatible"} or bool(target.get("requires_reasoning_echo"))
+                ),
                 keep_reasoning_details=bool(target.get("reasoning_split")),
             )
+            if compatible and not target.get("requires_reasoning_echo"):
+                for _msg in clean_messages:
+                    if isinstance(_msg, dict) and "reasoning_content" in _msg and (
+                        _msg.get("role") != "assistant" or not isinstance(_msg.get("reasoning_content"), str)
+                    ):
+                        _msg.pop("reasoning_content", None)
             if target.get("requires_reasoning_echo"):
                 # A reasoning-echo route (DeepSeek) REQUIRES every assistant
                 # turn's ``reasoning_content`` on tool-bearing requests (v4-pro
@@ -285,6 +354,11 @@ class _OpenAICompatibleLaneMixin:
                     if isinstance(_msg, dict) and _msg.get("role") == "assistant":
                         if not isinstance(_msg.get("reasoning_content"), str):
                             _msg["reasoning_content"] = ""
+            requested_effort = normalize_reasoning_effort(reasoning_effort)
+            # Direct OpenAI Chat custom-ladder candidates normalize function rungs in
+            # ``request_wire_receipts._derive_physical_payload`` so custom rungs keep raw ``custom.input``.
+            if not (direct_openai and prepared_tools and requested_effort not in {"", "none"}):
+                clean_messages = normalize_replayed_tool_call_arguments(clean_messages)
             kwargs: Dict[str, Any] = {
                 "model": resolved_model,
                 "messages": clean_messages,
@@ -299,7 +373,7 @@ class _OpenAICompatibleLaneMixin:
             if direct_openai or compatible:
                 cache_identity = self._prompt_cache_identity(
                     str(target.get("usage_model") or resolved_model),
-                    clean_messages,
+                    _joined_blocks_read_back(target, clean_messages),
                 ) or self._explicit_cache_affinity_identity(
                     str(target.get("usage_model") or resolved_model), cache_affinity,
                 )
@@ -309,7 +383,6 @@ class _OpenAICompatibleLaneMixin:
                     # request without a leading system (a Light prompt) uses
                     # its caller-declared affinity instead.
                     kwargs["prompt_cache_key"] = cache_identity
-            requested_effort = normalize_reasoning_effort(reasoning_effort)
             if provider not in {"deepseek", "minimax", "zai"}:
                 # Every Chat Completions route carries the owner's effort in the
                 # standard field: direct OpenAI, Cloud.ru and any
@@ -372,6 +445,7 @@ class _OpenAICompatibleLaneMixin:
                 _eb = kwargs.setdefault("extra_body", {})
                 if isinstance(_eb, dict):
                     _eb["cache"] = {"no-cache": True}
+            apply_chat_compression_policy(target.get("base_url"), kwargs)
             apply_processing_preference(target, kwargs)
             return kwargs
 
@@ -421,11 +495,13 @@ class _OpenAICompatibleLaneMixin:
 
         kwargs: Dict[str, Any] = {
             "model": resolved_model,
-            "messages": self._copy_messages_with_cache_policy(
-                messages,
-                allow_message_cache_control=allow_message_cache,
-                flatten_tool_content_blocks=not allow_message_cache,
-                allow_cache_ttl=cache_model.startswith("anthropic/"),
+            "messages": normalize_replayed_tool_call_arguments(
+                self._copy_messages_with_cache_policy(
+                    messages,
+                    allow_message_cache_control=allow_message_cache,
+                    flatten_tool_content_blocks=not allow_message_cache,
+                    allow_cache_ttl=cache_model.startswith("anthropic/"),
+                )
             ),
             "max_tokens": max_tokens,
             "extra_body": extra_body,
@@ -473,6 +549,7 @@ class _OpenAICompatibleLaneMixin:
             if supported is not None:
                 note_provider_metadata_drop_fields([param for param in _OPTIONAL_DROPPABLE_PARAMS
                                                     if param not in supported and param in kwargs])
+        apply_chat_compression_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
         if allow_message_cache and cache_model.startswith("anthropic/"):
             self._cache_declared_system_context(messages, kwargs)
@@ -613,28 +690,27 @@ class _OpenAICompatibleLaneMixin:
         msg.pop("annotations", None)
         if isinstance(usage.get("server_tool_use"), dict):
             usage["server_tool_use"] = dict(usage["server_tool_use"])
-        # Provider-private reasoning text on the OpenAI-compatible direct lanes
-        # (GLM / Z.AI / cloud.ru, legacy vLLM expose a top-level ``reasoning_content``).
-        # Unlike ``reasoning``/``reasoning_details`` (kept for same-family continuity
-        # and scrubbed only on a cross-family switch), strict vLLM/SGLang servers reject
-        # their OWN echoed ``reasoning_content`` with a 400 ``Extra inputs are not
-        # permitted`` on the very next same-model turn. Drop it here so it never enters
-        # the canonical transcript; the outbound scrubber is the second layer.
-        # DeepSeek is the inverse class: its documented tool contract REQUIRES the
-        # previous turns' ``reasoning_content`` back on every tools-bearing request
-        # (v4-pro enforces with a 400), so that lane KEEPS the field on the canonical
-        # assistant message — the same-family-continuity treatment ``reasoning_details``
-        # already gets. Cross-family sends strip it (sanitize_reasoning_on_model_switch
-        # + the outbound scrubber), and the deepseek outbound build replays it.
+        # Provider-private reasoning text on the direct lanes: Cloud.ru/Z.ai/OpenAI
+        # keep their strip (v6.39 B1: Cloud.ru rejects echoed ``reasoning_content``
+        # with 400). Generic ``openai-compatible`` follows "unknown is not no":
+        # string ``reasoning_content`` (explicit ``""`` included) stays on the
+        # canonical message and replays on the same route, while strict servers
+        # refusing it adapt via ``request_wire_recovery`` (``messages.reasoning_content``).
+        # DeepSeek requires its echo on tool-bearing turns; MiniMax keeps both
+        # continuation carriers verbatim. Non-string extras leave before display
+        # splitting so a malformed extra never masks ``<think>`` separation.
         provider = str(target.get("provider") or "")
         if provider == "openai-compatible":
-            # Native Ollama and compatible local servers share the built-in lane's reader.
-            # Tool-call history keeps its bytes and gains the common display projection.
-            from ouroboros.llm_local import split_message_reasoning
-            split_message_reasoning(msg)
+            if "reasoning_content" in msg and not isinstance(msg.get("reasoning_content"), str):
+                msg.pop("reasoning_content", None)
+            if not isinstance(msg.get("reasoning_content"), str):
+                # Native Ollama and compatible local servers share the built-in lane's reader.
+                # Explicit string reasoning_content (including "") means the server already separated it.
+                from ouroboros.llm_local import split_message_reasoning
+                split_message_reasoning(msg)
         # MiniMax's two continuation carriers stay verbatim, including unknown
         # shapes. Retention does not make an opaque value displayable or portable.
-        if provider not in {"deepseek", "minimax"}:
+        if provider not in {"deepseek", "minimax", "openai-compatible"}:
             msg.pop("reasoning_content", None)
         elif provider == "deepseek" and not isinstance(msg.get("reasoning_content", ""), str):
             # The SDK surfaces server extras verbatim (same hazard the
@@ -813,8 +889,8 @@ def openrouter_web_search_server_tool(
     as a chat send merges it (``_resolve_or_provider``), so a named connection's restrictions hold and it is
     priced as that connection. Wire policy follows the endpoint and denies redirects. Without a target:
     the public OpenRouter endpoint and supplied ``api_key``.
-    The tier is projected as on any send; the server tool's per-use charge leaves the reservation unknown
-    (``llm_routing.carries_add_on_charge``)."""
+    The tier and the public API's compression opt-out (``disable_context_compression``) ride as on any Chat send;
+    the server tool's per-use charge leaves the reservation unknown (``llm_routing.carries_add_on_charge``)."""
 
     from ouroboros.net_transport import web_search_openai_client
     from ouroboros.model_slots import resolve_processing_preference
@@ -852,6 +928,7 @@ def openrouter_web_search_server_tool(
     routing = _resolve_or_provider(target.get("provider_routing"))
     if routing:
         payload["extra_body"] = {"provider": routing}
+    disable_context_compression(target, payload)  # a Chat request like any other there: the same public-API rule
     apply_processing_preference(target, payload)
     if timeout is not None:
         payload["timeout"] = float(timeout)  # the leg's own bound: each send narrows it, never replaces it (#572)

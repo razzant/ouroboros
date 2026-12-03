@@ -74,8 +74,9 @@ SOURCE_NONE = "none"
 #: The refused request's whole input where the provider states it beside the limit: OpenAI ("your messages
 #: resulted in N tokens"), Anthropic ("prompt is too long: N tokens", "context limit: N + R"), Gemini
 #: ("input token count (N)") and vLLM ("your request has N input tokens").
+_CTX_MESSAGES_COUNT = re.compile(r"resulted in\s*([0-9][0-9,]*)\s*tokens", re.I)
 _CTX_INPUT_PATTERNS: Tuple[re.Pattern[str], ...] = (
-    re.compile(r"resulted in\s*([0-9][0-9,]*)\s*tokens", re.I),
+    _CTX_MESSAGES_COUNT,
     re.compile(r"prompt is too long:\s*([0-9][0-9,]*)\s*tokens", re.I),
     re.compile(r"context limit:\s*([0-9][0-9,]*)\s*\+", re.I),
     re.compile(r"(?:input length|the input)\s*\(\s*([0-9][0-9,]*)\s*tokens?\b", re.I),

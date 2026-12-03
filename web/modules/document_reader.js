@@ -19,6 +19,7 @@ import { fmtInto } from './i18n.js';
 import { disposeNotices, showToast } from './toast.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './chat_markdown.js';
 
 // A long report is far below this. Decoding and rendering it run on the main
@@ -544,14 +545,14 @@ const DIALOG_HTML = `
                     <div class="document-reader-meta"></div>
                 </div>
                 <div class="document-reader-actions">
-                    <div class="document-reader-views" role="group" aria-label="View" hidden>
-                        <button type="button" class="btn btn-default" data-reader-view="formatted" aria-pressed="true">Formatted</button>
-                        <button type="button" class="btn btn-default" data-reader-view="source" aria-pressed="false">Source</button>
+                    <div class="document-reader-views ui-segment-group" role="group" aria-label="View" hidden>
+                        <button type="button" class="ui-segment active" data-reader-view="formatted" aria-pressed="true">Formatted</button>
+                        <button type="button" class="ui-segment" data-reader-view="source" aria-pressed="false">Source</button>
                     </div>
                     <div class="document-reader-zoom" role="group" aria-label="Image zoom" hidden>
-                        <button type="button" class="btn btn-default" data-reader-zoom="out" aria-label="Zoom out">−</button>
+                        <button type="button" class="btn btn-default btn-glyph" data-reader-zoom="out" aria-label="Zoom out" title="Zoom out">${SHELL_ICONS.minus}</button>
                         <button type="button" class="btn btn-default" data-reader-zoom="reset">Reset</button>
-                        <button type="button" class="btn btn-default" data-reader-zoom="in" aria-label="Zoom in">+</button>
+                        <button type="button" class="btn btn-default btn-glyph" data-reader-zoom="in" aria-label="Zoom in" title="Zoom in">${SHELL_ICONS.plus}</button>
                     </div>
                     <div class="document-reader-file">
                         <button type="button" class="btn btn-default" data-reader-action="copy" hidden>Copy</button>
@@ -560,7 +561,7 @@ const DIALOG_HTML = `
                     </div>
                 </div>
             </div>
-            <button type="button" class="btn btn-default document-reader-close" data-reader-action="close" aria-label="Close document">Close</button>
+            <button type="button" class="btn btn-default btn-glyph document-reader-close" data-reader-action="close" aria-label="Close document" title="Close document">${SHELL_ICONS.close}</button>
         </header>
         <div class="document-reader-notice" role="note" hidden></div>
         <div class="document-reader-body-frame scroll-fade-focus-frame">
@@ -649,8 +650,11 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         const body = current.body;
         destroyChatMarkdown(body);
         const formatted = current.kind === 'markdown' && current.view === 'formatted';
+        // The chosen view is the strip's own state (.active, which its travelling fill follows), pressed for a reader.
         for (const button of current.dialog.querySelectorAll('[data-reader-view]')) {
-            button.setAttribute('aria-pressed', String(button.dataset.readerView === current.view));
+            const chosen = button.dataset.readerView === current.view;
+            button.classList.toggle('active', chosen);
+            button.setAttribute('aria-pressed', String(chosen));
         }
         let content;
         if (current.kind === 'image') {

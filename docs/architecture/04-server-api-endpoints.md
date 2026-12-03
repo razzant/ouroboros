@@ -178,7 +178,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/tasks/{task_id}/continue` | (§6) |
 | POST | `/api/tasks/{task_id}/resume` | |
 | POST | `/api/call/open` | live call as room turn when Calls (beta) is on (§13) |
-| POST | `/api/decisions` | |
+| POST | `/api/decisions` | Card presses distinguish choice, values and independently entered text; receipt recovery never records a new press ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
 | POST | `/api/decisions/secret` | |
 | GET | `/api/cards/{card_id}` | living card body/presses |
 | GET | `/api/cards/{card_id}/app` | app HTML as `text/plain`, `nosniff`, `no-store` |

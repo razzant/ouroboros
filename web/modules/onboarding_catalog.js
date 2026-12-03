@@ -1,8 +1,60 @@
 // The wizard's catalog reads use the access the owner has brought to Models (or explicitly retried).
 // Passive account discovery only asks the engine which subscription sources exist.
-import { compatibleEndpoint } from './route_editor_primitives.js';
+import { compatibleEndpoint, connectionParts, isLocalFilesystemSource, namedConnectionConfigured, parseModelSource } from './route_editor_primitives.js';
+import { PROVIDER_CARDS } from './settings_provider_cards.js';
+import { connectionRows } from './settings_connections.js';
 import { fetchJson } from './api_client.js';
 import { createScopedModelCatalog, readDraftCatalog } from './settings_catalog.js';
+
+const localIdentityKeys = ['LOCAL_MODEL_SOURCE', 'LOCAL_MODEL_FILENAME', 'LOCAL_MODEL_PORT'];
+const localUnknown = 'The local runtime has not confirmed which file and port it is using.';
+
+export function localCapabilityHold(report) {
+    const status = report?.status, app = report?.settings_application;
+    if (!app || app.status !== status
+        || !Array.isArray(app.pending_keys) || !Array.isArray(app.unknown_keys)) return localUnknown;
+    if (status === 'offline' || status === 'error')
+        return app.pending_keys.length === 0 && app.unknown_keys.length === 0 ? '' : localUnknown;
+    if (status !== 'ready') return localUnknown;
+    if (app.pending_keys.some(key => localIdentityKeys.includes(key)))
+        return app.summary || 'The running local model uses a different file or port. Stop it, then start the saved model.';
+    return app.unknown_keys.some(key => localIdentityKeys.includes(key)) ? localUnknown : '';
+}
+
+const text = value => String(value ?? '').trim();
+function endpointChoice(kind, name, settings) {
+    const row = connectionRows(settings.OUROBOROS_CONNECTIONS).find(entry => entry.kind === kind && entry.name === (name || 'default'));
+    if (row?.enabled === false || (name && (!row || !namedConnectionConfigured(row)))) return null;
+    const field = PROVIDER_CARDS.find(card => card.kind === kind)?.fields.find(f => ['base_url', 'region', 'plan'].includes(f.rowField));
+    if (field?.rowField === 'region' || field?.rowField === 'plan')
+        return text(name ? row[field.rowField] : settings[field.settingKey]).toLowerCase() || (field.rowField === 'region' ? 'global_en' : 'payg');
+    let url = field && (name ? row.base_url : settings[field.settingKey]);
+    if (kind === 'openrouter' && name) url = row.base_url;
+    if (!name && (kind === 'openai' || (kind === 'openai-compatible' && !text(url)))) url = settings.OPENAI_BASE_URL;
+    if (kind === 'openai-compatible' && !text(url)) return null;
+    return text(url).replace(/\/+$/, '');
+}
+
+export function setupCapabilityHold({ model, local, source }, draft, saved, runtimeHold) {
+    if (local) {
+        const source = text(saved.LOCAL_MODEL_SOURCE), file = text(saved.LOCAL_MODEL_FILENAME);
+        if (!source || source !== text(draft.LOCAL_MODEL_SOURCE)
+            || (!isLocalFilesystemSource(source) && (!file || file !== text(draft.LOCAL_MODEL_FILENAME)))
+            || text(draft.LOCAL_MODEL_PORT ?? saved.LOCAL_MODEL_PORT) !== text(saved.LOCAL_MODEL_PORT)) {
+            const action = runtimeHold && runtimeHold !== localUnknown ? runtimeHold
+                : 'If the old model is running, stop it and start the saved model after setup.';
+            return 'The selected local file or port is not saved yet. ' + action;
+        }
+        return runtimeHold ?? localUnknown;
+    }
+    const route = !model && source ? { source } : parseModelSource(model);
+    if (route.valid === false) return 'Choose a valid model connection.';
+    if (route.source.startsWith('subscription:') || route.source.startsWith('remote:')) return '';
+    const { kind, name } = connectionParts(route.source);
+    const current = endpointChoice(kind, name, saved);
+    return current !== null && current === endpointChoice(kind, name, draft) ? ''
+        : 'This connection, address, region or plan is not saved yet.';
+}
 
 export function createOnboardingCatalog({ draftSettings, providerFields, supportsScopes, onReset, onSources, onFull, changed }) {
     let access = null, pendingFull = null, pendingSources = null, sourceRevision = 0;

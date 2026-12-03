@@ -18,8 +18,8 @@ Design contract:
   threshold, text, and time computation lives here.
 - Threshold notices carry ``resource_facts`` (``with_resource_facts``): per-tool
   call/error counts, producer-reported durations, own/tree/delegated ledger buckets and
-  the unreserved global remainder. Only tool name, error flag and reported duration are
-  read; no argv, stdout or sleep/poll classification selects behaviour. The every-round
+  the unreserved global remainder. Counts use the delivered status and known phase for an interrupted voice batch;
+  no argv, stdout or sleep/poll classification selects behaviour. The every-round
   carrier is the facts line (``loop_messages``), not these notices.
 """
 
@@ -1367,11 +1367,16 @@ def record_tool_activity(ctx: Any, result: Dict[str, Any]) -> None:
         "calls": 0, "error_calls": 0, "duration_observations": 0,
         "reported_duration_ms": None,
     })
-    row["calls"] += 1
-    row["error_calls"] += int(bool(result.get("is_error")))
+    meta = result.get("result_meta") or {}
+    # Only a cut voice batch delivers a synthetic host settlement. Registry answers retain their delivery counts.
+    from ouroboros.tool_call_log import HOST_INTERRUPTED, HOST_SETTLED_STATUSES
+    settlement = (getattr(ctx, "_live_tool_step", None) and result.get("tool_result") is None
+                  and meta.get("status") in HOST_SETTLED_STATUSES)
+    row["calls"] += int(not (settlement and meta.get("invocation_not_started") is True))
+    row["error_calls"] += int(bool(result.get("is_error")) and not (settlement and meta.get("status") == HOST_INTERRUPTED))
     from ouroboros.task_activity_facts import record_tool_count
     record_tool_count(ctx, activity)
-    duration = (result.get("result_meta") or {}).get("duration_ms")
+    duration = meta.get("duration_ms")
     if (isinstance(duration, (int, float)) and not isinstance(duration, bool)
             and math.isfinite(duration) and duration >= 0):
         row["duration_observations"] += 1

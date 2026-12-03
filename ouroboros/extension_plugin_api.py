@@ -120,6 +120,16 @@ def current_execution_mode() -> ExecutionMode:
     return ExecutionMode.IN_PROCESS
 
 
+def _installation_of(drive_root: pathlib.Path, name: str, skill_dir: str) -> str:
+    """``skill_grant_follow.installation_token`` of the folder a publication loads, "" when it is not proven."""
+    try:
+        from ouroboros.skill_grant_follow import installation_token
+
+        return installation_token(drive_root, name, pathlib.Path(skill_dir))
+    except Exception:  # noqa: BLE001 — an unproven installation binds no consent
+        return ""
+
+
 def _reject_extension_child_side_effect(capability: str) -> None:
     """Enforce the contract capability matrix for the current execution mode.
 
@@ -1026,6 +1036,9 @@ class PluginAPIImpl:
         conflicting publication can interleave anywhere inside (both mutate only
         under this lock).
         """
+        # The installation a fresh load comes from, read before the swap and bound to its generation: a consent bound
+        # to one installation posts only to a publication loaded from it (``live_publication``).
+        installation = _installation_of(self._drive_root, self._skill, skill_dir) if skill_dir is not None else None
         with _lock:
             try:
                 self._require_open_locked()
@@ -1057,6 +1070,7 @@ class PluginAPIImpl:
                 bundle.content_hash = content_hash
             if skill_dir is not None:
                 bundle.skill_dir = skill_dir
+                bundle.installation = installation or ""
             if import_root is not None or content_hash is not None:
                 bundle.import_root = import_root
             bundle.plugin_api_generation = self._plugin_api_generation
@@ -1207,6 +1221,9 @@ class PluginAPIImpl:
             return self._runtime_closing or self._runtime_closed or self._skill in _unloading
 
     def get_settings(self, keys: Sequence[str]) -> Dict[str, Any]:
+        return self._get_settings(keys)
+
+    def _get_settings(self, keys: Sequence[str], *, validate=None) -> Dict[str, Any]:
         from ouroboros.realtime_credentials import session_settings
 
         with self._api_lock:
@@ -1216,9 +1233,11 @@ class PluginAPIImpl:
                 # Missing permission fails closed without leaking key presence.
                 return {}
             document = self._current_settings()
-            settings = session_settings(self, document)
             if self._runtime_unloading():
                 return {}
+            if validate is not None:
+                validate(document)
+            settings = session_settings(self, document)
             from ouroboros.telegram_owner_bot import hand_settings  # one bot, one local reader (its docstring)
             return hand_settings(self._skill, {key: settings[key] for key in self._readable_settings_keys(keys, document)
                                                if key in settings}, self._drive_root, claim=self._claim_bot_on_read)
@@ -1428,3 +1447,27 @@ class PluginAPIImpl:
             # grandfathered field-less payloads), not the host's own version.
             "plugin_api_version": self._plugin_api_generation,
         }
+
+
+class StalePublicationError(RuntimeError):
+    """A write bound to a publication that is no longer its skill's live one: nothing was written."""
+
+
+def commit_while_published(api: Any, commit: Callable[[], Any]) -> Any:
+    """Run ``commit`` only while ``api``'s own publication is still its skill's live one, inside the registry lock that
+    every publication, reinstall and unload mutates under (``_lock``): no successor can be published between the check
+    and the write. A handler captured from a retired publication so never writes the state its successor reads by the
+    same skill name (``get_state_dir``); ``StalePublicationError`` is raised and ``commit`` is not called.
+
+    ``commit`` is one short local write (a rename): never an await, network I/O or another lock wait. Lock order is
+    the caller's own file lock first, then this one; nothing holding ``_lock`` waits for a skill's lock (unload
+    callbacks run after it is released). An API this process did not publish in-process (a child process, a test
+    double) has no publication here to compare and commits as before."""
+    if not isinstance(api, PluginAPIImpl) or current_execution_mode() is not ExecutionMode.IN_PROCESS:
+        return commit()
+    with _lock:
+        bundle = _extensions.get(api._skill)
+        if (api._runtime_closing or api._runtime_closed or api._skill in _unloading or bundle is None
+                or not api._published_generation or str(bundle.generation_digest or "") != api._published_generation):
+            raise StalePublicationError(f"skill {api._skill!r}: publication is no longer live; nothing was written")
+        return commit()

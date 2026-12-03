@@ -20,7 +20,7 @@ import { ALLOW_EMPTY_REVIEW_POOL, availableSubagentsEditorHost, reviewPoolRows, 
 import { PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, spendGapsWords } from './route_editor_primitives.js';
 import { mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
-import { bindCompatibleModelLoader, createOnboardingCatalog } from './onboarding_catalog.js';
+import { bindCompatibleModelLoader, createOnboardingCatalog, localCapabilityHold, setupCapabilityHold } from './onboarding_catalog.js';
 import { accountRows } from './claudexor_status_store.js';
 import { accountRowFacts } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
@@ -71,7 +71,6 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         currentStep: STEP_ORDER[0],
         error: '',
         saving: false,
-        modelsDirty: false,
         modelAccounts: {},
         modelContextWindows: {},
         apiAccessOpen: false,
@@ -108,6 +107,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }, INITIAL_STATE);
 
     let localStatusPollStarted = false;
+    const savedSettings = onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim });
+    savedSettings.LOCAL_MODEL_PORT = INITIAL_STATE.localPort;
+    let localHold = localCapabilityHold(), statusRead = 0, localChanges = 0;
     let agentsStep = null;
     let modelSources = [];
     let sourceRead = {};
@@ -120,8 +122,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     // owner edits leaves it, and only one still holding it takes a later proposal: saved values and blanks stay.
     const proposedModels = Object.fromEntries((INITIAL_STATE.automaticModels || []).map((key) => [key, INITIAL_STATE[key]]));
     const ours = (key) => key in proposedModels && state[key] === proposedModels[key];
-    const previewed = {};  // what a preview put into a slot: until the owner edits a role, one still holding it is asked again (an updated catalog proposes anew)
+    const previewed = {};  // what a preview put into a slot: one still holding it is asked again (an updated catalog proposes anew); editing one role leaves the others eligible
     const asked = (slot) => ours(slot.stateKey) && previewed[slot.stateKey] === state[slot.stateKey];
+    const mayProposeModel = (slot) => ours(slot.stateKey) && (slot.slot !== 'vision' || !localSlot('main'));
     let connectionsEditor = null;
     let footerObserver = null;
     let disposeErrorFade = null;
@@ -159,12 +162,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }, changed: syncCurrentStepActionState });
     // A role's Read again asks this draft's own discovery again for what it supplied and could not read.
     const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', localSlot, supportsScopes, legacyCatalog: () => modelCatalog,
+        responseHold: (binding, draft) => setupCapabilityHold(binding, draft, savedSettings, localHold),
         readHostCatalog: ({ sources, catalog }) => Promise.allSettled([sources && discovery.sources({ force: true }), catalog && discovery.full()]),
         readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot } = {}) => {
         delete proposedModels[MODEL_SLOTS.find((entry) => entry.slot === slot)?.stateKey];  // edited: the owner's now
         adoptModelSettings(settings);
-        state.modelsDirty = true;
-        markStepEdited();
+        markStepEdited({ refreshPreview: true });
     } });
 
     // A built-in key's choice (OpenAI's API) stands under its field and joins the draft (settings_provider_cards.js).
@@ -174,21 +177,38 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return { ...onboardingSettingsDraft({ state, providerFields: PROVIDER_FIELDS,
             budgetFields: BUDGET_FIELDS, modelSlots: MODEL_SLOTS, trim }), ...keyChoices.draft() };
     }
-    function previewDraft() {  // blank where a slot is asked again, only beside a Main asked again or blank (the server proposes only there)
+    function previewDraft() {
         const draft = draftSettings(), main = MODEL_SLOTS.find((slot) => slot.slot === 'main');
-        if (!state.skipSubscriptionPresets && !state.modelsDirty && main && (!draft[main.settingKey] || asked(main)))
-            MODEL_SLOTS.filter(asked).forEach((slot) => { draft[slot.settingKey] = ''; });
-        return draft;
+        const slots = MODEL_SLOTS.filter(mayProposeModel);
+        // Ask again only when the declaration will request live presets. An API/local-only read must see the held Main.
+        if (state.agentsConnected.length > 0 && !state.skipSubscriptionPresets && main && (!draft[main.settingKey] || asked(main)))
+            slots.filter(asked).forEach((slot) => { draft[slot.settingKey] = ''; });
+        return { ...draft, propose_models: slots.map((slot) => slot.settingKey) };
     }
 
+    // The answer is made for the request with its proposals applied. Where the wizard would hold something else (a slot
+    // asked again that the catalog no longer fills keeps its last value), exactly the held values are asked once more.
+    function heldPreview(request, answer) {
+        const proposed = answer?.model_settings || {};
+        const compiled = { ...request, ...proposed };
+        const held = Object.fromEntries(MODEL_SLOTS.map((slot) => [slot.settingKey,
+            mayProposeModel(slot) && slot.settingKey in proposed ? proposed[slot.settingKey] : trim(state[slot.stateKey])]));
+        return MODEL_SLOTS.some(({ settingKey }) => held[settingKey] !== compiled[settingKey])
+            ? { ...request, ...held, propose_models: [] } : null;
+    }
+
+    // `settings` is the roles editor's whole draft (collect()): a map it leaves out is empty, never unchanged, so an
+    // override cleared to Auto, a pin removed or a tier cleared leaves this draft too.
     function adoptModelSettings(settings = {}) {
         MODEL_SLOTS.forEach((slot) => {
             if (slot.settingKey in settings) state[slot.stateKey] = settings[slot.settingKey];
         });
-        if ('OUROBOROS_MODEL_ACCOUNTS' in settings) state.modelAccounts = modelRoleMap(settings.OUROBOROS_MODEL_ACCOUNTS);
-        if ('OUROBOROS_MODEL_CONTEXT_WINDOWS' in settings) state.modelContextWindows = modelRoleMap(settings.OUROBOROS_MODEL_CONTEXT_WINDOWS);
+        state.modelAccounts = modelRoleMap(settings.OUROBOROS_MODEL_ACCOUNTS);
+        state.modelContextWindows = modelRoleMap(settings.OUROBOROS_MODEL_CONTEXT_WINDOWS);
         if (PROCESSING_PREFERENCE_KEY in settings) state.processingPreference = settings[PROCESSING_PREFERENCE_KEY];
-        if (MODEL_PROCESSING_PREFERENCES_KEY in settings) state.modelProcessingPreferences = modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]);
+        if (MODEL_PROCESSING_PREFERENCES_KEY in settings || state.modelProcessingPreferences !== undefined) {
+            state.modelProcessingPreferences = modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]);
+        }
         agentsStep?.setProcessingPreference(state.processingPreference);
     }
 
@@ -213,15 +233,18 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     // in a slot still ours, and stays ours: a saved or edited slot, blank included, is kept (#2969).
     function applySetupPreview(response) {
         if (!state.skipSubscriptionPresets) state.presetFailure = null;
-        if (!state.modelsDirty && response.model_settings) {  // an adoption reloads the roles editor: never under an owner's edit
-            const previous = JSON.stringify(draftSettings());
-            MODEL_SLOTS.filter((slot) => slot.settingKey in response.model_settings && ours(slot.stateKey))
+        if (response.model_settings) {
+            const patch = {};
+            MODEL_SLOTS.filter((slot) => slot.settingKey in response.model_settings && mayProposeModel(slot))
                 .forEach((slot) => {
                     const value = response.model_settings[slot.settingKey];
-                    if (value !== state[slot.stateKey]) previewed[slot.stateKey] = value;
+                    if (value !== state[slot.stateKey]) {
+                        previewed[slot.stateKey] = value;
+                        patch[slot.settingKey] = value;
+                    }
                     state[slot.stateKey] = proposedModels[slot.stateKey] = value;
                 });
-            if (JSON.stringify(draftSettings()) !== previous) loadModelRoles();
+            if (Object.keys(patch).length) modelRoles.adoptProposal(patch, { mainConnectionChoice: mainConnectionChoice() });
         }
         if (Array.isArray(response.items)) adoptModelCatalog(response);
         state.spendGaps = response.known_spend_gaps;  // what this draft's limits cannot count, said on the limits step
@@ -229,9 +252,13 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         refreshSummary();
     }
 
-    function loadModelRoles() {  // a Main still on a key that does not serve, among several named ones, asks which (#2969)
-        const { choice } = connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, state.mainModel, keyChoices.profileOf);
-        modelRoles.load({ ...draftSettings(), _meta: { main_connection_choice: ours('mainModel') ? choice : null } }, { ...SETUP_CONTRACT,
+    function mainConnectionChoice() {  // a Main still on a key that does not serve, among several named ones, asks which (#2969)
+        if (!ours('mainModel')) return null;
+        return connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, state.mainModel, keyChoices.profileOf).choice;
+    }
+
+    function loadModelRoles() {
+        modelRoles.load({ ...draftSettings(), _meta: { main_connection_choice: mainConnectionChoice() } }, { ...SETUP_CONTRACT,
             modelSlots: MODEL_SLOTS.map((slot) => ({ ...slot, settingsToggleId: '' })) });
     }
 
@@ -351,15 +378,20 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (back) back.disabled = state.saving || state.preparingRecovery || STEP_ORDER.indexOf(state.currentStep) === 0;
     }
 
-    function markStepEdited() {
+    function markStepEdited({ refreshPreview = false } = {}) {
         state.error = '';
+        // After the preview refused this draft, a model edit asks again while Main awaits its first proposal: Continue
+        // cannot ask then. A provider's failure waits for Retry model discovery or a status change, never for each edit.
+        const askAgain = refreshPreview && agentsStep?.previewFailure?.code === 'invalid_onboarding_settings'
+            && ours('mainModel') && !trim(state.mainModel);
         // The preview owns generated rows only. Invalidate any response that
         // started against the previous provider/local/model/settings draft;
         // an owner-edited actor list ignores this through its own dirty gate.
-        agentsStep?.invalidateGeneratedPreview();
+        agentsStep?.invalidateGeneratedPreview({ refresh: refreshPreview });
         // Key rows read their facts from this draft: a legacy pair's row follows the OpenAI key beside it.
         connectionsEditor?.refresh(draftSettings());
         syncCurrentStepActionState();
+        if (askAgain) void agentsStep.refreshSubagentsPreview();
     }
 
     function applyPresetSelection(presetId) {
@@ -406,7 +438,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     // Our slots take the profile's defaults on the key the draft's proposals name, Main's own once the owner set it.
     function applyModelDefaults() {
-        const localMain = hasLocalModel() && LOCAL_ROUTING_MODES.find((mode) => mode.value === state.localRoutingMode)?.flags?.[0];
+        const localMain = localSlot('main');
         if (localMain && ours('visionModel')) state.visionModel = proposedModels.visionModel = '';  // Vision follows a local Main
         if (hasModelSubscription()) return;
         const main = ours('mainModel') ? '' : state.mainModel;
@@ -544,10 +576,30 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         renderLocalStatus();
     }
 
+    function adoptLocalStatus(report) {
+        const next = localCapabilityHold(localChanges ? null : report);
+        if (next === localHold) return;
+        localHold = next;
+        if (!disposed && state.currentStep === 'models') modelRoles.refreshResponseBindings();
+    }
+
+    function beginLocalChange() {
+        localChanges++;
+        statusRead++;
+        adoptLocalStatus(null);
+    }
+
+    function endLocalChange() {
+        if (--localChanges === 0 && !disposed) void updateLocalStatus();
+    }
+
     async function updateLocalStatus() {
         if (!LOCAL_RUNTIME_CONTROLS) return;
+        const read = ++statusRead;
         try {
             const data = await apiRequest('/api/local-model/status', { cache: 'no-store' });
+            if (read !== statusRead || disposed) return;
+            adoptLocalStatus(data);
             const isReady = data.status === 'ready';
             let text = 'Status: ' + ((data.status || 'offline').charAt(0).toUpperCase() + (data.status || 'offline').slice(1));
             if (data.status === 'ready' && data.context_length) text += ` (ctx: ${data.context_length})`;
@@ -561,6 +613,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             state.localStatusTone = isReady ? 'ok' : (data.status === 'error' ? 'error' : 'muted');
             renderLocalStatus();
         } catch (error) {
+            if (read !== statusRead || disposed) return;
+            adoptLocalStatus(null);
             state.localRuntimeReady = state.localRuntimeRunning = false;
             state.localStatusText = `Status: Error - ${error.message}`;
             state.localStatusTone = 'error';
@@ -572,7 +626,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return {
             source: trim(state.localSource),
             filename: trim(state.localFilename),
-            port: 8766,
+            port: savedSettings.LOCAL_MODEL_PORT,
             n_gpu_layers: Number.isNaN(parseInt(state.localGpuLayers, 10)) ? -1 : parseInt(state.localGpuLayers, 10),
             n_ctx: parseInt(state.localContextLength, 10) || 80000,
             chat_format: trim(state.localChatFormat),
@@ -723,7 +777,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     adoptSources();
                     syncCurrentStepActionState();
                 },
-                previewPayload: previewDraft,
+                previewPayload: previewDraft, heldPreview,
                 providerProfiles: PROVIDER_PROFILES,
                 supportsScopes, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed,
                 onSubagentsChange: (setting) => { state.availableSubagents = setting; },
@@ -1085,7 +1139,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             connectionsEditor.load({ ...draftSettings(), _meta: { policy_state: { deployment: bootstrap.deployment } } }, { modelSlots: MODEL_SLOTS });
             // Back remounts the draft, not what is saved: a consent box SHOWS the draft, a Test adds only what differs from what is
             // stored. The editor reads settings keys and INITIAL_STATE has state keys, so the saved state goes through the draft's projection.
-            connectionsEditor.rebaseConsent(onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim }));
+            connectionsEditor.rebaseConsent(savedSettings);
             // Show and Test must still
             // use edited values locally rather than look up an unsaved row's key.
             panel.querySelectorAll('[data-connection-row][data-uid]').forEach((row) => {
@@ -1143,6 +1197,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     render();
                     return;
                 }
+                beginLocalChange();
                 setLocalTestResult('', 'muted');
                 try {
                     const resp = await fetch('/api/local-model/start', {
@@ -1161,20 +1216,22 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                         );
                     } else if (data.error) {
                         setLocalTestResult(`Start failed: ${data.error}`, 'error');
-                    } else {
-                        updateLocalStatus();
                     }
                 } catch (error) {
                     setLocalTestResult(`Start failed: ${error.message}`, 'error');
+                } finally {
+                    endLocalChange();
                 }
             });
             document.getElementById('wizard-local-stop')?.addEventListener('click', async () => {
+                beginLocalChange();
                 try {
                     await apiRequest('/api/local-model/stop', { method: 'POST' });
                     setLocalTestResult('', 'muted');
-                    updateLocalStatus();
                 } catch (error) {
                     setLocalTestResult(`Stop failed: ${error.message}`, 'error');
+                } finally {
+                    endLocalChange();
                 }
             });
             document.getElementById('wizard-local-test')?.addEventListener('click', async () => {
@@ -1195,6 +1252,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function bindModelsStep() {
+        if (hasLocalModel()) startLocalStatusPolling();
         discovery.accept();
         if (!supportsScopes()) void discovery.full();
         bindCompatibleModelLoader(draftSettings, (source, items) => {

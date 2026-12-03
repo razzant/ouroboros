@@ -1624,3 +1624,44 @@ def test_forced_finals_read_intermediate_and_unusable_terminals_as_incomplete():
                                               "response_status": "completed"})
     assert not forced_response_is_incomplete({"finish_reason_present": True, "finish_reason": "max_output_tokens",
                                               "response_status": "incomplete"}, completion_request=True)
+
+
+@pytest.mark.parametrize(("finish_reason", "expected_marker"), [
+    ("length", "NOT STARTED"),
+    ("tool_calls", "TOOL_ARG_ERROR"),
+])
+def test_cut_tool_call_canonical_preserved_while_openai_compatible_wire_normalizes(
+    tmp_path, loop_env, no_sleep, finish_reason, expected_marker,
+):
+    """#4028 + wire-continuity contract: a cut/malformed tool call stays verbatim in canonical ctx.messages
+    with its host notice (NOT STARTED for length, TOOL_ARG_ERROR for tool_calls), while the next
+    openai-compatible outbound wire payload wraps the malformed string into a strict JSON object without
+    mutating canonical history."""
+    from ouroboros.llm import LLMClient
+
+    truncated_args = '{"cmd": "python3 -c \'print(123)'
+    cut_call = _reply(
+        "",
+        {"response_finish_reason": finish_reason},
+        tool_calls=[{"id": "call_cut", "type": "function", "function": {"name": "run_shell", "arguments": truncated_args}}],
+    )
+    llm = _ScriptedLLM(cut_call, OK_RESPONSE)
+    kwargs = _loop_kwargs(tmp_path, llm, [])
+    result, _usage, _trace = run_llm_loop(**kwargs)
+    assert result == "done" and llm.calls == 2
+
+    canonical = kwargs["tools"]._ctx.messages
+    asst_with_cut = next(m for m in canonical if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert asst_with_cut["tool_calls"][0]["function"]["arguments"] == truncated_args
+    tool_err = next(m for m in canonical if m.get("role") == "tool" and m.get("tool_call_id") == "call_cut")
+    assert expected_marker in str(tool_err.get("content") or "")
+
+    client = LLMClient(api_key="x")
+    wire_kwargs = client._build_remote_kwargs(
+        {"provider": "openai-compatible", "resolved_model": "bonsai-2.5", "supports_openrouter_extensions": False},
+        canonical, "low", 128, "auto", None, None, skip_capability_fetch=True,
+    )
+    wire_asst = next(m for m in wire_kwargs["messages"] if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert json.loads(wire_asst["tool_calls"][0]["function"]["arguments"]) == {"raw": truncated_args}
+    # Canonical transcript remains untouched after wire serialization.
+    assert asst_with_cut["tool_calls"][0]["function"]["arguments"] == truncated_args
