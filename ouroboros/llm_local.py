@@ -402,7 +402,7 @@ class _LocalLaneMixin:
         msg = (choices[0] if choices else {}).get("message") or {}
 
         # A Gemma 4 reply, one in its grammar from its first marker, is read whole (``local_reply_grammar``), from where
-        # the rendered prompt left the model: the thought the count saw it open, if any. Any other reply as before.
+        # the rendered prompt left the model: the thought the count saw it write, if any. Any other reply as before.
         opened = _exact_local_measurement(local_target, candidate).get("opened_thought")
         gemma4 = read_gemma4_reply(msg, clean_tools, opened=str(opened or ""), tool_choice=candidate.get("tool_choice"))
         if gemma4 is not None:

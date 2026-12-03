@@ -4,9 +4,10 @@ The built-in server's generic Jinja handler (llama-cpp-python 0.3.38 ``llama_cha
 generated as the reply's content: it parses no call and separates no reasoning. Qwen's ``<tool_call>`` blocks and
 ``<think>`` reasoning are read where they always were (``LLMClient._parse_tool_calls_from_content``,
 ``llm_local._split_leading_reasoning``). This module reads only a reply that is Gemma 4's from its first token: the
-reply, continued from the thought the rendered prompt left open (``opened_thought``), starts with a Gemma 4 marker,
+reply, continued from what the rendered prompt already wrote of it (``opened_thought``), starts with a Gemma 4 marker,
 ``<|channel>`` or ``<|tool_call>``. No model name, family or template chooses (BIBLE P5: a wire protocol is read in
-code); every other reply is read as it was before.
+code); every other reply is read as it was before, a Qwen template's reply among them: it continues the ``<think>`` its
+prompt wrote.
 
 Such a reply is read in its template's order: a thought, then calls; the answer comes after the tool responses (the
 Gemma 4 template in ``tests/fixtures/local_reasoning/``, :232-263, :322-349). Its leading thought channels
@@ -54,6 +55,10 @@ log = logging.getLogger("ouroboros.llm")
 GEMMA4_CALL, GEMMA4_CALL_END, GEMMA4_STRING = "<|tool_call>", "<tool_call|>", '<|"|>'
 GEMMA4_OPEN, GEMMA4_CLOSE = "<|channel>", "<channel|>"
 GEMMA4_THOUGHT = GEMMA4_OPEN + "thought\n"  # how the template opens a thought (:236) and may end a prompt (:386-388)
+# What a template's generation prompt may already write of the reply: Gemma 4's thought, left open after a tool
+# response with reasoning on, and a Qwen template's ``<think>``, opened with reasoning on or written empty with it off
+# (the shipped presets' templates in tests/fixtures/local_reasoning/, their generation prompts).
+PREFILLS = (GEMMA4_THOUGHT, "<think>\n", "<think>\n\n</think>\n\n")
 GEMMA4_CALL_ID = "call_gemma4_"  # the ids this reader gives its calls; the built-in server renders by them
 _LABEL = GEMMA4_OPEN + "thought"
 _SPACE = re.compile(r"[ \t\r\n]*")
@@ -66,10 +71,9 @@ _STRUCTURE = (":", ",", "{", "}", "[", "]", GEMMA4_STRING)
 
 
 def opened_thought(prompt: str) -> str:
-    """The thought a rendered prompt ends inside, else ``""``: Gemma 4's template leaves one open after a tool response
-    with reasoning on (:386-388), and the reply continues within it. The built-in server's count reports it
-    (``local_model_server.measure_chat_input``)."""
-    return GEMMA4_THOUGHT if prompt.endswith(GEMMA4_THOUGHT) else ""
+    """The thought a rendered prompt ends with (``PREFILLS``: open, or Qwen's written empty), else ``""``: the reply
+    continues it. The built-in server's count reports it (``local_model_server.measure_chat_input``)."""
+    return next((prefill for prefill in PREFILLS if prompt.endswith(prefill)), "")
 
 
 def _joined(*parts: str) -> str:

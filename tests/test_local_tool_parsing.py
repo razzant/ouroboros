@@ -1279,35 +1279,45 @@ QWEN_CORPUS = [
     ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML,
      ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML, None, None, [])),
     ("<think>\nplan\n</think>\n" + _READ_FILE_XML + "\nDone.", (_READ_FILE_XML + "\nDone.", None, "plan", [])),
+    # Review gtc-r2, Opus N2: reasoning the template opened that starts with Gemma 4's own opener; and replies that
+    # start with a Gemma 4 marker. The prompt's own <think> comes first, so the Gemma 4 reader never reads them.
+    ("<|channel>thought is how Gemma opens; I am Qwen.\n</think>\n\nAnswer: no.",
+     ("Answer: no.", None, "<|channel>thought is how Gemma opens; I am Qwen.", [])),
+    ("<|channel>thought opens, <channel|> closes.\n</think>\n\nAnswer: both.",
+     ("Answer: both.", None, "<|channel>thought opens, <channel|> closes.", [])),
+    (GCALL, (GCALL, None, None, [])),
+    ("<|channel>thought\nThe time.<channel|>" + GCALL, ("<|channel>thought\nThe time.<channel|>" + GCALL, None, None, [])),
 ]
 
 
 @pytest.mark.parametrize("reply,expected", QWEN_CORPUS, ids=[f"reply-{i}" for i in range(len(QWEN_CORPUS))])
+@pytest.mark.parametrize("effort", ["medium", "none"])
 @pytest.mark.parametrize("name", sorted(QWEN_TEMPLATES))
 def test_a_qwen_reply_is_read_and_goes_back_exactly_as_the_target_reads_and_renders_it(tmp_path, monkeypatch, name,
-                                                                                    reply, expected):
+                                                                                    effort, reply, expected):
     """The owner's choice for this reader: the shipped presets' parsing does not change by a byte. On each shipped
-    preset's template and the stand's, the reply reads as the target reads it, and the next request, its call
-    replayed, renders byte for byte as the target's formatter call renders it; the one change on that wire is the
-    documented switch Main's own work sends (``enable_thinking`` true at medium)."""
+    preset's template and the stand's, with reasoning on (the prompt opens ``<think>``) and off (it writes the empty
+    one), the reply reads as the target reads it, and the next request, its call replayed, renders byte for byte as
+    the target's formatter call renders it; the one change on that wire is the documented switch Main's own work sends
+    (``enable_thinking`` true at medium)."""
     from ouroboros.local_model_server import served_formatter_call
 
     render = _vendor_render(QWEN_TEMPLATES[name])
     tools = [_tool("read_file", {"path": {"type": "string"}, "limit": {"type": "integer"}}), _tool("get_time")]
     ask = _local_lane(tmp_path, monkeypatch, [reply, reply], template=QWEN_TEMPLATES[name])
     rows = [{"role": "user", "content": "Read /x."}]
-    message, payload = ask(rows, tools)
+    message, payload = ask(rows, tools, effort=effort)
     assert (message["content"], message.get("reasoning"), message.get("reasoning_content"), _calls(message)) == expected
     assert set(message) <= {"role", "content", "tool_calls", "reasoning", "reasoning_content"}
     follow = rows + [message] + [{"role": "tool", "tool_call_id": call["id"], "content": "ok"}
                                  for call in message.get("tool_calls") or []]
-    _next, payload = ask(follow, tools)
+    _next, payload = ask(follow, tools, effort=effort)
     vendor = _as_the_vendor_reads(payload)
     assert served_formatter_call(render)(None, **vendor) == _the_targets_formatter_call(render)(None, **vendor)
-    assert payload.get("extra_body") == {"chat_template_kwargs": {"enable_thinking": True}}
+    assert payload.get("extra_body") == {"chat_template_kwargs": {"enable_thinking": effort != "none"}}
 
 
-@pytest.mark.parametrize("reply,expected,targets", [
+@pytest.mark.parametrize("reply,gemma4,targets", [
     ("<|channel>thought is how Gemma opens; I am Qwen.\n</think>\n\nAnswer: no.",
      ("", "is how Gemma opens; I am Qwen.\n</think>\n\nAnswer: no.", []),
      ("Answer: no.", "<|channel>thought is how Gemma opens; I am Qwen.", [])),
@@ -1315,14 +1325,15 @@ def test_a_qwen_reply_is_read_and_goes_back_exactly_as_the_target_reads_and_rend
      ("closes.\n</think>\n\nAnswer: both.", "opens,", []),
      ("Answer: both.", "<|channel>thought opens, <channel|> closes.", [])),
 ], ids=["thought-never-closed", "thought-closed"])
-def test_a_reply_whose_first_marker_is_gemma4s_is_read_by_its_reader_whatever_wrote_it(tmp_path, monkeypatch, reply,
-                                                                                    expected, targets):
-    """Review gtc-r2, Opus N2: a Qwen reply whose reasoning starts with Gemma 4's opener. The reader engages on the
-    reply's first marker, and no prompt opened a Gemma 4 thought, so it reads the reply as Gemma 4's; the target
-    splits it at ``</think>`` (``targets``). The r3 report names this departure from a byte-equal Qwen path."""
-    ask = _local_lane(tmp_path, monkeypatch, [reply], template=QWEN_TEMPLATES["qwen36-35b-a3b"])
-    message, _payload = ask([{"role": "user", "content": "go"}], [_tool("get_time")])
-    assert _shown(message) == expected != targets
+def test_the_prompts_own_start_of_the_reply_decides_which_reader_reads_it(tmp_path, monkeypatch, reply, gemma4,
+                                                                         targets):
+    """Review gtc-r2, Opus N2. Behind a Qwen preset's prompt, which writes ``<think>``, a reply starting with Gemma 4's
+    opener is Qwen's reasoning and reads as the target reads it; where nothing says what the prompt wrote (no exact
+    count), its first marker is Gemma 4's and the Gemma 4 reader reads it, whatever model wrote it."""
+    for template, expected in ((QWEN_TEMPLATES["qwen36-35b-a3b"], targets), (None, gemma4)):
+        ask = _local_lane(tmp_path, monkeypatch, [reply], template=template)
+        message, _payload = ask([{"role": "user", "content": "go"}], [_tool("get_time")])
+        assert _shown(message) == expected, template
 
 
 def test_setups_test_reads_a_gemma4_call_in_the_mode_main_works_in(monkeypatch, tmp_path):

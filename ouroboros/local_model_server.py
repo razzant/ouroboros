@@ -257,7 +257,7 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
         return {**result, "reason": f"formatter_measurement_failed:{type(error).__name__}"}
     return {**result, "supported": True, "input_is_exact": True, "input_tokens": len(tokens),
             "output_limit_enforced": True, "reasoning_included_in_limit": True, "reason": None,
-            # The thought the prompt ends inside, where the reply starts (``local_reply_grammar``); no prompt text.
+            # The thought the prompt ends with, which the reply continues (``local_reply_grammar``); no prompt text.
             "opened_thought": opened_thought(formatted.prompt),
             "tokenizer_template_provenance": {
                 "source": "serving_llama_formatter", "library_version": llama_cpp.__version__,
