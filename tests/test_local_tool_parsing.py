@@ -1047,7 +1047,7 @@ GEMMA4_STAYS_TEXT = [
     f"<|tool_call>call:get_time{{{Q}[a]{Q}:1}}<tool_call|>",
     f"<|tool_call>call:get_time{{{Q}a{{b}}{Q}:1}}<tool_call|>",
     f"<|tool_call>call:get_time{{{Q} a{Q}:1}}<tool_call|>",
-    f"<|tool_call>call:get_time{{'\"a\"':1}}<tool_call|>",
+    "<|tool_call>call:get_time{'\"a\"':1}<tool_call|>",
     f"<|tool_call>call:get_time{{{Q}{Q}:1}}<tool_call|>",
     f"<|tool_call>call:get_time{{a{Q}b:1}}<tool_call|>",
 ]
