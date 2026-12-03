@@ -278,6 +278,21 @@ def process_groups_have_live_members(pgids: "set[int]") -> Optional[dict[int, bo
         return None  # unreadable is never an empty tree; no ps fallback here
 
 
+KILLED_GROUP_SETTLE_SEC = 1.0  # physical bound: SIGKILLed members finishing their exit, not a judgment
+
+
+def settle_retirement(retire, group_killed: bool) -> bool:
+    """Retire once, or, right after the caller's own SIGKILL of the group, until ``retire()`` holds or the settle bound.
+
+    A member killed a moment ago can still be exiting when the census reads it (state not yet Z), which reads as a
+    live witness; one pass then left the exited leader retained until some later probe. Nothing is signalled again
+    and liveness stays fail-closed: a group still live at the bound stays retained, as before."""
+    deadline = time.monotonic() + (KILLED_GROUP_SETTLE_SEC if group_killed else 0.0)
+    while not (retired := retire()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return retired
+
+
 def _unattributed_candidate(pid: int, since_ticks: int) -> bool:
     """Select plausible unreadable strangers for disclosure, never membership.
 

@@ -32,6 +32,7 @@ from typing import Any, Callable, List, Mapping, Optional
 
 from ouroboros.platform_layer import kill_process_tree, request_process_tree_kill, scrub_repo_from_pythonpath, subprocess_new_group_kwargs
 from ouroboros.process_identity import process_kernel_birth
+from ouroboros.process_containment import settle_retirement
 from ouroboros.platform_layer import (
     IS_WINDOWS,
     WINDOWS_CREATE_SUSPENDED,
@@ -383,8 +384,8 @@ def _tracked_subprocess_run(cmd, **kwargs):
             _kill_process_group(proc)
             proc.wait(timeout=5)
         raise
-    finally:
-        retire_tracked(proc)
+    finally:  # after this wait's own group kill its members may still be exiting: retirement re-reads briefly
+        settle_retirement(lambda: retire_tracked(proc), isinstance(ended, (subprocess.TimeoutExpired, CommandStopped)))
         if lease is not None:
             attach_memory_facts(ended, lease.finish(proc.pid), proc)  # after retire_tracked: the kernel's counts
         if proc.poll() is not None:
@@ -945,8 +946,6 @@ def _executor_can_run_cwd(ctx: ToolContext, work_dir: pathlib.Path) -> bool:
 def _publish_finished_process_facts(ctx, res, started_ts) -> int:
     """Typed process facts (R5) for a returned child, measured structurally —
     never re-derived from prose. Returns the child's lifetime in ms."""
-    import time
-
     from ouroboros.tools.process_facts import (
         active_resolved_runtime,
         publish_process_facts,

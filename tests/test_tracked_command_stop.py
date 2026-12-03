@@ -48,8 +48,66 @@ def test_stop_now_kills_the_whole_group_and_keeps_the_output_so_far(tmp_path):
     assert time.monotonic() - started < 5, "within a poll of the Stop, not the 30 s the command asked for"
     assert "before" in stopped.value.output and "after" not in stopped.value.output
     shell, child = (int((tmp_path / name).read_text()) for name in ("shell.pid", "child.pid"))
-    assert _gone(shell, child), "the background grandchild went with its group"
+    assert _gone(shell, child), ("the background grandchild went with its group, and its leader was retired",
+                                 _stat_rows(shell, child))
     assert not any(proc.poll() is None for proc in shell_process._active_subprocesses)
+
+
+def _stat_rows(*pids):
+    """state, ppid, pgid of each pid still in /proc (Linux), for a recurrence's own evidence."""
+    rows = {}
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                rows[pid] = handle.read().rpartition(b")")[2].split()[:3]
+        except OSError as exc:
+            rows[pid] = type(exc).__name__
+    return rows
+
+
+def _census_live_first(monkeypatch, reads):
+    """The group census answers "live" for the first ``reads`` reads of each group, as it does while a just-SIGKILLed
+    member is still exiting (state not yet Z), then reads the real /proc again."""
+    from ouroboros import process_containment
+
+    real, seen = process_containment.process_group_has_live_members, []
+
+    def census(pgid):
+        seen.append(pgid)
+        return True if seen.count(pgid) <= reads else real(pgid)
+
+    monkeypatch.setattr(process_containment, "process_group_has_live_members", census)
+    return seen
+
+
+@posix_sh
+@pytest.mark.parametrize("still_live", [False, True], ids=["member-still-exiting", "group-stays-live"])
+def test_stop_now_retires_its_killed_group_once_the_census_settles_and_never_while_it_reads_live(
+        tmp_path, monkeypatch, still_live):
+    """After Stop now's own group kill a member may still be exiting when the census first reads it: retirement reads
+    again within the settle bound and then consumes the leader (the census settled), but a group the census keeps
+    reading live stays retained with its leader waitable, the stop still prompt (liveness stays fail-closed)."""
+    from ouroboros.platform_layer import observe_child_exit
+    from ouroboros.process_containment import KILLED_GROUP_SETTLE_SEC
+
+    seen = _census_live_first(monkeypatch, 10**6 if still_live else 1)
+    started = time.monotonic()
+    with pytest.raises(CommandStopped):
+        _run(tmp_path, "sleep 30 & echo $$ > shell.pid; wait", timeout=60, stop=lambda: time.monotonic() - started > 1.0)
+    assert time.monotonic() - started < 3 + KILLED_GROUP_SETTLE_SEC
+    shell = int((tmp_path / "shell.pid").read_text())
+    retained = [proc for proc in shell_process._active_subprocesses if proc.pid == shell]
+    if not still_live:
+        assert seen.count(shell) >= 2 and not retained and _gone(shell), "a second read settled the killed group"
+        return
+    assert seen.count(shell) >= 2, "the settle bound read again before giving up"
+    assert retained and observe_child_exit(shell)[0] == shell, "a group still reading live keeps its leader"
+    monkeypatch.undo()
+    deadline = time.monotonic() + 5
+    while not shell_process.retire_tracked(retained[0]):
+        assert time.monotonic() < deadline, "the real census never settled the killed group"
+        time.sleep(0.01)
+    assert _gone(shell)
 
 
 @posix_sh
