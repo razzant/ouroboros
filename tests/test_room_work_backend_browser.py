@@ -109,8 +109,9 @@ class ScriptedModel:
         return [*self.release, *self.ask]
 
     def marker(self, payload):
-        text = "\n".join(_user_text(m) for m in payload.get("messages") or []
-                         if isinstance(m, dict) and m.get("role") == "user")
+        from tests.system_e2e.harness import turn_texts
+
+        text = "\n".join(turn_texts(payload))  # the host context notice lists the other works: never a work's own words
         return next((name for name in self.markers() if name in text), "OTHER")
 
     def main_calls(self, marker):
