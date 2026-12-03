@@ -1032,7 +1032,7 @@ def test_loop_parallel_executor_crash_preserves_input_order_and_typed_trace(
         def get_timeout(_name):
             return 1
 
-    def crash(_tools, tc, _drive_logs, _timeout_sec, _task_id, _stateful_executor):
+    def crash(_tools, tc, _drive_logs, _timeout_sec, _task_id, _stateful_executor, _slot=None):
         call_id = tc["id"]
         calls.append(call_id)
         raise RuntimeError(f"boom-{call_id}")

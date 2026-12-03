@@ -102,6 +102,7 @@ def typed_result_facts(row: Mapping[str, Any]) -> Dict[str, Any]:
         facts["status"] = str(status)
     if code:
         facts["code"] = str(code)
+    facts.update({key: meta[key] for key in ("control_reason", "invocation_not_started") if key in meta})
     facts.update({key: meta[key] for key in PROCESS_FACT_KEYS if key in meta})
     if verification := compact_verification(meta.get("verification")):
         facts["verification"] = verification

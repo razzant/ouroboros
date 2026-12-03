@@ -1,7 +1,7 @@
 ---
 name: openai_realtime
 description: OpenAI native Realtime audio, images and tools over the host's ordinary selected context.
-version: 0.1.15
+version: 0.1.16
 type: extension
 runtime: python3
 entry: plugin.py
@@ -32,7 +32,13 @@ each utterance itself (2026-11-28: a pinned code that was not the one spoken
 translated the speech into it), and an instruction line says so. A call that
 records new languages changes transcription in place (`update_languages`): its own
 session.update, alone on the wire until echoed; instructions, tools and history are
-not rewritten, so the cached prefix stays cached (measured 2026-11-28). A refusal or a
+not rewritten, so the cached prefix stays cached (measured 2026-11-28). A code the
+transcriber refuses (invalid_value naming our event id on the transcription language,
+recorded 2026-11-28) is asked once more with no code -- at the opening setup the whole
+setup once, at a change only the transcription setting -- and once the echo confirms
+the model and auto-detection, recognition detects each utterance and the session says
+so (the change answers `()`, the setup sets `recognition_held`); the recorded list
+itself is never rewritten by a refusal. Any other refusal or a
 disagreeing echo leaves the session as it was and reports nothing applied; a
 request withdrawn before its write is never sent, and a written one that is never
 answered keeps holding the wire (`language_update_unanswered`) until the call
