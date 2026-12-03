@@ -558,6 +558,52 @@ def test_a_notice_waits_while_the_shade_owns_a_short_screen(room_ui):
     assert not back["waits"] and back["stack"]["top"] >= back["shade"]["bottom"], ("whole below the Shade again", back)
     assert back["toast"]["bottom"] <= back["screen"], back
 
+
+# The open sheet, the room's shown composer with its field and Send (what a press at the centre of each reaches), and
+# the page's stack with its notices, whether it waits (held as under a modal).
+_BELOW_THE_SHEET = """([scope, selector]) => {
+    const root = document.querySelector(scope === 'main' ? '#page-chat' : '#project-panel');
+    const shown = (el) => Boolean(el) && el.getClientRects().length > 0 && el.getBoundingClientRect().height > 0;
+    const box = (el) => (shown(el) ? el.getBoundingClientRect().toJSON() : null);
+    const area = [...root.querySelectorAll('#chat-input-area, .chat-input-area')].find(shown);
+    const parts = [...(area?.querySelectorAll('.chat-field textarea, .chat-send-inline') || [])].filter(shown).map((el) => {
+        const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, at = document.elementFromPoint(x, y);
+        return { name: el.localName, y, reached: Boolean(at) && el.contains(at), notice: Boolean(at?.closest('.toast')) }; });
+    const stack = document.getElementById('toast-stack');
+    return { sheet: box(document.querySelector(selector)), composer: box(area), parts, waits: stack.hasAttribute('data-held'),
+        stack: box(stack), notices: [...stack.querySelectorAll('.toast:not(.is-hiding)')].map(box) }; }"""
+
+
+@pytest.mark.parametrize("room,sheet", [("main", "list"), ("main", "shade"), ("project", "list")])
+def test_a_page_notice_below_a_rooms_sheet_never_stands_on_its_composer(room_ui, room, sheet):
+    """A phone held sideways leaves a room little height: its open work list or consciousness sheet reaches down to the
+    composer, where a page notice lowered below the sheet would stand on the field and Send. It waits there instead,
+    held as under a modal (or stands whole above the composer where there is room), and the field and Send take their
+    presses (owner 30.11.2026: a notice leaves other available controls reachable). Both sheets hang in their bar's
+    anchor, away from the composer: toast.js finds the room around them, Main's page or the Project panel."""
+    page, _transport = _open(room_ui, width=844, height=390, theme="dark", room=room, has_touch=True, scripts=(VIEWPORT,))
+    if sheet == "list":
+        _open_list(page, room)
+        selector = f"{'#page-chat' if room == 'main' else '#project-panel'} .rw-shade:not(.cx-shade)"
+    else:
+        page.locator("#page-chat .cx-chip:not([hidden])").click()
+        page.wait_for_function("""() => { const s = document.querySelector('#page-chat .cx-shade');
+            return Boolean(s) && !s.hidden && !(s.getAnimations?.() || []).some((a) => a.playState === 'running'); }""")
+        selector = "#page-chat .cx-shade"
+    page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
+        showToast('History could not be saved while offline.', 'info', { ttl: 0, haptic: false }); }""")
+    settle_frames(page)
+    seen = page.evaluate(_BELOW_THE_SHEET, [room, selector])
+    name = f"notice-below-{room}-{sheet}-{room_ui['engine']}"
+    capture(page, name)
+    evidence(name, seen)
+    assert seen["sheet"] and any(part["name"] == "textarea" for part in seen["parts"]), ("the case: sheet and field", seen)
+    assert seen["waits"] or seen["stack"]["top"] >= seen["sheet"]["bottom"] - 0.5, ("never on the sheet", seen)
+    assert all(part["reached"] for part in seen["parts"]), ("the field and Send take their presses", seen)
+    if not seen["waits"]:
+        assert all(notice["bottom"] <= seen["composer"]["top"] + 0.5 for notice in seen["notices"]), (
+            "whole above the composer", seen)
+
 # The list's return after a jump (Back to reading) beside ↓ Scroll to latest above a narrow room's composer, both shown
 # as their owners show them (room_work.js showBack unhides it, chat.js marks ↓ visible): their places are under test,
 # not the jump or the reading position that calls them.
