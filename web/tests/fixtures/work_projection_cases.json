@@ -807,15 +807,17 @@
      "release": "mind",
      "stop": {
       "state": "paused",
-      "requested_by": "owner",
-      "actor": "mind",
-      "actor_task_id": "mind-1",
       "reason": "pause before the update you asked for",
       "requested_at": "2026-10-17T15:00:00Z",
       "cause": "pause",
       "release": "resume",
       "ui_code": "owner_paused",
-      "scope": "tree"
+      "scope": "tree",
+      "by": {
+       "actor": "ouroboros",
+       "text": "pause before the update you asked for",
+       "at": "2026-10-17T15:00:00Z"
+      }
      },
      "refusal": {},
      "members": {
@@ -4165,7 +4167,6 @@
      "release": "mind",
      "stop": {
       "state": "paused",
-      "requested_by": "owner",
       "requested_at": "2026-10-17T15:00:00Z",
       "cause": "pause",
       "release": "resume",
