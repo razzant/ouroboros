@@ -763,7 +763,7 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
     from ouroboros import llm_local, local_model, usage_accounting as ua
     from ouroboros.llm import LLMClient
     from ouroboros.local_model_server import input_fingerprint, served_formatter_call
-    from ouroboros.local_reply_grammar import opened_thought
+    from ouroboros.local_reply_grammar import gemma4_tail
 
     queue, sent = list(replies), []
 
@@ -788,7 +788,7 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
             prompt = render(None, **_as_the_vendor_reads(payload))
             return {**serving, "supported": True, "input_is_exact": True, "input_tokens": 100,
                     "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
-                    "reasoning_included_in_limit": True, "opened_thought": opened_thought(prompt)}
+                    "reasoning_included_in_limit": True, "gemma4_tail": gemma4_tail(prompt)}
 
         manager = SimpleNamespace(serving_context_evidence=lambda **_kwargs: dict(serving),
                                   measure_prepared_input=measure)
@@ -991,12 +991,25 @@ def test_after_a_tool_response_a_reply_is_read_from_where_its_prompt_left_the_mo
         assert _shown(message) == expected, template.name
 
 
-def test_the_count_reports_the_thought_a_prompt_ends_inside_and_no_prompt_text(monkeypatch):
-    """The owned server's count (``measure_chat_input``) says which thought, if any, the rendered prompt ends inside,
-    from the very render generation uses; the prompt's text stays out of the result."""
+_WITH_WORDS = [{**row, "content": "Let me check."} if row["role"] == "assistant" else row for row in _AFTER_A_TOOL_RESULT]
+_GEMMA4_PROMPTS = {  # each situation's messages, and how each of the two Gemma 4 copies ends it, reasoning on / off
+    "user-turn": ([{"role": "user", "content": "What time is it?"}],
+                  {"unsloth": ("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>"),
+                   "google": ("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>")}),
+    "after-a-tool-response": (_AFTER_A_TOOL_RESULT,
+                              {"unsloth": ("<tool_response|><|channel>thought\n", "<tool_response|>"),
+                               "google": ("<tool_response|>", "<tool_response|>")}),
+    "after-a-tool-response-and-words": (_WITH_WORDS, {"unsloth": ("<turn|>\n<|channel>thought\n", "<turn|>\n"),
+                                                      "google": ("<turn|>\n", "<turn|>\n")}),
+}
+
+
+def _counted(monkeypatch, template, messages, switch):
+    """``measure_chat_input``'s result for ``messages`` rendered by ``template``, through the owned server's own count
+    code with a stand-in vendor module (the formatter is the real template behind the server's own formatter call)."""
     import types
 
-    from ouroboros.local_model_server import measure_chat_input
+    from ouroboros.local_model_server import measure_chat_input, served_formatter_call
 
     def handler_from(chat_formatter):
         def handler(**kwargs):
@@ -1009,20 +1022,34 @@ def test_the_count_reports_the_thought_a_prompt_ends_inside_and_no_prompt_text(m
     package.__version__, package.llama_chat_format = "0.3.38", chat_format
     monkeypatch.setitem(sys.modules, "llama_cpp", package)
     monkeypatch.setitem(sys.modules, "llama_cpp.llama_chat_format", chat_format)
-    request = {"messages": copy.deepcopy(_AFTER_A_TOOL_RESULT), "tools": [_tool("get_time")]}
-    for template, switch, opened in ((GEMMA4_TEMPLATE, True, "<|channel>thought\n"), (GEMMA4_TEMPLATE, False, ""),
-                                     (GOOGLE_GEMMA4_TEMPLATE, True, "")):
-        render = _vendor_render(template)
+    render = served_formatter_call(_vendor_render(template))
 
-        def formatter(**kwargs):
-            return SimpleNamespace(prompt=render(**{key: value for key, value in kwargs.items() if value is not None},
-                                                 enable_thinking=switch), added_special=True)
+    def formatter(**kwargs):
+        return SimpleNamespace(prompt=render(None, **{key: value for key, value in kwargs.items() if value is not None},
+                                             enable_thinking=switch), added_special=True)
 
-        model = SimpleNamespace(chat_handler=handler_from(formatter), chat_format="", _chat_handlers={},
-                                n_ctx=lambda: 80000, tokenize=lambda text, **_kwargs: list(range(len(text) // 4)))
-        result = measure_chat_input(model, request)
-        assert result["supported"] and result["opened_thought"] == opened, template.name
-        assert "What time is it?" not in json.dumps(result)
+    model = SimpleNamespace(chat_handler=handler_from(formatter), chat_format="", _chat_handlers={},
+                            n_ctx=lambda: 80000, tokenize=lambda text, **_kwargs: list(range(len(text) // 4)))
+    return measure_chat_input(model, {"messages": copy.deepcopy(messages), "tools": [_tool("get_time")]})
+
+
+@pytest.mark.parametrize("situation", sorted(_GEMMA4_PROMPTS))
+def test_the_count_says_how_a_prompt_ended_only_by_gemma4s_own_tails(monkeypatch, situation):
+    """The owned server's count (``measure_chat_input``) reports, from the very render generation uses, which of Gemma
+    4's own generation-prompt tails the prompt ended with: both Gemma 4 copies in every situation, reasoning on and
+    off; every other template's prompt, the shipped Qwen presets' and the two others included, reports none. The
+    prompt's text stays out of the result."""
+    messages, tails = _GEMMA4_PROMPTS[situation]
+    for copy_name, template in (("unsloth", GEMMA4_TEMPLATE), ("google", GOOGLE_GEMMA4_TEMPLATE)):
+        for switch, expected in zip((True, False), tails[copy_name]):
+            result = _counted(monkeypatch, template, messages, switch)
+            assert result["supported"] and result["gemma4_tail"] == expected, (copy_name, switch)
+            assert "What time is it?" not in json.dumps(result)
+    others = [*QWEN_TEMPLATES.values(), FIXTURES / "llama-cpp-qwen2.5-7b-instruct-chat-template.jinja",
+              FIXTURES / "llama-cpp-llama-3.1-8b-instruct-chat-template.jinja"]
+    for template in others:
+        for switch in (True, False):
+            assert _counted(monkeypatch, template, messages, switch)["gemma4_tail"] == "", (template.name, switch)
 
 
 GEMMA4_STAYS_TEXT = [
@@ -1136,9 +1163,9 @@ def test_gemma4_replies_are_read_in_linear_time(reply):
 
     from ouroboros.local_reply_grammar import read_gemma4_reply
 
-    for opened in ("", "<|channel>thought\n"):
+    for tail in (None, "<|turn>model\n", "<tool_response|><|channel>thought\n"):
         began = time.process_time()
-        read_gemma4_reply({"content": reply}, [_tool("get_time")], opened=opened)
+        read_gemma4_reply({"content": reply}, [_tool("get_time")], tail=tail)
         assert time.process_time() - began < 0.5
 
 
@@ -1327,9 +1354,9 @@ def test_a_qwen_reply_is_read_and_goes_back_exactly_as_the_target_reads_and_rend
 ], ids=["thought-never-closed", "thought-closed"])
 def test_the_prompts_own_start_of_the_reply_decides_which_reader_reads_it(tmp_path, monkeypatch, reply, gemma4,
                                                                          targets):
-    """Review gtc-r2, Opus N2. Behind a Qwen preset's prompt, which writes ``<think>``, a reply starting with Gemma 4's
-    opener is Qwen's reasoning and reads as the target reads it; where nothing says what the prompt wrote (no exact
-    count), its first marker is Gemma 4's and the Gemma 4 reader reads it, whatever model wrote it."""
+    """Review gtc-r2, Opus N2. Behind a Qwen preset's exact count (its prompt did not end as Gemma 4's do), a reply
+    starting with Gemma 4's opener is Qwen's reasoning and reads as the target reads it; where no exact count says how
+    the prompt ended, its first marker is Gemma 4's and the Gemma 4 reader reads it, whatever model wrote it."""
     for template, expected in ((QWEN_TEMPLATES["qwen36-35b-a3b"], targets), (None, gemma4)):
         ask = _local_lane(tmp_path, monkeypatch, [reply], template=template)
         message, _payload = ask([{"role": "user", "content": "go"}], [_tool("get_time")])
@@ -1481,3 +1508,14 @@ def test_only_whitespace_may_follow_the_last_call(tmp_path, monkeypatch, suffix)
     ask = _local_lane(tmp_path, monkeypatch, [reply], template=GEMMA4_TEMPLATE)
     message, _payload = ask([{"role": "user", "content": "What time is it?"}], [_tool("get_time")])
     assert _shown(message) == (reply, "", [])
+
+
+@pytest.mark.parametrize("name", ["qwen2.5-7b-instruct", "llama-3.1-8b-instruct"])
+@pytest.mark.parametrize("effort", ["medium", "none"])
+def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_path, monkeypatch, name, effort):
+    """Review gtc-r3, Astra: with an exact count the Gemma 4 reader engages only behind a prompt that ended as Gemma 4's
+    own templates end one. Qwen2.5's prompt ends with ``<|im_start|>assistant\\n`` and Llama 3.1's with its assistant
+    header, so a whole Gemma 4 example their model writes stays text, as on the target."""
+    ask = _local_lane(tmp_path, monkeypatch, [GCALL], template=FIXTURES / f"llama-cpp-{name}-chat-template.jinja")
+    message, _payload = ask([{"role": "user", "content": "Show the notation."}], [_tool("get_time")], effort=effort)
+    assert _shown(message) == (GCALL, "", [])

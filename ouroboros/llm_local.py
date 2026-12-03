@@ -80,6 +80,14 @@ def carry_template_effort(payload: Dict[str, Any], effort: Optional[str], *, kee
         payload.setdefault("extra_body", {})["chat_template_kwargs"] = {"enable_thinking": not off}
 
 
+def counted_gemma4_tail(target: Dict[str, Any], payload: Dict[str, Any]) -> Optional[str]:
+    """What the exact count of ``payload`` says its rendered prompt ended with (``local_reply_grammar.gemma4_tail``:
+    one of Gemma 4's tails, or "" for another template's prompt), or None where no exact count of it exists (another
+    server, a server process started before this field, a count that failed or measured another input)."""
+    tail = _exact_local_measurement(target, payload).get("gemma4_tail")
+    return tail if isinstance(tail, str) else None
+
+
 def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
     """The port an OpenAI-compatible base URL names, or None when it spells none."""
     try:
@@ -401,10 +409,10 @@ class _LocalLaneMixin:
         choices = resp_dict.get("choices") or [{}]
         msg = (choices[0] if choices else {}).get("message") or {}
 
-        # A Gemma 4 reply, one in its grammar from its first marker, is read whole (``local_reply_grammar``), from where
-        # the rendered prompt left the model: the thought the count saw it write, if any. Any other reply as before.
-        opened = _exact_local_measurement(local_target, candidate).get("opened_thought")
-        gemma4 = read_gemma4_reply(msg, clean_tools, opened=str(opened or ""), tool_choice=candidate.get("tool_choice"))
+        # A Gemma 4 reply is read whole (``local_reply_grammar``): behind a prompt its exact count says ended as Gemma
+        # 4's own templates end one, or, without such a count, by its first marker alone. Any other reply as before.
+        tail = counted_gemma4_tail(local_target, candidate)
+        gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=candidate.get("tool_choice"))
         if gemma4 is not None:
             msg = gemma4
         elif not msg.get("tool_calls") and msg.get("content") and clean_tools:

@@ -3,11 +3,12 @@
 The built-in server's generic Jinja handler (llama-cpp-python 0.3.38 ``llama_chat_format.py``) returns what the model
 generated as the reply's content: it parses no call and separates no reasoning. Qwen's ``<tool_call>`` blocks and
 ``<think>`` reasoning are read where they always were (``LLMClient._parse_tool_calls_from_content``,
-``llm_local._split_leading_reasoning``). This module reads only a reply that is Gemma 4's from its first token: the
-reply, continued from what the rendered prompt already wrote of it (``opened_thought``), starts with a Gemma 4 marker,
-``<|channel>`` or ``<|tool_call>``. No model name, family or template chooses (BIBLE P5: a wire protocol is read in
-code); every other reply is read as it was before, a Qwen template's reply among them: it continues the ``<think>`` its
-prompt wrote.
+``llm_local._split_leading_reasoning``). This module reads only a reply that is Gemma 4's from its first token: its
+rendered prompt ended as Gemma 4's own templates end a generation prompt (``gemma4_tail``, which the built-in server's
+exact count reports), and the reply, continued from the thought that tail may leave open, starts with a Gemma 4 marker,
+``<|channel>`` or ``<|tool_call>``. Where no exact count exists, the marker alone decides. No model name, family or
+template chooses (BIBLE P5: a wire protocol is read in code, and the prompt's bytes are that wire); every other reply is
+read as it was before.
 
 Such a reply is read in its template's order: a thought, then calls; the answer comes after the tool responses (the
 Gemma 4 template in ``tests/fixtures/local_reasoning/``, :232-263, :322-349). Its leading thought channels
@@ -55,10 +56,12 @@ log = logging.getLogger("ouroboros.llm")
 GEMMA4_CALL, GEMMA4_CALL_END, GEMMA4_STRING = "<|tool_call>", "<tool_call|>", '<|"|>'
 GEMMA4_OPEN, GEMMA4_CLOSE = "<|channel>", "<channel|>"
 GEMMA4_THOUGHT = GEMMA4_OPEN + "thought\n"  # how the template opens a thought (:236) and may end a prompt (:386-388)
-# What a template's generation prompt may already write of the reply: Gemma 4's thought, left open after a tool
-# response with reasoning on, and a Qwen template's ``<think>``, opened with reasoning on or written empty with it off
-# (the shipped presets' templates in tests/fixtures/local_reasoning/, their generation prompts).
-PREFILLS = (GEMMA4_THOUGHT, "<think>\n", "<think>\n\n</think>\n\n")
+# How Gemma 4's own templates end a generation prompt (both copies in tests/fixtures/local_reasoning/, the unsloth one
+# :380-388, llama.cpp's copy of Google's :340-347), as exact bytes: the model's turn opened, with reasoning on, or with
+# the empty thought it writes with reasoning off; after a tool response, that response's end, or the turn the call's
+# words closed, each with the thought the unsloth copy leaves open there with reasoning on.
+GEMMA4_TAILS = ("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>", "<tool_response|>",
+                "<tool_response|>" + GEMMA4_THOUGHT, "<turn|>\n", "<turn|>\n" + GEMMA4_THOUGHT)
 GEMMA4_CALL_ID = "call_gemma4_"  # the ids this reader gives its calls (``is_gemma4_call_id``)
 _OWN_CALL_ID = re.compile(re.escape(GEMMA4_CALL_ID) + r"[0-9]+")
 _LABEL = GEMMA4_OPEN + "thought"
@@ -71,10 +74,11 @@ _NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
 _STRUCTURE = (":", ",", "{", "}", "[", "]", GEMMA4_STRING)
 
 
-def opened_thought(prompt: str) -> str:
-    """The thought a rendered prompt ends with (``PREFILLS``: open, or Qwen's written empty), else ``""``: the reply
-    continues it. The built-in server's count reports it (``local_model_server.measure_chat_input``)."""
-    return next((prefill for prefill in PREFILLS if prompt.endswith(prefill)), "")
+def gemma4_tail(prompt: str) -> str:
+    """Which of ``GEMMA4_TAILS`` a rendered prompt ends with, else ``""`` (another template's prompt). The built-in
+    server's count reports it (``local_model_server.measure_chat_input``); a tail ending in ``GEMMA4_THOUGHT`` leaves
+    the reply inside that thought."""
+    return next((tail for tail in GEMMA4_TAILS if prompt.endswith(tail)), "")
 
 
 def is_gemma4_call_id(value: Any) -> bool:
@@ -196,14 +200,16 @@ def _whole_calls(text: str, i: int, end: int, declared: Set[str]) -> List[Tuple[
     return calls
 
 
-def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, opened: str = "",
+def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, tail: Optional[str] = None,
                       tool_choice: Any = None) -> Optional[Dict[str, Any]]:
     """``msg`` read as a Gemma 4 reply (module docstring), or None when it is not one: it carries calls already, its
-    content is not text, or that text, continued from ``opened`` (``opened_thought``), does not start with a Gemma 4
-    marker. ``tools`` are the request's declared tools; ``tool_choice`` ``none`` forbids every call."""
+    content is not text, its prompt's exact count says another template's prompt (``tail``: ``gemma4_tail``, None where
+    no exact count exists), or its text, continued from the thought that tail leaves open, does not start with a Gemma
+    4 marker. ``tools`` are the request's declared tools; ``tool_choice`` ``none`` forbids every call."""
     content = msg.get("content")
-    if msg.get("tool_calls") or not isinstance(content, str):
+    if msg.get("tool_calls") or not isinstance(content, str) or (tail is not None and tail not in GEMMA4_TAILS):
         return None
+    opened = GEMMA4_THOUGHT if tail and tail.endswith(GEMMA4_THOUGHT) else ""
     reply = opened + content
     pos = _SPACE.match(reply).end()
     if not reply.startswith((GEMMA4_OPEN, GEMMA4_CALL), pos) or _code_line(reply, pos, 0):
