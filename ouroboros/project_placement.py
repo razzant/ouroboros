@@ -21,8 +21,8 @@ NAMING_REFUSALS = {
     "project_naming_route_unavailable": "The model that names projects has no usable connection, so the work stayed in "
                                         "Main. Check Light in Settings › Models, then press Turn into project to try again.",
     "project_naming_route_confirmation": "The naming model's connection is a private server awaiting your confirmation, "
-                                         "so the work stayed in Main. Confirm the connection in Settings › Accounts and "
-                                         "keys, then press Turn into project.",
+                                         "so the work stayed in Main. Confirm the connection in "
+                                         "Settings › Accounts and keys, then press Turn into project.",
     "project_naming_route_upgrade": "The naming model's local server is too old to keep the whole conversation, so the "
                                     "work stayed in Main. Update that server, then press Turn into project.",
     "project_naming_route_engine_scope": "The naming model's server engine is not confirmed for Light's jobs, so nothing "
