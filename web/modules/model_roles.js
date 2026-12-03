@@ -27,6 +27,7 @@ import { catalogPrograms } from './model_program.js';
 import { engineConnectionRows, readRemoteEngines } from './settings_engine_connections.js';
 import { MAC_NAME, mainFallbackWords } from './computers.js';
 import { modelChooserHtml, bindModelChoosers, updateModelChooser } from './model_chooser.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { MAP_KEYS, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, inheritTargetOf, modelRoleLocal,
     modelRoleMap, modelRoleOption, modelRoleRow, modelRoleRows, modelRoleTarget, modelRoleValue, roleBody,
     safetyChain, usesLocalSuffix } from './model_role_values.js';
@@ -423,7 +424,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const local = only && row.slot.settingsToggleId ? `<label class="local-toggle ui-field ui-field-inline"><input class="ui-checkbox" id="${escapeHtml(row.slot.settingsToggleId)}" type="checkbox" data-model-local ${row.local ? 'checked' : ''}> Use the local model for this role</label>` : '';
         const statusId = escapeHtml(`${hostId}-${row.id}-status`);
         // Order arrows only where there is an order to change; Remove wears the danger tone every entry's Remove wears.
-        const order = total > 1 ? `<button type="button" class="btn btn-default" data-model-up aria-label="Move fallback up" ${index === 0 ? 'disabled' : ''}>↑</button><button type="button" class="btn btn-default" data-model-down aria-label="Move fallback down" ${index === total - 1 ? 'disabled' : ''}>↓</button>` : '';
+        const order = total > 1 ? `<button type="button" class="btn btn-default" data-model-up aria-label="Move fallback up" ${index === 0 ? 'disabled' : ''}>${SHELL_ICONS.orderUp}</button><button type="button" class="btn btn-default" data-model-down aria-label="Move fallback down" ${index === total - 1 ? 'disabled' : ''}>${SHELL_ICONS.orderDown}</button>` : '';
         return `<div class="model-role-row" data-model-role="${escapeHtml(row.id)}"${only ? ' data-solo' : ''}>
             <div class="model-role-controls">
                 ${field('Source', source)}${field('Model', model)}${only ? `<div class="ui-field model-role-field" data-model-role-account-field ${sourceId(row) || remoteOf(row) ? '' : 'hidden'}><span>Account</span>${account}</div>` : account}
@@ -1260,8 +1261,8 @@ function mountModels(container, { path, ctx }) {
             const note = keyWords(entry.value, localFallback);
             const words = routeWords(entry.value, { account: entry.account, local: localFallback, modelSources: heldSources(), engines });
             // A lone fallback has no order to change: its head keeps its chevron and Remove (owner decision, 27.11.2026).
-            const order = list.length > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-fallback-move="-1" aria-label="Move fallback ${index + 1} up" ${index ? '' : 'disabled'}>↑</button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-fallback-move="1" aria-label="Move fallback ${index + 1} down" ${index < list.length - 1 ? '' : 'disabled'}>↓</button>` : '';
+            const order = list.length > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-fallback-move="-1" aria-label="Move fallback ${index + 1} up" ${index ? '' : 'disabled'}>${SHELL_ICONS.orderUp}</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-fallback-move="1" aria-label="Move fallback ${index + 1} down" ${index < list.length - 1 ? '' : 'disabled'}>${SHELL_ICONS.orderDown}</button>` : '';
             return `<div class="ui-row settings-head" data-entry-id="fallback/${index + 1}" data-actions>
                 <span class="settings-head-glyph settings-head-order" aria-hidden="true">${index + 1}</span>
                 <button type="button" class="settings-head-open ui-hit-area" data-entry-open><span class="ui-row-title">${escapeHtml(words.name)}</span><span class="ui-row-meta"${note ? ' data-tone="warn"' : ''}>${note ? escapeHtml(note) : sourceWordsHtml(words, { live: true })}</span></button>

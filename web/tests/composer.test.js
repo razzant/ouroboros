@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { composerMarkup, createPlusMenu } from '../modules/composer.js';
 import { applyPayload } from '../modules/i18n.js';
+import { fluentIcon } from '../modules/page_icons.js';
 import { ElementStub, installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
 
@@ -65,6 +66,8 @@ test('"+" stands where the paperclip stood; the voice and chips slots are empty,
     const plus = tag(/<button class="chat-plus-btn[ "][^>]*>/);
     for (const attr of ['ui-hit-area', 'id="chat-plus"', 'type="button"', 'data-composer-plus', 'aria-label="More actions"',
         'aria-haspopup="menu"', 'aria-expanded="false"']) assert.ok(plus.includes(attr), attr);
+    const plusBody = markup.slice(markup.indexOf(plus) + plus.length).split('</button>', 1)[0].trim();
+    assert.equal(plusBody, fluentIcon('add', 18, 'regular'));
     assert.doesNotMatch(markup, /chat-attach-btn|id="chat-attach"/, 'no paperclip beside it');
     assert.match(markup, /<span class="chat-voice-slot" data-composer-voice hidden><\/span>/);
     assert.match(markup, /<span class="chat-composer-chips" data-composer-chips hidden><\/span>/);

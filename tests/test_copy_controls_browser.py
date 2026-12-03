@@ -7,6 +7,9 @@ Markdown reading suite's (tests/test_markdown_reading_browser.py).
 """
 from __future__ import annotations
 
+import pathlib
+import re
+
 import pytest
 
 from tests.test_markdown_reading_browser import FENCE_BODY, capture, open_chat
@@ -14,6 +17,11 @@ from tests.test_markdown_reading_browser import reading_ui as reading_ui  # the 
 from tests.ui_clipboard_sink import INSTALL, recorded, set_sink
 
 pytestmark = [pytest.mark.ui_browser]
+
+# The house set's paths (web/modules/fluent_glyphs.js): message Copy says its outcome with the set's tick and cross.
+FLUENT = dict(re.findall(r"'([a-z0-9-]+-20-(?:regular|filled))': '<path d=\"([^\"]+)\"/>'",
+                         (pathlib.Path(__file__).resolve().parents[1] / "web/modules/fluent_glyphs.js")
+                         .read_text(encoding="utf-8")))
 
 COPY_MODES = [  # (what happened, the async API, the engine's answer, whether a copy really happened)
     ("api settled", "ok", True, True),
@@ -25,10 +33,13 @@ COPY_MODES = [  # (what happened, the async API, the engine's answer, whether a 
 CONTROLS = {  # a control's resting look, then what it shows once a copy ended well or badly
     "code": {"selector": "[data-code-copy]", "idle": "el.textContent === 'Copy' && !el.classList.contains('is-copied')",
              "ok": "Copied", "failed": "Copy failed"},
-    "message": {"selector": ".chat-message-copy", "idle": "el.textContent === ''", "ok": "✓", "failed": "✗"},
+    "message": {"selector": ".chat-message-copy", "idle": "el.getAttribute('aria-label') === 'Copy message'", "ok": "",
+                "failed": "", "glyph": {True: FLUENT["checkmark-20-regular"], False: FLUENT["dismiss-20-regular"]},
+                "rest": FLUENT["copy-20-regular"]},
 }
 CONTROL_STATE = """(el) => ({
-    text: el.textContent, title: el.title, label: el.getAttribute('aria-label'),
+    text: el.textContent, glyph: el.querySelector('svg path')?.getAttribute('d') || '', title: el.title,
+    label: el.getAttribute('aria-label'),
     focused: document.activeElement === el, strays: document.querySelectorAll('.chat-copy-fallback').length,
     toasts: document.querySelectorAll('#toast-stack .toast').length,
     scroll: [...document.querySelectorAll('#chat-messages, .document-reader-body')].map((n) => n.scrollTop)
@@ -69,6 +80,7 @@ def test_code_and_message_copy_report_only_a_copy_that_happened(reading_ui):
             assert after["text"] == CONTROLS[kind]["ok" if happened else "failed"], (where, after)
             if kind == "message":
                 assert after["title"] == after["label"] == ("Message copied" if happened else "Copy failed"), (where, after)
+                assert (before["glyph"], after["glyph"]) == (CONTROLS[kind]["rest"], CONTROLS[kind]["glyph"][happened]), (where, before, after)
             assert after["toasts"] == before["toasts"] == 0, (where, before, after)
             if api == "ok":
                 assert sink["selections"] == [] and len(sink["writes"]) == 1, (where, sink)

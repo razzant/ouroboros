@@ -686,11 +686,14 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:LocalModelStartResponse 400,403,409:ErrorResponse 412:LocalModelRuntimeMissingResponse", "LocalModelStartRequest",
         note="not idempotent; the request stays open while the model downloads; then poll status; "
              "403 managed_by_deployment: the server a deployment checker answers from"),
-    "POST /api/local-model/stop": Shape("200:StatusResponse", note="status stopped; also aborts a runtime install"),
+    "POST /api/local-model/stop": Shape("200:StatusResponse 500:ErrorResponse",
+                                        note="status stopped; also aborts a runtime install; 500: the server or its "
+                                             "installer outlived its kill or its end is unconfirmed, Stop again"),
     "POST /api/local-model/test": Shape("200:LocalModelTestResponse 400:ErrorResponse",
                                         note="two real completions; a failed probe is 200"),
-    "POST /api/local-model/install-runtime": Shape("200:StatusResponse 403:ErrorResponse",
-                                                   note="installing or already_installing; poll status runtime_status"),
+    "POST /api/local-model/install-runtime": Shape(
+        "200:StatusResponse 400,403,409:ErrorResponse", "LocalModelInstallRequest|empty",
+        note="installing or already_installing; optional start_after_install starts once after verified success"),
     "GET /api/mcp/status": Shape("200:McpStatusResponse"),
     "POST /api/mcp/refresh": Shape("200:McpRefreshResponse 400:ErrorResponse", "McpRefreshRequest", note="safe to repeat"),
     "POST /api/mcp/sign-in": Shape("200:McpSignInResponse 400,404:ErrorResponse", "McpSignInRequest",

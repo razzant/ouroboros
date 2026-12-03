@@ -152,13 +152,14 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                 section(sourceName(index.sources[0]), true);
                 listRows(others.map((row) => ({ route: row.route })));
             } else if (index.sources.length > 1) {
-                // More sources fold under one row; opened, each is a step into its own models.
+                // More sources fold under one row; opened, each is a step into its own models. Its caret is the shared
+                // fold's (ui.css .ui-caret), turned by the row's aria-expanded.
                 picks.set('sources', { sources: !search.sources });
                 const names = index.sources.map(sourceName);
                 const named = names.length > NAMED_SOURCES + 1
                     ? fmt('{sources} + {n}', { sources: names.slice(0, NAMED_SOURCES).join(', '), n: names.length - NAMED_SOURCES }) : names.join(', ');
                 parts.push(`<div role="row" class="chat-model-row chat-model-sources" data-row="sources" aria-selected="false"`
-                    + ` aria-expanded="${search.sources}"><span role="gridcell" class="chat-model-gridcell chat-model-cell"><span class="chat-model-fold" aria-hidden="true">${SHELL_ICONS.chevron}</span>`
+                    + ` aria-expanded="${search.sources}"><span role="gridcell" class="chat-model-gridcell chat-model-cell"><span class="ui-caret chat-model-fold" aria-hidden="true"></span>`
                     + `<span class="chat-model-row-id">${esc(tr('model.all_sources', 'All sources'))}</span>`
                     + `<span class="chat-model-row-facts" data-i18n-skip>${esc(named)}</span></span></div>`);
                 if (search.sources) {
