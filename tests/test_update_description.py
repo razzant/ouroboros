@@ -23,7 +23,7 @@ import pytest
 from ouroboros import update_letter as ul
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.tools.registry import ToolContext, ToolRegistry
-from tests.test_update_letter import _capture_for, _git, history_repo  # noqa: F401
+from tests.test_update_letter import _capture_for, history_repo  # noqa: F401
 
 BASE, TARGET, NEWER = "a" * 40, "b" * 40, "c" * 40
 REPO_ROOT = Path(__file__).resolve().parents[1]
