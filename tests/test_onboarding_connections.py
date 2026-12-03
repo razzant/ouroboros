@@ -497,7 +497,7 @@ def test_card_requires_its_selected_builtin(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("selected", [False, True], ids=["first-empty-choice", "selected-card"])
-def test_first_reset_finish_saves_its_choice(onboarding, skills, monkeypatch, selected):
+def test_first_reset_finish_saves_its_choice(onboarding, skills, monkeypatch, selected):  # noqa: F811 - pytest fixture imported above
     from ouroboros.gateway import onboarding as routes
     from tests._shared import _finish_reset
 
@@ -555,7 +555,7 @@ def test_reset_card_waits_for_its_own_builtin_landing(skills, tmp_path, monkeypa
     assert "code" not in settled
 
 
-def test_refused_reset_save_never_arms_its_prepared_card(onboarding, skills, monkeypatch):
+def test_refused_reset_save_never_arms_its_prepared_card(onboarding, skills, monkeypatch):  # noqa: F811 - pytest fixture imported above
     from ouroboros.gateway import onboarding as routes
     from tests._shared import _finish_reset
 
@@ -577,7 +577,7 @@ def test_refused_reset_save_never_arms_its_prepared_card(onboarding, skills, mon
     assert cards.awaited_code_digest(drive, "demo") is None
 
 
-def test_reset_recovers_card_after_committing_its_receipt(onboarding, skills, monkeypatch):
+def test_reset_recovers_card_after_committing_its_receipt(onboarding, skills, monkeypatch):  # noqa: F811 - pytest fixture imported above
     from tests._shared import _finish_reset
 
     drive = onboarding.settings_path.parent
@@ -877,7 +877,7 @@ def test_a_handler_of_a_retired_publication_never_writes_its_successors_settings
         clean_extension_runtime_state()
 
 
-def test_a_reset_whose_offer_marker_is_lost_never_takes_the_ordinary_card_branch(onboarding, skills, monkeypatch):
+def test_a_reset_whose_offer_marker_is_lost_never_takes_the_ordinary_card_branch(onboarding, skills, monkeypatch):  # noqa: F811 - pytest fixture imported above
     """W3-13: the durable Reset receipt (or a committed Reset choice) still governs a late Finish after the offer
     marker is gone: no ordinary consent is recorded, and the completion refuses the card."""
     from tests._shared import _finish_reset
@@ -894,7 +894,7 @@ def test_a_reset_whose_offer_marker_is_lost_never_takes_the_ordinary_card_branch
 
 
 def test_an_explicit_choice_after_the_headless_claim_is_refused_and_a_refreshed_wizard_finishes(
-        onboarding, skills, monkeypatch):
+        onboarding, skills, monkeypatch):  # noqa: F811 - pytest fixture imported above
     """W4-4: the Skills step was shown while the offer was open, then the headless default claimed it. A Finish that
     carries the owner's ticks is refused in the writer's lock (nothing is saved), never completed with the ticks
     dropped; the refreshed wizard no longer offers the step, and its Finish without the field completes."""
