@@ -4,6 +4,8 @@
 // its conversations follow. Connect is separate in place_connect.js; the body stays here for the place-room integration.
 import { disposeNotices } from './toast.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { openConfirmDialog } from './confirm_dialog.js';
+import { shellLayers } from './layers.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { renderSegmentedField } from './page_header.js';
@@ -184,7 +186,7 @@ function wakesHtml(place, ui) {
                 <button type="button" class="btn btn-default btn-sm" data-place-act="add-suggestions"${addable ? '' : ' disabled data-disabled'}>${escapeHtml(tr('places.wake.add_suggestions', 'Add the suggested kinds'))}</button>
                 <button type="button" class="btn btn-default btn-sm" data-place-act="keep-wakes">${escapeHtml(tr('places.wake.keep', 'Keep my current choice'))}</button>
             </div>` : ''}
-        ${vocabulary.includes('from_bot') ? `<p class="place-sheet-note">${tr('places.wake.bots', 'Bot messages need this check; once checked, they can wake it without another checked kind.')}</p>` : ''}
+        ${vocabulary.includes('from_bot') ? `<p class="place-sheet-note">${escapeHtml(tr('places.wake.bots_additive', 'For text, checked kinds work for people and bots alike. The bot kind adds every bot message. Where voice calls are supported, bots need this kind checked to start one.'))}</p>` : ''}
         ${['off', 'panic'].includes(place.quiet?.cause) ? `<p class="place-sheet-note">${tr('places.wake.consciousness_off', 'While consciousness is off, nothing here wakes it.')}</p>`
         : place.quiet?.cause === 'allowance' ? `<p class="place-sheet-note">${tr('places.wake.allowance', 'While its allowance is spent, nothing here starts a new wake.')}</p>`
         : place.state === 'paused' ? ''
@@ -318,13 +320,7 @@ function moreHtml(place, ui) {
         </details>`;
 }
 
-function footHtml(place, ui) {
-    if (ui.confirmDisconnect) {
-        return `<div class="place-disconnect-confirm" role="group" aria-label="Disconnect ${escapeHtml(place.label)}">
-            <p>${fmt("Disconnect {place}? It stops hearing and acting here; the room's history stays.", { place: `<span data-i18n-authored>${escapeHtml(place.label)}</span>` })}</p>
-            <div class="place-sheet-actions"><button type="button" class="btn btn-danger btn-sm" data-place-act="disconnect-yes">Disconnect</button><button type="button" class="btn btn-default btn-sm" data-place-act="disconnect-no">Keep it</button></div>
-        </div>`;
-    }
+function footHtml() {
     return `<div class="place-sheet-actions place-sheet-foot">
             <button type="button" class="btn btn-ghost btn-sm" data-place-act="open-connector">Open connector page</button>
             <button type="button" class="btn btn-ghost btn-sm place-danger" data-place-act="disconnect">Disconnect</button>
@@ -349,7 +345,7 @@ export function placeSheetBodyHtml(place, ui = {}) {
         section('accounts', 'Your accounts here', accountsHtml(place, view), view),
         section('folder', 'Working folder', folderHtml(place, view), view),
         section('more', '', moreHtml(place, view), view),
-        view.removed ? '' : section('foot', '', footHtml(place, view), view),
+        view.removed ? '' : section('foot', '', footHtml(), view),
     ].join('');
 }
 
@@ -377,14 +373,18 @@ export function sheetShell(titleHtml, metaText, modifier = '') {
     return dialog;
 }
 
-export function showSheet(dialog, { returnFocus, onClose, onBack }) {
+let sheetsShown = 0;
+
+export function showSheet(dialog, { returnFocus, onClose, onBack, layers = shellLayers() }) {
     const body = dialog.querySelector('[data-place-body]');
+    const layer = `sheet:${++sheetsShown}`;
     let closed = false;
     let disposeFocus = null;
     const disposeFade = bindScrollFade(body);
     const close = () => {
         if (closed) return;
         closed = true;
+        layers?.remove(layer);
         disposeNotices(dialog);  // what a link pressed in the sheet answered (toast.js `modalNotice`) leaves with it
         if (dialog.open && typeof dialog.close === 'function') dialog.close();
         disposeFade();
@@ -402,7 +402,11 @@ export function showSheet(dialog, { returnFocus, onClose, onBack }) {
     document.body.appendChild(dialog);
     if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
     disposeFocus = bindDialogFocus(dialog, { initialFocus: body, returnFocus, onEscape: back });
-    return { close, body, get closed() { return closed; } };
+    // The open sheet is a layer of the shell's stack (layers.js), whichever page opened it: Telegram shows its Back while it
+    // is open, and Back (Telegram's, the system's, the browser's) takes what it shows first, a question over it, then its
+    // reader, then the sheet. Its native modal holds the page inert and its own focus, so the stack does neither.
+    layers?.push({ id: layer, el: dialog, modal: false, focus: false, opener: null, onClose: () => { back(); return closed; } });
+    return { close, body, layers, get closed() { return closed; } };
 }
 
 /** What one `/api/model-catalog` answer suggests for a place's or a circle's Model field. Both store a route string,
@@ -484,11 +488,11 @@ export function ownerBotGroupsOff(place, raw) {
 export function openPlaceSheet(place, { returnFocus = document.activeElement, onClose = null, update = updatePlace,
     disconnect = disconnectPlace, readStatus = readPlaceConnector, readModels = (init) => fetchJson('/api/model-catalog', init),
     readRooms = readPlaceRooms, readList = readPlaces, openRoomChatId = null, openRoom: namedRoom = null, circles = null,
-    connectorStatus = null } = {}) {
+    connectorStatus = null, askConfirm = openConfirmDialog, layers = shellLayers() } = {}) {
     let current = place;
     const scopedStatus = (raw) => (raw && typeof raw === 'object'
         && !(isOwnerBotPair(place) && place.accountId && raw.account_id !== place.accountId) ? raw : null);
-    const ui = { drafts: {}, status: {}, busy: false, adding: false, confirmDisconnect: false, moreOpen: false,
+    const ui = { drafts: {}, status: {}, busy: false, adding: false, moreOpen: false,
         serviceLabel: place.serviceLabel || place.provider, roomIndex: { rooms: null }, circles, allRooms: false,
         connectorStatus: scopedStatus(connectorStatus), readiness: ownerBotGroupsOff(place, connectorStatus) };
     // The revision each replacing draft was first typed against. A newer read meanwhile (another client's write) then
@@ -498,14 +502,15 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
     let disposeModels = () => {}, modelsRead = false;
     let history = null, selected = null, editorScroll = 0, roomController = null, roomGeneration = 0, listGeneration = 0;
     const abort = new AbortController();
+    let asking = null;  // the Disconnect question open now: the sheet's close ends it, and so does its place's removal
     // A single place's answer (after a write) names only its provider; the service label the opener projected stays.
     const named = (subject) => ({ ...subject, serviceLabel: ui.serviceLabel || subject.serviceLabel });
     const titleOf = (subject) => placeTitle(named(subject), {
         circle: (ui.circles || []).find((entry) => entry.id === subject.circle?.id) || null, status: ui.connectorStatus });
     const dialog = sheetShell(`<span class="place-glyph" aria-hidden="true">${skillIconHtml(place.icon, 22)}</span><span data-place-label data-i18n-authored>${escapeHtml(titleOf(place))}</span>`,
         placeSheetMetaText(named(place), titleOf(place)));
-    const sheet = showSheet(dialog, { returnFocus, onBack: () => { if (!history) return false; backToPlace(); return true; },
-        onClose: () => { abort.abort(); document.removeEventListener('settings-model-catalog:updated', onCatalog); disposeModels(); roomGeneration += 1; listGeneration += 1; roomController?.abort(); history?.close(); window.removeEventListener(PLACES_CHANGED_EVENT, onExternal); onClose?.(); } });
+    const sheet = showSheet(dialog, { returnFocus, layers, onBack: () => { if (!history) return false; backToPlace(); return true; },
+        onClose: () => { abort.abort(); asking?.abort(); document.removeEventListener('settings-model-catalog:updated', onCatalog); disposeModels(); roomGeneration += 1; listGeneration += 1; roomController?.abort(); history?.close(); window.removeEventListener(PLACES_CHANGED_EVENT, onExternal); onClose?.(); } });
     const { body } = sheet;
     function onCatalog(event) {
         const data = event.detail;
@@ -622,7 +627,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
     function failed(error, key) {
         if (error?.status === 409 && error.body?.code === 'place_revision_conflict' && Object.hasOwn(error.body, 'place')) {
             current = error.body.place ? normalizePlace(error.body.place) : null;
-            ui.removed = !current; ui.conflict = true; ui.confirmDisconnect = false; ui.status = {}; ui.readiness = null;
+            ui.removed = !current; ui.conflict = true; ui.status = {}; ui.readiness = null;
             return true;
         }
         ui.status = { [key]: { text: failureText(error), tone: 'error' } };
@@ -664,11 +669,42 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         }
     }
 
+    // Disconnect asks in the shared confirmation over this sheet, in the sheet's own top layer, Keep it first. The answer
+    // is about the place it named, at the revision shown, while this sheet is open: a cancel writes nothing, and a place
+    // changed meanwhile (here, or on the server: its conflict) is asked about again as it now stands. That question says
+    // why it asks again in its own words: what changed is under it, in the inert sheet. A place removed meanwhile ends the
+    // question as a cancel, its focus on the sheet's Close, since Disconnect left with the place.
+    async function askDisconnect() {
+        for (let asked = current, again = false; asked && !sheet.closed; asked = current, again = true) {
+            const does = tr('places.disconnect.body', "It stops hearing and acting here. The room's history stays.");
+            asking = new AbortController();
+            const yes = await askConfirm({ title: 'Disconnect {place}?', titleParams: { place: titleOf(asked) },
+                body: again ? `${tr('places.disconnect.again', 'This place changed elsewhere while you were deciding; nothing was disconnected.')}\n${does}` : does,
+                confirmLabel: tr('places.disconnect', 'Disconnect'), cancelLabel: tr('places.keep', 'Keep it'), danger: true,
+                focusCancel: true, host: dialog, layers, signal: asking.signal,
+                returnFocus: () => body.querySelector('[data-place-act="disconnect"]') || dialog.querySelector('[data-place-close]') });
+            asking = null;
+            if (!yes || sheet.closed) return;
+            if (current?.id !== asked.id || current.revision !== asked.revision) continue;
+            ui.busy = true; paint();
+            try {
+                await disconnect(asked.id, asked.revision);
+                sheet.close();
+                return;
+            } catch (error) {
+                ui.busy = false;
+                const conflict = failed(error, 'foot');
+                paint();
+                if (!conflict) { body.querySelector('[data-place-act="disconnect"]')?.focus(); return; }
+            }
+        }
+    }
+
     function onExternal(event) {
         const changed = event?.detail?.place;
         if (ui.busy || sheet.closed) return;
         if (changed?.id === place.id) { current = { ...changed, serviceLabel: current?.serviceLabel || changed.serviceLabel }; ui.removed = false; ui.readiness = null; paint(); }
-        if (event?.detail?.removed && event.detail.placeId === place.id) { current = null; ui.removed = true; ui.conflict = true; paint(); }
+        if (event?.detail?.removed && event.detail.placeId === place.id) { current = null; ui.removed = true; ui.conflict = true; paint(); asking?.abort(); }
         // A circle renamed, reworded or deleted elsewhere: this place's context is read again.
         if (event?.detail?.circle || event?.detail?.circleId) void loadList();
     }
@@ -734,20 +770,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
             if (!current.notes.length) editor.querySelector('[data-place-draft="note"]')?.focus({ preventScroll: true });
             return;
         }
-        if (act === 'disconnect') { ui.confirmDisconnect = true; paint(); body.querySelector('[data-place-act="disconnect-no"]')?.focus(); return; }
-        if (act === 'disconnect-no') { ui.confirmDisconnect = false; paint(); body.querySelector('[data-place-act="disconnect"]')?.focus(); return; }
-        if (act === 'disconnect-yes') {
-            ui.busy = true; paint();
-            try {
-                await disconnect(current.id, current.revision);
-                sheet.close();
-            } catch (error) {
-                ui.busy = false;
-                failed(error, 'foot');
-                paint();
-            }
-            return;
-        }
+        if (act === 'disconnect') { void askDisconnect(); return; }
         await write(act, { fact: button.dataset.fact || '', note: button.dataset.note || '',
             actor: button.dataset.actor || '', actorLabel: button.dataset.actorLabel || '' });
     });

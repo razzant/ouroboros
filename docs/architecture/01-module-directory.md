@@ -35,7 +35,7 @@ web/ — build-free ES-module SPA (§3, plus unlisted modules/pages)
     extensions.js, section_levels.js, skills.js, skill_*.js — Extensions, Skills views/cards/publish (§3 Extensions and Widgets)
     widgets.js, widget_*.js, masonry.js — Widgets host/renderer/framed mounts/chrome/masonry (§3)
     settings_ui.js, settings_home.js, settings_rows.js, settings_provider_cards.js, settings_catalog.js, settings_controls.js, settings_policy.js, settings_secrets.js, settings_connections.js, connection_*.js, settings_local_model.js, settings_autostart.js, mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js — Settings: catalog, binders, policy, secrets, keys, local models, MCP (§3)
-    model_roles.js, model_chooser.js — the Models editor and editable chooser shared by Settings, onboarding and route editors; catalog arrival never assigns a value (§3 Navigation)
+    model_roles.js, model_role_values.js, model_chooser.js — Settings/setup/wait role editor, saved-value maps and route chooser; catalogs never assign (§3 Navigation)
     subagents_settings.js, subagent_status_primitives.js, route_editor_primitives.js, harness_accounts.js, harness_account_rows.js, account_resources.js, harness_login_cards.js, harness_profile_names.js, claudexor_status_store.js — Agents & harness accounts (§3 Agent accounts)
     onboarding_agents_step.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js — first-run steps, connection card (QR) (§2)
     onboarding_overlay.js — wizard frame sandbox policy, one security boundary (§2)
@@ -229,7 +229,7 @@ ouroboros/ — agent core and shared runtime (§6)
   skill_mcp.py — skill-declared MCP binding
   safety.py — Safety Supervisor call/policy (§6 Safety Supervisor outcomes)
   safety_config.py — work/consciousness coverage, checker, migration (§7)
-  safety_records.py, safety_evidence.py — verdict accounting, `tell_owner_over_flag`; evidence diet, row authorship
+  safety_records.py, safety_evidence.py — verdict accounting, `tell_owner_over_flag`; evidence diet, row authorship, prompt fitting and size-hold causes
   ouroboros/gateway/safety_settings.py — owner Safety level/rules/checker endpoints (§4; §7)
   consciousness.py, consciousness_wake.py, consciousness_observation_views.py, consciousness_standing.py, consciousness_transitions.py, consciousness_view.py, consciousness_hold.py, consciousness_clock.py, own_time_seed.py — background alarm, wake input, its proved-copy and moved-work event views, what stands in it, accepted transition chain, `wake_task_metadata`, read-only view, held wake, named times and zones, `wake`-claiming seed (§6 Background consciousness)
   consciousness_authority.py, consciousness_allowance.py — autonomy ceilings (`observe`/`act`/`full`), rolling 24h allowance (§6 Background consciousness and Evolution)

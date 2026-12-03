@@ -8319,6 +8319,14 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .confirm-dialog {
     max-width: 520px;
 }
+/* A simple question asked inside a sheet (a title, its words, its answers: confirm_dialog.js .is-simple, mounted in a
+   native dialog such as a place's sheet) is as tall as what it says: a long name in its title never takes the height of
+   the sentence under it, and a window shorter than the question scrolls the veil, as for any dialog taller than the
+   window (ui.css .ui-modal-backdrop). A question over the page keeps its cap, so long words (a skill's permissions)
+   open at their start in their own scrolling region, which the keyboard reaches. */
+dialog .confirm-dialog.is-simple {
+    max-height: none;
+}
 
 .confirm-dialog .ui-modal-body p {
     margin: 0;

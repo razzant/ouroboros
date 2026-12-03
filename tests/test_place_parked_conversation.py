@@ -129,8 +129,6 @@ def test_nothing_passive_or_controlled_wakes_a_real_question_park(host, monkeypa
         arguments.update(text="", facts=(), actor={"platform_actor_id": "U2", "kind": "user"}, message={
             "message_id": "9", "reaction": {"schema_version": 1, "change": "add", "old": [], "new": [{"type": "emoji", "value": "+1"}],
                                             "target": {"message_id": "1", "resolution": "resolved"}}})
-    elif passive == "bot":
-        arguments.update(facts=("any_message", "from_bot"), actor={"platform_actor_id": "B1", "is_bot": True})
     elif passive == "owner_pause":
         owner_pause.install_fence(world.data, author, request_id="p")
     elif passive == "budget_fence":
@@ -372,11 +370,14 @@ def test_the_reentry_note_leaves_only_mailed_messages_to_their_mail_and_its_sour
         return finish("Noted.")
 
     author = _park_at_question(world, read)
-    bot, _ = post(world, text="Chatter from a bot.", facts=("any_message", "from_bot"), actor={"platform_actor_id": "B1", "is_bot": True})
+    # Another bot's words in this thread now wake the author. Its own echo is captured but not mailed.
+    echo, _ = post(world, text="Echo from my bot.", actor={"platform_actor_id": "B1", "is_bot": True},
+                   identity={"sends_as": {"id": "B1", "label": "Ouroboros", "kind": "bot"}})
     reaction, _ = post(world, text="", facts=(), actor={"platform_actor_id": "U2", "kind": "user"}, message={
         "message_id": "9", "reaction": {"schema_version": 1, "change": "add", "old": [], "new": [{"type": "emoji", "value": "+1"}],
                                         "target": {"message_id": "1", "resolution": "resolved"}}})
-    assert attention(world, bot)["decision"] == attention(world, reaction)["decision"] == "heard"
+    assert attention(world, echo)["reason"] == "own_account"
+    assert attention(world, echo)["decision"] == attention(world, reaction)["decision"] == "heard"
     upload = tmp_path / "numbers.txt"
     upload.write_text("exact bytes", encoding="utf-8")
     event = event_of(world, "with-a-file", text="See the numbers.", facts=("any_message",))
@@ -386,8 +387,8 @@ def test_the_reentry_note_leaves_only_mailed_messages_to_their_mail_and_its_sour
     assert offer_arrival(world.data, captured, event, wake=True) == ("current_author", author)
     until(lambda: seen.get("words"), "the woken author's next model call")
     assert seen["words"].count("See the numbers.") == 1 and "numbers.txt" in seen["words"], "once, in its mail, with its file"
-    assert "Chatter from a bot." in seen["words"] and "+1" in seen["words"], "what no mail carries stays in the note"
-    assert {"with-a-file", bot, reaction} <= {row.get("client_message_id") for row in retained}, "the retained source stays whole"
+    assert "Echo from my bot." in seen["words"] and "+1" in seen["words"], "what no mail carries stays in the note"
+    assert {"with-a-file", echo, reaction} <= {row.get("client_message_id") for row in retained}, "the retained source stays whole"
     until(lambda: (load_task_result(world.data, author) or {}).get("status") == "completed", "its terminal")
 
 

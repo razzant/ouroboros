@@ -523,8 +523,13 @@ Availability never rewrites a selection: a Claude `[1m]` variant whose base
 model a usable account lists reads Available, noting that the engine checks the
 variant at session start, and an unread catalog reads Not checked. Max output
 tokens sit beside the context window as Auto or a whole number for this
-exact model, server and account; Apply acknowledges it at once, and
-a route change clears it. Web search is its own Source and Model:
+exact model, server and account. Apply saves it separately from the role's Save.
+While it is pending, the editor leaves fields editable and sends no second Apply
+for that route. An earlier read cannot replace a confirmed Apply. Settings reads
+the new maximum when its route selection changes. Setup can keep an unapplied
+number in its field across an inherited route change (§7); it still belongs to
+the route read when it was entered. A late confirmation applies only to the
+edit and route that were sent. Web search is its own Source and Model:
 Auto lists the routes it may use, a chosen source is strict, and skills, MCP
 and browser tools stay independent.
 
@@ -2578,8 +2583,8 @@ offered is not offered again, nor a signal of a connector not on (listed, held).
 Sheet/reader prefer status over manifest labels, then core words. Signals keep declared labels/settings.
 Beside the kinds, explain an unfinished import or older choice with unchecked suggestions; offer
 “Add the suggested kinds” (if all save now) and “Keep my current choice”. Either saves it for this connection.
-Bot messages both wake and permit hearing bots. Other events are own-wake observations;
-the mind decides what to read, so the sheet must not promise exhaustive reading.
+Checked kinds apply equally to text from people and bots. The bot kind adds every bot message and is required
+for voice calls from bots. At its own wake the mind decides which other events to read.
 A cause that keeps the place quiet (the host's `quiet`: the switch off, Panic, the allowance spent, Advises) is the
 meta line's state and one sentence under the state strip with its door (`Consciousness`, or `Costs` for the
 allowance; no second switch); the strip keeps the stored choice chosen, the wake note says nothing here wakes it
@@ -3140,11 +3145,7 @@ instead, and let the status text carry the claim.
 ## 7. Onboarding density
 
 Accounts is the common connection surface for subscriptions and API keys. An API key is a §6 row of its provider (the built-in Default, then keys added with Add key): name and status, a meta line naming its roles, Test, its on/off and Remove (on Default it clears the key); an OpenAI key's API strip (Chat Completions · Responses; new keys start on Responses) is what Test uses. A compatible key's consent is one `.ui-checkbox`, “Continue via the compatible API without confirmation that history is preserved”, on its page and in setup's rows alike, unticked until given (the unidentified-gateway fork the owner delegated to a multi-model council consensus, 18–19.11.2026). It is offered by the key's saved facts (a private server that named no program), by a Test refused for want of it, and while one stands — a withdrawal pending Save stays visible and reversible — to be withdrawn, with a note of what was read at its address and at the key's last check, then the risk and the admission in effect. An identified server keeps the note of its program and shows no box, a public address shows neither, and where Ollama was seen, or its version is too old, the note says so (with the version to update to) and that nothing is sent until the key's own server identifies itself: no consent is asked there. Box and note speak for the address shown: another typed clears the box and labels the note as not about it. Test checks the draft as shown, saves none of it and says in the server's words what it was refused for (a warning, as for a pass on a server that named no program). A consent the launch environment holds shows as given and withdraws from here. In setup, Back keeps the box as last shown and Start saves exactly that choice (untouched, what is stored), changing no other setting. A role names its key; keys never rotate. Open sign-in link hands off to the current desktop, browser or Telegram host, keeping the wizard; Copy is separate. An unavailable host opener reports a retryable failure; a copy fallback says it copied, never an open.
-Models and Agents edit assignments; a new connection adds choices without
-replacing them. A model role reads as a current choice (§7 "Settings") and opens one compact
-Source / Model / Account row to change it. In the wizard each role says once, under its name,
-what work it serves (the setup contract's note, Fallback its order sentence); never a hover title. Under Main, Settings (not the wizard or a wait
-picker) shows `model_roles.MAIN_FOLLOW_NOTE` before Save. A model suggestion and the line under a role show the catalog's
+Models and Agents edit assignments; connections widen choices. Wizard proposals replace only untouched roles in place; edits keep their input, focus and selection. Apply confirms Max output tokens for the displayed route. A route change keeps typed values for their original route until edited again. For an unconfirmed source, setup disables the maximum and Apply and points to Settings › Models after Start. Context window stays editable. Each role shows its choice and opens a compact Source / Model / Account row (§7 "Settings"). Setup names the role's job below it (contract note, Fallback order), never on hover. Only Settings shows `model_roles.MAIN_FOLLOW_NOTE` under Main before Save. A model suggestion and the line under a role show the catalog's
 published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
 figure, except under Vision, whose calls send images; there, as under any API role without a price it pays, the
@@ -3287,7 +3288,10 @@ access, requiring Main while Light can inherit it and Fallback can stay empty.
 Stored or edited values remain intact.
 
 Review & start computes the skipped model and reviewer steps before showing
-Summary. After a failed automatic setup, an explicit recovery action prepares
+Summary. An untouched role may take a proposal there; a role the owner keeps, a
+cleared one included, is never proposed over, and a kept Main without access
+holds up neither Accounts nor Review & start: Models and Start say what it still
+needs. After a failed automatic setup, an explicit recovery action prepares
 the reviewers. Its name says what it does (Skip agent defaults), never a result
 setup cannot know before the press; its note afterwards says what it did: it
 kept the reviewers of a saved agent list and otherwise chose the selected Main
@@ -3918,8 +3922,8 @@ Telegram, and nothing depends on a haptic (`web/modules/haptics.js`).
 
 A jump leaves a named page layer under overlays in `web/modules/layers.js`. Every move except a sidebar/drawer
 choice, section list row or tab is a jump. Jumps stack; sidebar/drawer choices clear returns; section choices keep
-them. Jumps land at their row or top, a key's on its Back; Back/sidebar restore place. Drawer, Project, section levels and Files'
-preview share this stack. Escape, browser, system, mouse, Telegram and ⌘[ (Ctrl+[ elsewhere) use one Back: popup
+them. Jumps land at their row or top, a key's on its Back; Back/sidebar restore place. Drawer, Project, section levels, Files'
+preview and a place's sheet (a question over it one layer more) share this stack. Escape, browser, system, mouse, Telegram and ⌘[ (Ctrl+[ elsewhere) use one Back: popup
 first, then top layer. Dialogs, menus and the work list keep their dismissal; Escape clears a filled search first.
 × and the scrim close their layer; a Project reached by a jump closes by ×, its scrim or Back to where the jump
 was pressed. A Project covering Main (phone card or finger's docked column) is modal, with
