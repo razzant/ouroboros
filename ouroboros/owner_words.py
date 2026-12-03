@@ -1399,13 +1399,12 @@ def _binding_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any], a
 def _annotation_carrier(drive_root: Any, task_id: str, record: Mapping[str, Any],
                         accounts: Any) -> List[Dict[str, str]]:
     from ouroboros.owner_relay import owner_row_identity
-    from ouroboros.chat_annotations import addressed_chat_annotations
+    from ouroboros.chat_annotations import addressed_task_receipts
     from ouroboros.chat_chain import format_address
 
     acts = {}
-    for (_room, client_id, address, _token), row in addressed_chat_annotations(drive_root, by_token=True).items():
-        if (row.get("action") in _ANNOTATED_ACTS and row.get("status") in _ANNOTATED_STATUSES
-                and str(row.get("target") or "") == task_id):
+    for (_room, client_id, address, _token), row in addressed_task_receipts(drive_root, {task_id}, by_token=True).items():
+        if row.get("action") in _ANNOTATED_ACTS and row.get("status") in _ANNOTATED_STATUSES:
             acts.setdefault((client_id, address), str(row["action"]))
     rows = []
     for row in (_inbound_rows(drive_root, {client for client, _ in acts}, accounts) if acts else []):

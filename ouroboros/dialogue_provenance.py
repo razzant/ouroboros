@@ -491,12 +491,13 @@ def in_reading_order(items: Iterable[Any], timed: Collection[int],
 
     items = list(items)
     rooms = [dialogue_store.facts(row(item))["chat_id"] for item in items]
-    timed = set(timed) & set(rooms)
-    if not timed:
+    if (timed := set(timed)).isdisjoint(rooms):
         return items
     keys = [reading_key(row(item), index) for index, item in enumerate(items)]
-    streams = [[index for index, room in enumerate(rooms) if room not in timed]]
-    streams += [sorted((index for index, room in enumerate(rooms) if room == chat), key=keys.__getitem__) for chat in timed]
+    grouped: dict = {None: []}  # one pass: the untimed rows in append order, then each timed room's own rows
+    for index, room in enumerate(rooms):
+        grouped.setdefault(room if room in timed else None, []).append(index)
+    streams = [grouped.pop(None)] + [sorted(indices, key=keys.__getitem__) for indices in grouped.values()]
     return [items[index] for index in heapq.merge(*streams, key=keys.__getitem__)]
 
 
