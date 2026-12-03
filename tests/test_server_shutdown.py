@@ -351,7 +351,7 @@ def test_boot_update_check_notifies_the_live_ui(monkeypatch, pending_colab):
     monkeypatch.setattr(server, "_supervisor_stop", threading.Event())
     monkeypatch.setattr(server, "_restart_requested", threading.Event())
     monkeypatch.setattr(server, "_exit_signalled", threading.Event())
-    monkeypatch.setattr(server.server_boot, "colab_update_bootstrap", lambda *_: False)
+    monkeypatch.setattr(server.server_boot, "colab_update_bootstrap", lambda *_a, **_kw: False)
     monkeypatch.setattr(server.store_switch, "capture_history_handoff", nullcontext)
     monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, **_kw: None)
     monkeypatch.setattr(update_progress, "observe_boot", lambda *_a, **_kw: {})

@@ -31,6 +31,7 @@ log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _current: dict = {}
 _boot_settled = threading.Event()
+_boot_deferred: list = []  # [halted] once this generation's boot left Update alone (``defer_boot``)
 STATE_KEY = "managed_update_attempt"
 # Each is advanced immediately before worker/service teardown, and ``applying``
 # immediately before each lane's first repository step (pinned by source tests).
@@ -196,9 +197,30 @@ def notify_changed() -> None:
         log.debug("Could not publish update status invalidation", exc_info=True)
 
 
+def defer_boot(halted) -> None:
+    """This generation's boot left Update alone (store unpublished, boot unready). An in-process fact, never a
+    conclusion of the attempt, its transaction or an adoption: a passive status read reports it (``boot_deferred``)
+    while this generation serves, so a client that missed the cue still learns the boot is over. ``halted`` says
+    this generation is stopping; then, as after its next admitted attempt, it reports nothing."""
+    with _lock:
+        _boot_deferred[:] = [halted]
+    notify_changed()
+
+
+def boot_deferred() -> bool:
+    with _lock:
+        halted = _boot_deferred[0] if _boot_deferred else None
+    try:
+        return halted is not None and not halted()
+    except Exception:
+        return False
+
+
 def begin(*, base_sha: str = "", target_sha: str = "") -> None:
     """Called only after the executor acquired the existing update lock: the next admitted attempt."""
     global _current
+    with _lock:
+        _boot_deferred.clear()
     try:
         now = utc_now_iso()
         record = {

@@ -20,6 +20,7 @@ import pytest
 from ouroboros import review_ledger as rl
 from ouroboros.agent_task_pipeline import _store_task_result
 from ouroboros.post_task_synthesis import _record_task_facts
+from tests._shared import LINE_END_SCALES
 from tests.test_review_record_card_projection import CRITICAL, _answer, _gate_record
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _emit_ws_frame
 
@@ -169,6 +170,8 @@ def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, 
                 source = read.get_attribute("data-review-read-url")
                 response = page.request.get(url + source)
                 assert response.status == 200 and response.body() == BODY.encode("utf-8")
+                # Read goes on to the reader: its chevron points to the line's end, mirrored right to left.
+                assert read.locator(".review-chevron-right").evaluate(LINE_END_SCALES) == ["none", "-1 1"]
                 read.focus()
                 read_focus = _measure(page, f'.chat-live-card[data-task-id="{TASK}"] [data-review-read-url]')
                 page.keyboard.press("Enter")

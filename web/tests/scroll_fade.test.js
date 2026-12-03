@@ -102,10 +102,57 @@ test('a two-axis reveal clears the physical RTL edge and keeps padding inside th
         '--scroll-fade-top-clear': '12px', '--scroll-fade-limit': '.25' },
     { direction: 'rtl', overflowX: 'auto', overflowY: 'auto', scrollPaddingRight: '16px', scrollPaddingLeft: '8px' });
     scroller.getBoundingClientRect = () => ({ left: 0, top: 0 });
-    const row = { getBoundingClientRect: () => ({ left: 10, right: 40, top: 20, bottom: 40 }) };
+    // A row within the 21px clear part (60 less 16px of padding, 8px and the 15px fade); a wider one is the next test's.
+    const row = { getBoundingClientRect: () => ({ left: 10, right: 30, top: 20, bottom: 40 }) };
     revealPastFade(scroller, row, { axis: 'both' });
     assert.equal(scroller.scrollLeft, -13, 'at RTL start the left edge needs 15px of fade and 8px of clear padding');
     assert.equal(scroller.scrollTop, 76, '12px reserved top + a quarter of the 48px reading box');
+});
+
+// A phone's band keeps every folder's whole name in the Files location (C-6 review, Neon N3 and Astra A3), so the
+// folder you are in can be wider than the strip: it rests with its first letters clear and its end fading.
+test('sideways, a row wider than the clear part rests with its start clear of the start fade, either direction', () => {
+    const { scroller } = fixture();
+    Object.assign(scroller, { scrollLeft: 0, clientWidth: 120 });
+    const computed = { overflowX: 'auto' };
+    readStyle(scroller, { '--scroll-fade-inline-edge': '16px', '--scroll-fade-limit': '0.333333' }, computed);
+    scroller.getBoundingClientRect = () => ({ left: 0, right: 120 });
+    const rect = { left: 100, right: 350 };  // two folders before it, then 250px of name
+    const folder = { getBoundingClientRect: () => rect };
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, 84, 'its first letters rest where the start fade it now has ends, not its last ones');
+    Object.assign(rect, { left: 150, right: 210 });
+    scroller.scrollLeft = 0;
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, 106, 'a folder that fits still rests whole, short of the end fade');
+    computed.direction = 'rtl';
+    Object.assign(rect, { left: -230, right: 20 });
+    scroller.scrollLeft = 0;
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, -84, 'right to left its start is its right edge, clear of the right fade');
+});
+
+// A folder's name runs as its letters do (dir="auto", C-6 review, Astra A-R2-2): a Latin name in a right-to-left strip,
+// or a right-to-left name in a left-to-right one, wider than the clear part rests with its own first letters clear, by
+// the strip's own scroll.
+test('sideways, a wide row whose text runs against the strip rests with its own start clear, either way', () => {
+    const { scroller } = fixture();
+    Object.assign(scroller, { scrollLeft: 0, clientWidth: 120 });
+    const tokens = { '--scroll-fade-inline-edge': '16px', '--scroll-fade-limit': '0.333333' };
+    const strip = { overflowX: 'auto' }, own = { direction: 'rtl' };
+    scroller.ownerDocument.defaultView.getComputedStyle = (node) => ({
+        ...(node === scroller ? strip : own), getPropertyValue: name => tokens[name] || '' });
+    scroller.getBoundingClientRect = () => ({ left: 0, right: 120 });
+    const rect = { left: 100, right: 350 };  // two folders before it, then 250px of name
+    const folder = { getBoundingClientRect: () => rect };
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, 246, 'a right-to-left name in a left-to-right strip: its right edge clear of the end fade');
+    Object.assign(strip, { direction: 'rtl' });
+    Object.assign(own, { direction: 'ltr' });
+    Object.assign(rect, { left: -230, right: 20 });
+    scroller.scrollLeft = 0;
+    revealPastFade(scroller, folder, { axis: 'x' });
+    assert.equal(scroller.scrollLeft, -246, 'a Latin name in a right-to-left strip: its left edge clear of the end fade');
 });
 
 for (const axis of ['x', 'y']) {
@@ -132,6 +179,26 @@ for (const axis of ['x', 'y']) {
         assert.equal(f.frames.size, 0);
     });
 }
+
+// Files marks its strips sideways (drawer_drag.js SIDEWAYS_SELECTOR) only while they scroll: a location that fits leaves
+// the drawer's drag its own, a longer one keeps its finger (C-6 review, Astra A4).
+test('a sideways strip is marked [data-scroll-x] exactly while it travels, and the mark leaves with the binding', () => {
+    const f = fixture();
+    readStyle(f.scroller, {}, { overflowX: 'auto' });
+    Object.assign(f.scroller, { scrollWidth: 300, clientWidth: 300 });
+    const dispose = bindScrollFade(f.scroller, { axis: 'x', sideways: true });
+    f.flush();
+    assert.equal(f.attrs.has('data-scroll-x'), false, 'a strip that fits is not marked');
+    f.scroller.scrollWidth = 420;
+    f.observers[0].callback(); f.flush();
+    assert.equal(f.attrs.has('data-scroll-x'), true, 'a strip that travels keeps its own finger');
+    dispose();
+    assert.equal(f.attrs.has('data-scroll-x'), false, 'the mark leaves with the binding');
+    const plain = fixture();
+    bindScrollFade(plain.scroller, { axis: 'x' });
+    plain.flush();
+    assert.equal(plain.attrs.has('data-scroll-x'), false, 'without the option the binder marks nothing, though it travels');
+});
 
 test('both axes are independent; overflow hidden and an RTL rubber band do not invent edge travel', () => {
     const f = fixture();
@@ -202,6 +269,26 @@ test('keyboard focus clears the fade, while pointer focus and focus handed back 
     keyboard = true;
     f.listeners.get('focusin')({ target: row });
     assert.equal(f.scroller.scrollTop, 188, 'the row clears the 32px top fade before focus is visible');
+});
+
+// Files' Hidden files switch ends a phone's row of actions: its input stands clear while its words run under the end
+// fade, so the keyboard's focus brings the whole label clear (N1, A5 of the C-6 reviews), in any strip.
+test('keyboard focus on a labelled control brings its words clear with it; a label around the strip is not the strip\'s', () => {
+    const f = fixture();
+    readStyle(f.scroller, { '--scroll-fade-inline-edge': '16px' }, { overflowX: 'auto' });
+    f.scroller.getBoundingClientRect = () => ({ left: 0, right: 300 });
+    let label = { getBoundingClientRect: () => ({ left: 240, right: 360 }) };
+    const input = { getBoundingClientRect: () => ({ left: 240, right: 280 }), matches: selector => selector === ':focus-visible',
+        closest: selector => (selector === 'label' ? label : null) };
+    f.scroller.contains = (node) => node === input || node === label || node === f.scroller;
+    bindScrollFade(f.scroller, { axis: 'x' });
+    f.listeners.get('focusin')({ target: input });
+    assert.equal(f.scroller.scrollLeft, 76, 'the words end where the 16px end fade starts, not only the input');
+    f.scroller.scrollLeft = 0;
+    label = { getBoundingClientRect: () => ({ left: -20, right: 400 }) };  // a label that holds the whole strip
+    f.scroller.contains = (node) => node === input || node === f.scroller;
+    f.listeners.get('focusin')({ target: input });
+    assert.equal(f.scroller.scrollLeft, 0, 'the input already stands clear; nothing outside the strip is revealed');
 });
 
 test('keyboard focus handed back to the row it left stays where it stood; a row that moved meanwhile comes clear', () => {

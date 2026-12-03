@@ -141,8 +141,11 @@ def _notebook_source_body():
 
 
 def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, marker_at=0, personal_ff=False,
-                         marker_name="ouroboros-update-tx.json"):
-    """Execute checkout/setup/Popen of the actual cell, with only task-local files and fake effects."""
+                         marker_name="ouroboros-update-tx.json", environ=None, during_fetch=None, during_secrets=None):
+    """Execute checkout/setup/Popen of the actual cell, with only task-local files and fake effects.
+
+    ``saved`` is what an earlier first cell read (the stale copy a rerun used to write back); the Drive file,
+    written from it when absent, is the document the app may change, e.g. ``during_fetch`` the origin fetch."""
     import builtins
     from contextlib import contextmanager
     from copy import deepcopy
@@ -153,6 +156,17 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
                   and any(getattr(name, "id", None) == "REPO_DIR" for name in node.targets))]
     code = compile(ast.Module(body=statements, type_ignores=[]), "colab_quickstart.py", "exec")
     events, fds = [], []
+    if saved and not settings_path.exists():
+        settings_path.write_text(json.dumps(saved), encoding="utf-8")
+    environ = {"OUROBOROS_MAX_WORKERS": "4", "OUROBOROS_UPDATE_CHANNEL": "development"} if environ is None else environ
+
+    def drive_document():  # None: a file the cell must refuse to replace
+        try:
+            document = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else {}
+        except ValueError:
+            return None
+        return document if isinstance(document, dict) else None
+
     selected_checkout = "A"
     tip = "a" * 40
     competing_tip = "b" * 40  # an independent fetch changed FETCH_HEAD before the notebook read it
@@ -225,16 +239,31 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
         assert _repo == repo and settings["builder"] == "A"
         assert settings["GITHUB_REPO"] == saved.get("GITHUB_REPO", "")
         app_writer("origin")
+        if during_fetch:
+            during_fetch(settings_path)  # the app's Save, which never takes Apply's lock
         settings["GITHUB_REPO"] = "owner/resolved"
         if personal_ff:
             selected_checkout = "B"
         return {"ok": True, "repo": "owner/resolved", "restored_from_origin": personal_ff}
 
-    def save_settings(_data_dir, settings, selected):
+    def save_settings(_data_dir, settings, selected):  # the released two-parameter writer an earlier cell called
         assert _data_dir == settings_path.parent
         app_writer("settings")
         settings_path.write_text(json.dumps({**settings, "writer": selected}), encoding="utf-8")
         return settings_path
+
+    def owner_writer(selected):
+        from ouroboros.gateway.owner_settings import SettingsPreconditionFailed
+
+        def write(settings, *, authored_keys, allow_context_lowering, allow_safety_lowering, drive_root, precondition):
+            assert (authored_keys, allow_context_lowering, allow_safety_lowering, drive_root) == (
+                tuple(settings), True, True, settings_path.parent)
+            refusal = precondition()  # the real writer proves it under the settings lock (the real-writer test)
+            if refusal:
+                raise SettingsPreconditionFailed(refusal)
+            app_writer("settings")
+            settings_path.write_text(json.dumps({**settings, "writer": selected}), encoding="utf-8")
+        return write
 
     def import_cell(name, *args, **kwargs):
         if name == "fcntl":
@@ -250,9 +279,13 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
                           server_command=lambda _: ["server"] if legacy_helper else ["server", selected])
             if not legacy_helper:  # The pinned historical checkout exported only these two of the names the cell needs.
                 def build(secrets, *, existing, drive_document_present, github_repo="", **launch):
-                    assert drive_document_present is bool(saved) and secrets == {"TELEGRAM_BOT_TOKEN": "fixture"}
+                    current = drive_document()
+                    assert current is None or drive_document_present is settings_path.exists()
+                    assert secrets == {"TELEGRAM_BOT_TOKEN": "fixture"}
                     document = {"builder": selected, "GITHUB_REPO": github_repo or existing.get("GITHUB_REPO", ""),
                                 "launch": launch, "channel": existing["OUROBOROS_UPDATE_CHANNEL"]}
+                    if "TOTAL_BUDGET" in existing:
+                        document["budget"] = existing["TOTAL_BUDGET"]
                     if selected == "B":
                         document["new_format"] = existing["new_format"]  # A does not recognize this saved field
                     elif not github_repo and "new_format" in existing:
@@ -261,11 +294,20 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
 
                 helper.update(clone_or_update_repo=lambda *_a, **_kw: app_writer("managed_ff"),
                     build_colab_settings=build,
-                    collect_colab_secrets=lambda: events.append("secrets") or {"TELEGRAM_BOT_TOKEN": "fixture"},
+                    collect_colab_secrets=lambda: events.append("secrets") or (during_secrets and during_secrets(settings_path))
+                    or {"TELEGRAM_BOT_TOKEN": "fixture"},
                     configure_colab_personal_origin=configure_origin,
-                    write_colab_settings=lambda d, s: save_settings(d, s, selected), masked_secret_status=lambda _: {},
+                    write_colab_settings=lambda d, s: save_settings(d, s, selected),
+                    masked_secret_status=lambda _: {},
                     ensure_native_telegram_live=lambda **_: events.append("telegram") or {})
             cached[name] = SimpleNamespace(**helper)
+            return cached[name]
+        if name in {"ouroboros.config", "ouroboros.gateway.owner_settings"}:
+            os.fstat(fds[-1])
+            assert name not in cached, "a fresh import of the selected checkout's writer"
+            cached[name] = (SimpleNamespace(SETTINGS_PATH=pathlib.Path(environ.get("OUROBOROS_SETTINGS_PATH", "/other")))
+                            if name == "ouroboros.config" else SimpleNamespace(_owner_write_settings=owner_writer(
+                                selected_checkout)))
             return cached[name]
         if name == "ouroboros.update_channels":
             assert not legacy_helper, "the historical checkout does not contain update_channels"
@@ -285,12 +327,15 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
     scope = dict(REPO_DIR=repo, DATA_DIR=settings_path.parent, pathlib=pathlib, json=json, contextmanager=contextmanager,
                  deepcopy=deepcopy,
                  importlib=SimpleNamespace(invalidate_caches=lambda: None),
-                 os=SimpleNamespace(path=os.path, chdir=lambda _: None, environ={"OUROBOROS_MAX_WORKERS": "4"}),
+                 os=SimpleNamespace(path=os.path, chdir=lambda _: None, environ=environ),
                  sys=SimpleNamespace(path=[], executable="python", modules=cached),
                  subprocess=SimpleNamespace(run=run, Popen=start_server),
                  _bootstrap_git=fetch_bridge, _bootstrap_capture=resolve_bridge,
-                 _bootstrap_ref_has_constitution=lambda _repo, ref: ref == tip, _bootstrap_channel="development",
-                 _settings_file=settings_path, _existing_settings=saved,
+                 _bootstrap_ref_has_constitution=lambda _repo, ref: ref == tip, _settings_file=settings_path,
+                 _bootstrap_branches={"stable": "main", "qa": "ouroboros-stable", "development": "ouroboros"},
+                 # what the first cell computed before #4742's follow-up; the cell no longer reads them
+                 _existing_settings=saved, _bootstrap_channel=str(environ.get("OUROBOROS_UPDATE_CHANNEL")
+                                                                  or saved.get("OUROBOROS_UPDATE_CHANNEL") or "stable"),
                  __builtins__={**vars(builtins), "__import__": import_cell})
     exec(code, scope)  # noqa: S102 -- the repo's own notebook source
     assert cached == initial_cache and cached["ouroboros.colab_bootstrap"] is stale_helper
@@ -301,7 +346,7 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
 def _run_notebook_repo_recovery(repo, settings_path, saved):
     events, scope = _run_notebook_launch(repo, settings_path, saved, legacy_helper=True)
     assert scope["_resume_pending_update"] is True
-    assert scope["settings"] is saved and scope["settings_path"] == settings_path
+    assert "settings" not in scope and scope["settings_path"] == settings_path
     assert events == ["lock", "pip", "Popen", "child_import", "child_export"]
 
 
@@ -319,7 +364,7 @@ def test_quickstart_pins_legacy_bridge_and_checks_intent_at_either_writer(tmp_pa
         assert events[7:] == after_input + (["Popen", "child_import", "child_export"] if marker_at else
                                           ["origin", "settings", "export_env", "Popen", "telegram"])
     assert scope["_resume_pending_update"] is bool(marker_at)
-    assert (scope["settings"] is saved) is bool(marker_at)
+    assert ("settings" in scope) is not bool(marker_at)
 
 
 @pytest.mark.parametrize("marker_at", [1, 2, 3])
@@ -352,6 +397,189 @@ def test_quickstart_writes_settings_with_the_final_personal_checkout(tmp_path, p
     assert json.loads(path.read_bytes()) == expected
     assert events.count("secrets") == events.count("origin") == events.count("settings") == 1
     assert events[-5:] == ["origin", "settings", "export_env", "Popen", "telegram"]
+
+
+APP_SAVED = {"GITHUB_REPO": "owner/saved", "OUROBOROS_UPDATE_CHANNEL": "qa", "TOTAL_BUDGET": 75}
+FIRST_CELL_COPY = {"GITHUB_REPO": "owner/saved", "OUROBOROS_UPDATE_CHANNEL": "stable", "TOTAL_BUDGET": 25}
+
+
+def _written(channel, budget):
+    return {"builder": "A", "writer": "A", "GITHUB_REPO": "owner/resolved", "launch": {"max_workers": 4},
+            "channel": channel, "budget": budget}
+
+
+@pytest.mark.parametrize(("environ", "channel"), [
+    ({"OUROBOROS_MAX_WORKERS": "4"}, "qa"),  # nothing explicit: what the app saved since the first cell
+    ({"OUROBOROS_MAX_WORKERS": "4", "OUROBOROS_UPDATE_CHANNEL": "development"}, "development"),  # a launch choice
+])
+def test_a_rerun_of_the_launch_cell_writes_over_the_document_the_app_saved_since(tmp_path, environ, channel):
+    """#4742 follow-up: the rerun the instructions ask for read 75/QA saved in the app, then wrote the first cell's
+    25/Stable over it. Each launch now reads Drive under the lock; an explicit launch variable still wins."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(APP_SAVED), encoding="utf-8")
+    events, _scope = _run_notebook_launch(repo, path, FIRST_CELL_COPY, environ=environ)
+    assert json.loads(path.read_bytes()) == _written(channel, 75)
+    assert events[-5:] == ["origin", "settings", "export_env", "Popen", "telegram"]
+
+
+@pytest.mark.parametrize("exported", ["first launch", "rerun", "another root"])
+def test_an_app_save_during_the_origin_fetch_stops_the_launch_without_writing_over_it(tmp_path, exported):
+    """Settings' Save takes no Apply lock. A save during the personal-origin fetch would pair with this launch's origin
+    and checkout, so the owner's writer refuses under its lock and the app's document stays as saved. A first launch,
+    a rerun (the kernel already exported these roots) and a kernel whose variables name another root all publish
+    through this deployment's own writer."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(FIRST_CELL_COPY), encoding="utf-8")
+    roots = {"first launch": {}, "rerun": {"OUROBOROS_SETTINGS_PATH": str(path), "OUROBOROS_DATA_DIR": str(tmp_path)},
+             "another root": {"OUROBOROS_SETTINGS_PATH": str(tmp_path / "elsewhere.json")}}[exported]
+    environ = {"OUROBOROS_MAX_WORKERS": "4", **roots}
+
+    def app_save(target):
+        target.write_text(json.dumps(APP_SAVED), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="Settings changed while this cell ran"):
+        _run_notebook_launch(repo, path, FIRST_CELL_COPY, environ=environ, during_fetch=app_save)
+    assert json.loads(path.read_bytes()) == APP_SAVED and not (tmp_path / "elsewhere.json").exists()
+    assert environ["OUROBOROS_SETTINGS_PATH"] == str(path) and environ["OUROBOROS_DATA_DIR"] == str(tmp_path)
+
+
+@pytest.mark.parametrize("saved_meanwhile", [{"OUROBOROS_UPDATE_CHANNEL": "development"}, {"TOTAL_BUDGET": 90}])
+def test_a_channel_saved_during_the_secrets_prompt_never_lands_beside_the_other_checkout(tmp_path, saved_meanwhile):
+    """The checkout follows the channel read under the first lock. A channel saved before the last one would be written
+    beside a checkout of another line, so the cell stops without writing; any other saved choice is simply kept."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(APP_SAVED), encoding="utf-8")
+    newer = {**APP_SAVED, **saved_meanwhile}
+
+    def app_save(target):
+        target.write_text(json.dumps(newer), encoding="utf-8")
+
+    if "TOTAL_BUDGET" in saved_meanwhile:
+        _run_notebook_launch(repo, path, APP_SAVED, environ={"OUROBOROS_MAX_WORKERS": "4"}, during_secrets=app_save)
+        assert json.loads(path.read_bytes()) == _written("qa", 90)
+        return
+    with pytest.raises(RuntimeError, match="update channel changed"):
+        _run_notebook_launch(repo, path, APP_SAVED, environ={"OUROBOROS_MAX_WORKERS": "4"}, during_secrets=app_save)
+    assert json.loads(path.read_bytes()) == newer
+
+
+@pytest.mark.parametrize("drive_bytes", [None, b'{"TOTAL_BUDGET": 7', b"[1]"])
+def test_a_launch_never_replaces_a_drive_document_it_cannot_read(tmp_path, drive_bytes):
+    """A first launch (no file) writes as before; a truncated or foreign file used to read as empty and be replaced
+    by first-launch values. Now it stops before the checkout, the bytes untouched."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    path = tmp_path / "settings.json"
+    if drive_bytes is None:
+        events, _scope = _run_notebook_launch(repo, path, {})
+        assert json.loads(path.read_bytes())["channel"] == "development" and "Popen" in events
+        return
+    path.write_bytes(drive_bytes)
+    with pytest.raises(RuntimeError, match="left as is"):
+        _run_notebook_launch(repo, path, {})
+    assert path.read_bytes() == drive_bytes
+
+
+def _notebook_publish(settings_path):
+    """The notebook's own read and publish helpers, bound to one Drive file."""
+    names = {"_read_drive_settings", "_publish_drive_settings"}
+    nodes = [node for node in _notebook_source_body() if getattr(node, "name", None) in names]
+    scope = {"json": json, "os": os, "DATA_DIR": settings_path.parent, "_settings_file": settings_path}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "colab_quickstart.py", "exec"), scope)  # noqa: S102
+    return scope
+
+
+@pytest.mark.parametrize("app_saves", ["before the lock", "nothing", "present empty", "another root"])
+def test_the_launch_publishes_through_the_owner_writer_and_proves_the_document_under_its_lock(
+        tmp_path, monkeypatch, app_saves):
+    """The real owner writer: the cell's compare runs inside the settings lock every Save takes, so a Save that reaches
+    the lock first is never written over, and nothing can land between the compare and the bytes. A present empty file
+    is a document, not a first launch; a checkout that resolves another settings file writes nothing."""
+    from ouroboros import config as cfg
+    from ouroboros.gateway.owner_settings import SettingsPreconditionFailed, _owner_write_settings
+
+    data = tmp_path / "data"
+    data.mkdir()
+    path = data / "settings.json"
+    monkeypatch.setattr(cfg, "DATA_DIR", data)
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "other.json" if app_saves == "another root" else path)
+    cfg.reset_runtime_mode_baseline_for_tests()
+    path.write_text("{}" if app_saves == "present empty" else json.dumps(FIRST_CELL_COPY), encoding="utf-8")
+    scope = _notebook_publish(path)
+    expected = (False, {}) if app_saves == "present empty" else scope["_read_drive_settings"]()
+    held, read = [], scope["_read_drive_settings"]
+    scope["_read_drive_settings"] = lambda: held.append(os.path.exists(cfg._settings_lock_path())) or read()
+    acquire = cfg._acquire_settings_lock
+
+    def save_first():  # the app's Save, through the same writer, wins the race to the lock
+        monkeypatch.setattr(cfg, "_acquire_settings_lock", acquire)
+        _owner_write_settings(dict(APP_SAVED), authored_keys=tuple(APP_SAVED))
+        return acquire()
+
+    if app_saves == "before the lock":
+        monkeypatch.setattr(cfg, "_acquire_settings_lock", save_first)
+    before = path.read_bytes()
+    launch = {"GITHUB_REPO": "owner/resolved", "OUROBOROS_UPDATE_CHANNEL": "stable", "TOTAL_BUDGET": 25}
+    if app_saves == "nothing":
+        assert scope["_publish_drive_settings"](launch, expected) == path and held == [True]
+        assert json.loads(path.read_bytes())["GITHUB_REPO"] == "owner/resolved"
+        return
+    refusal = RuntimeError if app_saves == "another root" else SettingsPreconditionFailed
+    with pytest.raises(refusal, match="nothing was written" if app_saves == "another root" else "Settings changed"):
+        scope["_publish_drive_settings"](launch, expected)
+    if app_saves == "before the lock":
+        assert held == [True] and json.loads(path.read_bytes())["TOTAL_BUDGET"] == 75
+    else:
+        assert path.read_bytes() == before and held == ([True] if app_saves == "present empty" else [])
+    assert not (tmp_path / "other.json").exists()
+
+
+# v7.13.2 (44fa42539058, the Stable a new notebook may check out): ouroboros/gateway/owner_settings.py:769.
+OLD_STABLE_OWNER_WRITER = ("settings", "authored_keys", "allow_context_lowering", "allow_safety_lowering",
+                           "precondition", "boundary", "expected_digest", "if_unchanged", "unset", "drive_root")
+
+
+def test_the_notebook_publish_needs_only_what_old_stable_and_this_checkout_both_provide():
+    """The cell runs against whatever checkout it selected, Stable included. Its publish passes only keywords both the
+    released and the current owner writer take, so no checkout drops the compare; where this clone holds that release,
+    the pinned signature, its imports and its lock-before-precondition order are read from the release itself."""
+    import inspect
+    import subprocess
+
+    from ouroboros.gateway.owner_settings import _owner_write_settings
+
+    [publish] = [node for node in _notebook_source_body() if getattr(node, "name", None) == "_publish_drive_settings"]
+    [call] = [node for node in ast.walk(publish) if isinstance(node, ast.Call)
+              and getattr(node.func, "id", None) == "_owner_write_settings"]
+    passed = {keyword.arg for keyword in call.keywords}
+    assert "precondition" in passed and len(call.args) == 1
+    assert passed <= set(OLD_STABLE_OWNER_WRITER) & set(inspect.signature(_owner_write_settings).parameters)
+    imported = {(node.module, alias.name) for node in ast.walk(publish) if isinstance(node, ast.ImportFrom)
+                for alias in node.names}
+    assert imported == {("ouroboros.config", "SETTINGS_PATH"), ("ouroboros.launch_roots", "same_location"),
+                        ("ouroboros.gateway.owner_settings", "_owner_write_settings")}
+    root = pathlib.Path(__file__).resolve().parents[1]
+
+    def released(path):
+        result = subprocess.run(["git", "show", f"44fa42539058f1c80a62204feadeb36ab1c6ffd0:{path}"], cwd=root,
+                                capture_output=True, text=True, check=False)
+        return result.stdout if result.returncode == 0 else None
+
+    owner = released("ouroboros/gateway/owner_settings.py")
+    if owner is None:
+        return  # a shallow clone without the release: the pinned signature above stands
+    [old] = [node for node in ast.parse(owner).body if getattr(node, "name", None) == "_owner_write_settings"]
+    assert tuple(arg.arg for arg in (*old.args.args, *old.args.kwonlyargs)) == OLD_STABLE_OWNER_WRITER
+    update = owner[owner.index("def _owner_update_settings("):]
+    assert update.index("_acquire_settings_lock()") < update.index("refusal = str(precondition()")
+    assert "def same_location(" in released("ouroboros/launch_roots.py")
+    assert "SETTINGS_PATH, PID_FILE, PORT_FILE = _launch_roots.configured_roots()" in released("ouroboros/config.py")
 
 
 @pytest.mark.parametrize(("environment", "expected"), [
@@ -510,7 +738,7 @@ def test_quickstart_uses_clone_or_update_repo_helper():
     assert '"stable": "main"' in source
     assert '"qa": "ouroboros-stable"' in source
     assert '"development": "ouroboros"' in source
-    bootstrap_pos = source.index("_bootstrap_channel = str(")
+    bootstrap_pos = source.index("def _launch_channel(")
     initial_clone_pos = source.index('"clone", "--no-checkout"')
     stable_resolve_pos = source.index("_initial_source_ref = _bootstrap_stable_ref(REPO_DIR)")
     initial_check_pos = source.index("if not _bootstrap_ref_has_constitution(REPO_DIR, _initial_source_ref)")
@@ -526,7 +754,7 @@ def test_quickstart_uses_clone_or_update_repo_helper():
     assert "source_branch=_source_branch" in source
     assert 'local_branch="ouroboros"' in source
     assert 'not (REPO_DIR / "ouroboros" / "update_channels.py").is_file()' in source
-    assert "if not isinstance(_existing_settings, dict):" in source
+    assert "if not isinstance(document, dict):" in source
 
 
 def test_quickstart_stable_selector_ignores_untagged_main_tip(tmp_path):

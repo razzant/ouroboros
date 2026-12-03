@@ -8,14 +8,17 @@ import { SHELL_ICONS } from '../modules/page_icons.js';
 import { Stub } from './helpers/settings_dom.js';
 import { toneOf } from './helpers/button_html.js';
 
-test('Files keeps location and actions in the band, with the filter first in its scrolling list', () => {
+test('Files keeps its location in the band and its actions in the header\'s row, with the filter first in its scrolling list', () => {
     const page = new Stub('div');
     page.innerHTML = filesPageTemplate();
     const band = page.querySelector('.files-band'), list = page.querySelector('.files-sidebar');
-    for (const id of ['files-breadcrumb', 'files-new-file', 'files-new-dir', 'files-paste']) {
-        assert.ok(band.contains(page.querySelector(`#${id}`)), id);
-        assert.equal(list.contains(page.querySelector(`#${id}`)), false, id);
-    }
+    const row = page.querySelector('.app-page-toolbar');
+    assert.ok(band.contains(page.querySelector('#files-breadcrumb')) && !list.contains(page.querySelector('#files-breadcrumb')));
+    // Owner decision 27.11.2026 (Files on a phone: two rows above the list): the actions stand in the header's row in
+    // every layout, before Refresh, one row that scrolls sideways under the shared fade where they do not fit.
+    assert.deepEqual(row.children.map((node) => node.id), ['files-paste', 'files-new-file', 'files-new-dir', 'files-refresh']);
+    assert.ok(row.classList.contains('scroll-fade-x'));
+    for (const id of ['files-new-file', 'files-new-dir', 'files-paste']) assert.equal(band.contains(page.querySelector(`#${id}`)), false, id);
     assert.ok(list.firstElementChild.contains(page.querySelector('#files-search')));
     assert.ok(list.contains(page.querySelector('#files-list')));
     assert.ok(list.classList.contains('scroll-fade-y'), 'the filter and entries fade together on their one scroller');
@@ -140,7 +143,13 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     assert.match(rule('.files-entry[data-hidden-entry]'), /(?:^|;)color:var\(--text-meta\)(?:;|$)/);
     // A row too narrow for the filter's words beside the switch puts the switch on the next line: the filter is never cut.
     assert.match(rule('.files-toolbar'), /(?:^|;)flex-wrap:wrap(?:;|$)/);
-    assert.match(rule('.files-toolbar>.ui-search'), /(?:^|;)flex:1 1 [\d.]+em(?:;|$)/, 'the filter keeps room for its words in its own type');
+    // The filter keeps room for its words in its own type and for the capsule's own chrome: one basis, declared once on
+    // the page, for the list's head and the band. How it is spelled is the sheet's; the Files browser case measures the
+    // example against the room an engine lays it in.
+    assert.match(rule('#page-files'), /(?:^|;)--files-filter-basis:[^;]+/, 'one basis for the Files filter, on its page');
+    assert.equal(sheet.match(/--files-filter-basis:/g)?.length, 1, 'declared once: no layout or pointer has a recipe of its own');
+    assert.match(rule('.files-toolbar>.ui-search'), /(?:^|;)flex:1 1 var\(--files-filter-basis\)(?:;|$)/);
+    assert.match(rule('.files-browser-header>.ui-search'), /(?:^|;)flex:0 1 var\(--files-filter-basis\)(?:;|$)/);
     const centre = rule('.files-preview-content:has(>.files-choose)');
     assert.match(centre, /(?:^|;)display:grid(?:;|$)/);
     assert.match(centre, /(?:^|;)place-items:center(?:;|$)/);
@@ -160,15 +169,18 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
     const shown = [];
     let reply = null;
     const context = vm.createContext({
-        URLSearchParams, strokeIcon: () => '', PAGE_ICONS: {}, viewRequest: 0, draftRevision: 0, previewEl: null,
+        URLSearchParams, fileIcon: () => '', PAGE_ICONS: {}, viewRequest: 0, draftRevision: 0, previewEl: null,
         document: { createElement: (tag) => new Stub(tag), createTextNode: (text) => ({ nodeType: 3, textContent: text }) },
         state: { selectedPath: '', editorPath: '', rootPath: '/home/me' }, fetchJson: async () => reply,
         canLeaveEditor: async () => true, formatBytes: (size) => `${size} B`, renderEditor: (text) => ({ editor: text }),
         setPreview: (preview) => shown.push(preview), hideContextMenu() {}, renderList() {}, resetEditorState() {},
         updateEditorActions() {}, showPane() {},
     });
-    // The module's own helpers as written, whatever their names, then the one way a file opens.
-    vm.runInContext(source.slice(source.indexOf('\nconst FILE_ICON'), source.indexOf('\nexport function filesPageTemplate')), context);
+    // The module's own helpers as written, whatever their names (everything between its imports and its
+    // first export), then the one way a file opens.
+    const imports = [...source.matchAll(/^import [^;]+;\n/gm)];
+    const helpersFrom = imports.at(-1).index + imports.at(-1)[0].length;
+    vm.runInContext(source.slice(helpersFrom, source.indexOf('\nexport function filesPageTemplate')), context);
     vm.runInContext(source.match(/    async function loadFile\(path\) \{[\s\S]+?\n    \}/)[0], context);
     const open = async (data) => {
         Object.assign(context.state, { selectedPath: '', editorPath: '' });
@@ -222,14 +234,20 @@ test('a file shown alone gives focus to its Back, unless the caller names a cont
         document: { activeElement: null, body: {} }, lastFocus: null, listScroll: 0, previewEl,
         layoutEl: { dataset: { filesView: 'list' }, contains: () => false }, sidebarEl: {},
         listEl: { querySelectorAll: () => [row] }, page: { querySelector: () => back, contains: () => false },
-        placeStatus() {}, singlePane: () => true, syncLayer() {},
+        placeStatus() {}, singlePane: () => true, syncLayer() {}, folderFilters: [{ hidden: false }, { hidden: false }],
     });
     vm.runInContext(source.match(/    function showPane\(view, focusTarget = null\) \{[\s\S]+?\n    \}/)[0], context);
+    const filters = () => context.folderFilters.map((control) => control.hidden);
     context.showPane('file', previewEl);
     assert.equal(context.document.activeElement, back, 'an opened file: Back, where it leads');
+    // No folder filter over a file shown alone (owner decision 27.11.2026: on a phone the filter and Hidden files stand
+    // in the band and the header's row, outside the list's pane): the filter and the switch go with the list.
+    assert.deepEqual(filters(), [true, true]);
     context.layoutEl.dataset.filesView = 'list';
     context.showPane('file', nameField);
     assert.equal(context.document.activeElement, nameField, '"+ File": its name field, where the owner types');
+    context.showPane('list');
+    assert.deepEqual(filters(), [false, false], 'the list again: its filter and switch with it');
 });
 
 test('focus on the round Back goes to the file\'s row when both panes come back and the Back goes with its layer', () => {
@@ -247,10 +265,12 @@ test('focus on the round Back goes to the file\'s row when both panes come back 
         placeStatus() {}, singlePane: () => false,
         // The wide layout owes no Back: its layer ends and the shell takes the button away.
         syncLayer(open) { if (!open) backShown = false; },
+        folderFilters: [{ hidden: true }, { hidden: true }],
     });
     vm.runInContext(source.match(/    function showPane\(view, focusTarget = null\) \{[\s\S]+?\n    \}/)[0], context);
     context.showPane('file');
     assert.equal(context.document.activeElement, row, 'focus lands on a shown control, never on the page\'s body');
+    assert.deepEqual(context.folderFilters.map((control) => control.hidden), [false, false], 'a file beside its list: the filter stays');
     // A control still in sight keeps its focus.
     context.document.activeElement = editor;
     context.showPane('file');

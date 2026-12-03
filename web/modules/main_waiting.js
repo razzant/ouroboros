@@ -8,7 +8,7 @@
 // Stop…, and the message the pill's one count — while a card for anything else, or a work the list cannot
 // name, stays the owner's door.
 import { createModelWaitController } from './model_wait.js';
-import { QUESTION_ICON } from './page_icons.js';
+import { QUESTION_ICON, fluentIcon } from './page_icons.js';
 import { createPanicRecovery, panicCards } from './panic_recovery.js';
 import { readBand } from './project_read_state.js';
 import { projectReference, nameProjectReference } from './project_reference.js';
@@ -24,7 +24,7 @@ import { normalizeConsciousness } from './consciousness_api.js';
 import { allowanceHold, heldWake, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
 
 const GLYPH = QUESTION_ICON.replace('<svg ', '<svg class="chat-question-nav-glyph" ');
-const ARROW = '<svg class="chat-question-nav-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>';
+const ARROW = fluentIcon('arrow-up', 12, 'regular').replace('<svg ', '<svg class="chat-question-nav-arrow" ');  // the set's vertical arrow; `.down` turns it when the question lies below
 // An unanswered question stays current after its author ends (until answered or closed). A late
 // answer whose delivery a restart left unknown waits on the owner too: only they can remove it
 // from pending, and its card offers that.
