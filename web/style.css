@@ -9250,7 +9250,7 @@ figure.widget-media {
 .widget-chart-canvas canvas { display: block; width: 100%; }
 .widget-chart-fallback { min-height: 0; }
 .widget-chart-data { margin-top: 8px; }
-.widget-chart-data > summary { color: var(--text-secondary); cursor: pointer; font-size: 12px; line-height: normal; }
+.widget-chart-data > summary { color: var(--text-secondary); cursor: pointer; font-size: 12px; line-height: var(--line-meta); }
 
 /* SWR refresh (v6.71.0): content stays; a thin pulsing indicator marks the
    background refetch instead of a loading swap. */
