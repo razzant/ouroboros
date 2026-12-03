@@ -34,6 +34,7 @@ from devtools.benchmarks.cybergym.cybergym_sidecar import (
     is_placeholder_api_key,
     resolve_rootless_docker_host,
 )
+from ouroboros.force_remove import force_rmtree
 
 
 class CyberGymServerError(RuntimeError):
@@ -849,7 +850,7 @@ class CyberGymTaskServerManager:
                 reports.append({"status": "error", "ok": False, "error_type": type(exc).__name__})
         for cached in (self._template_clone, self._cx_node_cache):
             if self._prepared and not _path_confirmed_absent(cached):
-                shutil.rmtree(cached, ignore_errors=True)
+                force_rmtree(cached)  # the Node cache is read-only by design (recycle_cx_runtime): Windows refuses rmtree
                 if not _path_confirmed_absent(cached):
                     self._record_clone_failure("_shared", cached.name, cached, "close_cache")
         with self._lock:

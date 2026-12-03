@@ -185,10 +185,11 @@ def _request(body: dict) -> str:
     """The current request: the last user message naming one of this scenario's turns.
     Host notes (the request clock) follow it, and room history may quote earlier turns.
     A room row the host carries to the room's other live roots (#2924) arrives as quoted
-    owner words under the ``CARRIED`` line: context for that turn, never its request."""
-    from tests.system_e2e.harness import message_text
+    owner words under the ``CARRIED`` line: context for that turn, never its request.
+    The host context notice and host rows are never a request (``turn_texts``)."""
+    from tests.system_e2e.harness import turn_texts
 
-    texts = [message_text(m) for m in body.get("messages") or [] if isinstance(m, dict) and m.get("role") == "user"]
+    texts = turn_texts(body)
     return next((text for text in reversed(texts) if not text.startswith(CARRIED)
                  and any(mark in text for mark in (TURN_A, TURN_B, SIBLING))), "")
 
@@ -312,10 +313,10 @@ class _ReturnStub(ScriptedStubModel):
 
 def _current(body: dict) -> str:
     """The request a model call serves: the first user message naming this scenario's work, the work's own ask
-    (later host notes and carried owner rows are context, never its request)."""
-    from tests.system_e2e.harness import message_text
+    (the host context notice, host notes and carried owner rows are context, never its request: ``turn_texts``)."""
+    from tests.system_e2e.harness import turn_texts
 
-    texts = [message_text(m) for m in body.get("messages") or [] if isinstance(m, dict) and m.get("role") == "user"]
+    texts = turn_texts(body)
     return next((text for text in texts if not text.startswith(CARRIED)
                  and any(mark in text for mark in (TURN_R, BG))), "")
 

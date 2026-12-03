@@ -60,14 +60,15 @@ class _CheckModel:
             "function": {"name": name, "arguments": json.dumps(arguments)}}]}, "tool_calls"
 
     def handle(self, handler):
-        from tests.test_batch4_owner_controls_browser import _reply, _user_text
+        from tests.system_e2e.harness import turn_texts
+        from tests.test_batch4_owner_controls_browser import _reply
 
         length = int(handler.headers.get("Content-Length", 0) or 0)
         payload = json.loads(handler.rfile.read(length) or b"{}")
-        users = [_user_text(m) for m in payload.get("messages") or [] if isinstance(m, dict) and m.get("role") == "user"]
+        users = turn_texts(payload)
         message, finish = {"role": "assistant", "content": "OK"}, "stop"
-        # The task's own conversation opens with the owner's words; review agents and
-        # other helpers quote them inside their own prompts and keep the stock answer.
+        # The task's own conversation opens with the owner's words (after the host context notice, which is no one's
+        # words: ``turn_texts``); review agents and other helpers quote them inside their own prompts and keep the stock answer.
         if payload.get("tools") and users and users[0].startswith(MARKER):
             with self.lock:
                 self.main += 1
