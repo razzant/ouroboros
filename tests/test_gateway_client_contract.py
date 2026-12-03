@@ -170,19 +170,32 @@ def test_ws_shapes_cover_the_frozen_ws_index_and_name_the_right_frames():
 
 _CLIENT_LOCAL_EVENTS = {"open", "close", "message", "outbound_dropped", "outbound_sent"}
 _DOM_EVENTS = {"change", "click", "dragstart", "input", "submit"}
+_WS_CONSUMER = re.compile(r"""\b(?:onWs|on|listen|ws\??\.on\??\.?)\(\s*['"]([a-z0-9_.]+)['"]""")
+# A module's own DOM helper (``const listen = (type, handler) => mount.addEventListener(...)``, widgets.js and
+# card_components.js): its DOM event names are not socket frames. Only those calls are skipped; ``onWs``/``ws.on`` stay.
+_DOM_LISTEN_HELPER = re.compile(r"""const listen = \([^)]*\) => \w+\.addEventListener\(""")
+
+
+def _ws_types_consumed(text):
+    dom_helper = bool(_DOM_LISTEN_HELPER.search(text))
+    return {match.group(1) for match in _WS_CONSUMER.finditer(text)
+            if not (dom_helper and match.group(0).startswith("listen(") and match.group(1) in _DOM_EVENTS)}
 
 
 def test_every_ws_type_the_builtin_client_consumes_is_published():
     """Real consumers: the SPA's subscriptions. Client-local socket events are not frames."""
     from ouroboros.review import is_gated_js_module
 
-    pattern = re.compile(r"""\b(?:onWs|on|listen|ws\??\.on\??\.?)\(\s*['"]([a-z0-9_.]+)['"]""")
+    helper = "const listen = (type, handler) => mount.addEventListener(type, handler);\n"
+    assert _ws_types_consumed(helper + "listen('input', mark);") == set()
+    assert _ws_types_consumed(helper + "onWs('input', mark); ws.on('change', mark);") == {"input", "change"}
+    assert _ws_types_consumed("listen('input', mark);") == {"input"}  # no DOM helper: a socket listener
     consumed = set()
     for path in [*(REPO / "web").glob("*.js"), *(REPO / "web" / "modules").glob("*.js")]:
         if is_gated_js_module(path.relative_to(REPO).as_posix()):  # first-party, not vendored/minified
-            consumed |= set(pattern.findall(path.read_text(encoding="utf-8")))
+            consumed |= _ws_types_consumed(path.read_text(encoding="utf-8"))
     consumed |= {"photo", "video"}  # chat_media.js subscribes these two in a loop
-    unpublished = consumed - set(WS_MESSAGE_TYPES) - _CLIENT_LOCAL_EVENTS - _DOM_EVENTS
+    unpublished = consumed - set(WS_MESSAGE_TYPES) - _CLIENT_LOCAL_EVENTS
     assert not unpublished, f"the builtin client consumes unpublished WS types: {sorted(unpublished)}"
     assert {"ui_language_changed", "ui_i18n_updated"} <= consumed
 
