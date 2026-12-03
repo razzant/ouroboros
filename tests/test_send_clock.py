@@ -684,7 +684,7 @@ def test_a_refused_fresh_forced_candidate_lands_on_the_unaffordable_fallback(mon
     monkeypatch.setattr(loop, "_forced_fallback_result",
                         lambda _ctx, _trace, text, reason, **kw: fallbacks.append((text, reason, kw)) or (text, {}, {}))
     ctx = SimpleNamespace(llm_trace={}, deadline_ts=None, messages=[], accumulated_usage={}, event_queue=None,
-                          task_id="t", drive_logs=None, tools=None)
+                          task_id="t", round_idx=1, drive_logs=None, tools=None)
     text, _usage, _trace = forced._forced_final_answer(
         ctx, prompt="finish", fallback_text="Budget exhausted.", reason_code="budget_exhausted",
         _prompt_prepared=True, _initial_messages=[], _admitted_request=object(), _admission={"root_cap_usd": 1.0})
@@ -818,3 +818,37 @@ def test_a_responses_body_carries_the_same_line_as_its_last_input_message(tickin
     assert len(_clock_rows(again["input"])) == 1 and again["input"][-1]["content"] == clock.notes[1]
     assert request.candidate_clock_free_sha256 == _digest(payload)
     assert request.max_completion_tokens == 5  # the Responses output cap is the attempt's sent cap
+
+
+def test_clock_refresh_keeps_the_bound_projection_after_catalog_changes(ticking):
+    from ouroboros.request_wire_receipts import WireCandidateSpec, bind_wire_candidate
+    from ouroboros.request_wire_recovery import refresh_wire_clock, register_wire_candidate, request_wire_call_scope
+    from tests.test_openai_chat_dispatch_review import _long_tool
+
+    target = {"provider": "openai", "resolved_model": "gpt-future",
+              "usage_model": "openai/gpt-future", "base_url": "https://api.openai.example/v1"}
+    source = {"model": "gpt-future", "messages": [{"role": "user", "content": "probe"}],
+              "reasoning_effort": "high", "tool_choice": "required",
+              "tools": [_long_tool("probe"), _long_tool("other")]}
+    available, reads = {"probe"}, []
+
+    def reader(names):
+        reads.append(names & available)
+        return reads[-1]
+
+    with sc.MainSendClock(MOSCOW).bound() as clock, request_wire_call_scope(reader):
+        candidate = bind_wire_candidate(
+            target=target, api_surface="chat.completions", source_payload=source,
+            candidate_spec=WireCandidateSpec("openai_chat_custom", "high", "requested_wire_form"),
+            requested_effort="high", ladder_ordinal=1,
+        )
+        register_wire_candidate(candidate, source_payload=source, target=target)
+        original = candidate.physical_payload()
+        first = refresh_wire_clock(original, api_surface="chat.completions")
+        available.clear()
+        available.add("other")
+        second = refresh_wire_clock(first, api_surface="chat.completions")
+        assert len(clock.notes) == 2 and clock.notes[0] != clock.notes[1]
+        assert sc.split_clock_note(first) == (clock.notes[0], original)
+        assert sc.split_clock_note(second) == (clock.notes[1], original)
+    assert reads == [{"probe"}]

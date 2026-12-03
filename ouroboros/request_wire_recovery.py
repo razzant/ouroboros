@@ -37,7 +37,7 @@ import functools
 import inspect
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.openai_chat_custom import CustomToolProjectionError
 from ouroboros.request_wire_contract import (
@@ -70,6 +70,7 @@ from ouroboros.request_wire_receipts import (
     cache_hint_holders,
     message_reasoning_content_holders,
     observe_wire_semantics,
+    rebind_clock_candidate,
 )
 from ouroboros.request_wire_resolution import resolve_wire_actions
 from ouroboros.request_wire_temperature import allowed_temperatures, structured_temperatures
@@ -111,6 +112,7 @@ _NON_REASONING_OPTIONAL_FIELDS = tuple(
     if field not in {"reasoning_effort", "reasoning", "output_config", "thinking"}
 )
 _HINT_WITHDRAWAL = {"kind": "drop_field", "fields": ["temperature"], "reason_code": HINT_WITHDRAWAL_REASON}
+SchemaReader = Callable[[set[str]], Optional[set[str]]]
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,7 @@ class _WireCallState:
     logical_payload_sha256: str = ""
     speculative_cache_drop: bool = False
     suppress_commit: bool = False
+    schema_reader: Optional[SchemaReader] = None
 
 
 _WIRE_CALL_STATE: contextvars.ContextVar[_WireCallState] = contextvars.ContextVar(
@@ -140,21 +143,32 @@ _WIRE_CALL_STATE: contextvars.ContextVar[_WireCallState] = contextvars.ContextVa
 
 
 @contextlib.contextmanager
-def request_wire_call_scope() -> Iterator[None]:
-    """Isolate candidate/disclosure custody for one sync or async LLM call."""
-    token = _WIRE_CALL_STATE.set(_WireCallState(active=True))
+def request_wire_call_scope(schema_reader: Optional[SchemaReader] = None) -> Iterator[None]:
+    """Own one call's candidates and its explicit schema reader. A new call inherits neither."""
+    token = _WIRE_CALL_STATE.set(_WireCallState(active=True, schema_reader=schema_reader))
     try:
         yield
+    except Exception as error:
+        capture = getattr(error, "physical_attempt_capture", None)
+        if _WIRE_CALL_STATE.get().current and getattr(capture, "provider_status_code", None) in (400, 422):
+            from ouroboros.llm_substitution import request_parameter_refusal
+
+            _, field = request_parameter_refusal(error)
+            if field and (limit := output_limit_evidence(field, capture)):
+                error.refused_output_limit = limit
+        raise
     finally:
         _WIRE_CALL_STATE.reset(token)
 
 
-def request_wire_scoped(function: Any) -> Any:
-    """Decorator form keeps production transport call sites thin."""
+def request_wire_scoped(function: Any = None, *, independent: bool = False) -> Any:
+    """An entry may own a fresh call; otherwise transport wrappers share the caller's scope."""
+    if function is None:
+        return functools.partial(request_wire_scoped, independent=independent)
     if inspect.iscoroutinefunction(function):
         @functools.wraps(function)
         async def _async(*args: Any, **kwargs: Any) -> Any:
-            if _WIRE_CALL_STATE.get().active:
+            if not independent and _WIRE_CALL_STATE.get().active:
                 return await function(*args, **kwargs)
             with request_wire_call_scope():
                 return await function(*args, **kwargs)
@@ -162,11 +176,15 @@ def request_wire_scoped(function: Any) -> Any:
 
     @functools.wraps(function)
     def _sync(*args: Any, **kwargs: Any) -> Any:
-        if _WIRE_CALL_STATE.get().active:
+        if not independent and _WIRE_CALL_STATE.get().active:
             return function(*args, **kwargs)
         with request_wire_call_scope():
             return function(*args, **kwargs)
     return _sync
+
+
+def current_wire_schema_reader() -> Optional[SchemaReader]:
+    return _WIRE_CALL_STATE.get().schema_reader
 
 
 def _safe_target(target: Mapping[str, Any]) -> Dict[str, Any]:
@@ -300,6 +318,7 @@ def _bind_with_applications(
     applications: Sequence[WireAppliedAction],
     fixed_spec: Optional[WireCandidateSpec] = None,
     fixed_ordinal: Optional[int] = None,
+    bound_field_prefix: WireCandidateManifest | None = None,
 ) -> WireCandidateManifest:
     if fixed_spec is not None:
         effort = requested_effort
@@ -331,6 +350,14 @@ def _bind_with_applications(
             requested_effort=requested_effort,
             ladder_ordinal=fixed_ordinal or 1,
             applied_actions=applications,
+            bound_field_prefix=bound_field_prefix,
+        )
+    if bound_field_prefix is not None:
+        spec = _candidate_spec_for_action(bound_field_prefix.physical_payload(), applications[-1].action)
+        return bind_wire_candidate(
+            target=target, api_surface=api_surface, source_payload=source_payload,
+            candidate_spec=spec, requested_effort=requested_effort, ladder_ordinal=len(applications) + 1,
+            applied_actions=applications, bound_field_prefix=bound_field_prefix,
         )
     if applications:
         current = bind_wire_candidate(
@@ -551,33 +578,23 @@ def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str) -> Dict[str
     """Refresh a NEW physical candidate without losing its canonical recovery source.
 
     Recognition precedes stamping: a projected custom-tool payload is not the
-    source from which its effort/dialect actions were derived. Rebuild through
-    the original factory and prove that only this call's clock changed. Same
-    invocation rejoins never enter this preparation seam.
+    source from which its effort/dialect actions were derived. Stamp the bound
+    physical body and source with the same line. Same invocation rejoins never
+    enter this preparation seam.
     """
-    from ouroboros.send_clock import split_clock_note, stamp_clock_note
+    from ouroboros.send_clock import stamp_clock_note
 
     digest = physical_candidate_sha256(payload)
     registered = next((item for item in reversed(_WIRE_CALL_STATE.get().registered)
                        if item.candidate.candidate_sha256 == digest), None)
     if registered is None:
         return stamp_clock_note(payload, blocks=api_surface == "messages")
-    source = stamp_clock_note(dict(registered.source_payload), blocks=api_surface == "messages")
-    if source == registered.source_payload:
+    refreshed, source = rebind_clock_candidate(registered.candidate, target=registered.target,
+                                               source_payload=registered.source_payload)
+    if refreshed is registered.candidate:
         return payload  # no Main policy, or the clock sample is byte-identical
-    prior = registered.candidate
-    refreshed = bind_wire_candidate(
-        target=registered.target, api_surface=prior.source_profile.api_surface,
-        source_payload=source, candidate_spec=prior.candidate_spec,
-        requested_effort=prior.requested_effort, ladder_ordinal=prior.ladder_ordinal,
-        applied_actions=prior.applied_actions,
-    )
-    physical = refreshed.physical_payload()
-    note, clock_free = split_clock_note(physical)
-    if note != split_clock_note(source)[0] or clock_free != split_clock_note(payload)[1]:
-        raise ValueError("clock refresh changed unrelated physical input")
     register_wire_candidate(refreshed, source_payload=source, target=registered.target)
-    return physical
+    return refreshed.physical_payload()
 
 
 def prepare_wire_payload_for_send(
@@ -645,6 +662,22 @@ def prepare_wire_payload_for_send(
 def current_wire_candidate() -> Optional[WireCandidateManifest]:
     current = _WIRE_CALL_STATE.get().current
     return current.candidate if current is not None else None
+
+
+def output_limit_evidence(field: str, attempt: Any) -> dict:
+    """Read the already-bound wire, not a requested cap, a stale candidate or a new route hash."""
+    state = _WIRE_CALL_STATE.get()
+    candidate = state.current.candidate if state.current else None
+    if candidate is None or candidate.candidate_sha256 != getattr(attempt, "candidate_raw_sha256", None):
+        return {}
+    cap = (state.physical_payload or {}).get(field)
+    if type(cap) is not int or cap <= 0 or cap != attempt.max_completion_tokens:
+        return {}
+    profile, context = candidate.accepted_profile, attempt.physical_context
+    return {"attempt_id": getattr(attempt, "attempt_id", None), "field": field, "value": cap,
+            "binding": [attempt.model, profile.provider, profile.model, profile.endpoint_sha256, profile.api_surface,
+                        profile.contract_headers_sha256, profile.provider_routing_sha256,
+                        getattr(context, "window_observation_fp", ""), getattr(context, "dispatch_account", "")]}
 
 
 def registered_source_payload(payload: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
@@ -1153,6 +1186,8 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
         from ouroboros.openai_chat_dispatch import is_direct_openai_ladder_candidate
 
         direct_rung = is_direct_openai_ladder_candidate(registered.candidate)
+        bound_field_prefix = (registered.candidate if registered.candidate.custom_catalog is not None
+                              and pending.action.get("kind") in {"drop_field", "set_value"} else None)
         candidate = _bind_with_applications(
             target=registered.target,
             api_surface=registered.candidate.source_profile.api_surface,
@@ -1161,6 +1196,7 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
             applications=applications,
             fixed_spec=(registered.candidate.candidate_spec if direct_rung else None),
             fixed_ordinal=(registered.candidate.ladder_ordinal if direct_rung else None),
+            bound_field_prefix=bound_field_prefix,
         )
         register_wire_candidate(
             candidate,
@@ -1350,13 +1386,15 @@ def _processing_retry(payload: Mapping[str, Any], error: Any,
         current[field] = standard
         return current
     try:
-        candidate, source = rebind_processing_candidate(
+        candidate, source, send_target = rebind_processing_candidate(
             registered.candidate, target=route, source_payload=registered.source_payload,
             field_name=field, standard_value=standard,
         )
     except (TypeError, ValueError):
         return None  # The original provider refusal remains the caller's fact.
-    register_wire_candidate(candidate, source_payload=source, target=route)
+    if candidate is None:
+        return source
+    register_wire_candidate(candidate, source_payload=source, target=send_target)
     return candidate.physical_payload()
 
 

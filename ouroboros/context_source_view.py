@@ -377,6 +377,27 @@ def _register_host_copies(checkpoint, request, fingerprint, before_sha, *, drive
     return isinstance(persisted, Mapping) and bool(persisted.get("manifest_ref"))
 
 
+def _dominant_host_section_fit(messages: Sequence[Any]) -> Optional[Dict[str, Any]]:
+    """Name the largest ``## `` host section in ``messages[0]`` when reclaim cannot shrink further."""
+    if not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system":
+        return None
+    content = messages[0].get("content")
+    texts = [content] if isinstance(content, str) else [
+        str(b.get("text") or "") for b in (content or ()) if isinstance(b, dict) and b.get("type") == "text"]
+    joined = "\n\n".join(texts)
+    if not joined:
+        return None
+    best_heading, best_chars = "", 0
+    parts = ("\n" + joined).split("\n## ")
+    for part in parts[1:]:
+        heading = "## " + part.split("\n", 1)[0].strip()
+        if len(part) > best_chars:
+            best_heading, best_chars = heading, len(part)
+    if best_heading and (best_chars >= 16_384 or best_chars * 4 >= len(joined)):
+        return {"dominant_host_section": {"heading": best_heading, "chars": best_chars, "system_chars": len(joined)}}
+    return None
+
+
 def _emergency_host_copies(messages, request, *, before_sha, cause, label, measure,
                            drive_root, task_id, replacing_host_kinds, hand_over=None):
     """A receipt for removed rows, never a checkpoint for replaying the surrounding dialogue.
@@ -438,7 +459,8 @@ def _emergency_host_copies(messages, request, *, before_sha, cause, label, measu
             rebuilt.append(record)
     reclaimed = measure(messages) - measure(rebuilt)
     if reclaimed <= 0:
-        return messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha, selection=selection)
+        return messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha, selection=selection,
+                                  fit=_dominant_host_section_fit(messages))
     try:
         store_actor_source_bytes(pathlib.Path(drive_root), str(task_id or "context_compaction"), **args, fsync=True)
     except Exception:
@@ -567,7 +589,7 @@ def emergency_address_view(
             break
     if reclaimed <= 0:  # no measurable shrink: the receipt names no unit, as none left the view
         return messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha, selection=selection,
-                                  checkpoint_ref=checkpoint_ref)
+                                  checkpoint_ref=checkpoint_ref, fit=_dominant_host_section_fit(messages))
     selection = replace(selection, units=tuple(selected),
                         predicted_reclaim_tokens=sum(u.predicted_reclaim_tokens for u in selected))
     return rebuilt, compaction._receipt(

@@ -43,8 +43,9 @@ class _StopModel:
     def handle(self, handler):
         length = int(handler.headers.get("Content-Length", 0) or 0)
         payload = json.loads(handler.rfile.read(length) or b"{}")
-        text = "\n".join(b4._user_text(m) for m in payload.get("messages") or []
-                         if isinstance(m, dict) and m.get("role") == "user")
+        from tests.system_e2e.harness import turn_texts
+
+        text = "\n".join(turn_texts(payload))  # the host context notice lists the other works: never a work's own words
         marker = ("SUCCESSOR" if "[CONTINUE]" in text else
                   next((name for name in ("ECHO", "FOXTROT") if f"{name}-7Q" in text), "OTHER"))
         main = bool(payload.get("tools"))

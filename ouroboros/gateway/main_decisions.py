@@ -15,6 +15,24 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+# Explicit public activity keys copied into a ``main_attention`` row (never raw storage spreads).
+_ATTENTION_ACTIVITY_KEYS = frozenset({
+    "activity_id", "chat_id", "project_id", "project_name", "client_message_id",
+    "kind", "phase", "started_at", "task_attempt", "turn_phase", "executor", "carrier",
+    "task_name", "suggested_name", "title", "last_line", "last_line_at", "tool_calls",
+    "detached", "place_origin", "status", "outcome_axes", "reason_code",
+    "cancel_origin", "finalization_recovery", "terminal_origin",
+    "delegated_runs_unreconciled", "root_phase_checkpoint",
+    "timeout_retry_from", "original_task_id",
+    "root_task_id", "parent_task_id", "delegation_role", "subagent_name",
+    "owner_wait", "required_question", "required_question_unavailable",
+    "project_admission_hold", "pause_cause", "pause_reason", "pause_by",
+    "stop", "refusal", "live", "finishing_reviews", "late_work",
+    "can_resume", "close_expired", "deadline_expired", "cancelable",
+    "presence_pause", "model_activity", "context_attempt",
+    "model", "reasoning_effort", "use_local", "lead", "processing", "last_resume",
+})
+
 
 def question_display_rooms(drive_root: Any, task_id: str, quizzes: Any, *, rooms=None, project_ids=None) -> dict:
     """Shared detail/census proof; context and immutable delivery are not display authority.
@@ -382,7 +400,7 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
         waits, can_resume = owner_actions(activity)
         if not waits and not can_resume and not close and not withheld:
             continue
-        from ouroboros.work_stop import activity_stop_view
+        from ouroboros.work_stop import activity_stop_view, refusal_view, stop_view
         cause = activity_stop_view(activity)["pause_cause"]
         # The one address this row's action stands at: the room the strict rule proved, else the row's own (a Project
         # scope with no room address stands at that Project's room, Main's own row at Main's).
@@ -390,7 +408,12 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
         if type(room) is not int:
             room = project.get("chat_id") if project else WEB_UI_CHAT_ID
         verdicts[task_id] = {"state": OFFERED, "room": room, "waits": frozenset(waits), "resume": bool(can_resume)}
-        attention.append({**activity, **placed, "task_id": task_id,
+        projected = {key: value for key, value in activity.items() if key in _ATTENTION_ACTIVITY_KEYS}
+        if "stop" in projected:
+            projected["stop"] = stop_view(projected["stop"])
+        if "refusal" in projected:
+            projected["refusal"] = refusal_view(projected["refusal"])
+        attention.append({**projected, **placed, "task_id": task_id,
                           "project_name": (project.get("name") or "Project") if project else "",
                           "model_waits": waits, "can_resume": can_resume,
                           "cancelable": activity.get("cancelable") is True,

@@ -134,7 +134,7 @@ def test_unknown_fields_and_an_old_writer_are_kept_as_they_are_stated(tmp_path):
     assert mi.transfer_words(store.get("t-blank")) == (
         f"transferred {store.get('t-blank')['ts'][:10]} by operator not recorded with tool not recorded, "
         "task not recorded; written date not stated")
-    assert mi.transfer_words(store.get("t-half")).endswith("; written 2026-08-10 12:00")  # its source's, in minutes
+    assert mi.transfer_words(store.get("t-half")).endswith("; written 2026-08-10 12:00Z")  # its source's, in minutes
     assert store.get("t-half")["metadata"]["legacy_written_at"] == "2026-08-10 12:00:00+00:00"  # stored as it says
     assert mi.record_period(store, store.get("t-blank"), {}) == mi.Period(None, -1, "stated")
     blank_line = next(line for line in mv.render_story(_view(tmp_path)).split("\n") if line.startswith("#### t-blank"))
@@ -228,7 +228,7 @@ def test_transfer_period_is_stated_with_and_without_ready_units_across_readers(t
     for entry in entries:
         assert (entry["source_period"], entry["period_basis"], entry["period_bases"]) == (STATED, "stated", ["stated"])
     header = _memory_read(_ctx(tmp_path), node_id=record["id"]).split("\n")[0]
-    assert "; stated period 2026-07-01 00:00 → 2026-07-31 00:00; " in header  # the view's form (period_text)
+    assert "; stated period 2026-07-01 00:00Z → 2026-07-31 00:00Z; " in header  # the view's form (period_text)
     assert "(stated by its source)" in mv.render_story(_view(tmp_path))
 
 
@@ -258,7 +258,7 @@ def test_transfer_gap_pointer_keeps_provenance_and_old_gap_words(tmp_path, gap_k
     record = _moved(tmp_path, "t-gap", "Source gap words.")
     record["metadata"].update(legacy_type=gap_kind, source_gap="Missing source interval.")
     _publish(tmp_path, record)
-    expected = (f'- memory gap: "Chapter t-gap"; 2026-07-01 00:00 → 2026-07-31 00:00 (stated by its source); '
+    expected = (f'- memory gap: "Chapter t-gap"; 2026-07-01 00:00Z → 2026-07-31 00:00Z (stated by its source); '
                 f'"Missing source interval."; {BYLINE}; {_came(tmp_path, "t-gap")}; 17 chars; '
                 "memory_read(node_id='t-gap')")
     snapshot = _view(tmp_path)
@@ -281,7 +281,7 @@ def test_every_integrating_focus_tells_a_transfer_whole_under_its_author_after_t
     assert all(text == story for text in stories.values())  # one story, whichever focus integrates
     assert story.index(HEADINGS[False]) < story.index("Main talk.") < story.index(HEADINGS[True]) < story.index("Chapter")
     header = next(line for line in story.split("\n") if line.startswith("#### t-one"))
-    assert header == (f'#### t-one — 2026-07-01 00:00 → 2026-07-31 00:00 (stated by its source) — "Chapter t-one" — '
+    assert header == (f'#### t-one — 2026-07-01 00:00Z → 2026-07-31 00:00Z (stated by its source) — "Chapter t-one" — '
                       f"{BYLINE}; {_came(tmp_path, 't-one')}; {len(words)} chars")
     assert "\n  Chapter words, line one.\n  Line two.\n" in story + "\n"  # the words whole, nothing appended
     assert "Unknown provenance" not in header and "retold" not in header
@@ -299,7 +299,7 @@ def test_the_floor_turns_a_rooms_transfers_into_one_line_over_the_span_their_sou
     folded = mv.render_story(_view(tmp_path), mv.FloorLevel((("F3", ("legacy",)),)))  # the physical floor's F3 form
     assert "July words." not in folded and "Main talk." in folded  # only that room's records leave whole
     line = next(line for line in folded.split("\n") if line.startswith("- Transferred memory;"))
-    assert line == ("- Transferred memory; 2026-07-01 00:00 → 2026-08-31 00:00 (stated by its source); period not "
+    assert line == ("- Transferred memory; 2026-07-01 00:00Z → 2026-08-31 00:00Z (stated by its source); period not "
                     f"stated by its source; 3 transferred records in {sum(map(len, texts))} chars: t-1, t-2, t-3; "
                     "memory_read(node_id=<id>) reads each")
     assert folded.index(HEADINGS[False]) < folded.index(HEADINGS[True]) < folded.index(line)
@@ -316,7 +316,7 @@ def test_f3_preserves_stated_incompleteness_and_prices_the_rendered_form(tmp_pat
     header = next(line for line in full.split("\n") if line.startswith("#### t-july "))
     assert ("(incomplete)" in line) is incomplete
     assert ("(incomplete)" in header) is incomplete
-    assert "2026-07-01 00:00 → 2026-07-31 00:00" in line and "(stated by its source)" in line
+    assert "2026-07-01 00:00Z → 2026-07-31 00:00Z" in line and "(stated by its source)" in line
     assert "t-july, t-other" in line
     short = next(short for step, ident, _whole, short in mf.floor_elements(snapshot) if (step, ident) == ("F3", "legacy"))
     assert short == line
@@ -330,7 +330,7 @@ def test_f3_preserves_old_helper_row_incompleteness_and_prices_the_rendered_form
     from tests import _memory_view_synthetic as syn
 
     # Captured old-helper facts, without metadata.transfer: exercise the formatter's row-span branch.
-    span = ["2026-07-01 00:00", "2026-07-31 00:00"]
+    span = ["2026-07-01 00:00Z", "2026-07-31 00:00Z"]
     entries = [{"kind": "legacy", "id": f"legacy-b0{i}-r1", "room_id": "1", "label": "Main",
                 "author": {"kind": "legacy_helper", "writer": "old_consolidator"},
                 "span": span, "source_period": {**STATED, "incomplete": incomplete},
@@ -339,7 +339,7 @@ def test_f3_preserves_old_helper_row_incompleteness_and_prices_the_rendered_form
                for i, incomplete in enumerate(flags)]
     snapshot, level = syn.snapshot(story=entries), mv.FloorLevel((("F3", ("1",)),))
     full, folded = mv.render_story(snapshot), mv.render_story(snapshot, level)
-    expected = ("- Main; 2026-07-01 00:00 → 2026-07-31 00:00" + (" (incomplete)" if any(flags) else "")
+    expected = ("- Main; 2026-07-01 00:00Z → 2026-07-31 00:00Z" + (" (incomplete)" if any(flags) else "")
                 + "; 2 retold records in 2200 chars: legacy-b00-r1, legacy-b01-r1; memory_read(node_id=<id>) reads each")
     assert expected in folded.split("\n") and HEADINGS[False] in folded and HEADINGS[True] not in folded
     for entry, incomplete in zip(entries, flags):
@@ -359,11 +359,11 @@ def test_the_floor_keeps_a_mixed_rooms_retelling_and_its_transfers_apart_each_on
     flat = next(p["node_id"] for p in pointers if p["node_id"].startswith("legacy-flat-"))
     snapshot, level = _view(tmp_path), mv.FloorLevel((("F3", ("1", "legacy")),))
     folded = mv.render_story(snapshot, level)
-    retold = ("- Main; 2026-09-01 00:00 → 2026-09-01 00:05; 2026-09-02 00:00 → 2026-09-02 00:03 (block period); 2 retold "
+    retold = ("- Main; 2026-09-01 00:00Z → 2026-09-01 00:05Z; 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period); 2 retold "
               "records in 25 chars: legacy-b00-r1, legacy-b01-r1; memory_read(node_id=<id>) reads each",
               "- Unknown provenance [legacy mixed record]; period known from the retelling text only; 1 retold record "
               f"in 20 chars: {flat}; memory_read(node_id=<id>) reads each")  # as without a transfer, by the same name
-    moved = tuple(f"- Transferred memory; 2026-07-01 00:00 → 2026-07-31 00:00 (stated by its source); 1 transferred "
+    moved = tuple(f"- Transferred memory; 2026-07-01 00:00Z → 2026-07-31 00:00Z (stated by its source); 1 transferred "
                   f"record in {chars} chars: {ident}; memory_read(node_id=<id>) reads each"
                   for ident, chars in (("t-main", 19), ("t-roomless", 17)))
     lines = folded.split("\n")
@@ -387,7 +387,7 @@ def test_a_room_page_names_a_transfer_and_keeps_the_helper_retelling_apart(tmp_p
     assert flat.endswith("— Unknown provenance [legacy mixed record]")  # the helper's room-less retelling, as before
     for ident in ("t-main", "t-roomless"):
         head = next(line for line in room.split("\n") if line.startswith(f"#### {ident} "))
-        assert head == (f"#### {ident} — 2026-07-01 00:00 → 2026-07-31 00:00 (stated by its source) — "
+        assert head == (f"#### {ident} — 2026-07-01 00:00Z → 2026-07-31 00:00Z (stated by its source) — "
                         f"{BYLINE}; {_came(tmp_path, ident)}")
 
 
@@ -599,7 +599,7 @@ def test_memory_read_and_the_extension_reader_carry_the_transfer_beside_its_unch
     node = _memory_read(_ctx(tmp_path), node_id="t-one")
     head = node.split("\n")[0]
     assert f"; {BYLINE}; " in head and f"; {_came(tmp_path, 't-one')}; " in head
-    assert "stated period 2026-07-01 00:00 → 2026-07-31 00:00" in head
+    assert "stated period 2026-07-01 00:00Z → 2026-07-31 00:00Z" in head
     assert "\ntext:\nChapter words.\n" in node + "\n" and "retained source: memory_read(source_ref=" in node
     document = memory_reader.read_memory(tmp_path, "document", {"address": {"kind": "record", "id": "t-one"}})
     assert document["text"] == "Chapter words." and document["stored"]["author"] == SIGNED
@@ -608,7 +608,7 @@ def test_memory_read_and_the_extension_reader_carry_the_transfer_beside_its_unch
         BYLINE, MOVED, "2026-08-10", STATED)
     assert record["ts"] == ChronicleStore(tmp_path).get("t-one")["ts"] != record["written_at"]
     assert (document["period_basis"], document["period_bases"]) == ("stated", ["stated"])
-    assert document["period"] == "2026-07-01 00:00 → 2026-07-31 00:00 (stated by its source)"
+    assert document["period"] == "2026-07-01 00:00Z → 2026-07-31 00:00Z (stated by its source)"
     listed = memory_reader.read_memory(tmp_path, "catalog", {"area": "records", "author_kind": "source_author"})
     assert [(entry["id"], entry["byline"]) for entry in listed["entries"]] == [("t-one", BYLINE)]
     story = memory_reader.read_memory(tmp_path, "catalog", {"area": "story", "limit": 500})["entries"]

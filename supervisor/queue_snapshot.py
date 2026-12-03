@@ -390,7 +390,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
                       or wait.get("task_attempt") or 1)
         record: dict = {
             "id": task_id, "type": "task", "chat_id": stored.get("chat_id"), "_is_direct_chat": True,
-            "root_task_id": task_id, "depth": 0, **(pause.get("park_task") or {}), **carried_basis(stored), "_attempt": attempt,
+            "root_task_id": task_id, "depth": 0, **(stored.get("park_task") or pause.get("park_task") or {}), **carried_basis(stored), "_attempt": attempt,
         }
         for key in ("origin_message_ref", "origin_message_text", "metadata", "project_id", "tool_profile", "detached_at",
                     "detached_by", "task_contract", "title", "suggested_name", "text", "budget_drive_root"):

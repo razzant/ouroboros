@@ -1611,6 +1611,32 @@ def test_only_a_completed_reply_no_native_continuation_carries_is_stated_statele
     assert "stateless_completed" not in facts
 
 
+@pytest.mark.parametrize(("context", "admission", "round_fact"), [
+    ({}, "incomplete", {}),
+    ({"reason": None}, "incomplete", {"finish_reason": None}),
+    ({"reason": "max_output_tokens"}, "length", {"finish_reason": "max_output_tokens"}),
+    ({"reason": "engine_specific_cut"}, "incomplete", {"finish_reason_unrecognized": True}),
+    ({"reason": "error"}, "incomplete", {"finish_reason": "error"}),
+])
+def test_an_incomplete_reply_keeps_the_engine_own_finish_fact(setup, turn_engine, context, admission, round_fact):
+    """The engine's own typed reason for a cut reply is this round's finish fact, with its presence: a synthesized
+    Chat label ("length", "incomplete") would lose both the exact reason and whether one was stated at all."""
+    from ouroboros._usage_response import finish_reason_field
+    from ouroboros.loop_llm_call import _replace_response_meta
+
+    _, gateway, client = setup
+    value = result(outcome="incomplete", problem={"code": "provider_incomplete", "context": dict(context)})
+    value["message"].pop("nativeContinuation")
+    gateway.results = [value]
+    answer, usage = client.chat([{"role": "user", "content": "hi"}], MODEL,
+                               model_turn_state=transport.ModelTurnState())
+    assert usage["response_finish_reason"] == admission
+    assert finish_reason_field(usage, answer) == round_fact
+    facts = {}
+    _replace_response_meta(facts, usage, answer)
+    assert facts["finish_reason_present"] and facts["finish_reason"] == admission
+
+
 def test_the_active_turn_token_never_reaches_usage_the_ledger_or_ordinary_logs(setup, turn_engine):
     root, gateway, client = setup
     gateway.results = [{**result(), "nativeContinuation": deepcopy(TURN)}]

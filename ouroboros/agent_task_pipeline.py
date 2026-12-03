@@ -1224,18 +1224,13 @@ def _durable_terminal_status(
 ) -> str:
     """The status the durable task row settles to (ONE rule for the row and its outbox stamp).
 
-    A failed execution axis — including the owner's "Stop now", whose forced
-    finalization stamps ``execution_status="failed"`` under
-    ``owner_requested_finalization`` — and an already-failed row both settle
-    ``failed``; everything else settles ``completed``. One exception: an inline
-    Presence turn that Stop now ended (the rail's reason with the immediate ``cancel_origin``
-    read from the still-open intent) settles ``cancelled``, also with a retained answer (a
-    ``best_effort`` axis), kept and never sent. No cancel custody can write that row (no
-    supervisor map holds the turn), so its runner's own terminal is the Stop's settlement
-    (#2012); Wrap up keeps ``failed``/``completed`` and other in-process turns keep their reading.
-    """
+    Failed axes and already-failed rows settle ``failed``; ``execution_status="cancelled"``
+    (e.g. own-clock spending-limit stops) and immediate-stop Presence turns settle ``cancelled``;
+    everything else settles ``completed``."""
     if existing is None:
         existing = load_task_result(env.drive_root, str(task.get("id") or "")) or {}
+    if execution_status == "cancelled":
+        return STATUS_CANCELLED
     failed = (
         str(existing.get("status") or "") == STATUS_FAILED
         or execution_status in {EXECUTION_FAILED, EXECUTION_INFRA_FAILED}
