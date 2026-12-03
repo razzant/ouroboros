@@ -369,9 +369,11 @@ caps with `text-transform`.
 whether it is final, its unresolved upper bound and what is unknown; composition,
 hold and technical counts follow, quieter. Budget leads with Total budget and Consciousness, last 24 hours (§5 "A
 limit's card"), then the three limits' edit rows; a card whose limit holds a wake names it with its door and “If its
-charges stay as they are, there is room again by HH:MM ZONE” (rounded up, zone named, else unknown). Total budget's
-card names its own wake stopped by that budget, read again when the budget is saved: a line with its door, no control,
-since raising the budget alone resumes nothing and Resume and Stop now stay on its card and block. Activity names a
+charges stay as they are, there is room again by HH:MM ZONE” (rounded up, zone named, else unknown). New own-clock
+wakes that hit Total budget or the 24 h consciousness allowance end cleanly as `Stopped` (keeping their unseen
+observation window for the next scheduled wake once budget or allowance returns); if a pre-upgrade or per-task-cap wake
+is held on a budget card, that card names it with its door, no control, since raising the budget alone resumes nothing
+and Resume and Stop now stay on its card and block. Activity names a
 work whole in primary ink above its facts; a duration reads in seconds below a minute, then minutes or hours; a
 missing one is absent, never `0s`. A narrow temporary-space tray puts a qualified size under its group's name. A widget
 card's ⋯ menu and move handle are one quiet pair at its head's end; lifecycle controls wrap below. Costs shows a
@@ -1373,7 +1375,7 @@ preference when it opens and on every reconnect; there is no file watcher.
   (List editors, below). A heading that floats equidistant between two groups
   belongs to neither.
 - **A disclosure shows that it opens.** Its trigger carries a visible open/closed
-  marker — the native triangle, the `▸`/`▾` pair, a caret or button/card chrome —
+  marker — the native triangle, the shared caret (§10 "Icons") or button/card chrome —
   and reads as a control: a summary beside a help line at the same size takes
   control ink (`--text-primary`) and its own line; one that already reads as a
   control may stay in meta ink. Overriding `display` on a summary drops the
@@ -2463,7 +2465,10 @@ The Safety row opens Permissions and checks; at + Commands its caption distingui
 
 A held own wake is its own block, apart from the switch: a tray directly under the headline card's head, which keeps
 the position, money and Turn off and leaves the held wake's state to the block (`consciousness_held_wake.js`; the chip's
-Shade draws the same block under its header). Its head is “Own time”, the wake's start in the viewer's clock and its
+Shade draws the same block under its header). New own-clock wakes stopped by Total budget or the 24 h consciousness
+allowance end cleanly as `Stopped` without parking here (preserving their unseen observation window for the next wake
+once budget or allowance returns), while explicit owner Pause, Restart, Panic, per-task cost caps, sleeps, technical
+holds, and pre-upgrade held wakes render here. Its head is “Own time”, the wake's start in the viewer's clock and its
 mark and word by the cause its records prove: a spending limit, or a stop of the app or Panic that only the owner's
 Resume releases, is the owner's amber dot (Paused), a Pause two bars, a sleep or a wake queued for a worker the still
 mark (Waiting, Queued; queued only when its queue row holds nothing), a technical, unreadable or unproven hold a ring;
@@ -3966,7 +3971,10 @@ state; a desk's panel beside Main keeps the chip's word. Panic and ×
 never yield (audit №2, owner 2026-10-28T22:09Z; sidebar names wait for the navigation decision).
 In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
 Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
-head the list, which scrolls under the shared fade. The list gives the folder's own entries first and its hidden (dot)
+head the list, which scrolls under the shared fade. In the stack layout, outside Telegram's fullscreen row, two rows
+stand above the list: the actions and the Hidden files switch end the header's row after its name and scroll sideways
+when they do not fit, and the location and the filter share the line under it; a file shown alone has no filter over
+it. The list gives the folder's own entries first and its hidden (dot)
 ones after them in the meta ink; the switch starts on, and off it leaves those out. Circles ends the band with New circle while its creation form is closed; Widgets' band holds its name alone, as low as the name needs without the macOS band.
 Files shows the folder's list and the chosen file side by side while its own width holds both (the `files`
 container, 700 px); narrower, the list comes first and a chosen file replaces it with a round Back to its folder, which
@@ -4084,6 +4092,7 @@ filled style for destinations and things (a section, a page's row, a file, a key
 its own: Ouroboros's picture, the Talk wave, the Subagents network, the Context and Effort rings, and the marks of
 the sources and harnesses a model is reached through (Reviews inside task cards); a skill keeps the glyph it names
 from the published catalog (§5 "Skills in the page").
+The shared disclosure caret (`.ui-caret` and `details.ui-disclosure`) uses Fluent `chevron-right`, pointing toward the end of the line when closed (mirrored in RTL) and down when open.
 
 ### Touch and containment
 

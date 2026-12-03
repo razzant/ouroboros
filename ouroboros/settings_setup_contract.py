@@ -744,7 +744,9 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     if surface_error := choice_error("openai", "api_surface", keys.get("OPENAI_API_SURFACE")):
         return {}, f"OpenAI API {surface_error}."
     keys["OPENAI_API_SURFACE"] = keys.get("OPENAI_API_SURFACE", "").lower()
-    if has_local and "/" in local_source and not local_source.startswith(("/", "~")) and not local_filename:
+    from ouroboros.local_model_launch import names_a_local_file  # a path on this computer, as Start reads it
+
+    if has_local and "/" in local_source and not names_a_local_file(local_source) and not local_filename:
         return {}, "Local HuggingFace sources need a GGUF filename."
     if runtime_mode not in VALID_RUNTIME_MODES:
         return {}, f"Choose a runtime mode from {sorted(VALID_RUNTIME_MODES)}."

@@ -376,48 +376,72 @@ def colab_boot_source(server_file: str, configured: pathlib.Path, capture: Calla
 
 def colab_update_bootstrap(ready: threading.Event, done: threading.Event, error: Callable[[], Optional[str]],
                            stop: threading.Event, bootstrap_ok: Callable[[], Optional[bool]], repo: pathlib.Path,
-                           data: pathlib.Path, branches: Callable[[], tuple[str, str]]) -> Optional[bool]:
+                           data: pathlib.Path, branches: Callable[[], tuple[str, str]], *, smoke: bool = True,
+                           halted: Callable[[], bool] = lambda: False) -> Optional[bool]:
     """Store failure or interruption leaves Update alone; a completed supervisor failure spends a boot attempt.
-    Without a provider, Update can use the checkout smoke after the boot steps finish; adoption cannot."""
-    while (phase := BOOT.phase(supervisor_done=done.is_set())) not in ("ready", "failed"):
-        if stop.wait(0.1):
+    Without a provider, Update can use the checkout smoke after the boot steps finish (``smoke``); adoption cannot.
+    A supervisor that onboarding starts meanwhile clears ``done``: its own outcome decides, over the smoke. The smoke
+    runs once; one that could not run leaves Update alone unless that supervisor's outcome decides."""
+    smoked: Optional[bool] = None
+    tried = False
+    while True:
+        while (phase := BOOT.phase(supervisor_done=done.is_set())) not in ("ready", "failed"):
+            if stop.wait(0.1) or halted():
+                return None
+        if stop.is_set() or halted() or phase == "failed":
             return None
-    if stop.is_set() or phase == "failed":
-        return None
-    ok = bootstrap_ok()
-    if ok is False or error():
-        return False
-    if not ready.is_set():
-        return None
-    if ok is None:
+        ok = bootstrap_ok()
+        if ok is False or error():
+            return False
+        if not ready.is_set():
+            return None
+        if ok is not None or tried or not smoke:
+            return bool(ok) if ok is not None else (smoked if smoke else False)
         from supervisor import git_ops
 
+        tried = True
         try:
             git_ops.init(repo, data, "", *branches())
-            ok = git_ops.import_test()["ok"]
+            smoked = bool(git_ops.import_test()["ok"])
         except Exception:
             log.warning("Colab bootstrap could not smoke the providerless checkout", exc_info=True)
-            return None
-    return None if stop.is_set() else bool(ok)
 
 
 def colab_boot_gate(server: Any, finalize: Callable[..., dict]) -> Optional[tuple]:
     """``(ready, bootstrap_ok, finalize, supervisor_ready)`` for a Colab boot, ``None`` when Update stays alone.
 
     Finalization is bound to this generation's entry witness; without one the finalizer reports a mismatch and the
-    pending update waits for a generation that can prove its source. Supervisor startup alone does not prove the newly
-    adopted tree passed its bootstrap, and a providerless smoke never makes adoption ready."""
+    pending update waits for a generation that can prove its source. Either way the gate waits for this generation's
+    real supervisor outcome, which the adoption settlement judges with its own loaded-tree attestation. Supervisor
+    startup alone does not prove the newly adopted tree passed its bootstrap, and a providerless smoke never makes
+    adoption ready."""
     source = server._COLAB_BOOT_SOURCE
+    stops = (server._supervisor_stop, server._restart_requested, server._exit_signalled)
     ready = colab_update_bootstrap(server._supervisor_ready, server._supervisor_init_done, lambda: server._supervisor_error,
                                    server._supervisor_stop, lambda: server._bootstrap_ok, server.REPO_DIR, server.DATA_DIR,
-                                   server._runtime_branch_defaults) if source[1] else False
-    if ready is None or any(e.is_set() for e in (server._supervisor_stop, server._restart_requested, server._exit_signalled)):
+                                   server._runtime_branch_defaults, smoke=bool(source[1]),
+                                   halted=lambda: any(e.is_set() for e in stops))
+    if ready is None or any(e.is_set() for e in stops):
         return None
+    ready = ready and bool(source[1])
     supervisor_ready = (server._supervisor_ready.is_set() and server._supervisor_init_done.is_set()
                         and not server._supervisor_error)
     from functools import partial
 
     return ready, ready, partial(finalize, boot_source=source), supervisor_ready
+
+
+def publish_boot_update_status(update_status: dict, broadcast_ws_sync: Callable[[dict], Any]) -> None:
+    """The boot's update verdict: the letter's check record, then the one event a restarting Updates panel settles on
+    (``web/modules/updates.js`` ``restartStatusCanSettle``)."""
+    try:
+        from ouroboros.update_letter import refresh_after_check, runtime_status
+
+        refresh_after_check(runtime_status(update_status))
+    except Exception:
+        log.debug("boot update letter refresh failed", exc_info=True)
+    broadcast_ws_sync({"type": "update_status_ready", "available": bool(update_status.get("available")),
+                       "check_ok": update_status.get("check_ok")})
 
 
 _head_start: Optional[Future] = None  # the latest provider-ready lifespan's (prepare_event_queue); a done one is inert

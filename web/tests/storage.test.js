@@ -180,7 +180,7 @@ test('rows carry their size, growth, reason and the largest parts; growth never 
     const { places } = renderStorage(response({ count: count() }), { now: NOW });
     const row = (id) => places.split(/(?=data-storage-place=")/).find((chunk) => chunk.startsWith(`data-storage-place="${id}"`));
     assert.match(row('model_calls'), /156 GB[\s\S]*\+20 GB[\s\S]*The exact prompts and answers behind every decision\. Kept; this screen cannot delete them\./);
-    assert.match(row('model_calls'), /<summary[^>]*>Largest parts<\/summary>[\s\S]*blobs[\s\S]*151 GB[\s\S]*and 3 more, 2\.0 GB/);
+    assert.match(row('model_calls'), /<summary[^>]*><span class="ui-caret" aria-hidden="true"><\/span>Largest parts<\/summary>[\s\S]*blobs[\s\S]*151 GB[\s\S]*and 3 more, 2\.0 GB/);
     assert.match(row('engine'), /Run history 76 GB · Account data 59 GB · Engine files 11 GB/);
     assert.match(row('archives'), /16 GB/);
     assert.doesNotMatch(row('archives'), /\+0|−0/);

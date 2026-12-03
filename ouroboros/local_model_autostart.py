@@ -10,7 +10,7 @@ log = logging.getLogger(__name__)
 def auto_start_local_model(settings: dict) -> None:
     """Start local model in background after runtime preflight."""
     try:
-        from ouroboros.local_model import get_manager, _get_runtime_hint, local_model_settings
+        from ouroboros.local_model import get_manager, local_model_settings
 
         mgr = get_manager()
         if mgr.is_running:
@@ -34,16 +34,9 @@ def auto_start_local_model(settings: dict) -> None:
             return
         try:
             if not mgr.check_runtime():
-                hint = _get_runtime_hint()
-                log.warning(
-                    "Local model auto-start skipped: llama-cpp-python is not installed. "
-                    "Install with: %s",
-                    hint,
-                )
-                mgr._status = "error"
-                mgr._error = (
-                    f"llama-cpp-python is not installed. Install with: {hint}"
-                )
+                unusable = mgr.runtime_unusable()  # Start's record and words; its pip line only where pip may run
+                log.warning("Local model auto-start skipped: %s%s", unusable["message"],
+                            f" By hand: {unusable['hint']}" if unusable["hint"] else "")
                 return
 
             log.info("Auto-starting local model: %s / %s", source, filename)

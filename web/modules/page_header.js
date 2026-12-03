@@ -227,34 +227,47 @@ export function bindPageBack({ layers, currentHeader, doc = document, win = wind
  * A page's own navigation in its bar (docs/DESIGN.md "Page header", owner 19.10 A): on a desk the bar of a page the
  * sidebar names starts with the page's tabs or location, where the hidden title stood, and ends with its actions, so
  * it has two ends as Main's bar has; in the stack layout the same nodes return under the row, where a phone keeps
- * them. `lead` defaults to what renderPageHeader wrote under the row (the tab strip); `actions` join the toolbar's
- * start. Nodes move and are never re-rendered, so their listeners, selection and focus stay theirs; the selected
- * tab is revealed again by its strip's own observer. Returns the disposer.
+ * them. `lead` defaults to what renderPageHeader wrote under the row (the tab strip). `stack` lists the stack layout's
+ * own places, `[node, place]`: each node joins the end of its place while the band stands under the row, and goes
+ * home on a desk and in Telegram's fullscreen row (Files' filter beside its location, its Hidden files switch after
+ * the row's actions). Nodes move and are never re-rendered, so their listeners, what is typed in them, selection and
+ * focus stay theirs; the selected tab is revealed again by its strip's own observer. Returns the disposer.
  */
-export function bindPageHeader(header, { lead = null, actions = null } = {}) {
-    const doc = header?.ownerDocument;
-    const under = header?.nextElementSibling?.classList?.contains('app-page-tabs') ? header.nextElementSibling : null;
-    const moves = [[lead || under?.firstElementChild, header?.querySelector('.app-page-lead'), 'append'],
-        [actions, header?.querySelector('.app-page-toolbar'), 'prepend']]
-        .filter(([node, bar]) => node && bar)
-        .map(([node, bar, how]) => {
-            // A mark holds each node's home under the row.
+export function bindPageHeader(header, { lead = null, stack = [] } = {}) {
+    if (!header) return () => {};
+    const doc = header.ownerDocument;
+    const under = header.nextElementSibling?.classList?.contains('app-page-tabs') ? header.nextElementSibling : null;
+    const moves = [[lead || under?.firstElementChild, header.querySelector('.app-page-lead'), true],
+        ...stack.map(([node, there]) => [node, there, false])]
+        .filter(([node, there]) => node && there)
+        .map(([node, there, desk]) => {
+            // A mark holds each node's home.
             const home = doc.createComment('');
             node.before(home);
-            return { node, bar, how, home };
+            return { node, there, desk, home };
         });
-    // A bar whose actions are already in it (Circles), or that holds the place's name alone (Widgets), still lays out
-    // as the desk band of every page.
-    if (!header) return () => {};
+    // A bar whose actions are already in it (Circles, Files), or that holds the place's name alone (Widgets), still
+    // lays out as the desk band of every page.
     let docked = null;
+    // A field composing text (an input method's letters not yet committed) keeps its place: an engine ends the
+    // composition of a node it moves, keeps those letters and puts the committed text after them. The placement waits
+    // for the commit (or the field's focus leaving), then takes the layout current at that moment.
+    const composing = new Set();
+    let waiting = false, timer = 0;
+    const compose = (event) => {
+        if (event.type === 'compositionstart') { composing.add(event.currentTarget); return; }
+        composing.delete(event.currentTarget);
+        if (waiting && !composing.size) { waiting = false; timer = setTimeout(place); }
+    };
     const place = (layout) => {
         const active = doc.activeElement;
         const next = (typeof layout === 'string' ? layout : currentLayout()) === 'docked'
             || doc.documentElement?.dataset.telegramFullscreen === 'active';
         if (next === docked) return;
+        if (composing.size) { waiting = true; return; }
         docked = next;
-        for (const { node, bar, how, home } of moves) {
-            if (docked) bar[how](node); else home.after(node);
+        for (const { node, there, desk, home } of moves) {
+            if (desk === docked) there.append(node); else home.after(node);
         }
         if (under) under.hidden = docked;
         header.toggleAttribute('data-lead', docked);  // the bar's two ends: style.css lays them on one line
@@ -264,10 +277,16 @@ export function bindPageHeader(header, { lead = null, actions = null } = {}) {
         if (active?.isConnected && doc.activeElement !== active) active.focus?.({ preventScroll: true });
     };
     place();
+    const composition = ['compositionstart', 'compositionend', 'focusout'];
+    for (const { node } of moves) for (const type of composition) node.addEventListener?.(type, compose);
     const disposeFade = bindScrollFade(header, { axis: 'x' });
     const offLayout = onLayoutChange(place);
     doc.defaultView?.addEventListener?.('ouro:host-chrome', place);
-    return () => { disposeFade(); offLayout(); doc.defaultView?.removeEventListener?.('ouro:host-chrome', place); };
+    return () => {
+        disposeFade(); offLayout(); doc.defaultView?.removeEventListener?.('ouro:host-chrome', place);
+        for (const { node } of moves) for (const type of composition) node.removeEventListener?.(type, compose);
+        clearTimeout(timer);
+    };
 }
 
 /** A bar narrower than this (px) cannot hold the status, the consciousness chip, Restart, Panic and the budget. */
