@@ -167,9 +167,9 @@ def test_no_tiny_raw_font_sizes_in_any_sheet() -> None:
 
 # The small size, as a size declaration (the token or the raw 12px still written in places) or inside a `font`
 # shorthand; a block states its leading by a `line-height` or the shorthand's `/`, or is one line by `nowrap`.
-SMALL_SIZE = re.compile(r"(?:^|;)\s*font-size\s*:\s*(?:var\(--type-meta\)|12px)\s*(?:!important\s*)?(?=;|$)")
+SMALL_SIZE = re.compile(r"(?:^|;)\s*font-size\s*:\s*(?:var\(--type-meta(?:\s*,[^()]*)?\)|12px)\s*(?:!important\s*)?(?=;|$)")
 FONT_SHORTHAND = re.compile(r"(?:^|;)\s*font\s*:([^;]*)")
-SMALL_IN_SHORTHAND = re.compile(r"var\(--type-meta\)|(?<![\d.])12px")
+SMALL_IN_SHORTHAND = re.compile(r"var\(--type-meta(?:\s*,[^()]*)?\)|(?<![\d.])12px")
 LEADING = re.compile(r"(?:^|;)\s*line-height\s*:")
 ONE_LINE = re.compile(r"(?:^|;)\s*white-space\s*:\s*nowrap\b")
 
@@ -177,7 +177,9 @@ ONE_LINE = re.compile(r"(?:^|;)\s*white-space\s*:\s*nowrap\b")
 def _small_text_without_leading(sheets: dict[str, str]) -> list[str]:
     """Every rule block that sets the small size and neither states its leading nor keeps its text on one line. The
     block is what an author reads: a rule whose leading also reaches it from a role on the same element (a `.ui-field`,
-    a `.ui-status`) or from its parent still says it, so the reader of the block sees the leading the size takes."""
+    a `.ui-status`) or from its parent still says it, so the reader of the block sees the leading the size takes.
+    The size is the token, with or without a fallback, or raw 12px. What it does not see: a later `font` shorthand in
+    the same block that resets the leading the block stated before it (the order of declarations is not read)."""
     found = []
     for name, source in sheets.items():
         for match in RULE.finditer(source):
@@ -207,10 +209,11 @@ def test_a_rule_that_sets_the_small_size_states_its_leading() -> None:
                               ".led { font-size: var(--type-meta); line-height: var(--line-meta); }\n"
                               ".code-tag { font: var(--type-meta)/var(--line-meta) var(--font-mono); }\n"
                               ".chip { font-size: var(--type-meta); white-space: nowrap; }\n"
-                              ".body { font-size: var(--type-body); }\n"}
+                              ".body { font-size: var(--type-body); }\n"
+                              ".fallback { font-size: var(--type-meta, 12px); }\n"}
     assert _small_text_without_leading(probe) == [
         "web/probe.css:1: .new-caption", "web/probe.css:2: .new-note", "web/probe.css:3: .new-label",
-        "web/probe.css:4: .new-hint"]
+        "web/probe.css:4: .new-hint", "web/probe.css:9: .fallback"]
 
 
 def test_no_uppercase_label_pattern_in_any_sheet() -> None:
