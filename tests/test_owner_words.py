@@ -286,10 +286,13 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
     _drain_incoming_messages(messages, incoming, tmp_path, "main0001", None, set(), owner_ctx=root)
     quoted = _in_row("Quoted by the teller", "cm-relay", ts=_at(5))
     inject_relay(root, {"owner_rows": [quoted], "text": "note", "relay": {"relay_id": "r1"}, "source_task_id": "t"}, messages)
+    from ouroboros.answer_facts import unrecorded_entry_text
+    from ouroboros.presence_runner import presence_chat_id
+
+    legacy_form = unrecorded_entry_text("Save")
     received = {row["content"]: row.get("received") for row in root._owner_directives}
     assert all(received[text] for text in ("Undated payload", "Plain direct text", "Mailbox only",
-                                           "typed into the card", "Place words mid-turn"))
-    from ouroboros.presence_runner import presence_chat_id
+                                           legacy_form, "Place words mid-turn"))
     rows = [row for row in ow.work_words(root)[0] if row["source"] != ow.REPLY_TARGET]
     assert _stamps(rows) == [
         ("ctx", "chat 1 / cm-door", _at(1), "Build it"),
@@ -299,8 +302,14 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
         ("ctx", "chat 1 / cm-mail", _at(2), "Add charts"),
         ("ctx", "msg mail-2", f"received {received['Mailbox only']}", "Mailbox only"),
         ("ctx", "chat 1 / cm-ans", _at(3), PRESSED.format("1. Publish it")),  # a press: an act, never words
-        ("ctx", "msg card-1", f"received {received['typed into the card']}", "typed into the card"),
+        ("ctx", "msg card-1", f"received {received[legacy_form]}", legacy_form),
         ("ctx", "chat 1 / cm-relay", _at(5), "Quoted by the teller")]
+    [form] = [row for row in rows if row["ref"] == "msg card-1"]
+    assert form["source"] == "owner_card_input"
+    assert form["answer_input"] == {"source_task_id": "chart-maker", "card_id": "card_7777777777777777",
+                                    "reply_address": "card card_7777777777777777 of task chart-maker",
+                                    "pressed_label": "Save", "submitted_values": {"caption": "typed into the card"}}
+    assert not ow.owner_words_contain(root, "typed into the card")
     assert ow.render_owner_words(rows, audience="child").count("[received ") == 4
     place = [item for item in root._owner_directives if item.get("content") == "Place words mid-turn"]
     assert [(item["source"], item.get("msg_id"), item.get("carried")) for item in place] == [

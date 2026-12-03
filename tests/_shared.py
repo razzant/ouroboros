@@ -511,3 +511,14 @@ def run_absent_in(store_id):
     error = ClaudexorUnavailable("http_404", "no such run", status_code=404)
     error.problem = {"error": "no such run", "context": {"storeId": store_id}}
     return error
+
+
+def _finish_reset(drive):
+    from supervisor import state_initialization as reset
+
+    reset_id = reset.request_runtime_reset(drive, launch_protection=lambda: "local")
+    assert reset.hand_off_runtime_reset(drive, []) == "reset_requested"
+    reset.accept_runtime_reset(drive, boot_protection=lambda: "local")
+    receipt = reset.reset_status(drive)
+    assert receipt["status"] == "complete" and receipt["reset_id"] == reset_id
+    return reset_id

@@ -1403,7 +1403,7 @@ def _starter_skills_stay_off(request, monkeypatch):
         return
     from ouroboros import skill_starter
 
-    def schedule_starter(drive_root, ids, *, origin, repo_dir=None):
+    def schedule_starter(drive_root, ids, *, origin, repo_dir=None, expected_reset_id=""):
         thread = threading.Thread(target=lambda: None, name="starter-skills-off", daemon=True)
         thread.start()
         return thread

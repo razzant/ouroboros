@@ -602,7 +602,7 @@ def test_decision_comment_limit_and_optional_index_pinned_across_python_and_js()
     }
     assert optional == {"option_index", "comment", "reason", "revision", "action", "auto_continue",
                         "model", "credential_profile_id", "use_local", "persist_role", "recipient_confirmation",
-                        "values"}
+                        "values", "entered", "recover"}
 
     # The settled quiz card replayed from history carries the recorded answer:
     # the chosen index when there was one, and the owner's verbatim words —
@@ -612,6 +612,18 @@ def test_decision_comment_limit_and_optional_index_pinned_across_python_and_js()
     assert "comment" in QuizOutbound.__annotations__
     assert "answer_row_address" in QuizOutbound.__annotations__
     assert "answer_row_address" not in QuizStateOutbound.__annotations__
+
+
+def test_project_binding_declares_optional_tristate_form_and_separate_field_data():
+    from ouroboros.gateway.client_contracts import ProjectTaskBinding
+    from ouroboros.gateway.schema import json_schema_for
+
+    source = json_schema_for(ProjectTaskBinding)["properties"]["source_input"]
+    fields = source["properties"]
+    assert {item["type"] for item in fields["form"]["anyOf"]} == {"boolean", "null"}
+    assert fields["submitted_values"]["type"] == "object"
+    assert fields["entered_fields"] == {"type": "array", "items": {"type": "string"}}
+    assert not {"form", "submitted_values", "entered_fields"}.intersection(source.get("required", ()))
 
 
 def test_max_link_actions_pinned_across_python_and_js():

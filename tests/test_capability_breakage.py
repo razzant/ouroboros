@@ -420,6 +420,146 @@ def test_main_hears_at_its_next_turn_that_what_it_was_told_broke_recovered_and_a
     assert _round(second) is None and _round(turn("main-3")[0]) is None
 
 
+_LEDGER = {  # what the ledger publishes after the retry's admission (``usage_accounting.execute_physical_attempt``)
+    "dispatched": [("dispatched", "retry-1", "retry", None)],
+    "admitted_only": [],  # the call ended at its admission: nothing was dispatched
+    "refused_after_admission": [("released", "retry-1", "retry", None)],  # wire, claim, money, Pause or a limit
+    "proven_unsent": [("dispatched", "retry-1", "retry", None), ("released", "retry-1", "retry", None)],
+    "a_helper_dispatched": [("dispatched", "caption-1", "caption", SimpleNamespace(round_id=""))],
+}
+
+
+@pytest.mark.parametrize("case", list(_LEDGER))
+def test_main_keeps_a_held_recovery_row_until_the_ledger_dispatches_a_request_carrying_it(monkeypatch, tmp_path, case):
+    """A size refusal's recovery row (``held``) stays Main's next turn's to hear until the ledger dispatches one of
+    the call's own requests and no release proves it unsent: admission alone, a refusal after it, a proven-unsent
+    send or a helper's send tell Main nothing; once dispatched, the next turn hears nothing twice."""
+    from ouroboros.loop_model_call import _presend_context_fit
+    from ouroboros.physical_attempt_context import dispatched
+
+    manager = _manager(monkeypatch, ("demo", True))
+    _call(manager, "demo", TimeoutError("slow"))
+    path = tmp_path / "state" / "capability_breakage_main.json"
+
+    def turn(task):
+        work = SimpleNamespace(drive_root=tmp_path, task_metadata={}, current_chat_id=1, task_id=task,
+                               is_direct_chat=True, task_depth=0)
+        return work, breakage.start_notice_rows(work, [])
+
+    first, notice = turn("main-1")
+    assert "calls not answered since" in notice[0]["error"]
+    _call(manager, "demo", ToolResult(status="ok", code="OK", text="pong"))
+    ctx = SimpleNamespace(messages=[], tools=SimpleNamespace(_ctx=first), accumulated_usage={})
+    assert breakage.append_change_row(ctx, held=True) is True  # priced into the refused line, not yet sent
+    assert "no longer reported broken" in ctx.messages[-1]["content"]
+    assert "mcp:demo" in json.loads(path.read_text(encoding="utf-8"))["facts"]  # Main's copy: not told yet
+    with _presend_context_fit(ctx, {}) as admit:  # the reduced retry passes its admission...
+        assert admit(SimpleNamespace(physical_context=None, candidate_raw_sha256="retry", prompt_tokens_bounded_estimate=0))
+        assert "mcp:demo" in json.loads(path.read_text(encoding="utf-8"))["facts"]  # ...which tells Main nothing
+        for state, attempt, digest, context in _LEDGER[case]:  # ...then the ledger publishes what became of its send
+            dispatched(SimpleNamespace(state=state, attempt_id=attempt, candidate_raw_sha256=digest, physical_context=context))
+    carried = case == "dispatched"
+    assert ("mcp:demo" in json.loads(path.read_text(encoding="utf-8"))["facts"]) == (not carried)
+    assert breakage.append_change_row(ctx, held=True) is False and len(ctx.messages) == 1  # one row, one price
+    second, _notice = turn("main-2")
+    told = _round(second)
+    if carried:
+        assert told is None  # carried once: never told twice
+    else:
+        assert "- MCP server demo: no longer reported broken (a call answered at" in told
+    assert _round(turn("main-3")[0]) is None
+
+
+@pytest.mark.parametrize("ending", ["answered", "provider_error", "paused_then_proven_unsent"])
+def test_a_wait_the_owners_pause_abandoned_leaves_main_its_held_row_even_after_dispatch(monkeypatch, tmp_path, ending):
+    """The round's and the forced final's shared seam under the real ledger and a real owner Pause: dispatch, then
+    Pause ends the receiver's wait, then its sender proves the send never started. Main's copy stays as it was (its
+    next turn hears the recovery; a repeat had it been read); a wait that ended without Pause keeps the send
+    carried, answered or of unknown outcome, as before."""
+    import threading
+
+    from ouroboros import model_wait, owner_pause
+    from ouroboros import usage_accounting as ua
+    from ouroboros._usage_wait import receiver_abandonable
+    from ouroboros.task_results import write_task_result
+    from ouroboros.transport_custody import ProviderNotDispatched
+    from tests._usage_store_testing import attempt_rows_in_start_order
+    from tests.test_pause_model_receiver import _extract, _low_context, _until
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))  # the ledger and fence of test_pause_model_receiver.scope
+    monkeypatch.setenv("TOTAL_BUDGET", "1000")
+    monkeypatch.setattr("ouroboros._usage_wait.ABANDON_POLL_SEC", 0.05)
+    write_task_result(tmp_path, "root", "running", root_task_id="root")
+    scope = ua.UsageScope(drive_root=tmp_path, task_id="root", root_task_id="root")
+    manager = _manager(monkeypatch, ("demo", True))
+    _call(manager, "demo", TimeoutError("slow"))
+    path = tmp_path / "state" / "capability_breakage_main.json"
+
+    def turn(task):
+        work = SimpleNamespace(drive_root=tmp_path, task_metadata={}, current_chat_id=1, task_id=task,
+                               is_direct_chat=True, task_depth=0)
+        breakage.start_notice_rows(work, [])
+        return work
+
+    def kept():  # Main's copy advanced past the break: the held row counts as told
+        return "mcp:demo" not in json.loads(path.read_text(encoding="utf-8"))["facts"]
+
+    first = turn("main-1")
+    _call(manager, "demo", ToolResult(status="ok", code="OK", text="pong"))
+    ctx = SimpleNamespace(messages=[], tools=SimpleNamespace(_ctx=first),
+                          accumulated_usage={"execution_id": "exec"}, round_idx=1)  # _low_context's exec:round:1
+    assert breakage.append_change_row(ctx, held=True) is True and not kept()
+    paused = ending.startswith("paused")
+    sent, release, outcome = threading.Event(), threading.Event(), {}
+    if not paused:
+        release.set()
+
+    def send():
+        sent.set()
+        assert release.wait(10)
+        if ending == "provider_error":
+            raise RuntimeError("provider reset")  # the receiver's own unknown outcome
+        if paused:
+            raise ProviderNotDispatched("the transport proves generation never started")
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    owner = model_wait.TaskModelWait(task={"id": "root", "_attempt": 1}, drive_root=tmp_path, event_queue=None,
+                                     worker_slot_held=True)
+    request = ua.AttemptRequest(model="m", provider="test", reservation_usd=.2, physical_context=_low_context())
+
+    def run():
+        try:
+            with ua.usage_scope(scope), model_wait.operation_wait_scope(owner), receiver_abandonable(), \
+                    breakage.carried_once_dispatched(ctx, messages=ctx.messages):
+                outcome["result"] = ua.execute_physical_attempt(request, send, extractor=_extract)
+        except BaseException as exc:  # noqa: BLE001 - the test inspects the exact interruption
+            outcome["error"] = exc
+        finally:
+            outcome["kept_at_exit"] = kept()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert sent.wait(10)
+        if paused:
+            owner_pause.install_fence(tmp_path, "root", request_id="pause")
+        assert _until(lambda: "kept_at_exit" in outcome, 10)
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert bool(getattr(outcome.get("error"), "receiver_abandoned", False)) is paused
+    if paused:  # the sender's late proof that the paused send never started
+        with pytest.raises(ProviderNotDispatched):
+            outcome["error"].model_sender_future.result(timeout=10)
+        assert attempt_rows_in_start_order(tmp_path)[0]["state"] == "released"
+    assert outcome["kept_at_exit"] is (not paused) and kept() is (not paused)
+    told = _round(turn("main-2"))
+    assert (told is None) is (not paused)
+    if paused:
+        assert "- MCP server demo: no longer reported broken (a call answered at" in told
+
+
 def test_the_owners_primary_chat_is_main_too_and_a_chat_that_is_neither_keeps_no_map(monkeypatch, tmp_path):
     from supervisor import schedule_notes
 

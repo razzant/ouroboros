@@ -198,3 +198,97 @@ def test_first_turn_guide_names_the_source_of_each_unavailable_input(tmp_path, d
     assert typed._owner_directives[0]["source"] == "initial_user"
     sentences = " ".join(_initialize_owner_directives.__doc__.split()).lower().split(". ")
     assert any(door in sentence and f"``{unavailable['source']}``" in sentence for sentence in sentences)
+
+
+# --- a form saved without its typed fields (#3769): its values are data, its authorship not recorded ---------------
+
+LEGACY_FORM = {"card_id": "card_5a5b5c5d5e5f6061", "submitted_values": {"tea": "Молочный улун", "note": "без льда"}}
+
+
+def test_a_form_recorded_without_its_typed_fields_offers_no_span_to_a_quote():
+    from ouroboros.answer_facts import word_spans
+
+    flattened = "Молочный улун\nбез льда"
+    assert word_spans(flattened, LEGACY_FORM) == ()
+    assert word_spans(flattened, {"card_id": LEGACY_FORM["card_id"]}) == (), "an older record that flattened its values"
+    assert word_spans("no ice", {}) == ("no ice",), "an ordinary message stays whole"
+
+
+def test_historical_work_order_keeps_the_old_tea_field_line_exactly():
+    """Check historical rendering of the fixed pre-#3769 field line, not authority or a historical dispatch."""
+    from ouroboros.owner_words import words_block
+    from ouroboros.subagent_work_order import _old_form_text
+
+    # Use the existing legacy tea data without asserting how any of it was entered. The old field line
+    # is a literal from the old format: non-ASCII JSON, no current provenance suffix.
+    row = {"source": "owner_card_input", "text": "Tea order recorded.",
+           "answer_input": {"submitted_values": LEGACY_FORM["submitted_values"]}}
+    old_line = '[Host record: submitted fields (JSON): {"tea": "Молочный улун", "note": "без льда"}]'
+    historical = words_block(row, typed_stamps=False, form_text=_old_form_text)
+    assert historical == "[owner · owner_card_input]\nTea order recorded.\n" + old_line
+    assert words_block(row).splitlines()[-1] == old_line[:-1] + "; independently entered fields: not recorded]"
+
+
+def test_a_project_opening_saved_from_such_a_form_shows_its_values_as_data_and_claims_no_authorship():
+    from ouroboros.answer_facts import OWNER_CARD_INPUT
+    from ouroboros.project_dialogue import opening_input, opening_view, opening_words
+
+    saved = {"source": "owner_mailbox", "content": "Молочный улун\nбез льда", "source_task_id": "tea-desk",
+             "pressed": "Order", **LEGACY_FORM}
+    typed = opening_input(None, None, retained=saved)
+    assert typed["source"] == OWNER_CARD_INPUT and typed["submitted_values"] == LEGACY_FORM["submitted_values"]
+    assert "not recorded" in typed["content"] and "без льда" not in typed["content"]
+    origin = {"ref": {"ts": "2026-11-29T09:00:00+00:00"}, "text": "Order", "source_input": saved}
+    item = opening_words(origin)
+    assert item["source"] == OWNER_CARD_INPUT and item["reply_to"]["submitted_values"] == LEGACY_FORM["submitted_values"]
+    view = opening_view(origin)
+    assert view["text"].startswith("(host record: Card input received: «Order» pressed")
+    assert "wrote no words" not in view["text"] and "без льда" not in view["text"]
+    assert any(line.startswith("[Host record: submitted fields (JSON): ") and "без льда" in line for line in view["host_lines"])
+
+
+@pytest.mark.parametrize("claim_first", [False, True])
+def test_a_carried_account_of_such_a_form_never_stands_for_the_hosts_reading_of_it(claim_first):
+    from ouroboros.answer_facts import unrecorded_entry_text
+    from ouroboros.owner_words import _deduped, _words_rows, words_block
+
+    card = {"address": f"card {LEGACY_FORM['card_id']} of task tea-desk", "author": "Ouroboros, task tea-desk",
+            "text": "Tea\nOrder", "pressed_label": "Order", **LEGACY_FORM}
+    digest = "ab" * 32
+    reading = {"source": "owner_card_input", "content": unrecorded_entry_text("Order"), "reply_to": card,
+               "row_sha256": digest, "ts": "2026-11-29T09:00:00+00:00", "msg_id": "tea-1"}
+    claim = {**reading, "source": "owner_mailbox", "content": "Молочный улун\nбез льда"}  # carried before #3769
+    rows = [*_words_rows(claim, carrier="ctx", task_id="t"), *_words_rows(reading, carrier="binding", task_id="t")] \
+        if claim_first else [*_words_rows(reading, carrier="ctx", task_id="t"), *_words_rows(claim, carrier="owner_corpus", task_id="t")]
+    [words] = [row for row in _deduped(rows) if row["source"] != "reply_target"]
+    if not claim_first:  # the carried account never replaces the host's reading
+        assert (words["source"], words["text"]) == ("owner_card_input", unrecorded_entry_text("Order"))
+    # Whichever stands, it prints its values as data and claims no authorship.
+    words_part, data = words_block(words).split("[Host record: submitted fields (JSON): ", 1)
+    assert "whether any of them was typed is not recorded" in words_part and "без льда" not in words_part
+    assert "без льда" in data and "wrote no words" not in words_part
+
+
+def test_the_same_saved_tea_order_keeps_a_known_empty_entry_over_legacy_data():
+    from ouroboros.answer_facts import retained_reads_more
+    from ouroboros.project_dialogue import opening_view
+
+    values = {"tea": "Молочный улун", "note": "без льда"}
+    legacy = {"source": "owner_card_input", "content": "Recorded tea order", "source_task_id": "tea-desk",
+              "card_id": LEGACY_FORM["card_id"], "pressed": "Order", "submitted_values": values}
+    accepted = {**legacy, "source": "owner_press", "content": "Order", "entered_fields": []}
+    assert retained_reads_more(legacy, accepted)
+    assert not retained_reads_more(accepted, legacy)
+    assert not retained_reads_more(legacy, {"source": "owner_card_input", "content": "Unavailable"})
+    view = opening_view({"text": "Order", "source_input": accepted})
+    assert view["source"] == "owner_press"
+    assert any("independently entered fields: []" in line for line in view["host_lines"])
+    assert "no quotable form text was recorded" in view["text"] and "wrote no words" not in view["text"]
+    assert retained_reads_more({k: v for k, v in accepted.items() if k != "content"}, accepted)
+    empty_old, empty_new = {**legacy, "submitted_values": {}}, {**accepted, "submitted_values": {}}
+    assert retained_reads_more(empty_old, empty_new)
+    unknown = opening_view({"text": "Order", "source_input": empty_old})
+    assert "wrote no words" not in unknown["text"]
+    assert any("fields (JSON): {}; independently entered fields: not recorded" in line for line in unknown["host_lines"])
+    assert not retained_reads_more(legacy, {**accepted, "card_id": "card_different"})
+    assert not retained_reads_more(legacy, {**accepted, "submitted_values": {"tea": "зелёный"}})

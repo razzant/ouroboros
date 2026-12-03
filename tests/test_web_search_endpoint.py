@@ -107,13 +107,18 @@ def test_one_owner_binds_chat_search_readiness_catalog_and_usage(monkeypatch, ba
     for request in sent[:3]:
         assert _identity(request) == (endpoint.OPENROUTER_APP_HEADERS if public_origin else _ABSENT)
         assert request.headers.get("x-openrouter-metadata") == ("enabled" if public_origin else None)
+    # One rule for the three Chat producers (Chat, the search leg, Settings Test): the public API's compression opt-out,
+    # never another namespace on the same origin or a gateway (#3578); the search keeps its tool and gains no other field.
+    opt_out = [{"id": "context-compression", "enabled": False}]
     expected_search = {
         "messages": [{"role": "user", "content": _SEARCH}], "model": _MODEL,
         "tools": [{"type": "openrouter:web_search", "parameters": {
             "search_context_size": "medium", "max_total_results": 10,
-        }}],
+        }}], **({"plugins": opt_out} if public_api else {}),
     }
     assert json.loads(sent[1].content) == expected_search
+    assert [json.loads(request.content).get("plugins") for request in sent[:3]] == [opt_out if public_api else None] * 3
+    assert json.loads(sent[2].content)["provider"] == {"allow_fallbacks": False}  # the Test's own routing stays
 
 
 def test_builtin_and_named_openrouter_keys_remain_bound_to_their_origins(monkeypatch):

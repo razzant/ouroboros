@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
@@ -23,19 +25,28 @@ def test_external_review_probe_uses_canonical_app_attribution(monkeypatch):
         def json():
             return {"choices": [{"message": {"content": "pong"}}]}
 
-    def post(_url, **kwargs):
+    def post(url, **kwargs):
+        assert url == _OR + "/chat/completions"
         captured.update(kwargs)
         return Response()
 
     monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr("scripts.run_external_review.run_cap_from_env", lambda: None)
 
-    assert _probe_model_for_key("secret", "openai/gpt-5.6-sol")[0] is True
+    assert _probe_model_for_key("synthetic-key", "test/model")[0] is True
+    assert captured["json"] == {"model": "test/model", "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}],
+                                "plugins": [{"id": "context-compression", "enabled": False}]}
     assert {
         key: captured["headers"][key] for key in OPENROUTER_APP_HEADERS
     } == OPENROUTER_APP_HEADERS
 
 
-def test_gaia_judge_uses_canonical_app_attribution(monkeypatch):
+@pytest.mark.parametrize("base,wire_base,attributed", [
+    (_OR, _OR, True), (_OR + "//", _OR, True),
+    ("https://openrouter.ai/other/v1", "https://openrouter.ai/other/v1", True),
+    ("https://gateway.invalid/v1", "https://gateway.invalid/v1", False),
+])
+def test_gaia_judge_uses_canonical_app_attribution(monkeypatch, base, wire_base, attributed):
     import devtools.benchmarks.gaia.audit_leakage as audit
 
     captured = {}
@@ -51,16 +62,24 @@ def test_gaia_judge_uses_canonical_app_attribution(monkeypatch):
             return b'{"choices":[{"message":{"content":"{\\"verdict\\":\\"clean\\",\\"rationale\\":\\"ok\\"}"}}]}'
 
     def urlopen(req, timeout=0):
+        assert req.full_url == wire_base + "/chat/completions"
         captured["headers"] = req.headers
+        captured["body"] = json.loads(req.data)
         return Response()
 
+    monkeypatch.setattr(audit, "openrouter_base_url", lambda: base)
     monkeypatch.setattr(audit, "open_without_redirects", urlopen)
 
-    result = audit._judge("sample", "answer", [], "openai/gpt-5.6-luna", "secret")
+    result = audit._judge("synthetic", "fixture-answer", [], "test/model", "synthetic-key")
     assert result["verdict"] == "clean"
+    body = captured["body"]
+    if wire_base == _OR:
+        assert body.pop("plugins") == [{"id": "context-compression", "enabled": False}]
+    assert set(body) == {"model", "messages", "max_tokens", "temperature"}
+    assert (body["model"], body["max_tokens"], body["temperature"]) == ("test/model", 200, 0)
     actual_headers = {key.lower(): value for key, value in captured["headers"].items()}
     assert all(
-        actual_headers.get(key.lower()) == value
+        actual_headers.get(key.lower()) == (value if attributed else None)
         for key, value in OPENROUTER_APP_HEADERS.items()
     )
 
@@ -100,34 +119,50 @@ _DELIVERIES = ["sync", "async", "no_proxy_sync", "no_proxy_async"]
 
 _LOCAL = "http://localhost:11434/v1"  # private: a synthetic gateway (``_private_gateway``), never a socket
 _EDGE_ENDPOINTS = [
-    ("https://OpenRouter.ai:443/api/v1/", True),
-    ("http://openrouter.ai/api/v1", False),
-    ("https://openrouter.ai:8443/api/v1", False),
-    ("https://user:secret@openrouter.ai/api/v1", False),
-    ("https://openrouter.ai.example.com/api/v1", False),
-    ("https://proxy.example.com/openrouter.ai/api/v1", False),
+    ("https://OpenRouter.ai:443/api/v1/", True, True),
+    ("https://openrouter.ai/other/v1", True, False),
+    ("http://openrouter.ai/api/v1", False, False),
+    ("https://openrouter.ai:8443/api/v1", False, False),
+    ("https://user:secret@openrouter.ai/api/v1", False, False),
+    ("https://openrouter.ai.example.com/api/v1", False, False),
+    ("https://proxy.example.com/openrouter.ai/api/v1", False, False),
 ]
 
 
-# The endpoint is judged in the target before any delivery: OpenRouter and one ordinary
-# endpoint cross every delivery; each edge URL qualifies the predicate once.
-@pytest.mark.parametrize("base_url,attributed,delivery", [
-    *[(url, attributed, delivery) for url, attributed in [(_OR, True), (_LOCAL, False)] for delivery in _DELIVERIES],
-    *[(url, attributed, "sync") for url, attributed in _EDGE_ENDPOINTS],
+def _assert_stock_compatible_chat(request, compression_off):
+    wire = json.loads(request.content)
+    assert wire["model"] == "vendor/model"
+    assert wire["messages"] == _MESSAGES
+    assert wire["max_tokens"] == 16 and "max_completion_tokens" not in wire
+    assert {"reasoning", "provider", "session_id", "web_search_options", "service_tier"}.isdisjoint(wire)
+    if compression_off:
+        assert wire["plugins"] == [{"id": "context-compression", "enabled": False}]
+    else:
+        assert "plugins" not in wire
+
+
+# Attribution is origin-bound; the opt-out is namespace-bound. Exercise both across deliveries.
+@pytest.mark.parametrize("base_url,attributed,compression_off,delivery", [
+    *[(url, attributed, off, delivery)
+      for url, attributed, off in [(_OR, True, True), (_LOCAL, False, False)]
+      for delivery in _DELIVERIES],
+    *[(url, attributed, off, "sync") for url, attributed, off in _EDGE_ENDPOINTS],
 ])
 def test_compatible_endpoint_sends_app_identity_only_to_openrouter(
-        isolated, monkeypatch, install_http, base_url, attributed, delivery):
+        isolated, monkeypatch, install_http, base_url, attributed, compression_off, delivery):
     sent = []
     _keepalive_wire(monkeypatch, _peer(sent))
     if base_url == _LOCAL:
         _private_gateway(monkeypatch, install_http, _peer(sent), base_url)
     model = _configure(monkeypatch, base_url)
-    client, (msg, _usage) = _chat(model, delivery)
-    client, (again, _usage) = _chat(model, delivery, client)  # the cached client serves the repeat
+    client, (msg, usage) = _chat(model, delivery)
+    client, (again, next_usage) = _chat(model, delivery, client)  # the cached client serves the repeat
     assert msg["content"] == again["content"] == "ok" and len(sent) == 2
+    assert usage["provider"] == next_usage["provider"] == "openai-compatible"
     for request in sent:
         assert _identity(request) == (OPENROUTER_APP_HEADERS if attributed else _ABSENT)
-        assert "x-openrouter-metadata" not in request.headers  # identity only; the lane keeps its routing
+        assert "x-openrouter-metadata" not in request.headers
+        _assert_stock_compatible_chat(request, compression_off)
     cached = client._async_remote_clients if delivery == "async" else client._remote_clients
     assert len(cached) == (1 if delivery in ("sync", "async") else 0)
 
@@ -137,8 +172,11 @@ def test_compatible_endpoint_sends_app_identity_only_to_openrouter(
 def test_named_compatible_connection_follows_the_same_rule(isolated, monkeypatch, base_url, attributed, delivery):
     sent = []
     _keepalive_wire(monkeypatch, _peer(sent))
-    _chat(_configure(monkeypatch, base_url, connection="orc"), delivery)
-    assert len(sent) == 1 and _identity(sent[0]) == (OPENROUTER_APP_HEADERS if attributed else _ABSENT)
+    _, (message, usage) = _chat(_configure(monkeypatch, base_url, connection="orc"), delivery)
+    [request] = sent
+    assert message["content"] == "ok" and usage["provider"] == "openai-compatible"
+    assert _identity(request) == (OPENROUTER_APP_HEADERS if attributed else _ABSENT)
+    _assert_stock_compatible_chat(request, attributed)
 
 
 @pytest.mark.parametrize("delivery", _DELIVERIES)
@@ -274,6 +312,25 @@ def test_named_openrouter_route_wire_carries_categories(isolated, monkeypatch):
                                       "X-OpenRouter-Categories": "personal-agent,programming-app"}
 
 
+@pytest.mark.parametrize("base,disabled", [(_OR, True), ("https://openrouter.ai/other/v1", False),
+                                           ("https://proxy.example.com/openrouter.ai/api/v1", False)])
+@pytest.mark.parametrize("delivery", ["sync", "async"])
+def test_openrouter_compression_opt_out_goes_only_to_public_api(isolated, monkeypatch, base, disabled, delivery):
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", base)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "dummy-key")
+    sent = []
+    _keepalive_wire(monkeypatch, _peer(sent))
+    _, (message, usage) = _chat("openrouter::vendor/model", delivery)
+    [request] = sent
+    assert str(request.url) == base + "/chat/completions"
+    assert message["content"] == "ok" and usage["provider"] == "openrouter"
+    wire = json.loads(request.content)
+    if disabled:
+        assert wire["plugins"] == [{"id": "context-compression", "enabled": False}]
+    else:
+        assert "plugins" not in wire
+
+
 @pytest.mark.parametrize("base_url,attributed", [(_OR, True), ("https://compat.example/v1", False)])
 def test_provider_key_probe_uses_the_same_compatible_client(monkeypatch, base_url, attributed):
     from ouroboros.llm import LLMClient
@@ -286,3 +343,45 @@ def test_provider_key_probe_uses_the_same_compatible_client(monkeypatch, base_ur
     assert sent[0].headers["authorization"] == "Bearer dummy-key"
     assert _identity(sent[0]) == (OPENROUTER_APP_HEADERS if attributed else _ABSENT)
     assert len(sent) == 1
+    # The compatible lane's Test at the public API asks as its Chat asks: the compression opt-out too (#3578).
+    assert json.loads(sent[0].content).get("plugins") == ([{"id": "context-compression", "enabled": False}]
+                                                          if attributed else None)
+
+
+@pytest.mark.parametrize("base", [_OR, "https://foundation-models.api.cloud.ru/v1",
+                                  "https://gateway.example/v1", "https://openrouter.ai/other/v1"])
+def test_cloudru_chat_uses_the_public_api_compression_policy(isolated, monkeypatch, base):
+    sent = []
+    _keepalive_wire(monkeypatch, _peer(sent))
+    _socket_wire(monkeypatch, _peer(sent))
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "synthetic-cloud-key")
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_BASE_URL", base)
+    _, (message, usage) = _chat("cloudru::vendor/model", "sync")
+    [request] = sent
+    assert message["content"] == "ok" and usage["provider"] == "cloudru"
+    assert str(request.url) == base + "/chat/completions"
+    assert request.headers["authorization"] == "Bearer synthetic-cloud-key"
+    _assert_stock_compatible_chat(request, base == _OR)
+
+
+def test_the_compression_opt_out_joins_what_a_public_chat_request_already_carries():
+    """#3578's one rule (``disable_context_compression``): appended beside the request's own plugins and routing, once;
+    a context-compression entry the request already names stays; another namespace, another server or another provider
+    at that URL gets nothing."""
+    from ouroboros.openrouter_attribution import disable_context_compression
+
+    off = {"id": "context-compression", "enabled": False}
+    target = {"provider": "openrouter", "base_url": _OR, "usage_model": "vendor/model"}
+    body = {"model": "vendor/model", "extra_body": {"provider": {"order": ["a"]}, "plugins": [{"id": "web"}]}}
+    assert disable_context_compression(target, body) is body
+    assert body["extra_body"] == {"provider": {"order": ["a"]}, "plugins": [{"id": "web"}, off]}
+    assert disable_context_compression(target, body)["extra_body"]["plugins"] == [{"id": "web"}, off]  # once
+    named = {"extra_body": {"plugins": [{"id": "context-compression"}]}}
+    assert disable_context_compression(target, named)["extra_body"]["plugins"] == [{"id": "context-compression"}]
+    assert disable_context_compression({"provider": "openai-compatible", "base_url": _OR + "/"}, {}) == {
+        "extra_body": {"plugins": [off]}}
+    for other in ({"provider": "openrouter", "base_url": "https://openrouter.ai/other/v1"},
+                  {"provider": "openai-compatible", "base_url": "https://compat.example/v1"},
+                  {"provider": "anthropic", "base_url": _OR}):
+        assert disable_context_compression(other, {"model": "m"}) == {"model": "m"}
+    assert target == {"provider": "openrouter", "base_url": _OR, "usage_model": "vendor/model"}  # billing untouched

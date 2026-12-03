@@ -470,6 +470,8 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
      # Docked call mark bounds and sidebar clearance ship in 0.1.38: a 0.1.37 install is reseeded too.
      ('live_conversation', '7c9cc17a497514f1180174461bab61519b05e884', '0.1.37'),
      ('live_conversation', 'dc9de859a7b72dad6c9ca720e11e9b62a50f12eb', '0.1.38'),
+     # 0.1.51 is not released yet: its payload reaches an install of the merged 0.1.50 itself, not a stand-in for it.
+     ('live_conversation', '0ac78bdd823e8fe0b8addf2aa136db259fe9a49b', '0.1.50'),
      ('unix_computer_use', 'e471e380e6de1e7f728e0fffbb4457667422ebf4', '0.6.0'),
      # v7.13.1 shipped the exact 0.9.2 payload, including the named Command helper.
      ('unix_computer_use', 'fc53674d3ba5564afe5eb4effd308151bebe0b5c', '0.9.2')])
@@ -496,9 +498,11 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
         retained['grants.json'] = b'{"granted_keys":["GEMINI_API_KEY"]}\n'
         (state / 'grants.json').write_bytes(retained['grants.json'])
     previous_record = read_install_record(drive, name)
+    # The files a release left different from today's: 0.1.50 differs in call.js, the older ones in the call's styles.
+    stale_ui = ("ui/call.js",) if previous_version == "0.1.50" else ("ui/call.css", "ui/call_mark.js")
     previous_ui = {
         path: (installed / path).read_bytes() if (installed / path).exists() else None
-        for path in (("ui/call.css", "ui/call_mark.js") if name == "live_conversation" else ())
+        for path in (stale_ui if name == "live_conversation" else ())
     }
     if edited:
         with (installed / "plugin.py").open("a", encoding="utf-8") as stream:
@@ -516,7 +520,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             if previous_version != '0.1.38' or path == 'ui/call.css':
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
-        version = {'live_conversation': '0.1.50', 'grok_realtime': '0.1.19', 'gemini_live': '0.1.25', 'openai_realtime': '0.1.15',
+        version = {'live_conversation': '0.1.51', 'grok_realtime': '0.1.19', 'gemini_live': '0.1.25', 'openai_realtime': '0.1.15',
                    'unix_computer_use': '0.9.3'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
@@ -524,7 +528,8 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
         # Pin the files that stayed stale on the stand, not just the manifest.
         paths = ["plugin.py"]
         if name == "live_conversation":
-            paths += ["driver.py", "call_setup.py", "ui/call.css", "ui/call_mark.js", "ui/call_settings.js", "ui/index.js"]
+            paths += ["driver.py", "call_setup.py", "ui/call.css", "ui/call.js", "ui/call_mark.js", "ui/call_settings.js",
+                      "ui/index.js"]
         elif name == "openai_realtime":
             paths += ["live.py"]
         elif name == "unix_computer_use":

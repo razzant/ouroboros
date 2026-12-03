@@ -234,7 +234,44 @@ def _card_fields(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> List[Field]
     return fields
 
 
-def fields_of(row: Mapping[str, Any]) -> List[Field]:
+def _form_fields(row: Mapping[str, Any]) -> Optional[List[Field]]:
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, carried_form_reading, entered_texts
+
+    if row.get("card_press"):
+        from ouroboros.card_store import late_press_ref
+
+        # Only the frozen snapshot on this row, never the current card or the row it replies to.
+        snap = (late_press_ref(row["card_press"]) or {}).get("submission")
+        if snap is None:
+            return [Field("recorded card input", str(row.get("text") or ""), "host")]
+        if snap.get("form") is not True:
+            return [Field("recorded card input", str(row.get("text") or ""), "host")]
+        values, entered = snap["values"], snap.get("entered")
+        label = snap.get("bubble_label") or snap["label"]
+    else:
+        reading = carried_form_reading(row)
+        if not reading:
+            return None
+        reply = reading.get("reply_to") or {}
+        values, entered = reply.get("submitted_values"), reply.get("entered_fields")
+        label = reply.get("pressed_label") or reply.get("pressed")
+        if not isinstance(values, Mapping):
+            return [Field("recorded card input", str(row.get("text") or ""), "host")]
+        if reading.get("source") == OWNER_CARD_INPUT:
+            entered = None
+
+    import json
+
+    fields = [Field("form action", str(label or ""), "host")]
+    for name, value in values.items():
+        shown = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        fields.append(Field(f"submitted {name}", f"{name}: {shown}", "host"))
+        fields.extend(Field(f"entered {name}", text, "owner")
+                      for text in entered_texts({name: value}, entered))
+    return fields
+
+
+def fields_of(row: Mapping[str, Any], *, owner_voice: bool = False) -> List[Field]:
     """The typed fields of one stored dialogue row, each with its own speaker (``Field``).
 
     A card row (``quiz`` asked, ``quiz_answer``, ``quiz_closed``) yields its question, each offered option,
@@ -243,12 +280,16 @@ def fields_of(row: Mapping[str, Any]) -> List[Field]:
     plugin and field ids, never a value. A corpus row of my human's press without words (``corpus_answer``
     from ``owner_press``) is a ``press``. Every other row yields its message ``text``; a row without text (a host
     facts row with only typed fields) yields no field: its facts are the host's, not words anyone said, and the
-    legacy substring ``search`` still reads their rendering. A field without text is left out. Nothing here opens
-    or imports a store, lazily either: an offline harness calls it on rows it read itself.
+    legacy substring ``search`` still reads their rendering. A living form has labelled submitted data and
+    separate word fields only for recorded independent entry. ``owner_voice`` narrows matching on a form to
+    those word fields; it leaves the older quiz and message rules alone. No lookup opens a store: the card
+    snapshot decoder and carried-form reader work on the row alone. A field without text is left out.
     """
     quiz = row.get("quiz") if isinstance(row.get("quiz"), Mapping) else None
     if row.get("type") in _CARD_TYPES and quiz is not None:
         fields = _card_fields(row, quiz)
+    elif (form := _form_fields(row)) is not None:
+        fields = [field for field in form if not owner_voice or field.speaker == "owner"]
     else:
         carried = row.get("corpus_answer") if isinstance(row.get("corpus_answer"), Mapping) else {}
         text = str(row.get("text") or "")

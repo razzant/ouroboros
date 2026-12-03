@@ -448,8 +448,8 @@ def test_a_press_admitted_after_its_card_changed_reads_the_press_it_accepted(tmp
                                      "no words of their own.")
         assert (head.task["suggested_name"], lane.light.requests) == ("Flights", ["Flights Book it"])
     else:
-        assert head.task["text"] == ("[Card input] On a card of task task-1 that can no longer be read, "
-                                     "the owner pressed:\nBook it")
+        assert head.task["text"] == ("[Card input] The accepted submission on task task-1's card is unavailable. "
+                                     "The stored display text does not establish the owner's wording:\nBook it")
         assert (head.task["suggested_name"], lane.light.requests) == ("Book it", ["Book it"])
 
 

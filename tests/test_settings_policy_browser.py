@@ -177,6 +177,11 @@ def _seed_reset_note(data_dir):
     note = data_dir / "projects" / "alpha" / "knowledge" / "one.md"
     note.parent.mkdir(parents=True, exist_ok=True)
     note.write_text("# A single synthetic note\n", encoding="utf-8")
+    # The profile completed the built-in seed long before this Reset; nothing in the fixture or the
+    # server writes this stamp, so the successor must inherit this exact one, never re-seed over it.
+    native = data_dir / "skills" / "native"
+    native.mkdir(parents=True, exist_ok=True)
+    (native / ".bootstrap-seed-complete").write_text("seeded long before this reset\n", encoding="utf-8")
 
 
 @pytest.fixture()
@@ -357,8 +362,8 @@ def _the_successor_before_setup(page, url: str, root: pathlib.Path, own_time, ac
     assert [read_state_copy(path)[0] for path in copies] == ["missing", "missing"], "asking wrote a state copy"
 
 
-def _setup_through_the_wizard(page, mock_url: str) -> None:
-    """The successor's Setup, driven through its form to Start with the offered Consciousness switch left on."""
+def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root: pathlib.Path, seeded) -> None:
+    """Drive the successor's real Setup, leaving Consciousness on and explicitly clearing the starter choice."""
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
     iframe = "#onboarding-overlay iframe.onboarding-frame"
@@ -396,8 +401,23 @@ def _setup_through_the_wizard(page, mock_url: str) -> None:
     try:
         steps_left = wizard.locator(".wizard-step").count() - 2
         assert steps_left >= 1
+        skills = wizard.locator('[data-starter-skills="step"]')
+        offered = 0
         for _ in range(steps_left - 1):
+            if skills.is_visible():
+                offered += 1
+                surviving = root / "skills" / "native" / ".bootstrap-seed-complete"
+                assert (surviving.read_bytes(), surviving.stat().st_mtime_ns) == seeded, \
+                    "the successor re-seeded over the old stamp instead of inheriting it"
+                telegram = skills.locator('[data-starter-item="builtin/telegram"]')
+                telegram.check()
+                assert telegram.is_checked()
+                evidence.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(evidence / "reset-onboarding-skills.png"))
+                skills.locator('[data-starter-all="0"]').click()
+                assert skills.locator('[data-starter-item]:checked').count() == 0
             wizard.locator("#next-btn").click()
+        assert offered == 1, "the successor must actually show the Skills step once"
         before_summary = tuple(previews)
         # The last Continue starts a refresh for the actual current draft before painting Summary.
         with page.expect_request_finished(
@@ -409,6 +429,7 @@ def _setup_through_the_wizard(page, mock_url: str) -> None:
         assert preview.value == previews[-1], "A newer Setup preview was still pending"
         assert preview_response.body()
         wizard.locator(".summary-card").first.wait_for(timeout=10_000)
+        assert "None will install" in wizard.locator('[data-starter-skills="row"]').inner_text()
         assert not completes, wizard_diagnostic()
         with page.expect_response(
             lambda r: r.request.method == "POST" and _path(r) == "/api/onboarding/complete", timeout=30_000
@@ -417,6 +438,7 @@ def _setup_through_the_wizard(page, mock_url: str) -> None:
         assert configured.value.ok, f"Start HTTP {configured.value.status}; {wizard_diagnostic()}"
         assert len(completes) == 1, wizard_diagnostic()
         assert completes[0].post_data_json.get("consciousness") is True, "Setup's Start did not send the switch on"
+        assert completes[0].post_data_json["starter_skills"] == [], "Clear all is an explicit choice, not omission"
     except PlaywrightTimeout:
         pytest.fail(f"Setup did not complete: {wizard_diagnostic()}", pytrace=False)
     finally:
@@ -490,6 +512,8 @@ def test_reset_from_about_shows_the_successors_completed_receipt_in_the_same_tab
     own_time = knowledge.resolve_knowledge_address(root, seed.TOPIC, "global")
     note = pathlib.Path("alpha/knowledge/one.md")
     original = (root / "projects" / note).read_bytes()
+    stamp = root / "skills" / "native" / ".bootstrap-seed-complete"
+    seeded = (stamp.read_bytes(), stamp.stat().st_mtime_ns)
     meta = 'meta[name="ouroboros-chat-preview-scope"]'
     posts, reads = [], []
 
@@ -530,9 +554,16 @@ def test_reset_from_about_shows_the_successors_completed_receipt_in_the_same_tab
             # The launch list reached the successor itself: its Setup offers the built-in source and no hub row.
             offered = page.request.get(url + "/api/onboarding/starter-skills").json()
             assert [row["id"] for row in offered["sources"]] == ["builtin"], offered["sources"]
-            _setup_through_the_wizard(page, mock_url)
+            evidence = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(root.parent)))
+            _setup_through_the_wizard(page, mock_url, evidence, root, seeded)
             _the_profile_setup_made(root, own_time, accepted["reset_id"], earlier)
             page.locator("#onboarding-overlay").wait_for(state="detached", timeout=60_000)
+            from ouroboros.skill_starter import read_marker
+
+            starter = read_marker(root)
+            assert (starter["reset_id"], starter["state"], starter["requested"], starter["results"]) == (
+                accepted["reset_id"], "done", [], {})
+            assert "skills" not in page.request.get(url + "/api/onboarding/bootstrap").json()["bootstrap"]["stepOrder"]
 
             # About in the same tab: no test-driven reload, second confirmation, navigation or unfolding of its result.
             about = settings_page(page, "computer/about")
@@ -548,8 +579,6 @@ def test_reset_from_about_shows_the_successors_completed_receipt_in_the_same_tab
             assert not (root / "projects" / note).exists() and (folder / note).read_bytes() == original
             assert posts == ["/api/reset/v1"]
             assert (root.parent / "reset-working-folder" / "example.txt").read_bytes() == b"A synthetic working file\n"
-            evidence = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(root.parent)))
-            evidence.mkdir(parents=True, exist_ok=True)
             shown.scroll_into_view_if_needed()
             page.screenshot(path=str(evidence / "reset-about-same-tab.png"))
         finally:

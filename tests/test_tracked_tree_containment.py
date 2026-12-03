@@ -199,9 +199,12 @@ def test_maintenance_census_unreadable_never_means_empty(monkeypatch):
     real_isdir, real_listdir = pc.os.path.isdir, pc.os.listdir
     monkeypatch.setattr(pc.os.path, "isdir", lambda path: True if path == "/proc" else real_isdir(path))
     monkeypatch.setattr(pc.os, "listdir", lambda path: ["10", "11"] if path == "/proc" else real_listdir(path))
+    monkeypatch.setattr(platform_layer, "process_group_is_alive", lambda pgid: pgid in {10, 99})
+    monkeypatch.setattr(platform_layer, "process_group_id", lambda pid, *, gone=0, denied=0: 10 if pid in {10, 11} else gone)
     rows = {"/proc/10/stat": b"10 (a name )) Z 1 10 10 0 0", "/proc/11/stat": b"11 (child) S 10 10 10 0 0"}
     monkeypatch.setattr(pc, "open", lambda path, *_a, **_k: io.BytesIO(rows[path]), raising=False)
     assert pc.process_groups_have_live_members({10, 99}) == {10: True}
+    assert pc.process_groups_have_live_members({10, 99, 777}) == {10: True, 777: False}
     rows["/proc/11/stat"] = b"malformed"
     assert pc.process_groups_have_live_members({10}) is None
     monkeypatch.setattr(pc, "open", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError()))
@@ -212,14 +215,16 @@ def test_maintenance_census_unreadable_never_means_empty(monkeypatch):
         assert pc.process_groups_have_live_members({10}) is None
 
 
-def _fake_proc_census(monkeypatch, snapshots):
-    """Each listing freezes names; stat rows describe what remains when read."""
+def _fake_proc_census(monkeypatch, snapshots, *, alive_groups=None):
+    """Each listing freezes names; entries hold (state, group[, threads[, stat_group]]) or 'gone'/'denied'/'stat_gone'."""
     import io
     from ouroboros import process_containment as pc
 
     real_isdir, real_listdir = pc.os.path.isdir, pc.os.listdir
     monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
     monkeypatch.setattr(pc.os.path, "isdir", lambda path: True if path == "/proc" else real_isdir(path))
+    monkeypatch.setattr(platform_layer, "process_group_is_alive",
+                        lambda pgid: True if alive_groups is None else pgid in alive_groups)
     remaining, current, reads = iter(snapshots), {}, []
 
     def listing(path):
@@ -229,44 +234,68 @@ def _fake_proc_census(monkeypatch, snapshots):
         current = next(remaining)
         return list(current)
 
+    def get_pgid(pid, *, gone=0, denied=0):
+        row = current.get(str(pid))
+        if row is None or row == "gone":
+            return gone
+        if row == "denied":
+            return denied
+        if isinstance(row, tuple) and row[0] == "stat_gone":
+            return row[1]
+        return row[1]
+
     def stat(path, *_args, **_kwargs):
         name = path.split("/")[2]
         reads.append(name)
         row = current[name]
-        if row is None:
+        if row is None or row == "gone" or (isinstance(row, tuple) and row[0] == "stat_gone"):
             raise FileNotFoundError(path)
-        state, group = row
-        return io.BytesIO(f"{name} (name with )) {state} 1 {group} {group} 0 0".encode())
+        state, group = row[0], row[1]
+        threads = row[2] if len(row) > 2 else 1
+        stat_group = row[3] if len(row) > 3 else group
+        # Fields after ')': state(0) ppid(1) pgrp(2) session(3) [4..16 = 13 zeros] num_threads(17)
+        middle = " ".join(["0"] * 13)
+        return io.BytesIO(f"{name} (name with )) {state} 1 {stat_group} {stat_group} {middle} {threads}".encode())
 
     monkeypatch.setattr(pc.os, "listdir", listing)
+    monkeypatch.setattr(platform_layer, "process_group_id", get_pgid)
     monkeypatch.setattr(pc, "open", stat, raising=False)
     return reads
 
 
-_CHURN = "a vanished row in every bounded reread"
+_FOREIGN_CHURN = "unrelated pids vanish before getpgid in every bounded reread"
+_DENIED_CHURN = "permission denied on getpgid in every bounded reread"
+_MEMBER_VANISH_CHURN = "confirmed member vanishes before stat in every bounded reread"
 
 
 @pytest.mark.parametrize("confirmations,expected", [
     ([{"10": ("Z", 10), "11": ("Z", 10), "12": ("S", 10)}], {10: True}),
     ([{"10": ("Z", 10), "11": ("Z", 10)}], {10: False}),
     ([{"10": ("Z", 10), "11": ("Z", 10), "12": ("Z", 10)}] * 2, {10: False}),
-    ([{"10": ("Z", 10), "11": ("Z", 10), "12": None}, {"10": ("Z", 10), "11": ("Z", 10)}], {10: False}),
-    ([{"10": ("Z", 10), "11": ("Z", 10), "12": None}, {"10": ("Z", 10), "11": ("Z", 10), "13": ("S", 10)}],
+    ([{"10": ("Z", 10), "11": ("Z", 10), "12": ("stat_gone", 10)}, {"10": ("Z", 10), "11": ("Z", 10)}], {10: False}),
+    ([{"10": ("Z", 10), "11": ("Z", 10), "12": ("stat_gone", 10)}, {"10": ("Z", 10), "11": ("Z", 10), "13": ("S", 10)}],
      {10: True}),
-    ([{"10": ("Z", 10), "11": None}, {"10": ("Z", 10)}], {10: False}),
+    ([{"10": ("Z", 10), "11": ("stat_gone", 10)}, {"10": ("Z", 10)}], {10: False}),
     ([{"10": ("Z", 10)}, {"10": ("Z", 10)}], {10: False}),
-    (_CHURN, {}),
+    ([{"10": ("Z", 10, 2)}], {10: True}),  # zombie thread-group leader with live non-leader thread
+    ([{"10": ("Z", 10), "11": ("Z", 10), "50": ("S", 10)}], {10: True}),  # same-session peer moved into group 10
+    ([{"10": ("Z", 10), "11": ("Z", 10), "12": ("Z", 10, 1, 99)}, {"10": ("Z", 10), "11": ("Z", 10)}], {10: False}),
+    (_FOREIGN_CHURN, {10: False}),
+    (_DENIED_CHURN, {}),
+    (_MEMBER_VANISH_CHURN, {}),
 ])
 def test_maintenance_confirms_quiet_membership(registry, monkeypatch, confirmations, expected):
-    """C forks G after listdir, then goes Z before stat: one scan cannot retire L.
-
-    A changed or incomplete read is reread against the latest one, so a reaped
-    orphan or an unrelated exit settles; churn past the bound stays unknown."""
+    """Unrelated vanished PIDs do not stall Linux retirement; denied getpgid, vanished confirmed
+    members, group-mismatch reads, and multi-thread zombie leaders fail closed."""
     from ouroboros import process_containment as pc
 
-    first = {"10": ("Z", 10), "11": ("Z", 10)}
-    if confirmations == _CHURN:  # one listing past the bound would exhaust the fake and fail the test
-        confirmations = [{**first, str(90 + n): None} for n in range(pc._QUIET_REREADS)]
+    first = {"10": ("Z", 10), "11": ("Z", 10), "50": ("S", 50)}
+    if confirmations == _FOREIGN_CHURN:
+        confirmations = [{**first, str(90 + n): "gone"} for n in range(1)]
+    elif confirmations == _DENIED_CHURN:
+        confirmations = [{**first, str(90 + n): "denied"} for n in range(pc._QUIET_REREADS)]
+    elif confirmations == _MEMBER_VANISH_CHURN:
+        confirmations = [{**first, str(90 + n): ("stat_gone", 10)} for n in range(pc._QUIET_REREADS)]
     _fake_proc_census(monkeypatch, [first, *confirmations, first, *confirmations])
     assert pc.process_groups_have_live_members({10}) == expected
     child = _Child(10, 7)
@@ -289,6 +318,106 @@ def test_maintenance_confirms_quiet_membership(registry, monkeypatch, confirmati
         assert released == [] and child in shell_process._active_subprocesses
         assert not getattr(child, "_ouroboros_tree_settled", False)
     assert child.wait() == 7
+
+
+def test_maintenance_census_dead_group_skips_proc_and_empty_present_stays_unknown(monkeypatch):
+    from ouroboros import process_containment as pc
+
+    def fail_listdir(path):
+        if path == "/proc":
+            pytest.fail("dead group must short-circuit via killpg without listing /proc")
+        return os.listdir(path)
+
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(pc.os.path, "isdir", lambda path: True if path == "/proc" else os.path.isdir(path))
+    monkeypatch.setattr(platform_layer, "process_group_is_alive", lambda _pgid: False)
+    monkeypatch.setattr(pc.os, "listdir", fail_listdir)
+    assert pc.process_groups_have_live_members({999999}) == {999999: False}
+
+    # Two consecutive empty /proc listings while killpg still says present must stay unknown ({})
+    _fake_proc_census(monkeypatch, [{"10": ("Z", 10)}, {}, {}, {}, {}], alive_groups={10})
+    assert pc.process_groups_have_live_members({10}) == {}
+
+
+def test_unsettled_tracked_children_batches_linux_and_keeps_macos_fallback(registry, monkeypatch):
+    from ouroboros import process_containment as pc
+
+    c1, c2 = _Child(101, 0), _Child(102, 0)
+    for child in (c1, c2):
+        child._ouroboros_pgid = child.pid
+        child._ouroboros_group_held = True
+        shell_process._active_subprocesses.add(child)
+    calls = []
+    monkeypatch.setattr(shell_process, "retained_child_group", lambda *_a, **_k: True)
+    monkeypatch.setattr(pc, "process_groups_have_live_members",
+                        lambda groups: calls.append(set(groups)) or {})
+    monkeypatch.setattr(pc, "process_group_has_live_members",
+                        lambda _pgid: pytest.fail("Linux batched unknown must not trigger scalar retries"))
+    assert shell_process.unsettled_tracked_children() == {"state": "unconfirmed", "pids": [101, 102], "unpublished": 0}
+    assert calls == [{101, 102}]
+    assert all(getattr(c, "_ouroboros_retirement_pending", False) for c in (c1, c2))
+
+    # macOS / non-/proc returns None from process_groups_have_live_members -> uses per-handle fallback
+    scalar = []
+    monkeypatch.setattr(shell_process.os.path, "isdir", lambda path: False if path == "/proc" else os.path.isdir(path))
+    monkeypatch.setattr(pc, "process_groups_have_live_members", lambda _groups: None)
+    monkeypatch.setattr(pc, "process_group_has_live_members", lambda pgid: scalar.append(pgid) or False)
+    assert shell_process.unsettled_tracked_children() is None
+    assert sorted(scalar) == [101, 102]
+
+
+def test_platform_process_group_id_distinguishes_gone_denied_and_pid_is_zombie_threads(monkeypatch):
+    import io
+    from ouroboros import process_containment as pc
+
+    gone, denied = object(), object()
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: 4242, raising=False)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) == 4242
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(ProcessLookupError()), raising=False)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) is gone
+    assert platform_layer.process_group_id(7) == 0
+    monkeypatch.setattr(platform_layer.os, "getpgid", lambda _pid: (_ for _ in ()).throw(PermissionError()), raising=False)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) is denied
+    assert platform_layer.process_group_id(7) == 0
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
+    assert platform_layer.process_group_id(7, gone=gone, denied=denied) is gone
+
+    # pid_is_zombie shares multi-thread zombie interpretation with the Linux group census
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(pc.os.path, "isdir", lambda path: True if path == "/proc" else os.path.isdir(path))
+    middle = " ".join(["0"] * 13)
+    two_threads = f"101 (t) Z 1 101 101 {middle} 2".encode()
+    one_thread = f"101 (t) Z 1 101 101 {middle} 1".encode()
+    monkeypatch.setattr(pc, "open", lambda *_a, **_k: io.BytesIO(two_threads), raising=False)
+    assert pc.pid_is_zombie(101) is False
+    monkeypatch.setattr(pc, "open", lambda *_a, **_k: io.BytesIO(one_thread), raising=False)
+    assert pc.pid_is_zombie(101) is True
+
+
+def test_retire_tracked_keeps_unsettled_when_release_fails(registry, monkeypatch):
+    from ouroboros import process_containment as pc
+
+    child = _Child(303, 0)
+    child._ouroboros_pgid = child.pid
+    child._ouroboros_group_held = True
+    shell_process._active_subprocesses.add(child)
+    monkeypatch.setattr(pc, "process_group_has_live_members", lambda _pgid: False)
+    monkeypatch.setattr(shell_process, "retained_child_group", lambda _proc, *, release=False: not release)
+    assert not shell_process.retire_tracked(child)
+    assert not getattr(child, "_ouroboros_tree_settled", False)
+    assert child in shell_process._active_subprocesses
+
+    # If release clears _ouroboros_group_held (already reaped out-of-band after empty census), settle cleanly.
+    def cleared_release(proc, *, release=False):
+        if release:
+            proc._ouroboros_group_held = False
+            return False
+        return True
+
+    monkeypatch.setattr(shell_process, "retained_child_group", cleared_release)
+    assert shell_process.retire_tracked(child)
+    assert child not in shell_process._active_subprocesses
 
 
 def test_maintenance_live_witnesses_end_census_early(monkeypatch):

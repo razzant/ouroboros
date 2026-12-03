@@ -825,6 +825,29 @@ def test_window_takes_the_body_map_to_its_parts_then_the_index_outline_then_head
     assert "knowledge_read(topic='b', scope='global', version=" in _held(emergency)
 
 
+def test_a_numberless_first_pass_never_bare_links_a_shown_head(world):
+    """#4321: the first pass after a refusal without a number keeps the frame shown — a held head
+    shown at its summary is never bare-linked to make that pass fit, in Low or Nano. A measured pass over the same ask
+    may still reach the physical emergency floor, where the exact reader is the legal last form."""
+    captured = _ordered_world(world)
+    sent = _plan(world, 30_000, core=captured)  # a Low frame: heads shown at their summaries, none at reader
+    assert sent.initial_mode == "low" and _cuts(sent) and all(form == "summary" for _t, form in _cuts(sent))
+    messages = sent.messages_for("low")
+
+    def repass(target, mode, **order):
+        return sent.reproject_for_route(window_tokens=target, known_window=True, ratio=1.0,
+            output_reserve=RESERVE, tool_schemas=[], start_mode=mode, current_messages=messages,
+            admitted=True, refused_tokens=1, slack_tokens=2**31, **order)
+
+    measured = repass(12_000, "nano")  # a measured pass: the emergency floor is legal, bare links included
+    assert measured.initial_mode == "nano" and any(form == "reader" for _t, form in _cuts(measured))
+    told = repass(12_000, "nano", tellings_only=True)  # the numberless first pass keeps the shown frame
+    assert not any(form == "reader" for _t, form in _cuts(told)), _cuts(told)
+    assert _cuts(told) and all(form == "summary" for _t, form in _cuts(told))
+    low_told = repass(12_000, "low", tellings_only=True)  # Low never bare-links a shown head on any pass
+    assert not any(form == "reader" for _t, form in _cuts(low_told))
+
+
 def test_a_smaller_window_never_shows_more_of_a_head_and_no_head_yields_beside_a_whole_index(world):
     """Down one descending sweep of windows, from the whole Body Map in Max through the lowered frame (the Map at its
     parts) to the emergency floor: the set of whole heads never grows, a Max frame shortens none, wherever a head has

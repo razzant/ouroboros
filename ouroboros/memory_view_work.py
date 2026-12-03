@@ -42,8 +42,18 @@ def gist_address(gist, rooms):
 
 
 def speech_facts(row, author):
-    """A spoken row's author facts; ``owner_quoted``: a relay that quotes my human's words (``relay_quotes``)."""
+    """A spoken row's author facts; ``owner_quoted`` names a relay that actually holds my human's words."""
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, word_spans
     from ouroboros.dialogue_provenance import agent_note_text, dialogue_speaker, program_source, relay_quotes, render_row_text
+
+    def quotes_words(quote):
+        kind = quote.get("input_source")
+        if kind in (OWNER_CARD_INPUT, OWNER_PRESS):
+            return False
+        if any(k in quote for k in ("card_id", "form", "submitted_values", "entered_fields")):
+            return kind == "owner_mailbox" and any(word_spans("", quote))
+        return True
+
     transport = row.get("transport") or {}
     relay = row.get("relay") or {}
     task = ((relay.get("sender") or {}).get("task_id") if row.get("type") == "relay_entry" else
@@ -58,7 +68,7 @@ def speech_facts(row, author):
             "speaker": [str(transport.get(k) or "") for k in ("provider", "account_id")] + [dialogue_speaker(row)],
             "text": words, "reply_to": (row.get("reply_to") or {}).get("address", ""),
             "author": author.get("label", ""), "relay_summary": str(relay.get("summary") or ""),
-            **({"owner_quoted": True} if relay_quotes(row) else {}),
+            **({"owner_quoted": True} if any(map(quotes_words, relay_quotes(row))) else {}),
             **({"program_source": source} if source else {}),
             **({"program_words": render_row_text(row, model_reply=True)}
                if author.get("kind") == "agent" and source != "late_result" and "text" in row else {})}

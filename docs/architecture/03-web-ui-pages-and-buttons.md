@@ -146,7 +146,7 @@ Extension UI runs on Widgets from passive `GET /api/widgets` (`revision` = paylo
 
 #### Declarative widgets
 
-Declarative widgets compose `docs/CREATING_SKILLS.md` components via `group`, `metric` and `callout`; one recursive validator bounds the tree and names the failing path. Data updates reconcile nodes in place, keeping input identity, selection and live password text. `subscription.render` stays transitively passive so events cannot smuggle active controls past validation; values escape/constrain per sink.
+Declarative widgets compose `docs/CREATING_SKILLS.md` components via `group`, `metric` and `callout`; one recursive validator bounds the tree and names the failing path. Data updates reconcile nodes in place, keeping input identity, selection and live password text. The chat's component-card host reuses its mount across revisions. `card_components.js` keeps values and their initially blank/otherwise origin across tabs and compatible revisions; a removed or repurposed control starts a new draft. Edited proposals remain whole submitted values (CLIENT_CONTRACT §7). `subscription.render` stays transitively passive so events cannot smuggle active controls past validation; values escape/constrain per sink.
 
 #### Module widget bridge
 

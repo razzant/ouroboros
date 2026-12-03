@@ -161,7 +161,7 @@ def onboarding(monkeypatch, tmp_path):
     monkeypatch.setattr(gw_settings, "_apply_settings_save_side_effects", _side_effects)
     # The starter installer runs in the background after a completed save (tests below).
     monkeypatch.setattr(gw_onboarding, "after_onboarding",
-                        lambda drive_root, ids: calls.setdefault("starter", []).append((drive_root, ids)))
+                        lambda drive_root, ids, **_k: calls.setdefault("starter", []).append((drive_root, ids)))
 
     app = Starlette(routes=[
         Route("/api/onboarding/subagents/preview",
