@@ -1378,3 +1378,25 @@ def test_setups_test_reads_a_gemma4_call_in_the_mode_main_works_in(monkeypatch, 
         chat, tool = sent[-2:]
         assert "extra_body" not in chat and tool["extra_body"] == {"chat_template_kwargs": {"enable_thinking": switch}}
         assert tool["max_tokens"] == 1024
+
+
+@pytest.mark.parametrize("call_id,own", [
+    ("call_gemma4_0", True), ("call_gemma4_12", True), ("call_gemma4_from_provider", False), ("call_gemma4_", False),
+    ("xcall_gemma4_0", False), ("call_gemma4_0x", False), ("call_gemma4_٣", False), ("call_local_0", False),
+])
+def test_only_the_readers_own_call_ids_replay_as_objects(call_id, own):
+    """Review gtc-r3, Astra: only the id form the Gemma 4 reader issues, ``call_gemma4_<digits>`` as a whole, marks a
+    call it read. Another server's id that merely starts the same way replays as the target replays it: on the shipped
+    Qwen3.5-9B and Qwen3.6-35B-A3B presets the text drops the parameters, as there (#4775)."""
+    from ouroboros.local_model_server import object_tool_arguments, served_formatter_call
+
+    rows = [{"role": "user", "content": "What time is it in UTC?"}, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": "get_time", "arguments": '{ "zone" : "UTC" }'}}]},
+        {"role": "tool", "tool_call_id": call_id, "content": "10:30"}, {"role": "user", "content": "Next."}]
+    converted = object_tool_arguments(rows, read_as_gemma4=True)
+    assert isinstance(converted[1]["tool_calls"][0]["function"]["arguments"], dict) is own
+    if not own:
+        for name, path in sorted(QWEN_TEMPLATES.items()):
+            render = _vendor_render(path)
+            vendor = {"messages": rows, "tools": [_tool("get_time", {"zone": {"type": "string"}})], "enable_thinking": False}
+            assert served_formatter_call(render)(None, **vendor) == _the_targets_formatter_call(render)(None, **vendor), name

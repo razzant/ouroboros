@@ -59,7 +59,8 @@ GEMMA4_THOUGHT = GEMMA4_OPEN + "thought\n"  # how the template opens a thought (
 # response with reasoning on, and a Qwen template's ``<think>``, opened with reasoning on or written empty with it off
 # (the shipped presets' templates in tests/fixtures/local_reasoning/, their generation prompts).
 PREFILLS = (GEMMA4_THOUGHT, "<think>\n", "<think>\n\n</think>\n\n")
-GEMMA4_CALL_ID = "call_gemma4_"  # the ids this reader gives its calls; the built-in server renders by them
+GEMMA4_CALL_ID = "call_gemma4_"  # the ids this reader gives its calls (``is_gemma4_call_id``)
+_OWN_CALL_ID = re.compile(re.escape(GEMMA4_CALL_ID) + r"[0-9]+")
 _LABEL = GEMMA4_OPEN + "thought"
 _SPACE = re.compile(r"[ \t\r\n]*")
 _NAME = re.compile(r"[^{\s<]+")
@@ -74,6 +75,12 @@ def opened_thought(prompt: str) -> str:
     """The thought a rendered prompt ends with (``PREFILLS``: open, or Qwen's written empty), else ``""``: the reply
     continues it. The built-in server's count reports it (``local_model_server.measure_chat_input``)."""
     return next((prefill for prefill in PREFILLS if prompt.endswith(prefill)), "")
+
+
+def is_gemma4_call_id(value: Any) -> bool:
+    """Whether ``value`` is an id this reader issues, ``GEMMA4_CALL_ID`` and the call's index as the whole string; the
+    built-in server renders the arguments of those calls as objects (``local_model_server.object_tool_arguments``)."""
+    return isinstance(value, str) and _OWN_CALL_ID.fullmatch(value) is not None
 
 
 def _joined(*parts: str) -> str:

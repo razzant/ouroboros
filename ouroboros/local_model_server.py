@@ -12,7 +12,7 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
-from ouroboros.local_reply_grammar import GEMMA4_CALL_ID, opened_thought
+from ouroboros.local_reply_grammar import is_gemma4_call_id, opened_thought
 
 # The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
 _TEMPLATE_ARGUMENTS: contextvars.ContextVar = contextvars.ContextVar("ouroboros_template_arguments", default={})
@@ -63,8 +63,8 @@ def object_tool_arguments(messages: Any, *, read_as_gemma4: bool = False) -> Any
 
     Hugging Face chat templates may iterate a call's arguments (``tool_call.arguments|items`` in Qwen3.5 and later);
     on text that fails, so the second round of every tool task would. Text that is not a JSON object stays.
-    ``read_as_gemma4`` converts only the calls the built-in Gemma 4 reader read (ids under
-    ``local_reply_grammar.GEMMA4_CALL_ID``), into ``ReplayedArguments``."""
+    ``read_as_gemma4`` converts only the calls the built-in Gemma 4 reader read (the ids it issues,
+    ``local_reply_grammar.is_gemma4_call_id``), into ``ReplayedArguments``."""
     if not isinstance(messages, list):
         return messages
     converted = []
@@ -75,8 +75,7 @@ def object_tool_arguments(messages: Any, *, read_as_gemma4: bool = False) -> Any
             for call in calls:
                 function = call.get("function") if isinstance(call, dict) else None
                 arguments = function.get("arguments") if isinstance(function, dict) else None
-                if isinstance(arguments, str) and (not read_as_gemma4
-                                                   or str(call.get("id") or "").startswith(GEMMA4_CALL_ID)):
+                if isinstance(arguments, str) and (not read_as_gemma4 or is_gemma4_call_id(call.get("id"))):
                     try:
                         parsed = json.loads(arguments)
                     except (ValueError, RecursionError):  # nesting past the decoder's depth stays text
