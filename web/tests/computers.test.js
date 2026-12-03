@@ -152,7 +152,7 @@ test('the outage line and the Panic lines say when, and only what the engine con
 test('a room\'s card shows its session\'s facts by its delegated run, the foot line while unconfirmed, and the outage under the bar', async (t) => {
     const env = setup(t);
     const page = new NodeStub('div');
-    const note = new NodeStub('div'); note.className = 'chat-page-note';
+    const note = new NodeStub('div'); note.className = 'chat-page-header';  // Main's bar: the outage line hangs under it
     page.appendChild(note);
     env.document.body.appendChild(page);
     const card = (runId) => {
@@ -217,7 +217,7 @@ function cardWithRuns(page, runs) {
 }
 function roomPage(env) {
     const page = new NodeStub('div');
-    const note = new NodeStub('div'); note.className = 'chat-page-note';
+    const note = new NodeStub('div'); note.className = 'chat-page-header';  // Main's bar: the outage line hangs under it
     page.appendChild(note);
     env.document.body.appendChild(page);
     return { page, note };
