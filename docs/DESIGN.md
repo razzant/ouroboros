@@ -369,9 +369,11 @@ caps with `text-transform`.
 whether it is final, its unresolved upper bound and what is unknown; composition,
 hold and technical counts follow, quieter. Budget leads with Total budget and Consciousness, last 24 hours (§5 "A
 limit's card"), then the three limits' edit rows; a card whose limit holds a wake names it with its door and “If its
-charges stay as they are, there is room again by HH:MM ZONE” (rounded up, zone named, else unknown). Total budget's
-card names its own wake stopped by that budget, read again when the budget is saved: a line with its door, no control,
-since raising the budget alone resumes nothing and Resume and Stop now stay on its card and block. Activity names a
+charges stay as they are, there is room again by HH:MM ZONE” (rounded up, zone named, else unknown). New own-clock
+wakes that hit Total budget or the 24 h consciousness allowance end cleanly as `Stopped` (keeping their unseen
+observation window for the next scheduled wake once budget or allowance returns); if a pre-upgrade or per-task-cap wake
+is held on a budget card, that card names it with its door, no control, since raising the budget alone resumes nothing
+and Resume and Stop now stay on its card and block. Activity names a
 work whole in primary ink above its facts; a duration reads in seconds below a minute, then minutes or hours; a
 missing one is absent, never `0s`. A narrow temporary-space tray puts a qualified size under its group's name. A widget
 card's ⋯ menu and move handle are one quiet pair at its head's end; lifecycle controls wrap below. Costs shows a
@@ -2463,7 +2465,10 @@ The Safety row opens Permissions and checks; at + Commands its caption distingui
 
 A held own wake is its own block, apart from the switch: a tray directly under the headline card's head, which keeps
 the position, money and Turn off and leaves the held wake's state to the block (`consciousness_held_wake.js`; the chip's
-Shade draws the same block under its header). Its head is “Own time”, the wake's start in the viewer's clock and its
+Shade draws the same block under its header). New own-clock wakes stopped by Total budget or the 24 h consciousness
+allowance end cleanly as `Stopped` without parking here (preserving their unseen observation window for the next wake
+once budget or allowance returns), while explicit owner Pause, Restart, Panic, per-task cost caps, sleeps, technical
+holds, and pre-upgrade held wakes render here. Its head is “Own time”, the wake's start in the viewer's clock and its
 mark and word by the cause its records prove: a spending limit, or a stop of the app or Panic that only the owner's
 Resume releases, is the owner's amber dot (Paused), a Pause two bars, a sleep or a wake queued for a worker the still
 mark (Waiting, Queued; queued only when its queue row holds nothing), a technical, unreadable or unproven hold a ring;

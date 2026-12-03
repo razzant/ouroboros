@@ -684,7 +684,7 @@ def test_a_refused_fresh_forced_candidate_lands_on_the_unaffordable_fallback(mon
     monkeypatch.setattr(loop, "_forced_fallback_result",
                         lambda _ctx, _trace, text, reason, **kw: fallbacks.append((text, reason, kw)) or (text, {}, {}))
     ctx = SimpleNamespace(llm_trace={}, deadline_ts=None, messages=[], accumulated_usage={}, event_queue=None,
-                          task_id="t", drive_logs=None, tools=None)
+                          task_id="t", round_idx=1, drive_logs=None, tools=None)
     text, _usage, _trace = forced._forced_final_answer(
         ctx, prompt="finish", fallback_text="Budget exhausted.", reason_code="budget_exhausted",
         _prompt_prepared=True, _initial_messages=[], _admitted_request=object(), _admission={"root_cap_usd": 1.0})
