@@ -2172,6 +2172,23 @@ def test_a_rebuilt_route_keeps_a_dated_fact_until_its_ordinary_request_is_taken(
     assert len(posts) == 2 and local_role_order.route_notes(route) == [] and not local_role_order._records
 
 
+def test_a_rebuilt_route_keeps_its_fact_only_where_its_record_is_confirmed(tmp_path, monkeypatch, install_http,
+                                                                            data_root):  # noqa: F811
+    """The dated fact is written at the record's confirming transitions alone (``remember_alternating``): a 5xx the
+    alternating copy answered once leaves a provisional record and no fact; the same pair met again within its term
+    confirms the record, and the fact is written then. The fact never reads the record."""
+    rows = _first_request(tmp_path, monkeypatch)
+    refused = {"error": {"code": 500, "message": "conversation roles must alternate", "type": "server_error"}}
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (500, refused) if n in (1, 3) else None)
+    route = _saved_route()
+    _main_send(rows)
+    assert len(posts) == 2 and local_role_order.route_notes(route) == []
+    assert [confirmed for _expiry, confirmed in local_role_order._records.values()] == [False]
+    _main_send(rows)
+    assert len(posts) == 4 and _seen(local_role_order.route_notes(route)) == [("turns", "server", None)]
+    assert [confirmed for _expiry, confirmed in local_role_order._records.values()] == [True]
+
+
 @pytest.mark.parametrize("case", ["a tool exchange", "no tool exchange", "an image", "the copy past the window"])
 def test_a_tool_exchange_refused_in_both_copies_is_typed_and_kept(tmp_path, monkeypatch, install_http, data_root,
                                                                   case):  # noqa: F811
