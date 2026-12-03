@@ -632,12 +632,14 @@ LANDED = """() => { const el = document.activeElement, feed = document.getElemen
         scroll: feed.scrollTop, latest: Boolean(document.querySelector('#page-chat .chat-scroll-bottom-btn.visible')) }; }"""
 
 
-def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(shell_ui):
+@pytest.mark.parametrize("width,height,touch", [(844, 300, False), (390, 844, True)], ids=["short-desk", "phone-touch"])
+def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(shell_ui, width, height, touch):
     """In a short room (a small window, or the room magnification leaves) the keyboard walks a message's actions back
     and forth: the feed scrolls each focused control clear of what floats over both ends of the reading area (its bar
     above; the composer and the Scroll to latest button below), so the control the keyboard reached is the one at its
-    own middle (DESIGN "A room's edges")."""
-    page = shell_ui["new_page"](viewport={"width": 844, "height": 300}, has_touch=False)
+    own middle (DESIGN "A room's edges"). On a phone by touch ↓ is the finger's 44 px and floats above the composer's
+    capsule row: it stays clear too (a keyboard on a phone: an external one, Switch Control)."""
+    page = shell_ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
     Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main")})
     facts = {"engine": shell_ui["engine"], "landings": []}
     try:
@@ -649,6 +651,11 @@ def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(
         page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         page.mouse.wheel(0, -400)
         page.wait_for_selector("#page-chat .chat-scroll-bottom-btn.visible")
+        # Where the feed's end reserve begins for focus, against the top of the composer and of ↓ over it.
+        facts["reserve"] = page.evaluate("""() => { const feed = document.getElementById('chat-messages');
+            const line = feed.getBoundingClientRect().bottom - parseFloat(getComputedStyle(feed).scrollPaddingBottom);
+            const top = (sel) => document.querySelector(sel).getBoundingClientRect().top;
+            return { line, button: top('#page-chat .chat-scroll-bottom-btn'), composer: top('#chat-input-area') }; }""")
         page.locator("#chat-messages .chat-message-reply").nth(14).focus()
         # WebKit's Tab reaches buttons with Option held, as Safari's does.
         step = "Alt+Tab" if shell_ui["engine"] == "webkit" else "Tab"
@@ -658,7 +665,7 @@ def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(
             if landing:
                 facts["landings"].append({**landing, "key": key})
     finally:
-        record(f"room-focus-short-{shell_ui['engine']}", facts)
+        record(f"room-focus-short-{width}-{shell_ui['engine']}", facts)
         page.close()
     landings = facts["landings"]
     back = [each["scroll"] for each in landings if each["key"].startswith("Shift")]
@@ -666,6 +673,8 @@ def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(
     assert len(landings) >= 30 and any(each["latest"] for each in landings), ("the case: a walk with the button shown", facts)
     assert min(back) < back[0] and max(forth) > min(back), ("the case: the walk scrolls to both ends", facts)
     assert [each for each in landings if not each["own"]] == [], ("every focused control is the one at its middle", facts)
+    reserve = facts["reserve"]
+    assert reserve["line"] <= min(reserve["button"], reserve["composer"]) + 0.5, ("the end reserve clears ↓ and the composer", facts)
 
 
 # A file dragged over a gap of a room's bar, where its strip takes the pointer: each drag event on the element there
@@ -711,6 +720,12 @@ def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
             page.wait_for_selector("#project-panel.open .rw-trigger:not([hidden])")
         page.wait_for_timeout(500)
         facts["project"] = page.evaluate(BAR_DROP, ["#project-panel", ".project-panel-bar"])
+        # A status line in the Project room moves the feed's first row up under it; focus follows the same top.
+        facts["top"] = page.evaluate("""() => { const room = document.querySelector('#project-panel .chat-instance-panel:not([hidden])');
+            const feed = room.querySelector('.chat-messages'), read = () => { const s = getComputedStyle(feed);
+                return [s.paddingTop, s.scrollPaddingTop]; };
+            const plain = read(); room.querySelector('.chat-panel-statusbar').textContent = 'Remote session is reconnecting.';
+            return { plain, status: read() }; }""")
     finally:
         record(f"room-bar-drop-{shell_ui['engine']}", facts)
         page.close()
@@ -726,6 +741,9 @@ def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
     assert project["rooms"]["page-chat"]["staged"] == 1, ("Main keeps only its own drop", facts)
     assert main["enter"] and main["over"] and main["drop"] and main["active"] == ["page-chat"], ("Main as before", facts)
     assert main["rooms"]["page-chat"]["staged"] == 1, ("Main stages its own drop", facts)
+    top = facts["top"]
+    assert top["plain"][0] == top["plain"][1] and top["status"][0] == top["status"][1], ("focus clears the feed's own top", facts)
+    assert top["status"][0] != top["plain"][0], ("the case: a status line moves the feed's top", facts)
 
 
 WIDE_LANE = """async (dir) => { const root = document.documentElement, feed = document.getElementById('chat-messages');

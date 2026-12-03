@@ -2449,11 +2449,14 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     /* A feed mounted outside a room (the card gallery's stand) keeps the ordinary inset. */
     padding-inline: var(--room-gutter, var(--space-4)) calc(var(--room-gutter, var(--space-4)) - var(--chat-feed-lane, 0px));
     /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js);
-       a control reached by the keyboard is scrolled clear of the same reserve, and of the one the feed keeps at its end
-       for the composer and what floats over it (--chat-input-reserve, the ::after below). */
-    padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
-    scroll-padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
-    scroll-padding-bottom: var(--chat-input-reserve, 108px);
+       a control reached by the keyboard is scrolled clear of the same reserve (one value, --chat-feed-top, wherever a
+       room sets its feed's top), and at the feed's end of the composer and of ↓ where it floats above the composer's
+       capsule row (its height and gap past the composer's air), whichever reaches higher (--chat-input-reserve). */
+    --chat-feed-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
+    padding-top: var(--chat-feed-top);
+    scroll-padding-top: var(--chat-feed-top);
+    scroll-padding-bottom: max(var(--chat-input-reserve, 108px),
+        var(--chat-composer-height, 92px) + var(--control-h-float) + var(--space-2) - var(--composer-air, 24px));
     padding-bottom: 0;
     display: flex;
     flex-direction: column;
@@ -9396,7 +9399,7 @@ html[data-layout="stack"] .chat-send-inline {
 
 /* Main's transcript clears the taller phone header and the absolute composer. */
 html[data-layout="stack"] #chat-messages {
-    padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 80px)) + var(--chat-find-reserve, 0px));
+    --chat-feed-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 80px)) + var(--chat-find-reserve, 0px));
     padding-bottom: 0;
     overflow-x: hidden;
 }
@@ -10432,10 +10435,10 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     flex: 1;
     overflow-y: auto;
     min-height: 0;
-    padding-top: 8px;
+    --chat-feed-top: 8px;
 }
 .project-panel .chat-instance-panel .chat-messages {
-    padding-top: calc(var(--chat-feed-reserve, var(--chat-top-reserve, var(--chat-header-reserve, 56px))) + var(--chat-find-reserve, 0px));
+    --chat-feed-top: calc(var(--chat-feed-reserve, var(--chat-top-reserve, var(--chat-header-reserve, 56px))) + var(--chat-find-reserve, 0px));
     /* Reserve the real scrollbar lane from the first layout: WebKit's auto-overflow transition can leave rows
        wider than the content box until a resize, covering the focus corners. Overlay scrollbars take no space. */
     overflow-y: scroll;
@@ -13128,7 +13131,7 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
     --chat-top-reserve: max(var(--chat-header-reserve, 56px), var(--chat-header-bar, 56px) + var(--edge-reach, 0px));
 }
 /* Each side of a room is three nodes (page_header.js ROOM_EDGE_HTML, in the bar and in the composer's area; the bar's
-   ::after is the native title band's hit target), direct children of the bar or area, no holder that could become
+   ::after is the capsule row's strip that takes its presses), direct children of the bar or area, no holder that could become
    their backdrop root: the two blur steps, then the tint above them (a blur samples what is painted before it). Each is
    --edge-curve over its far run beside a solid part that overlaps it by a pixel, so no seam and no end line show. The
    soft step clears over the outer half of the taper; the deep one, full where the taper begins, has cleared by the time
