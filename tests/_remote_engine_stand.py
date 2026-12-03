@@ -138,6 +138,14 @@ def ask(line):  # a rider's request to the master its control file names (a port
             return conn.makefile().readline().strip()
     except (OSError, ValueError):
         return ""
+def as_destination(command):  # the command runs here, but logged in as the destination names: its login and computer
+    # name (``id -un``, ``uname -n``) are that account's, never this test host's; uids, files and the rest stay real
+    user, _, host = destination.rpartition("@")
+    if not user:
+        return command
+    import shlex
+    return (f'id() {{ if [ "$*" = -un ]; then echo {shlex.quote(user)}; else command id "$@"; fi; }}; '
+            f'uname() {{ if [ "$*" = -n ]; then echo {shlex.quote(host)}; else command uname "$@"; fi; }}; ' + command)
 refused = {"deny@": "Permission denied (publickey).", "unknown@": "Host key verification failed."}
 problem = next((text for prefix, text in refused.items() if destination.startswith(prefix)), "")
 if master:  # the session: it authenticates once, logs the host key it verified (-E) and serves its riders
@@ -180,12 +188,12 @@ if control:  # a rider: it reaches only that master, and nothing once it is gone
         sys.exit(0)
     if ask("ping") != "ok":
         sys.stderr.write("kex_exchange_identification: Connection closed by remote host\r\n"); sys.exit(255)
-    os.execv("/bin/sh", ["/bin/sh", "-c", rest[-1]])
+    os.execv("/bin/sh", ["/bin/sh", "-c", as_destination(rest[-1])])
 if problem:  # an earlier body's own connection
     sys.stderr.write(problem + "\n"); sys.exit(255)
 if flags.get("-L"):  # an earlier body's own forward (ssh -N -L)
     bound(flags["-L"])()
-os.execv("/bin/sh", ["/bin/sh", "-c", rest[-1]])
+os.execv("/bin/sh", ["/bin/sh", "-c", as_destination(rest[-1])])
 '''
 
 
