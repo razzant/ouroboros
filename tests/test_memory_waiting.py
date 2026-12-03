@@ -701,7 +701,7 @@ def test_event_openings_are_bounded_and_an_empty_room_names_its_last_fact(tmp_pa
     snapshot = view(tmp_path)
     room = _event_group(snapshot)["rooms"][0]
     empty = events.room_line(room)
-    assert "; no arrivals; last 2026-09-09 00:01; memory_read(" in empty
+    assert "; no arrivals; last 2026-09-09 00:01Z; memory_read(" in empty
     assert "author not recorded" not in empty
     # The zero-arrival line prints the captured last-activity scalar; its span's source carries it.
     assert held_event_source(snapshot, room["room_id"])["facts"] == {"latest": room["facts"]["latest"]}

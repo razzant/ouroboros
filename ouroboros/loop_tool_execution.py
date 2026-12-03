@@ -1235,7 +1235,7 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
     from ouroboros.tools.tool_discovery import resolve_gateway_call
     tool_calls = [resolve_gateway_call(tc) for tc in tool_calls]  # a gateway envelope runs as the MCP call it names
     validation = tuple(getattr(tools._ctx, "_request_wire_custom_receipts", ()) or ())
-    tools._ctx._request_wire_custom_receipts = ()
+    tools._ctx._request_wire_custom_receipts, tools._ctx._custom_schema_reads = (), dict(r.schema_read for r in validation if r.schema_read)
     validation_by_id = custom_validation_by_call_id(validation)
 
     legacy = len(tool_calls) > 1 and legacy_pool_response(  # the old pool's own question, lazy and strict as it was:

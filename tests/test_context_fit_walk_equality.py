@@ -390,11 +390,11 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # Nano view of the list test's snapshot whose tool names come as a one-shot iterator or generator: the first level's
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
-ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 226}, "by_budget": 423,
-                   "note": "f4db3d6655a011a261d3f1a70af09695b15ac224d8bf73682b8279eca3a4c600",
-                   # FORMS_VERSION bumped 2 -> 3 for standalone host-notice lane-1/Other-conversations forms (steps/note/room unchanged).
-                   "facts": "048b990a67a206c616b42dbf2b63bb41f056305755d1e4e1aea1ca3e73bc89f1",
-                   "room": "f159c9d48681be22d5d1b003d0e8e94750c169b09e32147cbee70604f3df743c"}
+# UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together.
+ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 221}, "by_budget": 419,
+                   "note": "d35bbcdec7e16b4f64a7faef998d5e8c0533c864059b32421876d9ec93cdd05d",
+                   "facts": "bfc7226b6e18c77b4ab9b776c29ee5a9b7a8ce78965a500884b2d2af71e21755",
+                   "room": "525f296c3cfac6146826686af4a9a3bc6dc8c1ff76ab887fc0dd1c9876d9b3d4"}
 
 
 def test_one_shot_tool_names_are_read_where_each_note_read_them():
@@ -420,10 +420,9 @@ def test_one_shot_tool_names_are_read_where_each_note_read_them():
 
 
 def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(tmp_path):
-    """A source whose first publication fails once (a transient write error): today's walk meets it in the Low frame it
-    then leaves, Nano publishes that source again and the start fits at 82,752 (and keeps its pointer at 120,000). The
-    fit with the memo reads exactly as the fit without it, each over its own empty store: a shortcut that skipped the Low
-    walk would move that failure into Nano, keep the section whole and refuse this start (review K14REV1, Astra 1)."""
+    """The Low walk meets a transient write failure before leaving for Nano. With UTC minutes marked Z (#4036),
+    both paths refuse at 82,757 by one token and fit with a runtime source at 82,758 and 120,000. Skipping the Low walk
+    would meet the failure in Nano and refuse the fitted start (review K14REV1, Astra 1)."""
     from ouroboros import artifacts
 
     core = _core(tmp_path / "input", connections=240_000)
@@ -439,20 +438,31 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
                 failed.append(target)
                 raise OSError(errno.EAGAIN, "synthetic transient publication failure")
             return write(target, data, **kw)
+
+        def publish(part, **kw):
+            receipt = retain(part, root=str(store), task_id=kw['task_id'])
+            if part.section_id == 'runtime':
+                assert artifacts.read_actor_source_bytes(store, kw['task_id'], receipt['source_ref'],
+                                                         retained=False) == part.full_text.encode('utf-8')
+            return receipt
+
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(mf, "retain_section", lambda part, **kw: retain(part, root=str(store), task_id=kw["task_id"]))
+            patch.setattr(mf, "retain_section", publish)
             patch.setattr(artifacts, "write_bytes_atomic", failing)
             result = fit()
         assert len(failed) == 1
         return result
 
-    for window in (82_752, 120_000):  # the first window this start fits at (82,260 before the resident Body Map: this
-        # fixture's stand-in for the books was one file whose shortest list was a few tokens; the Map's parts name every chapter)
+    for window in (82_757, 82_758, 120_000):
         fit = fit_on(_env(core), core, window=window, mode="low")
         now = faulted(lambda: outcome(fit))
         with cold():
             then = faulted(lambda: outcome(fit))
-        assert now == then and now[0] == "plan" and now[1].initial_mode == "nano", window
+        assert now == then, window
+        if window == 82_757:
+            assert now[0] == 'refused' and now[4] == 1, window
+            continue
+        assert now[0] == "plan" and now[1].initial_mode == "nano", window
         receipts = now[1].projection("nano").memory_facts.get("host_sections_addressed", ())
         assert "runtime" in {row["section_id"] for row in receipts}, window
 
@@ -747,38 +757,39 @@ def _room_digests(snap, level):
 # tree's ``render_room`` and ``model_room`` in a scratch process (the export and render scripts are named in the call-fit
 # K14 step-two report, FIX 1). An intentional change of the room's format re-derives them the same way, from the tree
 # before the change, and says so in its commit.
+# UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together.
 PINNED_ROOMS = {
     'room-0': [
-        ["83cdb2f6d3a3e5ad", "51f6bf9a99012b51", "a8962d74f576d549", "ea8acf6b187e5a5d"],
-        ["34702b993f895cc9", "2a4d8604918f1778", "4d476a7cfdd8f3d9", "71d8254423561b52"],
-        ["54793f001afebc78", "d441448fd454396f", "0951b0c98756b99f", "cf5f441da0d0e699"],
-        ["847ce3c231ee5504", "7cc2704cafa6b5b0", "41c99f5d1c67b856", "52f5bc5e25ee9a2d"],
-        ["dd663ece13ba8e19", "89e39c89bb934ca5", "cd13c1a1b0ef0141", "faeebec4dccc40c7"],
-        ["8496a3b27b209135", "0882a7b587546625", "ee10ec2e50bd31f8", "296a4901ea822d0d"],
+        ["b2f24b9cb8ecd1b4", "3563b592737111f2", "a8962d74f576d549", "11b53028cbe0f00b"],
+        ["cef0318b8e434835", "aafb84621a1bba7d", "4d476a7cfdd8f3d9", "3c0473f905665724"],
+        ["bd05a5f4a994ab8e", "9e76667fcb28a46b", "0951b0c98756b99f", "373aa52986a0ba18"],
+        ["1332901b921b4986", "a3c0efa4bb60d5e1", "41c99f5d1c67b856", "b78cad1bc18ea5a9"],
+        ["98223a1145cc7b4e", "727c64b09e2b63e1", "cd13c1a1b0ef0141", "638b6063b14a136c"],
+        ["4a16ce66711381af", "cbefd7340ae47213", "ee10ec2e50bd31f8", "0d554c0685866fc4"],
     ],
     'room-1': [
-        ["ebdf9c6e00d1a5bb", "66c3cbf0721a5927", "a8962d74f576d549", "dab182e0a93ae5b1"],
-        ["7c662155e1685f8e", "6c499223cd827205", "1188db0b0bf900c6", "73722660c4a1feb6"],
-        ["7881f7044a5e332c", "d298319cf6d47321", "d2e973ea64b7010d", "8096bf61155c0b57"],
-        ["d9d7d9cb13761ce6", "676fceddc7efe0e6", "1c18ed9329800745", "71f9ff8578e9ce35"],
-        ["67d8277af03eb2b9", "2934fe43133e99f5", "498d7d94589f6d0c", "69cb039f9d2ac477"],
-        ["01f8121ca5df32e5", "adfe710609e632f9", "ca5ca8509152151c", "6db1cdd9efd8a6da"],
+        ["192d9db288a776bc", "c83da0b878bebc35", "a8962d74f576d549", "c8a12b3cb1605a92"],
+        ["136fa1b3821d84e3", "44d32badc71aa4bc", "1188db0b0bf900c6", "383b14fe13654987"],
+        ["0e79c456768966f4", "028b1afbce10f75e", "d2e973ea64b7010d", "c83b0e719db0b87f"],
+        ["3cdbbc753ac377fb", "4ac17c0eb7d68de7", "1c18ed9329800745", "d04dc74469b5db33"],
+        ["e673adac4acce4bd", "808b068b399295ff", "498d7d94589f6d0c", "3c2026e28edf766b"],
+        ["233e45d54b95490e", "d4e129892264d4b9", "ca5ca8509152151c", "fb6adf1a91dea916"],
     ],
     'room-3': [
-        ["faaee8f70939d169", "053425768f6af4ed", "a8962d74f576d549", "553f001e1bda83a6"],
-        ["1f8ff50b96afd92d", "4efcff4aca654216", "eee0b93057125ed4", "a759c48c3536990e"],
-        ["2a85b0fc15373dcd", "00e6b5b23955e51d", "e1eb16c37a20e79b", "271985509b8d5526"],
-        ["90235b886471335d", "d94c3d8b55c61033", "1b93c06f619f1bc3", "48ca31aff8abc3c9"],
-        ["88c2b575bacf61c6", "d5aa9ce2c250c3bd", "111b11ffe9611d64", "ee4cff45ceb393e9"],
-        ["0e9fbe28eceb1652", "af798ef810291413", "f595be5017e5f83c", "120cf80440ee9d44"],
+        ["248fee2d45f8d67e", "81a8290b6b7c868a", "a8962d74f576d549", "0e2d025081bd4491"],
+        ["48bd48c6796cb04e", "05876397991d2200", "eee0b93057125ed4", "87af7a8288f6e4a1"],
+        ["759277c97af099a4", "b94c99f0e8d5c7a0", "e1eb16c37a20e79b", "3eff529e30db4b56"],
+        ["c18433f123a8f737", "7ed91bcc1cdf5076", "1b93c06f619f1bc3", "46b4abe7a12a5d78"],
+        ["8496eb84c3eff749", "dff290115684fbc0", "111b11ffe9611d64", "557bd9dbe9edfc1f"],
+        ["908e2eef24e05587", "d931cf34490f8d71", "f595be5017e5f83c", "4b9ab10636052f70"],
     ],
     'colliding-works': [
-        ["3abba7f0cc978467", "8a0397bb70210444", "a8962d74f576d549", "f2ec029436850e0a"],
-        ["e9a801bcb760bcd1", "36e2b75709994c02", "45d422a513dde13c", "f3f07a01a38eabc5"],
-        ["8574219388dc3121", "ebbd875205f51268", "fb53a5c73952079e", "c7a0d5801996a359"],
-        ["74c44f47fa3531f6", "7888d72ce8972c00", "9bec456aff9b4c26", "cd3fe07edc03fac4"],
-        ["8574219388dc3121", "ebbd875205f51268", "fb53a5c73952079e", "c7a0d5801996a359"],
-        ["8574219388dc3121", "ebbd875205f51268", "fb53a5c73952079e", "c7a0d5801996a359"],
+        ["70f98227f8564423", "3985d5e925caa67a", "a8962d74f576d549", "f2ec029436850e0a"],
+        ["19a1c27953c486f0", "9c6bbebadee3f9de", "45d422a513dde13c", "f3f07a01a38eabc5"],
+        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "31d645573a059d97"],
+        ["5b32bb53254406d8", "6efc298c4196042b", "9bec456aff9b4c26", "7415233473e4d305"],
+        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "31d645573a059d97"],
+        ["407db18d3a21eebb", "b957d351527621b2", "fb53a5c73952079e", "31d645573a059d97"],
     ],
     'empty': [
         ["fe02d11742d31e88", "a75b29cd313c0fce", "a8962d74f576d549", "9b5256476fc0ddb0"],

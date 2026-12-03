@@ -829,6 +829,7 @@ def prospective_wrapup_attempt_request(
     from ouroboros.send_clock import stamp_clock_note
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
+    from ouroboros.tools.tool_discovery import schema_reader_for
 
     processing_preference = resolve_processing_preference(model_role, override=processing_preference)
     if use_local:
@@ -868,7 +869,7 @@ def prospective_wrapup_attempt_request(
             "prospective": True}))
         return _merge_scope(replace(_attempt_request(target, candidate),
             force_unknown_reservation=True, max_completion_tokens=MAIN_LOOP_MAX_TOKENS))[0]
-    with request_wire_call_scope():
+    with request_wire_call_scope(schema_reader_for(tools)):
         # The send's own options, from their one owner: a key the send carries and
         # this copy does not is a different payload, and the admitted answer is refused.
         wire_options = main_loop_wire_options(model, allow_server_web_search=allow_server_web_search)

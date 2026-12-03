@@ -50,7 +50,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 from ouroboros.context_fit import DENSITY_VIEW_KINDS, MinimumViewUnfit, RouteQuestion, _frame_choices, route_window
-from ouroboros.context_measurement import tool_schema_tokens
+from ouroboros.context_measurement import resolved_api_surface, tool_schema_tokens
 from ouroboros.context_view_facts import _largest_first, refusal_route
 from ouroboros.contracts.task_contract import task_input_sources
 from ouroboros.memory_view import json_chars
@@ -130,11 +130,17 @@ def _route_frame(answer: Any, task: Mapping[str, Any], *, tool_schemas, nano_bas
                                        window_tokens=record.total_equivalent, admitted=False, preferred=preferred,
                                        output_reserve=output_reserve, working_reserve_tokens=working_reserve)
     _target, reserve, window, nano_record = limits("nano")  # the record of the mode that binds: Nano's reserve
+    from ouroboros.provider_models import tool_schema_limit
+
+    selected = list(tools_for("nano").schemas)
+    limit = tool_schema_limit(route["model"], use_local=bool(route.get("use_local") or route.get("provider") == "local"))
+    if limit is not None and len(selected) > limit:
+        return None  # the full fit selects the actual list and notice; the uncapped count is not a lower bound
     ratio = 1.0 if basis == "estimator" else _lowest_density(task, route, evidence)
     if ratio is None:
         return None
-    schemas = tool_schema_tokens(list(tools_for("nano").schemas), provider=str(route.get("provider") or ""),
-                                 reasoning_effort=effort)
+    schemas = tool_schema_tokens(selected, provider=str(route.get("provider") or ""),
+                                 reasoning_effort=effort, api_surface=resolved_api_surface(route))
     return reserve, window, ratio, schemas, nano_record
 
 

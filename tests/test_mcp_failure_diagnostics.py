@@ -11,10 +11,15 @@ from __future__ import annotations
 
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import mcp_client
+from ouroboros.mcp_catalog import (_HTTP_REJECTION, _POST_EXCHANGE, _note_rejected_notification,
+                                   carrying_http_rejection)
+from ouroboros.mcp_client import _list_tools_async, _run_async, normalize_server_config
+from ouroboros.mcp_schema import _exception_text
 from tests.test_mcp_client import _FakeTransport, _good_server, _settings, _wire_manager
 
 try:
@@ -315,3 +320,252 @@ def test_a_long_running_servers_stderr_is_logged_as_a_bounded_tail_with_every_se
         asyncio.run(chatty_child())
     [record] = [row.getMessage() for row in caplog.records if "MCP stdio stderr (fx)" in row.getMessage()]
     assert record.endswith("[5006 bytes of stderr; only its last whole lines, within 1000 bytes, follow]\nLAST\n")
+
+# ---------------------------------------------------------------------------
+# A connection the server refuses: the stage it refused, the status it answered,
+# and the failures that must not borrow that answer
+# ---------------------------------------------------------------------------
+
+_MCP_TOOL = {
+    "name": "synthetic_select",
+    "description": "bounded synthetic read",
+    "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+}
+_MCP_INITIALIZE = {
+    "protocolVersion": "2025-06-18",
+    "capabilities": {"tools": {"listChanged": False}},
+    "serverInfo": {"name": "fictional-2528", "version": "1.0"},
+    "instructions": "fictional endpoint for the refused-connection cases",
+}
+_MCP_TOOLS = {"tools": [_MCP_TOOL]}
+
+
+def _rpc_result(request_id, result):
+    return json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}).encode()
+
+
+class _Refused:
+    """One synthetic MCP endpoint for the pinned SDK.
+
+    Every POST is answered from the script, so the SDK's own transports and the
+    production transport hooks see the same statuses a server sends — with no
+    second server in the test tree.
+    """
+
+    def __init__(self, *, notification=202, request=200, redirect=None):
+        self.notification, self.request, self.redirect = notification, request, redirect
+        self.log = []
+
+    def transport(self):
+        import httpx
+
+        return httpx.MockTransport(self._answer)
+
+    def _answer(self, request):
+        import httpx
+
+        try:
+            message = json.loads(request.content or b"{}")
+        except ValueError:
+            message = {}
+        method, notification = message.get("method", ""), "id" not in message
+        if request.method == "GET":
+            return httpx.Response(405, headers={"Content-Type": "text/plain"})
+        if request.method == "DELETE":
+            return httpx.Response(200, headers={"Content-Type": "text/plain"})
+        if method == "initialize":
+            status, body = 200, _rpc_result(message.get("id"), _MCP_INITIALIZE)
+        elif notification:
+            if self.redirect and request.url.path != self.redirect:
+                status, body = 307, b""
+            else:
+                status, body = self.notification, b""
+        else:
+            status = self.request
+            body = _rpc_result(message.get("id"), _MCP_TOOLS) if status == 200 else b""
+        self.log.append({"method": method, "notification": notification, "status": status})
+        headers = {"Content-Type": "application/json" if body else "text/plain"}
+        if status == 307:
+            headers["Location"] = str(request.url.join(self.redirect))
+        return httpx.Response(status, headers=headers, content=body)
+
+
+@pytest.fixture
+def refused_endpoint(monkeypatch):
+    """A scripted MCP endpoint in the SDK's own HTTP client."""
+    pytest.importorskip("mcp")
+
+    def start(**script):
+        endpoint = _Refused(**script)
+        transport = endpoint.transport()
+
+        def client(_guard, **options):
+            import httpx
+
+            options.pop("transport", None)
+            options["follow_redirects"] = True
+            options["transport"] = transport
+            return httpx.AsyncClient(**options)
+
+        monkeypatch.setattr(mcp_client._CredentialOriginGuard, "client", client)
+        return endpoint
+
+    return start
+
+
+def _http_config(url):
+    errors: list = []
+    cfg = normalize_server_config({"id": "stand", "name": "Stand", "enabled": True,
+                                   "transport": "streamable_http", "url": url}, errors=errors)
+    assert cfg is not None and not errors
+    return cfg
+
+
+def _listing(url):
+    """The production listing against the scripted endpoint; returns (tool names, error text)."""
+    cfg = _http_config(url)
+    try:
+        tools = _run_async(lambda: _list_tools_async(cfg, timeout_sec=20))
+    except BaseException as exc:  # noqa: BLE001 - the failure is the subject of the test
+        return None, _exception_text(exc, cfg)
+    return [tool["name"] for tool in tools if "name" in tool], ""
+
+
+def test_conforming_202_server_still_lists(refused_endpoint):
+    refused_endpoint()
+    tools, error = _listing("http://127.0.0.1/mcp")
+    assert tools == ["synthetic_select"] and error == ""
+
+
+def test_rejected_notification_names_stage_and_status_in_settings_text(refused_endpoint):
+    refused_endpoint(notification=400)
+    _, text = _listing("http://127.0.0.1/mcp")
+    assert "MCP note: MCP server answered HTTP 400 to notifications/initialized" in text
+    assert "ClosedResourceError" in text or "BrokenResourceError" in text  # the SDK's own failure stays unmasked beside the note (anyio surfaces either sibling)
+    assert "127.0.0.1" not in text  # no URL, header, body or method text beyond the stage name
+
+
+def test_settings_test_button_shows_the_note(refused_endpoint):
+    refused_endpoint(notification=400)
+    mcp_client.reset_manager_for_tests()
+    try:
+        result = mcp_client.get_manager().test_server(
+            {"id": "stand", "name": "Stand", "enabled": True,
+             "transport": "streamable_http", "url": "http://127.0.0.1/mcp"})
+        assert result["ok"] is False
+        assert "HTTP 400" in result["error"] and "notifications/initialized" in result["error"]
+    finally:
+        mcp_client.reset_manager_for_tests()
+
+
+def test_request_rejection_keeps_the_sdk_status_error_only(refused_endpoint):
+    refused_endpoint(request=400)
+    _, text = _listing("http://127.0.0.1/mcp")
+    assert "400 Bad Request" in text  # the SDK's own surfaced HTTP error
+    assert "MCP note:" not in text
+
+
+def test_notification_404_is_tolerated_and_listing_succeeds(refused_endpoint):
+    refused_endpoint(notification=404)
+    tools, error = _listing("http://127.0.0.1/mcp")
+    assert tools == ["synthetic_select"] and error == ""
+
+
+def test_redirect_hop_is_not_a_rejection(refused_endpoint):
+    endpoint = refused_endpoint(redirect="/mcp-redirected")
+    tools, error = _listing("http://127.0.0.1/mcp")
+    assert tools == ["synthetic_select"] and error == ""
+    # The SDK followed the same-origin 307 hop; the interim redirect is not a recorded rejection.
+    assert [row["status"] for row in endpoint.log if row["notification"]] == [307, 202]
+
+
+def test_note_joins_only_the_closed_stream_family():
+    import anyio
+
+    def attempt(family):
+        try:
+            with carrying_http_rejection():
+                _HTTP_REJECTION.get().update(
+                    {"method": "notifications/initialized", "status": 400})
+                raise (anyio.ClosedResourceError("") if family else RuntimeError("unrelated"))
+        except BaseException as exc:  # noqa: BLE001
+            return exc
+
+    closed = attempt(family=True)
+    assert getattr(closed, "mcp_http_rejection", "") == \
+        "MCP server answered HTTP 400 to notifications/initialized"
+    unrelated = attempt(family=False)
+    assert not getattr(unrelated, "mcp_http_rejection", "")
+
+
+def test_hook_records_only_a_standard_stage_name():
+    class Response:
+        status_code = 500
+        request = SimpleNamespace(extensions={_POST_EXCHANGE: object()})
+
+    slot = {}
+    token = _HTTP_REJECTION.set(slot)
+    try:
+        _note_rejected_notification(Response(), {"method": "notifications/Custom-Stage"})
+        _note_rejected_notification(Response(), {"method": "tools/call"})
+        assert slot == {}
+        _note_rejected_notification(Response(), {"method": "notifications/initialized"})
+        assert slot == {"method": "notifications/initialized", "status": 500,
+                        "exchange": Response.request.extensions[_POST_EXCHANGE]}
+    finally:
+        _HTTP_REJECTION.reset(token)
+
+
+def test_recovered_notification_401_does_not_label_a_later_stream_close(tmp_path, monkeypatch):
+    import asyncio
+
+    import anyio
+    import httpx
+
+    from ouroboros import config, mcp_oauth
+
+    pytest.importorskip("mcp")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    cfg = _http_config("http://127.0.0.1/mcp")
+    mcp_oauth._save(cfg, {"tokens": {"access_token": "synthetic-old"}})
+    statuses, refreshes = [], []
+    accepted = asyncio.Event()
+
+    async def fresh(_cfg, rejected=None):
+        refreshes.append(rejected)
+        return "synthetic-new"
+
+    async def reply(request):
+        assert request.method == "POST"
+        body = json.loads(request.content)
+        if body["method"] == "notifications/initialized":
+            status = {"Bearer synthetic-old": 401, "Bearer synthetic-new": 202}[request.headers["Authorization"]]
+            statuses.append(status)
+            if status == 202:
+                accepted.set()
+            return httpx.Response(status, headers={"WWW-Authenticate": "Bearer"} if status == 401 else {})
+        if body["method"] == "tools/list":
+            await asyncio.wait_for(accepted.wait(), 5)
+            result = _MCP_TOOLS
+        else:
+            assert body["method"] == "initialize"
+            result = _MCP_INITIALIZE
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    def client(_guard, **options):
+        return httpx.AsyncClient(**options, transport=httpx.MockTransport(reply))
+
+    original_list = mcp_client.ClientSession.list_tools
+
+    async def list_then_close(session, *args, **kwargs):
+        listing = await original_list(session, *args, **kwargs)
+        assert [tool.name for tool in listing.tools] == ["synthetic_select"]
+        raise anyio.ClosedResourceError("later independent close")
+
+    monkeypatch.setattr(mcp_oauth, "current_token", fresh)
+    monkeypatch.setattr(mcp_client._CredentialOriginGuard, "client", client)
+    monkeypatch.setattr(mcp_client.ClientSession, "list_tools", list_then_close)
+    tools, text = _listing("http://127.0.0.1/mcp")
+    assert statuses == [401, 202] and refreshes == ["synthetic-old"]
+    assert tools is None and "later independent close" in text
+    assert "MCP note:" not in text

@@ -400,7 +400,7 @@ def test_lane_one_is_people_and_my_words_verbatim_and_nothing_else_is_signed_our
     assert ChronicleStore(tmp_path).activation()["metadata"]["lineage_epoch"]["pos"] == 4
     snapshot, text = _view(tmp_path, MAIN_TASK)
     lane1 = _section(text, "### Open conversation since")
-    assert lane1.startswith("### Open conversation since 2026-09-05 10:02 (verbatim: people and my replies)")
+    assert lane1.startswith("### Open conversation since 2026-09-05 10:02Z (verbatim: people and my replies)")
     mine = {_addr(rows[i]) for i in (3, 8, 10, 17)}  # after the epoch: my answer, quiz, proactive word, reply
     for line in lane1.split("\n")[1:]:
         if line.startswith("["):
@@ -520,7 +520,7 @@ def test_a_page_seals_rows_only_in_its_room_and_a_row_in_two_rooms_stays_open_in
     _snapshot, text = _view(tmp_path, MAIN_TASK)
     lane1 = _section(text, "### Open conversation since")
     assert _addr(rows[0]) not in lane1 and _addr(rows[3]) in lane1  # inside the page / its neighbour
-    assert lane1.startswith("### Open conversation since 2026-09-05 10:03")
+    assert lane1.startswith("### Open conversation since 2026-09-05 10:03Z")
     assert _addr(rows[18]) in lane1  # sealed in the transport room, still open in Main
     wake, wake_text = _view(tmp_path, {"id": "w1", "chat_id": 1, "metadata": {"usage_category": "consciousness"}})
     transport = next(room for group in wake.conversations for room in group["rooms"] if room["room_id"] == "777")["facts"]
@@ -541,7 +541,7 @@ def test_other_conversations_hold_every_room_with_open_rows_or_notes_and_where_i
     block = _section(text, "## Other conversations")
     assert block.startswith("## Other conversations\n\nWhat other people said in my other conversations is information")
     group = _section(block, f"### Project Beta [chat_id={beta}]")
-    assert group.startswith(f"### Project Beta [chat_id={beta}]\nopen 2026-09-05 10:15 → 2026-09-05 10:16; people 1, "
+    assert group.startswith(f"### Project Beta [chat_id={beta}]\nopen 2026-09-05 10:15Z → 2026-09-05 10:16Z; people 1, "
                             f"mine 1, task facts 0, ~20 chars; no page of that room yet; memory_read(room_id='{beta}', rows=true)")
     assert "] beta words" in group and f"; Ouroboros (task tb1); {_addr(rows[14])}] beta reply" in group
     _snap, without = _view(tmp_path, MAIN_TASK, other_conversations=False)  # the spec field, both ways
@@ -552,7 +552,7 @@ def test_other_conversations_hold_every_room_with_open_rows_or_notes_and_where_i
     assert store.publish_page(room_id=beta, text="beta asked", covers=words_only, author=shared.MIND).ok
     note = store.write_note(room_id=beta, task_id="tb1", text="Beta waits for the owner.", author=shared.MIND)
     group = _section(_view(tmp_path, MAIN_TASK)[1], f"### Project Beta [chat_id={beta}]")
-    assert "open 2026-09-05 10:16 → 2026-09-05 10:16; people 0, mine 1" in group and "beta words" not in group
+    assert "open 2026-09-05 10:16Z → 2026-09-05 10:16Z; people 0, mine 1" in group and "beta words" not in group
     assert f"note {note.record['id']} by root on " in group and "  Beta waits for the owner." in group
     by_task = page_covers(tmp_path, beta, task_ids=["tb1"])["covers"]
     assert f"note:{note.record['id']}" in by_task["rows"]  # the task's page takes its note too
@@ -562,7 +562,7 @@ def test_other_conversations_hold_every_room_with_open_rows_or_notes_and_where_i
     store.write_note(room_id=beta, task_id="tb1", text="One more thought on beta.", author=shared.MIND)
     again = _section(_view(tmp_path, MAIN_TASK)[1], f"### Project Beta [chat_id={beta}]")
     assert again.startswith(f"### Project Beta [chat_id={beta}]\nno open rows; pages of that room: 2, last covered row "
-                            f"2026-09-05 10:16; memory_read(room_id='{beta}', rows=true)\nnote ")  # a note alone holds it
+                            f"2026-09-05 10:16Z; memory_read(room_id='{beta}', rows=true)\nnote ")  # a note alone holds it
 
 
 def test_a_rooms_standing_facts_are_the_inventorys_in_its_header_its_live_line_and_the_floors_summed_line(tmp_path):
@@ -584,15 +584,15 @@ def test_a_rooms_standing_facts_are_the_inventorys_in_its_header_its_live_line_a
     assert facts == {"rows": 21, "people": 4, "mine": 4, "task_facts": 13, "chars": chars, "earliest": _ts(2),
                      "latest": _ts(27), "notes": 0, "pages": 0, "last_covered": ""}
     assert f"## This room (Main [chat_id=1]) — head {store.room_head('1')}\n" in text  # the header keeps what changes slowly
-    head = "### This room now\nopen 2026-09-05 10:02 → 2026-09-05 10:27; people 4, mine 4, "
+    head = "### This room now\nopen 2026-09-05 10:02Z → 2026-09-05 10:27Z; people 4, mine 4, "
     assert f"{head}task facts 13, ~{chars} chars; my notes not yet sealed: 0; no page of this room yet" in text
     block = _section(text, "## Other conversations")
-    assert (f"### Project Beta [chat_id={beta}]\nopen 2026-09-05 10:15 → 2026-09-05 10:16; people 1, mine 1, task facts 0, "
+    assert (f"### Project Beta [chat_id={beta}]\nopen 2026-09-05 10:15Z → 2026-09-05 10:16Z; people 1, mine 1, task facts 0, "
             f"~20 chars; no page of that room yet; memory_read(room_id='{beta}', rows=true)") in block
     quiet = [room for group in snapshot.conversations for room in group["rooms"]]  # what the last rung counts
     assert sorted(room["room_id"] for room in quiet) == sorted([str(rooms["alpha"]), beta, "777"])
     assert mv._rooms_line(quiet) == (
-        "3 open rooms; open 2026-09-05 10:13 → 2026-09-05 10:20; people 3, mine 2, task facts 1, "
+        "3 open rooms; open 2026-09-05 10:13Z → 2026-09-05 10:20Z; people 3, mine 2, task facts 1, "
         f"~{sum(room['facts']['chars'] for room in quiet)} chars; no page of these rooms yet; "
         "memory_read(room_id='*', start=0)")
     # A page over rows 10:05-10:10 of Main; a note in Main; the transport's one spoken row sealed.
@@ -607,14 +607,14 @@ def test_a_rooms_standing_facts_are_the_inventorys_in_its_header_its_live_line_a
     sealed = sum(len(rows[i]["text"]) for i in range(3, 9))
     assert facts == {"rows": 15, "people": 4, "mine": 2, "task_facts": 9, "chars": chars - sealed, "earliest": _ts(2),
                      "latest": _ts(27), "notes": 1, "pages": 1, "last_covered": _ts(10)}
-    head = "### This room now\nopen 2026-09-05 10:02 → 2026-09-05 10:27; people 4, mine 2, "
+    head = "### This room now\nopen 2026-09-05 10:02Z → 2026-09-05 10:27Z; people 4, mine 2, "
     assert (f"{head}task facts 9, ~{chars - sealed} chars; my notes not yet sealed: 1; pages of this room: 1, "
-            "last covered row 2026-09-05 10:10") in text
+            "last covered row 2026-09-05 10:10Z") in text
     assert "sealed up to" not in text and "sealed through" not in text and "frontier" not in text
     quiet = [room for group in snapshot.conversations for room in group["rooms"]]
     assert mv._rooms_line(quiet).startswith(
-        "3 open rooms; open 2026-09-05 10:13 → 2026-09-05 10:17; people 2, mine 2, task facts 1, ")
-    assert "; pages of these rooms: 1, last covered row 2026-09-05 10:20; memory_read(" in mv._rooms_line(quiet)
+        "3 open rooms; open 2026-09-05 10:13Z → 2026-09-05 10:17Z; people 2, mine 2, task facts 1, ")
+    assert "; pages of these rooms: 1, last covered row 2026-09-05 10:20Z; memory_read(" in mv._rooms_line(quiet)
     # A child of a Main task counts the same room the same way, whatever its view prints of the rows.
     child, _text = _view(tmp_path, {"id": "kid", "chat_id": 1, "delegation_role": "subagent", "parent_task_id": "root2",
                                     "root_task_id": "root2"})
@@ -636,7 +636,7 @@ def test_this_room_has_its_head_retold_records_origin_words_and_notes(tmp_path):
     _snap, again = _view(tmp_path, {"id": "ra1", "chat_id": rooms["alpha"]})
     assert "### Words that started this work" not in again and shared.ORIGIN in _section(again, "### Open conversation")
     main_snapshot, main_text = _view(tmp_path, MAIN_TASK)
-    whole = "#### legacy-b00-r1 — 2026-09-05 10:00 → 2026-09-05 10:01"
+    whole = "#### legacy-b00-r1 — 2026-09-05 10:00Z → 2026-09-05 10:01Z"
     # Main's integrator reads its first-block retelling whole in the story, so the room page does not repeat it;
     # a view without the story reads it on the room page.
     assert whole + " — Main — 2 rows retold in 14 chars\n  Old Main talk." in mv.render_story(main_snapshot)
@@ -738,11 +738,11 @@ def test_main_room_page_shows_the_room_less_retellings_whole_to_a_nanny_and_the_
     assert mv.render_story(nanny) == "" and nanny.spec.room_id == "1"
     retold = _section(mv.render_room(nanny), "### Retold before the update (helper retelling, not lived)")
     assert "A room-less era." not in retold and "The retired flat summary" not in retold and "legacy-b02-rlegacy" not in retold
-    assert "#### legacy-b00-r1 — 2026-09-01 00:00 → 2026-09-01 00:05\n  Main talk." in retold
-    assert "#### legacy-b01-r1 — 2026-09-02 00:00 → 2026-09-02 00:03 (block period)\n  Main was quiet." in retold  # Main's own: no label
+    assert "#### legacy-b00-r1 — 2026-09-01 00:00Z → 2026-09-01 00:05Z\n  Main talk." in retold
+    assert "#### legacy-b01-r1 — 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period)\n  Main was quiet." in retold  # Main's own: no label
     # By address (F4) the line says what it holds.
     short = mv.render_room(nanny, mv.FloorLevel(addressed=(("F4", ("legacy-b01-r1",)),)))
-    assert ("#### legacy-b01-r1 — 2026-09-02 00:00 → 2026-09-02 00:03 (block period) — 15 chars — "
+    assert ("#### legacy-b01-r1 — 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period) — 15 chars — "
             "memory_read(node_id='legacy-b01-r1')") in short and "  Main was quiet." not in short
     bound_task = {"id": "bound", "chat_id": 1}  # bound to alpha
     bound = mv.capture_memory_view(tmp_path, bound_task, mv.view_spec_for_task(bound_task, tmp_path))
