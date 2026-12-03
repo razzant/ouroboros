@@ -87,22 +87,11 @@ def _joined(*parts: str) -> str:
     return "\n\n".join(part.strip() for part in parts if part.strip())
 
 
-def _skip_tail(text: str, start: int, end: int) -> int:
-    """``end`` before the whitespace and the empty channels Gemma 4 may write after its calls: an empty thought, a
-    bare opener, a lone closer (llama.cpp test-chat.cpp's edge cases)."""
-    while end > start:
-        if text[end - 1].isspace():
-            end -= 1
-        elif text.endswith(GEMMA4_CLOSE, start, end):
-            inner = end - len(GEMMA4_CLOSE)
-            while inner > start and text[inner - 1].isspace():
-                inner -= 1
-            end = inner - len(_LABEL) if text.endswith(_LABEL, start, inner) else end - len(GEMMA4_CLOSE)
-        elif text.endswith(GEMMA4_OPEN, start, end):
-            end -= len(GEMMA4_OPEN)
-        else:
-            return end
-    return end
+def _code_line(text: str, at: int, start: int) -> bool:
+    """Whether the marker at ``at`` stands as a Markdown code line: four columns of spaces or a tab between it and the
+    start of its line, or of the visible text where that starts later (``start``, after a thought)."""
+    lead = text[max(text.rfind("\n", start, at) + 1, start):at]
+    return "\t" in lead or lead.count(" ") >= 4
 
 
 def _bare(key: str) -> bool:
@@ -194,11 +183,10 @@ def _gemma4_call_at(text: str, i: int) -> Tuple[str, Dict[str, Any], int]:
     return name.group(0), arguments, i + len(GEMMA4_CALL_END)
 
 
-def _whole_calls(text: str, declared: Set[str]) -> List[Tuple[str, Dict[str, Any]]]:
-    """The calls ``text`` is made of: whole, declared, with only whitespace between them and the empty channels the
-    runtime may leave after the last (``_skip_tail``); raises on anything else."""
+def _whole_calls(text: str, i: int, end: int, declared: Set[str]) -> List[Tuple[str, Dict[str, Any]]]:
+    """The calls ``text[i:end]`` is made of: whole, declared, with only whitespace between them; raises on anything
+    else. llama.cpp's Gemma 4 vectors end a batch with its last ``<tool_call|>`` (test-chat.cpp 3156-3353)."""
     calls: List[Tuple[str, Dict[str, Any]]] = []
-    i, end = 0, _skip_tail(text, 0, len(text))
     while i < end:
         name, arguments, i = _gemma4_call_at(text, i)
         if name not in declared:
@@ -217,28 +205,31 @@ def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, opened: str = "",
     if msg.get("tool_calls") or not isinstance(content, str):
         return None
     reply = opened + content
-    pos = len(reply) - len(reply.lstrip())
-    if not reply.startswith((GEMMA4_OPEN, GEMMA4_CALL), pos):
+    pos = _SPACE.match(reply).end()
+    if not reply.startswith((GEMMA4_OPEN, GEMMA4_CALL), pos) or _code_line(reply, pos, 0):
         return None
     thoughts: List[str] = []
+    start = 0  # where the visible text starts: after the last leading thought
     while reply.startswith(_LABEL, pos):
         close = reply.find(GEMMA4_CLOSE, pos)
         thoughts.append(reply[pos + len(_LABEL):close if close >= 0 else len(reply)])
         if close < 0:  # the reply ended inside its thought: all of it is reasoning
             reasoning = _joined(*thoughts)
             return {**msg, "content": "", **({"reasoning_content": reasoning} if reasoning else {})}
-        pos = _SPACE.match(reply, close + len(GEMMA4_CLOSE)).end()
-    reasoning, rest = _joined(*thoughts), reply[pos:].strip()
+        start = close + len(GEMMA4_CLOSE)
+        pos = _SPACE.match(reply, start).end()
+    reasoning, end = _joined(*thoughts), len(reply.rstrip(" \t\r\n"))
     calls: List[Tuple[str, Dict[str, Any]]] = []
-    if rest.startswith(GEMMA4_CALL) and tool_choice != "none":
+    if reply.startswith(GEMMA4_CALL, pos) and tool_choice != "none" and not _code_line(reply, pos, start):
         functions = [tool.get("function") for tool in tools or () if isinstance(tool, dict)]
         declared = {str(function.get("name") or "").strip() for function in functions if isinstance(function, dict)}
         try:
-            calls = _whole_calls(rest, declared - {""})
+            calls = _whole_calls(reply, pos, end, declared - {""})
         except (ValueError, RecursionError) as exc:
-            log.warning("A local Gemma 4 reply stays text: %s (%s)", rest[:200], exc)
-    if not calls:
-        return {**msg, "content": rest, **({"reasoning_content": reasoning} if reasoning else {})}
+            log.warning("A local Gemma 4 reply stays text: %s (%s)", reply[pos:pos + 200], exc)
+    if not calls:  # the reply's own text after its thought, as written (``start`` is past ``opened``)
+        visible = reply[start:] if reply[start:].strip() else ""
+        return {**msg, "content": visible, **({"reasoning_content": reasoning} if reasoning else {})}
     log.info("Parsed %d local Gemma 4 tool call(s) from text output", len(calls))
     # The calls are the reply; its thought is the model's, kept for progress in the portable ``reasoning`` that the
     # outbound scrubber drops (as a Qwen call's).

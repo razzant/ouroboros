@@ -1073,8 +1073,8 @@ def test_a_gemma4_reply_is_read_strictly_in_its_templates_order():
     assert _read("<|channel>thought\nStill planning") == ("", "Still planning", [])
     assert _read("Let me check." + GCALL) is None and _read("  \n" + GCALL) == ("", "", [("get_time", {})])
     assert _read(thought + GCALL, declared=()) == (GCALL, "I need the time.", [])
-    assert _read(GCALL + "<channel|>") == ("", "", [("get_time", {})])  # the runtime's trailing empty channels
-    assert _read(GCALL + "<|channel>thought\n<channel|>") == ("", "", [("get_time", {})])
+    assert _read(GCALL + "<channel|>") == (GCALL + "<channel|>", "", [])  # nothing but whitespace after the calls
+    assert _read(GCALL + "<|channel>thought\n<channel|>") == (GCALL + "<|channel>thought\n<channel|>", "", [])
     assert _read(GCALL, tool_choice="none") == (GCALL, "", [])
     assert _read("<channel|>" + GCALL) is None  # a closer opens nothing: not this grammar's first marker
 
@@ -1322,7 +1322,7 @@ def test_a_qwen_reply_is_read_and_goes_back_exactly_as_the_target_reads_and_rend
      ("", "is how Gemma opens; I am Qwen.\n</think>\n\nAnswer: no.", []),
      ("Answer: no.", "<|channel>thought is how Gemma opens; I am Qwen.", [])),
     ("<|channel>thought opens, <channel|> closes.\n</think>\n\nAnswer: both.",
-     ("closes.\n</think>\n\nAnswer: both.", "opens,", []),
+     (" closes.\n</think>\n\nAnswer: both.", "opens,", []),
      ("Answer: both.", "<|channel>thought opens, <channel|> closes.", [])),
 ], ids=["thought-never-closed", "thought-closed"])
 def test_the_prompts_own_start_of_the_reply_decides_which_reader_reads_it(tmp_path, monkeypatch, reply, gemma4,
@@ -1429,3 +1429,55 @@ def test_whitespace_is_formatting_only_where_no_bare_key_can_hold_it(arguments, 
     edges it could, so the call stays text there."""
     reply = f"<|tool_call>call:shape{arguments}<tool_call|>"
     assert _read(reply, declared=("shape",)) == (("", "", [("shape", read)]) if read is not None else (reply, "", []))
+
+
+@pytest.mark.parametrize("reply,visible", [
+    ("<|tool_call>call:other{}<tool_call|>\n  ", "<|tool_call>call:other{}<tool_call|>\n  "),
+    ("<|channel>thought\nPlan<channel|>\n\n    total = 4\n    print(total)\n", "\n\n    total = 4\n    print(total)\n"),
+    ("\n" + GCALL + " Done.\n", "\n" + GCALL + " Done.\n"),
+    ("<|channel>thought\nPlan<channel|>  It is noon.  \n", "  It is noon.  \n"),
+], ids=["refused-call", "indented-answer-after-a-thought", "words-after-a-call", "answer-with-edge-spaces"])
+def test_a_gemma4_reply_that_stays_text_keeps_its_own_bytes(tmp_path, monkeypatch, reply, visible):
+    """Review gtc-r3, Astra: what the reader leaves as text is the reply's own substring after its thought, unchanged:
+    a code block's first indentation, trailing whitespace and the last newline included."""
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=GEMMA4_TEMPLATE)
+    message, _payload = ask([{"role": "user", "content": "Show the notation."}], [_tool("get_time")])
+    assert not _calls(message) and message["content"] == visible
+
+
+@pytest.mark.parametrize("reply,visible", [
+    ("    " + GCALL, "    " + GCALL), ("\t" + GCALL, "\t" + GCALL), ("\n    " + GCALL, "\n    " + GCALL),
+    ("  \t" + GCALL, "  \t" + GCALL),
+    ("<|channel>thought\nPlanning.<channel|>\n\n    " + GCALL, "\n\n    " + GCALL),
+    ("<|channel>thought\nPlanning.<channel|>    " + GCALL, "    " + GCALL),
+    ("<|channel>thought\nPlanning.<channel|>\t" + GCALL, "\t" + GCALL),
+], ids=["four-spaces", "tab", "newline-then-four-spaces", "spaces-and-tab", "after-a-thought-on-its-own-line",
+        "after-a-thought-on-its-line", "tab-after-a-thought"])
+def test_a_first_marker_indented_as_markdown_code_keeps_the_reply_text(tmp_path, monkeypatch, reply, visible):
+    """Review gtc-r3, Astra: four columns of spaces or a tab before the first marker, where the reply's visible text
+    starts or a line of it does, make it a Markdown code line: an example, not a call."""
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=GEMMA4_TEMPLATE)
+    message, _payload = ask([{"role": "user", "content": "Show the notation."}], [_tool("get_time")])
+    assert not _calls(message) and message["content"] == visible
+
+
+@pytest.mark.parametrize("reply", [
+    "\n\n" + GCALL, "   " + GCALL, "\n   " + GCALL, GCALL + "\n  ",
+    "<|channel>thought\nPlan.<channel|>\n\n   " + GCALL, "<|channel>thought\nPlan.<channel|>" + GCALL + "\n",
+], ids=["newlines", "three-spaces", "newline-then-three-spaces", "trailing-whitespace", "three-spaces-after-a-thought",
+        "newline-after-the-call"])
+def test_newlines_and_up_to_three_spaces_around_whole_calls_are_formatting(tmp_path, monkeypatch, reply):
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=GEMMA4_TEMPLATE)
+    message, _payload = ask([{"role": "user", "content": "What time is it?"}], [_tool("get_time")])
+    assert _calls(message) == [("get_time", {})] and message["content"] is None
+
+
+@pytest.mark.parametrize("suffix", ["<|channel>", "<channel|>", "<|channel>thought\n<channel|>"])
+def test_only_whitespace_may_follow_the_last_call(tmp_path, monkeypatch, suffix):
+    """Review gtc-r3, Astra: llama.cpp's own Gemma 4 vectors end a call batch only with its last ``<tool_call|>``
+    (test-chat.cpp 3156-3353); its stray-marker vectors are answers without calls (3359-3381). A marker after the last
+    call keeps the reply text."""
+    reply = GCALL + suffix
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=GEMMA4_TEMPLATE)
+    message, _payload = ask([{"role": "user", "content": "What time is it?"}], [_tool("get_time")])
+    assert _shown(message) == (reply, "", [])
