@@ -542,7 +542,18 @@ def test_a_grok_fold_successor_takes_a_tail_past_its_line(host_world, monkeypatc
     refuses, and the incumbent keeps serving)."""
     import threading
     from dataclasses import replace
+    from ouroboros.live_connections import PreparedConnection
     from ouroboros.realtime_setup import measure_session_wire
+
+    size = lambda m: (m['estimated_input_tokens'], m['capacity_deficit_tokens'])
+    tails, measure_tail = [], PreparedConnection._measure_tail
+
+    async def measured_tail(lease, tail):  # each catch-up measurement as returned, before adoption rewrites its evidence
+        measured = await measure_tail(lease, tail)
+        if measured is not None:
+            tails.append((measured[0].candidate_raw_sha256, size(measured[1]['fit']['measurement'])))
+        return measured
+    monkeypatch.setattr(PreparedConnection, '_measure_tail', measured_tail)
 
     async def scenario():
         async with stack(host_world, monkeypatch, 'grok') as run:
@@ -599,12 +610,13 @@ def test_a_grok_fold_successor_takes_a_tail_past_its_line(host_world, monkeypatc
             assert evidence['wire_sha256'] == sealed != evidence['catchup_measurement_wire_sha256'], evidence
             # Two pairs, never crossed (GROKREV1 Astra 1): the fold's receipt names the opened wire by its own
             # measurement and hash; the adopted view keeps the combined estimate with its own catch-up hash.
-            size = lambda m: (m['estimated_input_tokens'], m['capacity_deficit_tokens'])
             receipt = host.ctx._context_view_receipt
             assert receipt['status'] == 'applied' and receipt['sent_fit']['wire_sha256'] == sealed
             assert size(receipt['sent_fit']) == size(opened['fit']['measurement']) and size(opened['fit']['measurement'])[1] == 0
             combined = size(evidence['fit']['measurement'])
             assert combined[0] > size(opened['fit']['measurement'])[0] and combined[1] > 0, combined
+            # The adopted pair is the catch-up's own request and measurement, not merely some other hash (GROKREV2 Astra 3).
+            assert (evidence['catchup_measurement_wire_sha256'], combined) == tails[-1], (tails, evidence)
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 

@@ -142,8 +142,11 @@ def test_a_grok_call_serves_its_whole_length_on_one_connection(host_world, monke
             live.page.share(True)
             await live.wait(lambda: any('started showing the screen' in str(e) for e in wire.sent))
             await live.quiet()
+            cue = 'Context answered 1-5.'  # the enablement's answer: its caption must be canonical before the pricing
+            live.provider.script.append(('say', cue))
+            enable_at = len(wire.sent)
             wire.tool('em5-enable', 'enable_tools', {'tools': 'read_file'})
-            await live.wait(lambda: 'em5-enable' in wire.outputs)
+            await live.wait(lambda: 'em5-enable' in wire.outputs and any(r.get('content') == cue for r in host.messages))
             await live.quiet()
 
             async def write_calibrated_fact(target):
@@ -167,7 +170,7 @@ def test_a_grok_call_serves_its_whole_length_on_one_connection(host_world, monke
                 await host.record_fact(prefix + 'X' * low)
                 await call.session.send(ContextUpdate((host.messages[-1],), respond=False))
 
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(write_calibrated_fact(79987), call.writer.get_loop()))
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(write_calibrated_fact(80000), call.writer.get_loop()))
             await live.quiet()
             wire.begin()
             marker = wire.active
@@ -186,6 +189,7 @@ def test_a_grok_call_serves_its_whole_length_on_one_connection(host_world, monke
                 else:
                     answer()
             monkeypatch.setattr(wire, 'answer', hold_answer)
+            read_at = len(wire.sent)
             wire.tool('em5-read', 'read_file', {'root': 'system_repo', 'path': 'em5-whole.txt'})
             await live.wait(lambda: owes and any(crossing in str(r) for r in host.messages))
             assert not any(crossing in str(e) for e in wire.sent), 'the fact waits while the answer is owed'
@@ -208,8 +212,12 @@ def test_a_grok_call_serves_its_whole_length_on_one_connection(host_world, monke
                 [canonical] = [row['content'] for row in host.messages if row.get('tool_call_id') == item['call_id']]
                 assert item['output'] == canonical, item['call_id']
             assert all(line in outputs[-1]['output'] for line in read_lines), 'the large result went whole'
-            declared = [{t['name'] for t in e['session']['tools']} for e in wire.sent if 'tools' in e.get('session', {})]
-            assert 'read_file' not in declared[0] and sum('read_file' in names for names in declared) == 1, declared
+            # The reader is declared natively once, after its enablement and before its first use (GROKREV2 Astra 4).
+            with_reader = [i for i, e in enumerate(wire.sent)
+                           if 'read_file' in {t['name'] for t in e.get('session', {}).get('tools', ())}]
+            assert len(with_reader) == 1 and enable_at <= with_reader[0] < read_at, (with_reader, enable_at, read_at)
+            # The owner's typed words and the offer reach the wire whole, once each (GROKREV2 Astra 2).
+            assert [times_written(wire, text) for text in (words, 'started showing the screen')] == [1, 1]
             assert (len(requests), len(live.provider.connections)) == (0, 1), (requests, len(live.provider.connections))
             assert ('refit', True) not in host.state.set_keys and not host._tool_delivery_fallbacks.set_keys
             assert sum(crossing in str(e) for e in wire.sent) == sum(crossing in str(r) for r in host.messages) == 1
