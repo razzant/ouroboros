@@ -668,6 +668,7 @@ def _run_retrieving_review(
     from ouroboros.observability import persist_call
     from ouroboros.review_execution import ReviewAssignment, _review_route_executor
     from ouroboros.review_native_episode import review_native_transcript_bound
+    from ouroboros.review_session_preparation import review_first_start_window
     from ouroboros.review_substrate import ReviewRequest
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
@@ -737,7 +738,8 @@ def _run_retrieving_review(
         from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
 
         executor = NativeToolRoundReviewExecutor(assignment, llm=llm)
-    executor._logical_deadline_monotonic = None if window is None else time.monotonic() + window
+    opened_at = time.monotonic()
+    executor._logical_deadline_monotonic = None if window is None else opened_at + window
     delivery = "agent_session" if row.is_session else "native_tool_rounds"
     emit_progress(
         f"Deep self-review via {delivery} on {sendable}: {_memory_line(task_facts['memory'])}, "
@@ -766,7 +768,9 @@ def _run_retrieving_review(
     emit_cognitive_operation_event(events, phase="started", **lease)
     settled = "failed"
     try:
-        with usage_scope(scope):
+        # Start and project the wire window on the same clock; the host's
+        # existing execution, polling and cancellation clocks are unchanged.
+        with usage_scope(scope), review_first_start_window(window, opened_at, time.monotonic):
             attempt = executor.execute()
         settled = "finished"
     except Exception as exc:

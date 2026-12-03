@@ -196,6 +196,19 @@ def subscription_ui():
                     }))
                     return
                 body = copy.deepcopy(fixture["preview"])
+                if payload.get("subscriptionsConnected") and not payload.get("skipSubscriptionPresets"):
+                    from ouroboros.provider_models import model_has_credentials_in_settings
+                    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+
+                    main = payload.get("OUROBOROS_MODEL")
+                    if main and (main != SETTINGS_DEFAULTS["OUROBOROS_MODEL"]
+                                 or model_has_credentials_in_settings(main, payload)):
+                        body["model_settings"] = {}
+                    else:
+                        # A blank or shipped slot, and only one the request lets a proposal fill (`propose_models`).
+                        body["model_settings"] = {key: value for key, value in body["model_settings"].items()
+                                                  if key in payload.get("propose_models", [key])
+                                                  and (not payload.get(key) or payload[key] == SETTINGS_DEFAULTS.get(key))}
                 if not payload.get('subscriptionsConnected'):
                     body['model_settings'] = {key: payload.get(key, '') for key in body['model_settings']}
                     main = payload.get('OUROBOROS_MODEL')
@@ -541,6 +554,102 @@ def test_quick_start_requires_a_model_source_for_the_connected_harness(subscript
     page.wait_for_function(
         "expected => document.querySelector('#quick-start-btn').hidden !== expected", arg=expected)
     assert page.locator("#quick-start-btn").is_visible() is expected
+
+
+def test_proposal_for_other_roles_keeps_the_mounted_vision_draft(subscription_ui):
+    ui = subscription_ui
+    page = ui['page']
+    path = '**/api/onboarding/subagents/preview'
+    phase = 'initial'
+    held = []
+
+    perverse = set()
+
+    def respond(route):
+        body = copy.deepcopy(ui['fixture']['preview'])
+        if phase == 'hold':
+            held.append(route)
+            return
+        if phase in ('fresh', 'current'):
+            proposed_light = 'gpt-current' if phase == 'current' else 'gpt-lighter'
+            proposals = {'OUROBOROS_MODEL': 'claudexor::codex=gpt-fresh',
+                         'OUROBOROS_MODEL_LIGHT': f'claudexor::codex={proposed_light}'}
+            # The real server proposes nothing for a slot the request already sets. The first answer
+            # of a phase is deliberately contrary so the wizard asks once for the held draft; every
+            # later answer of that phase converges on the roles the request actually names.
+            if phase not in perverse:
+                perverse.add(phase)
+                proposals['OUROBOROS_MODEL_VISION'] = 'claudexor::codex=not-the-owner'
+            body['model_settings'] = proposals
+            body['available_subagents']['items'][0]['recommended_use'] = f'{phase} reviewer'
+        # A held read answers for the submitted model fields, with no proposals (nor snapshot model maps).
+        if route.request.post_data_json.get('propose_models') == []:
+            body['model_settings'] = {}
+        route.fulfill(json=body)
+
+    def discover(model):
+        ui['fixture']['status']['harnesses'][0]['models'].append({'id': model})
+        # This is the wizard's ordinary shared status read after a program/account change.
+        page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
+
+    def wait_for_roster(label):
+        page.wait_for_function("label => [...document.querySelectorAll('input, textarea')].some(node => node.value === label)", arg=label)
+
+    page.route(path, respond)
+    page.goto(ui['url'] + '/onboarding')
+    page.wait_for_selector('#quick-start-btn:not([hidden])')
+    page.click('#next-btn')
+    main = page.locator('[data-model-role="main"] [data-model-role-model]')
+    light = page.locator('[data-model-role="light"] [data-model-role-model]')
+    vision = page.locator('[data-model-role="vision"] [data-model-role-model]')
+    page.wait_for_function("document.querySelector('[data-model-role=light] input[data-model-chooser]')?.value === 'gpt-test'")
+    page.click('[data-model-add]')
+    assert light.input_value() == 'gpt-test', 'editing the fallback list alone is not a new proposal'
+    vision.fill('vision-owner-123')
+    before = vision.evaluate("node => { window.visionBefore = node; node.setSelectionRange(7, 12, 'backward'); "
+                             "return [node.value, node.selectionStart, node.selectionEnd, node.selectionDirection]; }")
+    assert before == ['vision-owner-123', 7, 12, 'backward']
+    assert vision.evaluate('node => document.activeElement === node')
+    capture(page, 'vision-before-late-proposal')
+
+    with page.expect_response(lambda response: response.url.endswith('/subagents/preview')) as received:
+        phase = 'fresh'
+        discover('gpt-lighter')
+    payload = received.value.request.post_data_json
+    # The visibly refreshed roster tells us the actual wizard consumed the response, including on controls
+    # where policy suppresses adopting the proposed roles.
+    wait_for_roster('fresh reviewer')
+    after = vision.evaluate("node => ({ value: node.value, selection: [node.selectionStart, node.selectionEnd, node.selectionDirection], "
+                            "same: node === window.visionBefore, focused: document.activeElement === node })")
+    observations = {'before': before, 'after': after, 'main': main.input_value(), 'light': light.input_value(),
+                    'draft_vision': payload['OUROBOROS_MODEL_VISION'],
+                    'fallback_rows': page.locator('[data-model-role-group="fallback"] [data-model-role]').count()}
+    print('WIZARD_PROPOSAL', json.dumps(observations, sort_keys=True))
+    capture(page, 'vision-after-late-proposal')
+    assert observations == {'before': before, 'after': {'value': before[0], 'selection': before[1:], 'same': True, 'focused': True},
+                            'main': 'gpt-fresh', 'light': 'gpt-lighter', 'draft_vision': 'claudexor::codex=vision-owner-123',
+                            'fallback_rows': 1}
+    assert page.locator('[data-model-role="safety"] [data-model-role-model]').get_attribute('placeholder').endswith('gpt-lighter')
+    assert page.locator('[data-model-role="consciousness"] [data-model-role-model]').get_attribute('placeholder').endswith('gpt-fresh')
+
+    # This time the response was compiled before the next keystroke. Retire it, then get a new preview for
+    # the edited draft, without a click or a wait for another status change.
+    with page.expect_request(lambda request: request.url.endswith('/subagents/preview')):
+        phase = 'hold'
+        discover('gpt-current')
+    page.keyboard.type('x')  # replace the still-selected substring
+    assert len(held) == 1
+    stale = copy.deepcopy(ui['fixture']['preview'])
+    stale['model_settings']['OUROBOROS_MODEL_LIGHT'] = 'claudexor::codex=not-current'
+    stale['available_subagents']['items'][0]['recommended_use'] = 'stale reviewer'
+    with page.expect_request(lambda request: request.url.endswith('/subagents/preview')) as retried:
+        phase = 'current'
+        held[0].fulfill(json=stale)
+    assert retried.value.post_data_json['OUROBOROS_MODEL_VISION'] == 'claudexor::codex=vision-x-123'
+    wait_for_roster('current reviewer')
+    assert light.input_value() == 'gpt-current'
+    assert vision.input_value() == 'vision-x-123'
+    assert vision.evaluate('node => node === window.visionBefore && node === document.activeElement')
 
 
 def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subscription_ui, tmp_path, monkeypatch):
@@ -980,6 +1089,10 @@ def test_models_step_read_again_reads_a_siblings_account_list_only_when_it_came_
     that failed is read again once."""
     ui, page = subscription_ui, subscription_ui['page']
     ui['bootstrap']['contract']['scopedModelCatalogs'] = False
+    # Light is the owner's saved Codex choice: while the draft's list is down, nothing here could name that source anew.
+    initial = ui['bootstrap']['initialState']
+    initial.update(lightModel='claudexor::codex=gpt-test',
+                   automaticModels=[key for key in initial['automaticModels'] if key != 'lightModel'])
     page.goto(ui['url'] + '/onboarding')
     page.locator('[data-collapse="api-access"] > summary').click()
     page.locator('#openai-key').fill('fixture-api-credential')
@@ -1007,9 +1120,9 @@ def test_models_step_read_again_reads_a_siblings_account_list_only_when_it_came_
     page.locator('#next-btn').click()
     main, light = page.locator('[data-model-role="main"]'), page.locator('[data-model-role="light"]')
     main.locator('[data-model-role-source]').select_option('api:openai')
-    light.locator('[data-model-role-source]').select_option('subscription:codex')
-    light.locator('[data-model-role-model]').fill('gpt-test')
-    light.locator('[data-model-role-model]').press('Escape')
+    main.locator('[data-model-role-model]').press('Escape')  # the model list the new source opened closes, as the owner closes it
+    assert light.locator('[data-model-role-source]').input_value() == 'subscription:codex', 'saved, never proposed or reselected'
+    assert light.locator('[data-model-role-model]').input_value() == 'gpt-test'
     status = light.locator('[data-model-role-status]')
     expect_line = 'Uses your subscription' if answered else 'Fixture account unavailable'
     page.wait_for_function("words => document.querySelector('[data-model-role=\"light\"] [data-model-role-status]').textContent.includes(words)",

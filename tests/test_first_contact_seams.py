@@ -33,7 +33,8 @@ PRINTED = {"error": {"message": "Bad request", "type": "invalid_request_error"}}
 FIELD = {"error": {"code": "string_above_max_length", "type": "invalid_request_error", "message": (
     "Invalid 'messages[0].content': string too long. Expected a string with maximum length 10485760.")}}
 NUMBERED = {"error": {"code": "context_length_exceeded", "type": "invalid_request_error", "message": (
-    "This model's maximum context length is 500000 tokens. However, your messages resulted in 548000 tokens.")}}
+    "This model's maximum context length is 500000 tokens. However, you requested 613536 tokens "
+    "(548000 in the messages, 65536 in the completion).")}}
 
 
 def stamped(body=TYPED, status=400, printed=""):
@@ -245,6 +246,61 @@ def test_early_rebind_requires_the_same_whole_request_evidence(seam, current):
 
 def replace_plan(plan, route_fp):
     return SimpleNamespace(**{**vars(plan), "route_fp": route_fp})
+
+
+OVER_ALONE = ("This model's maximum context length is 272000 tokens. However, your messages resulted in {}. "
+              "Please reduce the length of the messages.")
+
+
+@pytest.mark.parametrize("provider", ["openai-compatible", "openai"])
+@pytest.mark.parametrize("words,kind,requested,reply", [
+    # #3334: GPT-5 caps the input alone, an older model shares the number with its reply, in this one sentence.
+    (OVER_ALONE.format("275000 tokens"), "unknown", 275_000, CAP),
+    (OVER_ALONE.format("275000 tokens (250000 in the messages, 25000 in the functions)"), "unknown", 275_000, CAP),
+    # Neither a message count alone nor a sum that fits proves that the limit includes the reply.
+    (OVER_ALONE.format("250000 tokens"), "unknown", 250_000, CAP),
+    ("This model's maximum context length is 272000 tokens. However, you requested 258000 tokens "
+     "(250000 in the messages, 8000 in the completion).", "unknown", 250_000, 8_000),
+    # The same total bare: a total the number holds proves no shared window whether or not it lists its parts.
+    ("This model's maximum context length is 272000 tokens. However, you requested 258000 tokens.", "unknown",
+     258_000 - CAP, CAP),
+    ("Prompt is too long: 275000 tokens > 272000 maximum.", "input", 275_000, 0),
+    ("This model's maximum context length is 272000 tokens. However, you requested 340536 tokens "
+     "(275000 in the messages, 65536 in the completion).", "total", 275_000, CAP),
+])
+def test_a_number_of_unknown_kind_sizes_this_retry_and_teaches_no_window(seam, provider, words, kind, requested, reply):
+    from ouroboros.size_refusal import for_usage, refusal_measure
+    from ouroboros.window_learning import learn_window_from_refusal
+
+    capture = replace(seam.capture(1, 275_000, 400, first_contact_plan=None), provider=provider)
+    usage = seam.failed(capture, **stamped({"error": {**TYPED["error"], "message": words}}))
+    plan = SimpleNamespace(**{**vars(seam.plan), "provider": provider})
+    assert for_usage(usage).store_kind == kind
+    assert refusal_measure(usage, CAP) == (272_000, reply, requested)  # the current attempt
+    recorded = seam.cw.record_refusal(usage, plan, refused_input=275_000, candidate=capture, round_id=ROUND)
+    assert recorded is (kind != "unknown")
+    rows = seam.windows().get(plan.route_fp, {}).get("observations", [])
+    assert [(row["refused"], row["kind"]) for row in rows] == ([(272_000, kind)] if recorded else [])
+    if kind != "unknown":  # the next attempt reads the named kind
+        assert seam.cw.resolve_window(plan, CAP, root=seam.root).usable == 272_000 - (CAP if kind == "total" else 0)
+        return
+    ctx = SimpleNamespace(accumulated_usage=usage, context_fit_plan=plan, active_use_local=False)
+    assert not learn_window_from_refusal(ctx, object(), capture, ROUND)  # nor an early rebind on it
+
+
+def test_a_native_load_receipt_states_the_total_its_numberless_refusal_records():
+    """Review r1: #3334's unknown kind belongs to a number the refusal's own sentence leaves open. Ollama's numberless
+    native refusal states none; the dispatch-bound /api/ps statement it went out under names that load's total, which
+    is what it records (``test_llm_ollama_load_contract``, numberless). Beside a receipt, a sentence's own smaller
+    number that binds still leaves its kind open."""
+    from ouroboros.size_refusal import SizeRefusal
+
+    native = SizeRefusal(meaning="unknown", source="text:ollama/prompt-longer", nominal_window=80_000,
+                         ollama_scope="scope", ollama_read_sequence=1)
+    assert (native.token_window, native.store_kind) == (80_000, "total")
+    assert SizeRefusal(window=272_000, meaning="unknown", source="text:shared-vocabulary").store_kind == "unknown"
+    assert SizeRefusal(window=60_000, meaning="unknown", nominal_window=80_000).store_kind == "unknown"
+    assert SizeRefusal(meaning="unknown", nominal_window=0).store_kind == "unknown"  # the unpadded window unknown
 
 
 @pytest.mark.parametrize("fixture,status,kind", [

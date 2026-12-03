@@ -487,14 +487,85 @@ def test_a_session_setup_refusal_before_the_first_connection_says_the_call_did_n
     assert state['reason'] == 'context_capacity' and state['action'] == 'settings' and state['detail'] == row['text']
 
 
-def test_a_capacity_refusal_after_the_session_opened_keeps_the_call_ended_words(host_world, monkeypatch):
-    """A call that served and then could not renew ended a real call: its words keep the transcript pointer."""
-    from ouroboros.realtime_setup import CONTEXT_CAPACITY_DETAIL, call_ending
+@pytest.mark.parametrize('owner_end', ['before', 'after', None])
+def test_a_capacity_refusal_after_the_session_opened_says_why_the_call_ended(host_world, monkeypatch, owner_end):
+    """The serving socket is lost; the required replacement does not fit locally (#3206)."""
+    from dataclasses import replace
 
-    words, usage, _host, state = _run_call(host_world, monkeypatch, _refusing_handler(host_world, opened=True),
-                                           window=11_000)
-    assert (words, usage) == call_ending('context_capacity', 'infra_failed', CONTEXT_CAPACITY_DETAIL)
-    assert 'host_notice_row' not in usage and 'action' not in state
+    from ouroboros import realtime_setup
+    from ouroboros.host_notice import STEPS
+    from tests._live_stack import stack
+
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'openai') as live:
+            # Stack waits for the synthetic greeting to finish before yielding the serving connection.
+            host, first = live.host, live.wire
+            assert host._session_opened and live.call.connected.is_set() and live.call.preparing is None
+            facts = replace(host.model.facts, conversation_window_tokens=11_000,
+                            accepted_input_tokens=None, acceptance_can_raise=False)
+            monkeypatch.setattr(host, 'model', replace(host.model, facts=facts))
+            peer, = host.hub.peers()
+            fit = realtime_setup.session_candidate
+
+            def replacement(*args, **kwargs):
+                if owner_end == 'before':
+                    host.hub.receive_control(peer.peer_id, {'type': 'bye'})
+                try:
+                    return fit(*args, **kwargs)
+                except RealtimeSetupError as exc:
+                    assert exc.code == 'context_capacity'
+                    if owner_end == 'after':
+                        host.hub.receive_control(peer.peer_id, {'type': 'bye'})
+                    raise
+
+            monkeypatch.setattr(realtime_setup, 'session_candidate', replacement)
+            await first.websocket.close(**RESTART)
+            await asyncio.wait_for(asyncio.shield(live.running), 60)
+
+        assert live.provider.connections == [first]
+        events = [(entry['connection'], json.loads(entry['raw'])) for entry in live.journal()
+                  if entry['direction'] == 'host']
+        [(opened_on, opened)] = [(n, event) for n, event in events if event['type'] == 'call.prepared']
+        [(refused_on, refused)] = [(n, event) for n, event in events if event['type'] == 'call.fit_refused']
+        assert (opened_on, refused_on) == (1, 2)
+        assert refused['wire_sha256'] != opened['wire_sha256'] and refused['refusal']['free_tokens'] < 0
+        measured = refused['fit']['measurement']
+        assert measured['capacity_total_tokens'] == 11_000
+
+        words, usage, trace = live.result
+        assert trace['fit_refusal'] == refused
+        if owner_end == 'before':
+            assert (words, usage) == realtime_setup.call_ending('finished', 'ok', opened=True)
+            assert host.hub._state['reason'] == 'finished' and not host.hub._state.get('action')
+            assert [e['reason'] for e in live.events.queue if isinstance(e, dict) and e.get('type') == 'conversation_finished'] == ['finished']
+            return
+        assert usage['reason_code'] == 'context_capacity' and usage['execution_status'] == 'infra_failed'
+        row = usage['host_notice_row']
+        notice = row['notice']
+        assert (notice['code'], notice['step']) == ('context_capacity', 'open_calls')
+        assert notice['values']['need'] == f"{measured['estimated_input_tokens']:,}"
+        takes = max(0, measured['capacity_total_tokens'] - measured['response_reserve_tokens'])
+        assert notice['values']['takes'] == f'{takes:,}'
+        assert "Stage: the open call's next connection was prepared." in notice['details']
+        for key in ('estimated_input_tokens', 'response_reserve_tokens', 'capacity_total_tokens'):
+            assert f'{measured[key]:,}' in notice['details'], key
+        assert row['text'].startswith(f'The call on {host.turn.engine} ended: ')
+        assert row['text'].endswith('Its transcript is in this room.')
+        assert words == row['record'] == f"{row['text']} {STEPS['open_calls']}"
+        assert [event['reason'] for _, event in events if event['type'] == 'call.ended'] == ['context_capacity']
+        # One ending, said where it lasts: the hub's closed state and the room's conversation_finished. The page reads
+        # it only if its socket still stands: a frame that meets the ended call closes the socket (`call_closed`)
+        # and the queued state may never leave, so any closed state the page did get is this one, and no other.
+        ending = live.host.hub._state
+        assert (ending['state'], ending['reason'], ending['action'], ending['detail']) == (
+            cp.STATE_CLOSED, 'context_capacity', 'settings', row['text'])
+        assert [event['reason'] for event in list(live.events.queue)
+                if isinstance(event, dict) and event.get('type') == 'conversation_finished'] == ['context_capacity']
+        received = [(event['reason'], event.get('action'), event.get('detail')) for event in live.page.controls
+                    if event.get('type') == 'state' and event.get('state') == cp.STATE_CLOSED]
+        assert received in ([], [('context_capacity', 'settings', row['text'])]), received
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('opened', [False, True])

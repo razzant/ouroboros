@@ -1485,6 +1485,7 @@ def test_cold_return_required_book_fits_unknown_reply_total_between_start_and_un
     maps. A fresh start at the same window, a reply-inside TOTAL (``source="refusal"``), and a TOTAL smaller than the
     book plus reply floor must still raise ``MinimumViewUnfit``."""
     from ouroboros import held_notes, owner_wait
+    from ouroboros.agent_dispatch import _context_capacity_terminal
     from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
     from ouroboros.llm_attempt import main_context_fit_refusal
     from ouroboros.tools.compact_context import record_context_view
@@ -1532,6 +1533,13 @@ def test_cold_return_required_book_fits_unknown_reply_total_between_start_and_un
         _plan(tmp_path, resumed_core, "low", gap_window, source="refusal")
     with pytest.raises(fit.MinimumViewUnfit, match="directly required handbook"):
         _plan(tmp_path, resumed_core, "low", book + NANO_MIN_HEADROOM_TOKENS - 2_000, source="metadata")
+    with pytest.raises(fit.MinimumViewUnfit, match="directly required handbook") as refused:
+        _plan(tmp_path, resumed_core, "low", 4096, source="refusal")
+    assert refused.value.estimated_input_tokens - refused.value.required_book_tokens > refused.value.window["admitted"]
+    record, usage, _ = _context_capacity_terminal(refused.value)
+    for text in (record, usage["host_notice_row"]["notice"]["details"]):
+        assert "handbook alone exceeds the input available" in text
+        assert "without it the start fits" not in text
 
 
 def test_owner_max_temporary_low_keeps_the_maps_parts_on_a_wider_cold_route(tmp_path, fixed_density, monkeypatch):
@@ -1947,6 +1955,15 @@ def test_a_real_round_refuses_only_the_books_own_excess_and_keeps_the_view(main_
     assert renew_after_refusal(limit, ctx.tools) is False
     text, usage, trace = loop._handle_provider_unavailable(_limit_ctx(tmp_path, usage), error_kind="context_overflow")
     assert usage["reason_code"] == "context_capacity" and "Context mode" in text and "a Continue keeps it" in text
+    # Its row says what stopped, that this attempt was not sent, what is saved and the Continue episode, the choices
+    # as its step; the refused request, its route and its sizes are its Details (#3773).
+    said = usage["host_notice_row"]
+    assert said["record"] == text and (said["notice"]["code"], said["notice"]["step"]) == ("context_capacity", "required_book")
+    assert ("The next request, with the development handbook this task requires, does not fit this model's window; "
+            "it was not sent.") in said["text"]
+    for word in ("are saved", "If Continue is available, it starts a new episode", "with this same requirement", "may still not fit"):
+        assert word in said["text"], word
+    assert MODEL in said["notice"]["details"]
     # What the input is without the book: the admission's own refusal of this round's unchanged measured request.
     slot = usage[SIZE_REFUSAL_KEY]
     usable = slot["capacity"] - slot["reserve"]
@@ -1958,6 +1975,33 @@ def test_a_real_round_refuses_only_the_books_own_excess_and_keeps_the_view(main_
     assert outcome["outcome_axes"]["execution"]["status"] == "infra_failed" and outcome["reason_code"] == "context_capacity"
     row = {"status": "failed", "reason_code": outcome["reason_code"], "outcome_axes": outcome["outcome_axes"]}
     assert continuation_offer({**row, "root_task_id": "grown", "task_contract": {KEY: True}}, "grown")["eligible"]
+
+
+@pytest.mark.parametrize("case", ["unsent", "provider", "stale", "absent", "walk_sent", "walk_unsized"])
+def test_the_row_says_not_sent_only_of_the_deciding_attempt(case):
+    """The unsent clause is the fact of the attempt that decided the round, the request ``request_window_fact`` names
+    (#3773): this round's own known-window prediction says it, and nothing else does: a request a provider refused, an
+    earlier round's refusal, none at all, a walk whose deciding request was sent (a skipped alternative's own prediction
+    stays that alternative's) or a walk whose deciding failure was no size refusal."""
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, SIZE_REFUSAL_KEY, required_book_cause, required_book_row
+
+    own = {"round": 4, "model": "m", "kind": "input", "tokens": 950_000, "basis": "known_window_prediction",
+           "reserve": 65_536, "capacity": 929_344, "book": 60_000}
+    skipped = [{"size": {**own, "model": "spare"}, "route": "spare", "model": "spare"}]
+    usage = {"unsent": {SIZE_REFUSAL_KEY: own},
+             "provider": {SIZE_REFUSAL_KEY: {**own, "basis": "provider_stated"}},
+             "stale": {SIZE_REFUSAL_KEY: {**own, "round": 3}},
+             "absent": {},
+             "walk_sent": {SIZE_REFUSAL_KEY: own, FALLBACK_PRESEND_SIZE_KEY: {
+                 "size": {**own, "basis": "sent_estimate"}, "skipped": skipped, "trailing_skip": True}},
+             "walk_unsized": {SIZE_REFUSAL_KEY: own, FALLBACK_PRESEND_SIZE_KEY: {"skipped": skipped, "trailing_skip": True}},
+             }[case]
+    record = "⚠️ The next request did not fit."
+    row = required_book_row(record, required_book_cause(usage, 4))
+    assert ("it was not sent" in row["text"]) is (case == "unsent")
+    assert "If Continue is available, it starts a new episode" in row["text"]
+    assert row["record"] == record and row["notice"] == {"code": "context_capacity", "step": "required_book",
+                                                          "details": "The next request did not fit."}
 
 
 EXPOSED = "Exposed command output.\n" * 24_000  # larger than the reply reserve: a start without it fits the window below
@@ -2186,17 +2230,24 @@ def test_a_nonfit_start_ends_its_task_named_and_the_same_worker_runs_the_next(tm
     stored = load_task_result(drive, "needs-book")
     assert stored["status"] == "failed" and stored["reason_code"] == "context_capacity"
     assert stored["outcome_axes"]["execution"]["reason_code"] == "context_capacity"
-    text = next(row["text"] for row in events if row.get("type") == "send_message" and row.get("task_id") == "needs-book")
-    assert "directly requires the whole development handbook" in text and "without it the start fits" in text
-    assert "the model's limit here is 150,000" in text
+    row = next(row for row in events if row.get("type") == "send_message" and row.get("task_id") == "needs-book")
+    text, notice, record = row["text"], row["progress_meta"]["notice"], stored["result"]
+    # The owner's row: the start's need against the limit as one template line, the choices as its step, and behind
+    # Details only what those two do not say; the result keeps the whole record (#3206).
+    assert text == notice["template"].format(**notice["values"]) and notice["values"]["limit"] == "150,000"
+    assert "with the development handbook it requires" in text and notice["step"] == "required_book"
     assert "window=" not in text, "a person reads the limit in words, never the refusal's key=value record"
+    details = notice["details"]
+    assert "directly requires the whole development handbook" in details and "without it the start fits" in details
+    assert "too small to start this work" not in details and details.split("\n\n", 1)[1] in record
+    assert "the model's limit here is 150,000" in record
     # The measured parts name the handbook on its own and add up to the input: the core part excludes it.
-    measured = text.split("Measured, in tokens: ", 1)[1]
+    measured = details.split("Measured, in tokens: ", 1)[1]
     parts = dict(re.findall(r"(core, request and tools|handbook|further memory) ([\d,]+)", measured))
     total = int(re.match(r"input ([\d,]+)", measured).group(1).replace(",", ""))
     assert "handbook" in parts and sum(int(value.replace(",", "")) for value in parts.values()) == total, measured
-    assert "larger window" in text and "Context mode" in text and "without this requirement" in text
-    assert "Error during processing" not in text and "task_exception" not in json.dumps(stored.get("outcome_axes"))
+    assert "larger window" in record and "Context mode" in record and "without this requirement" in record
+    assert "Error during processing" not in record and "task_exception" not in json.dumps(stored.get("outcome_axes"))
     # Nothing is invented for this attempt: its own loop evidence is absent, never a zero or a no-effect claim.
     loop_usage = stored["loop_outcome"]["usage"]
     assert loop_usage["prompt_tokens"] is None and loop_usage["total_rounds"] is None
@@ -2273,8 +2324,8 @@ def test_the_terminal_preserves_saved_work_started_custody_and_unknown_money(tmp
     assert stored["reason_code"] == "context_capacity" and stored["delegated_runs_unreconciled"] == ["run-a1"]
 
 
-@pytest.mark.parametrize("fields", [{"_is_direct_chat": True}, {"_presence_turn": True, "_is_direct_chat": True}])
-def test_a_direct_turn_keeps_its_own_typed_owner(tmp_path, monkeypatch, fields):
+def test_an_inline_presence_turn_keeps_its_own_typed_owner(tmp_path, monkeypatch):
+    """A direct turn's refused start is its named outcome on every carrier (``test_context_minimum_view_unfit``)."""
     from ouroboros import agent as agent_module
 
     repo, drive, _ran = _agent_world(tmp_path, monkeypatch, 150_000)
@@ -2282,7 +2333,7 @@ def test_a_direct_turn_keeps_its_own_typed_owner(tmp_path, monkeypatch, fields):
     monkeypatch.setattr(agent_module.OuroborosAgent, "_prepare_task_context", lambda *_a, **_kw: (_ for _ in ()).throw(
         fit.MinimumViewUnfit("cannot", fixed_tokens=1, memory_tokens=1, reserve_tokens=1, window_tokens=1, ratio=1.0)))
     with pytest.raises(fit.MinimumViewUnfit):
-        _real_agent(repo, drive)._handle_task_scoped(_queued("direct", **fields))
+        _real_agent(repo, drive)._handle_task_scoped(_queued("direct", _presence_turn=True, _is_direct_chat=True))
 
 
 def test_first_conversation_turn_names_the_same_attempt_at_start_and_finish(tmp_path, monkeypatch):

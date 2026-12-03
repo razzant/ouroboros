@@ -248,3 +248,30 @@ def test_gigachat_payload_omits_reasoning_effort(monkeypatch):
     assert captured["function_call"] == "auto"
     assert "reasoning_effort" not in captured
     assert message["tool_calls"][0]["function"]["name"] == "do"
+
+
+def test_convert_messages_normalizes_malformed_nondict_and_nan_tool_arguments():
+    """D4b: GigaChat message conversion wraps malformed, NaN, and non-dict historical arguments as strict dicts."""
+    messages = [
+        {"role": "user", "content": "call"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "do", "arguments": '{"broken": '}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "err"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c2", "type": "function", "function": {"name": "do", "arguments": '{"x": NaN}'}},
+        ]},
+        {"role": "tool", "tool_call_id": "c2", "content": "err"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c3", "type": "function", "function": {"name": "do", "arguments": "[1, 2]"}},
+        ]},
+        {"role": "tool", "tool_call_id": "c3", "content": "err"},
+    ]
+    converted = LLMClient._gigachat_messages(messages)
+    fn_args = [m["function_call"]["arguments"] for m in converted if m.get("function_call")]
+    assert fn_args == [
+        {"raw": '{"broken": '},
+        {"raw": '{"x": NaN}'},
+        {"value": [1, 2]},
+    ]
+    json.dumps(fn_args, allow_nan=False)

@@ -50,7 +50,7 @@ _SHOWN += (("F7a", "{} aggregate row ranges"), ("F5a", "{} aggregate story lists
 _SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"))
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
-FORMS_VERSION = 2
+FORMS_VERSION = 3
 
 
 def program_history_head(snapshot):
@@ -484,14 +484,9 @@ def required_book_note(*, lowered: bool, book_tokens: int, free: Optional[int], 
 
 def fit_required_book(shown, *, book, fixed, ratio, reserve, output_reserve, window, window_record, mode, work, lowered,
                       note_window, admit, optional_map, opening_address, cold_return=False):
-    """Render the selected room as system and program data; price the book and note beside both.
-
-    A cold return preserves the read view for rebind; refuse early only if the book itself exceeds its admitted room.
-
-    Each retry takes the next yield from ``optional_map`` (optional attachments, then an unread integrating Low
-    start's Body Map) until none remains or the fixed price stops shrinking. The book does not set the reply
-    allowance. Return the last frame's costs for a refusal; without a memory snapshot there is no floor receipt.
-    """
+    """Price the required book beside the selected room. A start yields optional maps while their price shrinks.
+    A cold return preserves the read view for rebind; only the book alone can exceed its admitted input here.
+    The book does not set the reply allowance. Without a memory snapshot there is no floor receipt."""
     room, room_data = shown.model_parts(opening_address) if shown.level is not None else ("", "")
     if not book:
         return room, room_data, 0, None
@@ -512,13 +507,15 @@ def fit_required_book(shown, *, book, fixed, ratio, reserve, output_reserve, win
             window_tokens=window, window_record=window_record)
         memory = story_tokens + tokens_of(mv.json_chars(presented) + data_chars)
         held = max(reserve, reply)
-        input_room = (window_record.admitted if cold_return else window_record.input_room(reply)) if window_record else None
-        if math.ceil((book if cold_return else fixed + book + memory) * ratio) <= (
-                window - held if input_room is None else input_room):
+        room_left, limit, charged = (window_record.input_bound(0 if cold_return else reply, under_way=cold_return)
+                                     if window_record else (None, None, 0))
+        available = window - held if room_left is None else room_left
+        if math.ceil((book if cold_return else fixed + book + memory) * ratio) <= available:
             return presented, room_data, note_tokens, None
         smaller = None if cold_return else optional_map()
         if smaller is None or smaller >= fixed:
-            return presented, room_data, note_tokens, {"fixed_tokens": fixed + book, "memory_tokens": memory, "reserve_tokens": held}
+            return presented, room_data, note_tokens, {"fixed_tokens": fixed + book, "memory_tokens": memory,
+                "reserve_tokens": held, "book_bound": (available, limit, charged if limit else held) if cold_return else None}
         fixed = smaller
 
 
@@ -1124,7 +1121,8 @@ BOOK_MAPS = ("body_map",)
 
 def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, root, task_id, allowance=None,
                 shortest=None, budget_mode=None, slack=0, bare=None, retain=None, window_bound=None, told=None,
-                held_least=None, held_bound=None, optional_fits=None, optional_walk=None, maps_told=None, listed=()):
+                held_least=None, held_bound=None, optional_fits=None, optional_walk=None, maps_told=None, listed=(),
+                map_held=False):
     """First steps of mode_views, using the same physical allowance as memory.
 
     Producers own meaning; this walk selects only explicit smaller views. Retained
@@ -1160,6 +1158,8 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     Map also yields before ``TELLING_SPARED`` and ``OPTIONAL_STEPS`` sections (``map_first``), which are priced again
     beside its parts and step only where even those leave them no room;
     ``listed``, the parts list a cold return's accepted view showed (``replay_book_maps``), stands as shown.
+    ``map_held`` (a numberless refusal's first pass, #4321): the Map stays as shown and yields for nothing there, neither
+    its own test nor a returned word or optional excerpt; the next refusal's books rung takes its parts.
     Held heads yield last (``held_notes.head_steps``). A map frame that holds them passes ``held_least(addressed,
     physical)``, the request beside these host forms with memory at its shortest forms (``shortest``'s measure, for a
     view already sent too), and ``held_bound``, the window's own bound for a head: a start's keeps its work room, a
@@ -1209,15 +1209,15 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         where one of them would step beside the whole Map, the Map takes its parts and that section is priced again
         beside them. Tokens the Map's step saved, 0 where it had none to take (no such test, no reader, already taken)."""
         return sum(_address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=start_room)
-                   for part in sections if maps_told and part.section_id in BOOK_MAPS and part.section_id not in addressed
-                   and (rooted or part.reader))
+                   for part in sections if maps_told and not map_held and part.section_id in BOOK_MAPS
+                   and part.section_id not in addressed and (rooted or part.reader))
 
     if measure is None or not window or not rooted:
         if optional_fits is not None:  # the only reference forms reachable without a measured window or a reader
             addressed = section_views(sections, receipts)
             # With no window fact the Map answers its own test first: only the owner's target presses there.
             for part in sorted(sections, key=lambda p: p.section_id not in BOOK_MAPS):
-                mapped = part.section_id in BOOK_MAPS and maps_told and not window and (rooted or part.reader)
+                mapped = part.section_id in BOOK_MAPS and maps_told and not (window or map_held) and (rooted or part.reader)
                 if part.section_id in addressed or not (part.section_id in OPTIONAL_STEPS or mapped):
                     continue
                 whole = maps_told(addressed) if mapped else keeps(part, addressed)
@@ -1232,7 +1232,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     candidates = [part for part in sections if part.section_id not in addressed
                   and part.section_id not in PROTECTED and not isinstance(part, HeldNoteSection)
                   and part.operative_view is not None and len(part.operative_view) < len(part.full_text)
-                  and (rooted or part.section_id in BOOK_MAPS and part.reader)]
+                  and (rooted or part.section_id in BOOK_MAPS and part.reader) and not (map_held and part.section_id in BOOK_MAPS)]
     if not candidates:
         return finish(saving)
     # No step reaches a shorter form (a pointer follows the operative view) and memory only adds to a request.

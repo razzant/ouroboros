@@ -295,6 +295,91 @@ def test_finish_preserves_visible_empty_inheritance_and_shipped_value(onboarding
     assert saved["OUROBOROS_MODEL_FALLBACKS"] == ""
 
 
+@pytest.mark.parametrize("case", ["shipped-main", "blank-main", "local-main"])
+def test_a_preview_fills_only_the_models_the_draft_names_and_compiles_the_rest_as_kept(onboarding, case):
+    """The wizard names the slots still its own (``propose_models``): a Main the owner keeps without access, the shipped
+    one with no key or one they cleared, is compiled as kept beside the Light it leaves to its proposal, and ``[]`` takes
+    the draft exactly as sent. A client that names nothing is offered Main too, as before. With every model on the local
+    runtime the kept Main is complete: Start saves it with the roster the preview showed; without access Start refuses."""
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+
+    main_key, light_key, shipped = "OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", SETTINGS_DEFAULTS["OUROBOROS_MODEL"]
+    sol, luna = (row["value"] for row in LUNA_CATALOG)
+    local = case == "local-main"
+    lane = " (local)" if local else ""
+    kept = {f"{shipped}{lane}"} if local else set()  # a kept Main without access runs no agent
+    onboarding.calls["snapshot_payload"] = {
+        **LIVE_SNAPSHOT, "harnesses": [LIVE_SNAPSHOT["harnesses"][1]], "model_catalog": LUNA_CATALOG,
+        "profiles": {"profiles": [_profile("codex", "shared")], "harnessAccounts": [],
+                     "accountPools": [_pool("codex", {"kind": "profile", "profileId": "shared"})]},
+    }
+    draft = {"subscriptionsConnected": True, main_key: "" if case == "blank-main" else shipped, light_key: "",
+             **({"LOCAL_MODEL_SOURCE": "/models/fixture.gguf", "LOCAL_ROUTING_MODE": "all"} if local else {})}
+
+    def preview(**named):
+        response = onboarding.client.post("/api/onboarding/subagents/preview", json={**draft, **named})
+        assert response.status_code == 200, response.text
+        answer = response.json()
+        roster = answer["available_subagents"]
+        return answer["model_settings"], roster, {row["route"]["target_id"] for row in roster["items"]
+                                                  if row["route"]["kind"] == "api_model"}
+
+    proposed, _roster, models = preview()
+    assert (proposed[main_key], proposed[light_key]) == (sol, luna) and models == {f"{sol}{lane}", f"{luna}{lane}"}
+    exact, exact_roster, models = preview(propose_models=[])
+    assert exact == {} and models == kept
+    proposed, roster, models = preview(propose_models=[light_key])
+    assert proposed == {light_key: luna} and models == {f"{luna}{lane}", *kept}
+    reads = onboarding.calls["snapshot"]
+    for invalid in (None, light_key, [light_key, None]):
+        refused = onboarding.client.post("/api/onboarding/subagents/preview", json={**draft, "propose_models": invalid})
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["code"] == "invalid_onboarding_settings" and refused.json()["saved"] is False
+    assert onboarding.calls["snapshot"] == reads
+    assert not onboarding.settings_path.exists()
+    if case == "blank-main":
+        # Exact Preview can leave Main blank; legacy Complete still fills Main and Light on a fresh subscription install.
+        legacy = onboarding.client.post("/api/onboarding/complete", json={**draft, "OUROBOROS_SUBAGENTS": exact_roster})
+        assert legacy.status_code == 200, legacy.text
+        saved = onboarding.saved()
+        assert (saved[main_key], saved[light_key]) == (sol, luna)
+        return
+    start = onboarding.client.post("/api/onboarding/complete",
+                                   json={**draft, light_key: luna, "OUROBOROS_SUBAGENTS": roster})
+    if not local:
+        assert start.status_code == 400 and start.json()["code"] == "model_source_unavailable", start.text
+        assert not onboarding.settings_path.exists()
+        return
+    assert start.status_code == 200, start.text
+    saved = onboarding.saved()
+    assert (saved[main_key], saved[light_key], saved["USE_LOCAL_MAIN"]) == (shipped, luna, True)
+    assert json.loads(saved["OUROBOROS_SUBAGENTS"]) == roster
+
+
+def test_a_first_accepted_main_is_the_one_its_reviewers_and_limits_are_made_for(onboarding, monkeypatch):
+    """Only an agent without review seats is connected: the factory reviewers the preview adds and the limits it counts
+    are those of the Main its proposal makes, as Start saves it, never of the blank one the request carried."""
+    from ouroboros import pricing
+
+    sol = LUNA_CATALOG[0]["value"]
+    counted = []
+    monkeypatch.setattr(pricing, "spend_coverage",
+                        lambda settings, _shown: counted.append(settings["OUROBOROS_MODEL"]) or ([], []))
+    onboarding.calls["snapshot_payload"] = {
+        "daemon": {"state": "running"}, "model_catalog": LUNA_CATALOG,
+        "harnesses": [{"id": "agy", "status": "ok", "enabled": True, "models": [{"id": "gemini-4-hydrogen-high"}]}],
+        "profiles": {"profiles": [_profile("agy", "shared")], "harnessAccounts": [],
+                     "accountPools": [_pool("agy", {"kind": "profile", "profileId": "shared"})]},
+    }
+    response = onboarding.client.post("/api/onboarding/subagents/preview", json={
+        "subscriptionsConnected": True, "OUROBOROS_MODEL": "", "propose_models": ["OUROBOROS_MODEL"]})
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert answer["model_settings"] == {"OUROBOROS_MODEL": sol} and counted == [sol]
+    assert [row["route"]["target_id"] for row in answer["available_subagents"]["items"]
+            if row.get("review_eligible") is True] == [sol]
+
+
 @pytest.mark.parametrize("main_tier", ["standard", "ultrafast"])
 def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft(onboarding, pool_seams, monkeypatch, main_tier):
     """A broken CLI inventory does not replace a working Main with keyless API defaults:

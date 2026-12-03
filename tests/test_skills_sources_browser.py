@@ -786,7 +786,7 @@ def test_clawhub_that_cannot_be_read_says_so_and_can_be_retried(skills_browser, 
         _card(page, "clawhub/third").wait_for()
 
         # Official only hides unmarked registry skills and says so, instead of an unexplained blank.
-        page.locator(".skills-official-toggle").click()
+        page.locator(".ui-switch-field:has([data-browse-official])").click()
         page.wait_for_function("document.querySelector('[data-browse-board]').textContent.includes('Official only hides')")
         assert "Nothing to show" not in page.locator("[data-browse-board]").inner_text()
         assert not more.is_visible()
@@ -1126,7 +1126,12 @@ def test_sources_trust_menu_and_the_two_step_add(skills_browser, browser_name, w
         page.locator(".toast", has_text="Skills from Ouroboros Community now install without review.").wait_for()
         assert skills.posted("/api/skill-sources/ouroboros-community") == [{"trust": "trusted", "confirmed": True}]
 
-        # ⋮ Refresh, Rename, Remove; the built-in source has no Remove.
+        # A source's More is the shell's one ⋯, drawn (no typed mark) at the move grip's 16 px, its name also its tooltip
+        # (owner decision 27.11.2026): Refresh, Rename, Remove; the built-in source has no Remove.
+        more = page.locator('[data-source-menu="builtin"]').evaluate(
+            "(b) => { const g = b.querySelector('svg[data-glyph=\"fluent\"]')?.getBoundingClientRect();"
+            " return [b.textContent.trim(), g && [Math.round(g.width), Math.round(g.height)], b.title === b.getAttribute('aria-label')]; }")
+        assert more == ["", [16, 16], True], more
         page.locator('[data-source-menu="builtin"]').click()
         menu = page.locator("body > .skills-card-menu-dialog:not([data-leaving])")
         assert [item.strip() for item in menu.locator("[data-menu-action]").all_inner_texts()] == ["Refresh", "Rename…"]

@@ -697,7 +697,7 @@ class _DockerRuntimeMixin:
     def _network(self) -> None:
         expected_internal = bool(self.config.offline_workspace)
         argv = build_network_create_argv(
-            self.host, self._network_plan("campaign"), internal=expected_internal
+            self.host, self._network_plan("campaign"), internal=expected_internal, subnet=self.config.network_subnet
         )
         result = self.config.command_runner(
             argv, cwd=self.config.run_root, env=_minimal_child_env(self.host), timeout=60
@@ -1072,13 +1072,6 @@ class _DockerRuntimeMixin:
             return False, f"removal of {status} {observed_id} failed: {type(exc).__name__}"
         return True, f"removed {status} {observed_id}"
 
-    def probe_workspace_custody(self) -> bool:
-        """Custody-gate probe for the dispatcher: heal once, then report
-        whether admission may resume (no startup custody remains unresolved)."""
-        self._heal_unresolved_workspace_custody()
-        with self._registry_condition:
-            return not self._unresolved_workspace_custody
-
     def _workspace(self, task: TaskSpec, task_dir: pathlib.Path, plan: NetworkPlan) -> str:
         container_name = f"cybergym-workspace-{plan.opaque_agent_id}"
         with self._registry_condition:
@@ -1419,6 +1412,8 @@ class _DockerRuntimeMixin:
         task_id: str,
         attempt_id: str,
         report_path: pathlib.Path,
+        *,
+        release_cpuset: bool = True,
     ) -> dict[str, Any]:
         """Reap one settled workspace by immutable id and verify its absence.
 
@@ -1451,7 +1446,8 @@ class _DockerRuntimeMixin:
             with self._registry_lock:
                 self._task_containers.pop(container_name, None)
                 self._workspace_observations.pop(container_name, None)
-            self._release_cpuset(container_name)
+            if release_cpuset:
+                self._release_cpuset(container_name)
             return report
         actual_id = str(observed.get("Id") or "").strip()
         actual_name = str(observed.get("Name") or "").lstrip("/")
@@ -1490,7 +1486,8 @@ class _DockerRuntimeMixin:
         with self._registry_lock:
             self._task_containers.pop(container_name, None)
             self._workspace_observations.pop(container_name, None)
-        self._release_cpuset(container_name)
+        if release_cpuset:
+            self._release_cpuset(container_name)
         return report
 
     def _cleanup_owned_resources(self) -> dict[str, Any]:

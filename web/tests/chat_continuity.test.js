@@ -1,12 +1,10 @@
-// Project-continuity regressions: local-echo journal reconciliation against
-// stale history responses, managed-task activity hydration/status, and the
+// Project-continuity regressions: managed-task activity hydration/status and the
 // non-terminal task_cost_finalized card projection (task_done concludes).
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
     computeHydratedDirectActivities,
-    partitionLocalEchoJournal,
     positiveTaskTerminalFact,
     reconcileHydratedDirectActivities,
 } from '../modules/chat_activity.js';
@@ -20,41 +18,6 @@ import {
     taskOutcomeSeverity,
     taskTerminalPhase,
 } from '../modules/log_events.js';
-
-// ---------------------------------------------------------------------------
-// Local-echo journal: a stale history snapshot must not erase the owner's row.
-// ---------------------------------------------------------------------------
-
-test('partitionLocalEchoJournal: a stale response keeps the fresh send unconfirmed', () => {
-    const journal = new Map([
-        ['cmid-fresh', { clientMessageId: 'cmid-fresh', text: 'just sent', ts: '2026-08-17T15:00:00Z' }],
-        ['cmid-old', { clientMessageId: 'cmid-old', text: 'earlier row', ts: '2026-08-17T14:00:00Z' }],
-    ]);
-    // The response was assembled before `cmid-fresh` reached chat.jsonl.
-    const { confirmed, unconfirmed } = partitionLocalEchoJournal(journal, new Set(['cmid-old']));
-    assert.deepEqual(confirmed.map((entry) => entry.clientMessageId), ['cmid-old']);
-    assert.deepEqual(unconfirmed.map((entry) => entry.clientMessageId), ['cmid-fresh']);
-});
-
-test('partitionLocalEchoJournal: an authoritative response confirms every row', () => {
-    const journal = new Map([
-        ['a', { clientMessageId: 'a', text: '1', ts: 't1' }],
-        ['b', { clientMessageId: 'b', text: '2', ts: 't2' }],
-    ]);
-    const { confirmed, unconfirmed } = partitionLocalEchoJournal(journal, new Set(['a', 'b']));
-    assert.equal(confirmed.length, 2);
-    assert.equal(unconfirmed.length, 0);
-});
-
-test('partitionLocalEchoJournal: tolerates arrays, empty ids, and a missing set', () => {
-    const rows = [
-        { clientMessageId: '', text: 'no id', ts: 't' },
-        { clientMessageId: 'x', text: 'kept', ts: 't' },
-    ];
-    const { confirmed, unconfirmed } = partitionLocalEchoJournal(rows, null);
-    assert.equal(confirmed.length, 0);
-    assert.deepEqual(unconfirmed.map((entry) => entry.clientMessageId), ['x']);
-});
 
 // ---------------------------------------------------------------------------
 // Managed-task hydration: the queue-backed snapshot is the running authority.

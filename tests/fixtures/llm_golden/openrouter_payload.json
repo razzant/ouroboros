@@ -45,10 +45,16 @@
                 "effort": "high",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216"
+              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "ddb25c8d10aebf81daa9091603d122db72edbef9605249f4cbb9a20c3733ccd7"
+          "value_sha256": "ee8a19ce3d5db98d6353a5fa476e2a582ebc1aa3c3562fb96a40a21e095bdc63"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -148,7 +154,13 @@
               "session_id": "ouroboros-session-d29d9eaffdc741203cdf71445fd32dd5",
               "provider": {
                 "require_parameters": true
-              }
+              },
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             },
             "tools": [
               {
@@ -180,7 +192,7 @@
               }
             ]
           },
-          "value_sha256": "74b2caa648f8a1ebbeedb73cd6be0e4722cf2436ec3011c72cd52c72f5bbee74"
+          "value_sha256": "3808493ff53f9ed71a36437606349460bf7516e3d7a0c49bf316c0d516d5f739"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -276,7 +288,13 @@
                 "effort": "medium",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-6b98ef2752f41f9a84bf420ece4dadcb"
+              "session_id": "ouroboros-session-6b98ef2752f41f9a84bf420ece4dadcb",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             },
             "tools": [
               {
@@ -308,7 +326,7 @@
               }
             ]
           },
-          "value_sha256": "47aeeafb94e9475dd0ab01125fae8c6832f544e6d7e63de287203fa1794efe15"
+          "value_sha256": "370659b1338ed1b39a85a37d68e97995ca8133a12694967b606b6b39417ad7a1"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -411,10 +429,16 @@
                 "effort": "medium",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-1db766ae636525ba4038d6f3128819dd"
+              "session_id": "ouroboros-session-1db766ae636525ba4038d6f3128819dd",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "c257c14ffb2b136d08284d0200bf254bcc2b08386f43c482b22010362d5928bd"
+          "value_sha256": "6568af511d5ee19b5df4887c5038344d61888ed2b6759fe83f22ddf0aea46cb9"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -486,10 +510,16 @@
               },
               "provider": {
                 "allow_fallbacks": false
-              }
+              },
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "c05c3d7d050df51a2dd1a2bedb7eb0ab0041acb4b3eafae21e795c0bd5ae0dfa"
+          "value_sha256": "e47622ae757d7cf49e361f52bb04ac22d10645a6f0b116712d5ef4940b2a51ab"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -561,10 +591,16 @@
               },
               "provider": {
                 "require_parameters": true
-              }
+              },
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "5b77a468b8a1cef28c874d776b55d687e42895eede63479bad2517f97906a795"
+          "value_sha256": "93c5657dac82d9f49c80115cfa685dfcf9e468987679b145328c8c2325dd03be"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -619,10 +655,16 @@
               "provider": {
                 "require_parameters": true,
                 "allow_fallbacks": false
-              }
+              },
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "0714d74a1e326f3e28dab43426b71e9ff777c644605a5bfd90424386ea97866a"
+          "value_sha256": "8f54bb4e20297874b2572c62ed99b1db2070daf8257f2c748f78086c94a0f4be"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -679,10 +721,16 @@
                   "anthropic"
                 ],
                 "allow_fallbacks": true
-              }
+              },
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "25774af10c703777ed859fa74bc8724046adb231d5068540e07d18ad23150e7e"
+          "value_sha256": "30acec76070d7be2b4294ae749ed03cb087d49acfbf99e8a7edf7cd8b9ad1379"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -747,10 +795,16 @@
               },
               "provider": {
                 "allow_fallbacks": false
-              }
+              },
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "88ef6025d8546cff22e981a577f98bbd541388587f3b8334436e5f1827b6901e"
+          "value_sha256": "f0c92d06432547d63222cbd2e232025cee8f1cf7b61ce38c5f8151329f213774"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -801,10 +855,16 @@
                 "effort": "medium",
                 "exclude": true
               },
-              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216"
+              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "31e82b0802187b82a8b7ae51d835c8946017ef1069dfe45bba32196cf3cbba19"
+          "value_sha256": "a70ee5a6e9b1d4b290114d3dc6c91bb0e6257c07236bf54f85127feb56276d83"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -855,10 +915,16 @@
                 "effort": "medium",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-94262907af998b73179c2ad1995e367c"
+              "session_id": "ouroboros-session-94262907af998b73179c2ad1995e367c",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "a7d50295758713582f7da70f95e325014157ab2f67f04616e8df5125614cf63a"
+          "value_sha256": "3cbc03b80642692d6d6019abc346aac8e9821abee185e760dfae52bfcd3c9267"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -942,7 +1008,13 @@
                 "effort": "medium",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216"
+              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             },
             "tools": [
               {
@@ -981,7 +1053,7 @@
               }
             ]
           },
-          "value_sha256": "6d0792b8ff843846e03575a2f1e14633e0748ea0ebd84a3ca09848fce1fcac2d"
+          "value_sha256": "4f282900dc9fcac60f0657f9ed6ab4b69923ea2efd9dda9ebef98b96f458a6e9"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -1041,14 +1113,20 @@
                 "effort": "medium",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216"
+              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             },
             "temperature": 0.3,
             "response_format": {
               "type": "json_object"
             }
           },
-          "value_sha256": "aa3acbc0cc124276d5eaba354123dda7713efa5cac8591f161f3dd06a2c707fc"
+          "value_sha256": "b0a51f1332d56a85969df38a7a88b75ac6fc5877573bf808b37afc9d9f8af77b"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -1107,11 +1185,17 @@
                 "effort": "medium",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216"
+              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             },
             "temperature": 0.3
           },
-          "value_sha256": "f8abdaba9fed8f9bbc4755dd3b1cdc76523c5241f3911a5fdd5ed1d6ed42270e"
+          "value_sha256": "7c238ae1606145a4e74be8677fdabbcab5ed0c27797df1e051de91750a60b057"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -1167,10 +1251,16 @@
                 "effort": "xhigh",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216"
+              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "5baf56887aae16a9b8522bc5d8f115b16710fbc9a9273b119ce5ec5c591e0ab7"
+          "value_sha256": "a16a930651d1e94322aa6c615f120963c6fb57fde6d69523b47ff9ac233dde8e"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -1226,10 +1316,16 @@
                 "effort": "none",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216"
+              "session_id": "ouroboros-session-14476e6cd07256290bbf81c7a9463216",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "86cd9ccf5471d0502b26164716370b497fd29c3fb55af2aa999c6b79e9ca7db2"
+          "value_sha256": "718be8a39884fd321a73ea4bf7c2061bb35b5d8cdab3e6f8434579dd33334b37"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -1293,10 +1389,16 @@
               "reasoning": {
                 "effort": "medium",
                 "exclude": false
-              }
+              },
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "1cd3226d3cfd6e135f357111501b366f5883a2b1b70dc4d749bb8117088f0bfa"
+          "value_sha256": "66ae025157d043f0f261a792eb411033aff1c4404797f24bf122a7494047aee6"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -1392,10 +1494,16 @@
                 "effort": "medium",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-db4dc7cb7a4a6a93b01e26994fdeab0e"
+              "session_id": "ouroboros-session-db4dc7cb7a4a6a93b01e26994fdeab0e",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "7a36aa1de4452527695003118ab5f32203eaa084a950b135eafdec7616afb771"
+          "value_sha256": "57959048439e6a8fd947d5f8cef9e2b79ca636743c72e912b029803aef51a206"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -1490,10 +1598,16 @@
                 "effort": "high",
                 "exclude": false
               },
-              "session_id": "ouroboros-session-254615c202ffb1309fea7d9e5316083e"
+              "session_id": "ouroboros-session-254615c202ffb1309fea7d9e5316083e",
+              "plugins": [
+                {
+                  "id": "context-compression",
+                  "enabled": false
+                }
+              ]
             }
           },
-          "value_sha256": "4fcb56bc34913ce3fae7561f4e892068e8656b7359c94de0a74484c37dd40f1e"
+          "value_sha256": "28b3262c725ac49bd87d80200a229532c6b203c453e40a8448c91a9d199c11b8"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -1640,7 +1754,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "5123c189414df91b972f8d20078a251c6b26563d52feb572364a70836d591302",
               "accepted_profile_fingerprint": "5123c189414df91b972f8d20078a251c6b26563d52feb572364a70836d591302",
-              "candidate_sha256": "e430a01d4e8363513e703af1967143deed81b76fca8b96d197c471e98a745d51",
+              "candidate_sha256": "56cfaa6c3cfb4015af32e2e1764d0afea3a9b6402898596ea5c340afc4d7542a",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -1666,6 +1780,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "provider": {
                   "require_parameters": true
                 },
@@ -1730,7 +1850,7 @@
                 }
               ]
             },
-            "payload_sha256": "e430a01d4e8363513e703af1967143deed81b76fca8b96d197c471e98a745d51"
+            "payload_sha256": "56cfaa6c3cfb4015af32e2e1764d0afea3a9b6402898596ea5c340afc4d7542a"
           }
         ],
         "physical_attempts": [
@@ -1738,8 +1858,8 @@
             "source": "llm.chat",
             "model": "anthropic/claude-sonnet-4.6",
             "provider": "openrouter",
-            "candidate_raw_sha256": "e430a01d4e8363513e703af1967143deed81b76fca8b96d197c471e98a745d51",
-            "candidate_raw_size_bytes": 737,
+            "candidate_raw_sha256": "56cfaa6c3cfb4015af32e2e1764d0afea3a9b6402898596ea5c340afc4d7542a",
+            "candidate_raw_size_bytes": 794,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 4,
@@ -1842,7 +1962,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
               "accepted_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
-              "candidate_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
+              "candidate_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -1877,6 +1997,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "reasoning": {
                   "effort": "medium",
                   "exclude": false
@@ -1896,7 +2022,7 @@
               ],
               "model": "x-ai/grok-4.5"
             },
-            "payload_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1"
+            "payload_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340"
           }
         ],
         "pricing_calls": [
@@ -1919,8 +2045,8 @@
             "source": "llm.chat",
             "model": "x-ai/grok-4.5",
             "provider": "openrouter",
-            "candidate_raw_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
-            "candidate_raw_size_bytes": 271,
+            "candidate_raw_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
+            "candidate_raw_size_bytes": 328,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 4,
@@ -2019,7 +2145,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
               "accepted_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
-              "candidate_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
+              "candidate_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -2045,6 +2171,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "reasoning": {
                   "effort": "medium",
                   "exclude": false
@@ -2064,7 +2196,7 @@
               ],
               "model": "x-ai/grok-4.5"
             },
-            "payload_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1"
+            "payload_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340"
           }
         ],
         "pricing_calls": [
@@ -2087,8 +2219,8 @@
             "source": "llm.chat",
             "model": "x-ai/grok-4.5",
             "provider": "openrouter",
-            "candidate_raw_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
-            "candidate_raw_size_bytes": 271,
+            "candidate_raw_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
+            "candidate_raw_size_bytes": 328,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 4,
@@ -2200,7 +2332,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
               "accepted_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
-              "candidate_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
+              "candidate_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -2226,6 +2358,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "reasoning": {
                   "effort": "medium",
                   "exclude": false
@@ -2246,7 +2384,7 @@
               "model": "x-ai/grok-4.5",
               "timeout": 33.0
             },
-            "payload_sha256": "d84fb776e88a4b00cd851b3665626b0474aed02c389ab10b667aceb203036e37"
+            "payload_sha256": "a152795cad004037d0b792a627a58446c09057e9b5a1cac845cfaa34df0b291d"
           }
         ],
         "physical_attempts": [
@@ -2254,8 +2392,8 @@
             "source": "llm.chat",
             "model": "x-ai/grok-4.5",
             "provider": "openrouter",
-            "candidate_raw_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
-            "candidate_raw_size_bytes": 271,
+            "candidate_raw_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
+            "candidate_raw_size_bytes": 328,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 4,
@@ -2406,7 +2544,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "1efc6fdc0d589dce36f8cc63ac75ecd15e154c1c2fe05407b0e37fbabc3efce5",
               "accepted_profile_fingerprint": "1efc6fdc0d589dce36f8cc63ac75ecd15e154c1c2fe05407b0e37fbabc3efce5",
-              "candidate_sha256": "18aa195e409cc792cf5212e3f6d3ba66df62579ee1b17d88f7f74390f2363466",
+              "candidate_sha256": "f6ca476ddbac2ddadf7660c681c76faf6fe7d793df0fe33587698e723fa892e9",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -2432,6 +2570,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "reasoning": {
                   "effort": "medium",
                   "exclude": false
@@ -2480,7 +2624,7 @@
                 }
               ]
             },
-            "payload_sha256": "18aa195e409cc792cf5212e3f6d3ba66df62579ee1b17d88f7f74390f2363466"
+            "payload_sha256": "f6ca476ddbac2ddadf7660c681c76faf6fe7d793df0fe33587698e723fa892e9"
           }
         ],
         "physical_attempts": [
@@ -2488,8 +2632,8 @@
             "source": "llm.chat",
             "model": "x-ai/grok-4.5",
             "provider": "openrouter",
-            "candidate_raw_sha256": "18aa195e409cc792cf5212e3f6d3ba66df62579ee1b17d88f7f74390f2363466",
-            "candidate_raw_size_bytes": 566,
+            "candidate_raw_sha256": "f6ca476ddbac2ddadf7660c681c76faf6fe7d793df0fe33587698e723fa892e9",
+            "candidate_raw_size_bytes": 623,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 4,
@@ -2612,7 +2756,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
               "accepted_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
-              "candidate_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
+              "candidate_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -2638,6 +2782,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "reasoning": {
                   "effort": "medium",
                   "exclude": false
@@ -2657,7 +2807,7 @@
               ],
               "model": "x-ai/grok-4.5"
             },
-            "payload_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1"
+            "payload_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340"
           }
         ],
         "physical_attempts": [
@@ -2665,8 +2815,8 @@
             "source": "llm.chat",
             "model": "x-ai/grok-4.5",
             "provider": "openrouter",
-            "candidate_raw_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
-            "candidate_raw_size_bytes": 271,
+            "candidate_raw_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
+            "candidate_raw_size_bytes": 328,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 4,
@@ -2773,7 +2923,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
               "accepted_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
-              "candidate_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
+              "candidate_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -2799,6 +2949,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "reasoning": {
                   "effort": "medium",
                   "exclude": false
@@ -2818,7 +2974,7 @@
               ],
               "model": "x-ai/grok-4.5"
             },
-            "payload_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1"
+            "payload_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340"
           }
         ],
         "physical_attempts": [
@@ -2826,8 +2982,8 @@
             "source": "llm.chat",
             "model": "x-ai/grok-4.5",
             "provider": "openrouter",
-            "candidate_raw_sha256": "f1b47abdc717d4734c08a823b6396cdd0d044f43637f54b397556190e9daadd1",
-            "candidate_raw_size_bytes": 271,
+            "candidate_raw_sha256": "7c6b7e796141eb99f39e163b182b1f80ed550af467591659f7cf504a13fa5340",
+            "candidate_raw_size_bytes": 328,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 5,
@@ -3008,7 +3164,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "5123c189414df91b972f8d20078a251c6b26563d52feb572364a70836d591302",
               "accepted_profile_fingerprint": "5123c189414df91b972f8d20078a251c6b26563d52feb572364a70836d591302",
-              "candidate_sha256": "405c9475c8198e3b05aa644766398a06223d85c47ec287897fbb0cbb8c83317e",
+              "candidate_sha256": "66d8a73219680a355497e1f4d851fb940b7c0797f39f1835e8f32442fcd11c1d",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -3034,6 +3190,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "provider": {
                   "require_parameters": true
                 },
@@ -3122,7 +3284,7 @@
                 }
               ]
             },
-            "payload_sha256": "405c9475c8198e3b05aa644766398a06223d85c47ec287897fbb0cbb8c83317e"
+            "payload_sha256": "66d8a73219680a355497e1f4d851fb940b7c0797f39f1835e8f32442fcd11c1d"
           }
         ],
         "physical_attempts": [
@@ -3130,8 +3292,8 @@
             "source": "llm.chat",
             "model": "anthropic/claude-sonnet-4.6",
             "provider": "openrouter",
-            "candidate_raw_sha256": "405c9475c8198e3b05aa644766398a06223d85c47ec287897fbb0cbb8c83317e",
-            "candidate_raw_size_bytes": 885,
+            "candidate_raw_sha256": "66d8a73219680a355497e1f4d851fb940b7c0797f39f1835e8f32442fcd11c1d",
+            "candidate_raw_size_bytes": 942,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 4,
@@ -3244,7 +3406,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
               "accepted_profile_fingerprint": "19c811f5ac19e7306291f6772dff68541a405d7d1b31d3065e4f812783667bf5",
-              "candidate_sha256": "6f2d90a0440d1604e7ea4a1467adcf2adb94127b312b0cd047f59b8112a253b8",
+              "candidate_sha256": "051bf6cc123ec9ec1cbd1058e9b04affe02f9dad1efce1da2145b8c957cfc3cc",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -3270,6 +3432,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "reasoning": {
                   "effort": "xhigh",
                   "exclude": false
@@ -3284,7 +3452,7 @@
               ],
               "model": "x-ai/grok-4.5"
             },
-            "payload_sha256": "6f2d90a0440d1604e7ea4a1467adcf2adb94127b312b0cd047f59b8112a253b8"
+            "payload_sha256": "051bf6cc123ec9ec1cbd1058e9b04affe02f9dad1efce1da2145b8c957cfc3cc"
           }
         ],
         "physical_attempts": [
@@ -3292,8 +3460,8 @@
             "source": "llm.chat",
             "model": "x-ai/grok-4.5",
             "provider": "openrouter",
-            "candidate_raw_sha256": "6f2d90a0440d1604e7ea4a1467adcf2adb94127b312b0cd047f59b8112a253b8",
-            "candidate_raw_size_bytes": 150,
+            "candidate_raw_sha256": "051bf6cc123ec9ec1cbd1058e9b04affe02f9dad1efce1da2145b8c957cfc3cc",
+            "candidate_raw_size_bytes": 207,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 4,
@@ -3432,7 +3600,7 @@
               "reason_code": "requested_wire_form",
               "source_profile_fingerprint": "5123c189414df91b972f8d20078a251c6b26563d52feb572364a70836d591302",
               "accepted_profile_fingerprint": "5123c189414df91b972f8d20078a251c6b26563d52feb572364a70836d591302",
-              "candidate_sha256": "466313bb0d49bcab44fc6dbe525dd551a4cb061e004e207a2ddbbf5115a9338a",
+              "candidate_sha256": "31f79b98c1e8796a55626f77e30eab0bbf85b5e454f04c82f560159f82a8820e",
               "ladder_ordinal": 1,
               "applied_actions": [],
               "task_local": false,
@@ -3458,6 +3626,12 @@
             },
             "payload": {
               "extra_body": {
+                "plugins": [
+                  {
+                    "enabled": false,
+                    "id": "context-compression"
+                  }
+                ],
                 "provider": {
                   "require_parameters": true
                 },
@@ -3510,7 +3684,7 @@
                 }
               ]
             },
-            "payload_sha256": "466313bb0d49bcab44fc6dbe525dd551a4cb061e004e207a2ddbbf5115a9338a"
+            "payload_sha256": "31f79b98c1e8796a55626f77e30eab0bbf85b5e454f04c82f560159f82a8820e"
           }
         ],
         "physical_attempts": [
@@ -3518,8 +3692,8 @@
             "source": "llm.chat",
             "model": "anthropic/claude-sonnet-4.6",
             "provider": "openrouter",
-            "candidate_raw_sha256": "466313bb0d49bcab44fc6dbe525dd551a4cb061e004e207a2ddbbf5115a9338a",
-            "candidate_raw_size_bytes": 586,
+            "candidate_raw_sha256": "31f79b98c1e8796a55626f77e30eab0bbf85b5e454f04c82f560159f82a8820e",
+            "candidate_raw_size_bytes": 643,
             "candidate_measurement_kind": "canonical_json_v1",
             "state": "settled",
             "transitions": 4,

@@ -8,6 +8,7 @@
 import { fetchJson, jsonPost } from './api_client.js';
 import { tr } from './i18n.js';
 import { bindMenu } from './ui_interactions.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml, setResult } from './ui_primitives.js';
 import { copyTextToClipboard, openExternalViaHostBridge, revealNewRow } from './ui_helpers.js';
 import { safeExternalUrl } from './utils.js';
@@ -289,7 +290,7 @@ export function signInRowsHtml(service, { results = new Map(), confirm = null } 
         return `<div class="ui-row settings-row" data-sign-in-row="${escapeHtml(account.key)}">
             <p class="ui-row-title">${authored(nameOf(account))}${via}</p>
             <p class="ui-row-meta">${facts.map((fact) => `<span>${fact}</span>`).join(' ')}</p>
-            <div class="ui-row-actions">${view.needs && !service.admission ? act('begin', words('again', 'Sign in again'), { account: account.key }) : ''}<button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-label="${more}" data-sign-in-act="menu" data-sign-in-account="${escapeHtml(account.key)}">⋮</button></div>
+            <div class="ui-row-actions">${view.needs && !service.admission ? act('begin', words('again', 'Sign in again'), { account: account.key }) : ''}<button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-haspopup="menu" aria-expanded="false" title="${more}" aria-label="${more}" data-sign-in-act="menu" data-sign-in-account="${escapeHtml(account.key)}">${SHELL_ICONS.more}</button></div>
             ${resultHtml(account.key, results.get(account.key), true)}
         </div>${confirm?.key === account.key ? confirmTray(service, account, confirm.what) : ''}`;
     }).join('') || `<p class="settings-card-note">${html('none', 'No account is signed in.')}</p>`;

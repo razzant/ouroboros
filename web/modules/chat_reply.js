@@ -74,11 +74,13 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     let search = null;  // the room's search (below), whose open surface the clearance counts
     const selection = bindExcerptAction({ feed, present, choose: (row, excerpt) => start({ ...bubbleRef(row), excerpt }) });
     const bubbleActions = bindBubbleActions({ feed, registry: actions, onDomWrite });
+    // The room's bar: a Project panel's, else its page's.
+    const roomBar = () => feed.closest('.project-panel')?.querySelector('.project-panel-bar')
+        || feed.closest('.page, .chat-instance-panel')?.querySelector('.chat-page-header, .chat-panel-statusbar');
     // How much of the feed's top the room's header (and an open search, chat_search.js) covers: a placed row lands
     // under them, not behind them.
     const headerClearance = () => {
-        const header = feed.closest('.project-panel')?.querySelector('.project-panel-bar')
-            || feed.closest('.page, .chat-instance-panel')?.querySelector('.chat-page-header, .chat-panel-statusbar');
+        const header = roomBar();
         // What the reader sees begins below the bar and its frosted edge (readBand): a placed row lands below that too.
         const bottom = Math.max(readBand(feed, header, null).top, search?.cover()?.getBoundingClientRect().bottom || 0);
         return Math.max(HEADER_CLEARANCE, bottom - feed.getBoundingClientRect().top + 12);
@@ -122,8 +124,10 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     // What of the feed a reader sees below: the composer is drawn over the feed's foot.
     const band = () => readBand(feed, null, composerArea);
     const decks = createRelayDecks({ feed, chatId, onDomWrite, reading, clearance: headerClearance, band, place });
-    // The room's search lands through the same reveal, leaving the keyboard in its field (chat_search.js).
-    search = createChatSearch({ chatId, feed, present, onLayout: () => onDomWrite(fitSearch),
+    // The room's search lands through the same reveal, leaving the keyboard in its field (chat_search.js). Open, it
+    // covers the room as its work list does, which its bar says: the room's own news waits (room_notice.js).
+    search = createChatSearch({ chatId, feed, present,
+        onLayout: () => { onDomWrite(fitSearch); roomBar()?.toggleAttribute('data-find-open', search.isOpen); },
         reveal: (address, isCurrent, locate) => reveal(address, isCurrent, null, { focus: false, locate }) });
     let destroyed = false;
     // `held`: the reader's own live-edge intent while a reveal is pending (a reveal sets stick false itself).
@@ -565,7 +569,11 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             }
             if (quote) sender?.after(quote);
             mountControl(bubble);
-            if (row?.relay && bubble.dataset.systemType === 'relay_entry') decks.adopt(bubble, row, Boolean(relay));
+            if (row?.relay && bubble.dataset.systemType === 'relay_entry') {
+                const quoted = relay?.dataset.mode === 'relay' ? relay.dataset.relayAct !== '1'
+                    : Boolean(relay?.querySelector('.chat-quote[data-mode="relay"]:not([data-relay-act])'));
+                decks.adopt(bubble, row, quoted, Boolean(relay));
+            }
         },
         /** A row built outside addMessage (media, files, links, a question card), or revised in place: its address makes it a reply/action target. */
         stamp(bubble, row) {

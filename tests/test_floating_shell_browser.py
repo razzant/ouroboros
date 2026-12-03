@@ -164,7 +164,8 @@ def test_project_header_reserve_is_spent_once_in_each_flow_state(shell_ui):
     page.wait_for_selector("#project-panel .rw-trigger")
     page.wait_for_timeout(400)
     # A room's history facts live at its feed's edge and its events in the page's notice: the Project's header keeps
-    # one reserve, the bar's, in each flow state.
+    # one reserve, the bar's, in each state; with the keyboard up the feed still passes under the floating bar (owner
+    # 27.11, the keyboard's variant A).
     states = page.evaluate("""() => {
         const panel = document.querySelector('#project-panel'), bar = panel.querySelector('.project-panel-bar');
         const feed = panel.querySelector('.chat-messages');
@@ -176,8 +177,8 @@ def test_project_header_reserve_is_spent_once_in_each_flow_state(shell_ui):
     }""")
     record(f"project-flow-{shell_ui['engine']}", states)
     assert states["normal"]["feedPadding"] >= 50
-    assert states["keyboard"]["feedPadding"] == 0, states
-    assert abs(states["keyboard"]["feedTop"] - states["keyboard"]["barBottom"]) <= 1, states
+    assert states["keyboard"]["feedPadding"] == states["normal"]["feedPadding"], states
+    assert states["keyboard"]["feedTop"] < states["keyboard"]["barBottom"] - 40, ("the feed runs under the bar", states)
 
 
 def test_hidden_main_does_not_take_visible_projects_notice(shell_ui):

@@ -291,15 +291,23 @@ def history_import_rooms(root, chat_ids):
     as their endpoint does (``dialogue_provenance.in_reading_order``). Main (1, or no chat id)
     never reads by time; its reads leave arrivals out.
     """
-    chats = sorted({int(chat) for chat in chat_ids if chat is not None} - {1})
+    chats = {int(chat) for chat in chat_ids if chat is not None} - {1}
     if not chats or not dialogue_store.present(root):
         return set()
     with dialogue_store.transaction(root, write=False) as conn:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='dialogue_place_imported'").fetchone():
-            return {chat for chat in chats if conn.execute(f"SELECT 1 FROM dialogue INDEXED BY dialogue_place_imported "
-                                                           f"WHERE {_IMPORTED} AND chat_id=? LIMIT 1", (chat,)).fetchone()}
-        held = {row[0] for row in conn.execute(
-            f"SELECT DISTINCT chat_id FROM dialogue INDEXED BY dialogue_kind WHERE {_IMPORTED}")}
+        return import_rooms_in(conn, chats)
+
+
+def import_rooms_in(conn, chat_ids):
+    """``history_import_rooms`` inside a caller's read transaction (one snapshot with the caller's own reads)."""
+    chats = sorted({int(chat) for chat in chat_ids if chat is not None} - {1})
+    if not chats:
+        return set()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='dialogue_place_imported'").fetchone():
+        return {chat for chat in chats if conn.execute(f"SELECT 1 FROM dialogue INDEXED BY dialogue_place_imported "
+                                                       f"WHERE {_IMPORTED} AND chat_id=? LIMIT 1", (chat,)).fetchone()}
+    held = {row[0] for row in conn.execute(
+        f"SELECT DISTINCT chat_id FROM dialogue INDEXED BY dialogue_kind WHERE {_IMPORTED}")}
     return set(chats) & held
 
 

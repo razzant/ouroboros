@@ -19,7 +19,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
-from ouroboros.llm_messages import DISPLAY_KEY, project_local_system_prefix
+from ouroboros.llm_messages import DISPLAY_KEY, normalize_replayed_tool_call_arguments, project_local_system_prefix
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -201,9 +201,11 @@ class _LocalLaneMixin:
         candidate's serving facts are bound to that endpoint: a count from a manager
         listening elsewhere stays uncertain rather than describing another server."""
         messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
-        clean_messages = self._strip_openrouter_roundtrip_metadata(
-            self._copy_messages_with_cache_policy(
-                messages, allow_message_cache_control=False, flatten_tool_content_blocks=True,
+        clean_messages = normalize_replayed_tool_call_arguments(
+            self._strip_openrouter_roundtrip_metadata(
+                self._copy_messages_with_cache_policy(
+                    messages, allow_message_cache_control=False, flatten_tool_content_blocks=True,
+                )
             )
         )
         # Our llama.cpp lane is launched without a vision handler: keep base64 out

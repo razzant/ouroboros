@@ -76,12 +76,13 @@ function fakeServer(routes, values = {}) {
 }
 
 /** Mount `path` the way the shell does and show it; `asked` collects the questions the page asked first. */
-async function open(t, path, { values = {}, answer = true, routes = {} } = {}) {
+async function open(t, path, { values = {}, answer = true, routes = {}, configure = () => {} } = {}) {
     forgetSettingRows();
     forgetUnsavedRules();
     const env = setup(t);
     const server = fakeServer(env.routes, values);
     for (const [route, body] of Object.entries(routes)) env.routes.set(route, response(body));
+    configure(server, env.routes);
     const asked = [];
     const opened = [];
     const container = new NodeStub();
@@ -139,7 +140,7 @@ test('the Safety scale reads Off, Outgoing, + Commands wherever it is drawn, and
     for (const id of ['OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE']) {
         assert.deepEqual(page.row(id).querySelectorAll('[data-setting-value]').map((button) => button.textContent), ['Off', 'Outgoing', '+ Commands']);
     }
-    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Shell commands and scripts are read first too. File edits are not.');
+    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.');
     assert.equal(page.meta('OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'), 'Messages, posts, skills, connectors and starting work are read first.');
     // No module of the client spells the old labels of this scale beside its stored values.
     for (const name of fs.readdirSync(new URL('../modules/', import.meta.url)).filter((file) => file.endsWith('.js'))) {
@@ -148,6 +149,102 @@ test('the Safety scale reads Off, Outgoing, + Commands wherever it is drawn, and
     }
     // The Access levels and the autonomy words keep their names.
     assert.deepEqual(rowById('OUROBOROS_RUNTIME_MODE').control.options.map((option) => option.label), ['Light', 'Advanced', 'Pro', 'Cyber Pro']);
+});
+
+test('Permissions paints both Safety sources, drops the old source on press, and waits for a missing level', async (t) => {
+    const own = 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE';
+    const owner = 'OUROBOROS_SAFETY_MODE';
+    const route = '/api/owner/safety-mode';
+    const write = deferred();
+    let known = true;
+    const page = await open(t, 'permissions', { values: { [owner]: 'light', [own]: 'full' },
+        configure(server, routes) {
+            const document = server.document;
+            server.document = () => {
+                const data = document();
+                data._meta.policy_state.supervisor = { next_task: data[owner], source: data[owner] === 'light' ? 'environment' : 'saved' };
+                data._meta.policy_state.consciousness_supervisor = known
+                    ? { next_task: data[own], source: 'saved' } : { source: 'unknown' };
+                if (!known) delete data[own];
+                return data;
+            };
+            const send = routes.get(route);
+            routes.set(route, async (...args) => { await write.promise; return send(...args); });
+        } });
+    assert.match(page.meta(owner), /read first\. From the launch environment\.$/);
+    assert.match(page.meta(own), /ordinary file edits\. Saved in Settings\.$/);
+    known = false;
+    await page.shown();
+    assert.equal(page.meta(own), 'Could not read the Safety level. Reopen Settings to try again.');
+    assert.equal(page.option(own, 'full').disabled, true);
+    assert.equal(page.option(owner, 'full').disabled, false);
+    known = true;
+    await page.shown();
+    assert.equal(page.option(own, 'full').disabled, false);
+
+    const press = page.press(page.option(owner, 'full'));
+    await settle();
+    try {
+        assert.match(page.meta(owner), /^Also checks selected commands and inline scripts\./);
+        assert.doesNotMatch(page.meta(owner), /From the launch environment/);
+    } finally {
+        write.resolve();
+        await press;
+    }
+    assert.deepEqual(page.server.writes(route), [{ mode: 'full' }]);
+    assert.match(page.meta(owner), /Saved in Settings\.$/);
+});
+
+test('Permissions lets the owner settle a readable pending level and still asks before a possible lowering', async (t) => {
+    const own = 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE';
+    const route = '/api/owner/safety-mode';
+    const page = await open(t, 'permissions', { answer: false, values: { [own]: undefined },
+        configure(server) {
+            const document = server.document;
+            server.document = () => {
+                const data = document();
+                if (data[own] === undefined) {
+                    delete data[own];
+                    data._meta.policy_state.consciousness_supervisor = {
+                        source: 'unknown', after_legacy_upgrade: 'light', without_legacy_upgrade: 'off' };
+                } else {
+                    data._meta.policy_state.consciousness_supervisor = { source: 'saved', next_task: data[own] };
+                }
+                return data;
+            };
+        } });
+    assert.match(page.meta(own), /Outgoing if Settings initializes this level, otherwise Off\. Choose a level for new tasks\./);
+    assert.deepEqual(page.row(own).querySelectorAll('[data-setting-value]')
+        .map((button) => [button.getAttribute('aria-pressed'), button.disabled]),
+        [['false', false], ['false', false], ['false', false]]);
+    await page.press(page.option(own, 'off'));
+    assert.equal(page.asked.length, 1);
+    assert.equal(page.asked[0].danger, true);
+    assert.match(page.asked[0].body, /could be Outgoing.*may lower coverage/);
+    assert.deepEqual(page.server.writes(route), [], 'declining leaves the existing coverage unchanged');
+    await page.press(page.option(own, 'full'));
+    assert.equal(page.asked.length, 1, 'the stronger level needs no lower-level confirmation');
+    assert.equal(page.server.writes(route).length, 1);
+    assert.equal(page.server.writes(route)[0].mode, 'full');
+    assert.equal(page.option(own, 'full').getAttribute('aria-pressed'), 'true');
+    assert.match(page.meta(own), /Saved in Settings\.$/);
+});
+
+test('Permissions explains why a failed policy projection has no operable Safety level', async (t) => {
+    const own = 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE';
+    const page = await open(t, 'permissions', { configure(server) {
+        const document = server.document;
+        server.document = () => {
+            const data = document();
+            delete data._meta.policy_state;
+            delete data[own];
+            return data;
+        };
+    } });
+    assert.equal(page.meta(own), 'Could not read the Safety level. Reopen Settings to try again.');
+    assert.equal(page.option(own, 'full').disabled, true);
+    await page.press(page.option(own, 'full'));
+    assert.deepEqual(page.server.writes('/api/owner/safety-mode'), []);
 });
 
 test('Access is four choices, each with its line; its meta says both values while a restart waits and one line otherwise', async (t) => {
@@ -240,6 +337,12 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     const page = await open(t, 'permissions', { values: { OUROBOROS_MODEL_SAFETY: 'anthropic::claude-opus-5.5' } });
     assert.deepEqual(page.container.querySelectorAll('.settings-card-title').map((title) => title.textContent),
         ['What it may change', 'Who watches its actions', 'Who checks its results', 'Trust it without asking']);
+    // Shown whatever level is chosen: reading a step is not confining it.
+    const supervisorCard = page.row('OUROBOROS_SAFETY_MODE').closest('.settings-card');
+    assert.equal(supervisorCard.querySelector('.settings-card-lead').textContent,
+        'The Safety Supervisor is a second model that checks selected actions before they run. It does not limit what a running program can access.');
+    assert.equal(page.meta('permissions:rules'),
+        'Ouroboros reads them every time; the Supervisor reads them when it checks an action.');
     assert.deepEqual(page.container.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), [
         'OUROBOROS_RUNTIME_MODE', 'OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', 'permissions:rules', 'permissions:supervisor',
         'permissions:second-check', 'OUROBOROS_TASK_REVIEW_MODE', 'OUROBOROS_REVIEW_MAX_CYCLES', 'permissions:reviewers',
@@ -433,6 +536,8 @@ test('Your rules: its own Save, the server\'s refusal on the page with the text 
     const result = page.container.querySelector('[data-editor-result]');
     const type = async (text) => { field.value = text; await field.fire('input', { target: field }); };
     assert.equal(field.value, 'Ask before paying.');
+    assert.equal(page.row('OUROBOROS_SAFETY_OWNER_RULES').querySelector('.settings-card-lead').textContent,
+        'Standing rules in your own words. Ouroboros reads them every time; the Safety Supervisor reads them when it checks an action.');
     assert.match(page.container.textContent, /Running work keeps the text it started with\./);
     await type('Ask before paying.\nNever email my clients.');
     assert.deepEqual(page.server.posts, [], 'typing sends nothing');
@@ -781,6 +886,26 @@ test('the home opens every one of these pages by the path its row names', () => 
         assert.equal(settingsPageFor(path).prefix, path);
     }
     assert.equal(settingsPageFor('computer/advanced').prefix, 'computer/advanced', 'the longest prefix serves a page under Host computer');
+});
+
+test('Appearance: how size works on this surface is said once, in the Size row after its one line', async (t) => {
+    // #4375 item 2 (owner 27.11.2026): where the browser keeps the size, its keys are named where the size is looked for;
+    // where the app or the screen sets it, the slider stays beside the same note.
+    const page = await open(t, 'appearance');
+    const size = page.row('appearance:size');
+    const notes = page.container.querySelectorAll('[data-interface-size-note]');
+    assert.equal(notes.length, 1, 'one note on the page');
+    assert.equal(size.querySelector('.ui-row-meta').querySelector('[data-interface-size-note]'), notes[0]);
+    assert.equal(page.container.querySelectorAll('.settings-card-note').some((node) => node.matches('[data-interface-size-note]')), false);
+    // This test's window is a browser on a computer: no slider, so the row keeps no end column.
+    assert.equal(size.querySelector('[data-interface-size-row]').hidden, true);
+    assert.equal(size.hasAttribute('data-no-actions'), true);
+    assert.match(notes[0].textContent, /^This browser sets the size of the page/);
+    assert.equal(page.row('appearance:theme').hasAttribute('data-no-actions'), false, 'the strip beside Theme keeps its place');
+    // Where the slider stands, it is described by the row's caption and this note, as Language's select by its own.
+    const described = (size.querySelector('[data-interface-size-input]').getAttribute('aria-describedby') || '').split(/\s+/);
+    assert.deepEqual(described.map((id) => page.container.querySelector(`[id="${id}"]`)),
+        [size.querySelector('[data-setting-meta]'), notes[0]]);
 });
 
 test('a switch a page draws by hand is stamped as a switch, so a narrow row keeps it at its end', async (t) => {

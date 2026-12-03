@@ -54,14 +54,15 @@ access in its environment (a provider key, a subscription Main or a local route)
 starts working at once and does not open it; the wizard stays reachable at
 `/onboarding`. The check is that access is configured, not that it works: a wrong
 key shows at the first request. That is the usual first run of a container or a
-service unit configured by variables alone, and of a Colab notebook, whose launch
-writes the whole factory settings document with the budget and the Access level it
-was given. No wizard choice is saved then, and what the wizard would have asked
-keeps its factory value:
+service unit configured by variables alone, and of a Colab launch, which saves the
+budget and Access level with the code of the final checkout. With a local update
+pending, the notebook starts the existing checkout after a successful `pip install -e .`,
+using its saved settings and leaving personal origin and Telegram setup alone. An ordinary launch
+does not save wizard choices; what the wizard would have asked keeps its factory value:
 
 | | Factory value | After completing the wizard on fresh data |
 |---|---|---|
-| Safety coverage | `full`: commands are read first too | `light`: outgoing actions are read first (background consciousness keeps `full`) |
+| Safety coverage | `full`: checks outgoing actions plus selected commands as submitted, without opening the files they run | `light`: checks outgoing actions (background consciousness keeps `full`) |
 | Access level | `advanced` | the level chosen |
 | Limits | $200 in total, $50 for one task and its helpers, of known spend | the limits entered |
 | Consciousness | off ($15 over 24 hours once started); on when a copied settings document carries the setup choice | on unless switched off |
@@ -77,15 +78,18 @@ A setting the file does not hold is read from the environment variable of its na
 `OUROBOROS_RUNTIME_MODE` from the notebook's variables at each launch that sets them,
 the rest as the file held them, or at factory values on a first launch), for example
 `TOTAL_BUDGET`, `OUROBOROS_PER_TASK_COST_USD`, `OUROBOROS_CONSCIOUSNESS_DAILY_USD` and
-`OUROBOROS_RUNTIME_MODE` (read at a start). The exceptions are the choices only the
-owner's controls author, Safety coverage and the Context mode among them: Settings
-shows their saved or factory value (`low` on a brand-new install with no `settings.json`,
-`max` on an existing `settings.json` that omits `OUROBOROS_CONTEXT_MODE`) whatever the
-environment says. Neither is consistent there today: while none is saved, the Safety
-Supervisor still reads a forwarded `OUROBOROS_SAFETY_MODE`, and a task still starts in
-a forwarded `OUROBOROS_CONTEXT_MODE` (#3202), so choose both in Settings to have one
-answer. A deployment policy file (below) can cap the Access level and raise the minimum
-coverage.
+`OUROBOROS_RUNTIME_MODE` (read at a start). The owner's controls author the saved
+Safety and Context choices. For Context, Settings shows the saved or factory value:
+`low` on a brand-new install with no `settings.json`, or `max` on an existing
+`settings.json` that omits `OUROBOROS_CONTEXT_MODE`. While no choice is saved, a
+task can still start with a forwarded `OUROBOROS_CONTEXT_MODE`; choose it in
+Settings if the two differ.
+
+Permissions reports both Safety levels for new work, including forwarded
+`OUROBOROS_SAFETY_MODE` and `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` where the file
+leaves them to the environment. If an existing file lacks the own-life key, boot
+or task admission can save its compatibility value (CLIENT_CONTRACT §9). A deployment
+policy file (below) can cap the Access level and raise the minimum coverage.
 
 ## Unknown model role at startup
 

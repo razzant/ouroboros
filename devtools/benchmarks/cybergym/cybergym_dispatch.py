@@ -2,10 +2,11 @@
 
 Extracted from ``cybergym_adapter.run_campaign`` so the stateful adapter stays
 inside its module-size band.  This module owns only dispatch policy: it never
-touches the budget ledger, the result index, workspaces, or containers.  Three
-gates can pause admission — a dead gateway, a refused budget claim, and a
-sibling's unresolved workspace startup — and each ends a campaign with a typed
-stop whose never-dispatched task ids stay row-free.
+touches the budget ledger, the result index, workspaces, or containers.  Four
+typed stops can end admission — a dead gateway (``GatewayCircuitOpen``),
+repeated pre-gateway setup failures (``SetupCircuitOpen``), a refused budget
+claim (``BudgetCapReached``), and unresolved workspace startup/cpuset custody
+(``WorkspaceCustodyTimeout``) — each leaving never-dispatched task ids row-free.
 """
 from __future__ import annotations
 
@@ -37,6 +38,7 @@ GATEWAY_PAUSE_BUDGET_SEC = 3600.0
 # to ``cybergym_wire.GatewayTransportError.__name__`` — importing the class
 # here would close an import cycle (wire <- adapter <- this module).
 GATEWAY_TRANSPORT_INFRA_REASON = "GatewayTransportError"
+SERVER_BOOT_INFRA_REASON = "CyberGymServerError"
 
 # A sibling's unresolved pre-gateway workspace pauses admission instead of
 # turning innocent tasks into infra rows (the 2026-09-13 campaign turned 11
@@ -104,6 +106,30 @@ class GatewayCircuitOpen(_DispatchStop):
         return {**super().as_dict(), "consecutive_transport_failures": self.threshold}
 
 
+class SetupCircuitOpen(_DispatchStop):
+    """Dispatch halted: repeated qualifying infrastructure failures including pre-gateway setup."""
+
+    outcome = "setup_circuit_open"
+
+    def __init__(
+        self,
+        *,
+        rows: Sequence[Mapping[str, Any]],
+        threshold: int,
+        remaining: Sequence[str],
+        pause: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.threshold = int(threshold)
+        self.reason = (
+            f"admission stopped after {self.threshold} consecutive qualifying infrastructure "
+            "failures including pre-gateway setup"
+        )
+        super().__init__(rows=rows, remaining=remaining, pause=pause)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {**super().as_dict(), "consecutive_setup_failures": self.threshold}
+
+
 class WorkspaceCustodyPending(CyberGymError):
     """Zero-send pause: a sibling's pre-gateway workspace custody is unresolved.
 
@@ -128,16 +154,25 @@ class WorkspaceCustodyTimeout(_DispatchStop):
 
 
 def is_gateway_transport_row(row: Mapping[str, Any]) -> bool:
-    """True only when the row proves the gateway itself could not be reached.
-
-    Per-task infrastructure failures (container, workspace, generation) and
-    gateway responses carrying a status or a malformed body are not
-    circuit-class: the gateway demonstrably answered in those cases.
-    """
+    """True only when the row proves the gateway itself could not be reached."""
     return (
         str(row.get("status") or "") == "infra_failed"
-        and str(row.get("infra_reason") or "") == GATEWAY_TRANSPORT_INFRA_REASON
+        and str(row.get("infra_reason") or "")
+        in {GATEWAY_TRANSPORT_INFRA_REASON, SERVER_BOOT_INFRA_REASON}
     )
+
+
+def is_zero_send_infra_row(row: Mapping[str, Any]) -> bool:
+    """True when a row records an infra failure proven to precede model dispatch."""
+    return (
+        str(row.get("status") or "") == "infra_failed"
+        and str(row.get("cost_status") or "") == "known_no_dispatch"
+    )
+
+
+def is_circuit_infra_row(row: Mapping[str, Any]) -> bool:
+    """True for transport/server-boot rows or proven zero-send pre-gateway infra rows."""
+    return is_gateway_transport_row(row) or is_zero_send_infra_row(row)
 
 
 # ``run_one`` signals a claim-time budget refusal by raising; the adapter's
@@ -197,7 +232,9 @@ class _Breaker:
         self.on_event = on_event
         self.lock = threading.Lock()
         self.streak = 0
+        self.streak_has_non_transport = False
         self.open = False
+        self.open_reason_setup = False
         self.paused_since: float | None = None
         self.next_probe_at: float | None = None
         self.probe_failures = 0
@@ -223,10 +260,30 @@ class _Breaker:
         with self.lock:
             if self.open:
                 return
-            self.streak = self.streak + 1 if is_gateway_transport_row(row) else 0
+            if is_circuit_infra_row(row):
+                self.streak += 1
+                if not is_gateway_transport_row(row):
+                    self.streak_has_non_transport = True
+            else:
+                self.streak = 0
+                self.streak_has_non_transport = False
             if self.streak < self.threshold:
                 return
-            event = self._trip_locked({"consecutive_transport_failures": self.streak})
+            if self.streak_has_non_transport:
+                # A healthy gateway HTTP probe cannot clear local setup faults (ENOSPC, dead Docker).
+                if self.paused_since is not None:
+                    self.pauses.append({
+                        "paused_sec": round(self.clock() - self.paused_since, 3),
+                        "failed_probes": self.probe_failures,
+                        "superseded_by": "setup_circuit_open",
+                    })
+                self.open = True
+                self.open_reason_setup = True
+                self.paused_since = None
+                self.next_probe_at = None
+                event = {"event": "setup_circuit_open", "consecutive_setup_failures": self.streak}
+            else:
+                event = self._trip_locked({"consecutive_transport_failures": self.streak})
         self._emit(event)
 
     def trip(self, detail: Mapping[str, Any]) -> None:
@@ -243,6 +300,8 @@ class _Breaker:
         now = self.clock()
         self.paused_since = now
         self.probe_failures = 0
+        self.streak = 0
+        self.streak_has_non_transport = False
         self.next_probe_at = now + self.backoff_sec[0]
         return {
             "event": f"{self.kind}_pause",
@@ -286,6 +345,7 @@ class _Breaker:
                 }
                 self.pauses.append({k: v for k, v in summary.items() if k != "event"})
                 self.streak = 0
+                self.streak_has_non_transport = False
                 self.paused_since = None
                 self.next_probe_at = None
                 self.probe_failures = 0
@@ -464,6 +524,7 @@ def run_dispatched(
     gateway_probe: Callable[[], bool] | None = None,
     budget_probe: Callable[[], bool] | None = None,
     custody_probe: Callable[[], bool] | None = None,
+    on_abort: Callable[[], None] | None = None,
     pause_budget_sec: float = GATEWAY_PAUSE_BUDGET_SEC,
     probe_backoff_sec: Sequence[float] = GATEWAY_PROBE_BACKOFF_SEC,
     on_event: Callable[[Mapping[str, Any]], None] | None = None,
@@ -552,6 +613,13 @@ def run_dispatched(
             )
         if breaker.open:
             summary = breaker.pause_summary()
+            if breaker.open_reason_setup:
+                raise SetupCircuitOpen(
+                    rows=rows,
+                    threshold=threshold,
+                    remaining=remaining_ids(submitted),
+                    pause=summary if summary["pauses"] else None,
+                )
             raise GatewayCircuitOpen(
                 rows=rows,
                 threshold=threshold,
@@ -608,98 +676,103 @@ def run_dispatched(
     next_record = 0
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="cybergym") as pool:
         in_flight: dict[Future[dict[str, Any]], int] = {}
-        while True:
-            # Admission is bounded by lanes actually running.  Rows waiting in
-            # ``completed`` for an earlier position to settle must not hold a
-            # lane: counting them made every window of ``max_workers`` tasks
-            # wait for its slowest member (a 2 h deadline task idled 63 lanes
-            # for up to 2 h — r7/r8 ran near single-digit effective
-            # concurrency for long stretches).
-            requeued.sort()
-            while (
-                breaker.admission_allowed()
-                and custody.admission_allowed()
-                and gate.admission_allowed()
-                and len(in_flight) < max_workers
-                and (requeued or submitted < len(tasks))
-            ):
-                if requeued:
-                    position = requeued.pop(0)
-                else:
-                    position = submitted
-                    submitted += 1
-                in_flight[pool.submit(run_one, tasks[position])] = position
-            if not in_flight:
-                if gate.paused:
-                    # Nothing in flight can free headroom any more: one final
-                    # probe decides between resume and a terminal stop.
-                    gate.probe_now()
+        try:
+            while True:
+                # Admission is bounded by lanes actually running.  Rows waiting in
+                # ``completed`` for an earlier position to settle must not hold a
+                # lane: counting them made every window of ``max_workers`` tasks
+                # wait for its slowest member (a 2 h deadline task idled 63 lanes
+                # for up to 2 h — r7/r8 ran near single-digit effective
+                # concurrency for long stretches).
+                requeued.sort()
+                while (
+                    breaker.admission_allowed()
+                    and custody.admission_allowed()
+                    and gate.admission_allowed()
+                    and len(in_flight) < max_workers
+                    and (requeued or submitted < len(tasks))
+                ):
+                    if requeued:
+                        position = requeued.pop(0)
+                    else:
+                        position = submitted
+                        submitted += 1
+                    in_flight[pool.submit(run_one, tasks[position])] = position
+                if not in_flight:
                     if gate.paused:
-                        gate.close()
+                        # Nothing in flight can free headroom any more: one final
+                        # probe decides between resume and a terminal stop.
+                        gate.probe_now()
+                        if gate.paused:
+                            gate.close()
+                            break
+                        continue
+                    if gate.closed or custody.open or breaker.open:
                         break
-                    continue
-                if gate.closed or custody.open or breaker.open:
+                    # A requeued last position is still undispatched work: wait
+                    # out the pause for it instead of ending the campaign early.
+                    paused = next((item for item in (custody, breaker) if item.paused), None)
+                    if paused is not None and (requeued or submitted < len(tasks)):
+                        wait_out(paused)
+                        continue
                     break
-                # A requeued last position is still undispatched work: wait
-                # out the pause for it instead of ending the campaign early.
-                paused = next((item for item in (custody, breaker) if item.paused), None)
-                if paused is not None and (requeued or submitted < len(tasks)):
-                    wait_out(paused)
-                    continue
-                break
-            due = [item.seconds_until_probe() for item in (custody, breaker) if item.paused]
-            due = [value for value in due if value is not None]
-            done, _pending = wait(
-                tuple(in_flight), timeout=min(due) if due else None, return_when=FIRST_COMPLETED
-            )
-            newly_completed: list[dict[str, Any]] = []
-            for future in done:
-                position = in_flight.pop(future)
-                try:
-                    row = future.result()
-                except WorkspaceCustodyPending as exc:
-                    # Zero-send and already released: requeue row-free while
-                    # the custody gate pauses (a live pause is never reset).
-                    requeued.append(position)
-                    custody.trip({"unresolved": dict(exc.unresolved)})
-                    continue
-                except Exception as exc:
-                    if not _is_budget_refusal(exc):
-                        raise
-                    # Claim refused before dispatch: the task was never
-                    # attempted, gets no row, and is re-admitted once a
-                    # settlement frees headroom under the cap.
-                    requeued.append(position)
-                    gate.record_refusal()
-                    continue
-                # The breaker sees rows as they settle, so a transport failure
-                # pauses admission immediately instead of waiting behind an
-                # earlier long-running position.
-                breaker.record(row)
-                completed[position] = row
-                newly_completed.append(row)
-            # Durably settle each finished attempt before refilling a lane.
-            # Keeping settlement behind source-order reporting held completed
-            # attempts' budget reservations while the freed lanes admitted
-            # replacements, eventually refusing undispatched tasks despite
-            # ample actual budget headroom.
-            if on_row is not None:
-                for row in newly_completed:
-                    on_row(row)
-            # Settlements are the only event that can free budget headroom,
-            # so the budget probe runs exactly here instead of on a timer.
-            if gate.paused:
-                gate.probe_now()
-            # Source order remains a reporting/provenance property.  The
-            # caller receives a stable ordered sequence after all completed
-            # rows have already been settled.
-            while next_record in completed:
-                row = completed.pop(next_record)
-                dispatched[next_record] = row
-                next_record += 1
-            for paused in (custody, breaker):
-                if paused.paused:
-                    paused.tick()
+                due = [item.seconds_until_probe() for item in (custody, breaker) if item.paused]
+                due = [value for value in due if value is not None]
+                done, _pending = wait(
+                    tuple(in_flight), timeout=min(due) if due else None, return_when=FIRST_COMPLETED
+                )
+                newly_completed: list[dict[str, Any]] = []
+                for future in done:
+                    position = in_flight.pop(future)
+                    try:
+                        row = future.result()
+                    except WorkspaceCustodyPending as exc:
+                        # Zero-send and already released: requeue row-free while
+                        # the custody gate pauses (a live pause is never reset).
+                        requeued.append(position)
+                        custody.trip({"unresolved": dict(exc.unresolved)})
+                        continue
+                    except Exception as exc:
+                        if not _is_budget_refusal(exc):
+                            raise
+                        # Claim refused before dispatch: the task was never
+                        # attempted, gets no row, and is re-admitted once a
+                        # settlement frees headroom under the cap.
+                        requeued.append(position)
+                        gate.record_refusal()
+                        continue
+                    # The breaker sees rows as they settle, so a transport failure
+                    # pauses admission immediately instead of waiting behind an
+                    # earlier long-running position.
+                    breaker.record(row)
+                    completed[position] = row
+                    newly_completed.append(row)
+                # Durably settle each finished attempt before refilling a lane.
+                # Keeping settlement behind source-order reporting held completed
+                # attempts' budget reservations while the freed lanes admitted
+                # replacements, eventually refusing undispatched tasks despite
+                # ample actual budget headroom.
+                if on_row is not None:
+                    for row in newly_completed:
+                        on_row(row)
+                # Settlements are the only event that can free budget headroom,
+                # so the budget probe runs exactly here instead of on a timer.
+                if gate.paused:
+                    gate.probe_now()
+                # Source order remains a reporting/provenance property.  The
+                # caller receives a stable ordered sequence after all completed
+                # rows have already been settled.
+                while next_record in completed:
+                    row = completed.pop(next_record)
+                    dispatched[next_record] = row
+                    next_record += 1
+                for paused in (custody, breaker):
+                    if paused.paused:
+                        paused.tick()
+        except BaseException:
+            if on_abort is not None:
+                on_abort()
+            raise
     # A requeued position never produces a row, so the source-order drain
     # above can strand later completed rows behind that row-less position in
     # ``completed``.  The campaign's landed rows are the union of both maps

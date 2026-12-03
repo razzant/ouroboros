@@ -148,11 +148,19 @@ def _staged(line: str) -> Dict[str, Any]:
     return {"key": line[:_KEY], "length": len(line), "sha": _digest(line)}
 
 
+def row_window_fingerprint(room: Any, entry: Tuple[Any, Any, int], rendered: str) -> str:
+    """Bind character coordinates to this room, stored occurrence and exact rendered row."""
+    address, _row, pos = entry
+    return _digest(f"{room}\n{pos}\n{address['row_sha256']}\n{rendered}")
+
+
 def note_read(ctx: Any, room: Any, entries: Sequence[Tuple[Any, Any, int, str]], *, contiguous: bool,
-              window: Optional[Tuple[Tuple[Any, Any, int], int, int, int, str]] = None) -> None:
-    """An exact read produced ``entries`` (``(address, row, pos, rendered line)``, stored order) whole, and perhaps one
-    row's character ``window`` (``(entry, begin, end, total, rendered text)``): staged under the running tool call
-    until an accepted request delivers it (``note_view``). ``contiguous``: the room's consecutive rows."""
+              window: Optional[Tuple[Tuple[Any, Any, int], int, int, int, str, str]] = None) -> None:
+    """Stage whole rendered entries and optionally one window (entry, begin, end, total, text, row fingerprint).
+
+    An accepted request must deliver the staged text (``note_view``). ``contiguous``: the room's consecutive rows.
+    A fingerprint binds the whole rendered row, not just the words in this window.
+    """
     from ouroboros.tool_call_log import current_tool_call_id
 
     if ctx is None or not (entries or window):
@@ -160,8 +168,8 @@ def note_read(ctx: Any, room: Any, entries: Sequence[Tuple[Any, Any, int, str]],
     staged = {"call": current_tool_call_id(), "room": str(room), "contiguous": contiguous,
               "rows": [[int(entry[2]), str(entry[0]["row_sha256"]), _staged(entry[3])] for entry in entries]}
     if window is not None:
-        entry, begin, end, total, text = window
-        staged["window"] = [int(entry[2]), str(entry[0]["row_sha256"]), begin, end, total, _staged(text)]
+        entry, begin, end, total, text, fingerprint = window
+        staged["window"] = [int(entry[2]), begin, end, total, _staged(text), "row:" + fingerprint]
     with _LOCK:
         record_of(ctx)["pending"].append(staged)
 
@@ -225,14 +233,15 @@ def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> N
         if staged.get("node"):
             continue
         whole = [pos for pos, _sha, text in staged["rows"] if _delivered(content, text)]
-        if staged.get("window"):
-            pos, sha, begin, end, total, text = staged["window"]
-            if _delivered(content, text):
-                got = record["windows"].setdefault(sha, {"pos": pos, "room": staged["room"], "total": total, "got": []})
+        if (window := staged.get("window")) and isinstance(window[-1], str) and window[-1].startswith("row:"):
+            # Old staged windows ended in a text receipt, not a rendered-row identity. They never complete a new read.
+            pos, begin, end, total, text, key = window
+            if (end > begin or total == 0) and _delivered(content, text):
+                got = record["windows"].setdefault(key, {"pos": pos, "room": staged["room"], "total": total, "got": []})
                 got["got"] = merged([*got["got"], [begin, max(begin, end - 1)]])
                 if total == 0 or got["got"][0][0] == 0 and got["got"][0][1] >= total - 1:
                     whole.append(pos)
-                    record["windows"].pop(sha, None)
+                    record["windows"].pop(key, None)
         order = [pos for pos, _sha, _text in staged["rows"]]
         spans = runs(order, whole) if staged["contiguous"] else [[pos, pos] for pos in whole]
         _add(record, staged["room"], read=spans)
@@ -292,7 +301,8 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                 _add(record, nodes=_drawn_records(snapshot, gone), events=events, messages=keys)
                 if snapshot.spec.room_lanes and room.get("room_id"):
                     here = str(room["room_id"])
-                    order = [item["pos"] for item in room.get("lane1") or ()] + [
+                    order = [pos for item in room.get("lane1") or ()
+                             for pos in (item.get("positions") or (item["pos"],))] + [
                         pos for item in room.get("lane2") or () for pos in (item.get("pos"), item.get("last_pos"))
                         if isinstance(pos, int)]
                     _add(record, here, spans=runs(order, whole_positions(room, gone)))

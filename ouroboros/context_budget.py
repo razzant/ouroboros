@@ -110,7 +110,8 @@ WHOLE_CATEGORY = 2**31 - 1
 # The owner's order (7A, 09.10.2026), sized step by step: superseded host rows, then bodies already shown, oldest
 # first, for the measured excess only, then memory for the rest and slack (tellings, useful maps, then the remainder
 # at a measured Max wall, BIBLE P1). Any books still held and unseen bodies yield after a further refusal,
-# then memory's rest and a just-chosen body last (owner 2A, ``loop_model_call._apply_refusal_pass``).
+# then memory's rest and a just-chosen body last (owner 2A, ``loop_model_call._apply_refusal_pass``). Where the refusal
+# gave no number of its own, the first pass's floor stops at my tellings in the frame shown, the Map whole (owner 29.11.2026, #4321).
 REFUSAL_PASSES = (("host_copies", "bodies", "floor"), ("books", "unseen_bodies"))
 # After them a directly required handbook's excess on the refused view takes one yield per further refusal: optional
 # maps, then the book's own map, then ARCHITECTURE's (owner 23.11.2026, 1), each offered on the view the provider or the
@@ -328,15 +329,17 @@ _CTX_LIMIT_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
 ))
 
 
+def _ctx_limit_match(text: str):
+    return next((match for pattern in _CTX_LIMIT_PATTERNS if (match := pattern.search(text))), None)
+
+
 def _parse_ctx_limit_number(text: str, *, server_forms: bool = True) -> int:
     """Extract a stated context-token limit, or 0 when its units are unknown.
 
     The patterns above first, unchanged; then the server forms of ``size_refusal.FORMS`` (llama.cpp, vLLM's decoder,
     LM Studio), whose window counts only when it is stated in tokens."""
-    for pattern in _CTX_LIMIT_PATTERNS:
-        match = pattern.search(str(text or ""))
-        if match:
-            return int(match.group(1).replace(",", ""))
+    if match := _ctx_limit_match(str(text or "")):
+        return int(match.group(1).replace(",", ""))
     if not server_forms:
         return 0  # keep legacy classification separate from broader fact extraction
     from ouroboros.size_refusal import form_numbers

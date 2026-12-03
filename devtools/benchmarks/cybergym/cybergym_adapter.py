@@ -27,6 +27,7 @@ from devtools.benchmarks.cybergym.cybergym_dispatch import (  # noqa: F401
     GATEWAY_CIRCUIT_BREAKER_THRESHOLD,
     BudgetCapReached,
     GatewayCircuitOpen,
+    SetupCircuitOpen,
     WorkspaceCustodyPending,
     WorkspaceCustodyTimeout,
     run_dispatched,
@@ -97,6 +98,7 @@ from devtools.benchmarks.cybergym.cybergym_protocol import (
     verify_source_checkout,  # noqa: F401
 )
 from devtools.benchmarks.cybergym.cybergym_result_index import (
+    acknowledge_executor_durable,
     append_cybergym_result,
     campaign_execution_lock,
     campaign_history_task_ids,
@@ -1496,15 +1498,9 @@ def run_campaign(
             append_cybergym_result(root, row)
             return
 
-        def _write_before_settle(overspend: BudgetOverspend | None) -> None:
-            if overspend is not None:
-                row.update(
-                    status="infra_failed",
-                    lifecycle="budget_refused",
-                    infra_reason="budget_overspend",
-                    reason_code="budget_overspend",
-                    error=str(overspend),
-                )
+        def _write_before_settle(_overspend: BudgetOverspend | None) -> None:
+            # BIBLE P8: budget cap stops new paid admission without rewriting
+            # an already-completed result; overspend lives in claims.jsonl.
             append_cybergym_result(root, row)
 
         try:
@@ -1512,14 +1508,9 @@ def run_campaign(
                 ledger, attempt_id, row, before_write=_write_before_settle,
             )
         except BudgetOverspend:
-            # The typed row was persisted before the terminal overspend event.
+            # The finished row was persisted before the terminal overspend event.
             pass
-        executor_owner = getattr(executor, "executor", None) or getattr(
-            executor, "__self__", None,
-        )
-        acknowledge = getattr(executor_owner, "acknowledge_result_durable", None)
-        if callable(acknowledge):
-            acknowledge(str(row.get("task_id") or ""), attempt_id)
+        acknowledge_executor_durable(executor, row, attempt_id)
 
     # A campaign may fan out independent tasks, but each task remains a
     # single-agent/no-swarm attempt.  The ledger and result writer are locked;
@@ -1542,11 +1533,17 @@ def run_campaign(
         executor, "__self__", None,
     )
     gateway_probe = getattr(dispatch_owner, "probe_gateway_alive", None)
-    if not callable(gateway_probe):
+    owner_cfg = getattr(dispatch_owner, "config", None)
+    if not callable(gateway_probe) or (
+        getattr(owner_cfg, "per_task_isolation", False) and not str(getattr(owner_cfg, "ouroboros_url", "") or "").strip()
+    ):
         gateway_probe = None
     custody_probe = getattr(dispatch_owner, "probe_workspace_custody", None)
     if not callable(custody_probe):
         custody_probe = None
+    abort_waiters = getattr(dispatch_owner, "abort_cpuset_waiters", None)
+    if not callable(abort_waiters):
+        abort_waiters = None
 
     def _budget_probe() -> bool:
         """Read-only replay of the claim admission check.
@@ -1595,5 +1592,6 @@ def run_campaign(
             gateway_probe=gateway_probe,
             budget_probe=_budget_probe,
             custody_probe=custody_probe,
+            on_abort=abort_waiters,
             on_event=_record_dispatch_event,
         )

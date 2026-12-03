@@ -375,7 +375,9 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
     }
     if provider == "openrouter":
         candidate["extra_body"] = {"provider": {"allow_fallbacks": False}}
-    return candidate
+    from ouroboros.openrouter_attribution import disable_context_compression
+
+    return disable_context_compression(target, candidate)  # the Test asks as the Chat it checks would ask
 
 
 def _target_is_configured(target: Mapping[str, Any]) -> bool:

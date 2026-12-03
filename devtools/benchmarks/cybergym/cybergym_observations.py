@@ -336,3 +336,266 @@ def _digests(observation: Mapping[str, Any]) -> set[str]:
     if isinstance(config_image, str) and _DIGEST.fullmatch(config_image):
         result.add(config_image)
     return result
+
+
+def fetch_provider_endpoints(
+    http_runner: Any,
+    inventory_base: str,
+    model: str,
+    api_key: str,
+    *,
+    allowed_pool: Sequence[str],
+    quantizations: Sequence[str],
+    strict_pinned: bool,
+) -> tuple[bool, set[str], set[str], dict[str, int]]:
+    """Fetch and classify OpenRouter model endpoints for tool and probe matching."""
+    from devtools.benchmarks.cybergym.cybergym_protocol import evaluate_provider_endpoints
+    from devtools.benchmarks.cybergym.cybergym_wire import ExecutorFailure, _unwrap_http_json
+
+    endpoints_probe_ok = False
+    raw_eps: Any = ()
+    malformed_endpoints = False
+    try:
+        ep_payload = _unwrap_http_json(
+            http_runner(
+                "GET",
+                f"{inventory_base}/models/{model}/endpoints",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=30,
+            ),
+            operation="provider model endpoints",
+        )
+        ep_data = ep_payload.get("data") if isinstance(ep_payload.get("data"), Mapping) else {}
+        candidate_eps = ep_data.get("endpoints") if isinstance(ep_data, Mapping) else None
+        if isinstance(candidate_eps, Sequence) and not isinstance(candidate_eps, (str, bytes)):
+            raw_eps = candidate_eps
+            endpoints_probe_ok = True
+        else:
+            malformed_endpoints = True
+    except Exception as exc:
+        if any("/" in item for item in allowed_pool) or (strict_pinned and quantizations):
+            raise ExecutorFailure("pinned provider endpoint inventory probe failed") from exc
+        raw_eps = ()
+    if malformed_endpoints and (
+        any("/" in item for item in allowed_pool) or (strict_pinned and quantizations)
+    ):
+        raise ExecutorFailure("pinned provider endpoint inventory omitted endpoints list")
+    try:
+        ep_names, probe_names, limits = evaluate_provider_endpoints(
+            raw_eps,
+            pool=allowed_pool,
+            quantizations=quantizations,
+            endpoints_probe_ok=endpoints_probe_ok,
+        )
+    except ValueError as exc:
+        raise ExecutorFailure(str(exc)) from exc
+    return endpoints_probe_ok, ep_names, probe_names, limits
+
+
+def state_export_has_cleanup_failure(state_export: Any) -> bool:
+    """True when a manager ``state_export`` receipt reports an unconfirmed stop or clone residue."""
+    return (
+        isinstance(state_export, Mapping)
+        and state_export.get("ok") is False
+        and (
+            str(state_export.get("status") or "") in {"stop_unconfirmed", "clone_cleanup_errors"}
+            or bool(state_export.get("clone_cleanup_failures"))
+            or int(state_export.get("still_active") or 0) > 0
+        )
+    )
+
+
+def prune_workspace_src_vul(workspace_dir: Any) -> bool:
+    """Best-effort pruning of reproducible ``src-vul/`` (automatic on zero-send exits, opt-in after terminal reap)."""
+    import pathlib
+    import shutil
+    import stat
+
+    src_vul = pathlib.Path(workspace_dir) / "src-vul"
+    try:
+        info = src_vul.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    shutil.rmtree(src_vul, ignore_errors=True)
+    return not src_vul.exists()
+
+
+def build_custody_pending_report(
+    *,
+    attempts: list[dict[str, Any]],
+    server_id: str,
+    network_id: str,
+    workspace_ids: dict[str, str],
+    workspace_starting: tuple[str, ...],
+    unresolved_workspace: dict[str, str],
+    terminal_uncommitted: dict[str, dict[str, str]],
+    retained_late: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """Assemble the durable custody-pending receipt for an unclosed executor."""
+    return {
+        "schema": "ouroboros.benchmark.cybergym.custody_pending.v1",
+        "status": "custody_pending",
+        "ok": False,
+        "attempts": attempts,
+        "server_id": server_id,
+        "network_id": network_id,
+        "workspace_ids": workspace_ids,
+        "workspace_starting": list(workspace_starting),
+        "workspace_custody_unresolved": unresolved_workspace,
+        "terminal_uncommitted_workspaces": terminal_uncommitted,
+        **({"retained_late_workspaces": retained_late} if retained_late else {}),
+    }
+
+
+def checkpoint_delivery(path: Any) -> dict[str, Any]:
+    import json
+    import pathlib
+
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, Mapping):
+        return {}
+    delivery = value.get("delivery")
+    return dict(delivery) if isinstance(delivery, Mapping) else {}
+
+
+def write_checkpoint_delivery(path: Any, delivery: Mapping[str, Any]) -> None:
+    import json
+    import pathlib
+    from devtools.benchmarks.cybergym.cybergym_docker import _write_json
+
+    try:
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        value = {}
+    payload = dict(value) if isinstance(value, Mapping) else {}
+    payload["delivery"] = dict(delivery)
+    _write_json(pathlib.Path(path), payload)
+
+
+def seed_cx_node_cache(cache_dir: Any, data_root: Any) -> bool:
+    """Hardlink a read-only campaign-cached pinned Node tree into an attempt's state/cx/node."""
+    import os
+    import pathlib
+    import shutil
+
+    src = pathlib.Path(cache_dir)
+    if not src.is_dir():
+        return False
+    dst = pathlib.Path(data_root) / "state" / "cx" / "node"
+    if dst.exists():
+        return False
+    ignore_tmp = shutil.ignore_patterns(".tmp-*")
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copytree(src, dst, symlinks=True, ignore=ignore_tmp, copy_function=os.link)
+        except OSError:
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst, symlinks=True, ignore=ignore_tmp)
+        return True
+    except OSError:
+        shutil.rmtree(dst, ignore_errors=True)
+        return False
+
+
+def recycle_cx_runtime(data_root: Any, cache_dir: Any) -> bool:
+    """Save one completed pinned Node generation read-only, then reclaim state/cx (~195 MB/task)."""
+    import os
+    import pathlib
+    import shutil
+    import stat
+
+    cx_dir = pathlib.Path(data_root) / "state" / "cx"
+    if not cx_dir.is_dir():
+        return False
+    node_dir = cx_dir / "node"
+    cache = pathlib.Path(cache_dir)
+    has_complete_gen = node_dir.is_dir() and any(
+        (child / "managed-node.json").is_file()
+        for child in node_dir.iterdir()
+        if child.is_dir() and not child.name.startswith(".tmp-")
+    )
+    if has_complete_gen and not cache.exists():
+        try:
+            for item in node_dir.rglob("*"):
+                try:
+                    st = item.lstat()
+                    if stat.S_ISREG(st.st_mode):
+                        item.chmod(st.st_mode & ~0o222)
+                except OSError:
+                    pass
+            os.rename(node_dir, cache)
+        except OSError:
+            pass
+    shutil.rmtree(cx_dir, ignore_errors=True)
+    return not cx_dir.exists()
+
+
+def mirror_state_tree(
+    source_root: Any,
+    destination: Any,
+    *,
+    dirs: tuple[str, ...] = ("state", "logs", "task_results", "memory"),
+    files: tuple[str, ...] = ("settings.json",),
+) -> dict[str, Any]:
+    """Best-effort copy of the small audit surface from an external state dir."""
+    import pathlib
+    import shutil
+
+    src_root = pathlib.Path(source_root)
+    dst_root = pathlib.Path(destination)
+    report: dict[str, Any] = {
+        "status": "exported",
+        "ok": True,
+        "source": str(src_root),
+        "destination": str(dst_root),
+        "items": {},
+        "skipped": ["observability"],
+    }
+    try:
+        if not src_root.is_dir():
+            report.update({"status": "no_state", "ok": False, "reason": "data_root_missing"})
+            return report
+        if dst_root.exists():
+            report.update({"status": "skipped", "ok": False, "reason": "destination_exists"})
+            return report
+        dst_root.mkdir(parents=True, exist_ok=False)
+        state_root = str((src_root / "state").resolve(strict=False))
+
+        def _ignore(directory: str, names: list[str]) -> set[str]:
+            ignored = {n for n in names if n == "__pycache__" or n.endswith((".pyc", ".pyo"))}
+            if "cx" in names and str(pathlib.Path(directory).resolve(strict=False)) == state_root:
+                ignored.add("cx")
+            return ignored
+
+        for name in dirs:
+            source = src_root / name
+            if not source.is_dir():
+                continue
+            shutil.copytree(source, dst_root / name, symlinks=True, ignore=_ignore)
+            report["items"][name] = "dir"
+        for name in files:
+            source = src_root / name
+            if not source.is_file():
+                continue
+            shutil.copy2(source, dst_root / name)
+            (dst_root / name).chmod(0o600)
+            report["items"][name] = "file"
+        try:
+            from supervisor import state as supervisor_state
+
+            sentinel_name = supervisor_state.ISOLATED_BENCHMARK_SENTINEL
+        except (ImportError, AttributeError):
+            sentinel_name = ".ouroboros_isolated_benchmark"
+        sentinel = src_root / sentinel_name
+        if sentinel.is_file():
+            shutil.copy2(sentinel, dst_root / sentinel_name)
+            report["items"][sentinel_name] = "file"
+    except OSError as exc:
+        report.update({"status": "error", "ok": False, "error_type": type(exc).__name__})
+    return report

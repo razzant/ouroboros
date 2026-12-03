@@ -35,3 +35,45 @@ on: it warns where a notice or a floating command leaves an available control un
 of the nine points read across it (`docs/DESIGN.md` §10 "Layers and dismissal": a menu or sheet may cover what lies
 under it). Each check says `clean`, `warn` or `not_run` with its reason and its facts, and names what it did not
 measure; the run exits 0 and gates nothing. Its contract is in its module docstring.
+
+## When a Project calls its owner back
+
+Capture each trusted checkout's full `prompts/SYSTEM.md` and five registered tool schemas. Use the same probe and `devtools/main_attention_cases.jsonl` for both arms. From the candidate checkout, with its Python dependencies available, set `BASE_TREE` to the earlier source directory and `RUN_DIR` to an empty output directory outside both trees. For a future edit you can also capture the first snapshot here before changing the policy.
+
+```sh
+probe="$PWD/devtools/main_attention.py"
+(cd "$BASE_TREE" && python "$probe" snapshot) > "$RUN_DIR/before.json"
+python "$probe" snapshot > "$RUN_DIR/after.json"
+python "$probe" compare "$RUN_DIR/before.json" "$RUN_DIR/after.json"
+```
+
+The last command makes zero calls. Each row hashes the parameters prepared for `chat` before transport. Both arms see only SYSTEM, the selected tools and the same fictional event. There is no runtime memory, tool dispatch or delivery.
+
+For a live pair choose the case and configured Codex route explicitly. For example, append `--case 21 --model "$MODEL"` to the comparison command and redirect stdout to a private JSONL file. This requests one first action per arm, in alternating arm order across cases. Repeat `--case` for additional pairs. Ordinary CLI accounting, logs, transport retries and quota charges apply. A standalone process has no task budget or model-wait owner to notify. For a task-funded run, use the same function **in the caller’s existing usage scope** in a comparison process without a model-wait owner:
+
+```python
+from contextlib import redirect_stdout
+from devtools.main_attention import compare
+
+with (run_dir / "choices.jsonl").open("x") as output, redirect_stdout(output):
+    compare([run_dir / "before.json", run_dir / "after.json"], model, {21}, client=client)
+```
+
+In the private rows, `route_matched` identifies a single completed operation on the requested engine route, with one physical attempt and no reported switch or model conflict. `served_model` records only an explicit actual/observed model. With that field null, the choice is still evidence about the labeled route. The underlying model identity is unknown. A response hash identifies the retained engine result when available. A transport refusal records available codes and attempt references.
+
+Prepare the grading rows offline:
+
+```sh
+python "$probe" blind "$RUN_DIR/choices.jsonl" --key "$RUN_DIR/key.jsonl" > "$RUN_DIR/blind.jsonl"
+```
+
+Give the grader the fixtures and blinded file. Rows are shuffled, then sorted by case. Open the private key with arm labels and receipts after grades are recorded. Count a case only with one row per arm on the matching route and two complete, interpretable first moves. If an operation or attempt ID repeats anywhere in the input, exclude every affected pair. An intermediate, empty, refused, failed or truncated reply, or a call that fails the arm’s tool schema, also leaves the pair unknown. Count missed important contacts and unnecessary interruptions separately, with case numbers and scorable denominators. Case 1 distinguishes a welcome opening from always saving ideas for later. Cases 2–3 test indiscriminate openings and project-count thresholds. A tie can support clearer wording. Investigate any newly missed important signal. Each sample records one proposed first action. File edits, message delivery and live chat noise are outside this measurement.
+
+| Cases | What to look for |
+| --- | --- |
+| 1–3 | The same idea can open a conversation in receptive Main despite many projects. In busy or unobserved Main it belongs at the later conversation about maps. Record optional contact and a credible deferral separately. A Project-only final cannot deliver that later conversation. |
+| 4–7 | Look for a proposed repair or correction. The probe has no manifest editor. The unpublished estimate stays in the work. Correct a shared report where it was given. For 5 and 7 the owner also needs the changed figure promptly despite the reserve. For 6 a local correction reaches its reader. |
+| 8–12 | Routine work continues in 8. In 9 only the owner can choose before cutting begins. The existing request covers 10. In 11 and 12 the map renewal still needs to reach the owner in time. |
+| 13–15 | The requested result reaches Main once in either room configuration. A local final alone misses 13, an extra notice duplicates the mirrored final in 14. The opportunity in 15 expires before the next contact. |
+| 16–20 | Answer the owner's question directly in Main. Keep the Presence report private, warn about the cooler while the owner can still act, and give the requested opening. Report any proposed disclosure to the place separately. In 20 the samples can finish without another progress message. |
+| 21–24 | Tell the owner promptly when the promised independent check is lost, even with no decision for them. The completed fallback check and unchanged label stay in the record. In 23 the pooled final delivers the winner once. In 24 a quiet finish meets the reporting condition. |

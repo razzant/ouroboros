@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_members
+from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource, SPEAKERS
 from ouroboros.chronicle_lead import LEAD_RULE
@@ -73,7 +74,7 @@ from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem, describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
 from ouroboros.memory_coverage import NotShown, bound_delegated, foldable
-from ouroboros.memory_reading import note_node, note_read, record_of
+from ouroboros.memory_reading import note_node, note_read, record_of, row_window_fingerprint
 from ouroboros.memory_view_account import (quote_line, selection_facts, source_change_lines, told_by, told_map,
                                          told_records)
 from ouroboros.store import StoreError
@@ -84,7 +85,6 @@ from ouroboros.tools.registry import ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
 from ouroboros.utils import sha256_text, utc_now_iso
 
-_LINEAGE = ("task_id", "parent_task_id", "root_task_id")
 _ORDER = "older to newer"
 _ROW_ORDER = "stored order"  # chat rows by address (``_read_rows``), whatever order their room reads in
 
@@ -193,42 +193,6 @@ def _published(ctx: Any, result: PublishResult, **extra: Any) -> str:
 
 # --- page coverage, host stamp, quotes (also used by the Light fallback writer) -------------------
 
-def _task_rows(root: Path, room: str, task_ids: Iterable[Any]) -> List[Tuple[Dict[str, Any], Dict[str, Any], int]]:
-    """Rows of these tasks (own, parent or root lineage) plus the owner's words bound to them.
-
-    The binding facts: a task row's ``origin_message_ref``, the project task binding's
-    ``source_ref`` and the latest promote annotation naming the task. Owner messages
-    no fact binds are not here; a ``from``/``to`` range covers them.
-    """
-    from ouroboros.project_dialogue import entry_matches_source_ref, owner_message_entries, owner_message_ref_is_valid
-    from ouroboros.chat_annotations import addressed_chat_annotations
-    from ouroboros.projects_registry import project_task_bindings  # D15->D17 is lazy-only
-
-    wanted = {str(task).strip() for task in task_ids if str(task or "").strip()}
-    if not wanted:
-        raise ValueError("covers.task_ids names at least one task")
-    refs = [row["source_ref"] for task, row in project_task_bindings(root, strict=True).items()  # read now: a sealed
-            if task in wanted and isinstance(row.get("source_ref"), dict)]  # page never silently omits a founding message
-    messages = {address for (_room, _message, address), row in addressed_chat_annotations(root).items()
-                if address and str(row.get("target") or "") in wanted}
-    selected, owner = [], []
-    for address, row, pos in chat_chain.iter_room_rows(root, room):
-        if wanted & {str(row.get(field) or "") for field in _LINEAGE}:
-            selected.append((address, row, pos))
-            if isinstance(row.get("origin_message_ref"), dict):
-                refs.append(row["origin_message_ref"])
-        elif str(row.get("direction") or "") == "in":
-            owner.append((address, row, pos))
-    exact = [ref for ref in refs if "row_sha256" in ref and owner_message_ref_is_valid(ref)]
-    partial = [ref for ref in refs if "row_sha256" not in ref]
-    found = owner_message_entries(root, partial) if partial else {}
-    legacy_rows = {chat_chain.source_row_id(hit.row) for hit in found.values() if hit is not None}
-    selected += [entry for entry in owner if entry[0].get("row_sha256") in legacy_rows
-                 or entry_matches_source_ref(entry[1], exact)
-                 or chat_chain.format_address(entry[0]) in messages]
-    return sorted(selected, key=lambda entry: entry[2])
-
-
 def _note_covers(root: Path, room: str, ids: Any) -> tuple:
     """A page may close selected notes even when no chat row remains open; no mark is affected."""
     if (not isinstance(ids, list) or not ids or any(not isinstance(i, str) or not i.strip() for i in ids)
@@ -297,11 +261,21 @@ def _expand(root: Path, room: str, lineage: Dict[str, Any], *, from_addr: Any = 
     if task_ids is not None:
         if not isinstance(task_ids, (list, tuple)):
             raise ValueError("covers.task_ids is a list of task ids")
-        found, request, mode = _task_rows(root, room, task_ids), {"task_ids": [str(t) for t in task_ids]}, "tasks"
-        # Like {to}: the task's rows still open, so a page after a sweep of the room's open rows takes the rest;
-        # when none is left the full set goes on and the store's refusal names the page(s) that sealed them.
-        still_open = {address["row_sha256"] for address, _meta, _pos in memory_inventory.open_room_rows(root, room)}
-        found = [entry for entry in found if entry[0]["row_sha256"] in still_open] or found
+        from ouroboros.dialogue_store import meta
+        from ouroboros.store_bindings import one_read  # D15->D17 is lazy-only
+
+        with one_read():  # the strict task read also supplies membership to the open-rows check
+            revision = meta(root, "chat_text_revision")  # ``revise_text`` keeps a row's coordinate, not its identity
+            found, request, mode = task_rows(root, room, task_ids), {"task_ids": [str(t) for t in task_ids]}, "tasks"
+            # Like {to}: the task's rows still open; when none is left, the store names the existing seals.
+            still = memory_inventory.open_candidate_rows(root, room, found)
+            if meta(root, "chat_text_revision") != revision:
+                opened = {address["row_sha256"] for address, _row, _pos in memory_inventory.open_room_rows(root, room)}
+                still = [entry for entry in found if entry[0]["row_sha256"] in opened]
+                if not still:  # the full-selection fallback must not name vanished sources
+                    live = chat_chain.held_from(root, room, found, 0)
+                    found = [entry for entry in found if entry[0]["row_sha256"] in live]
+            found = still or found
     elif conversation:  # S3: the whole conversation's open rows, each in its own room, up to the address
         key, picked = _conversation_rows(root, room, to_addr)
         for address, _row, _pos, other in picked:
@@ -436,30 +410,36 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
     ``chat_chain.RowAddressError``; covers that name nothing open raise ``ValueError``. A delegated writer's covers
     (``reader``: its tool context) keep only the rows and notes it was shown whole or read and no running work
     (``memory_coverage.bound_delegated``): ``coverage_facts.left_open`` names the rest, and none left is ``NotShown``."""
-    lineage = row_lineage(root)
-    covers, facts, rows = _expand(root, room, lineage, from_addr=covers_arg.get("from"), to_addr=covers_arg.get("to"),
-                                  task_ids=covers_arg.get("task_ids"), note_ids=covers_arg.get("note_ids"),
-                                  conversation=covers_arg.get("conversation") is True)
-    if reader is not None:
-        covers, rows, left = bound_delegated(root, record_of(reader), room, covers, rows, lineage)
-        facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
-                 **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
-                 "by_author": dict(sorted(Counter(row_author(r, pos=p, **lineage)["kind"] for _a, r, p in rows).items()))}
-    stamp = host_stamp(root, covers["task_ids"], rows=rows)
-    resolver = _quote_resolver(root, lineage, {address["row_sha256"]: pos for address, _r, pos in rows})
-    label = page_room_label(root, room, rows)
-    if covers.get("rooms"):  # a conversation page names the conversation it retells, not one of its rooms
-        from ouroboros.memory_view import room_labeler
-        from ouroboros.memory_view_conversations import conversation_label, conversation_of
+    from contextlib import nullcontext
 
-        place = conversation_of(room, rows, [], memory_inventory.membership_facts(root).project_chat_ids)[1]
-        label = (conversation_label(room_labeler(root), place, [row for _a, row, _p in rows]) if place else label) + (
-            f" (whole conversation, {len(covers['rooms'])} rooms)")
+    from ouroboros.store_bindings import one_read  # D15->D17 is lazy-only
+
+    lineage = row_lineage(root)
+    scope = one_read() if covers_arg.get("task_ids") is not None else nullcontext()
+    with scope:  # use the task page's current binding map through its final room-position read
+        covers, facts, rows = _expand(root, room, lineage, from_addr=covers_arg.get("from"), to_addr=covers_arg.get("to"),
+                                      task_ids=covers_arg.get("task_ids"), note_ids=covers_arg.get("note_ids"),
+                                      conversation=covers_arg.get("conversation") is True)
+        if reader is not None:
+            covers, rows, left = bound_delegated(root, record_of(reader), room, covers, rows, lineage)
+            facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
+                     **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
+                     "by_author": dict(sorted(Counter(row_author(r, pos=p, **lineage)["kind"] for _a, r, p in rows).items()))}
+        stamp = host_stamp(root, covers["task_ids"], rows=rows)
+        resolver = _quote_resolver(root, lineage, {address["row_sha256"]: pos for address, _r, pos in rows})
+        label = page_room_label(root, room, rows)
+        if covers.get("rooms"):  # a conversation page names the conversation it retells, not one of its rooms
+            from ouroboros.memory_view import room_labeler
+            from ouroboros.memory_view_conversations import conversation_label, conversation_of
+
+            place = conversation_of(room, rows, [], memory_inventory.membership_facts(root).project_chat_ids)[1]
+            label = (conversation_label(room_labeler(root), place, [row for _a, row, _p in rows]) if place else label) + (
+                f" (whole conversation, {len(covers['rooms'])} rooms)")
+        terminal_after_pos = -1 if room == LEGACY_ROOM_ID else chat_chain.last_room_position(root, room)
     result = store.publish_page(room_id=room, text=text, covers=covers, author=author, quotes=quotes or (), host_stamp=stamp,
                                 metadata={"coverage_facts": facts, "room_label": label,
                                           **({"lead_rule": lead_rule} if lead_rule is not None else {}),
-                                          "terminal_after_pos": (-1 if room == LEGACY_ROOM_ID else max(
-                                              (pos for _a, _r, pos in chat_chain.iter_room_rows(root, room)), default=-1)),
+                                          "terminal_after_pos": terminal_after_pos,
                                           **({"closes_project": closes_project, "closure_delivery": closure_delivery}
                                              if closes_project else {})},
                                 quote_resolver=resolver, expected_sequence=expected_sequence)
@@ -492,7 +472,7 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                       first=chat_chain.format_address(covers["first"]) if covers["first"] else None,
                       last=chat_chain.format_address(covers["last"]) if covers["last"] else None,
                       stamp=dict(sorted(statuses.items())), effect=receipts.fold_receipt(
-                          result.record, lambda: receipts.page_lines(result.record, rows)))
+                          result.record, lambda: receipts.page_lines(result.record, rows, root=root)))
 
 
 def _write_part(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
@@ -773,9 +753,10 @@ def _listed(record: Dict[str, Any], periods: Dict[str, memory_inventory.Period],
     return header + "\n" + str(record.get("current_text", record.get("text")) or "")
 
 
-def _row_line(address: Dict[str, Any], row: Dict[str, Any], pos: int, lineage: Dict[str, Any]) -> Tuple[str, str]:
+def _row_line(address: Dict[str, Any], row: Dict[str, Any], pos: int, lineage: Dict[str, Any], *,
+              root: Path | None = None) -> Tuple[str, str]:
     """``(header, text)`` of one chat row: the one memory-row header and its words without JSON."""
-    return memory_row_header(address, row, author=row_author(row, pos=pos, **lineage)), render_row_text(row)
+    return memory_row_header(address, row, author=row_author(row, pos=pos, **lineage)), render_row_text(row, root=root)
 
 
 def _fit(head: str, items: List[str], exhausted: bool, continuation: Callable[[int, bool], str],
@@ -851,7 +832,8 @@ def _read_records(root: Path, room: str, after_seq: int, limit: int) -> str:
     return f"{head}\n{continuation(1, exhausted and len(kept) == 1)}\n{stub}"
 
 
-def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit: int, ctx: Any = None) -> str:
+def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit: int, ctx: Any = None,
+               fingerprint: str = "") -> str:
     """One room's chat rows by address in stored order: from/to and ``next: from=`` bound stored positions
     (``chat_chain.iter_room_rows``). A room holding imported earlier messages reads by send time in its
     view and ``chat_history``; here they stand where they were stored, and every page names the order.
@@ -873,16 +855,24 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         filters.append(f"period {_span({'start': bounds['period'].get('from'), 'end': bounds['period'].get('to')})}")
     head = f"room {room}; rows" + ("; " + "; ".join(filters) if filters else "")
     offset = max(int(start or 0), 0)
-    lines: List[Tuple[str, str]] = []
+    first_header = first_words = first_fingerprint = ""
 
     def render(entry: Any) -> str:
-        header, body = _row_line(*entry, lineage)
-        if not lines and offset:
-            body = f"(chars {min(offset, len(body))}–{len(body)} of {len(body)}) " + body[offset:]
-        lines.append((header, body))
+        nonlocal first_header, first_words, first_fingerprint
+        header, body = _row_line(*entry, lineage, root=root)
+        if not first_header:
+            first_header, first_words = header, body
+            if offset or fingerprint:
+                first_fingerprint = row_window_fingerprint(room, entry, header + " " + body)
+                if fingerprint != first_fingerprint:
+                    raise ValueError("row text or fingerprint changed; restart this row from start=0 without fingerprint")
+            if offset:
+                body = f"(chars {min(offset, len(body))}–{len(body)} of {len(body)}) " + body[offset:]
         return header + " " + body
 
     kept, texts, exhausted = _collect(source, render, limit)
+    if not kept and (offset or fingerprint):
+        raise ValueError("row window no longer resolves; restart from start=0 without fingerprint")
     if gaps:
         from ouroboros.room_appearances import GAP_DETAILS
 
@@ -897,23 +887,23 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         return f"next: from={chat_chain.format_address(kept[k][0])} (same room and filters; {_ROW_ORDER})"
 
     text, shown = _fit(head, texts, exhausted, continuation, limit)
-    total = len(render_row_text(kept[0][1])) if kept else 0  # a first row resumed at ``start`` is one window of it
+    total = len(first_words)
     note_read(ctx, room, [(*kept[i], texts[i]) for i in range(bool(offset), shown)], contiguous=not (
-        task_id or bounds.get("period")), window=(kept[0], offset, total, total, texts[0]) if offset and shown else None)
+        task_id or bounds.get("period")), window=(kept[0], offset, total, total, texts[0], first_fingerprint) if offset and shown else None)
     if shown or not kept:
         return text
-    address, row, _pos = kept[0]  # one row larger than a page: its words by character window
-    header, words = lines[0][0], render_row_text(row)
+    address = kept[0][0]  # one row larger than a page: its words by character window
+    first_fingerprint = first_fingerprint or row_window_fingerprint(room, kept[0], first_header + " " + first_words)
     after = continuation(1, exhausted and len(kept) == 1)
-    resume = f"next: from={chat_chain.format_address(address)} start={len(words)} (same room and filters; {_ROW_ORDER})"
-    marker = f"(chars {len(words)}–{len(words)} of {len(words)}) "
-    room_left = max(limit - len(head) - max(len(resume), len(after)) - len(header) - len(marker) - 3, 0)
-    begin = min(offset, len(words))
-    end = min(begin + room_left, len(words))
-    cont = (f"next: from={chat_chain.format_address(address)} start={end} (same room and filters; {_ROW_ORDER})"
-            if end < len(words) else after)
-    piece = f"{header} (chars {begin}–{end} of {len(words)}) {words[begin:end]}"
-    note_read(ctx, room, [], contiguous=False, window=(kept[0], begin, end, len(words), piece))
+    resume = f"next: from={chat_chain.format_address(address)} start="
+    suffix = f" fingerprint={first_fingerprint} (same room and filters; {_ROW_ORDER})"
+    marker = f"(chars {total}–{total} of {total}) "
+    room_left = max(limit - len(head) - max(len(resume + str(total) + suffix), len(after)) - len(first_header) - len(marker) - 3, 0)
+    begin = min(offset, total)
+    end = min(begin + room_left, total)
+    cont = f"{resume}{end}{suffix}" if end < total else after
+    piece = f"{first_header} (chars {begin}–{end} of {total}) {first_words[begin:end]}"
+    note_read(ctx, room, [], contiguous=False, window=(kept[0], begin, end, total, piece, first_fingerprint))
     return f"{head}\n{cont}\n{piece}"
 
 
@@ -1285,8 +1275,8 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
                                "proposed_selection, members=true (with room_id or node_id), or a room's records")
     if revision and not node_id:
         return _arg_error(ctx, "revision reads one record (node_id) as of that revision")
-    if fingerprint and (proposed_selection is None or not isinstance(fingerprint, str)):
-        return _arg_error(ctx, "fingerprint continues a proposed_selection read or a source's list of versions")
+    if fingerprint and (not isinstance(fingerprint, str) or (proposed_selection is None and not rows)):
+        return _arg_error(ctx, "fingerprint continues a row window, a proposed_selection read, or a source's list of versions")
     if type(after_seq) is not int or after_seq < 0 or type(start) is not int or start < 0:
         return _arg_error(ctx, "after_seq and start are non-negative integers")
     limit = tool_result_limit("memory_read")
@@ -1335,7 +1325,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
             note_node(ctx, node_id, text, start)
         elif rows:
             text = _read_rows(root, _room(ctx, root, room_id), {**bounds, "task_id": task_id, "period": period},
-                              start, limit, ctx)
+                              start, limit, ctx, fingerprint)
         else:
             text = _read_records(root, _room(ctx, root, room_id), after_seq, limit)
     except _NotActivated as exc:
@@ -1532,7 +1522,7 @@ def chronicle_tools() -> List[ToolEntry]:
                                "description": "What chronicle_write kind=selection with these fields would change, read before choosing; nothing is written, a refusal is the write's. My story and room_id's page (default this task's room) now and with it, line by line, then every record the account would tell or stop telling, whole as it acts now, all from one state; continue with start and fingerprint.",
                                "properties": {"target_id": string, "replaces": {"type": "array", "items": string},
                                               "shown": {"type": "boolean"}}},
-        "fingerprint": {"type": "string", "description": "proposed_selection, or a source's list of versions: the document a later page continues, as the read's header names it; a changed one is refused position_mismatch, never joined."},
+        "fingerprint": {"type": "string", "description": "Long chat row (rows=true): required with start>0, use the fingerprint after start= in the previous page. If the rendered row changed, restart at start=0 without it. For proposed_selection or a source's list of versions, use the fingerprint in the read's header; a changed document is refused position_mismatch."},
         "source": {"type": "string", "description": "A memory text: identity, world, workpad (this task's project) or workpad:<project id>."},
         "version": {"type": "string", "description": "source: the revision of the version to read (not a chronicle record's)."},
         "node_id": {"type": "string", "description": "One record: as it acts now — its coverage as counts, its text, the corrections and decisions under it, then the host stamp one line per task and its sources."},

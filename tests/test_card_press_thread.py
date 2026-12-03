@@ -178,7 +178,8 @@ def test_a_head_a_press_started_reads_the_card_frame(tmp_path, monkeypatch):
     assert agent.task["text"] == (f"[Card input] The owner pressed «Book it» on the card «Flights» that task task-1 showed "
                                   f"(card {card['card_id']}). The label is the text of task task-1; no words of their own.")
     lost = card_press_model_text(tmp_path, {**press, "request_id": "gone"}, "Book it")
-    assert lost == "[Card input] On a card of task task-1 that can no longer be read, the owner pressed:\nBook it"
+    assert lost == ("[Card input] The accepted submission on task task-1's card is unavailable. "
+                    "The stored display text does not establish the owner's wording:\nBook it")
     plain = _Agent()
     carried_turn(monkeypatch, tmp_path, plain, 1, "Book it", None, task_metadata={"client_message_id": "m-2"})
     assert plain.task["text"] == "Book it"

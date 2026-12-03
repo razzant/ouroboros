@@ -22,6 +22,7 @@ import pytest
 from tests.worker_pool_support import affirm_ready
 
 from tests._budget_pause_exact_helpers import (  # noqa: F401 -- shared fixtures of the exact-pause suite
+    _idle_worker,
     _install_queue,
     _loop_ctx,
     _parked,
@@ -338,11 +339,6 @@ def _fenced_member(workers, task_id, root_task_id):
               "parent_task_id": root_task_id, "_attempt": 1, "admitted_dispatch": "none"}
     workers.PENDING.append(member)
     return member
-
-
-def _idle_worker(workers, sent):
-    workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
-                                         in_q=SimpleNamespace(put=lambda t: sent.append(dict(t)))))
 
 
 def test_selecting_one_member_of_a_fenced_root_never_lifts_the_latch(tmp_path, monkeypatch):
