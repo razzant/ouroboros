@@ -574,7 +574,7 @@ def _write_file(
 ) -> str:
     from ouroboros.tools.tool_resolution import inferred_file_root
 
-    if files is None and content is None:
+    if not files and content is None:
         return publish_no_effect(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR",
             text='⚠️ TOOL_ARG_ERROR (write_file): missing `content` for single-file write '

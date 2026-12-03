@@ -921,7 +921,7 @@ def _verify_and_record(
         verdict = "PASS" if passed else "FAIL"
         exp_note = f" expected={expected_s!r}" if expected_s else ""
         src_note = (
-            "; criterion_source=agent_defined (verified your own check, not an independent consumer test)"
+            "; criterion_source=agent_defined"
             if passed and receipt.get("criterion_source") == "agent_defined" else ""
         )
         mask_note = f"\n\n{exit_masking_note(_mask_reasons)}" if _masked and rc == 0 else ""

@@ -508,8 +508,14 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
                 "PYTHONUNBUFFERED": "1",
             }
         )
-        if "OUROBOROS_FINALIZATION_GRACE_SEC" not in agent_env and "OUROBOROS_FINALIZATION_GRACE_SEC" not in os.environ:
-            env["OUROBOROS_FINALIZATION_GRACE_SEC"] = str(self._FINALIZATION_GRACE_SEC)
+        grace_override = (
+            agent_env.get("OUROBOROS_FINALIZATION_GRACE_SEC")
+            if "OUROBOROS_FINALIZATION_GRACE_SEC" in agent_env
+            else os.environ.get("OUROBOROS_FINALIZATION_GRACE_SEC")
+        )
+        env["OUROBOROS_FINALIZATION_GRACE_SEC"] = str(
+            grace_override if grace_override not in (None, "") else self._FINALIZATION_GRACE_SEC
+        )
         if self.websearch_backend:
             env["OUROBOROS_WEBSEARCH_BACKEND"] = self.websearch_backend
         if self.starter_skills is not None:
@@ -619,16 +625,6 @@ PY
         )
         elapsed = time.monotonic() - started
         await self._append_log(environment, f"install: elapsed_sec={elapsed:.1f}")
-        # Pre-warm server.py during install() (outside run()'s timed task budget) when provider
-        # credentials are already present and allowed; run() still checks readiness and falls back.
-        try:
-            pre_env = self._container_env()
-            if any(pre_env.get(k) for k in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_COMPATIBLE_API_KEY")):
-                self._enforce_container_secret_policy(pre_env)
-                await self._start_server(environment, pre_env)
-                await self._append_log(environment, "install: server pre-warmed")
-        except Exception as exc:
-            await self._append_log(environment, f"install: server pre-warm skipped ({type(exc).__name__}: {exc})")
 
     async def _ensure_workspace_git_root(self, environment: BaseEnvironment) -> None:
         workspace_dir = shlex.quote(self.workspace_dir)
@@ -684,19 +680,6 @@ PY
     async def _upload_runner(self, environment: BaseEnvironment) -> None:
         if hasattr(environment, "upload_file"):
             await environment.upload_file(self._runner_host_path(), "/logs/agent/container_task_runner.py")
-
-    async def _server_ready(self, environment: BaseEnvironment) -> bool:
-        probe = (
-            f"{_CONTAINER_VENV}/bin/python -c '"
-            f"import json, urllib.request; "
-            f"d = json.loads(urllib.request.urlopen(\"{_SERVER_URL}/api/state\", timeout=2).read()); "
-            f"raise SystemExit(0 if d.get(\"supervisor_ready\") else 1)'"
-        )
-        try:
-            res = await environment.exec(command=probe, timeout_sec=5)
-            return getattr(res, "return_code", 1) == 0
-        except Exception:
-            return False
 
     async def _start_server(self, environment: BaseEnvironment, env: dict[str, str]) -> None:
         await self._upload_runner(environment)
@@ -1249,8 +1232,7 @@ PY
             await self._network_preflight(environment, env)
             await self._resolve_workspace_dir(environment)
             await self._ensure_workspace_git_root(environment)
-            if not await self._server_ready(environment):
-                await self._start_server(environment, env)
+            await self._start_server(environment, env)
             self._run_summary = await self._run_ouroboros_task(environment, env)
             reached_terminal_result = True
         finally:

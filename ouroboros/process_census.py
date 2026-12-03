@@ -448,33 +448,50 @@ def leader_facts(pid: int) -> Tuple[int, str]:
 
 
 def live_task_scope_pids(drive_root: Any, task_id: str) -> List[int]:
-    """Live PIDs currently carrying this task's recorded command scope (best-effort POSIX read)."""
+    """Live command-scoped PIDs for this task (birth-checked, excluding worker/MCP direct children)."""
     if _pl.IS_WINDOWS or not drive_root or not task_id:
         return []
-    from ouroboros.process_scope import _record_markers, task_scope_path
+    from ouroboros.process_scope import _record_markers, scope_members, task_scope_path
     from ouroboros.utils import read_json_dict
 
     record = read_json_dict(task_scope_path(drive_root, task_id))
-    if not record:
+    groups = [g for g in (record.get("groups") or []) if isinstance(g, dict)] if record else []
+    if not groups:
+        return []
+    if (record.get("cleanup") or {}).get("state") == "kept":
         return []
     markers = set(_record_markers(record))
-    pgids = {int(g.get("pgid") or 0) for g in (record.get("groups") or []) if isinstance(g, dict)} - {0}
-    if not markers and not pgids:
-        return []
-    table = census(markers)
+    table = census(markers, timeout=3.0)
     if not table:
         return []
-    exclude = {os.getpid(), 1}
-    return sorted(
-        pid for pid, row in table.items()
-        if pid not in exclude and row.state == IDENTITY_ALIVE
-        and (bool(markers & (row.markers or set())) or (row.pgid in pgids))
+    self_pid = os.getpid()
+    exclude = {self_pid, os.getppid(), 1}
+    try:
+        exclude.add(os.getpgrp())
+    except OSError:
+        pass
+    # Direct children of the live worker outside recorded command groups (e.g. task-session stdio
+    # MCP servers) and their subtrees are owned by the loop lifecycle, not background shell commands.
+    recorded_pgids = {int(g.get("pgid") or 0) for g in groups} - {0}
+    direct = {pid for pid, row in table.items() if row.ppid == self_pid and row.pgid not in recorded_pgids}
+    frontier = set(direct)
+    while frontier:
+        nxt = {pid for pid, row in table.items() if row.ppid in frontier and pid not in direct}
+        direct |= nxt
+        frontier = nxt
+    exclude |= direct
+    found = scope_members(
+        table, markers=markers, groups=groups,
+        scope_start_epoch=float(record.get("minted_epoch") or 0.0),
+        exclude=exclude,
     )
+    members = found.get("members") or {}
+    return sorted(pid for pid, row in members.items() if row.state == IDENTITY_ALIVE)
 
 
 def kept_by_service_teardown_outcome(row: Any) -> Optional[Dict[str, Any]]:
-    """Return a settled non-reaping scope outcome when a completed task explicitly keeps services."""
-    if not isinstance(row, dict) or str(row.get("status") or "") != "completed":
+    """Return a settled non-reaping scope outcome when a completed POSIX task explicitly keeps services."""
+    if _pl.IS_WINDOWS or not isinstance(row, dict) or str(row.get("status") or "") != "completed":
         return None
     if str((row.get("metadata") or {}).get("service_teardown") or "").strip().lower() != "keep":
         return None
@@ -485,9 +502,37 @@ def kept_by_service_teardown_outcome(row: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def live_task_scope_notice(drive_root: Any, task_id: str) -> str:
-    """One factual finish-door line when task-scoped command processes are still alive (POSIX)."""
-    pids = live_task_scope_pids(drive_root, task_id)
+def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, claimed: Mapping[str, Any],
+                        reason: str, previous_cleanup: Mapping[str, Any], record_fn: Any) -> Optional[Dict[str, Any]]:
+    """If a completed POSIX task explicitly requested service_teardown='keep', persist kept state for Panic."""
+    outcome = kept_by_service_teardown_outcome(row)
+    if outcome is None:
+        return None
+    from ouroboros.process_scope import outcome_digest
+    from ouroboros.utils import update_json_locked, utc_now_iso
+
+    facts = {**outcome, "marker_role": "task", "reason": reason, "settled_at": utc_now_iso()}
+    digest = outcome_digest(outcome)
+    recorded = digest == str(previous_cleanup.get("last_digest") or "") or bool(record_fn(drive_root, task_id, facts))
+    if recorded:
+        kept_state = {"state": "kept", "reason": "service_teardown_keep", "settled_at": facts["settled_at"], "last_digest": digest}
+        try:
+            update_json_locked(path, lambda cur: {**cur, "cleanup": kept_state}
+                               if str((cur or {}).get("marker") or "") == str(claimed.get("marker") or "") else None)
+        except (OSError, TimeoutError, ValueError):
+            pass
+    return facts
+
+
+def live_task_scope_notice(ctx: Any, drive_root: Any, task_id: str) -> str:
+    """One factual finish-door line when task-scoped command processes are still alive (POSIX, non-keep)."""
+    meta = getattr(ctx, "task_metadata", None) or {}
+    if isinstance(meta, dict) and str(meta.get("service_teardown") or "").strip().lower() == "keep":
+        return ""
+    try:
+        pids = live_task_scope_pids(getattr(ctx, "budget_drive_root", None) or drive_root, task_id)
+    except Exception:
+        return ""
     if not pids:
         return ""
     listed = ", ".join(str(p) for p in pids[:10]) + (f" (+{len(pids) - 10} more)" if len(pids) > 10 else "")
@@ -501,6 +546,6 @@ __all__ = [
     "birth_text",
     "canonical_birth", "census", "installation_scope_entries", "is_launch_marker", "is_scope_name",
     "launch_id", "kept_by_service_teardown_outcome", "leader_facts", "live_task_scope_notice", "live_task_scope_pids",
-    "lstart_text",
+    "lstart_text", "try_keep_task_scope",
     "measure_birth", "mint_marker", "parse_proc_stat", "read_identities", "scope_entries", "shed_scopes",
 ]
