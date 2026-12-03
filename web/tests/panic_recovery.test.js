@@ -708,6 +708,24 @@ test('a closed notice stays closed for that host run, through a whole read or a 
     }
 });
 
+test('a close made on this page outranks an older run\'s record its tab storage still holds', (t) => {
+    const READY = (since) => ({ supervisor_ready: true, boot: { tasks_ready: true, since } });
+    const said = (reason, since, complete = false) => ({ ...census([], complete, READY(since)), panic_recovery_reason: complete ? null : reason });
+    // A record an earlier page wrote for run A, in a store that now refuses every write.
+    const stale = { getItem: () => 'run-A', setItem: () => { throw new Error('QuotaExceededError'); }, removeItem: () => { throw new Error('SecurityError'); } };
+    for (const [ending, body] of [['quiet reason', said('queue_unowned', 'run-B')], ['whole read', said(null, 'run-B', true)]]) {
+        const n = noticeTrack();
+        const r = rig(t, { notify: n.notify, extra: { storage: stale, isVisible: () => true } });
+        r.panic.snapshot(said('read_failed', 'run-B'), 1);
+        assert.equal(n.told.length, 1, 'run B is a new run: told');
+        n.close(n.told[0]);
+        r.panic.snapshot(body, 2);
+        r.panic.snapshot(said('read_failed', 'run-B'), 3);
+        assert.equal(n.told.length, 1, `closed in run B, then a ${ending}: not told again`);
+        r.panic.destroy();
+    }
+});
+
 test('an older host that names no completeness is taken as neither whole, incomplete nor stopped', async (t) => {
     const r = rig(t);
     const old = rows => ({ panic_recovery: rows, projects: census([]).projects });

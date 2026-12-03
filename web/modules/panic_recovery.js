@@ -99,9 +99,10 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
     // memory (a tab whose storage refuses writes keeps it until a reload): telling writes nothing, so a reload (the
     // setup wizard's own included) is a return to Main. A host that names no run has none to remember a close for.
     // `unread`: the episode is open; `owed`: it waits to be told; `shut`: the person closed it; `notice`: its toast.
-    let unread = false, owed = false, stale = false, shut = false, run = '', shutRun = '', notice = null;
+    let unread = false, owed = false, stale = false, shut = false, run = '', shutRun = null, notice = null;
     const withdraw = () => { notice?.dispose?.(); notice = null; };
-    const closed = { get: () => { try { return storage?.getItem(PANIC_CLOSED) || shutRun; } catch { return shutRun; } },
+    // Storage is read only until this page has set or cleared a close itself; from then on its memory is the authority.
+    const closed = { get: () => { if (shutRun !== null) return shutRun; try { return storage?.getItem(PANIC_CLOSED) || ''; } catch { return ''; } },
         set: (run) => { shutRun = run; try { if (run) storage?.setItem(PANIC_CLOSED, run); else storage?.removeItem(PANIC_CLOSED); } catch { /* no storage */ } } };
     function tell() {
         withdraw();
