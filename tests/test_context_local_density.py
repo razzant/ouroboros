@@ -1029,8 +1029,9 @@ def _review_world(monkeypatch, tmp_path, model, start, *, local_seat=False):
 @pytest.mark.parametrize("scenario", ["r22-wakes", "r23-equal", "r23-lower", "r23-return", "r24-cross"])
 def test_a_cloud_reviewer_admits_what_the_development_branch_admits_after_local_wakes(routes, monkeypatch, tmp_path,
                                                                                        scenario):
-    """S1 (r25): Astra's histories of own wakes, local and cloud, and cloud owner turns under one model name, through
-    both settled-attempt writers and the plan seat's admission. r22 to r24 kept the local rows out of the review density
+    """S1 (r25): Astra's five scenarios (r22, r23 equal, r23 lower with its own receipt, r23 return, r24 cross) of own
+    wakes, local and cloud, and cloud owner turns under one model name, through both settled-attempt writers and the
+    plan seat's admission. r22 to r24 kept the local rows out of the review density
     and held the cloud receipts they evicted, and each of three fixes of that ``held`` drew the next finding (r24: four
     lighter cloud owner turns emptied it, and once a denser one expired the seat admitted a 70 000 estimate the pinned
     Qwen tokenizer counts at 141 487 for a 128 000 window). The reviewer now reads its model's bucket as the
@@ -1127,11 +1128,16 @@ def test_review_density_and_pairs_are_the_development_branchs_for_own_wakes_and_
 def test_ordinary_local_starts_leave_a_reviewer_softer_or_colder_than_the_development_branch(routes, monkeypatch,
                                                                                              tmp_path, case):
     """The disclosed difference (r25, the council's examples): a local Main under a model name a reviewer also uses
-    files its ordinary starts in ``local-model``, which no reviewer reads, where the development branch files them under
-    that name. Until the name has its own receipts the reviewer can be softer than there (Grok H5; Astra: an ordinary
-    turn and an own wake) or colder (Grok H6; Opus A, and D: a local reviewer under Main's name). The outcome there is
-    stated per case; here the ordinary starts' rows never reach the name. Four cases held on r24 (304304c4) already; the
-    own-wake case is S1's (r24 left the wake's row out too and priced the seat cold, 58 181)."""
+    files its ordinary starts in ``local-model``, which a reviewer of that name never reads, where the development
+    branch files them under that name. The reviewer can then be softer than there (Grok H5; Astra: an ordinary turn and
+    an own wake) or colder (Grok H6; Opus A, and D: a local reviewer under Main's name). New cloud receipts under the
+    name do not end it: the two buckets can keep different rows (Astra r25: a dense cloud receipt there evicted on a
+    local turn, kept here, excludes a packet until its own 90 days run out), so the difference lasts at most 90 days
+    from the newest differing row's own write. A reviewer named after the lane (``local-model``, with or without
+    " (local)") reads the lane's whole bucket instead, a cold start's count included (Astra r25; disclosed, not pinned
+    here). The outcome there is stated per case; here the ordinary starts' rows never reach the name. Four cases held on
+    r24 (304304c4) already; the own-wake case is S1's (r24 left the wake's row out too and priced the seat cold,
+    58 181)."""
     from datetime import datetime, timezone
 
     model = "qwen/qwen3.5-9b"
