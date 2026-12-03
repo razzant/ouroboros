@@ -333,3 +333,67 @@ def test_two_helpers_on_build_box_keep_their_own_facts_and_an_owed_stop_stays_un
     expect(card).not_to_contain_text("confirmed its processes are gone")
     expect(card).not_to_contain_text("stopped there")
     _frames(page, "27-two-helpers-own-facts", card, center=True)
+
+
+_GEOMETRY = """() => {
+    const header = document.querySelector('#page-chat .chat-page-header');
+    const line = document.querySelector('#page-chat .remote-outage');
+    const feed = document.querySelector('#chat-messages');
+    feed.scrollTop = 0;
+    const first = [...feed.querySelectorAll('[data-history-id], .chat-live-card')].find(n => n.getClientRects().length);
+    const box = n => n && n.getBoundingClientRect();
+    const check = line?.querySelector('[data-remote-check]');
+    const c = box(check);
+    const hit = c && document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2);
+    return {line: box(line) && {top: box(line).top, bottom: box(line).bottom, lines: line.querySelectorAll('.remote-outage-line').length},
+            bar: box(header).bottom, border: parseFloat(getComputedStyle(header).borderBottomWidth) || 0,
+            first: box(first)?.top, checkReachable: Boolean(hit && check.contains(hit))};
+}"""
+
+
+def test_mains_outage_line_stands_in_flow_and_gives_the_room_back(screens):
+    """Main's line under the bar is in flow (DESIGN "A computer that stops answering"): the bar's own box grows by its
+    height, so at the feed's top the first row starts below it, Check is reachable, Search opens below it; the line gone,
+    the bar is its own height again. At the Mac window and a phone, where the line wraps."""
+    from ouroboros import dialogue_store
+    from playwright.sync_api import expect
+
+    for minute, (direction, text) in enumerate([("in", "Run the browser suite on build-box, please."),
+                                                 ("out", "Running it there now; the notes check runs here."),
+                                                 ("in", "Tell me if build-box goes quiet.")]):
+        dialogue_store.append(screens["producer"].data, "chat", {
+            "ts": f"2026-12-03T09:{minute:02d}:00Z", "direction": direction, "chat_id": 1, "text": text,
+            **({"user_id": 1} if direction == "in" else {})})
+    _card_with_two_sessions(screens)
+    _write(screens, _record(unreachable_since=time.time() - 240, unreachable_code="remote_engine_unreachable"))
+    page, _card = _show_card(screens, expand=False)
+    line = page.locator("#page-chat .remote-outage")
+    expect(line).to_contain_text("build-box unreachable since", timeout=20_000)
+    for size in (MAC, PHONE):
+        page.set_viewport_size(size)
+        page.wait_for_timeout(500)
+        g = page.evaluate(_GEOMETRY)
+        assert g["line"] and abs(g["line"]["bottom"] - g["bar"]) <= 1 and g["border"] > 0, (size, g)
+        assert g["first"] >= g["line"]["bottom"] - 0.5, ("the feed's first row starts below the line", size, g)
+        assert g["checkReachable"], ("Check stays reachable", size, g)
+    # The Telegram mini app's full-screen phone layout (its own bar padding and safe area): the same.
+    page.evaluate("() => { document.documentElement.dataset.telegramFullscreen = 'active'; }")
+    page.wait_for_timeout(500)
+    g = page.evaluate(_GEOMETRY)
+    assert abs(g["line"]["bottom"] - g["bar"]) <= 1 and g["first"] >= g["line"]["bottom"] - 0.5 and g["checkReachable"], g
+    page.evaluate("() => { delete document.documentElement.dataset.telegramFullscreen; }")
+    page.set_viewport_size(MAC)
+    page.locator("#page-chat .rw-trigger").first.click()
+    page.locator('#page-chat [data-room-command="search"]').click()
+    find = page.locator("#page-chat .chat-find")
+    expect(find).to_be_visible(timeout=10_000)
+    g = page.evaluate(_GEOMETRY)
+    assert find.bounding_box()["y"] >= g["line"]["bottom"] - 0.5, ("Search opens below the line", g, find.bounding_box())
+    page.keyboard.press("Escape")
+
+    _write(screens, _record())  # the computer answers again
+    page, _card = _show_card(screens, expand=False)
+    page.locator("#page-chat .remote-session-facts").first.wait_for(state="attached", timeout=20_000)
+    expect(line).to_have_count(0)
+    g = page.evaluate(_GEOMETRY)
+    assert g["border"] == 0 and g["line"] is None, ("the line gone, the bar gives the room back", g)

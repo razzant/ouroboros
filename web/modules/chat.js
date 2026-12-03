@@ -2605,7 +2605,8 @@ export function createChatInstance({
         };
         chatResizeObserver = new ResizeObserver(schedule);
         chatResizeObserver.observe(messagesDiv);
-        if (pageHeader) chatResizeObserver.observe(pageHeader);
+        // The bar's whole box: a line standing under Main's bar grows its border, not its content (remote_sessions.js).
+        if (pageHeader) chatResizeObserver.observe(pageHeader, { box: 'border-box' });
         if (inputArea) chatResizeObserver.observe(inputArea);
     }
 

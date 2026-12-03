@@ -740,3 +740,36 @@ test('a line kept while Main\'s bar is drawn anew hangs under the new bar', asyn
         assert.ok(fresh.querySelector('.remote-outage'), 'the kept line goes under the bar drawn anew');
     } finally { remote.destroy(); }
 });
+
+test('Main\'s line stands in flow: the bar grows by exactly its height and gives the room back when it goes', async (t) => {
+    const env = setup(t);
+    const geometry = { offsetTop: 8, offsetHeight: 48 };
+    for (const [name, value] of Object.entries(geometry)) {
+        Object.defineProperty(NodeStub.prototype, name, { configurable: true,
+            get() { return String(this.className).split(' ').includes('remote-outage') ? value : 0; } });
+    }
+    t.after(() => { for (const name of Object.keys(geometry)) delete NodeStub.prototype[name]; });
+    const { page, note: bar } = roomPage(env);
+    bar.style = {};
+    let owed = 1;
+    const api = { engineConnections: async () => ({ sessions: [], places: [], panic: [],
+        connections: [{ name: 'vps', owed_stops: { runs: owed, starts: 0 } }] }) };
+    const remote = createRemoteSessions({ page, records: new Map(), latest: () => STATE, api, win: null });
+    try {
+        remote.update();
+        await settle();
+        assert.ok(bar.querySelector('.remote-outage'));
+        assert.equal(bar.style.borderBottom, '56px solid transparent', 'the bar reserves the gap above the line and the line');
+        owed = 0;  // the next half-minute read finds the stop answered
+        const now = Date.now;
+        Date.now = () => now() + 31_000;
+        try { remote.update(); await settle(); } finally { Date.now = now; }
+        assert.equal(bar.querySelector('.remote-outage'), null);
+        assert.equal(bar.style.borderBottom, '', 'the line gone, the bar is its own height again');
+        owed = 1;
+        Date.now = () => now() + 62_000;
+        try { remote.update(); await settle(); } finally { Date.now = now; }
+        assert.equal(bar.style.borderBottom, '56px solid transparent');
+    } finally { remote.destroy(); }
+    assert.equal(bar.style.borderBottom, '', 'the room closed, nothing is left on the bar');
+});
