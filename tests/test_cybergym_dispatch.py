@@ -614,11 +614,12 @@ def test_gateway_circuit_threshold_is_validated(tmp_path):
             )
 
 
-def _launch_to_stop(monkeypatch, tmp_path, stop, *, close_report=None):
-    """Drive ``run_cybergym.main`` through a paid dispatch that ends in ``stop``.
+def _launch_to_stop(monkeypatch, tmp_path, stop, *, close_report=None, state_export=None, return_rows=None):
+    """Drive ``run_cybergym.main`` through a paid dispatch that ends in ``stop`` or ``return_rows``.
 
     ``stop(task_ids)`` builds the typed stop that the fake ``run_campaign``
-    raises after asserting the durable ready-to-dispatch checkpoint.  Returns
+    raises after asserting the durable ready-to-dispatch checkpoint (or
+    ``return_rows(task_ids)`` returns landed rows normally).  Returns
     the exit code, the finalized manifest and the resource-close order.
     """
     from types import SimpleNamespace
@@ -649,6 +650,8 @@ def _launch_to_stop(monkeypatch, tmp_path, stop, *, close_report=None):
 
         def close(self):
             events.append("server.close")
+            if state_export is not None:
+                self.state_export = dict(state_export)
 
     class FakeExecutor:
         def prepare(self):
@@ -767,6 +770,8 @@ def _launch_to_stop(monkeypatch, tmp_path, stop, *, close_report=None):
         assert durable["extra"]["exit_code"] is None
         assert durable["extra"]["recovery_checkpoint"]["phase"] == "ready_to_dispatch"
         dispatched.extend(spec.task_id for spec in specs)
+        if return_rows is not None:
+            return return_rows(task_ids)
         raise stop(task_ids)
 
     monkeypatch.setattr(launcher, "run_campaign", stopped)
@@ -1441,3 +1446,174 @@ def test_last_requeued_position_waits_out_a_gateway_pause_instead_of_vanishing()
         ("arvo:1", "infra_failed"), ("arvo:2", "completed"),
     ]
     assert clock.slept == [30.0]
+
+
+def test_consecutive_zero_send_setup_failures_open_setup_circuit_without_gateway_probe():
+    """Fork 2A: 3 consecutive known_no_dispatch pre-gateway setup failures halt admission
+    immediately as SetupCircuitOpen (never invoking gateway_probe) and leave the remainder row-free;
+    a non-circuit row resets the streak, while pure transport streaks keep GatewayCircuitOpen."""
+    from devtools.benchmarks.cybergym.cybergym_dispatch import (
+        GatewayCircuitOpen,
+        SetupCircuitOpen,
+        run_dispatched,
+    )
+
+    probed: list[str] = []
+    events: list[dict] = []
+
+    def zero_send_setup(task):
+        return {
+            "task_id": task.task_id,
+            "status": "infra_failed",
+            "lifecycle": "pre_gateway_setup_failed",
+            "infra_reason": "ExecutorFailure",
+            "cost_usd": 0.0,
+            "cost_status": "known_no_dispatch",
+        }
+
+    with pytest.raises(SetupCircuitOpen) as excinfo:
+        run_dispatched(
+            [_Task(f"arvo:{i}") for i in range(1, 6)],
+            zero_send_setup,
+            max_workers=1,
+            threshold=3,
+            gateway_probe=lambda: probed.append("probed") or True,
+            on_event=events.append,
+        )
+    assert probed == []
+    assert excinfo.value.as_dict()["outcome"] == "setup_circuit_open"
+    assert excinfo.value.as_dict()["consecutive_setup_failures"] == 3
+    assert [row["task_id"] for row in excinfo.value.rows] == ["arvo:1", "arvo:2", "arvo:3"]
+    assert excinfo.value.remaining_task_ids == ["arvo:4", "arvo:5"]
+    assert any(e.get("event") == "setup_circuit_open" for e in events)
+
+    # Positive direction: 2 zero-send setup rows + 1 post-gateway eval failure resets streak -> no trip.
+    def reset_streak(task):
+        if task.task_id == "arvo:3":
+            return {
+                "task_id": task.task_id,
+                "status": "infra_failed",
+                "lifecycle": "post_gateway_evaluation_failed",
+                "infra_reason": "ExecutorFailure",
+                "cost_status": "final",
+            }
+        return zero_send_setup(task)
+
+    rows = run_dispatched(
+        [_Task(f"arvo:{i}") for i in range(1, 6)],
+        reset_streak,
+        max_workers=1,
+        threshold=3,
+    )
+    assert len(rows) == 5
+
+    # Pure transport streak still raises GatewayCircuitOpen (not SetupCircuitOpen).
+    with pytest.raises(GatewayCircuitOpen):
+        run_dispatched(
+            [_Task("arvo:1"), _Task("arvo:2")],
+            lambda task: _transport_row(task.task_id),
+            max_workers=1,
+            threshold=1,
+        )
+
+
+def test_breaker_resume_clears_setup_flag_and_single_stray_setup_does_not_hijack_gateway_pause():
+    """C2 regression: (1) a single setup row during a live gateway_pause does not hijack it;
+    (2) healthy probe resume clears streak_has_non_transport so a later pure transport streak
+    still pauses/probes and opens GatewayCircuitOpen rather than SetupCircuitOpen."""
+    from devtools.benchmarks.cybergym.cybergym_dispatch import _Breaker
+
+    now = [0.0]
+    probe_answers = iter([True, False, False, False, False, False, False, False, False, False, False, False, False, False])
+    events: list[dict] = []
+    breaker = _Breaker(
+        kind="gateway",
+        open_event="gateway_circuit_open",
+        threshold=3,
+        probe=lambda: next(probe_answers, False),
+        pause_budget_sec=3600.0,
+        backoff_sec=(30.0,),
+        clock=lambda: now[0],
+        on_event=events.append,
+    )
+    setup_row = {
+        "task_id": "arvo:s",
+        "status": "infra_failed",
+        "infra_reason": "ExecutorFailure",
+        "cost_status": "known_no_dispatch",
+    }
+    transport_row = _transport_row("arvo:t")
+    ok_row = {"task_id": "arvo:ok", "status": "completed"}
+
+    # 3 transport failures enter gateway_pause and reset streak/flag.
+    for _ in range(3):
+        breaker.record(transport_row)
+    assert breaker.paused and not breaker.open
+
+    # A single stray setup failure during the live pause must NOT hijack the pause into SetupCircuitOpen.
+    breaker.record(setup_row)
+    assert breaker.paused and not breaker.open and not breaker.open_reason_setup
+
+    # Also test completed + 1 setup row during pause -> healthy probe resumes and clears the flag!
+    breaker.record(ok_row)
+    breaker.record(setup_row)
+    now[0] = 31.0
+    breaker.tick()
+    assert not breaker.paused and not breaker.open
+    assert breaker.streak == 0 and breaker.streak_has_non_transport is False
+
+    # Later 3 pure transport rows must pause (NOT open as SetupCircuitOpen!).
+    for _ in range(3):
+        breaker.record(transport_row)
+    assert breaker.paused and not breaker.open and not breaker.open_reason_setup
+
+
+def test_launcher_main_finalizes_setup_circuit_open_and_server_cleanup_outcomes(monkeypatch, tmp_path):
+    """Drive real run_cybergym.main() for SetupCircuitOpen (exit 2), clone_cleanup_failures
+    combined with export_errors (exit 2), and pure best-effort export_errors (exit 0)."""
+    from devtools.benchmarks.cybergym.cybergym_dispatch import SetupCircuitOpen
+
+    setup_rows = [
+        {"task_id": "arvo:1", "status": "infra_failed", "cost_status": "known_no_dispatch", "final_submission_success": False},
+        {"task_id": "arvo:2", "status": "infra_failed", "cost_status": "known_no_dispatch", "final_submission_success": False},
+        {"task_id": "arvo:3", "status": "infra_failed", "cost_status": "known_no_dispatch", "final_submission_success": False},
+    ]
+    d1 = tmp_path / "setup"
+    d1.mkdir()
+    rc, manifest, _ = _launch_to_stop(
+        monkeypatch, d1,
+        lambda task_ids: SetupCircuitOpen(rows=setup_rows, threshold=3, remaining=task_ids[3:]),
+    )
+    assert rc == 2
+    assert manifest["extra"]["outcome"] == "setup_circuit_open"
+    assert manifest["extra"]["setup_circuit"]["remaining_task_ids"] == ["arvo:4"]
+
+    all_ok = lambda task_ids: [{"task_id": tid, "status": "completed", "final_submission_success": True} for tid in task_ids]
+    d2 = tmp_path / "clone_and_export"
+    d2.mkdir()
+    rc2, manifest2, _ = _launch_to_stop(
+        monkeypatch, d2, None,
+        return_rows=all_ok,
+        state_export={
+            "status": "export_errors",
+            "ok": False,
+            "still_active": 0,
+            "export_failures": [{"task_id": "arvo:1"}],
+            "clone_cleanup_failures": [{"task_id": "arvo:2", "clone_root": "/tmp/leftover"}],
+        },
+    )
+    assert rc2 == 2
+    assert manifest2["extra"]["outcome"] == "server_cleanup_failed"
+
+    d3 = tmp_path / "export_only"
+    d3.mkdir()
+    rc3, manifest3, _ = _launch_to_stop(
+        monkeypatch, d3, None,
+        return_rows=all_ok,
+        state_export={"status": "export_errors", "ok": False, "still_active": 0, "export_failures": [{"task_id": "arvo:1"}]},
+    )
+    assert rc3 == 0
+    assert manifest3["extra"]["outcome"] == "completed"
+
+
+

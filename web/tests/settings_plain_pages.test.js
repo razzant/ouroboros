@@ -140,7 +140,7 @@ test('the Safety scale reads Off, Outgoing, + Commands wherever it is drawn, and
     for (const id of ['OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE']) {
         assert.deepEqual(page.row(id).querySelectorAll('[data-setting-value]').map((button) => button.textContent), ['Off', 'Outgoing', '+ Commands']);
     }
-    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Shell commands and scripts are read first too. File edits are not.');
+    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.');
     assert.equal(page.meta('OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'), 'Messages, posts, skills, connectors and starting work are read first.');
     // No module of the client spells the old labels of this scale beside its stored values.
     for (const name of fs.readdirSync(new URL('../modules/', import.meta.url)).filter((file) => file.endsWith('.js'))) {
@@ -172,7 +172,7 @@ test('Permissions paints both Safety sources, drops the old source on press, and
             routes.set(route, async (...args) => { await write.promise; return send(...args); });
         } });
     assert.match(page.meta(owner), /read first\. From the launch environment\.$/);
-    assert.match(page.meta(own), /File edits are not\. Saved in Settings\.$/);
+    assert.match(page.meta(own), /ordinary file edits\. Saved in Settings\.$/);
     known = false;
     await page.shown();
     assert.equal(page.meta(own), 'Could not read the Safety level. Reopen Settings to try again.');
@@ -185,7 +185,7 @@ test('Permissions paints both Safety sources, drops the old source on press, and
     const press = page.press(page.option(owner, 'full'));
     await settle();
     try {
-        assert.match(page.meta(owner), /^Shell commands and scripts are read first too\./);
+        assert.match(page.meta(owner), /^Also checks selected commands and inline scripts\./);
         assert.doesNotMatch(page.meta(owner), /From the launch environment/);
     } finally {
         write.resolve();
@@ -337,6 +337,12 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     const page = await open(t, 'permissions', { values: { OUROBOROS_MODEL_SAFETY: 'anthropic::claude-opus-5.5' } });
     assert.deepEqual(page.container.querySelectorAll('.settings-card-title').map((title) => title.textContent),
         ['What it may change', 'Who watches its actions', 'Who checks its results', 'Trust it without asking']);
+    // Shown whatever level is chosen: reading a step is not confining it.
+    const supervisorCard = page.row('OUROBOROS_SAFETY_MODE').closest('.settings-card');
+    assert.equal(supervisorCard.querySelector('.settings-card-lead').textContent,
+        'The Safety Supervisor is a second model that checks selected actions before they run. It does not limit what a running program can access.');
+    assert.equal(page.meta('permissions:rules'),
+        'Ouroboros reads them every time; the Supervisor reads them when it checks an action.');
     assert.deepEqual(page.container.querySelectorAll('[data-setting-row]').map((row) => row.dataset.settingRow), [
         'OUROBOROS_RUNTIME_MODE', 'OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', 'permissions:rules', 'permissions:supervisor',
         'permissions:second-check', 'OUROBOROS_TASK_REVIEW_MODE', 'OUROBOROS_REVIEW_MAX_CYCLES', 'permissions:reviewers',
@@ -530,6 +536,8 @@ test('Your rules: its own Save, the server\'s refusal on the page with the text 
     const result = page.container.querySelector('[data-editor-result]');
     const type = async (text) => { field.value = text; await field.fire('input', { target: field }); };
     assert.equal(field.value, 'Ask before paying.');
+    assert.equal(page.row('OUROBOROS_SAFETY_OWNER_RULES').querySelector('.settings-card-lead').textContent,
+        'Standing rules in your own words. Ouroboros reads them every time; the Safety Supervisor reads them when it checks an action.');
     assert.match(page.container.textContent, /Running work keeps the text it started with\./);
     await type('Ask before paying.\nNever email my clients.');
     assert.deepEqual(page.server.posts, [], 'typing sends nothing');

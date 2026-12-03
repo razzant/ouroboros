@@ -7,6 +7,7 @@ from tests._skills_page_harness import (
     open_view,
     URL, capture, fixture, no_overflow, open_skills, refresh, skills_browser as skills_browser,
 )
+from tests._shared import press_native_clear
 
 pytestmark = [pytest.mark.ui_browser]
 MATRIX = [(engine, width, theme) for engine in ("chromium", "webkit")
@@ -57,6 +58,35 @@ def _contained(page):
     assert no_overflow(page)
     assert page.locator(".ui-modal-body").evaluate_all(
         "nodes => nodes.every(el => el.scrollWidth <= el.clientWidth + 1)")
+
+
+SHOWN = "(selector) => [...document.querySelectorAll(selector)].filter((card) => card.getClientRects().length).length"
+
+
+def test_a_filled_skills_search_clears_with_one_press_on_its_clear(skills_browser):
+    """Installed's and Browse's searches keep the engine's own clear (owner decision 27.11.2026, #4374 item 6: each
+    field keeps its own clearing): one press on the × at a filled field's end empties it and the whole list stands
+    again."""
+    browser = skills_browser.chromium.launch(headless=True)
+    skills = None
+    try:
+        page, skills, errors = _open(browser, "chromium", 1280, "dark")
+        for view, field, card in (("installed", "#skills-installed-search", ".skills-card"),
+                                  ("browse", "[data-browse-search]", "[data-browse-board] .marketplace-card")):
+            if view == "browse":
+                open_view(page, "browse")
+                page.locator(card).first.wait_for()
+            whole = page.evaluate(SHOWN, card)
+            page.locator(field).fill("rejected_newer")
+            page.wait_for_function(f"(selector) => ({SHOWN})(selector) < {whole}", arg=card)
+            assert press_native_clear(page, field) is not None, f"{view}: the filled search's own clear empties it"
+            page.wait_for_function(f"(selector) => ({SHOWN})(selector) === {whole}", arg=card)
+        assert errors == []
+    finally:
+        if skills:
+            skills.close(browser)
+        else:
+            browser.close()
 
 
 @pytest.mark.parametrize("engine,width,theme", MATRIX)

@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.9.2
+version: 0.9.3
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -71,7 +71,11 @@ Tools:
   field, so the host attaches the image to the conversation in the same round;
   an engine that cannot take images receives the path instead (host behaviour),
   so the text facts in every other tool are the way to check without a picture.
-  Omit `window` for a display capture. With `window=` (a positive integer `window_id`
+  Omit `window` for a display capture. On a local Mac, a denied Screen Recording grant
+  refuses before capture; an unread grant still permits the usual capture, but a returned
+  image has `screen_recording: unknown` and may show only the wallpaper. Display capture
+  on an SSH Mac does not check this permission; a returned image does not prove the grant.
+  With `window=` (a positive integer `window_id`
   or a nonblank title string, matched literally even if it is all digits)
   and `app=`, local macOS 14+ captures that one window through ScreenCaptureKit
   in a short-lived helper (`macos_capture.py`), also while other windows cover it,
@@ -575,10 +579,15 @@ Backend matrix (honest limitations):
   Shift under Command (`cmd+?` on ABC is Command, Shift and /). Name a
   shortcut by that character: under a Cyrillic layout `cmd+g`, while its own
   letters (`cmd+п`) are refused, never typed. A missing key or posting grant
-  refuses before posting. Other combos with a character press the key that
+  refuses before posting. An ordinary Command+Shift key also wins over a
+  Command-only keypad key. In `key` or `hold_key`, a literal plus is `+` on
+  its own or the final key in a combo such as `ctrl++`; for literal text
+  use `type_text(text="*+")`. Other combos with a character press the key that
   gives it in the active layout alone, with Shift, with Option or with both
   (those are then added; `å` on ABC is Option+A); a dead key is never that key,
-  and a character the layout lacks is refused before anything is posted. A
+  and a character the layout lacks is refused before anything is posted. For these combos
+  and ordinary typing, a non-keypad key wins even when it takes a modifier; to press
+  the keypad explicitly, use a named key such as `num-plus` or `num-multiply`. A
   modifier alone (`key("shift")`) is pressed as a modifier, its flag on the way
   down. Named keys are layout-independent virtual key codes (`return`, `tab`,
   arrows, `home`, `end`, `page-up`/`page-down`, `f1`–`f16`, the keypad), posted

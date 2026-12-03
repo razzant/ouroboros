@@ -40,7 +40,7 @@ import logging
 import pathlib
 import re
 import threading
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros.update_channels import get_update_channel
 from ouroboros.utils import atomic_write_json, read_json_dict, truncate_within_limit, utc_now_iso
@@ -516,13 +516,15 @@ def refresh_after_check(
     *,
     drive_root: Optional[pathlib.Path] = None,
     git: Optional[GitCapture] = None,
+    on_replacement: Optional[Callable[[CheckedReplacement], None]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Record what a successful fetching check learned; the description is left as it is.
 
     The source is the server generation's captured baseline, independently of the checkout
     used to apply an update. Git and GitHub are read before the record lock and the facts
     are written onto whatever the record holds then, so a description saved meanwhile
-    stays. A failed or passive check changes nothing.
+    stays. A failed or passive check changes nothing. Only this check's successful write
+    can supply a replacement witness to the press that asked for one.
     """
     try:
         if status.get("check_ok") is not True:
@@ -532,12 +534,16 @@ def refresh_after_check(
         if not _CHECK_FLIGHT.acquire(timeout=float(get_managed_update_fetch_timeout_sec())):
             return read_record(drive_root)
         try:
-            return _record_check(status, drive_root, git or _default_git())
+            record = _record_check(status, drive_root, git or _default_git())
         finally:
             _CHECK_FLIGHT.release()
     except Exception:
         log.debug("update description check facts were not recorded", exc_info=True)
         return read_record(drive_root)
+    if on_replacement is not None and status.get("available"):
+        if (replacement := _checked_replacement(record)) is not None:
+            on_replacement(replacement)
+    return record
 
 
 def _record_check(status: Dict[str, Any], drive_root: Optional[pathlib.Path], git: GitCapture) -> Dict[str, Any]:
@@ -583,8 +589,9 @@ def _record_check(status: Dict[str, Any], drive_root: Optional[pathlib.Path], gi
     from ouroboros.update_qualification import post_merge_reds
 
     facts["post_merge_reds"] = post_merge_reds(str(status.get("official_repo_url") or ""))
-    with _record_lock(drive_root):
-        current = read_record(drive_root, strict=True)
+    checking = key if key["base_sha"] and not no_update else None
+    with _record_with_witness(drive_root, git, checking=checking, material=material) as (current, witness):
+        facts["range_witness"] = witness
         record = _with_check_facts(current, key, facts, running_sha=running_sha, checkout_sha=checkout_sha,
                                    target_version=target_version)
         if material is not None and (material.get("commits") or material.get("releases")):
@@ -595,6 +602,53 @@ def _record_check(status: Dict[str, Any], drive_root: Optional[pathlib.Path], gi
                                                                     "bodies_read", "bodies_omitted")}
         atomic_write_json(record_path(drive_root), record)
     return record
+
+
+@contextlib.contextmanager
+def _record_with_witness(drive_root, git, *, checking=None, material=None, saving=None):
+    """Lock the record with membership facts for the ranges this write sees. A Check judges its earlier offers.
+    A late Continue can bring back its original target after another request replaced it. Judge just that target
+    on save. When Git is needed, release the lock and reread both pins before publishing. No passive reader probes."""
+    listed = {c.get("sha") for c in (material or {}).get("commits") or () if isinstance(c, dict)}
+    whole = material is not None and not material.get("omitted_commit_chunks")
+    probes = {}
+    while True:
+        with _record_lock(drive_root):
+            current = read_record(drive_root, strict=True) or {}
+            key = checking or _range_key(current.get("checked_key"))
+            if not checking and (not saving or not key or key["base_sha"] != saving["base_sha"]
+                                 or key["target_sha"] == saving["target_sha"]):
+                yield current, None
+                return
+            base, target = key["base_sha"], key["target_sha"]
+            wanted = {k["target_sha"] for k in legal_ranges(current) if k["base_sha"] == base} - {target}
+            needed = {saving["target_sha"]} if saving else wanted
+            witness = current.get("range_witness")
+            known = dict(probes.get((base, target), {}))
+            if isinstance(witness, dict) and _same_range(witness, base, target) and isinstance(witness.get("inside"), dict):
+                known.update((sha, value) for sha, value in witness["inside"].items() if type(value) is bool)
+            known.update((sha, sha in listed) for sha in needed if whole or sha in listed)
+            missing = needed - known.keys()
+            if not missing:
+                inside = {sha: known[sha] for sha in wanted | needed if known.get(sha) is not None}
+                yield current, {"base_sha": base, "target_sha": target, "inside": inside}
+                return
+        # Immutable commit pairs can reuse each answer, including an unread one, across a concurrent write.
+        answers = probes.setdefault((base, target), {})
+        for sha in missing:
+            answers[sha] = _inside_range(git, sha, base, target)
+
+
+def _inside_range(git: GitCapture, sha: str, base: str, target: str) -> Optional[bool]:
+    """``sha`` is a commit of base..target: an ancestor of the target that the base does not hold; ``None`` when Git
+    cannot say."""
+    try:
+        in_target = git(["git", "merge-base", "--is-ancestor", sha, target])[0]
+        in_base = git(["git", "merge-base", "--is-ancestor", sha, base])[0] if in_target == 0 else 1
+    except Exception:  # noqa: BLE001 — an unread range is unjudged, never outside it
+        log.debug("range membership unread", exc_info=True)
+        return None
+    return None if {in_target, in_base} - {0, 1} else in_target == 0 and in_base == 1
 
 
 def _check_qualification(before: Dict[str, Any], key: Dict[str, str], material: Optional[Dict[str, Any]],
@@ -625,6 +679,8 @@ def _with_check_facts(current: Optional[Dict[str, Any]], key: Dict[str, str], fa
         record["target_version"] = target_version
     if facts.get("qualification") is not None:
         record["qualification"] = facts["qualification"]
+    if facts.get("range_witness") is not None:
+        record["range_witness"] = facts["range_witness"]
     from ouroboros.update_qualification import kept_reds
 
     # A failed read keeps the observation the record holds under the lock, never "none open".
@@ -716,7 +772,8 @@ def save_description(text: str, base_sha: str, target_sha: str, expected_revisio
         raise ValueError("base_sha and target_sha must be full lowercase commit SHAs")
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError("expected_revision must be a non-negative integer")
-    target_version = _version_at(git or _default_git(), target_sha)
+    git = git or _default_git()
+    target_version = _version_at(git, target_sha)
     stored, digest = _stored_material(drive_root)
     source = ({"material_sha256": digest, "material_collected_at": str(stored.get("collected_at") or "")}
               if stored and _same_range(stored.get("key"), base_sha, target_sha) else {})
@@ -728,8 +785,8 @@ def save_description(text: str, base_sha: str, target_sha: str, expected_revisio
                                 expect_lineage=bool(author.get("expect_lineage")))
     except Exception as exc:
         raise RecordUnreadable("The writing task's original request could not be established") from exc
-    with _record_lock(drive_root):
-        current = read_record(drive_root, strict=True) or {}
+    late_key = bound["key"] if bound and bound != latest and _same_range(bound["key"], base_sha, target_sha) else None
+    with _record_with_witness(drive_root, git, saving=late_key) as (current, witness):
         revision = _revision(current)
         shown, shown_text, _last_good = shown_letter(current) if current else ({}, "", None)
         if expected_revision != revision:
@@ -747,6 +804,8 @@ def save_description(text: str, base_sha: str, target_sha: str, expected_revisio
                   "written_at": utc_now_iso(), "source": source, "error_kind": "", "error_text": "",
                   "attempt_id": "", "attempt_ids": [], "last_good": None,
                   **({"request_saved": bound["task_id"]} if bound and bound == latest else {})}
+        if witness is not None:
+            record["range_witness"] = witness
         atomic_write_json(record_path(drive_root), record)
     return {"outcome": "saved", "revision": record["revision"], "key": key, "written_at": record["written_at"],
             "replaced": _public_description(shown, shown_text)}
@@ -775,7 +834,8 @@ def request_description(mode: str, base_sha: str, target_sha: str, *, admit: Cal
 
 
 def request_latest(status: Dict[str, Any], *, admit: Callable[[str, str, Dict[str, Any]], str],
-                   drive_root: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+                   drive_root: Optional[pathlib.Path] = None,
+                   replacement: Optional[CheckedReplacement] = None) -> Dict[str, Any]:
     """The owner's Check and describe, after its own fetching check ``status``: that check's
     update on offer (``_key_from_status``, all four fields; never the record a failed fact
     write handed back) is described at most once.
@@ -795,11 +855,37 @@ def request_latest(status: Dict[str, Any], *, admit: Callable[[str, str, Dict[st
     found = _range_key(_key_from_status(status))
     if found is None:
         return {"outcome": "range_unavailable", "checked_key": None}
-    return {**_admit_request(found, "latest", admit, drive_root), "checked_key": found}
+    return {**_admit_request(found, "latest", admit, drive_root, replacement=replacement), "checked_key": found}
+
+
+class CheckedReplacement(NamedTuple):
+    """This press's check proved one saved revision was an earlier part of its own offer."""
+
+    offer: Dict[str, str]
+    earlier: Dict[str, str]
+    revision: int
+
+
+def _checked_replacement(record: Dict[str, Any]) -> Optional[CheckedReplacement]:
+    """Use the snapshot from this check's write, not a subsequent read of the shared slot."""
+    key = _range_key(record.get("checked_key"))
+    shown, text, _last_good = shown_letter(record)
+    earlier = _range_key(shown.get("key"))
+    if not text or not earlier or not key:
+        return None
+    channel = key["update_channel"]
+    same_line = channel and earlier["update_channel"] == channel and (
+        channel == "stable" or (key["target_ref"] and earlier["target_ref"] == key["target_ref"]))
+    base, target = key["base_sha"], key["target_sha"]
+    if (same_line and earlier["base_sha"] == base and earlier["target_sha"] != target
+            and _target_in_offer(record, earlier["target_sha"], base, target)):
+        return CheckedReplacement(key, earlier, _revision(record))
+    return None
 
 
 def _admit_request(key: Dict[str, str], mode: str, admit: Callable[[str, str, Dict[str, Any]], str],
-                   drive_root: Optional[pathlib.Path]) -> Dict[str, Any]:
+                   drive_root: Optional[pathlib.Path], *,
+                   replacement: Optional[CheckedReplacement] = None) -> Dict[str, Any]:
     """Read task status outside the record lock. Decide against the text and revision inside it,
     then admit with that same record as the author's input."""
     from ouroboros.task_results import new_task_id
@@ -825,11 +911,18 @@ def _admit_request(key: Dict[str, str], mode: str, admit: Callable[[str, str, Di
                 return {"outcome": "refused", "reason": "task_status_unknown",
                         "task_id": prior["current_task_id"], "status": "unknown"}
             if prior and prior["status"] in _LIVE_TASK_STATUSES:
+                replaces_revision = prior.get("replaces_revision") if mode == "latest" and not prior["saved"] else None
                 return {"outcome": "writing" if mode == "latest" else "in_flight",
-                        "task_id": prior["current_task_id"], "status": prior["status"], "key": prior["key"]}
+                        "task_id": prior["current_task_id"], "status": prior["status"], "key": prior["key"],
+                        **({"replaces_revision": replaces_revision} if replaces_revision is not None else {})}
             task_id = new_task_id()
             request = {"task_id": task_id, "mode": "write" if mode == "latest" else mode, "key": key,
                        "requested_at": utc_now_iso(), "revision_at_request": _revision(record)}
+            if (mode == "latest" and replacement is not None and replacement.offer == key
+                    and replacement.revision == request["revision_at_request"]):
+                shown, text, _last_good = shown_letter(record)
+                if text and replacement.earlier == _range_key(shown.get("key")):
+                    request["replaces_revision"] = replacement.revision
             atomic_write_json(record_path(drive_root), {**record, "request": request})
         refusal = admit(task_id, author_request_text(record, request), {"update_description": dict(request)})
         if refusal:
@@ -841,7 +934,8 @@ def _admit_request(key: Dict[str, str], mode: str, admit: Callable[[str, str, Di
                         latest["request"] = record["request"]
                     atomic_write_json(record_path(drive_root), latest)
             return {"outcome": "refused", "reason": refusal}
-        return {"outcome": "queued", "task_id": task_id, "key": key}
+        return {"outcome": "queued", "task_id": task_id, "key": key,
+                **({"replaces_revision": request["replaces_revision"]} if "replaces_revision" in request else {})}
 
 
 # Known live tasks hold the door; an unreadable status refuses another author without
@@ -968,6 +1062,11 @@ def _request_view(record: Optional[Dict[str, Any]], drive_root: Optional[pathlib
                     current = successor
                     continue
                 view["status"] = str(effective.get("status") or "unknown")
+                if view["status"] == "running" and (effective.get("execution_observation") or {}).get("state") == "unknown":
+                    view["execution_observation"] = "unknown"
+                stop = effective.get("current_stop") or {}
+                if stop.get("state") in ("held", "pausing", "unknown"):
+                    view["stop_state"] = "unknown" if stop.get("queue_freshness") == "stale" else stop["state"]
                 # A Stop still being carried out rides beside the honest status (task_status's cancel projection).
                 if str(effective.get("cancel_state") or "") == "pending":
                     view["cancel_state"] = "pending"
@@ -978,6 +1077,9 @@ def _request_view(record: Optional[Dict[str, Any]], drive_root: Optional[pathlib
             view["status"] = "unknown"
         view["current_task_id"] = current
         view["saved"] = str(record.get("request_saved") or "") == task_id
+        for field in ("revision_at_request", "replaces_revision"):
+            if type(request.get(field)) is int:
+                view[field] = request[field]
     return view
 
 
@@ -1166,6 +1268,7 @@ def project_letter(
         "key": dict(key),
         "has_last_good": bool(last_good and last_good.get("text")),
         "description_current": bool(text and base and head == base and latest == target),
+        "target_in_offer": relation == "superseded" and _target_in_offer(record, target, head, latest),
         "failed_at": str(record.get("written_at") or "") if failed else str(material_error.get("at") or ""),
         "latest_failed_key": (dict(record.get("key") or {}) if failed
                               else dict(material_error.get("key") or {}) if material_error else None),
@@ -1176,6 +1279,20 @@ def project_letter(
         "material": record.get("material") if isinstance(record.get("material"), dict) else None,
         "request": request,
     }
+
+
+def _target_in_offer(record: Dict[str, Any], target: str, head: str, latest: str) -> bool:
+    """The shown earlier text's target lies inside the checked range head..latest, by its recorded whole-range
+    judgement (``range_witness``) or the target on its first-parent line (``qualification``). Unjudged,
+    unread or another range's facts are not inside. No Git and no material on this read."""
+    witness = record.get("range_witness") if isinstance(record.get("range_witness"), dict) else None
+    if _same_range(witness, head, latest) and isinstance(witness.get("inside"), dict):
+        judged = witness["inside"].get(target)
+        if type(judged) is bool:
+            return judged
+    facts = record.get("qualification") if isinstance(record.get("qualification"), dict) else None
+    return _same_range(facts, head, latest) and any(
+        isinstance(commit, dict) and commit.get("sha") == target for commit in facts.get("commits") or ())
 
 
 def project_letter_for_panel(

@@ -36,7 +36,7 @@ test('enabled consciousness keeps historical pause and unknown wake outcomes vis
             status = next;
             ws.emit('open');
             await flush();
-            assert.equal(line().textContent, `Consciousness: ${label} ›`);
+            assert.equal(line().textContent, `Consciousness: ${label}`);
             assert.equal(line().getAttribute('data-tone'), tone);
             assert.equal(env.doc.getElementById('evo-consciousness-detail'), null, 'its detail is the Consciousness tab\'s');
         }
@@ -47,7 +47,7 @@ test('enabled consciousness keeps historical pause and unknown wake outcomes vis
         } });
         for (const [next, label] of [['wake_paused', 'приостановлено'], ['wake_outcome_unknown', 'исход неизвестен'], ['due', 'пора']]) {
             status = next; ws.emit('open'); await flush();
-            assert.equal(line().textContent, `Consciousness: ${label} ›`);
+            assert.equal(line().textContent, `Consciousness: ${label}`);
         }
     } finally {
         dispose?.();

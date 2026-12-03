@@ -230,6 +230,8 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
                 "client_message_id": f"{kind}:{tid}:{qid}"}, "retained_quiz_projection", len(source_rows) + 1, root))
             answered.add((tid, qid))
     coverage["gaps"].extend(quiz_gaps)
+    from ouroboros.answer_facts import retained_reads_more
+
     origin_gaps = set()
     try:
         origins = project_origin_rows(root, chat_id, gaps=origin_gaps)
@@ -241,7 +243,8 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
         key = _physical_key(ref) if ref.get("row_sha256") else None
         if key in physical:
             current, saved = physical[key], origin.get("source_input")
-            if current is not None and saved and current[1].get("source") in (None, "owner_card_input"):
+            # The fuller reading of one opening stands; a sparse one never evicts it (``retained_reads_more``).
+            if current is not None and saved and (not current[1] or retained_reads_more(current[1], saved)):
                 physical[key] = current[0], saved
             continue
         if key is None and any(entry_matches_source_ref(row, [ref]) for row in rows):

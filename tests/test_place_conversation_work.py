@@ -192,7 +192,7 @@ def reading(world, drive=None, **kw):
 
 
 def post(world, number=None, text="One more thing.", *, thread="1.0", conversation="C1", facts=("any_message",),
-         actor=None, message=None, version=2):
+         actor=None, message=None, identity=None, version=2):
     world.sequence[0] += 1
     number = number if number is not None else 1000 + world.sequence[0]
     source = f"{world.provider}:{world.account}:{number}"
@@ -200,6 +200,7 @@ def post(world, number=None, text="One more thing.", *, thread="1.0", conversati
         "source_event_id": source, "provider": world.provider, "account_id": world.account, "conversation_id": conversation,
         "thread_id": thread, "conversation_key": "ignored", "actor": actor or {"platform_actor_id": "U2", "username": "person"},
         "conversation": {}, "message": message or {"message_id": str(number), "source_order": number},
+        **({"identity": identity} if identity is not None else {}),
         "text": text, "facts": list(facts)}})
 
 
@@ -326,8 +327,8 @@ def test_a_wake_landing_before_the_roots_final_close_reopens_it_and_one_after_is
     ("another thread", ("mention",), {"thread": "1.0"}, {"thread": "2.0"}, None),
     ("threadless group chatter", ("mention",), {"thread": ""}, {"thread": "", "facts": ("any_message",)}, None),
     ("a deletion in its thread", ("mention",), {"thread": "1.0"}, {"thread": "1.0", "text": "", "facts": ()}, None),
-    ("a bot outside the selection", ("mention",), {"thread": "1.0"},
-     {"thread": "1.0", "facts": ("any_message", "from_bot"), "actor": {"platform_actor_id": "B1", "is_bot": True}}, None),
+    ("a bot's untagged thread message, the same as a person's", ("mention",), {"thread": "1.0"},
+     {"thread": "1.0", "facts": ("any_message", "from_bot"), "actor": {"platform_actor_id": "B1", "is_bot": True}}, True),
     ("a bot in the selected channel", ("mention", "from_bot"), {"thread": "1.0"},
      {"thread": "1.0", "facts": ("any_message", "from_bot"), "actor": {"platform_actor_id": "B1", "is_bot": True}}, True),
 ])

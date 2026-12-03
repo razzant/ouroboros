@@ -335,9 +335,10 @@ SAVED_MODELS = {"OUROBOROS_MODEL": "google/gemini-4-hydrogen", "OUROBOROS_MODEL_
                                       None], ids=["saved-with-key", "saved-without-key", "fresh"])
 def test_a_connected_subscription_proposes_only_the_model_slots_the_wizard_owns(subscription_ui, onboarding,
                                                                                monkeypatch, document):
-    """The preview proposes the subscription's model for Main and Light. A fresh install takes it; a saved slot,
-    the shipped Main and a blank included, stays as saved. Without a key that serves the saved Main the wizard
-    says so and writes nothing, rather than moving Main onto the subscription."""
+    """The preview proposes the subscription's model only for the slots the wizard still owns — Main and Light on a
+    fresh install, which takes the proposal; a saved slot, the shipped Main and a blank included, is never asked for
+    and stays as saved. Without a key that serves the saved Main the wizard says so and writes nothing, rather than
+    moving Main onto the subscription."""
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 
     assert SAVED_MODELS["OUROBOROS_MODEL"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL"]  # the shipped Main, saved
@@ -346,8 +347,11 @@ def test_a_connected_subscription_proposes_only_the_model_slots_the_wizard_owns(
     body, error = _quick_finish(ui, page, f"wizard-subscription-models-{'fresh' if document is None else 'saved'}"
                                           f"{'-key' if document and 'OPENROUTER_API_KEY' in document else ''}")
     proposed = [answer["model_settings"] for status, answer in ui["previews"] if status == 200]
-    keyed = bool(document) and "OPENROUTER_API_KEY" in document  # Main has access: the server proposes nothing
-    assert keyed is not any(settings.get("OUROBOROS_MODEL") == "claudexor::codex=gpt-test" for settings in proposed)
+    keyed = bool(document) and "OPENROUTER_API_KEY" in document  # Main has access: the wizard finishes on the saved slots
+    # The request names the slots still its own (`propose_models`): a Main the document sets — the shipped default
+    # included — is never asked for, so the subscription's Main comes back only where the wizard owns Main.
+    owns_main = "OUROBOROS_MODEL" not in (document or {})
+    assert owns_main is any(settings.get("OUROBOROS_MODEL") == "claudexor::codex=gpt-test" for settings in proposed)
     saved = onboarding.saved()
     if document is not None and not keyed:  # the saved Main has no key here: the wizard says so, writes nothing
         assert body is None and error.startswith("Main uses OpenRouter"), error

@@ -633,18 +633,23 @@ def test_every_read_mode_stays_within_the_limit_names_its_continuation_and_write
     assert [line.split("; ")[2].rstrip("]").split("] ")[0] for line in seen][:2] == [addr(room[0]), addr(room[1])]
     assert seen[-1].endswith(room[-1]["text"])
 
-    gathered, start = "", 0  # one row larger than a page, by character window
+    gathered, start, fingerprint = "", 0, ""  # one row larger than a page, by character window
     while True:
-        text = _memory_read(ctx, rows=True, room_id=str(side), **({"from": addr(giant)}), start=start)
+        text = _memory_read(ctx, rows=True, room_id=str(side), **{"from": addr(giant)},
+                            start=start, fingerprint=fingerprint)
         assert len(text) <= LIMIT
         gathered += text.split("\n")[2].split(") ", 1)[1]
         cont = second_line(text)
-        found = re.match(r"next: from=(\S+) start=(\d+)", cont)
+        found = re.match(r"next: from=(\S+) start=(\d+) fingerprint=([0-9a-f]{64})", cont)
         if not found:  # the giant's rest fits: the page goes on to the next row
             assert cont.startswith("complete") and text.endswith(after_giant["text"])
             gathered = gathered.split("\n", 1)[0]
             break
         start = int(found.group(2))
+        fingerprint = found.group(3)
+    refused = _memory_read(ctx, rows=True, room_id=str(side), **{"from": addr(giant)},
+                           start=start, fingerprint="0" * 64)
+    assert "restart this row from start=0" in refused and giant["text"][:100] not in refused
     assert gathered == giant["text"]
 
     listed, after = [], 0  # room records: Main-sized legacy and a note larger than a page
@@ -1275,7 +1280,7 @@ def test_a_late_answer_bubble_offers_only_the_comment_for_a_human_quote(tmp_path
             assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": comment}]) == (True, None)
 
 
-def test_form_quotes_and_marks_stay_inside_one_submitted_field(tmp_path):
+def test_a_legacy_form_preserves_field_boundaries_without_offering_a_quote(tmp_path):
     from ouroboros.dialogue_provenance import quote_words
 
     values = {"from": "  at\nmoonrise", "to": "sunset  "}
@@ -1283,12 +1288,26 @@ def test_form_quotes_and_marks_stay_inside_one_submitted_field(tmp_path):
              "submission": {"label": "Submit", "title": "Reed dates", "values": values}}
     [row] = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1),
                              "text": "Reed dates\nfrom:   at\nmoonrise\nto: sunset  ", "card_press": press}])
-    for words, accepted in (("moonrise\nsunset", False), ("at\nmoonrise", True), ("sunset  ", True), ("Submit", False)):
-        assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": words}]) == (
-            (True, None) if accepted else (False, 0))
-        mark = json.loads(_memory_mark(ctx_for(tmp_path), text="Record the dates", address=addr(row), quote=words))
-        assert mark["ok"] is accepted
-    assert "moonrise\nsunset" not in quote_words(row)
+    from ouroboros.answer_facts import living_card_input
+
+    fact = living_card_input(row, tmp_path)
+    assert fact["reply_to"]["submitted_values"] == values
+    assert "entered_fields" not in fact["reply_to"]
+    for words in ("moonrise\nsunset", "at\nmoonrise", "sunset  ", "Submit"):
+        assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": words}]) == (False, 0)
+    assert quote_words(row, tmp_path) == ""
+
+
+def test_a_form_recorded_without_its_typed_fields_is_never_quoted_as_my_humans_words(tmp_path):
+    """A press saved before the host kept which fields were typed (#3769), or one a page made without saying: its row
+    stays readable, its values data; a quote may not take them as my human's words."""
+    values = {"tea": "Молочный улун", "note": "без льда"}
+    press = {"task_id": "tea-desk", "card_id": "card_3a3b3c3d3e3f4041", "request_id": "tea-form",
+             "submission": {"label": "Order", "title": "Tea", "values": values}}
+    [row] = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1),
+                             "text": "Tea\ntea: Молочный улун\nnote: без льда", "card_press": press}])
+    for words in ("без льда", "Молочный улун", "Order"):
+        assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": words}]) == (False, 0)
 
 
 # --- a fold's receipt: the committed record and the store only (memory_fold_receipt) ---------------------------------

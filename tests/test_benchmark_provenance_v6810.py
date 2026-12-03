@@ -85,6 +85,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "unknown_log": (False, "gateway/logs.py unsupported Raw stream (404); not a task terminal"),
     "request_invalid": (False, "gateway/skill_publish.py: unreadable publish-preflight body; HTTP 400 before any action, not a task terminal"),
     "secret_request_form_only": (False, "protected secret-form policy refuses an ordinary quiz answer; no execution or source is truncated"),
+    "card_recovery_invalid": (False, "gateway/card_decision.py: a recovery with values/entered or a non-true recover; HTTP 400, never a task terminal"),
     "project_routing_fence_lookup_failed": (False, "gateway/tasks.py: Project authority unreadable before admission; HTTP 409, no running attempt truncated"),
     "invalid_panic_selection": (False, "gateway/tasks.py: malformed Panic selection returns HTTP 400 before Resume is attempted; no task attempt is truncated"),
     "missing_resume_reason": (False, "gateway/tasks.py: a Resume that accepts an unknown delegated start risk without a written reason is refused with HTTP 400 before the task resumes; no execution is truncated"),

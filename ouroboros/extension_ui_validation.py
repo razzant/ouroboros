@@ -37,6 +37,9 @@ _TABLE_PRESENTATIONS = {"text", "number", "status", "link"}
 _SETTINGS_COMPONENTS = {"form", "action", "markdown", "json"}
 # A living-message card (``tools/cards.py``) has no skill route, live source or download.
 _CARD_FORBIDDEN_TYPES = {"poll", "stream", "subscription", "file"}
+# Structured choices (including a native number stepper) and password controls never supply a quote (#3769).
+# The safe field renderer draws an omitted or unsupported type as text, including in older cards.
+_CARD_NON_QUOTABLE_FIELD_TYPES = {"select", "checkbox", "number", "password"}
 _CARD_ROUTE_KEYS = ("route", "api_route", "route_prefix", "on_move")
 _CARD_ACTION_ID = re.compile(r"[a-z0-9_]{1,40}")
 _DECLARATIVE_MAX_DEPTH = 8
@@ -464,7 +467,7 @@ def _validate_card_component(
         )
     if not isinstance(submit.get("once", False), bool):
         raise ExtensionRegistrationError(f"{path}.submit.once must be boolean")
-    fields = component.get("fields") if isinstance(component.get("fields"), list) else []
+    fields = [f for f in component.get("fields") if isinstance(f, dict)] if isinstance(component.get("fields"), list) else []
     heading = str(component.get("title") or component.get("label") or "") if component_type == "form" else ""
     actions[action_id] = {
         "path": path, "kind": component_type, "once": submit.get("once", False),
@@ -473,8 +476,17 @@ def _validate_card_component(
         else str(component.get("submit_label") or "Submit"),
         **({"form_title": heading} if heading else {}),
         **({"bubble_label": heading} if heading and not component.get("submit_label") else {}),
-        **({"fields": [_text(f.get("name")) for f in fields if isinstance(f, dict)]} if component_type == "form" else {}),
+        **({"fields": [_text(f.get("name")) for f in fields],
+            # Eligibility for independent entry on this revision; choices, disabled controls and passwords stay data.
+            "typed_fields": [_text(f.get("name")) for f in fields if _typed_card_field(component, f)]}
+           if component_type == "form" else {}),
     }
+
+
+def _typed_card_field(form: Dict[str, Any], field: Dict[str, Any]) -> bool:
+    """Whether the rendered control is eligible to record independently entered text."""
+    kind = str(field.get("type") or "text").lower()
+    return not (form.get("disabled") or field.get("disabled")) and kind not in _CARD_NON_QUOTABLE_FIELD_TYPES
 
 
 def validate_card_components(components: Any) -> Dict[str, Any]:
@@ -483,7 +495,7 @@ def validate_card_components(components: Any) -> Dict[str, Any]:
     The widget catalog, depth and node bounds apply as for a declarative widget; a card
     additionally has no ``poll``/``stream``/``subscription``/``file`` and no route anywhere,
     and each ``action``/``form`` binds ``submit: {id, once?}`` instead. Returns
-    ``{"components": <clean copy>, "actions": {id: {kind, label, once, fields?}}}``; an
+    ``{"components": <clean copy>, "actions": {id: {kind, label, once, fields?, typed_fields?}}}``; an
     ``ExtensionRegistrationError`` names the exact path of the first problem.
     """
     if not isinstance(components, list) or not components:

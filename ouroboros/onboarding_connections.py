@@ -14,14 +14,19 @@ host:
   before its review (``api_connection_identity``);
 - adds the token alone to the completion's one settings write (``completion_settings``); the completion's route
   (``guard_completion``) refuses a card's values from the Telegram Mini App, since a code names the account's owner,
-  and notes the owner's consent (the code and the options included) in the starter marker just before that write,
-  withdrawing it if the write did not land (``record_consent``), so a skill started by the write already knows the
+  and notes consent in the starter marker before starting the skill. After Reset only the Finish that commits
+  the new selection records cards for that choice. A skill started by the write already knows the
   link it waits for (``awaited_code_digest``); the code is never written to Settings or a log. A card carries its
   code and options only when the wizard drew the QR and the link that hold that code; without them the token comes
   alone and nothing is posted;
 - makes ONE post of every skill-settings value of the card (the code with the options) to the route they declare,
   from this server over loopback: the owner's local session as the route's guard reads it, reachable only from that
-  recorded consent (``settle``, one run at a time). Where reviewed skills are granted automatically, that policy
+  recorded consent (``settle``, one run at a time), and only to the release it recorded and the installation a
+  settle binds to the card before any effect (``_installation``), read again before each grant and post, checked
+  again inside the lifecycle job that grants (``_expected_installation``) and by the dispatcher that serves the post
+  (the live publication's generation); a starter item that ended skipped or failed retires the card and its code,
+  whose digest stays the link the skill binds (``_retired``) until a binding spends it or the owner uninstalls the
+  skill. Where reviewed skills are granted automatically, that policy
   covers the owner's consent too: a skill installed but not granted and on (one its own install never granted, such
   as a payload a Reset kept) gets the lifecycle's grant of what it asks, enable after grant (``_turn_on``); where they
   are not, the card grants nothing and the owner allows the skill in Extensions. It runs on events that already
@@ -51,6 +56,7 @@ MINIAPP_HEADER = "X-Ouroboros-Telegram-MiniApp"  # the Mini App sidecar's mark (
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _KEY = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
 _CODE = re.compile(r"[A-Za-z0-9_-]{22,64}")  # a minted pairing code (a start parameter holds up to 64)
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 _ACCOUNT = re.compile(r"[A-Za-z0-9_]{1,64}")
 _FUNCTION = re.compile(r"((?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py):([A-Za-z_][A-Za-z0-9_]*)")
 _ROUTE = re.compile(r"[a-z0-9_-]+(?:/[a-z0-9_-]+)*")
@@ -307,6 +313,13 @@ def guard_completion(endpoint: Callable[[Any], Any]) -> Callable[[Any], Any]:
         # the link it waits for (``awaited_code_digest``). Only a write that positively did not land withdraws it;
         # an unknown outcome (``saved: null``, a write still finishing) keeps it.
         drive_root = request_drive_root(request) if cards else None
+        if cards:
+            from ouroboros.skill_starter import reset_governs
+
+            if await asyncio.to_thread(reset_governs, drive_root):
+                # The settings writer records only its winning Reset cards; a Reset whose offer marker is gone
+                # (a durable receipt says it ran) is never mistaken for an ordinary setup here.
+                return await endpoint(request)
         before = await asyncio.to_thread(_connections, drive_root) if cards else []
         recorded = await asyncio.to_thread(record_consent, drive_root, cards) if cards else []
         response = await endpoint(request)
@@ -345,6 +358,8 @@ def _withdraw(drive_root: pathlib.Path, recorded: List[Dict[str, Any]], before: 
     ours = {(record["skill"], record["at"]) for record in recorded}
 
     def change(current: Dict[str, Any]) -> Dict[str, Any]:
+        if current.get("reset_id"):
+            return {}  # the original non-Reset consent is gone
         kept = [c for c in current.get("connections") or [] if (c.get("skill"), c.get("at")) not in ours]
         present = {c.get("skill") for c in kept}
         replaced = [c for c in before if isinstance(c, dict) and c.get("skill") in {s for s, _ in ours}
@@ -358,62 +373,160 @@ def _withdraw(drive_root: pathlib.Path, recorded: List[Dict[str, Any]], before: 
 
 
 def awaited_code_digest(drive_root: Any, skill: str) -> Optional[str]:
-    """The SHA-256 of the one-time code the wizard showed for ``skill`` and still holds (noted at Finish, until its
-    post lands or is refused), else None: the skill's own rule for a link it waits for applies from its first moment.
-    Never raises; the code itself never leaves the record."""
+    """The SHA-256 of the one-time code the wizard showed for ``skill``, else None: while the card still holds the code
+    (its post pending or waiting, whatever its installation's standing, which may still be landing or unreadable),
+    and after a card that held one was retired unposted (its ``pairing_digest``, until an owner uninstall drops it).
+    The skill's own rule for a link it waits for applies from its first moment; only a post that landed hands the code
+    to the skill itself. Never raises; the code itself never leaves the record."""
     import hashlib
 
     from ouroboros.skill_starter import read_marker
 
     try:
-        records = read_marker(pathlib.Path(drive_root)).get("connections") or []
+        marker = read_marker(pathlib.Path(drive_root))
+        records = marker.get("connections") or []
     except Exception:  # noqa: BLE001 — unreadable: no promise is known
         return None
     for record in records:
-        if (isinstance(record, dict) and record.get("skill") == skill and record.get("post") in ("pending", "waiting")
-                and isinstance(record.get("code"), str) and _CODE.fullmatch(record["code"])):
+        if not isinstance(record, dict) or record.get("reset_id") != marker.get("reset_id") \
+                or record.get("skill") != skill:
+            continue
+        if isinstance(record.get("pairing_digest"), str) and _DIGEST.fullmatch(record["pairing_digest"]):
+            return record["pairing_digest"]  # a card retired unposted: the link it showed stays required
+        if record.get("post") in ("pending", "waiting") and isinstance(record.get("code"), str) \
+                and _CODE.fullmatch(record["code"]):
             return hashlib.sha256(record["code"].encode("utf-8")).hexdigest()
     return None
 
 
 # -- after the write: the owner's consent and the one post ----------------------------------------------------------
 
-def record_consent(drive_root: pathlib.Path, raw: Any) -> List[Dict[str, Any]]:
-    """Note each card the completion saved in the starter marker (``connections``) for ``settle``: the code and the
-    options it will post, until it has (a card that sent its token alone records neither); never raises, never logs a
-    value."""
-    from ouroboros.skill_starter import read_marker, write_marker
+def selected_reset_cards(drive_root: pathlib.Path, raw: Dict[str, Any], ids: Optional[List[str]],
+                         settings: Dict[str, Any]) -> bool:
+    """Match card names to the selected built-in source items, including a default list."""
+    from ouroboros.skill_sources import load_sources
+    from ouroboros.skill_starter import starter_ids
 
+    sources = [row for row in load_sources(settings) if row["kind"] == "builtin"]
+    selected = set(ids if ids is not None else starter_ids(drive_root, settings, sources))
+    return all(any(f"{source['id']}/{name}" in selected for source in sources) for name in raw)
+
+
+def committed_reset_cards(marker: Dict[str, Any], selection: Dict[str, Any]) -> Dict[str, Any]:
+    """Activate the cards staged by this committed Finish; recovery runs the same comparison after a stop."""
+    pending = marker.get("pending_connections")
+    if not isinstance(pending, dict) or marker.get("reset_id") != selection.get("reset_id"):
+        return {}
+    if pending.get("receipt") and pending["receipt"] == selection.get("connection_receipt"):
+        return {"connections": pending["records"], "pending_connections": None}
+    return {"pending_connections": None}  # this Finish won without that draft's cards
+
+
+def record_consent(drive_root: pathlib.Path, raw: Any, *, selection: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Save consent for this root and Reset. Tokens stay in Settings and never enter the marker."""
+    from ouroboros.skill_starter import update_marker
+
+    reset_id = selection["reset_id"] if selection else ""
     try:
         records = [{"skill": card["skill"], "token_key": card["token_key"], **({"code": code} if code else {}),
+                    **({"reset_id": reset_id} if reset_id else {}), "release": _bundled_release(card),
                     "options": options, "at": utc_now_iso(), "post": "pending"}
                    for card, _token, code, options in parse_connections(raw)]
         if records:
-            kept = [old for old in read_marker(drive_root).get("connections") or []
-                    if old.get("skill") not in {record["skill"] for record in records}]
-            write_marker(drive_root, connections=kept + records)
+            names = {record["skill"] for record in records}
+
+            def add(marker: Dict[str, Any]) -> Dict[str, Any]:
+                if (marker.get("reset_id") or "") != reset_id:
+                    from ouroboros.gateway.owner_settings import SettingsPreconditionFailed
+                    raise SettingsPreconditionFailed("The connection card's Reset has changed.")
+                if selection:
+                    return {"pending_connections": {"receipt": selection["connection_receipt"], "records": records}}
+                kept = [old for old in marker.get("connections") or [] if old.get("skill") not in names]
+                return {"connections": kept + records}
+
+            update_marker(drive_root, add, fsync=bool(selection))
         return records
     except Exception as exc:  # noqa: BLE001
+        if reset_id:
+            raise  # a Reset cannot publish its receipt until the matching cards are durable
         log.warning("The setup's connection card consent could not be recorded (%s)", type(exc).__name__)
         return []
 
 
-def _installed(drive_root: pathlib.Path, name: str) -> bool:
-    """Whether the built-in the card belongs to is installed: a skill of that name in the built-in bucket (another
-    skill that took the name elsewhere, e.g. one a person added, never receives the card's consent)."""
+def _bundled_release(card: Dict[str, Any]) -> str:
+    """The release digest of the app's bundled skill the card belongs to: what the owner connected at Finish."""
+    from ouroboros.skill_builtin import bundled_release_digest
+
+    try:
+        return bundled_release_digest(card_root(card))
+    except Exception:  # noqa: BLE001 — an unreadable bundle names no release: nothing is granted or posted
+        return ""
+
+
+_TERMINAL = ("skipped", "failed")
+
+
+def _installed_copy(drive_root: pathlib.Path, name: str) -> Any:
+    """The loaded skill of that name in the built-in bucket, or None (another skill that took the name elsewhere,
+    e.g. one a person added, never receives the card's consent)."""
     from ouroboros.config import get_skills_repo_path
     from ouroboros.skill_loader import find_skill
 
     skill = find_skill(drive_root, name, repo_path=get_skills_repo_path() or None)
-    return skill is not None and not getattr(skill, "load_error", "") and getattr(skill, "location", "") == "native"
+    if skill is None or getattr(skill, "load_error", "") or getattr(skill, "location", "") != "native":
+        return None
+    return skill
 
 
-def _turn_on(drive_root: pathlib.Path, name: str) -> str:
+def _installation(drive_root: pathlib.Path, record: Dict[str, Any],
+                  marker: Dict[str, Any]) -> Tuple[str, Dict[str, str]]:
+    """Whether the consent's own installation stands, read again before each effect, and which one it is: ("",
+    chosen) when the built-in bucket holds the skill installed from the built-in source (as this Reset's landing where
+    the consent belongs to one) with exactly the release the consent recorded, unchanged, and the installation a
+    settle bound to the card (``allow_installation``: the folder's identity and its landing; ``chosen`` names release,
+    token and folder); ("wait", {}) while that installation has not landed; otherwise why it never will (the card is
+    retired and its code dropped). A consent that recorded no release names none: it is retired, never matched to
+    whatever is installed now."""
+    from ouroboros.skill_grant_follow import allow_installation
+    from ouroboros.skill_install_record import read_install_record
+    from ouroboros.skill_sources import BUILTIN_ID
+
+    name = str(record.get("skill") or "")
+    outcome = (marker.get("results") or {}).get(f"{BUILTIN_ID}/{name}") or {}
+    if outcome.get("status") in _TERMINAL:
+        return f"failed: the skill was not installed ({str(outcome.get('code') or outcome['status'])[:80]})", {}
+    release = str(record.get("release") or "")
+    if not release:
+        return "failed: the release the owner connected was not recorded", {}
+    landing = read_install_record(drive_root, name) or {}
+    if (landing.get("source") or {}).get("kind") != "builtin" or (
+            record.get("reset_id") and landing.get("starter_reset_id") != record["reset_id"]):
+        return "wait", {}
+    skill = _installed_copy(drive_root, name)
+    if skill is None:
+        return "wait", {}
+    if (landing.get("release") or {}).get("digest") != release or getattr(skill, "content_hash", "") != release:
+        return "failed: the installed copy is not the release the owner connected", {}
+    token = allow_installation(drive_root, skill)
+    if not token:
+        return "wait", {}
+    if record.get("installation") and record["installation"] != token:
+        return "failed: the installation the owner connected was replaced", {}
+    return "", {"skill": name, "release": release, "installation": token,
+                "skill_dir": str(pathlib.Path(skill.skill_dir).resolve())}
+
+
+def _turn_on(drive_root: pathlib.Path, name: str, since: str, chosen: Dict[str, str]) -> str:
     """Where the install grants reviewed skills on its own, the owner's consent turns on an installed skill that is not
     yet granted and on: the lifecycle's grant of every key and permission it asks, enable after grant (the install's
     own policy, applied to the consent given at Finish), or its enable when it asks for nothing to grant. "" when
     nothing was done: the skill is already granted and on, or the install grants nothing on its own (the owner allows
-    the skill in Extensions); else what happened."""
+    the skill in Extensions); else what happened. An Off recorded after the consent (``since``, the card's ``at``) is
+    the owner's newer choice: a later start never turns the skill on over it. The lifecycle job itself checks that
+    (``_keep_off_since``) and the automatic-grant setting again (``_while_auto_grant``), so an Off, or automatic grants
+    turned off, that lands while the job waits in the lane still stands, its grants unchanged;
+    so does the ``chosen`` installation (``_expected_installation``): a job finding another skill there does nothing
+    and answers "wait", the next event reading the installation again."""
     from ouroboros.config import REPO_DIR, get_auto_grant_enabled, get_skills_repo_path
     from ouroboros.skill_loader import find_skill, grant_status_for_skill, load_enabled
 
@@ -425,15 +538,23 @@ def _turn_on(drive_root: pathlib.Path, name: str) -> str:
     status = grant_status_for_skill(drive_root, skill)
     if status["all_granted"] and load_enabled(drive_root, name):
         return ""
+    from ouroboros.skill_lifecycle_actions import off_chosen_since, run_skill_action
+
+    if off_chosen_since(drive_root, name, since):  # already decided: no job to queue
+        return ""
     from ouroboros.gateway.extensions import _ApiReviewCtx
-    from ouroboros.skill_lifecycle_actions import run_skill_action
 
     ctx = _ApiReviewCtx(pathlib.Path(drive_root), pathlib.Path(REPO_DIR))
     ctx.task_id = ""
     ctx._skill_owner_client_host = "setup"  # the owner's consent was given at the setup's Finish
     items = [*status["requested_keys"], *status["requested_permissions"]]
     result = run_skill_action(ctx, name, "grant" if items else "enable", items=items or None,
-                              repo_path=get_skills_repo_path(), _owner_actor="owner_ui", _enable_after_grant=bool(items))
+                              repo_path=get_skills_repo_path(), _owner_actor="owner_ui", _enable_after_grant=bool(items),
+                              _keep_off_since=since, _expected_installation=chosen, _while_auto_grant=True)
+    if result.get("code") in ("owner_choice", "auto_grant_off"):
+        return ""  # an Off, or automatic grants off, landed while the job waited: nothing was granted or switched
+    if result.get("code") == "installation_changed":
+        return "wait"  # another installation stood there inside the lane: nothing was granted or switched
     if not result.get("ok"):
         return f"failed: {str(result.get('error') or 'refused')[:200]}"
     return "granted" if result.get("enabled") else f"granted, not on: {str(result.get('setup_error') or '')[:200]}"
@@ -467,10 +588,14 @@ def _bodies(card: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, Dict[str,
 Answer = Tuple[int, Dict[str, Any]]  # a route's HTTP status and its JSON object ({} when it sent none)
 
 
-def _post(record: Dict[str, Any], *, post: Optional[Callable[[str, Dict[str, str]], Answer]] = None) -> str:
-    """ONE post per declared route of the card's skill-settings values: «posted», «none» (the card sent its token
-    alone: nothing to post), «waiting» (the route does not serve yet: the next event tries again), or «failed: …» (the
-    route refused it, or answered that it left the owner's values unchanged: ``owner_ignored``, which saved nothing of
+Send = Callable[[str, Dict[str, str], Dict[str, str]], Answer]  # (path, body, the chosen installation)
+
+
+def _post(record: Dict[str, Any], chosen: Dict[str, str], *, post: Optional[Send] = None) -> str:
+    """ONE post per declared route of the card's skill-settings values, each to the ``chosen`` installation alone
+    (``_loopback_post``): «posted», «none» (the card sent its token alone: nothing to post), «waiting» (the route,
+    or that installation's publication, does not serve yet: the next event tries again), or «failed: …» (the route
+    refused it, or answered that it left the owner's values unchanged: ``owner_ignored``, which saved nothing of
     them)."""
     card = declared_card(record["skill"])
     if card is None:
@@ -480,7 +605,7 @@ def _post(record: Dict[str, Any], *, post: Optional[Callable[[str, Dict[str, str
     if not bodies:
         return "none"
     for route, body in bodies.items():
-        status, answer = send(f"/api/extensions/{card['skill']}/{route}", body)
+        status, answer = send(f"/api/extensions/{card['skill']}/{route}", body, chosen)
         if status in _NOT_LIVE:
             return "waiting"
         if not 200 <= status < 300:
@@ -490,12 +615,32 @@ def _post(record: Dict[str, Any], *, post: Optional[Callable[[str, Dict[str, str
     return "posted"
 
 
-def _loopback_post(path: str, body: Dict[str, str]) -> Answer:
+def _resolved(path: str) -> str:
+    try:
+        return str(pathlib.Path(path).resolve()) if path else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def _loopback_post(path: str, body: Dict[str, str], chosen: Dict[str, str]) -> Answer:
     """This server's own request to a skill route: from 127.0.0.1, with no Origin and no Mini App mark, so the route's
     guard reads the owner's local session. Nothing reaches this but ``settle``, from a consent the owner gave at a
-    Finish the Mini App could not send; no route lets a caller choose what it posts. Call it off the event loop."""
+    Finish the Mini App could not send; no route lets a caller choose what it posts. It is sent only while the live
+    publication of the card's skill was loaded from the ``chosen`` installation (its token, bound to the generation at
+    load) and that installation's folder at its release, and names
+    that publication's generation, which the dispatcher matches against the route it calls
+    (``EXPECTED_GENERATION_HEADER``): another publication answers 409, as a route not serving yet. Call it off the
+    event loop."""
+    from ouroboros.extension_registry_state import EXPECTED_GENERATION_HEADER, live_publication
+
+    live = live_publication(chosen.get("skill", ""))
+    if (not live or live["content_hash"] != chosen.get("release") or not chosen.get("installation")
+            or live.get("installation") != chosen["installation"]
+            or _resolved(live["skill_dir"]) != chosen.get("skill_dir")):
+        return 0, {}  # that installation is not the one serving (yet): the next event tries again
     request = urllib.request.Request(f"http://127.0.0.1:{_server_port()}{path}", data=json.dumps(body).encode("utf-8"),
-                                     method="POST", headers={"Content-Type": "application/json"})
+                                     method="POST", headers={"Content-Type": "application/json",
+                                                             EXPECTED_GENERATION_HEADER: live["generation"]})
     try:
         with urllib.request.urlopen(request, timeout=30) as answer:
             status, raw = int(answer.status), answer.read(65536)
@@ -510,37 +655,112 @@ def _loopback_post(path: str, body: Dict[str, str]) -> Answer:
     return status, payload if isinstance(payload, dict) else {}
 
 
-def settle(drive_root: pathlib.Path, *,
-           post: Optional[Callable[[str, Dict[str, str]], Answer]] = None) -> List[Dict[str, Any]]:
+def settle(drive_root: pathlib.Path, *, post: Optional[Send] = None) -> List[Dict[str, Any]]:
     """For each recorded card whose skill is installed: its turn-on where the install grants on its own
     (``_turn_on``), then its one post. The outcomes land in the marker and the code leaves it once posted or refused;
     a skill not installed yet, or a route not serving yet (a skill the owner has still to allow among them), waits for
     the next event. Never raises; call it off the server's event loop."""
-    from ouroboros.skill_starter import read_marker, write_marker
-
     try:
         with _SETTLE:
-            return _settle_records(drive_root, read_marker, write_marker, post=post)
+            return _settle_records(drive_root, post=post)
     except Exception as exc:  # noqa: BLE001
         log.warning("The setup's connection cards could not be settled (%s)", type(exc).__name__)
         return []
 
 
-def _settle_records(drive_root: pathlib.Path, read_marker: Callable[..., Any], write_marker: Callable[..., Any], *,
-                    post: Optional[Callable[[str, Dict[str, str]], Answer]]) -> List[Dict[str, Any]]:
-    records = [dict(record) for record in read_marker(drive_root).get("connections") or [] if isinstance(record, dict)]
-    for record in records:
-        if record.get("post") not in ("pending", "waiting") or not _installed(drive_root, str(record.get("skill") or "")):
-            continue
-        turned = _turn_on(drive_root, str(record["skill"]))
-        if turned:
-            record["grant"] = turned
-            write_marker(drive_root, connections=records)
-        record["post"] = _post(record, post=post)
-        if record["post"] != "waiting":
-            record.pop("code", None)  # posted, or refused by the route: the code leaves the host's record
-        write_marker(drive_root, connections=records)
+def _replace_card(drive_root: pathlib.Path, previous: dict, replacement: dict) -> bool:
+    """A late result belongs to this exact consent and Reset. Preserve concurrent writes to the marker."""
+    from ouroboros.skill_starter import update_marker
+
+    def change(marker: dict) -> Optional[dict]:
+        records = marker.get("connections") or []
+        if previous.get("reset_id") != marker.get("reset_id") or previous not in records:
+            return None
+        return {"connections": [replacement if entry == previous else entry for entry in records]}
+
+    marker = update_marker(drive_root, change)
+    return replacement.get("reset_id") == marker.get("reset_id") and replacement in (marker.get("connections") or [])
+
+
+def _retired(record: Dict[str, Any], standing: str) -> Dict[str, Any]:
+    """A card that will never post (another release or installation, a starter item that ended skipped or failed, a
+    route that refused it): its code leaves the record but keeps its digest, so the private link the owner was shown at
+    Finish stays the only one the skill binds until a binding spends it (Telegram: ``TELEGRAM_PAIRING_SPENT``) or an
+    owner uninstall retires the card (``retire_uninstalled_cards``)."""
+    import hashlib
+
+    retired = {key: value for key, value in record.items() if key != "code"}
+    if isinstance(record.get("code"), str) and _CODE.fullmatch(record["code"]):
+        retired["pairing_digest"] = hashlib.sha256(record["code"].encode("utf-8")).hexdigest()
+    return {**retired, "post": standing}
+
+
+def retire_uninstalled_cards(marker: Dict[str, Any], name: str, removed: Optional[Dict[str, Any]]) -> List[Any]:
+    """The connections after a confirmed owner uninstall of ``name``: a card bound to the removed installation (a
+    settle bound it, or ``removed``, the install record just cleared, was this Reset's built-in landing) is retired
+    and its pairing code leaves the record; a card whose own installation has not landed yet keeps waiting."""
+    landing = removed or {}
+    records = []
+    for record in marker.get("connections") or []:
+        if (isinstance(record, dict) and record.get("skill") == name
+                and record.get("reset_id") == marker.get("reset_id")
+                and (record.get("post") in ("pending", "waiting") or "pairing_digest" in record)
+                and (record.get("installation") or "pairing_digest" in record
+                     or ((landing.get("source") or {}).get("kind") == "builtin"
+                         and landing.get("starter_reset_id") == record.get("reset_id")))):
+            kept = {key: value for key, value in record.items() if key not in ("code", "pairing_digest")}
+            post = record["post"] if record.get("post") not in ("pending", "waiting") else \
+                "failed: the owner uninstalled the skill"
+            record = {**kept, "post": post}
+        records.append(record)
     return records
+
+
+def _settle_records(drive_root: pathlib.Path, *, post: Optional[Send]) -> List[Dict[str, Any]]:
+    from ouroboros.skill_starter import read_marker
+
+    marker = read_marker(drive_root)
+    for record in marker.get("connections") or []:
+        if not isinstance(record, dict) or record.get("post") not in ("pending", "waiting"):
+            continue
+        name = str(record.get("skill") or "")
+        if record.get("reset_id") != marker.get("reset_id"):
+            continue
+        standing, chosen = _installation(drive_root, record, marker)
+        if standing == "wait":
+            continue
+        if standing:  # terminal: the card is retired and the code it held leaves the record
+            _replace_card(drive_root, record, _retired(record, standing))
+            continue
+        if record.get("installation") != chosen["installation"]:  # the choice is saved before any effect
+            bound = {**record, "installation": chosen["installation"]}
+            if not _replace_card(drive_root, record, bound):
+                continue
+            record = bound
+        turned = _turn_on(drive_root, name, str(record.get("at") or ""), chosen)
+        if turned == "wait":
+            continue
+        if turned:
+            granted = {**record, "grant": turned}
+            if not _replace_card(drive_root, record, granted):
+                continue
+            record = granted
+        current = read_marker(drive_root)
+        if record not in (current.get("connections") or []):
+            continue
+        standing, chosen = _installation(drive_root, record, current)  # again, right before the post
+        if standing:
+            if standing != "wait":
+                _replace_card(drive_root, record, _retired(record, standing))
+            continue
+        posted = _post(record, chosen, post=post)
+        result = {**record, "post": posted}
+        if posted in ("posted", "none"):
+            result.pop("code", None)  # the skill holds it now
+        elif posted != "waiting":
+            result = _retired(record, posted)  # refused: the link it showed stays required
+        _replace_card(drive_root, record, result)
+    return read_marker(drive_root).get("connections") or []
 
 
 def settle_later(drive_root: pathlib.Path) -> None:
@@ -554,5 +774,6 @@ def settle_later(drive_root: pathlib.Path) -> None:
 
 __all__ = [
     "api_connection_identity", "awaited_code_digest", "card_keys", "completion_settings", "declared_card",
-    "guard_completion", "parse_connections", "record_consent", "settle", "settle_later", "starter_connection",
+    "guard_completion", "parse_connections", "record_consent", "retire_uninstalled_cards", "settle", "settle_later",
+    "starter_connection",
 ]

@@ -14,6 +14,8 @@ const end = source.indexOf('    // The Recovery list of earlier versions', start
 assert.ok(start >= 0 && end > start, 'the production status-loader boundaries must exist');
 const loader = source.slice(start, end);
 const loaderSha256 = createHash('sha256').update(loader).digest('hex');
+const requestTaskIds = new Function('latestStatus', 'unrefreshedReceipt',
+    `return ${source.match(/^\s*getRequestTaskIds: \(\) => (\[[\s\S]*?\]\.filter\(Boolean\)),/m)[1]};`);
 const key = { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) };
 const status = (taskId, taskStatus) => ({
     managed: true, available: true, check_ok: true,
@@ -26,22 +28,25 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 // Only the surrounding UI plumbing is substituted. The entire async loader below is
 // taken byte-for-byte from initUpdates (including coalescing), with the module's own
-// checkFailure it calls.
-function harness(apiClient, initialStatus) {
-    return new Function('apiClient', 'initialStatus', 'checkFailure', 'retainUnreadLetter', 'lastObservedAttempt', `
+// checkFailure it calls. `operation` is the panel's own: a press under way and its receipt.
+function harness(apiClient, initialStatus, operation = {}) {
+    return new Function('apiClient', 'initialStatus', 'checkFailure', 'retainUnreadLetter', 'lastObservedAttempt',
+        'updateLetterView', 'operation', `
         let latestStatus = initialStatus;
         let phase = '';
         let restartNeeded = false;
         let letterRefreshError = null;
-        let unrefreshedReceipt = null;
+        let unrefreshedReceipt = operation.receipt || null;
         const officialTagsDiv = { childElementCount: 1 };
         const versions = { renderReleases: () => {} };
         const render = () => {};
         const setPhase = (next) => { phase = next; };
         ${loader}
         return { loadStatus, getStatus: () => latestStatus, getPhase: () => phase,
-            getRefreshError: () => letterRefreshError };
-    `)(apiClient, initialStatus, checkFailure, retainUnreadLetter, lastObservedAttempt);
+            getRefreshError: () => letterRefreshError, view: () => updateLetterView(latestStatus, phase,
+                { pending: operation.pending, taskId: unrefreshedReceipt?.taskId,
+                    pressRevision: operation.pressRevision, replacesRevision: unrefreshedReceipt?.replacesRevision }) };
+    `)(apiClient, initialStatus, checkFailure, retainUnreadLetter, lastObservedAttempt, updateLetterView, operation);
 }
 
 function client(name) {
@@ -84,9 +89,14 @@ test('an unreadable letter on a status notice retains the text and task until a 
         c.requests[0].resolve(before);
         await tick();
         c.send(terminal('completed'));
-        c.requests[1].resolve({ ...before, letter: null, letter_unavailable: true, latest_version: 'new target' });
+        c.requests[1].resolve({ ...before, safe_to_apply: true, letter: null, letter_unavailable: true,
+            latest_version: 'new target' });
         await tick();
         assert.equal(c.state.getStatus().latest_version, 'new target');
+        assert.equal(updateVerdict(c.state.getStatus()).state, 'available');
+        assert.equal(updateVerdict(c.state.getStatus()).action.id, 'update');
+        assert.equal(c.view().label, 'Saved description');
+        assert.equal(c.view().rewrite, null);
         assert.deepEqual(c.state.getStatus().letter.author, before.letter.author);
         assert.equal(c.state.getStatus().letter.revision, 3);
         assert.equal(c.view().meta.writtenAt, before.letter.written_at);
@@ -102,6 +112,221 @@ test('an unreadable letter on a status notice retains the text and task until a 
         assert.equal(c.view().request, null);
     } finally { c.binding.dispose(); }
 });
+
+test('an unread status keeps what the last read showed, never a press under way; an admitted replacement stays hidden', async () => {
+    const feed = { update_channel: 'stable', target_ref: 'managed/main' };
+    const earlier = { ...key, ...feed };
+    const offer = { ...earlier, target_sha: 'c'.repeat(40) };
+    const before = { ...status('original', 'cancelled'), ...feed,
+        latest_sha: offer.target_sha, checked_target_sha: offer.target_sha,
+        letter: { state: 'ready', relation: 'superseded', key: earlier, checked_key: offer, revision: 2,
+            target_in_offer: true, text: 'Earlier text.', description_current: false } };
+    const offline = { async updateStatus() { throw new Error('Offline'); } };
+    // Update description is pressed: the earlier text gives way while the press runs. Its answer admitted nothing new
+    // (a failed press, or another window's writer of that text's own range), so the unread status keeps the text.
+    for (const receipt of [null, { taskId: 'older-writer' }]) {
+        const operation = { pending: 'latest', pressRevision: 2, receipt };
+        const state = harness(offline, before, operation);
+        assert.equal(state.view().markdown, '');
+        await state.loadStatus({ preservePhase: true });
+        operation.pending = '';
+        operation.pressRevision = undefined;
+        const kept = state.view();
+        assert.deepEqual([kept.markdown, kept.label, kept.rewrite, kept.action], ['Earlier text.', 'Saved description', null, null]);
+        assert.match(kept.note, /covers an earlier update \(aaaaaaaa → bbbbbbbb\); changes found since are not in it/);
+    }
+    // This press's own admission is the replacement of the text it showed: the unread status does not bring it back.
+    const admitted = harness(offline, before, { receipt: { taskId: 'new-writer', replacesRevision: 2 } });
+    await admitted.loadStatus({ preservePhase: true });
+    assert.deepEqual([admitted.view().markdown, admitted.view().action], ['', null]);
+    // A receipt bound to an older revision cannot hide a text saved after admission.
+    const late = harness(offline, before, { receipt: { taskId: 'old-writer', replacesRevision: 1 } });
+    await late.loadStatus({ preservePhase: true });
+    assert.equal(late.view().markdown, 'Earlier text.');
+});
+
+
+test('a Check that fetched nothing keeps the last observation: no hidden text returns and no action is granted', async () => {
+    const feed = { update_channel: 'stable', target_ref: 'managed/main' };
+    const earlier = { ...key, ...feed };
+    const offer = { ...earlier, target_sha: 'c'.repeat(40) };
+    // Another window's writer rewrites the earlier text, so the panel's own action was the plain Check.
+    const writer = { task_id: 'rewrite-b', current_task_id: 'rewrite-b', mode: 'rewrite', key: earlier, status: 'running',
+        saved: false, revision_at_request: 2 };
+    const shown = { ...status('original', 'cancelled'), ...feed, latest_sha: offer.target_sha, checked_target_sha: offer.target_sha,
+        safe_to_apply: true, checked_at: '2026-12-01T08:00:00Z', letter: { state: 'ready', relation: 'superseded', key: earlier,
+            checked_key: offer, revision: 2, target_in_offer: true, text: 'Earlier text.', written_at: '2026-11-30T12:00:00Z',
+            description_current: false, request: writer } };
+    const installed = { ...shown, letter: { ...shown.letter, relation: 'applied', target_in_offer: false } };
+    const successor = { ...writer, current_task_id: 'continued-b' };
+    const outcomes = [
+        ['held', { ...successor, stop_state: 'held' }, 'is on hold'],
+        ['pausing', { ...successor, stop_state: 'pausing' }, 'is being paused'],
+        ['stopping', { ...successor, cancel_state: 'pending' }, 'has been asked to stop'],
+        ['ended', { ...successor, status: 'cancelled' }],
+        ['cleared', null], ['thrown', null],
+        ['replacing', { ...writer, key: offer, task_id: 'write-c', current_task_id: 'write-c', replaces_revision: 2 }, 'is writing'],
+    ];
+    for (const [before, text] of [[shown, 'Earlier text.'], [installed, '']]) {
+        for (const [failure, request, words] of outcomes) {
+            const checks = [], reads = [];
+            const state = harness({ updateCheck: () => new Promise((resolve, reject) => checks.push({ resolve, reject })),
+                updateStatus: () => new Promise((resolve) => reads.push({ resolve })) }, before);
+            const done = state.loadStatus({ fetchRemote: true, preservePhase: true });
+            // The remote failed, but the server could still read new local prose and the writer.
+            if (failure === 'thrown') checks[0].reject(new Error('Failed to fetch'));
+            else checks[0].resolve({ ...before, check_ok: false, available: false, latest_sha: '', checked_target_sha: undefined,
+                warnings: ['fetch_error:offline'], letter: { ...before.letter, target_in_offer: false,
+                    text: 'Unplaced text.', written_at: '2026-12-01T12:00:00Z', request } });
+            await done;
+            const view = state.view();
+            const visible = failure === 'replacing' ? '' : text;
+            assert.deepEqual([view.markdown, view.rewrite, view.action], [visible, null, null], failure);
+            assert.equal(view.meta.writtenAt, visible ? before.letter.written_at : '');
+            assert.equal(view.label, visible ? 'Saved description' : "What's new", failure);
+            if (failure === 'thrown') {
+                assert.equal(view.request.taskId, writer.task_id);
+                assert.equal(view.request.unknown, true);
+            } else {
+                assert.equal(view.request?.taskId, request?.current_task_id);
+                assert.equal(view.request?.status, request?.status);
+            }
+            if (words) assert.ok(view.note.includes(words), view.note);
+            if (failure !== 'replacing') assert.doesNotMatch(view.note, /is writing/);
+            assert.notEqual(updateVerdict(state.getStatus()).action?.id, 'update', 'no Apply from the last observation');
+            assert.equal(state.getRefreshError().checkedAt, before.checked_at, 'the failure is said apart from the text');
+            assert.deepEqual([checks.length, reads.length], [1, 0], 'nothing is read or asked again');
+        }
+    }
+});
+
+
+test('HTTP 200 with unreadable Git status keeps only visible prose and the fresh local writer', async () => {
+    const feed = { update_channel: 'development', target_ref: 'managed/ouroboros' };
+    const earlier = { ...key, ...feed }, offer = { ...earlier, target_sha: 'c'.repeat(40) };
+    const shown = { ...status('original', 'cancelled'), ...feed, latest_sha: offer.target_sha, checked_target_sha: offer.target_sha,
+        letter: { state: 'ready', key: earlier, checked_key: offer, revision: 2, target_in_offer: true,
+            relation: 'superseded', text: 'Visible earlier text.' } };
+    const hidden = { ...shown, letter: { ...shown.letter, relation: 'applied', target_in_offer: false } };
+    const request = { ...status('retry', 'scheduled').letter.request, key: earlier, stop_state: 'held' };
+    const failed = { ...feed, managed: true, running_sha: earlier.base_sha, latest_sha: '', check_ok: null,
+        available: false, warnings: ['status_error:busy'], letter: { ...shown.letter, text: 'Unplaced text.', request } };
+    const changed = { ...failed, update_channel: 'qa', target_ref: 'managed/stable' };
+    const knownOffer = { ...shown, latest_sha: 'd'.repeat(40), checked_target_sha: 'd'.repeat(40),
+        letter_unavailable: true, letter: null };
+    for (const [before, next, expected] of [[shown, failed, 'Visible earlier text.'], [hidden, failed, ''],
+        [null, failed, ''], [shown, changed, ''], [shown, knownOffer, '']]) {
+        let reads = 0;
+        const view = harness({ async updateStatus() { reads++; return next; },
+            updateCheck() { assert.fail('passive status must not fetch'); } }, before);
+        await view.loadStatus({ preservePhase: true });
+        const seen = view.view();
+        assert.equal(seen.markdown, expected);
+        assert.equal(seen.rewrite, null);
+        assert.equal(reads, 1);
+        if (next !== knownOffer) {
+            assert.equal(seen.action, null);
+            assert.equal(seen.request.taskId, 'retry');
+            assert.match(seen.note, /is on hold/);
+            assert.equal(updateVerdict(view.getStatus()).action.id, 'check');
+        }
+    }
+});
+
+
+test('two whole status failures keep the description on its observed feed only', async () => {
+    const development = { update_channel: 'development', target_ref: 'managed/ouroboros' };
+    const qa = { update_channel: 'qa', target_ref: 'managed/ouroboros-stable' };
+    const stable = { update_channel: 'stable', target_ref: 'refs/ouroboros-managed/tags/v7.13.1' };
+    const partial = (feed) => {
+        const earlier = { ...key, ...feed }, offer = { ...earlier, target_sha: 'c'.repeat(40) };
+        return { ...status('original', 'cancelled'), ...feed, latest_sha: offer.target_sha,
+            checked_target_sha: offer.target_sha, safe_to_apply: true,
+            letter: { state: 'ready', key: earlier, checked_key: offer, revision: 2,
+                target_in_offer: true, relation: 'superseded', text: 'Earlier text.' } };
+    };
+    const proposed = partial(development);
+    // The saved text's own range is Development, but a successful level reading showed it as history on QA.
+    const history = { ...proposed, ...qa, available: false, running_sha: key.target_sha,
+        latest_sha: '', checked_target_sha: key.target_sha, letter: { ...proposed.letter,
+            relation: 'applied', target_in_offer: false, text: 'Installed history.' } };
+    const writer = { ...status('retry', 'scheduled').letter.request, stop_state: 'held' };
+    for (const [before, feed, expected] of [
+        [proposed, development, 'Earlier text.'],
+        [proposed, qa, ''],
+        [proposed, { ...development, target_ref: 'different/ouroboros' }, ''],
+        [partial(stable), { ...stable, target_ref: 'refs/ouroboros-managed/tags/v7.13.2' }, 'Earlier text.'],
+        [history, qa, 'Installed history.'],
+        [history, development, ''],
+    ]) {
+        let reads = 0, checks = 0;
+        const fail = () => { throw Object.assign(new Error('Unavailable'), { status: 503 }); };
+        const panel = harness({
+            async updateStatus() {
+                if (++reads === 1) fail();
+                return { ...feed, managed: true, check_ok: null, available: false, latest_sha: '',
+                    warnings: ['status_error:busy'], letter: { ...before.letter, text: 'Unplaced text.', request: writer } };
+            },
+            async updateCheck(selection) {
+                checks++;
+                assert.equal(selection, undefined, 'an old observation does not select the channel for Check');
+                fail();
+            },
+        }, before);
+        const text = panel.view().markdown;
+        assert.ok(text);
+        for (const options of [{}, { fetchRemote: true }]) {
+            await panel.loadStatus(options);
+            const seen = panel.getStatus(), view = panel.view();
+            assert.deepEqual([seen.update_channel, seen.target_ref, seen.available, seen.update_tx],
+                [undefined, undefined, undefined, undefined]);
+            assert.deepEqual([view.markdown, view.action, view.rewrite, view.writeKey], [text, null, null, null]);
+            assert.notEqual(updateVerdict(seen).action?.id, 'update');
+        }
+        await panel.loadStatus();
+        const view = panel.view();
+        assert.deepEqual([view.markdown, view.action, view.rewrite, view.writeKey], [expected, null, null, null]);
+        assert.equal(view.request.taskId, 'retry');
+        assert.match(view.note, /is on hold/);
+        assert.equal(panel.getStatus().update_channel, feed.update_channel);
+        assert.notEqual(updateVerdict(panel.getStatus()).action?.id, 'update');
+        assert.deepEqual([reads, checks], [2, 1]);
+    }
+});
+
+
+test('a retried writer follows Pause settlement and release emitted under its original id', async () => {
+    const reads = [], before = status('retry', 'running');
+    before.letter.request.stop_state = 'pausing';
+    const state = harness({ updateStatus: () => new Promise((resolve) => reads.push(resolve)) }, before);
+    const listeners = new Map();
+    const binding = bindUpdateRefreshEvents({ ws: { on(event, fn) { listeners.set(event, fn); return () => listeners.delete(event); } },
+        getPhase: state.getPhase, loadStatus: state.loadStatus, reconcileRestart() { assert.fail('not a restart'); },
+        getRequestTaskIds: () => requestTaskIds(state.getStatus(), null) });
+    const send = (type, task_id) => listeners.get('log')({ data: { type, task_id, root_task_id: task_id } });
+    try {
+        send('owner_pause_settled', 'unrelated');
+        assert.equal(reads.length, 0);
+        send('owner_pause_settled', 'original');
+        assert.equal(reads.length, 1);
+        const held = status('retry', 'scheduled');
+        held.letter.request.stop_state = 'held';
+        reads[0](held);
+        await tick();
+        assert.match(state.view().note, /is on hold \(task retry\)/);
+        send('owner_pause_released', 'original');
+        assert.equal(reads.length, 2);
+        reads[1](status('retry', 'running'));
+        await tick();
+        assert.match(state.view().note, /is writing the description \(task retry\)/);
+        send('cancel_intent', 'retry');
+        assert.equal(reads.length, 3);
+        reads[2](status('retry', 'cancel_requested'));
+        await tick();
+        assert.match(state.view().note, /has been asked to stop/);
+    } finally { binding.dispose(); }
+});
+
 
 test('ordinary two-client admission and terminal delivery uses passive reads only', async () => {
     const clients = [client('first'), client('second')];
@@ -231,17 +456,17 @@ test('its own task_started reads the status once, waiting becoming writing witho
     } finally { binding.dispose(); }
 });
 
-// An open panel whose writer runs, through the frames the host really sends live: a Pause after the task parked
-// (events_budget.py's budget_scope_paused), its next start and its end. A Pause or Stop request is a durable record
-// with no live frame, so it reads nothing and the words stay those of the last read until the status itself changes;
-// a Stop being carried out shows at the next status read (here a reopen) as the host's pending cancel.
-test('a Pause or Stop of the running writer before its save shows as the host has it, a request apart from the fact', async () => {
+// An open panel whose writer waits or runs, through the frames the host really sends live to every window: a Pause
+// requested and settled (supervisor/owner_pause_control.py), a park (events_budget.py), a Resume (budget_resume.py), a
+// Stop requested (cancel_intents.py), the task's own start and end. Each of the writer's frames reads the status once,
+// coalesced behind a read in flight; another task's frame or a replayed one reads nothing, and nothing is asked again.
+test('the writer\'s Pause, Resume and Stop frames read its status, a Pause before dispatch included', async () => {
     const reads = [];
     const apiClient = { updateStatus: () => new Promise((resolve) => reads.push({ resolve })),
         updateCheck() { assert.fail('a lifecycle cue never checks'); },
         updateDescription() { assert.fail('a lifecycle cue never asks'); },
         updateDescribeLatest() { assert.fail('a lifecycle cue never asks'); } };
-    const state = harness(apiClient, status('original', 'running'));
+    const state = harness(apiClient, status('original', 'scheduled'));
     const listeners = new Map();
     const binding = bindUpdateRefreshEvents({
         ws: { on(event, fn) { listeners.set(event, fn); return () => listeners.delete(event); } },
@@ -251,37 +476,56 @@ test('a Pause or Stop of the running writer before its save shows as the host ha
     const send = (data) => listeners.get('log')({ type: 'log', data, chat_id: 1 });
     const note = () => updateLetterView(state.getStatus()).note;
     const answer = async (next) => { reads.at(-1).resolve(next); await tick(); };
+    const writer = (taskStatus, facts = {}) => {
+        const next = status('original', taskStatus);
+        Object.assign(next.letter.request, facts);
+        return next;
+    };
+    const own = { task_id: 'original', root_task_id: 'original' };
+    const waiting = 'The description is not saved yet; its task is waiting to run (task original).';
     const writing = 'Ouroboros is writing the description (task original).';
-    const stopping = status('original', 'running');
-    stopping.letter.request.cancel_state = 'pending';
     try {
-        assert.equal(note(), writing);
-        for (const data of [
-            { type: 'owner_pause_requested', task_id: 'original', root_task_id: 'original', fence_id: 'f1', owner_visible: true },
-            { type: 'cancel_intent', event: 'requested', task_id: 'original', request_id: 'r1' },
-            { type: 'budget_scope_paused', task_id: 'another', task_type: 'task', root_task_id: 'another' },
-            { type: 'budget_scope_paused', task_id: 'original', task_type: 'task', _historical: true }]) {
+        assert.equal(note(), waiting);
+        for (const data of [{ type: 'owner_pause_requested', task_id: 'another', root_task_id: 'another' },
+            { type: 'cancel_intent', event: 'requested', task_id: 'another' },
+            { type: 'owner_pause_requested', ...own, _historical: true }]) {
             send(data);
         }
-        assert.equal(reads.length, 0, 'a durable request, another task or a replayed frame reads nothing');
-        assert.equal(note(), writing, 'a Pause or Stop request is not a pause or a stop');
-        // The Pause took effect: the parked task waits to run (its door says it is paused).
-        send({ type: 'budget_scope_paused', task_id: 'original', task_type: 'task', root_task_id: 'original' });
+        assert.equal(reads.length, 0, 'another task or a replayed frame reads nothing');
+        // Another window pauses the queued writer: the request and its settlement share one read in flight and one after.
+        send({ type: 'owner_pause_requested', ...own, fence_id: 'f1', owner_visible: true });
+        send({ type: 'owner_pause_settled', ...own, fence_id: 'f1', owner_visible: true });
         assert.equal(reads.length, 1);
-        await answer(status('original', 'scheduled'));
-        assert.equal(note(), 'The description is not saved yet; its task is waiting to run (task original).');
-        send({ type: 'task_started', task_id: 'original' });
-        assert.equal(reads.length, 2);
-        await answer(status('original', 'running'));
-        assert.equal(note(), writing);
-        // A Stop is carried out: the next status read (a reopen of the panel) shows the host's pending cancel.
-        state.loadStatus({ fetchRemote: false });
+        reads[0].resolve(writer('scheduled', { stop_state: 'pausing' }));
+        await tick();
+        assert.equal(reads.length, 2, 'the frame that arrived meanwhile owns the next read');
+        await answer(writer('scheduled', { stop_state: 'held' }));
+        assert.equal(note(), 'The description is not saved yet; its task is on hold (task original).');
+        send({ type: 'owner_pause_resumed', ...own, fence_id: 'f1' });
         assert.equal(reads.length, 3);
-        await answer(stopping);
-        assert.equal(note(), 'The description is not saved yet; its task has been asked to stop (task original).');
-        send({ type: 'task_done', task_id: 'original', root_task_id: 'original', status: 'cancelled' });
+        await answer(writer('scheduled'));
+        assert.equal(note(), waiting);
+        send({ type: 'task_started', task_id: 'original' });
         assert.equal(reads.length, 4);
-        await answer(status('original', 'cancelled'));
+        await answer(writer('running'));
+        assert.equal(note(), writing);
+        // A Pause of the running writer settles when it parks.
+        send({ type: 'owner_pause_requested', ...own, fence_id: 'f2' });
+        await answer(writer('running', { stop_state: 'pausing' }));
+        assert.equal(note(), 'The description is not saved yet; its task is being paused (task original).');
+        send({ type: 'budget_scope_paused', ...own, task_type: 'task' });
+        await answer(writer('scheduled', { stop_state: 'held' }));
+        assert.equal(note(), 'The description is not saved yet; its task is on hold (task original).');
+        send({ type: 'owner_pause_resumed', ...own, fence_id: 'f2' });
+        await answer(writer('running'));
+        // A Stop from another window shows as the host carries it out, then the task's own end.
+        send({ type: 'cancel_intent', event: 'requested', task_id: 'original', request_id: 'r1' });
+        assert.equal(reads.length, 8);
+        await answer(writer('running', { cancel_state: 'pending' }));
+        assert.equal(note(), 'The description is not saved yet; its task has been asked to stop (task original).');
+        send({ type: 'task_done', ...own, status: 'cancelled' });
+        assert.equal(reads.length, 9);
+        await answer(writer('cancelled'));
         assert.equal(note(), 'The last description task was stopped without saving a description.');
     } finally { binding.dispose(); }
 });

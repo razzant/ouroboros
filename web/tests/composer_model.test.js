@@ -254,9 +254,25 @@ test('a press opens the Model sheet over the page, by the composer row; a second
     const sheet = r.sheet();
     assert.deepEqual([sheet.className, sheet.getAttribute('role'), sheet.getAttribute('aria-label'), sheet.parentNode === r.doc.body],
         ['ui-popup model-sheet', 'dialog', 'Model for new work here', true], 'not in the composer\'s flow');
-    assert.deepEqual(sheet.children.map((node) => node.className), ['chat-model-search', 'model-sheet-list', 'model-tier'],
-        'the field, the list, and the tier strip at its foot');
+    // In order, each by the classes it must have: the field (the one search capsule) and its help, the list, and the
+    // tier strip at its foot.
+    const parts = [['chat-model-search', 'ui-search'], ['ui-field-help'], ['model-sheet-list'], ['model-tier']];
+    assert.equal(sheet.children.length, parts.length);
+    parts.forEach((names, at) => names.forEach((name) => assert.ok(sheet.children[at].classList.contains(name), `${at}: ${name}`)));
     assert.equal(r.input().getAttribute('aria-controls'), r.list().id);
+    // The help invites, never refuses (owner decision 27.11.2026): the chooser's one sentence, under the field by a
+    // stable id of the sheet's own that the field describes itself with.
+    const help = sheet.children[1];
+    assert.equal(help.textContent, 'You can enter a model ID your source supports.');
+    // The overlay's words (web/modules/i18n.js): nothing from the help up is marked for the overlay to leave alone, so
+    // they follow the interface language while the sheet is open.
+    const held = [];
+    for (let node = help; node; node = node.parentElement) {
+        for (const mark of ['i18nSkip', 'i18nAuthored', 'i18nFmt']) if (node.dataset && Object.hasOwn(node.dataset, mark)) held.push(mark);
+    }
+    assert.deepEqual(held, [], 'the help is the overlay\'s words');
+    assert.match(help.id, /^model-sheet-\d+-help$/);
+    assert.equal(r.input().getAttribute('aria-describedby'), help.id);
     assert.match(r.el.innerHTML, /^<button type="button" class="chat-capsule-head ui-hit-area chat-model-head" aria-expanded="false" aria-haspopup="dialog">/,
         'the head says it opens a dialog');
     assert.deepEqual([r.modelHead.getAttribute('aria-expanded'), r.el.dataset.sheetOpen, r.row.dataset.ownerSheet],

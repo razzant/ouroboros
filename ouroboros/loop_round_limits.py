@@ -35,13 +35,7 @@ if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never
 
 
 def _loop():
-    """The parent loop module, read at call time.
-
-    The loop's members stay monkeypatch-addressable at their historical
-    ``ouroboros.loop`` bindings (tests rebind them there), so this leaf
-    resolves every cross-reference through the module at each call instead
-    of freezing whatever object a from-import saw at import time.
-    """
+    """Resolve the historical ``ouroboros.loop`` bindings at call time so tests can rebind them on the facade."""
     from ouroboros import loop
 
     return loop
@@ -332,11 +326,14 @@ def _drain_incoming_messages(
                                                                            kind=SECRET_OUTCOME_ROW_KIND))
                     ack_content(entry)
                     continue
-            from ouroboros.answer_facts import card_input
+            from ouroboros.answer_facts import OWNER_CARD_INPUT, card_input, submission_evidence_lines
             from ouroboros.owner_words import OWNER_PRESS
             from ouroboros.safety_evidence import mailbox_mail_kind
             living = card_input(entry, getattr(owner_ctx, "budget_drive_root", None) or drive_root)
             if kind in (KIND_QUIZ_CLOSED, KIND_CARD_INPUT):
+                if kind == KIND_CARD_INPUT and living.get("source") == OWNER_CARD_INPUT:
+                    dmsg = "\n".join(["[Card input] " + living["content"],
+                                      *submission_evidence_lines(living, opening=True)])
                 _loop()._record_owner_directive(
                     owner_ctx, source=living.get("source", "owner_mailbox"), content=living.get("content", dmsg),
                     origin={**_arrival(received=entry.get("ts")), "source_task_id": living.get("source_task_id"),
@@ -1338,7 +1335,7 @@ def _publish_reclaimed_transcript(ctx: Any, rebuilt: list, *, by: str = "compact
     prune_reclaim_trace_refs(ctx.tools._ctx, ctx.messages)
 
 
-def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False) -> Any:
+def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False, refresh_facts=False) -> Any:
     """Measure ``messages`` as the sealed candidate with its next facts line; the live round stays untouched."""
     from ouroboros.loop_messages import append_context_facts
 
@@ -1353,10 +1350,8 @@ def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost
         trial.context_fit_plan, trial.active_context_mode, trial.tool_schemas = frame
         trial.tools._ctx.context_fit_plan = trial.context_fit_plan
         trial.tools._ctx.active_context_mode = trial.active_context_mode
-    # The baseline is the current refused transcript, not a hypothetical
-    # reprepare with another facts line. Only replacements earn new send facts.
     before = None
-    if messages is not ctx.messages:
+    if refresh_facts or messages is not ctx.messages:
         _loop().seal_task_transcript(trial.messages)
         if facts_cost:
             before = _loop()._measure_round_main_fit(trial, automatic_pass_used=True)
@@ -1370,12 +1365,9 @@ def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost
 
 def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_tokens: Optional[int] = None,
                                 cause: str = "context_size") -> Any:
-    """Publish a model-free source view, measuring the sealed candidate with its next facts line.
+    """Publish a source view, pricing its next facts once across successive replacements.
 
-    ``goal_tokens`` is the refusal's measured target (``loop_model_call._refusal_target``); without
-    one the pass takes its whole category, never one unit sized by a missing number. A size refusal's
-    pass (``refusal_policy``) frees a shown chosen read only after a provider's refusal (an estimate
-    never cuts a chosen read)."""
+    An unknown goal takes the category. Only a provider-started pass may release a shown chosen read."""
     from ouroboros.context_budget import ContextReclaimRequest
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_source_view import emergency_address_view
@@ -1388,8 +1380,11 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
     if first:
         setattr(tool_ctx, SIZE_PASS_ROWS_ATTR, size_pass_host_rows(ctx))
 
+    policy = getattr(ctx, "refusal_policy", None) if cause == "context_size" else None
+
     def measure_candidate(messages: list) -> int:
-        return _measure_trial_candidate(ctx, messages).measurement.estimated_input_tokens
+        trial = _measure_trial_candidate(ctx, messages, refresh_facts=bool(policy and policy.get("facts_priced")))
+        return trial.measurement.estimated_input_tokens
 
     from ouroboros.review_history_view import materialize_change_parts  # host_copies: old review rows hand over
     request = ContextReclaimRequest(
@@ -1407,10 +1402,12 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
         usable_input=(measurement.capacity_total_tokens - measurement.response_reserve_tokens
                       if measurement.capacity_total_tokens is not None else None),
         **({"release_shown_chosen": bool(policy.get("provider_refused"))}
-           if (policy := getattr(ctx, "refusal_policy", None)) and cause == "context_size" and rung == "bodies" else {}),
+           if policy and rung == "bodies" else {}),
     )
     if receipt.status == "applied":
         _publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
+        if policy is not None:
+            policy["facts_priced"] = True
     elif first:
         setattr(tool_ctx, SIZE_PASS_ROWS_ATTR, None)  # a pass that changed nothing names nothing
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
@@ -1422,15 +1419,12 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
     return receipt
 
 
-def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, slack: int = 0, telling_floor: bool = False) -> bool:
+def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, slack: int = 0, telling_floor: bool = False,
+                         tellings_only: bool = False, measured: bool = False) -> bool:
     """Narrow memory beside the actual transcript without inventing a smaller route window.
 
-    The view saves the measured ``saving`` (else the capacity
-    deficit, else at least one element) from the level it shows (no target or working margin
-    reapplied, nothing addressed unfolds). ``slack`` asks the return-after-fold room beyond it, which only
-    memory detail and ordinary host forms pay (``ContextFitPlan.reproject_for_route``): a zero ``saving``
-    beside it is no excess, so no whole-or-outline section pays. A measured first pass tries my tellings, then the
-    Body Map's parts (from Max: the Low frame), in every mode and focus; a further or unmeasured refusal keeps its order."""
+    Memory and ordinary host forms pay the slack. Whole-or-outline sections pay only excess.
+    The first measured pass tries tellings before the Map's parts; ``tellings_only`` keeps the Map whole."""
     plan = ctx.context_fit_plan
     measurement = fit.measurement
     if plan is None or getattr(plan, "core", None) is None:
@@ -1454,24 +1448,29 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
             refused_tokens=(int(saving) if saving or (saving == 0 and slack)
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
-            **({"telling_floor": True} if telling_floor else {}), unsent_start=unread,
+            unsent_start=unread, **{name: True for name, asked in (("telling_floor", telling_floor), ("tellings_only", tellings_only)) if asked},
         )
 
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")
 
     rebound = project(slack)
-    if slack and capacity is not None and (rebound.initial_mode != mode or
+    raw_goal = measurement.estimated_input_tokens - (saving or 0) - slack
+    ceiling = raw_goal if measured or saving else None
+    if measured:
+        ceiling = (getattr(ctx, "refusal_policy", None) or {}).get("input_ceiling", raw_goal)
+    if (slack or measured) and (capacity is not None or ceiling is not None) and (rebound.initial_mode != mode or
             carried(rebound.projection(mode)) != carried(before)):
         selected = rebound.initial_mode
         schemas, note = trials(selected).price() if trials else (ctx.tool_schemas, [])
         rows = [*rebound.reproject_transcript(ctx.messages, selected), *note]
         priced, charge = _measure_trial_candidate(ctx, rows, frame=(rebound, selected, schemas), facts_cost=True)
-        if charge and (measured := priced.measurement).capacity_total_tokens is not None:
-            free = (measured.capacity_total_tokens - measured.response_reserve_tokens
-                    - measured.estimated_input_tokens + measured.required_book_tokens)
-            if free < slack:
-                rebound = project(slack + min(charge, slack - free))
+        if charge:
+            retry = priced.measurement
+            bound = min(WHOLE_CATEGORY if ceiling is None else ceiling, WHOLE_CATEGORY if retry.capacity_total_tokens is None
+                        else retry.capacity_total_tokens - retry.response_reserve_tokens + retry.required_book_tokens - slack)
+            if retry.estimated_input_tokens > bound:
+                rebound = project(slack + max(retry.estimated_input_tokens, raw_goal + charge) - bound)
     selected_mode = rebound.initial_mode
     after = rebound.projection(selected_mode)
     trial = trials(selected_mode) if trials else None

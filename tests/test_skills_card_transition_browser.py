@@ -672,7 +672,7 @@ def test_real_to_virtual_closes_only_its_own_portalled_menu(skills_browser, brow
 
 QUEUE = "/api/skills/lifecycle-queue"
 LISTING = ("GET", "/api/extensions")
-NEEDS = '[data-installed-filter="needs"] .skills-category-count'
+NEEDS = '[data-installed-filter="needs"] .filter-count'
 
 
 def _failed(target, kind="enable", error="Port 8080 is busy", **extra):

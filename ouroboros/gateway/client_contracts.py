@@ -50,7 +50,7 @@ class OnboardingSubagentsPreviewResponse(TypedDict):
     """Read-only canonical actor draft returned to Settings/onboarding."""
 
     ok: bool
-    model_settings: Dict[str, Any]  # the model setting keys the draft would save
+    model_settings: Dict[str, Any]  # its proposals; the roster and the limits are made with them applied
     available_subagents: Dict[str, Any]
     computers: NotRequired[Dict[str, Any]]  # comparison only: {new_sessions: str, agents: {subagent_id: str}}
     processing_preference: NotRequired[str]  # the roster's inherited preference
@@ -167,6 +167,7 @@ class SetupInitialState(TypedDict):
     localPreset: str
     localSource: str
     localFilename: str
+    localPort: int
     localContextLength: int
     localGpuLayers: int
     localChatFormat: str
@@ -803,6 +804,20 @@ class ProjectFromTaskRequest(TypedDict):
     objective_hint: NotRequired[str]  # legacy input; ignored for naming
 
 
+class _ProjectTaskSourceInput(TypedDict, total=False):
+    """This binding's retained card-answer facts, not its display text. Old records can omit facts."""
+
+    source: str
+    content: str
+    source_task_id: str
+    quiz_id: str
+    card_id: str
+    pressed: str
+    submitted_values: Dict[str, Any]
+    entered_fields: List[str]
+    form: Optional[bool]  # true: form; false: button; null or absent: kind not established
+
+
 class ProjectTaskBinding(TypedDict, total=False):
     """The task's immutable binding to its project."""
 
@@ -817,7 +832,7 @@ class ProjectTaskBinding(TypedDict, total=False):
     source_attachments: List[Dict[str, Any]]
     source_channel: str
     source_text_placeholder: bool
-    source_input: Dict[str, str | Dict[str, Any]]  # bound card kind, asker, label and exact submitted content/fields
+    source_input: _ProjectTaskSourceInput
 
 
 class ProjectFromTaskResponse(TypedDict):

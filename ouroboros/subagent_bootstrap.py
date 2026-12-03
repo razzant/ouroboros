@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
 from ouroboros.subagent_history import snapshot_handle
-from ouroboros.subagent_work_order import compile_external_work_order
+from ouroboros.subagent_work_order import work_order_versions
 
 
 def _with_coordination_context(ctx: Any, raw: str) -> str:
@@ -734,8 +733,9 @@ def _prepare_actor_first_bootstrap(
     """Freeze exact actor authority while keeping a new physical start pending."""
     snapshot = task.get("configured_subagent") if isinstance(task.get("configured_subagent"), dict) else {}
     route = snapshot.get("route") if isinstance(snapshot.get("route"), dict) else {}
-    work_order = compile_external_work_order(task)
-    work_order_fingerprint = sha256(work_order.encode("utf-8")).hexdigest()
+    versions = dict(work_order_versions(task))
+    work_order_fingerprint = next(iter(versions))
+    work_order = versions.pop(work_order_fingerprint)
     work_order_chars = len(work_order)
 
     route_id = str(route.get("target_id") or "")
@@ -747,6 +747,8 @@ def _prepare_actor_first_bootstrap(
         "config_fingerprint": str(snapshot.get("config_fingerprint") or ""),
         "canonical_work_order": work_order,
         "work_order_fingerprint": work_order_fingerprint,
+        # A read-only alternate fingerprint for an older model-issued start, never the next request body.
+        "legacy_work_order_fingerprint": next(iter(versions), ""),
         "work_order_chars": work_order_chars,
         "route_available": (None if (getattr(dispatch, "availability", None) or {}).get("status") == "unobserved"
                             else not bool(getattr(dispatch, "blocked", False))),

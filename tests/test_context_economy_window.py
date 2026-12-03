@@ -1230,6 +1230,76 @@ def test_memory_floor_prices_the_refreshed_facts_before_spending_the_return_eigh
     assert width - estimate_context_prompt_tokens([*ctx.messages, sample], []) >= slack
 
 
+def _facts_priced_floor(tmp_path, monkeypatch, record):
+    """A refused round's floor on a 20,000-token memory whose walk ``size(refused_tokens, slack_tokens)`` decides: the
+    request it would send before its facts row (the real estimator prices it and that row), the fit's own measure."""
+    from ouroboros import capability_evidence as ce, loop
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    from tests._memory_view_synthetic import pages
+
+    start = _short_book_plan(monkeypatch, pages(10, 8_000))
+    start = dataclasses.replace(start, window_record=record, window_tokens=record.input.tokens + record.reserve if record
+                                else 0, status='confirmed' if record else 'unprobeable', stale=False)
+    ctx = _refusal_ctx(tmp_path, start)
+    ctx.active_model, ctx.active_effort, ctx.accumulated_usage = start.model, '', {}
+    monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: tmp_path)
+    monkeypatch.setattr(ce, 'resolve_main_token_density', lambda *_a, **_kw: (1.0, 'cold_estimate'))
+    monkeypatch.setattr(loop, '_emit_checkpoint_event', lambda *_a, **_kw: None)
+    sample = {'role': 'user', 'content': 'Refreshed facts on the selected frame. ' * 95}
+    monkeypatch.setattr('ouroboros.loop_messages.append_context_facts', lambda call: call.messages.append(sample) or True)
+    fit = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
+    seen, current = [], fit.measurement.estimated_input_tokens
+
+    def walk(size):
+        def project(plan, **kwargs):
+            seen.append(kwargs['slack_tokens'])
+            bare = estimate_context_prompt_tokens([{'role': 'system', 'content': ''}, *ctx.messages[1:]], [])
+            payload = 's' * (4 * (size(kwargs['refused_tokens'], kwargs['slack_tokens']) - bare))
+            return dataclasses.replace(plan, max_projection=dataclasses.replace(
+                plan.max_projection, system_content_json=json.dumps(payload)))
+        monkeypatch.setattr(type(start), 'reproject_for_route', project)
+
+    return SimpleNamespace(ctx=ctx, fit=fit, seen=seen, current=current, walk=walk,
+                           sent=lambda: estimate_context_prompt_tokens([*ctx.messages, sample], []))
+
+
+@pytest.mark.parametrize("measured", [True, False], ids=["measured-line", "unmeasured-control"])
+def test_a_zero_excess_refusal_prices_the_facts_row_against_its_own_line_with_no_window_known(tmp_path, monkeypatch, measured):
+    """#4207 (review r1): 250,000 input and an 8,000 reply refused against an ambiguous 272,000 measure no excess, only
+    the return-after-fold slack, and teach no window. The refused request is still the line the retry must clear by
+    that slack with its facts row in it: the floor prices the whole candidate and asks again. With no measured line
+    and no window nothing bounds the retry, and the slack alone is asked (the control)."""
+    from ouroboros.loop_round_limits import _coarsen_memory_view
+
+    floor = _facts_priced_floor(tmp_path, monkeypatch, None)
+    assert floor.fit.measurement.capacity_total_tokens is None
+    slack = 1_000
+    floor.walk(lambda refused, room: floor.current - refused - room)  # memory pays exactly what it is asked
+    assert _coarsen_memory_view(floor.ctx, floor.fit, saving=0, slack=slack, telling_floor=True, measured=measured)
+    cleared = floor.current - floor.sent() >= slack
+    assert (len(floor.seen), cleared) == ((2, True) if measured else (1, False)), (floor.seen, floor.current, floor.sent())
+
+
+def test_a_dominant_window_excess_still_leaves_room_for_the_facts_row(tmp_path, monkeypatch):
+    """#4207 (review r1), the other end: the request stands past a known window by more than the refusal measured with
+    its slack, so the walk lands on the window's line (the fit's deficit is that excess) and the facts row crosses it.
+    Asking the slack and that row again changes nothing while the window's excess dominates; the second ask carries it,
+    and the retry goes out with its facts row and the slack inside the window."""
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.loop_round_limits import _coarsen_memory_view
+
+    width = 12_000
+    limit = WindowLimit(width, 'input', 'refusal')
+    floor = _facts_priced_floor(tmp_path, monkeypatch, WindowRecord('test', input=limit, declared=(limit,), reserve=65_536))
+    slack, saving = math.ceil(width / RECLAIM_LOW_WATER_DIVISOR), 1_000
+    excess = floor.current - saving - width
+    assert excess > slack + 2_000  # the window's excess dominates the refusal's own ask
+    floor.walk(lambda refused, room: min(width, floor.current - refused - room))  # the deficit: the larger ask
+    assert _coarsen_memory_view(floor.ctx, floor.fit, saving=saving, slack=slack, telling_floor=True, measured=True)
+    assert len(floor.seen) == 2 and floor.seen[1] > floor.seen[0] + excess
+    assert width - floor.sent() >= slack
+
+
 def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, monkeypatch):
     from ouroboros import loop
     from ouroboros import memory_floor as mf

@@ -124,14 +124,16 @@ def card_reply_display(root, row: dict) -> str:
     card = _card_display(root, row)
     if not _card_display_only(row, card):
         return ""
-    from ouroboros.answer_facts import press_record
+    from ouroboros.answer_facts import press_record, submitted_fields_line
     from ouroboros.owner_words import OWNER_PRESS
 
+    fields = submitted_fields_line(card.get("reply_to") or {})
+    suffix = f"\n{fields}" if fields else ""
     if card["source"] == OWNER_PRESS:
-        return press_record(card["content"], card.get("source_task_id"), who="the owner")
+        return press_record(card["content"], card.get("source_task_id"), who="the owner", card=card) + suffix
     if card["source"] == "owner_mailbox":
-        return f"The owner submitted values on a card of task {card['source_task_id']}:\n{card['content']}"
-    return card["content"]
+        return f"The owner's typed words on a card of task {card['source_task_id']}:\n{card['content']}" + suffix
+    return card["content"] + suffix
 
 
 def projection_fields(row: dict, root=None) -> dict:

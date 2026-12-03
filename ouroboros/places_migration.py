@@ -273,7 +273,7 @@ def complete_wake_import(root, records, place) -> bool:
     return True
 
 
-def wake_import_declarations_pending(root, records, place, facts) -> bool:
+def wake_import_declarations_pending(root, records, place, facts, *, require_bot_opt_in: bool = False) -> bool:
     """Could completing this proven import change a wake miss?"""
     from ouroboros.extension_contributions import place_declarations_for_retry
 
@@ -283,4 +283,4 @@ def wake_import_declarations_pending(root, records, place, facts) -> bool:
     if not declarations:
         return False
     possible = replace(place, wakes=_with_defaults(place.wakes, declarations))
-    return bool(wake_matches(possible, facts))
+    return bool(wake_matches(possible, facts, require_bot_opt_in=require_bot_opt_in))

@@ -569,7 +569,11 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
             }
             if (quote) sender?.after(quote);
             mountControl(bubble);
-            if (row?.relay && bubble.dataset.systemType === 'relay_entry') decks.adopt(bubble, row, Boolean(relay));
+            if (row?.relay && bubble.dataset.systemType === 'relay_entry') {
+                const quoted = relay?.dataset.mode === 'relay' ? relay.dataset.relayAct !== '1'
+                    : Boolean(relay?.querySelector('.chat-quote[data-mode="relay"]:not([data-relay-act])'));
+                decks.adopt(bubble, row, quoted, Boolean(relay));
+            }
         },
         /** A row built outside addMessage (media, files, links, a question card), or revised in place: its address makes it a reply/action target. */
         stamp(bubble, row) {

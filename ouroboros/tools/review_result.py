@@ -217,12 +217,13 @@ def earlier_request_subject(ctx: Any, subject: Any, rows: Optional[List[Dict[str
 
 
 def _words_since(ctx: Any, earlier: str) -> List[str]:
-    """My human's rows this run holds now that the earlier subject's request did not carry, each under its stamp:
-    told by the row's identity, never by likeness of words (``owner_relay.words_unseen_in``; what my human
-    replied to is not theirs; a subject that cannot be read back names every row)."""
+    """My human's rows this run holds now that the earlier subject's request did not carry, each under its stamp as
+    every section prints it (``owner_words.words_block``): told by the row's identity, never by likeness of words
+    (``owner_relay.words_unseen_in``; what my human replied to is not theirs; a subject that cannot be read back
+    names every row)."""
     from ouroboros import owner_relay, owner_words
 
-    return [f"{owner_words.words_stamp(row)}\n{row['text']}" for row in owner_relay.words_unseen_in(ctx, earlier)]
+    return [owner_words.words_block(row) for row in owner_relay.words_unseen_in(ctx, earlier)]
 
 
 def _request_changed_text(ctx: Any, record: Dict[str, Any], *, outcome: bool = False) -> str:
@@ -232,7 +233,7 @@ def _request_changed_text(ctx: Any, record: Dict[str, Any], *, outcome: bool = F
     words = _words_since(ctx, earlier)
     aggregate = str((record.get("verdict") or {}).get("aggregate") or "")
     lines = [f"[Result review] This exact result was reviewed (record {record.get('record_id')}: {aggregate}) before "
-             "what was asked last changed; its reviewers did not see these words of your human:"]
+             "what was asked last changed; its reviewers did not receive these owner input records:"]
     lines += [f"- {text}".replace("\n", "\n  ") for text in words] or [  # each whole and dated, every one
         "- (the request changed: its claims, contract, readings or the room's late reviews; no row of your human is new "
         "to that review)"]
