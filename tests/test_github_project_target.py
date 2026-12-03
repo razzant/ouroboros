@@ -479,7 +479,8 @@ def test_required_target_is_an_error_then_a_valid_call_has_no_stale_failure(tmp_
     assert not gh_calls
     valid = registry.execute_result(name, {**args, "repo": "owner/selected"})
     assert valid.status == "ok" and not _typed_execution_failure(True, valid)
-    assert len(gh_calls) == _count
+    # The checks reader names a hostless OWNER/REPO on its host once, before its first read (one more leg).
+    assert len(gh_calls) == _count + (args["method"] == "checks")
 
 
 @pytest.mark.parametrize("repo", [False, 0, 1])
