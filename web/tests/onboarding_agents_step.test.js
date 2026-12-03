@@ -1650,6 +1650,81 @@ test('a late preview settlement cannot notify or apply after the wizard detaches
     assert.equal(applied, 0);
 });
 
+// An answer compiled for another draft (`heldPreview`: a role the draft keeps was proposed over) lands only its
+// proposals, with the roster and limits of the draft asked again as held, under the same staleness checks. An engine that
+// did not answer stands for a draft edited while it was out; a stale refusal of the draft itself is asked again.
+test('a held ask gives the roster, a stale one is asked again, and an engine that did not answer stands', async () => {
+    const dom = fakeDom(), asked = [], answers = [], applied = [];
+    const roster = (id) => ({ enabled: true, items: [{ subagent_id: id, recommended_use: `${id} roster`,
+        route: { kind: 'api_model', target_id: `claudexor::codex=${id}` } }] });
+    const plain = (id) => ({ model_settings: {}, available_subagents: roster(id) });
+    const proposal = { model_settings: { OUROBOROS_MODEL: 'proposed' }, available_subagents: roster('speculative') };
+    const refusal = (code) => Object.assign(new Error(code), { body: { code, detail: code, can_skip: code === 'daemon_unavailable' } });
+    let draft = 'first';
+    const step = createAgentsStep({ doc: dom.doc,
+        previewPayload: () => ({ OUROBOROS_MODEL: '', draft }),
+        heldPreview: (request, answer) => (answer.model_settings?.OUROBOROS_MODEL
+            ? { ...request, OUROBOROS_MODEL: answer.model_settings.OUROBOROS_MODEL } : null),
+        previewTransport: (request) => { asked.push(request); return new Promise((resolve, reject) => answers.push({ resolve, reject })); },
+        onSetupPreview: (answer) => applied.push(answer.model_settings) });
+
+    const first = step.refreshSubagentsPreview();
+    answers.shift().resolve(proposal);
+    await flush();
+    assert.deepEqual(asked.map((request) => request.OUROBOROS_MODEL), ['', 'proposed'], 'asked again with the proposal held');
+    assert.deepEqual(applied, [], 'nothing of the answer made for another draft is applied');
+    answers.shift().resolve(plain('held'));
+    assert.equal(await first, true);
+    assert.equal(step.availableSubagents.items[0].subagent_id, 'held');
+    assert.deepEqual(applied, [{ OUROBOROS_MODEL: 'proposed' }], 'its proposals land with the held roster');
+    assert.equal(step.generatedPreviewReady, true);
+
+    const second = step.refreshSubagentsPreview({ force: true });
+    answers.shift().resolve(proposal);
+    await flush();
+    draft = 'edited'; step.invalidateGeneratedPreview({ refresh: true });  // an edit while the held ask is out
+    answers.shift().resolve(plain('stale'));
+    assert.equal(await second, false);
+    assert.equal(step.availableSubagents.items[0].subagent_id, 'held', 'the stale held answer is dropped');
+    assert.equal(asked.at(-1).draft, 'edited', 'and the edited draft is asked');
+    answers.shift().resolve(plain('edited'));
+    await flush();
+
+    const third = step.refreshSubagentsPreview({ force: true });
+    draft = 'edited again'; step.invalidateGeneratedPreview({ refresh: true });
+    const before = asked.length;
+    answers.shift().reject(refusal('daemon_unavailable'));
+    assert.equal(await third, false);
+    assert.equal(asked.length, before, 'an engine that did not answer is not asked again for the edited draft');
+    assert.equal(step.previewFailure?.code, 'daemon_unavailable', 'its refusal stands for that draft');
+
+    const fourth = step.refreshSubagentsPreview({ force: true });
+    draft = 'corrected'; step.invalidateGeneratedPreview({ refresh: true });
+    answers.shift().reject(refusal('invalid_onboarding_settings'));
+    assert.equal(await fourth, false);
+    assert.equal(asked.at(-1).draft, 'corrected', 'a stale refusal of the draft itself is asked again for the edit');
+    answers.shift().resolve(plain('corrected'));
+    await flush();
+    for (const unusable of ['refused', 'recompiled']) {
+        const retained = step.availableSubagents;
+        const adopted = applied.length;
+        const before = asked.length;
+        const pending = step.refreshSubagentsPreview({ force: true });
+        answers.shift().resolve(proposal);
+        await flush();
+        assert.equal(asked.length, before + 2);
+        if (unusable === 'refused') answers.shift().reject(refusal('invalid_onboarding_settings'));
+        else answers.shift().resolve({ ...plain('wrong'), model_settings: { OUROBOROS_MODEL: 'another' } });
+        assert.equal(await pending, false);
+        assert.equal(asked.length, before + 2, 'no third read on a refused or differently compiled held draft');
+        assert.deepEqual(step.availableSubagents, retained);
+        assert.equal(applied.length, adopted, 'neither speculative roster nor proposals landed');
+        assert.equal(step.generatedPreviewReady, false);
+        assert.ok(step.previewFailure);
+    }
+    step.detach();
+});
+
 test('the wizard roster offers the providers whose keys the owner has typed so far', async () => {
     // docs/DESIGN.md §7: a source is CHOSEN. The wizard's keys are typed on the
     // Accounts step, so the provider list is derived from the CURRENT draft on

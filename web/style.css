@@ -997,7 +997,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     font: inherit;
     font-size: var(--type-body);
     line-height: var(--line-body);
-    text-align: left;
+    text-align: start;
     cursor: pointer;
     transition: var(--motion-tone), --project-reference-fill 0.12s ease;
 }
@@ -1345,14 +1345,18 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-layout .files-sidebar { --scroll-fade-top-clear: var(--files-band-h, 0px); }
 .files-preview { padding-top: var(--files-band-h); }
 
+/* The filter (the one search capsule, ui.css .ui-search) and the Hidden files switch share a row while the filter keeps
+   room for its words (14.5em of its own type: the magnifier, the placeholder and the capsule's insets); a narrower row,
+   or a finger's larger type, puts the switch on the next line rather than cutting the filter's words. */
 .files-toolbar {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     padding: calc(var(--files-band-h, 0px) + 12px) var(--page-header-padding-x) 10px;
     flex-shrink: 0;
 }
 
-.files-toolbar input { flex: 1; min-width: 0; }
+.files-toolbar > .ui-search { flex: 1 1 14.5em; }
 
 .files-browser-header {
     display: flex;
@@ -1431,10 +1435,13 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     border: none;
     background: transparent;
     color: var(--text-primary);
+    /* A row is a button that reads in the reading face at the body size, not the browser's button font. */
+    font: inherit;
+    font-size: var(--type-body);
     border-radius: var(--radius-inner);
     padding: 10px 12px;
     cursor: pointer;
-    text-align: left;
+    text-align: start;
     /* A row is a control: pressing or right-clicking it never selects its name (the preview keeps selection). */
     -webkit-user-select: none;
     user-select: none;
@@ -1452,6 +1459,8 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
 
 /* The selected file keeps its own ink on the accent's faint wash, with no ring (DESIGN principle 4). */
 .files-entry.selected { background: var(--accent-10); }
+/* A hidden (dot) entry follows the folder's own ones (files.js) in the meta ink: there, readable, never in the way. */
+.files-entry[data-hidden-entry] { color: var(--text-meta); }
 
 .files-entry-icon,
 .files-entry-chevron { display: inline-flex; align-items: center; justify-content: center; color: var(--text-secondary); }
@@ -1471,9 +1480,11 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     font-size: var(--type-meta);
 }
 
+/* The page's own sentences in the list and the preview (an empty folder, what Hidden files leaves out, nothing chosen)
+   read in the meta ink: quiet beside the names, still reading contrast (DESIGN principle 5). */
 .files-empty {
     padding: 18px 12px;
-    color: var(--text-muted);
+    color: var(--text-meta);
     font-size: var(--type-body);
 }
 
@@ -1535,8 +1546,11 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     white-space: pre-wrap;
     word-break: break-word;
 }
-/* The preview's own sentence (nothing chosen, no preview for this kind of file) reads in the system face. */
+/* The preview's own sentence (nothing chosen, no preview for this kind of file) reads in the system face. Nothing
+   chosen, it is the empty pane's one sentence and stands in its middle, where no notice covers it. */
 .files-preview-content > .files-empty { padding: 0; font-family: var(--font-sans); white-space: normal; }
+.files-preview-content:has(> .files-choose) { display: grid; place-items: center; }
+.files-preview-content > .files-choose { text-align: center; }
 
 .files-editor-shell {
     display: flex;
@@ -1965,20 +1979,21 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-si
     pointer-events: auto;
 }
 
-/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its right
-   end, the column's edge in a wide room (in RTL too, clear of the notices at the inline end; the bar's width on a
-   phone), over moving content, so it wears the menus' material (--popup-float, the float shadow). Its corner is
-   the composer field's: the sheet radius, half the height of the field alone in it, so the field alone is a capsule
-   and a sheet grown by matches or a note is a card with the same corner, never an oval; the field inside is concentric
-   (the sheet radius less the sheet's inset). Its field row is built as Find a project's is (the words' row has no
-   surface; focus is the field's ring, drawn as shadows), then the count, ↑ newer, ↓ older and × as quiet icon
-   controls; while there are matches their list follows, each a quiet option (author and time in meta ink, the snippet
-   in primary ink, the query's words in the crimson word), the one landed on wearing the chooser's chosen wash. A
-   landing places its row below the sheet (chat_reply.js counts it, and while it is open the feed's top clears it). */
+/* Search in a chat (DESIGN "Search in a chat", chat_search.js): one sheet floating under the room's bar at its
+   trailing end, the column's edge in a wide room (the bar's width on a phone; the page's notices stand below it while
+   they would cross it, toast.js), over moving content, so it wears the menus' material (--popup-float, the float
+   shadow). Its corner is the composer field's: the sheet radius, half the height of the field alone in it, so the
+   field alone is a capsule and a sheet grown by matches or a note is a card with the same corner, never an oval; the
+   field inside is concentric (the sheet radius less the sheet's inset). Its field row is built as Find a project's is
+   (the words' row has no surface; focus is the field's ring, drawn as shadows), then the count, ↑ newer, ↓ older and ×
+   as quiet icon controls; while there are matches their list follows, each a quiet option (author and time in meta
+   ink, the snippet in primary ink, the query's words in the crimson word), the one landed on wearing the chooser's
+   chosen wash. A landing places its row below the sheet (chat_reply.js counts it, and while it is open the feed's top
+   clears it). */
 .chat-find {
     position: absolute;
     top: calc(var(--chat-header-bar, 56px) + var(--space-1));
-    right: var(--room-gutter, var(--page-header-padding-x));
+    inset-inline-end: var(--room-gutter, var(--page-header-padding-x));
     z-index: var(--z-page-header);
     box-sizing: border-box;
     display: flex;
@@ -2027,9 +2042,6 @@ html[data-layout="stack"] .chat-find {
 .chat-find-bar > .chat-find-input:focus { box-shadow: none; }
 .chat-find-input::-webkit-search-cancel-button,
 .chat-find-input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
-@media (pointer: coarse) {
-    .chat-find-bar > .chat-find-input { font-size: var(--type-section); }  /* the size a phone does not zoom into */
-}
 .chat-find-count {
     flex: 0 0 auto;
     color: var(--text-meta);
@@ -2724,7 +2736,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: flex;
     flex-direction: column;
     gap: 7px;
-    text-align: left;
+    text-align: start;
 }
 
 .skill-review-summary-button:hover {
@@ -2807,7 +2819,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: inline-block;
     width: 11px;
     height: 11px;
-    margin: 0 var(--space-1) 0 0;
+    margin-block: 0;
+    margin-inline: 0 var(--space-1);
     vertical-align: -1px;
     overflow: hidden;
     white-space: nowrap;
@@ -2863,7 +2876,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     color: var(--text-secondary);
     opacity: 1;
     margin-top: 6px;
-    text-align: right;
+    text-align: end;
     transition: opacity 0.3s ease;
     font-variant-numeric: tabular-nums;
     letter-spacing: 0.02em;
@@ -2882,22 +2895,19 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .msg-swarm-sep { margin-inline: var(--space-1); }
 
 
+/* Each voice's time on its own side, in the writing direction: the owner's at the end, the others' at the start. */
 .chat-bubble.user .msg-time {
-    text-align: right;
+    text-align: end;
 }
 
-.chat-bubble.assistant .msg-time {
-    text-align: left;
-}
-
-.chat-bubble.system .msg-time {
-    text-align: left;
+.chat-bubble:is(.assistant, .system) .msg-time {
+    text-align: start;
 }
 
 /* Progress notes are quiet by their size and the meta ink, never faded as a whole: each keeps its voice's sender ink and
    reads at the meta ink's contrast (DESIGN principle 5; owner 27.11.2026). */
 .chat-bubble.progress {
-    border-left: 2px solid var(--accent-18);
+    border-inline-start: 2px solid var(--accent-18);
     max-width: var(--feed-measure);
 }
 
@@ -3198,7 +3208,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    the neutral chip above. The mark takes the chip's ink; only its moving dots loop. */
 .chat-live-phase {
     gap: calc(var(--space-1) * 1.5);
-    padding: calc(var(--space-1) / 2) var(--space-3) calc(var(--space-1) / 2) var(--space-2);
+    padding-block: calc(var(--space-1) / 2);
+    padding-inline: var(--space-2) var(--space-3);
     line-height: var(--line-meta);
     font-weight: 500;
     white-space: nowrap;
@@ -5064,8 +5075,9 @@ html[data-layout="stack"] #content > .page:not(#page-chat) {
     padding-bottom: var(--inset-bottom);
 }
 /* The stack layout's header is one row of at most 56px at normal scale: `☰ · title · status … chip · Panic`
-   (owner Q4=A; no ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the room
-   status's Shade (page_header.js places them). */
+   (owner Q4=A; no separate ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the
+   room status's Shade (page_header.js places them), and the status that took them ends in ⋯ instead of its caret
+   (room_work.js, owner 27.11.2026). */
 html[data-layout="stack"] .page-header,
 html[data-layout="stack"] .app-page-header {
     min-height: 56px;
@@ -5332,12 +5344,14 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 }
 .chat-voice-slot[data-voice-state="permission"] .voice-dot { opacity: 0.4; }
 /* Dictated words whose draft changed meanwhile wait above the composer as a float sheet until the owner puts them in,
-   copies or discards them; the draft below stays as it is. */
+   copies or discards them; the draft below stays as it is. The sheet stands at the composer's end, as ↓ does, in either
+   writing direction, and above Back to reading and ↓ (6) where they meet: it exists only while its choice waits
+   (voice_controls.js), so Insert, Copy and Discard take their own press, and those two take theirs again once it closes. */
 .voice-offer {
     position: absolute;
-    right: 0;
+    inset-inline-end: 0;
     bottom: calc(100% + var(--space-2));
-    z-index: 5;
+    z-index: 7;
     box-sizing: border-box;
     width: min(100%, 420px);
     padding: var(--space-3);
@@ -6140,15 +6154,17 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
     overflow: hidden;
 }
 .model-sheet[aria-busy="true"] :is(.model-sheet-list, .card-model-acts) { pointer-events: none; opacity: 0.6; }
-.model-sheet > .chat-model-search {
-    flex: 0 0 auto;
-    height: 36px;
-    margin-bottom: var(--space-1);
-    border-radius: var(--radius-inner);
-    background: var(--surface-tray);
-}
-.model-sheet > .chat-model-search:focus-within { box-shadow: inset 0 0 0 1px var(--focus-accent-border); }
+/* Its field is the one search capsule (ui.css .ui-search); the help under it says that a model ID can be typed. */
+.model-sheet > .chat-model-search { flex: 0 0 auto; }
+.model-sheet > .ui-field-help { flex: 0 0 auto; margin: var(--space-1) 0; padding-inline: var(--space-3); }
 .model-sheet-list { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+/* Under a finger the list keeps at least one row of a finger's height; where the sheet is shorter than its parts (a
+   phone held sideways, a help said in two lines in another language) the sheet scrolls, so a model brought into view
+   shows its whole name. */
+@media (pointer: coarse) {
+    .ui-popup.model-sheet { overflow-y: auto; }
+    .model-sheet-list { min-height: var(--touch-target-min); }
+}
 .model-sheet-scrim { position: fixed; inset: 0; z-index: calc(var(--z-popover) - 1); background: var(--scrim); }
 /* Unplaced, it names its own height bound, which an expanded quotation in its head takes a third of. */
 .model-sheet[data-sheet="bottom"] {
@@ -6173,35 +6189,6 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
     border-radius: 2px;
     background: rgba(var(--neutral-rgb), 0.22);
 }
-.chat-model-search {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    flex: 1 1 auto;
-    min-width: 0;
-    height: 100%;
-    padding: 0 var(--space-3) 0 var(--space-3);
-    color: var(--text-meta);
-    cursor: text;
-}
-.chat-model-search svg { flex: 0 0 auto; width: 14px; height: 14px; }
-.chat-model-query {
-    flex: 1 1 auto;
-    width: 100%;
-    min-width: 0;
-    height: 100%;
-    padding: 0;
-    border: 0;
-    outline: 0;
-    background: transparent;
-    color: var(--text-primary);
-    font: inherit;
-    letter-spacing: inherit;
-}
-@media (pointer: coarse) {
-    .chat-model-query { font-size: max(16px, 1em); }  /* a phone does not zoom the page into the field */
-}
-.chat-model-query::placeholder { color: var(--text-meta); opacity: 1; }
 /* The list: a grid the field drives. A row is one model through one source: its pick cell (the source's mark, the
    model, then its window when known, the source and how it is paid or its price) and its Pin. Where a row cannot hold
    both on one line (a narrow pane, a long model name) the facts go under the name; wrapped lines share its start, and
@@ -6540,7 +6527,7 @@ html[data-layout="stack"] #page-dashboard .logs-kinds { margin-block: calc(-1 * 
     /* The rail runs to the page's edges and keeps the column's inset inside, so a chip it hides fades at the edge. */
     html[data-layout="stack"] #page-dashboard .logs-kinds { grid-area: 2 / 1 / auto / -1; padding: var(--space-2) var(--page-header-padding-x);
         margin: 0 calc(-1 * var(--page-header-padding-x)); max-width: none; scroll-padding-inline: var(--page-header-padding-x); }
-    html[data-layout="stack"] #page-dashboard .logs-clear-list { grid-area: 1 / 3; }
+    html[data-layout="stack"] #page-dashboard :is(.logs-clear-list, .costs-refresh) { grid-area: 1 / 3; }
     html[data-layout="stack"] #page-dashboard .logs-local-report { grid-area: 3 / 1 / auto / -1; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-lead { grid-area: lead; }
@@ -6711,8 +6698,35 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     .evo-campaign-actions { --control-h: var(--touch-target-min); --control-pad-y: 0px; }
 }
 .evo-campaign :is(.evo-meta, .ui-status) { overflow-wrap: anywhere; }
-@container (max-width: 420px) {
-    .evo-campaign-actions { margin-inline-start: 0; }
+/* A narrow tab body (a phone, a tablet's side column: the Dashboard's narrow width, as its tables have it): the main
+   action takes its own row and Pause and Run review share the next, half each, so none is left alone on a row; Pause
+   keeps its place while it waits. Wider, as the pane beside a desk window's sidebar, the three keep one row. Under
+   the history the count (the line's first part) keeps its own line and the check starts the next, whatever it says
+   (checking, saved, failed); the dot that led to it goes with the line it would have ended, while a failure keeps
+   the dot before Try again. */
+@container dashboard (max-width: 26rem) {
+    .evo-campaign-actions { flex: 1 1 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-inline-start: 0; }
+    .evo-campaign-actions > .btn-primary { grid-column: 1 / -1; }
+    .evo-story-status > .evo-meta:first-child { flex-basis: 100%; }
+    .evo-story-status > .evo-meta:first-child + [aria-hidden] { display: none; }
+}
+/* Wider, the line under the history fits on its own terms, not the verbs': while the check ends it (checking, saved)
+   the count, its dot and the check keep one line, the count and the dot at their width and the check's words wrapping
+   in their own place when the line runs short, so the check never starts the next line and leaves the dot at the end
+   of this one; the check's mark keeps to its first line. A line that goes on to Try again wraps as before. */
+@container dashboard (width > 26rem) {
+    .evo-story-status:not(:has(> [data-retry])) { flex-wrap: nowrap; align-items: flex-start; }
+    .evo-story-status > :is(.evo-meta:first-child, [aria-hidden]) { flex-shrink: 0; }
+    .evo-story-status > .evo-progress > .status-mark { align-self: flex-start;
+        margin-top: calc((var(--type-meta) * var(--line-meta) - var(--mark-fact)) / 2); }
+}
+/* There, under a finger, each row of verbs keeps the touch minimum as its least height and grows with a long
+   translation instead of cutting it: the box comes from its tokens, a line's inset as with a mouse. */
+@media (pointer: coarse) {
+    @container dashboard (max-width: 26rem) {
+        .evo-campaign-actions { --control-h: auto; --control-pad-y: var(--space-2);
+            grid-auto-rows: minmax(var(--touch-target-min), auto); }
+    }
 }
 
 /* How Ouroboros changed: the head, one measure at a time (the shared segments, wrapping on a narrow card so none
@@ -6815,6 +6829,9 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
    (amber only when the limit is reached, the owner's move), and one quiet line of what the number leaves out. */
 .costs-meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: var(--space-4); align-items: start; }
 .costs-meter { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+/* Refresh reads the whole page again, so it ends the page column's band (dashboard.js setControls), as Logs' Clear
+   does; a card's head keeps only the door to its own figure's page. */
+.costs-refresh { flex: none; margin-inline-start: auto; }
 .costs-meter-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: var(--control-h-sm); }
 .costs-meter-title { margin: 0; min-width: 0; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-title); font-weight: 600; }
 .costs-meter-action {
@@ -7748,9 +7765,11 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     display: inline-flex;
 }
 
-/* The card menu's ⋮ is one quiet icon control on Skills, Sources and Widgets cards: the shared small capsule without a
-   body (.btn.btn-ghost.btn-sm, the quiet hover), a circle as tall as the row's controls, its glyph at the section size. */
-.skills-card-menu-trigger { --control-pad-x: 0; --button-font-size: var(--type-section); width: var(--control-h); }
+/* The card menu's More is one quiet icon control on Skills, Sources, sign-in rows and Widgets cards: the shared small
+   capsule without a body (.btn.btn-ghost.btn-sm, the quiet hover), a circle as tall as the row's controls, holding the
+   shell's one ⋯ (SHELL_ICONS.more) as large as the move grip beside it on a widget card. */
+.skills-card-menu-trigger { --control-pad-x: 0; width: var(--control-h); }
+.skills-card-menu-trigger > svg { display: block; width: var(--space-4); height: var(--space-4); }
 
 .skills-load-error {
     color: var(--status-error-fg);
@@ -7847,7 +7866,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
        not meet, so a tap on that line stays a press on the words. */
     .toast > .toast-action { margin-top: var(--space-4); }
 }
-/* Its close is a small plain × in the top corner: the quiet icon control (as a card's ⋮) without a body even on hover,
+/* Its close is a small plain × in the top corner: the quiet icon control (as a card's ⋯) without a body even on hover,
    the meta ink, the primary ink on hover. */
 .toast > .toast-dismiss { --control-pad-x: 0; grid-column: 2; grid-row: 1 / span 2; width: var(--control-h); color: var(--text-meta); }
 .toast > .toast-dismiss:not(:disabled):hover { background: transparent; color: var(--text-primary); }
@@ -7868,8 +7887,10 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Cut (toast.js names it a region), the column takes the pointer itself, as any scrolling box does: a wheel or a finger
    anywhere over it scrolls it in every engine (Linux WebKit finds a scroller only where it takes pointer events).
-   Uncut, its empty box lets the page through. */
+   Uncut, its empty box lets the page through and it does not scroll: a wheel or a finger over a whole notice would
+   carry it into its shadow's room. */
 #toast-stack[tabindex] { pointer-events: auto; }
+#toast-stack:not([tabindex]) { overflow-y: hidden; }
 /* A notice taller than the column shows keeps its close button on screen, at the nearer edge. */
 #toast-stack .toast-dismiss { position: sticky; top: 0; bottom: 0; }
 /* The focused scroll region uses the same ring as other keyboard controls. */
@@ -7928,14 +7949,14 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Older WebViews isolate query containers; keep an open menu above siblings. */
 .skills-card:has(.skills-card-menu-dialog[open]) { position: relative; z-index: 1; }
-/* A skill's ⋮ is as wide as its rows: the reason under a locked Publish… asks no width of its own and wraps under them. */
+/* A skill's ⋯ is as wide as its rows: the reason under a locked Publish… asks no width of its own and wraps under them. */
 .skills-card-menu-dialog .ui-menu-note { contain: inline-size; }
 .skills-card[hidden] { display: none; }
 .skills-card-title { min-width: 0; display: grid; gap: var(--space-1); }
 /* An installed skill's first line is a row as in Agents at every width (DESIGN §6): the name and marks, the chip that
-   says what the switch cannot, then the switch and ⋮ at its end; the name wraps rather than push them off. A narrow card
+   says what the switch cannot, then the switch and ⋯ at its end; the name wraps rather than push them off. A narrow card
    gives the chip its own line under it. The purpose, the who line and the facts run the card's width below. Its parts
-   stand on the name's first line: the switch and ⋮, a small control taller than that line, are centred on it, so a name
+   stand on the name's first line: the switch and ⋯, a small control taller than that line, are centred on it, so a name
    or marks that wrap (under a finger their lines part further) never take them down between the lines. */
 .skills-card-head-row { display: flex; align-items: flex-start; gap: var(--space-1) var(--space-2); }
 .skills-card-head-row > .skills-head-title { flex: 1 1 0; min-width: 0; margin-inline-end: var(--space-2); }
@@ -7974,11 +7995,6 @@ button.skills-card-name { cursor: pointer; }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
-/* A name that opens its sheet ends in a › a gap after its last character, the two one run that does not break
-   (skill_presentation.skillDoorNameHtml): a wrapped name never leaves the › alone on a line, and a name that fits
-   on one line keeps it. */
-.skills-card-name-end { white-space: nowrap; }
-.skills-card-name-more { margin-inline-start: var(--space-1); color: var(--text-meta); font-weight: 400; }
 .skills-mark {
     display: inline-flex;
     align-items: center;
@@ -8129,22 +8145,10 @@ html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip)::-we
 html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var(--page-header-padding-x)); }
 .skills-category-strip { margin-bottom: var(--space-3); }
 .skills-category-strip[hidden] { display: none; }
-.filter-chip.skills-category {
-    --control-pad-x: var(--space-2);
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    line-height: var(--line-title);
-    white-space: nowrap;
-}
-.skills-category-count { color: var(--text-meta); font-weight: 500; }
-.filter-chip.skills-category.active .skills-category-count { color: inherit; }
-.filter-chip.skills-category:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .skills-browse-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
 .skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); }
 .skills-browse-filter > select.ui-control { width: auto; min-width: 0; }
-.skills-official-toggle { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--type-body); cursor: pointer; }
 .skills-list-status:empty { display: none; }
 .skills-list-status { margin-bottom: var(--space-2); }
 /* The organization's required extensions that are not running: one tray above the list, a missing one included. */
@@ -8314,6 +8318,14 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 
 .confirm-dialog {
     max-width: 520px;
+}
+/* A simple question asked inside a sheet (a title, its words, its answers: confirm_dialog.js .is-simple, mounted in a
+   native dialog such as a place's sheet) is as tall as what it says: a long name in its title never takes the height of
+   the sentence under it, and a window shorter than the question scrolls the veil, as for any dialog taller than the
+   window (ui.css .ui-modal-backdrop). A question over the page keeps its cap, so long words (a skill's permissions)
+   open at their start in their own scrolling region, which the keyboard reaches. */
+dialog .confirm-dialog.is-simple {
+    max-height: none;
 }
 
 .confirm-dialog .ui-modal-body p {
@@ -8659,7 +8671,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
     font-weight: 600;
 }
 
-/* The menu and the move handle are one quiet icon control twice: the ⋮ of every card menu (its rule is the Skills
+/* The menu and the move handle are one quiet icon control twice: the ⋯ of every card menu (its rule is the Skills
    card menu's) and the move grip share the shared small capsule without a body (.btn.btn-ghost.btn-sm), its touch reach
    included (DESIGN §3, bible principle 4). */
 .widgets-card-drag { --control-pad-x: 0; width: var(--control-h); color: var(--text-meta); cursor: grab; touch-action: none; }
@@ -8678,7 +8690,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
     flex-wrap: wrap-reverse;
     justify-content: flex-end;
     /* Never narrower than its widest part (the pair, or Start/Stop): a wrapping title takes the room, never the
-       pair's place, so its ink never runs under the ⋮. */
+       pair's place, so its ink never runs under the ⋯. */
     min-width: min-content;
 }
 
@@ -8729,7 +8741,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 }
 
 /* A narrow card (under 360px; widget_reorder.js marks it from the board's plan, a card being no query container of
-   its own width) keeps only ⋮ and the move grip beside its title and puts its lifecycle row under it, so the title keeps the
+   its own width) keeps only ⋯ and the move grip beside its title and puts its lifecycle row under it, so the title keeps the
    card's width and breaks between words. */
 .widgets-card[data-widget-narrow] .widgets-card-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .widgets-card[data-widget-narrow] .widgets-card-controls { display: contents; }
@@ -8738,7 +8750,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .widgets-card[data-widget-narrow] .widgets-card-run { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; }
 /* Start (stopped, starting) and the status alone (running) share one row height, so a card that starts moves nothing. */
 .widgets-card[data-widget-narrow] .widgets-card-run:not(:empty) { min-height: var(--control-h-sm); }
-/* Under a finger the lifecycle row parts from ⋮ and the move grip above it by the two small capsules' reaches. */
+/* Under a finger the lifecycle row parts from ⋯ and the move grip above it by the two small capsules' reaches. */
 @media (pointer: coarse) {
     .widgets-card[data-widget-narrow] .widgets-card-head { row-gap: var(--space-4); }
 }
@@ -9332,12 +9344,14 @@ html[data-layout="stack"] .chat-toolbar-row {
    row's first control and lands beside the field on its last line, beside "+" (--fold-menu-dy), and the field makes
    room for it on its leading side, where ☰ leads the row in either direction (☰ and the row's 6px padding, then the
    row's gap).
-   data-fold holds from the fold until the row is back, so all of it runs back on the same curve. */
-html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-toolbar-row {
+   data-fold holds from the fold until the row is back, so all of it runs back on the same curve. A short keyboard room
+   docked under a finger folds the line and its capsules the same way; there no ☰ waits in the row (the sidebar stands
+   beside the room) and the field keeps its width. */
+:is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-fold] .chat-toolbar-row {
     max-height: var(--fold-row-h);
     transition: max-height 300ms var(--ease-sheet), margin-bottom 300ms var(--ease-sheet);
 }
-html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-toolbar-row {
+:is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-folded] .chat-toolbar-row {
     max-height: 0;
     margin-bottom: calc(-1 * var(--composer-wrap-gap, var(--space-2)));
 }
@@ -9347,14 +9361,14 @@ html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-toolbar-row > .compo
 html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-toolbar-row > .composer-menu {
     transform: translateY(var(--fold-menu-dy, 0px));
 }
-html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
+:is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-folded] .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
     transition: opacity 120ms ease, visibility 0s linear 120ms;
 }
 /* Coming back, the capsules show once their line has opened enough to hold them. */
-html[data-layout="stack"] .chat-input-wrap[data-fold]:not([data-folded]) .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
+:is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-fold]:not([data-folded]) .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
     transition: opacity 160ms ease 140ms, visibility 0s;
 }
 html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-field {
@@ -9365,10 +9379,11 @@ html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-field {
 }
 /* Each as specific as the motion it stops: the line and the field, ☰, the capsules going and coming back. */
 @media (prefers-reduced-motion: reduce) {
-    html[data-layout="stack"] .chat-input-wrap[data-fold] :is(.chat-toolbar-row, .chat-field),
+    :is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-fold] .chat-toolbar-row,
+    html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-field,
     html[data-layout="stack"] .chat-input-wrap[data-fold] .chat-toolbar-row > .composer-menu,
-    html[data-layout="stack"] .chat-input-wrap[data-folded] .chat-toolbar-row > :not(.composer-menu),
-    html[data-layout="stack"] .chat-input-wrap[data-fold]:not([data-folded]) .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
+    :is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-folded] .chat-toolbar-row > :not(.composer-menu),
+    :is(html[data-layout="stack"], html[data-pointer="coarse"]) .chat-input-wrap[data-fold]:not([data-folded]) .chat-toolbar-row > :not(.composer-menu, .chat-scroll-bottom-btn) {
         transition: none;
     }
 }
@@ -9389,18 +9404,27 @@ html[data-layout="stack"] #chat-messages::after {
     flex-basis: calc(var(--chat-input-reserve, 108px) + var(--inset-bottom) - 8px);
 }
 
-/* The keyboard room fits the measured viewport (keyboard_viewport.js --vvh). Telegram retains the reading overlays;
-   other hosts put the bar, feed and composer in a column. The message field takes what the
+/* The keyboard room fits the measured viewport (keyboard_viewport.js --vvh) and keeps its reading construction in every
+   host: the bar and the composer float over the feed, which passes under both. The message field takes what the
    room leaves after its measured chrome (chat.js --chat-keyboard-chrome; until it is read, the quarter alone) and
    60px of feed (a message's last line and its foot), at most a quarter of the viewport, never under one line
    (1.45em + 10px: its line-height and padding). A room whose measured height below its bar cannot hold the unfolded
    composer and those 60px (composer_fold.js shortRoom; chat.js data-short-room) folds the capsule row (owner 9.11),
-   drops its composer air, keeps one field line and leaves the rest to the feed. */
+   drops its composer air, keeps one field line and leaves the rest to the feed. While typing the composer keeps only
+   its typing air, and the feed's end clears the measured composer: the newest line and its time rest just above it.
+   The composer never rises above the bar's reading band: its staged files give way first (their strip scrolls). */
 body.keyboard-open :is(#chat-input-area, .chat-input-area) {
     --composer-typing-pad: var(--space-2);
+    --composer-air: var(--composer-typing-pad);
+    padding-top: var(--composer-air);
+    padding-bottom: var(--composer-typing-pad);
+    max-height: calc(var(--vvh) - var(--chat-top-reserve, 56px));
     --message-field-max-height: clamp(calc(1.45em + 10px),
         calc(var(--vvh) - var(--chat-keyboard-chrome, 0px) - 60px),
         var(--chat-viewport-input-cap, 140px));
+}
+body.keyboard-open :is(#chat-messages, .chat-messages)::after {
+    flex-basis: calc(var(--chat-composer-height, 92px) - var(--chat-feed-gap));
 }
 
 html.keyboard-open,
@@ -9414,7 +9438,8 @@ body.keyboard-open {
     overscroll-behavior: none;
 }
 
-body.keyboard-open #content {
+/* In the stack the room is the whole window, fixed at the visible height. */
+html[data-layout="stack"] body.keyboard-open #content {
     position: fixed;
     inset: 0;
     height: var(--vvh);
@@ -9425,7 +9450,7 @@ body.keyboard-open #content {
     overscroll-behavior: none;
 }
 
-body.keyboard-open #page-chat.active {
+html[data-layout="stack"] body.keyboard-open #page-chat.active {
     position: fixed;
     top: 0;
     left: 0;
@@ -9439,44 +9464,39 @@ body.keyboard-open #page-chat.active {
     overscroll-behavior: none;
 }
 
-/* Outside Telegram, keyboard chrome takes its place in the column and the feed scrolls between it. */
-html:not([data-telegram-fullscreen]) body.keyboard-open #page-chat.active .chat-page-header,
-html:not([data-telegram-fullscreen]) body.keyboard-open .project-panel .project-panel-bar {
-    flex-shrink: 0;
-    position: relative;
-    top: auto;
+/* Docked under a finger the room is the content column (Main's, or a Project's in its place): the shell's one row is
+   the visible height (#app), so the column and a Project placed over it follow the keyboard. While a keyboard is open
+   outside the sidebar, the sidebar keeps the window's height beside them, not moved, its lower part under the keyboard;
+   without one, or with the keyboard its own (Find a project), it takes the visible height too, its foot and list in reach. */
+html[data-layout="docked"][data-pointer="coarse"] #app {
+    grid-template-rows: minmax(0, 1fr);
 }
-/* The in-flow Project bar already moves the sheet's containing block below it. Main's bar is inside that block. */
-html:not([data-telegram-fullscreen]) body.keyboard-open .project-panel .chat-find { top: var(--space-1); }
-html:not([data-telegram-fullscreen]) body.keyboard-open :is(.chat-page-header, .project-panel-bar) {
-    padding-top: calc(var(--chrome-inset) + var(--inset-top));
-    padding-bottom: var(--chrome-inset);
+html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open #primary-sidebar:not(:focus-within) {
+    --vvh: 100dvh;
 }
-html:not([data-telegram-fullscreen]) body.keyboard-open :is(#chat-messages, .chat-messages) {
-    position: relative;
-    padding-top: var(--chat-find-reserve, 0px);
-}
+
 body.keyboard-open :is(#chat-messages, .chat-messages) {
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
 }
-html:not([data-telegram-fullscreen]) body.keyboard-open :is(#chat-messages, .chat-messages)::after { content: none; }
-html:not([data-telegram-fullscreen]) body.keyboard-open :is(#chat-input-area, .chat-input-area) {
-    flex-shrink: 0;
-    position: relative;
-    bottom: auto;
-    padding-block: var(--composer-typing-pad, var(--space-2));
-}
-/* Capsule hints pass below Panic. The search sheet still floats over the bar's material. */
+/* Capsule hints pass below Panic. The search sheet still floats over the bar's material and ends a step above the
+   measured composer, its matches scrolling inside it: it covers the feed it owns, never the composer's own controls.
+   It always keeps its field row (twice its radius, with its gap): in a room too short for that row above a composer
+   holding staged files, the row lies over those files while the sheet owns the room. */
 body.keyboard-open :is(.chat-page-header, .project-panel-bar),
-html[data-telegram-fullscreen] body.keyboard-open .chat-find {
+body.keyboard-open .chat-find {
     z-index: calc(var(--z-page-header) + 1);
+}
+body.keyboard-open .chat-find {
+    max-height: max(calc(2 * var(--radius-sheet) + var(--space-1)),
+        calc(var(--vvh) - var(--chat-header-bar, 56px) - var(--chat-composer-height, 92px) - 2 * var(--space-1)));
 }
 /* A short room's composer keeps --space-1 between its rows (a folded row takes it along) and inside the field (one
    line there: its corner stays a capsule's, the sheet radius clamped to half its height). */
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-input-wrap {
     --composer-wrap-gap: var(--space-2);
     gap: var(--composer-wrap-gap);
+    min-height: 0;
 }
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-text-row {
     padding-block: var(--space-2);
@@ -9490,6 +9510,93 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-text-row {
     padding-block: var(--space-1);
+}
+/* A room short only for a staged reply and staged files (composer_fold.js syncShortRoom) keeps its feed's 60px: its
+   short-room composer stops that far under the bar, so what floats above the composer stays in the clear. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room="staged"] :is(#chat-input-area, .chat-input-area) {
+    max-height: calc(var(--vvh) - var(--chat-top-reserve, 56px) - 60px);
+}
+/* While typing the staged files give way before those 60px of feed: their strip (112px at rest) keeps to what the room
+   leaves after the bar, the unfolded composer and the 60px (the 164px shortRoom counts) and its own gap, never less
+   than one row of files (a finger's 44px target in its capsule), and scrolls the rest. */
+body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-attachment-preview.visible {
+    max-height: clamp(60px, calc(var(--vvh) - var(--chat-top-reserve, 56px) - 164px - var(--composer-wrap-gap)), 112px);
+}
+/* A short room's staged files lie in one row that scrolls sideways, each file whole with its ×; the strip's edge fades
+   where more files wait, as a sideways strip's does, with no scrollbar of its own. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview.visible {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+}
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview::-webkit-scrollbar { display: none; }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .attach-badge { flex: none; }
+/* There (short by height, or for them) a staged reply and staged files have no room to lie whole together above the
+   field's line: they scroll together in the composer, whose line ("+", the words, Send, and ☰ beside them) stays
+   anchored at its foot on the field's own material, so the row of files and the reply each come whole into the sight
+   above it. The scroll starts at its foot, the reply in sight and the files' edge above it (column-reverse, the same
+   order on screen and to the keyboard). The composer's area becomes the frame of ☰ and of what floats above the
+   composer (↓, Back to reading, a dictation's offer), which the scroll then neither clips nor carries; the scroll keeps
+   the field's focus ring inside its clip, its foot concentric with the field's corner. The wrap holds the one :has()
+   (DEVELOPMENT "Design System"): its rows ask their siblings, and ☰ reads the place the wrap sets. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])) {
+    position: static;
+    flex-direction: column-reverse;
+    overflow: hidden auto;
+    overscroll-behavior-y: contain;
+    scrollbar-width: none;
+    padding: 0 var(--space-1) var(--space-1);
+    margin: 0 calc(-1 * var(--space-1)) calc(-1 * var(--space-1));
+    border-radius: 0 0 calc(var(--radius-sheet) + var(--space-1)) calc(var(--radius-sheet) + var(--space-1));
+    /* ☰ at the scroll's foot beside "+": the typing air and the line's padding below it, plus the fold's move down,
+       which the fold's own translate takes back; and what floats above the composer measured from the area: its air
+       above the wrap, its gutters beside it. */
+    --staged-frame-block: var(--composer-air);
+    --staged-frame-inline: var(--room-gutter, var(--space-4));
+    --staged-menu-position: absolute;
+    --staged-menu-start: calc(var(--room-gutter, var(--space-4)) + 6px);
+    --staged-menu-bottom: calc(var(--composer-typing-pad) + var(--space-1) + var(--fold-menu-dy, 0px));
+}
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"]))::-webkit-scrollbar { display: none; }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible:has(~ .chat-field > .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 3; }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field:has(> .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 0; }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field > .chat-quote--composer:not([data-motion="shut"]) ~ .chat-text-row {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    border-radius: 0 0 var(--radius-sheet) var(--radius-sheet);
+    background: var(--surface-float);
+    -webkit-backdrop-filter: var(--glass);
+    backdrop-filter: var(--glass);
+}
+/* The folded ☰ stays where the fold puts it, on the line beside "+", unless the wrap above places it. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap[data-folded] .chat-toolbar-row > .composer-menu {
+    position: var(--staged-menu-position, relative);
+    inset-inline-start: var(--staged-menu-start, auto);
+    bottom: var(--staged-menu-bottom, auto);
+}
+/* A short room's capsule row frames nothing, in either layout (the stack's row never does): ↓ stands against the wrap,
+   or against the area where the wrap scrolls a staged reply and files, as the rules below place it. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-toolbar-row {
+    position: static;
+}
+/* Where that place lies in the bar's band (composer_fold.js data-floats-in-bar: the band between the bar and the composer
+   cannot hold ↓), nothing that floats above the composer is shown, ↓, Back to reading or a dictation's offer: a press
+   there would meet the bar's controls. They come back with the band, or once the keyboard goes down. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room][data-floats-in-bar] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
+    visibility: hidden;
+}
+/* ↓, Back to reading and a dictation's offer keep their place against the composer's top whichever box frames them, the
+   wrap or the area (above): their own rules' offsets, the area's air and gutters taken off. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
+    bottom: calc(100% + var(--space-2) - var(--staged-frame-block, 0px));
+}
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .chat-scroll-bottom-btn { inset-inline-end: calc(var(--space-2) + var(--staged-frame-inline, 0px)); }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .rw-back { inset-inline-start: var(--staged-frame-inline, 0px); }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .voice-offer {
+    inset-inline-end: var(--staged-frame-inline, 0px);
+    width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 420px);
 }
 
 /* ===========================================================================
@@ -9529,31 +9636,18 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     display: none;
 }
 
-/* Find a project (owner 4.11, A1 refined; projects_nav.js): one floating capsule a Project row high (32 on the desk,
-   44 on touch) in the header pills' material, --chip-float standing on --elev-rest. It is built as the composer's
-   field is (DESIGN "The composer field"): the capsule is the object, the words' row has no surface, and focus is a
-   ring drawn as shadows, so no border adds to its height. The magnifier leads at the house glyph size, the words
-   follow it, and × (while there is a query) closes the field before +. --space-1 after the header row, --space-2 before the first row: the step the pins keep before the rest. */
+/* Find a project (owner 4.11, A1 refined; projects_nav.js): the one search capsule (ui.css .ui-search) a Project row
+   high (32 on the desk, 44 on touch, 28 in a short window). Its words' row is its own: the magnifier on the Project
+   names' line, the words, and × (while there is a query) closing the field flush at its end, before +; × wears its own
+   ring, so the capsule's comes from its words' focus ([data-focused]). --space-1 after the header row, --space-2 before
+   the first row: the step the pins keep before the rest. */
 .nav-projects-find {
-    display: flex;
-    align-items: center;
+    --search-h: var(--nav-item-h);
     flex: 0 0 auto;
     width: 100%;
-    min-height: var(--nav-item-h);
+    gap: 0;
     margin: var(--space-1) 0 var(--space-2);
-    border-radius: var(--pill-radius);
-    background: var(--chip-float);
-    box-shadow: var(--elev-rest);
-    outline: 1px solid transparent;
-    outline-offset: -1px;
-    transition: var(--motion-tone);
-}
-.nav-projects-find[hidden] { display: none; }
-.nav-projects-find, .nav-projects-find > .nav-find-glyph { cursor: text; }  /* the whole capsule is the field */
-.nav-projects-find[data-focused] {
-    outline-width: 2px;
-    outline-offset: -2px;
-    box-shadow: inset 0 0 0 1px var(--focus-accent-border), 0 0 0 3px var(--focus-accent-ring), var(--elev-rest);
+    padding-inline: 0;
 }
 
 .nav-find-glyph {
@@ -9562,29 +9656,13 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     align-items: center;
     justify-content: center;
     height: 18px;
-    margin-left: calc(var(--space-3) + 1px);  /* the Project names' line: a row's 1px border, then --space-3 */
-    color: var(--text-secondary);
+    margin-inline-start: calc(var(--space-3) + 1px);  /* the Project names' line: a row's 1px border, then --space-3 */
     pointer-events: none;
 }
 .nav-find-glyph > svg { width: 18px; height: 18px; }
-
-.nav-projects-find > .nav-find-input {
-    flex: 1 1 auto;
-    align-self: stretch;
-    min-width: 0;
-    padding: 0 var(--space-1) 0 var(--space-3);
-    border: 0;
-    border-radius: var(--pill-radius);
-    background: transparent;
-    box-shadow: none;
-}
-.nav-projects-find > .nav-find-input:focus { box-shadow: none; }
-.nav-find-input::-webkit-search-cancel-button,
-.nav-find-input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
-/* A finger's field keeps the composer's 16px, the size a phone does not zoom into on focus. */
-@media (pointer: coarse) {
-    .nav-projects-find > .nav-find-input { font-size: var(--type-section); }
-}
+.nav-projects-find > .nav-find-input { padding-inline: var(--space-3) var(--space-1); }
+/* × closes the find at its end; the engine's own clear would stand beside it as a second one. */
+.nav-find-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; display: none; }
 
 .nav-projects-find > .nav-find-clear { flex: 0 0 auto; border-radius: var(--pill-radius); }
 .nav-projects-find > .nav-find-clear[hidden] { display: none; }
@@ -10386,13 +10464,12 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     }
 }
 /* A Project's status bar, while it holds the room's status (before room_work.js adopts it), already reserves the
-   floating bar; with a keyboard both are in flow. Empty, it takes no room, so `:empty` answers. Never a :has() on the
+   floating bar. Empty, it takes no room, so `:empty` answers. Never a :has() on the
    room: in WebKit, beside the rows' own :has() rules, it made each live card's log frame cost 3 times as much, and more
    with each room kept away (measured; tests/test_design_system_css_static.py guards it). */
 .project-panel .chat-panel-statusbar:not(:empty) ~ .chat-messages {
     --chat-feed-reserve: 8px;
 }
-html:not([data-telegram-fullscreen]) body.keyboard-open .project-panel .chat-panel-statusbar { padding-top: 8px; }
 
 /* The Project composer already includes its safe-area inset in the measured
    reserve; preserve the panel's own reserve on narrow screens as well. */
@@ -10590,36 +10667,6 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-title);
     font-weight: 600;
     color: var(--text-primary);
-}
-/* Harness identity is one shared mark + visible-label primitive. Geometry
-   stays in harness_presentation.js; CSS owns only layout, inherited ink and
-   long-label behavior. The mark never steals width from the readable name. */
-.harness-identity {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
-    min-width: 0;
-    max-width: 100%;
-    vertical-align: middle;
-}
-.harness-identity-mark {
-    inline-size: 1em;
-    block-size: 1em;
-    flex: 0 0 1em;
-    color: currentColor;
-    fill: currentColor;
-}
-.harness-identity-label {
-    min-width: 0;
-    overflow-wrap: anywhere;
-}
-.available-subagent-route-identity-wrap {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    color: var(--text-meta);
-    font-size: var(--type-meta);
-    line-height: var(--line-meta);
 }
 .agent-family-rows { display: flex; flex-direction: column; gap: 8px; }
 .harness-maintenance-row {
@@ -11348,7 +11395,7 @@ html[data-layout="stack"] .project-panel {
 .chat-file-more { color: var(--text-meta); }
 
 /* The file dialog and the document reader (below) are one modal surface; the
-   buttons of both are `.btn.btn-default`. */
+   commands of both are `.btn.btn-default`. */
 .chat-file-dialog,
 .document-reader {
     padding: 0;
@@ -11365,19 +11412,31 @@ html[data-layout="stack"] .project-panel {
 .chat-file-dialog::backdrop,
 .document-reader::backdrop { background: var(--scrim, rgba(0, 0, 0, 0.45)); }
 
-.chat-file-dialog-panel { padding: 18px; }
+/* The file's name and the way out share the head, as a dialog's do (ui.css .ui-modal-head), and its own actions follow;
+   the way out comes after them for the keys, as the reader's does, so the dialog opens on the file's first action. */
+.chat-file-dialog-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "title close" "actions actions";
+    align-items: center;
+    gap: var(--space-4) var(--space-2);
+    padding: 18px;
+}
 
 .chat-file-dialog-title {
-    margin-bottom: 16px;
+    grid-area: title;
     overflow-wrap: anywhere;
     font-weight: 600;
 }
 
 .chat-file-dialog-actions {
+    grid-area: actions;
     display: flex;
     justify-content: flex-end;
     gap: 8px;
 }
+
+.chat-file-dialog-close { grid-area: close; }
 
 /* The player's buttons are the shared small capsule (.btn.btn-default.btn-sm); its speed list is a field and keeps the
    field's hairline. */
@@ -11392,7 +11451,8 @@ html[data-layout="stack"] .project-panel {
 
 /* Delivered-document reader (document_reader.js, DESIGN "Document reading"):
    a modal reading surface over the conversation, a full sheet on a phone. Its
-   chrome is the file dialog's above; its buttons are `.btn.btn-default`. */
+   chrome is the file dialog's above; its commands are `.btn.btn-default`, its
+   way out and zoom marks round glyph capsules (`.btn-glyph`). */
 .chat-file-more.is-read {
     color: var(--accent-light);
     font-size: var(--type-meta);
@@ -11433,7 +11493,17 @@ html[data-layout="stack"] .project-panel {
    title bar band (launcher_window_chrome.py) leaves a press on them to selection. */
 .document-reader-identity { grid-area: identity; min-width: 0; cursor: text; }
 .document-reader-actions { grid-area: actions; }
-.document-reader-close { grid-area: close; }
+/* The way out stands on the line of the controls beside it: under a finger the view strip is the touch minimum tall
+   (ui.css .ui-segment-group), so where the actions keep their place beside it the round × takes that line's middle. */
+.document-reader-close {
+    grid-area: close;
+    margin-block-start: calc((var(--reader-line, var(--control-h)) - var(--control-h)) / 2);
+}
+@media (pointer: coarse) and (min-width: 621px) {
+    .document-reader-head.has-lead:has(.document-reader-views:not([hidden])) {
+        --reader-line: var(--touch-target-min);
+    }
+}
 
 .document-reader-title {
     margin: 0;
@@ -11489,22 +11559,15 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-meta);
 }
 
-/* Two groups, the view and the file's own actions (Copy, Open, Download); a row too short for both breaks between
-   them, never inside one while it fits. */
+/* Two groups, the view (the shared strip, ui.css .ui-segment-group) and the file's own actions (Copy, Open, Download);
+   a row too short for both breaks between them, never inside one while it fits. */
 .document-reader-actions,
-.document-reader-views,
 .document-reader-zoom,
 .document-reader-file {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
-}
-
-/* The chosen view: the primary ink on a faint crimson wash (no edge: the lock keeps every control's border clear). */
-.document-reader-views .btn[aria-pressed="true"] {
-    color: var(--text-primary);
-    background: var(--accent-12);
 }
 
 /* Opened by a pointer, the focused reading region shows its ring from the first
@@ -11629,16 +11692,24 @@ html[data-layout="stack"] .project-panel {
     inset: 0 0 auto;
     border-bottom: 0;
 }
-/* Its controls stand on the room's colour, which fades into the picture on the shared edge curve. */
+/* Its words and controls stand on the room's colour, whole under the head whatever its height (one row of controls or
+   three), and the colour fades into the picture below it over the one edge: the curve over its length beside a solid
+   part that overlaps it by a pixel, so no seam shows. */
 .document-reader.is-image-scene .document-reader-head::before {
     content: "";
     position: absolute;
-    inset: 0;
+    inset: 0 0 calc(-1 * var(--edge-length));
     z-index: -1;
     pointer-events: none;
     background: var(--bg-primary);
-    -webkit-mask-image: linear-gradient(var(--edge-curve));
-    mask-image: linear-gradient(var(--edge-curve));
+    -webkit-mask-image: linear-gradient(var(--edge-curve)), linear-gradient(#000, #000);
+    mask-image: linear-gradient(var(--edge-curve)), linear-gradient(#000, #000);
+    -webkit-mask-size: 100% var(--edge-length), 100% calc(100% - var(--edge-length) + 1px);
+    mask-size: 100% var(--edge-length), 100% calc(100% - var(--edge-length) + 1px);
+    -webkit-mask-position: bottom, top;
+    mask-position: bottom, top;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
 }
 
 .document-reader.is-image-scene .document-reader-body.is-image {
@@ -11673,10 +11744,6 @@ html[data-layout="stack"] .project-panel {
 }
 
 .document-reader-image-stage.is-image-panned .document-reader-image { cursor: grabbing; }
-
-.document-reader-zoom .btn {
-    min-width: var(--control-h);
-}
 
 /* [hidden] also removes the scene controls from the dialog focus cycle. */
 .document-reader.is-image-scene.is-scene-chrome-hidden .document-reader-head { display: none; }
@@ -12156,7 +12223,7 @@ html[data-layout="stack"] .project-panel {
     color: var(--text-primary);
     font-size: var(--type-body);
     font-weight: 600;
-    text-align: left;
+    text-align: start;
     cursor: pointer;
     transition: var(--motion-tone);
 }
@@ -12221,7 +12288,7 @@ html[data-layout="stack"] .project-panel {
    card's own fill on its top edge: drawn at settlement, it moves no line of the card or after it. */
 .chat-quiz-option-recommended,
 .chat-quiz-option-chosen-cue {
-    margin-left: var(--space-2, 8px);
+    margin-inline-start: var(--space-2, 8px);
     font-size: var(--type-meta);
     font-weight: 600;
 }
@@ -12431,9 +12498,10 @@ html[data-layout="stack"] .project-panel {
 }
 .secret-request-check { align-self: flex-start; }
 
-/* D12: always-visible compact copy icon in the bubble's bottom-right corner. The Reply control joins it in
-   one control row (docs/DESIGN.md "Replies"), and so do the registered message actions between them
-   (message_actions.js): the same 24px square, ink and rhythm, one --space-2 gap. */
+/* D12: always-visible compact copy icon in the bubble's bottom corner at the end of its lines (bottom right in a
+   left-to-right interface). The Reply control joins it in one control row (docs/DESIGN.md "Replies"), and so do the
+   registered message actions between them (message_actions.js): the same 24px square, ink and rhythm, one --space-2
+   gap. The row and the time's gutter beside it mirror with the writing direction. */
 .chat-message-action,
 .chat-message-copy,
 .chat-message-reply {
@@ -12454,10 +12522,10 @@ html[data-layout="stack"] .project-panel {
     transition: opacity 0.15s ease, background 0.15s ease;
 }
 /* On the time's line: the bubble's bottom inset is --space-3, the 24px controls stand --space-2 above its edge. */
-.chat-message-copy { position: absolute; right: var(--space-2); bottom: var(--space-2); }
+.chat-message-copy { position: absolute; inset-inline-end: var(--space-2); bottom: var(--space-2); }
 .chat-message-actions {
     position: absolute;
-    right: var(--space-2);
+    inset-inline-end: var(--space-2);
     bottom: var(--space-2);
     display: flex;
     align-items: center;
@@ -12496,9 +12564,9 @@ html[data-layout="stack"] .project-panel {
 /* Reserve a gutter so the timestamp never sits under the always-visible controls (Copy ends 32px from the
    bubble's edge, Reply and Copy 64px, each registered action one more square and gap; the bubble's own inset is
    --space-4, the gap to the time --space-2); the squares part by the row's own gap, wider under a finger. */
-.chat-bubble.has-copy .msg-time { margin-right: var(--space-5); }
+.chat-bubble.has-copy .msg-time { margin-inline-end: var(--space-5); }
 .chat-bubble.has-reply .msg-time {
-    margin-right: calc((var(--space-5) + var(--chat-message-actions-gap)) * (2 + var(--chat-message-extra-actions, 0))
+    margin-inline-end: calc((var(--space-5) + var(--chat-message-actions-gap)) * (2 + var(--chat-message-extra-actions, 0))
         - var(--chat-message-actions-gap));
 }
 
@@ -13015,7 +13083,7 @@ html[data-telegram-fullscreen][data-layout="stack"] .nav-drawer-backdrop[hidden]
 html[data-telegram-fullscreen][data-layout="stack"] .nav-drawer-backdrop { left: calc(var(--inset-left) + var(--drawer-w)); }
 /* No shadow falls into that inset: the docked panel's at its left edge (the open drawer's card shadow still applies). */
 html[data-telegram-fullscreen][data-layout="stack"] .project-panel,
-html[data-telegram-fullscreen] body.keyboard-open :is(#content, #page-chat.active) {
+html[data-telegram-fullscreen][data-layout="stack"] body.keyboard-open :is(#content, #page-chat.active) {
     left: var(--inset-left);
     right: var(--inset-right);
     width: auto;
@@ -13117,9 +13185,9 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
     top: 0;
     height: calc(var(--edge-chips-end) + var(--edge-reach) - var(--edge-shorten, 0px));
 }
-/* The bottom, the same edge mirrored inside the composer's area while it floats over the feed (in Telegram also while
-   typing; in flow it has no feed under it): from the capsule row's upper side down, wherever the row stands in the
-   area (chat.js measures it: a staged attachment or reply above it; until then the area's top air). */
+/* The bottom, the same edge mirrored inside the composer's area, which floats over the feed (while typing too): from
+   the capsule row's upper side down, wherever the row stands in the area (chat.js measures it: a staged attachment or
+   reply above it; until then the area's top air). */
 :is(#chat-input-area, .chat-input-area) {
     --edge-taper: var(--edge-length);
 }
@@ -13129,7 +13197,6 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
     bottom: 0;
     height: calc(100% - var(--edge-row-measured, var(--composer-air, 24px)) - var(--edge-shorten, 0px));
 }
-:where(html:not([data-telegram-fullscreen])) body.keyboard-open :is(#chat-input-area, .chat-input-area) > .room-edge { display: none; }
 /* A room bar's capsules are the composer chips' glass in the dark theme (the capsule's veil over a blur of what passes
    under it), on the desk as on a phone; light keeps white capsules at the top as at the bottom. Panic keeps its ink
    readable on the glass over the reddest card (about 5:1 measured): a lighter ink over the glass with a light veil
@@ -13190,15 +13257,6 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .
    Telegram's row. Keyed on the row itself, not on Back's flag, so nothing jumps while a layer closes. */
 html[data-telegram-fullscreen="active"][data-layout="stack"] .project-panel-close { display: none; }
 html[data-telegram-fullscreen="active"][data-layout="stack"] .nav-drawer-close { display: none; }
-/* While typing in Telegram the composer drops its reading air and the feed's end clears the measured composer. */
-html[data-telegram-fullscreen][data-layout="stack"] body.keyboard-open :is(#chat-input-area, .chat-input-area) {
-    --composer-air: var(--composer-typing-pad, var(--space-2));
-    padding-top: var(--composer-air);
-    padding-bottom: var(--composer-typing-pad, var(--space-2));
-}
-html[data-telegram-fullscreen][data-layout="stack"] body.keyboard-open :is(#chat-messages, .chat-messages)::after {
-    flex-basis: calc(var(--chat-composer-height, 92px) - var(--chat-feed-gap));
-}
 /* The work list and the consciousness sheet opened from its row hang under Telegram's row at the page's width, as the
    list hangs under the page's own bar on a phone (consciousness.css would end the sheet under Panic). */
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .rw-shade-anchor > .rw-surface {
@@ -13218,9 +13276,11 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .
    One action ends that row; rails and further actions keep their nodes below. Rooms keep their placement. */
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header {
     position: relative;
-    container: tgrow / inline-size;
     --telegram-header-start: 108px;
     --telegram-header-end: 100px;
+    /* The row's one action is as wide as its label, which a translation sets: host_telegram.js measures it as drawn
+       (--telegram-row-action, absent while the row holds none) and the name's track ends a gap before it. */
+    --telegram-title-end: calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2));
     --touch-target-min: 44px;
     --control-h-float: var(--touch-target-min);
     --telegram-row-top: calc(var(--inset-top) - var(--tg-content-safe-area-inset-top));
@@ -13251,21 +13311,15 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-
     clip-path: none;
     grid-area: auto;
 }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:is(:has(> .app-page-toolbar), [data-controls]) {
-    --telegram-title-end: calc(var(--telegram-header-end) + 96px);
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list) {
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) {
     position: absolute; top: var(--telegram-row-top); right: var(--telegram-header-end); grid-area: auto;
 }
-/* The row keeps the name at least 4rem beside that action: 156px before it (the host's 108px, ☰ and its gap), 196px
-   after (the host's 100px and the action's 96px), less the row's 24px of padding. Narrower, the action keeps its node
-   below with the others and the name takes the row up to the host's buttons, ellipsizing there. The action stays the
-   box its finger's reach is measured from (ui.css .ui-hit-area): unpositioned, that reach spread over the header and
-   took the presses of the tabs beside it. */
-@container tgrow (max-width: calc(328px + 4rem - 0.02px)) {
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list) { position: relative; inset: auto; }
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
-}
+/* Where the row cannot keep the name its least width beside the action as drawn, host_telegram.js says so
+   (data-telegram-row-full): the action keeps its node below with the others and the name takes the row up to the host's
+   buttons, ellipsizing there. The action stays the box its finger's reach is measured from (ui.css .ui-hit-area):
+   unpositioned, that reach spread over the header and took the presses of the tabs beside it. */
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) { position: relative; inset: auto; }
+html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
 /* Below the host's row a rail and the actions that left the row share lines in flow: an action that does not fit
    beside the tabs starts the next line, so no action, the last or another (Skills' Update), stands over a tab. */
 html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:has(> .app-page-toolbar):has(> .app-page-title-block .app-tab-strip) {
@@ -13278,9 +13332,6 @@ html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section
    it is the list alone: the page's name and controls are not shown over it (the row shows the place). */
 @container sectionplace (min-width: 40rem) {
     html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-title { display: none; }
-    /* Two panes hold the action in the row at any width, so their header is no size container: the lead over the
-       rail reads the place's box there (ui.css --section-rail-w), as the shell's columns do. */
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place > .app-page-header { container-type: normal; }
 }
 @container sectionplace (max-width: calc(40rem - 0.02px)) {
     html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-lead { display: none; }

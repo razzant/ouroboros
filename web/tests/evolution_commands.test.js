@@ -175,7 +175,9 @@ test('a Start the runtime has not applied yet says Starting… beside the Pause 
         assert.deepEqual([chip.textContent, pause.disabled], ['Running', false]);
         // Consciousness is one quiet pointer: a due wake is neutral, and a press opens its tab (U071).
         const mind = env.doc.getElementById('evo-consciousness');
-        assert.deepEqual([mind.textContent, mind.getAttribute('data-tone')], ['Consciousness: due ›', 'neutral']);
+        assert.deepEqual([mind.textContent, mind.getAttribute('data-tone')], ['Consciousness: due', 'neutral']);
+        // Its door's sign is drawn after its words: the chevron, for the Consciousness page beside it in Dashboard.
+        assert.deepEqual([mind.children.length, mind.children[0]?.className, mind.children[0]?.getAttribute('data-out')], [1, 'ui-door-sign', null]);
         mind.click();
         assert.deepEqual(opened, ['consciousness']);
     } finally {
@@ -223,7 +225,7 @@ test('Start waits for a current state: off while loading or after a failed read,
         assert.deepEqual([start().textContent, pause().hidden, pause().disabled], ['New objective…', false, false]);
         // Consciousness is one pointer to its tab; its allowance is that tab's fact, never repeated here (U071).
         assert.equal(env.doc.getElementById('evo-consciousness-allowance'), null);
-        assert.equal(env.doc.getElementById('evo-consciousness').textContent, 'Consciousness: sleeping ›');
+        assert.equal(env.doc.getElementById('evo-consciousness').textContent, 'Consciousness: sleeping');
         assert.equal(freshness().hidden, true);
 
         mode = 'fail';

@@ -299,7 +299,7 @@ HTTP_SHAPES: dict[str, Shape] = {
                                            note="read-only; writes nothing; 409 reset_interrupted: finish Reset in Settings"),
     "POST /api/onboarding/subagents/preview": Shape(
         "200:OnboardingSubagentsPreviewResponse 400,409,503:SettingsWriteRefusal", "OnboardingCompleteRequest",
-        note="read-only actor draft for the same payload completion would save"),
+        note="read-only draft with selected proposals applied; for matching completion send a nonblank Main, all shown models and the roster"),
     "POST /api/onboarding/model-catalog": Shape(
         "200:ModelCatalogResponse 400,409:SettingsWriteRefusal", "OnboardingCompleteRequest", query="provider_id",
         note="read-only; the model catalog of the access an unsaved setup draft names (its access fields alone)"),
@@ -527,7 +527,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:ProjectFolderResponse 400,404,409,500:ErrorResponse", "ProjectFolderRequest",
         note="409 reason_code stale, changed or not_offered: read the folder again; 400 invalid_folder"),
     "GET /api/fs/dirs": Shape("200:FsDirsResponse 400,403,404,500:ErrorResponse", query="path"),
-    "GET /api/files/list": Shape(f"200:FileBrowserListResponse {_FILE_ERRORS}", query="path"),
+    "GET /api/files/list": Shape(f"200:FileBrowserListResponse {_FILE_ERRORS}", query="path filter"),
     "GET /api/files/read": Shape(f"200:FileBrowserReadResponse {_FILE_ERRORS}", query="path"),
     "GET /api/files/content": Shape(f"200:file {_FILE_ERRORS}", query="path"),
     "GET /api/files/download": Shape(f"200,206:file {_FILE_ERRORS} 503:ErrorResponse", query="path upload",

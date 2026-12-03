@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from skills.unix_computer_use.remote import command_chord_argv
 from tests._unix_computer_use import CHORD_POSTED, DOWN, SAFARI, inputs, load_plugin, mac, receipt
 from tests._unix_computer_use import key as keys_op
 from tests.group_run import run_in_group
@@ -77,7 +78,7 @@ def test_the_paste_chord_is_command_and_the_key_that_gives_v_under_command(tmp_p
     module, api, state = mac(tmp_path, monkeypatch)
     out = receipt(api.tools["key"](keys="cmd+v"))
     assert out["ok"] is True and out["method"] == "command_chord" and state["clipboard"] is None, out
-    assert inputs(state) == [] and state["chords"] == [[*module.PASTE_CHORD_ARGV, "v"]]
+    assert inputs(state) == [] and state["chords"] == [module.command_chord_argv("v")]
     assert not any(argv[0] == "pbcopy" for argv in state["calls"])
 
 
@@ -158,11 +159,34 @@ def command_line(char: str, key: int, layout: dict, held: str = "Command") -> st
     return f"Command chord: {held} + key code {key} ({char} under {held} in {layout['id']})"
 
 
+def test_named_command_symbol_prefers_an_ordinary_key_in_the_command_planes(tmp_path, monkeypatch):
+    _, api, state = mac(tmp_path, monkeypatch)
+    out = receipt(api.tools["key"](keys="cmd+* cmd++ cmd+/"))
+    assert out["ok"] is True and out["steps"] == 3 and state["clipboard"] is None
+    assert state["resolved"] == [{"op": "resolve", "chars": [], "command_chars": ["*", "+", "/"]}]
+    assert inputs(state) == [] and [argv[-1] for argv in state["chords"]] == ["*", "+", "/"]
+    layout = {"id": "test layout", "planes": {
+        1: {24: "=", 28: "8", 67: "*", 69: "+", 75: "/"},
+        2: {24: "+", 28: "*"},
+        3: {14: "+", 24: "}", 28: "8", 44: "/", 67: "*", 69: "+", 75: "/"},
+    }}
+    star, plus, slash = chord_runs(*({"layout": layout, "argv": argv[4:]} for argv in state["chords"]))
+    for run, code in ((star, 28), (plus, 14), (slash, 44)):
+        assert run["error"] is None and run["posted"] == chord(code, shift=True), run
+        assert run["held"] == [] and run["leaked"] == []
+    # A named symbol can still use the keypad when the layout offers no ordinary match.
+    fallback, = chord_runs({"layout": {"id": "keypad only", "planes": {1: {67: "*"}}},
+                            "argv": state["chords"][0][4:]})
+    assert fallback["error"] is None and fallback["posted"] == chord(67), fallback
+
+
 def test_a_command_chord_posts_the_key_that_gives_its_character_under_command():
     """The character arrives as the program's argument: Command and the key whose Command plane gives it, with exactly
     the Command flag, under a layout whose typing plane has no such character (the Cyrillic g) and under ABC."""
     cases = ((RUSSIAN_KEYS, "g", 5), (RUSSIAN_KEYS, ",", 43), (ABC_KEYS, "g", 5), (DVORAK_QWERTY_CMD, "v", 9))
-    for (layout, char, key), run in zip(cases, chord_runs(*({"layout": layout, "argv": [char]} for layout, char, _k in cases))):
+    for (layout, char, key), run in zip(cases, chord_runs(*(
+        {"layout": layout, "argv": command_chord_argv(char)[4:]} for layout, char, _k in cases
+    ))):
         assert run["error"] is None and run["log"] == [command_line(char, key, layout)], run
         assert run["posted"] == chord(key) and run["held"] == [] and run["leaked"] == [], run
         assert run["translated"] == [[code, 0, 1, 198, 1, 4] for code in range(key + 1)], "the Command plane only"
@@ -175,12 +199,14 @@ def test_a_command_chord_posts_the_key_that_gives_its_character_under_command():
     # The whole chord with Shift is made before anything is posted, never resent.
     shifted = ((ABC_KEYS, "?", 44), (ABC_KEYS, "}", 30), (RUSSIAN_KEYS, "?", 44), (RUSSIAN_KEYS, "}", 30),
                (DVORAK_KEYS, "?", 33), (DVORAK_KEYS, "}", 24), (QWERTY_CMD_KEYS, "?", 44), (QWERTY_CMD_KEYS, "}", 30))
-    for (layout, char, key), run in zip(shifted, chord_runs(*({"layout": layout, "argv": [char]} for layout, char, _k in shifted))):
+    for (layout, char, key), run in zip(shifted, chord_runs(*(
+        {"layout": layout, "argv": command_chord_argv(char)[4:]} for layout, char, _k in shifted
+    ))):
         assert run["error"] is None and run["log"] == [command_line(char, key, layout, "Command+Shift")], run
         assert run["posted"] == chord(key, shift=True) and run["held"] == [] and run["leaked"] == [], run
         assert [state for _code, _action, state, *_rest in run["translated"]] == [1] * 128 + shift_pass(layout, key), run
     # A failure once Shift is down still lets the key (if down), Shift and Command up, each once.
-    failed, = chord_runs({"layout": ABC_KEYS, "argv": ["?"], "fail": "post:2", "landed": True})
+    failed, = chord_runs({"layout": ABC_KEYS, "argv": command_chord_argv("?")[4:], "fail": "post:2", "landed": True})
     assert failed["error"] == "injected post failure" and failed["posted"] == chord(44, shift=True) and failed["held"] == []
 
 
@@ -189,8 +215,10 @@ def test_a_refused_command_chord_posts_nothing_and_a_malformed_argument_reaches_
     Latin, and the typing plane is never tried), and no right to post, refuse in the receipt's words with nothing posted.
     An argument that is not one printable character ends the program before any binding: osascript exits 1."""
     shifted, denied, *malformed = chord_runs(
-        {"layout": RUSSIAN_KEYS, "argv": ["п"]}, {"layout": RUSSIAN_KEYS, "argv": ["g"], "post": False},
-        *({"layout": ABC_KEYS, "argv": argv} for argv in (["gg"], ["g", "h"], [" "], ["\u0000"], [""])))
+        {"layout": RUSSIAN_KEYS, "argv": command_chord_argv("п")[4:]},
+        {"layout": RUSSIAN_KEYS, "argv": command_chord_argv("g")[4:], "post": False},
+        *({"layout": ABC_KEYS, "argv": command_chord_argv(char)[4:]} for char in ("gg", " ", "\u0000", "")),
+        {"layout": ABC_KEYS, "argv": ["g", "h"]})
     assert shifted["log"] == ["Unable to get key code for п (no key of com.apple.keylayout.RussianWin gives п under Command "
                               "or Command+Shift); the Command chord was not sent"], shifted
     assert [state for _code, _action, state, *_rest in shifted["translated"]] == [1] * 128 + shift_pass(RUSSIAN_KEYS, 127)
@@ -206,7 +234,7 @@ def test_only_command_and_one_character_takes_the_chord_and_every_other_combo_th
     module, api, state = mac(tmp_path, monkeypatch)
     out = receipt(api.tools["key"](keys="cmd+G"))  # a letter's case under a modifier is not a Shift
     assert out["ok"] is True and out["method"] == "command_chord" and out["keys"] == "cmd+G", out
-    assert state["chords"] == [[*module.PASTE_CHORD_ARGV, "g"]] and inputs(state) == [] and state["clipboard"] is None
+    assert state["chords"] == [module.command_chord_argv("g")] and inputs(state) == [] and state["clipboard"] is None
     assert out["delivered_to"]["app"] == "Safari" and out["observed_effect"] is True
     state["chords"].clear()
     receipt(api.tools["key"](keys="cmd+shift+g cmd+alt+g ctrl+g cmd+return cmd+tab g"))
@@ -294,15 +322,16 @@ def test_an_ssh_shortcut_hands_its_character_to_the_same_program_as_a_separate_w
                         env={"PATH": f"{bin_dir}:/usr/bin:/bin", "OUT": str(out_dir)})
         return done.returncode, done.stdout, done.stderr
     module, api, calls = ssh(tmp_path, monkeypatch, shell)
-    chars = ["g", "'", '"', "$", "`", "\\", ";", "ё"]
+    chars = ["g", "'", '"', "$", "`", "\\", ";", "ё", "*", "+"]
     out = receipt(api.tools["key"](keys=" ".join(f"cmd+{c}" for c in chars)))
     assert out["ok"] is True and out["steps"] == len(chars), out
     source = CHORD.read_text(encoding="utf-8")
     recorded = [[a.decode() for a in (out_dir / str(n)).read_bytes().split(b"\0")[:-1]] for n in range(len(list(out_dir.iterdir())))]
     lookups = [argv for argv in recorded if '"op":"resolve"' in argv[-1]]  # the sequence's characters, looked up first
     assert len(lookups) == 1 and json.loads(lookups[0][-1])["ops"][0]["command_chars"] == chars, lookups
+    keypad = module.command_chord_argv("g")[-2]
     for argv, char in zip([argv for argv in recorded if argv not in lookups], chars):
-        assert argv == ["-l", "JavaScript", "-e", source, char], (char, argv[-1:])
+        assert argv == ["-l", "JavaScript", "-e", source, keypad, char], (char, argv[-1:])
     assert all('"ops":' not in argv[-1] or '"op":"resolve"' in argv[-1] for argv in calls), "no step went through the input program"
 
 

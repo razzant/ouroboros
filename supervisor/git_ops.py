@@ -21,6 +21,7 @@ from ouroboros import config as _config
 from ouroboros.git_observation import host_git_env
 from ouroboros.git_selection import selected_git
 from ouroboros.utils import utc_now_iso  # noqa: F401
+from supervisor import git_ops_updates as _update_checkout
 
 log = logging.getLogger(__name__)
 
@@ -137,10 +138,6 @@ def _git_dir() -> pathlib.Path:
     return current_repo_dir() / ".git"
 
 
-def _managed_repo_meta_path() -> pathlib.Path:
-    return _git_dir() / MANAGED_REPO_META_NAME
-
-
 def _bootstrap_pin_marker_path() -> pathlib.Path:
     return _git_dir() / BOOTSTRAP_PIN_MARKER_NAME
 
@@ -150,27 +147,11 @@ def _update_intent_marker_path() -> pathlib.Path:
 
 
 def _read_managed_repo_meta() -> Dict[str, Any]:
-    path = _managed_repo_meta_path()
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    return raw if isinstance(raw, dict) else {}
+    return _update_checkout.managed_checkout_record(current_repo_dir())
 
 
 def managed_branch_defaults(repo_dir: Optional[pathlib.Path] = None) -> Tuple[str, str]:
-    repo = repo_dir or current_repo_dir()
-    meta_path = repo / ".git" / MANAGED_REPO_META_NAME
-    if not meta_path.is_file():
-        return BRANCH_DEV, BRANCH_STABLE
-    try:
-        raw = json.loads(meta_path.read_text(encoding="utf-8"))
-    except Exception:
-        return BRANCH_DEV, BRANCH_STABLE
-    if not isinstance(raw, dict):
-        return BRANCH_DEV, BRANCH_STABLE
+    raw = _update_checkout.managed_checkout_record(repo_dir or current_repo_dir())
     branch_dev = str(raw.get("managed_local_branch") or BRANCH_DEV).strip() or BRANCH_DEV
     branch_stable = str(raw.get("managed_local_stable_branch") or BRANCH_STABLE).strip() or BRANCH_STABLE
     return branch_dev, branch_stable
@@ -194,7 +175,7 @@ def launcher_managed_repo_matches(
         str(os.environ.get("OUROBOROS_MANAGED_BY_LAUNCHER", "") or "").strip() == "1"
         if managed_by_launcher is None else bool(managed_by_launcher)
     )
-    if not marked:
+    if not marked or _update_checkout.colab_checkout_kind(repo) == "foreign":
         return False
     target = (
         str(os.environ.get("OUROBOROS_MANAGED_REPO_DIR", "") or "").strip()
@@ -226,11 +207,16 @@ def _is_launcher_managed_repo() -> bool:
     return launcher_managed_repo_matches()
 
 
+def _recovery_point_checkout() -> bool:
+    colab = _update_checkout.colab_checkout_kind(current_repo_dir())
+    return colab in _update_checkout.COLAB_BOOT_KINDS if colab else _is_launcher_managed_repo()
+
+
 def _restart_keeps_checkout(deployment_managed: bool) -> Dict[str, Any]:
     """How a Restart stays on what is on disk; ``{}`` when ``checkout_and_reset`` owns it.
 
-    The boot predicate decides: a checkout it does not call launcher-managed keeps its branch, HEAD and files
-    unless Update armed an intent (gated as ``checkout_and_reset`` gates it, so a stray marker moves nothing).
+    A source-mode Colab Restart never replays an armed Replace: Apply and boot recovery own that intent.
+    Other checkouts keep their existing launcher and armed-intent behavior.
     """
     disabled = "with managed checkout disabled"
     live = {"current_branch": None, "current_sha": None}  # a managed past's stamp must not outrank the live read
@@ -240,12 +226,17 @@ def _restart_keeps_checkout(deployment_managed: bool) -> Dict[str, Any]:
     if str(os.environ.get("OUROBOROS_DISABLE_MANAGED_UPDATES", "") or "").strip() == "1":
         return {"event": "managed_checkout_disabled", "where": disabled, "receipt": {}, "facts": live,
                 "ok": "OK: managed checkout disabled — staying on the current checkout"}
-    if _is_launcher_managed_repo():
-        return {}
-    intent = _read_update_intent()
-    if intent and _read_managed_repo_meta() and str(intent.get("branch") or BRANCH_DEV) == BRANCH_DEV:
-        return {}
+    colab = _update_checkout.colab_checkout_kind(current_repo_dir())
+    if not colab:
+        if _is_launcher_managed_repo():
+            return {}
+        intent = _read_update_intent() if _read_managed_repo_meta() else {}
+        if intent and str(intent.get("branch") or BRANCH_DEV) == BRANCH_DEV:
+            return {}
     head = git_capture(["git", "rev-parse", "HEAD"])[1].strip()
+    if colab and colab != "foreign":
+        return {"event": "colab_checkout_kept", "where": "on this Colab checkout", "receipt": {"head": head},
+                "facts": live, "ok": f"OK: Colab checkout kept at {head[:12] or 'unknown HEAD'}"}
     return {"event": "unmanaged_checkout_kept", "where": "on this unmanaged checkout", "receipt": {"head": head},
             "facts": live, "ok": f"OK: unmanaged checkout kept at {head[:12] or 'unknown HEAD'}"}
 
@@ -315,7 +306,7 @@ def _clear_bootstrap_pin_marker() -> None:
 
 def _read_update_intent() -> Dict[str, Any]:
     path = _update_intent_marker_path()
-    if not path.is_file():
+    if not path.is_file() or _update_checkout.colab_checkout_kind(current_repo_dir()) == "foreign":
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -329,11 +320,14 @@ def _write_update_intent(payload: Dict[str, Any]) -> None:
     # prepared managed update (reader fails closed on parse errors).
     from ouroboros.utils import atomic_write_json
 
-    path = _update_intent_marker_path()
-    atomic_write_json(path, payload, trailing_newline=True)
+    if _update_checkout.colab_checkout_kind(current_repo_dir()) == "foreign":
+        raise RuntimeError(_update_checkout.FOREIGN_COLAB_CHECKOUT)
+    atomic_write_json(_update_intent_marker_path(), payload, trailing_newline=True)
 
 
 def _clear_update_intent() -> bool:
+    if _update_checkout.colab_checkout_kind(current_repo_dir()) == "foreign":
+        return False
     try:
         _update_intent_marker_path().unlink()
     except FileNotFoundError:
@@ -666,6 +660,8 @@ def _detached_repair_blocked() -> bool:
 
     if _is_launcher_managed_repo() or holds_checkout(DRIVE_ROOT, current_repo_dir()):
         return True
+    if _update_checkout.colab_checkout_kind(current_repo_dir()) == "foreign":
+        return True  # another folder's Colab record; its own update markers are checked below
     if (helper_dir(DRIVE_ROOT) / HANDOFF_NAME).exists() and not read(DRIVE_ROOT):
         raise RuntimeError("adoption handoff exists but could not be read")
     rc, path, error = rescue_git_capture(["git", "rev-parse", "--absolute-git-dir"])
@@ -683,25 +679,25 @@ def _detached_repair_blocked() -> bool:
 
 
 def _attach_detached_head(branch: str, head: str) -> Tuple[bool, str]:
+    from supervisor import state
+    drive = current_drive_root()
+    lock_path = state._state_paths(drive)[3]
     state_fd = None
     try:
         # Evolution campaign writes take state.lock before the bootstrap lock;
         # take the same short admission lock here so the campaign cannot appear
         # between the guard and Git's prepared ref commit.
-        from supervisor import state
-
-        state_fd = state.acquire_file_lock(state.STATE_LOCK_PATH, timeout_sec=0.0)
+        state_fd = state.acquire_file_lock(lock_path, timeout_sec=0.0)
         if state_fd is None:
             return False, "state transition lock unavailable"
-        with bootstrap_transition_lock():
+        with bootstrap_transition_lock(data_dir=drive):
             return _attach_detached_head_locked(branch, head)
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
     finally:
         if state_fd is not None:
             try:
-                from supervisor import state
-                state.release_file_lock(state.STATE_LOCK_PATH, state_fd)
+                state.release_file_lock(lock_path, state_fd)
             except Exception:
                 log.warning("Detached-HEAD state-lock cleanup is unconfirmed", exc_info=True)
 
@@ -926,9 +922,12 @@ def ensure_repo_present() -> None:
 
     if not _is_launcher_managed_repo():
         try:
-            _repair_detached_head_branch()
+            _repair_detached_head_branch()  # its guard refuses a foreign or in-flight Colab checkout
         except Exception:
             log.warning("Detached-HEAD branch repair failed; boot continues without it.", exc_info=True)
+    colab = _update_checkout.colab_checkout_kind(repo)
+    if not (_is_launcher_managed_repo() or colab in _update_checkout.COLAB_BOOT_KINDS or colab == "foreign"
+            or (colab and _update_checkout.colab_update_pending(repo))):
         _ensure_local_version_tag()
 
 

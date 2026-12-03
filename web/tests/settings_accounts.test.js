@@ -666,6 +666,13 @@ test('the list draws a head per key that exists and a row per provider that has 
     assert.equal(world.find('[data-more-rows]').children.length, 8, 'the providers that have no key yet wait under More providers');
     assert.equal(world.find('[data-settings-fold]').hidden, false);
     assert.doesNotMatch(world.container.textContent, /sk-or-real|sk-or-second|ghp_real/, 'no key is ever drawn');
+    // A head with a switch says where its press leads right after its name, before its chip, and its switch alone ends
+    // the row; a head without one (a program's) keeps that sign at its end (#4373 item 10).
+    const signs = (head) => ['.ui-row-title', '.ui-row-actions'].map((part) => Boolean(head.querySelector(part)?.querySelector('.ui-door-sign')));
+    assert.deepEqual(heads().map(signs), [[true, false], [true, false]]);
+    assert.deepEqual(heads().map((head) => head.querySelector('.ui-row-actions').children.map((node) => node.className)), [['ui-switch'], ['ui-switch']]);
+    const programs = world.find('[data-provider-rows]').children;
+    assert.ok(programs.length && programs.every((head) => signs(head).join() === 'false,true'), 'a head without a switch keeps its sign at the end');
 
     // Off for an added key: its one entry changes, with the token of the fresh read.
     const second = heads()[1].querySelector('[data-entry-switch]');
@@ -701,6 +708,24 @@ test('the list draws a head per key that exists and a row per provider that has 
     // A key that is gone is no entry to switch: nothing is sent.
     assert.equal((await setKeyEnabled({ kind: 'openrouter', name: 'nobody' }, false)).state, 'changed_elsewhere');
     assert.equal(world.posts().length, before + 1);
+    list.unmount();
+});
+
+// A key the organization's Safety Supervisor sends through is fixed (settings_connections.js keyHeads): it has no
+// switch, so its head keeps the sign at its end, none after its name, beside a switched key (#4373 item 10).
+test("a key the organization's checker sends through has no switch and keeps its sign at the row's end", async (t) => {
+    const world = server(t);
+    const plain = world.state.document;
+    world.state.document = () => ({ ...plain(), _meta: { ...plain()._meta, policy_state: { deployment: { checker: { connections: ['openrouter'], fields: [] } } } } });
+    const list = await world.mount('accounts');
+    const heads = world.find('[data-key-rows]').children;
+    const read = (head) => ({ id: head.dataset.entryId, title: Boolean(head.querySelector('.ui-row-title').querySelector('.ui-door-sign')),
+        end: head.querySelector('.ui-row-actions').children.map((node) => node.className) });
+    assert.deepEqual(heads.map(read), [
+        { id: 'openrouter', title: false, end: ['ui-door-sign'] },
+        { id: 'openrouter@research-credits', title: true, end: ['ui-switch'] },
+    ]);
+    assert.match(heads[0].textContent, /Set by your organization/, 'the fixed key says why it has no switch');
     list.unmount();
 });
 

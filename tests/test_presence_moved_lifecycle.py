@@ -667,6 +667,7 @@ def test_a_readmitted_saved_turn_reports_its_own_start_phases_to_its_row_and_wor
     from supervisor import conversation_lane, workers
     from tests.test_presence_project_activity import _row, _state, _work
 
+    monkeypatch.setattr(conversation_lane, "IS_MACOS", False)  # its exact frames: no macOS size measured on any host
     _seed, built = _seed_and_built(root)
     tid = built["id"]
     write_task_result(root, tid, "running", metadata=built["metadata"], chat_id=built["chat_id"], _is_direct_chat=True,

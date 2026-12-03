@@ -23,6 +23,7 @@ import pytest
 from ouroboros import update_letter as ul
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests.test_update_letter import _capture_for, _git, history_repo  # noqa: F401
 
 BASE, TARGET, NEWER = "a" * 40, "b" * 40, "c" * 40
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -374,6 +375,79 @@ def _finish(root, task_id, status):
     write_task_result(root, task_id, status, result="the task's own end")
 
 
+@pytest.mark.parametrize("includes_earlier", [False, True], ids=["rewritten", "grown"])
+def test_latest_admission_binds_only_the_partial_letter_in_its_own_offer(
+        door, monkeypatch, history_repo, includes_earlier):  # noqa: F811
+    repo, base = history_repo["repo"], history_repo["c4"]
+    git = _capture_for(repo)
+    monkeypatch.setattr(ul, "_default_git", lambda: git)
+    feed = {"channel": "development", "ref": "managed/ouroboros"}
+
+    def commit(name):
+        (repo / f"{name}.txt").write_text(f"{name}\n", encoding="utf-8")
+        _git(repo, "add", f"{name}.txt")
+        _git(repo, "commit", "-qm", name)
+        return _git(repo, "rev-parse", "HEAD")
+
+    def checked(target):
+        return {**_checked(monkeypatch, base, target, **feed), "running_sha": base}
+
+    _git(repo, "checkout", "-qb", "earlier-letter", base)
+    earlier = commit("earlier")
+    ul.refresh_after_check(checked(earlier), drive_root=door.root)
+    assert ul.save_description("An earlier part.", base, earlier, 0, author={"task_id": "author"},
+                               drive_root=door.root)["outcome"] == "saved"
+    if not includes_earlier:
+        _git(repo, "checkout", "-qb", "rewritten-offer", base)
+    asked = commit("requested")
+    checked(asked)
+    response = _describe(door)
+    assert response.status_code == 200, response.text
+    receipt = response.json()
+    expected = 1 if includes_earlier else None
+    assert (receipt["status"], receipt["key"]["target_sha"], receipt.get("replaces_revision")) == ("queued", asked, expected)
+    [task] = door.pending
+    request = ul.read_record(door.root)["request"]
+    assert task["metadata"]["update_description"] == request
+    assert request["revision_at_request"] == 1 and request.get("replaces_revision") == expected
+
+    if not includes_earlier:
+        _git(repo, "checkout", "-q", "earlier-letter")   # the next offer contains C, but not the requested X
+    latest = commit("latest")
+    ul.refresh_after_check(checked(latest), drive_root=door.root)
+    projected = door.client.get("/api/update/status").json()["letter"]
+    assert projected["target_in_offer"] and projected["text"] == "An earlier part."
+    assert projected["request"]["key"]["target_sha"] == asked
+    assert projected["request"].get("replaces_revision") == expected
+    again = _describe(door).json()
+    assert (again["status"], again["task_id"], again.get("replaces_revision")) == ("writing", receipt["task_id"], expected)
+    assert len(door.pending) == 1, "neither a new offer nor another press displaces the still-held writer"
+
+
+def test_description_stop_is_observed_beside_its_task_status(door, monkeypatch):
+    from ouroboros.task_results import write_task_result
+
+    _offer(door.root)
+    admitted = _request(door)
+    assert admitted.status_code == 200
+    task_id = admitted.json()["task_id"]
+    write_task_result(door.root, task_id, "scheduled", result="")
+    effective = {"task_id": task_id, "status": "scheduled", "current_stop": {"state": "held"}}
+    monkeypatch.setattr("ouroboros.task_status.effective_task_result", lambda *_a, **_k: effective)
+    status = {"running_sha": BASE, "checked_target_sha": TARGET}
+    request = ul.project_letter_for_panel(status, drive_root=door.root)["request"]
+    assert request["status"] == "scheduled" and request["stop_state"] == "held"
+    effective["current_stop"]["queue_freshness"] = "stale"
+    assert ul.project_letter_for_panel(status, drive_root=door.root)["request"]["stop_state"] == "unknown"
+    effective.update(status="running", current_stop={}, execution_observation={"state": "unknown"})
+    unobserved = ul.project_letter_for_panel(status, drive_root=door.root)["request"]
+    assert (unobserved["current_task_id"], unobserved["status"], unobserved["execution_observation"]) == (
+        task_id, "running", "unknown")
+    assert _request(door).status_code == 409 and len(door.pending) == 1
+    effective["execution_observation"] = {"state": "active"}
+    assert "execution_observation" not in ul.project_letter_for_panel(status, drive_root=door.root)["request"]
+
+
 def test_write_admits_one_ordinary_main_task_and_records_the_request(door, tmp_path):
     from ouroboros.task_results import load_task_result
 
@@ -409,7 +483,8 @@ def test_write_admits_one_ordinary_main_task_and_records_the_request(door, tmp_p
     _finish(door.root, task_id, "completed")
     view = ul.project_letter_for_panel({"running_sha": BASE, "checked_target_sha": TARGET}, drive_root=door.root)
     assert view["request"] == {"task_id": task_id, "current_task_id": task_id, "mode": "write", "key": _key(),
-                               "requested_at": view["request"]["requested_at"], "status": "completed", "saved": True}
+                               "requested_at": view["request"]["requested_at"], "status": "completed", "saved": True,
+                               "revision_at_request": 0}
     assert view["description_current"] is True
     # Once it ended, the owner may ask again: a new host-minted id, never derived from content.
     later = _request(door, mode="rewrite")
@@ -661,19 +736,29 @@ def test_a_retained_range_rewrite_is_told_whose_material_and_facts_are_stored(do
     assert "not this range" not in newer and "No check facts" not in newer
 
 
-def test_late_continue_finishes_its_replaced_request_and_cannot_save_for_the_next_one(door, tmp_path, monkeypatch):
+@pytest.mark.parametrize("overlap", ["check_during_save", "save_during_check"])
+def test_late_continue_finishes_its_replaced_request_and_cannot_save_for_the_next_one(
+        door, history_repo, monkeypatch, overlap):  # noqa: F811
     from ouroboros import task_results
     from ouroboros.owner_continue import binding_sha, claim_on_predecessor, mark_claim_admitted, successor_id
+    from tests.test_update_letter_refresh import _earlier_and_offered
 
-    _offer(door.root, material=None)
-    first = _request(door).json()["task_id"]
+    repo, base = history_repo["repo"], history_repo["c4"]
+    earlier, merged = _earlier_and_offered(repo, base, "merged_side")
+    middle = _git(repo, "rev-parse", f"{merged}^1")
+    git = _capture_for(repo)
+    _offer(door.root, base, earlier, material=None)
+    first = _request(door, base=base, target=earlier).json()["task_id"]
     door.pending.pop()
     task_results.write_task_result(door.root, first, "cancelled",
                                    cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
-    _checked(monkeypatch, target=NEWER, channel="development", ref="managed/ouroboros")
+    status = _checked(monkeypatch, base=base, target=middle, channel="development", ref="managed/ouroboros")
+    monkeypatch.setattr(ul, "_default_git", lambda: git)
     second = _describe(door).json()
     assert second["status"] == "queued" and second["task_id"] != first
     assert ul.legal_ranges(ul.read_record(door.root)) == [second["key"]]
+    again = ul.refresh_after_check(status, drive_root=door.root, git=git)
+    assert earlier not in again["range_witness"]["inside"]
 
     nonce = "continue-after-another-check"
     actor = successor_id(first, nonce)
@@ -683,10 +768,10 @@ def test_late_continue_finishes_its_replaced_request_and_cannot_save_for_the_nex
     task_results.write_task_result(door.root, actor, "running", root_task_id=actor,
                                    continuation_admission={"binding": binding, "binding_sha256": binding_sha(binding)})
     mark_claim_admitted(door.root, first, nonce)
-    writer = _registry(tmp_path / "repo", door.root, task_id=actor)
+    writer = _registry(repo, door.root, task_id=actor)
     path = ul.record_path(door.root)
     before = path.read_bytes()
-    assert _save(writer, "the other package", target=NEWER).status == "blocked"
+    assert _save(writer, "the other package", base=base, target=middle).status == "blocked"
     assert path.read_bytes() == before
 
     read = task_results.load_task_result
@@ -698,17 +783,54 @@ def test_late_continue_finishes_its_replaced_request_and_cannot_save_for_the_nex
 
         with monkeypatch.context() as failure:
             failure.setattr(task_results, "load_task_result", fail_one)
-            refused = _save(writer, "identity unknown", target=NEWER)
+            refused = _save(writer, "identity unknown", base=base, target=middle)
             assert refused.status == "error" and "original request" in refused.text
             assert path.read_bytes() == before
 
-    assert _ok(_save(writer, "the original package"))["key"] == _key()
+    latest = {**status, "running_sha": base, "latest_sha": merged, "checked_target_sha": merged,
+              "update_channel": "stable", "target_ref": "managed/main"}
+
+    def save_original():
+        return _ok(_save(writer, "the original package", base=base, target=earlier))["key"]
+
+    if overlap == "check_during_save":
+        # Middle excludes the earlier tip. While the writer reads Git, Check records a merge that includes it.
+        probes = []
+
+        def advance_during_git(cmd):
+            if cmd[:4] == ["git", "merge-base", "--is-ancestor", earlier]:
+                probes.append(cmd[-1])
+                if probes == [middle]:
+                    ul.refresh_after_check(latest, drive_root=door.root, git=git)
+            return git(cmd)
+
+        monkeypatch.setattr(ul, "_default_git", lambda: advance_during_git)
+        assert save_original() == _key(base, earlier)
+        assert probes == [middle, merged, base]
+    else:
+        # The writer saves after Check has collected its material but before it publishes its facts.
+        from ouroboros import update_qualification
+
+        read_reds = update_qualification.post_merge_reds
+        writes = []
+
+        def save_before_check_write(url):
+            writes.append(save_original())
+            return read_reds(url)
+
+        monkeypatch.setattr(update_qualification, "post_merge_reds", save_before_check_write)
+        ul.refresh_after_check(latest, drive_root=door.root, git=git)
+        assert writes == [_key(base, earlier)]
     record = ul.read_record(door.root)
     assert record["author"]["requested"] and record["request"]["task_id"] == second["task_id"]
     assert record.get("request_saved") != second["task_id"]
-    next_writer = _registry(tmp_path / "repo", door.root, task_id=second["task_id"])
-    assert "revision conflict" in _save(next_writer, "the second package", target=NEWER).text
-    assert _ok(_save(next_writer, "the second package", target=NEWER, expected=1))["key"] == second["key"]
+    assert record["checked_key"] == _key(base, merged) and record["range_witness"]["inside"][earlier] is True
+    assert earlier not in {commit["sha"] for commit in record["qualification"]["commits"]}
+    letter = ul.project_letter_for_panel(latest, drive_root=door.root)
+    assert (letter["key"], letter["target_in_offer"], letter["description_current"]) == (_key(base, earlier), True, False)
+    next_writer = _registry(repo, door.root, task_id=second["task_id"])
+    assert "revision conflict" in _save(next_writer, "the second package", base=base, target=middle).text
+    assert _ok(_save(next_writer, "the second package", base=base, target=middle, expected=1))["key"] == second["key"]
     assert ul.read_record(door.root)["request_saved"] == second["task_id"]
 
 
@@ -938,7 +1060,9 @@ def test_check_and_describe_asks_once_for_the_range_its_own_check_found(door, tm
     assert ul.read_record(door.root)["author"]["requested"] is True
     saved = _describe(door).json()
     assert (saved["status"], saved["key"], len(door.pending)) == ("current", found, 1)
-    assert saved["update"]["letter"]["request"]["saved"] is True
+    letter = saved["update"]["letter"]
+    assert letter["request"]["saved"] is True and letter["checked_key"] == stale
+    assert (letter["key"], letter["description_current"], letter["text"]) == (found, True, "what a..c brings")
 
 
 @pytest.mark.parametrize(("mode", "save_by", "found"), [
@@ -1150,6 +1274,80 @@ def test_two_windows_pressing_check_and_describe_at_once_admit_one_task(door, mo
     assert sorted(outcome["outcome"] for outcome in outcomes) == ["queued", "writing"]
     [task] = door.pending
     assert {outcome["task_id"] for outcome in outcomes} == {task["id"]}
+
+
+@pytest.mark.parametrize("case", ["same-revision", "new-revision", "only-later-offer"])
+def test_check_and_describe_keeps_its_own_replacement_witness_through_another_check(
+        door, monkeypatch, history_repo, case):  # noqa: F811
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import supervisor.git_ops as git_ops
+
+    monkeypatch.setattr(ul, "_default_git", lambda: _capture_for(history_repo["repo"]))
+    base, earlier, asked, latest = (history_repo[name] for name in ("base", "c2", "c3", "c4"))
+    if case == "only-later-offer":
+        asked = history_repo["c1"]  # E includes C, but D does not.
+    feed = {"update_channel": "development", "target_ref": "managed/ouroboros"}
+
+    def select(target):
+        return _checked(monkeypatch, base, target, channel=feed["update_channel"], ref=feed["target_ref"])
+
+    def save(text, revision):
+        outcome = ul.save_description(text, base, earlier, revision, author={"task_id": "independent"},
+                                      drive_root=door.root)
+        assert outcome["outcome"] == "saved", outcome
+
+    ul.refresh_after_check(select(earlier), drive_root=door.root)
+    original = "An earlier part."
+    save(original, 0)
+    select(asked)
+    entered, release = threading.Event(), threading.Event()
+
+    def read_tags():
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(30), "the second window never released the first check"
+        return []
+
+    monkeypatch.setattr(git_ops, "list_official_update_tags", read_tags)
+    asked_key, latest_key = ({**_key(base, target), **feed} for target in (asked, latest))
+    text, revision = original, 1
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        describing = worker.submit(_describe, door)
+        try:
+            assert entered.wait(30), "the first check never reached its tag read"
+            assert ul.read_record(door.root)["checked_key"] == asked_key
+            assert door.pending == []
+            select(latest)
+            checked = door.client.post("/api/update/check")
+            assert checked.status_code == 200, checked.text
+            assert checked.json()["letter"]["checked_key"] == latest_key
+            assert checked.json()["letter"]["target_in_offer"]
+            assert door.pending == [], "an ordinary Check did not admit a writer"
+            if case == "new-revision":
+                text = "A fresh save of the same earlier range."
+                save(text, revision)
+                revision += 1
+        finally:
+            release.set()
+        response = describing.result(timeout=30)
+
+    assert response.status_code == 200, response.text
+    reply = response.json()
+    replaces_revision = 1 if case == "same-revision" else None
+    assert (reply["status"], reply["key"], reply["checked_key"]) == ("queued", asked_key, asked_key)
+    assert reply.get("replaces_revision") == replaces_revision
+    [task] = door.pending
+    record = ul.read_record(door.root)
+    request = record["request"]
+    assert record["checked_key"] == latest_key and record["text"] == text
+    assert request["key"] == asked_key and request["revision_at_request"] == revision
+    assert request.get("replaces_revision") == replaces_revision
+    assert task["metadata"]["update_description"] == request
+    projected = door.client.get("/api/update/status").json()["letter"]
+    assert (projected["text"], projected["revision"]) == (text, revision)
+    assert projected["request"].get("replaces_revision") == replaces_revision
 
 
 # --- the worker's save reaches an open window through the host --------------------------

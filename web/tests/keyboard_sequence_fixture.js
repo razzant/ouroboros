@@ -1,7 +1,8 @@
 // Random event-order generator for keyboard_viewport.js across six host models (iOS/Android Telegram, iOS/Android
 // browser, desktop fine pointer, tablet coarse pointer). Checks the contract invariants after every settle:
-// I1: room height (--vvh) equals Math.ceil(visualViewport.height) in stack layout, 100dvh when docked;
-// I2: window.scrollY is 0 in stack layout (unless pinch-zoomed);
+// I1: room height (--vvh) equals Math.ceil(visualViewport.height) in stack layout and docked under a finger, 100dvh
+//     docked with a fine pointer;
+// I2: window.scrollY is 0 where the room follows the visual viewport (unless pinch-zoomed);
 // I3: unfocused is never keyboard-open, and a fine primary pointer is never keyboard-open.
 import { bindKeyboardViewport } from '../modules/keyboard_viewport.js';
 
@@ -117,6 +118,8 @@ export function sequence(kind, seed, { length = 24 } = {}) {
         cancelAnimationFrame: (id) => frames.delete(id),
         setTimeout: (fn, ms) => { timers.set(++ids, { fn, at: now + ms }); return ids; },
         clearTimeout: (id) => timers.delete(id),
+        // A window computes styles; these elements carry none (no room is on screen here: nothing to measure).
+        getComputedStyle: () => ({}),
     };
     const prior = Object.fromEntries(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
     for (const [k, v] of Object.entries(globals)) Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });
@@ -157,7 +160,7 @@ export function sequence(kind, seed, { length = 24 } = {}) {
         const css = head.children[0]?.textContent || '';
         const vvh = Number(css.match(/--vvh:(-?[\d.]+)px/)?.[1]);
         const open = doc.body.classList.contains('keyboard-open');
-        if (width() >= 720) {
+        if (width() >= 720 && kind === 'H4f') {
             if (css !== ':root{--vvh:100dvh}' || open) {
                 throw new Error(`${kind} seed ${seed} (${label}): docked mismatch ${css} open=${open}`);
             }

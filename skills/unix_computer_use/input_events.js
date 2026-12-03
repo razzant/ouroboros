@@ -9,9 +9,11 @@
    position and resolve post nothing and need no grant. Everything else first checks the right to post input events
    ("Accessibility privileges not enabled" and nothing posted when it is missing), then finds every character a chord
    names in the active layout, alone or with Shift, Option or both, dead keys excluded ("Unable to get key code for
-   <character>" and nothing posted when none gives it): those are the words the receipt composer (place._finish)
-   reads. resolve answers which characters no key gives (typing plane, and Command plane as paste_chord.js finds it), so
-   a key sequence is refused before its first step. A system key (play, volume, brightness, keyboard light) is the
+   <character>" and nothing posted when none gives it) — except one held Command and a character, whose key is the one
+   paste_chord.js's find gives it under Command (an ordinary Command key, then an ordinary Command+Shift key, a keypad
+   key only when neither; "... under Command or Command+Shift" when none does): those are the words the receipt
+   composer (place._finish) reads. resolve answers which characters no key gives (typing plane, and the same Command
+   find), so a key sequence is refused before its first step. A system key (play, volume, brightness, keyboard light) is the
    NSSystemDefined event (subtype 8) a keyboard's media keys send. Every event carries the skill's mark in
    kCGEventSourceUserData (field 42); a key keeps the class bits a keyboard gives it (arrows Fn and NumericPad, F-keys
    and Home/End/Page/forward delete Fn, the keypad NumericPad), never a modifier the person happens to hold. All events
@@ -32,14 +34,20 @@ var NEUTRAL_KEY = 0x5a; /* kVK_F20: gives no character, so it carries a string n
 var MODS = {cmd: [55, 0x100000], shift: [56, 0x20000], alt: [58, 0x80000], ctrl: [59, 0x40000], fn: [63, 0x800000]};
 var BUTTONS = {left: [0, 1, 2, 6], right: [1, 3, 4, 7], middle: [2, 25, 26, 27]}; /* number, down, up, dragged */
 var MOVED = 5, SESSION_TAP = 1, HID_TAP = 0, LINE = 1, SYSTEM_DEFINED = 14;
-var CLASS_BITS = (function () { /* kCGEventFlagMaskNumericPad 0x200000, kCGEventFlagMaskSecondaryFn 0x800000 */
+var NUMERIC_PAD = 0x200000, KEYPAD_CLEAR = 71;
+var CLASS_BITS = (function () { /* kCGEventFlagMaskNumericPad, kCGEventFlagMaskSecondaryFn 0x800000 */
   var bits = {};
   [123, 124, 125, 126].forEach(function (c) { bits[c] = 0xa00000; });
-  [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 115, 119, 116, 121, 117, 114, 71]
-    .forEach(function (c) { bits[c] = 0x800000; }); /* 71 keypad clear: a keyboard gives it Fn, not NumericPad */
-  [65, 67, 69, 75, 76, 78, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91, 92].forEach(function (c) { bits[c] = 0x200000; });
+  [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 115, 119, 116, 121, 117, 114, KEYPAD_CLEAR]
+    .forEach(function (c) { bits[c] = 0x800000; }); /* keypad clear carries Fn, not NumericPad */
+  [65, 67, 69, 75, 76, 78, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91, 92].forEach(function (c) { bits[c] = NUMERIC_PAD; });
   return bits;
 })();
+function isKeypad(code) {
+  /* Arrows also carry Fn, so the NumericPad bit alone is not a keypad test. The JIS keypad comma (95) is a keypad
+     choice independently of the event class flags we set. */
+  return CLASS_BITS[code] === NUMERIC_PAD || code === KEYPAD_CLEAR || code === 95;
+}
 function run(argv) {
   var spec = JSON.parse(argv && argv.length === 1 ? String(argv[0]) : "null");
   if (!spec || !Array.isArray(spec.ops) || !spec.ops.length) {
@@ -67,15 +75,15 @@ function run(argv) {
   var layoutId = "", planes = {}, layoutRead = true;
   function typed(layout, code, state, options) { /* the key's characters at a modifier state, else "" */
     var dead = $.NSMutableData.dataWithLength(4), count = $.NSMutableData.dataWithLength(8), text = $.NSMutableData.dataWithLength(8);
-    if ($.UCKeyTranslate(layout, code, 0, state, $.LMGetKbdType(), options, dead.mutableBytes, 4, count.mutableBytes, text.mutableBytes) !== 0) { return ""; }
+    if ($.UCKeyTranslate(layout, code, 0, state, $.LMGetKbdType(), options, dead.mutableBytes, 4, count.mutableBytes, text.mutableBytes) !== 0) { return null; }
     /* A dead-key state left nonzero (read as its four bytes) means the key arms a composition: not that character's key. */
     if (options === 0 && /[^\u0000]/.test(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(dead, $.NSUTF16LittleEndianStringEncoding)))) { return ""; }
     return ObjC.unwrap($.NSString.alloc.initWithDataEncoding(text, $.NSUTF16LittleEndianStringEncoding)).replace(/\u0000+$/, "");
   }
-  function plane(state, options) { /* {chars: {character: lowest code}, codes: [character by code]}, read once */
+  function plane(state, options) { /* chars prefers the lowest non-keypad code; codes keeps every key for Command */
     var name = state + ":" + options;
     if (planes[name]) { return planes[name]; }
-    var found = {chars: {}, codes: []}, source = $.TISCopyCurrentKeyboardLayoutInputSource(), data = null;
+    var found = {chars: Object.create(null), codes: []}, source = $.TISCopyCurrentKeyboardLayoutInputSource(), data = null;
     try {
       if (source) {
         var id = $.TISGetInputSourceProperty(source, $("TISPropertyInputSourceID"));
@@ -87,7 +95,8 @@ function run(argv) {
       for (var code = 0; layout && code < 128; code++) {
         var ch = typed(layout, code, state, options);
         found.codes[code] = ch;
-        if (ch && !Object.prototype.hasOwnProperty.call(found.chars, ch)) { found.chars[ch] = code; }
+        var previous = found.chars[ch];
+        if (ch && (previous === undefined || (isKeypad(previous) && !isKeypad(code)))) { found.chars[ch] = code; }
       }
     } finally {
       if (source) { $.CFRelease(source); }
@@ -99,18 +108,34 @@ function run(argv) {
      key types nothing on its own, so an application that reads key codes would start a composition on it. */
   var STATES = [[0, []], [2, ["shift"]], [8, ["alt"]], [10, ["shift", "alt"]]];
   function keyFor(ch) { /* {code, mods} of the key giving ch, else null */
+    var fallback = null;
     for (var i = 0; i < STATES.length; i++) {
-      var chars = plane(STATES[i][0], 0).chars;
-      if (Object.prototype.hasOwnProperty.call(chars, ch)) { return {code: chars[ch], mods: STATES[i][1]}; }
+      var state = STATES[i], code = plane(state[0], 0).chars[ch];
+      if (code === undefined) { continue; }
+      var key = {code: code, mods: state[1]};
+      if (!isKeypad(code)) { return key; }
+      if (!fallback) { fallback = key; } /* a keypad is the fallback across all typing planes, not a shortcut */
     }
-    return null;
+    return fallback;
   }
-  function commandKey(ch) { /* as paste_chord.js finds a Command shortcut's key: Command, else Command+Shift */
+  function commandKey(ch) { /* as paste_chord.js finds a Command shortcut's key: {code, mods} of the key that gives ch
+     under Command — an ordinary Command key first, then an ordinary Command+Shift key (its state-3 characters, or the
+     Shift plane's where the layout ignores Shift under Command), a keypad key only when neither — else null */
     var cmd = plane(1, 1).codes, both = plane(3, 1).codes, shifted = plane(2, 1).codes;
-    for (var code = 0; code < 128; code++) {
-      if (cmd[code] === ch || (both[code] && both[code] === cmd[code] ? shifted[code] : both[code]) === ch) { return true; }
+    function first(reads) { /* first ordinary match, else the first keypad match, else -1 */
+      var fallback = -1;
+      for (var code = 0; code < 128; code++) {
+        if (reads(code) !== ch) { continue; }
+        if (!isKeypad(code)) { return code; }
+        if (fallback < 0) { fallback = code; }
+      }
+      return fallback;
     }
-    return false;
+    function underShift(code) { return both[code] !== null && both[code] === cmd[code] ? shifted[code] : both[code]; }
+    var key = first(function (code) { return cmd[code]; });
+    var alternate = key < 0 || isKeypad(key) ? first(underShift) : -1;
+    if (alternate >= 0 && (key < 0 || !isKeypad(alternate))) { return {code: alternate, mods: ["shift"]}; }
+    return key >= 0 ? {code: key, mods: []} : null;
   }
   if (spec.ops.length === 1 && spec.ops[0].op === "position") {
     var now = where();
@@ -133,15 +158,20 @@ function run(argv) {
   for (var i = 0; i < spec.ops.length; i++) { /* every key named by its character is found before anything is posted */
     var op = spec.ops[i], key = null;
     if (op.op === "keys" || op.op === "hold") {
+      /* One held Command and a character is the chord program's find: the menu reads the Command plane, so the layout's
+         own key for "+" (Shift+30 on Dvorak - QWERTY Command, whose Command chord is "}") is not the key to hold. */
+      var underCommand = typeof op.char === "string" && op.op === "hold" && (op.mods || []).length === 1 && op.mods[0] === "cmd";
       if (typeof op.code === "number") { key = {code: op.code, mods: []}; }
       if (typeof op.system === "number") { key = {system: op.system, mods: []}; }
-      if (typeof op.char === "string" && !(key = keyFor(op.char)) && !layoutRead) {
+      if (typeof op.char === "string") { key = underCommand ? commandKey(op.char) : keyFor(op.char); }
+      if (typeof op.char === "string" && !key && !layoutRead) {
         console.log("WARNING: the active keyboard layout could not be read (no layout data); nothing was sent");
         return "";
       }
       if (typeof op.char === "string" && !key) {
         console.log("Unable to get key code for " + op.char + " (no key of " + (layoutId || "the active keyboard layout") +
-                    " gives " + op.char + " alone or with Shift or Option); nothing was sent");
+                    " gives " + op.char + (underCommand ? " under Command or Command+Shift" : " alone or with Shift or Option") +
+                    "); nothing was sent");
         return "";
       }
     }

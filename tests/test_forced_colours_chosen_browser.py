@@ -226,3 +226,34 @@ def test_a_chosen_tab_segment_or_choice_underlines_its_words_alone(forced_ui):
     finally:
         setup_browser.capture(page, f"forced-chosen-controls-{forced_ui['engine']}")
         page.close()
+
+
+READER = """async () => {
+    const {createDocumentReader} = await import('/static/modules/document_reader.js');
+    window.forcedReader = createDocumentReader({actions: {open() {}, download() {}}});
+    return window.forcedReader.open({kind: 'markdown', reader: {base64: btoa('# Notes\\n\\nA short document.')},
+        filename: 'notes.md', meta: 'MD', canOpen: true});
+}"""
+
+
+def test_the_readers_chosen_view_underlines_its_word_alone(forced_ui):
+    """The document reader's view (#4373 item 7, owner 27.11.2026) is the shared strip, so when forced colours drop its
+    fill the chosen view's word is underlined and the other's is not, whichever is chosen."""
+    page = forced_ui["new_page"](viewport={"width": 900, "height": 700})
+    try:
+        page.goto(forced_ui["url"] + "/")
+        page.wait_for_selector("#chat-input", state="attached")
+        forced(page)
+        assert page.evaluate(READER)
+        page.wait_for_selector("dialog.document-reader .document-reader-views:not([hidden])")
+        rest(page)
+        views = [("Formatted", 'dialog.document-reader [data-reader-view="formatted"]', "Formatted"),
+                 ("Source", 'dialog.document-reader [data-reader-view="source"]', "Source")]
+        expect(page, views, {"Formatted"})
+        page.locator('dialog.document-reader [data-reader-view="source"]').click()
+        page.wait_for_selector('dialog.document-reader .document-reader-source')
+        rest(page)  # the words' ink eases to its new tone (--motion-tone); read the strip once it has
+        expect(page, views, {"Source"})
+    finally:
+        setup_browser.capture(page, f"forced-chosen-reader-{forced_ui['engine']}")
+        page.close()
