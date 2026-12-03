@@ -26,6 +26,11 @@ const SOURCES = {
     screen: { icon: SCREEN, label: 'Screen', hint: 'A window or the whole screen', stop: 'Stop showing your screen', on: 'Screen on' },
     camera: { icon: CAMERA, label: 'Camera', hint: '', stop: 'Stop the camera', on: 'Camera on' },
 };
+// Whole sentences, so a translation finds each one as it is.
+const SLOW_UPLOAD = {
+    screen: { reduced: 'Screen reduced · slow upload', paused: 'Screen paused · slow upload' },
+    camera: { reduced: 'Camera reduced · slow upload', paused: 'Camera paused · slow upload' },
+};
 const TOGGLE = {
     keyboard: { icon: KEYBOARD, label: 'Type while talking' },
     voice: { icon: VOICE, label: 'Back to voice' },
@@ -136,6 +141,12 @@ function actionFor(kind, entry) {
     const action = { kind, label: ACTION_LABELS[kind] };
     if (kind === 'settings') Object.assign(action, entry?.settings || MODEL);
     return action;
+}
+
+/** The call's one line while a slow upload leaves the engine a reduced picture or none (the server's `video`
+ * message); nothing while the picture is whole. An unknown source reads as the screen. */
+export function slowUploadLine(video) {
+    return SLOW_UPLOAD[video?.kind === 'camera' ? 'camera' : 'screen'][video?.status] || '';
 }
 
 /** What the capsule shows for the session's facts and what the page heard (`live`). */
@@ -445,8 +456,10 @@ export function createCallCapsule({ page, env = globalThis, visual, light, style
         }
         if ((button.hidden || button.disabled) && showMenu) showMenu.close();
         const explanation = !sheet && available.unsupported ? available.reason : '';
-        words.small.classList.toggle('call-vision-note', Boolean(explanation));
-        setWords(words.small, presented.small || explanation || '', !explanation);
+        // A slow upload's reduced or paused picture is a fact, not a problem: one quiet line, no step to take.
+        const slow = sheet ? '' : slowUploadLine(current.video);
+        words.small.classList.toggle('call-vision-note', Boolean(explanation || slow));
+        setWords(words.small, presented.small || explanation || slow, !explanation && !slow);
     }
 
     function typingPlaceholder(on) {

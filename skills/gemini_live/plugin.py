@@ -316,7 +316,8 @@ class GeminiSession(JsonSession):
     async def open(self):
         await self.connect_wire()
         self._claim_resumption()
-        await self.write(self.events[0])
+        # The setup carries the whole fitted context uncompressed: the first thing this socket shows about its line.
+        await self.write_opening(self.events[0])
         handshake = []
         while True:
             event = await self.read()
@@ -650,9 +651,10 @@ class GeminiSession(JsonSession):
             self.input_modalities.add('audio')
             await self.write({'realtimeInput': {'audio': {'mimeType': 'audio/pcm;rate=16000',
                 'data': base64.b64encode(command.pcm).decode()}}})
+            self.heard(len(command.pcm) / 32000)
         elif isinstance(command, Video):
             self.input_modalities.update(('image', 'video'))
-            await self.write({'realtimeInput': {'video': {'mimeType': command.mime,
+            await self.write_picture({'realtimeInput': {'video': {'mimeType': command.mime,
                 'data': base64.b64encode(command.data).decode()}}})
         elif isinstance(command, Interrupt):
             pass  # Gemini's VAD owns interruption.
@@ -676,7 +678,7 @@ class GeminiSession(JsonSession):
                         if part.get('type') == 'image_url':
                             inline = image_part(part)['inlineData']
                             self.input_modalities.update(('image', 'video'))
-                            await self.write({'realtimeInput': {'video': inline}})
+                            await self.write_picture({'realtimeInput': {'video': inline}})
                 elif not message.get('tool_calls'):
                     other.append(message)
             if responses:

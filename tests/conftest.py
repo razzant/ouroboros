@@ -462,6 +462,9 @@ _SERIAL_RESOURCES = {
     # under -n the replace-family no-side-effect pins (replace_env["calls"] == []) intermittently
     # observe git calls leaked by co-located modules: it needs no live sibling.
     "test_update_apply_routing.py": "exclusive",
+    # Wall-clock assertions over a real-time, rate-limited socket (the microphone's largest gap, its lateness
+    # returning to baseline between pictures): a loaded sibling stretches every gap: it needs no live sibling.
+    "test_live_upload_weak_line.py": "exclusive",
 }
 EXCLUSIVE = "exclusive"
 

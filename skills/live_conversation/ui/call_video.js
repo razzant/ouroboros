@@ -115,7 +115,9 @@ export class CallVision {
         this.lease = this.pendingLease = null;
         lease?.release('cancelled'); pending?.release?.('cancelled');
         if (this.video) { this.video.pause(); this.video.srcObject = null; this.video = null; }
-        const changed = Boolean(this.kind || this.error);
+        // What a slow upload left of the stopped picture is no longer news; the server's next word starts it again.
+        const changed = Boolean(this.kind || this.error || this.session.video);
+        this.session.video = null;
         if (this.announced) this.session.send({ type: 'share', sharing: false, kind: this.announced });
         this.announced = '';
         this.kind = this.error = '';

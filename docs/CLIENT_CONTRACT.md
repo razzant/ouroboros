@@ -375,7 +375,10 @@ Directions may narrow its admitted rights. `mute`, `played`, `context`,
 `participant` and `bye` are controls, never tool or owner-control authority.
 Playback acknowledgements name the item and actual played milliseconds.
 `max_control_bytes` bounds peer messages, in UTF-8.
-The server sends `state`, `activity`, `turn`, `caption` and `flush`.
+The server sends `state`, `activity`, `turn`, `caption`, `flush` and `video`.
+`video` (`status: reduced|paused|ok`, `kind: screen|camera|""`) says what a slow
+upload leaves the engine of the shared picture; a joining peer receives the
+latest one that is not `ok`. Show it as information, never as an ending.
 Caption text has no byte cutoff. Append a partial caption's text to its item
 unless `replace:true` marks cumulative/revised text that replaces it; a final
 caption carries the item's whole text. `flush.epoch` invalidates older

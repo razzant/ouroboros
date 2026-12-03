@@ -71,6 +71,20 @@ def transport_loss(error):
                 "internal error encountered", "deadline expired", "deadline expired before operation could complete"}))
 
 
+class _Counted:
+    """The connection's transport with its written bytes counted: websocket bytes before TLS."""
+
+    def __init__(self, transport):
+        self._transport, self.sent = transport, 0
+
+    def __getattr__(self, name):
+        return getattr(self._transport, name)
+
+    def write(self, data):
+        self.sent += len(data)
+        self._transport.write(data)
+
+
 class JsonSession:
     # Providers may hold native transcription/boundary work after generation
     # stops. The feature waits for that work before replacing a connection.
@@ -81,6 +95,14 @@ class JsonSession:
         self.connect, self.observe = connect, observe
         self.ws = self.connection = None
         self._send_lock = asyncio.Lock()
+        # What the socket itself can tell about the line (razzant/ouroboros#2466): the bytes of the last write as
+        # they went out, the route's round trip, and how long a fenced write held everything behind it. The live
+        # feature's host sets `line` before the opening; without it, or on a transport that cannot ping, every
+        # write is today's write and nothing extra is on the wire.
+        self.line = None
+        self.wrote = 0
+        self._counter = None
+        self._round_trips = []
         self.held_context_rows = json.loads(getattr(selected, "messages_json", "[]"))
         self.response_context_rows = {}
 
@@ -107,6 +129,28 @@ class JsonSession:
             if code is None:
                 raise
             raise RealtimeSetupError(code, f"the voice service answered the connection with HTTP {status}") from exc
+        transport = getattr(self.ws, "transport", None)
+        # Only where the live feature keeps a line: every other session's socket carries exactly what it did.
+        if self.line is not None and transport is not None and callable(getattr(self.ws, "ping", None)):
+            self._counter = self.ws.transport = _Counted(transport)
+            # One lone ping, written here and now so that nothing of the opening is ahead of it: the round trip
+            # before anything else is on the line. Nobody waits for its pong.
+            (await self.ws.ping()).add_done_callback(
+                lambda pong: None if pong.cancelled() or pong.exception() is not None
+                else self._round_trip(pong.result()))
+
+    def _round_trip(self, seconds):
+        self._round_trips = [*self._round_trips[-1:], seconds]
+
+    @property
+    def round_trip(self):
+        """The smaller of the two latest readings: queued bytes and jitter only ever add to one."""
+        return min(self._round_trips, default=0.0)
+
+    @property
+    def compresses(self):
+        """Whether this socket negotiated per-message deflate (OpenAI does, Gemini does not; measured 2026-12-03)."""
+        return bool(getattr(getattr(self.ws, "protocol", None), "extensions", None))
 
     async def write(self, payload, *, snapshot=None):
         """Return an optional write-boundary snapshot only after a successful send."""
@@ -114,8 +158,100 @@ class JsonSession:
         async with self._send_lock:
             state = snapshot() if snapshot is not None else None
             self.observe("send", raw)
+            before = self._counter.sent if self._counter is not None else 0
             await self.ws.send(raw)
+            self.wrote = self._counter.sent - before if self._counter is not None else len(raw)
             return state
+
+    @property
+    def fences(self):
+        """This socket can measure its own writes, and the feature asked it to."""
+        return self.line is not None and self._counter is not None
+
+    async def write_opening(self, payload):
+        """The opening's largest message: what the line shows before any picture. Nothing waits for the report."""
+        if not self.fences:
+            return await self.write(payload)
+        line = self.line
+        return await self.fenced(payload, lambda wire, hold, trip: line.opened(wire, hold, trip) if wire else None)
+
+    async def write_picture(self, payload, *, snapshot=None):
+        """A message that carries a picture: its hold on the line is measured and reported to the feature."""
+        if not self.fences:
+            return await self.write(payload, snapshot=snapshot)
+        line = self.line
+        line.launched()  # `fenced` reports exactly once, whatever becomes of the write
+        return await self.fenced(payload, lambda wire, hold, trip: line.lost() if wire is None
+                                 else line.sampled(wire, hold, trip), snapshot=snapshot)
+
+    def heard(self, seconds):
+        """The audio message just written carried this much sound: what the microphone costs this line."""
+        if self.line is not None:
+            self.line.heard(self.wrote, seconds)
+
+    async def fenced(self, payload, report, *, snapshot=None):
+        """Write between two pings and report how long the line was held: `report(wire, hold, round_trip)`.
+
+        A websocket answers pings in order, so the second pong returns only after every byte of this message has
+        reached the far end, through any queue on the way; the first returns as soon as what was already queued
+        has. The time between them is this message's own. Nothing here waits for a pong: the report comes later,
+        exactly once, as `report(None, None, None)` when the write or the socket failed.
+        """
+        if self._counter is None:
+            return await self.write(payload, snapshot=snapshot)
+        raw = canonical_json(payload)
+        loop = asyncio.get_running_loop()
+        answered, wire, failed = {}, 0, False
+
+        def receipt(name, written, pong):
+            # The library stamps a pong as it arrives and resolves its waiter to the round trip, so the receipt
+            # is the ping's own writing time plus that: this callback may run long after (a large write keeps
+            # `send` waiting for the socket while the first pong is already back).
+            answered[name] = (None if pong is None or pong.cancelled() or pong.exception() is not None
+                              else written + pong.result())
+            if len(answered) < 2:
+                return
+            if failed or None in answered.values():
+                report(None, None, None)  # the write or the socket failed: no measurement
+                return
+            apart, trip = answered["second"] - answered["first"], answered["first"] - began
+            if apart >= 0.001:  # answered apart: the first is a round trip, the gap is the hold
+                self._round_trip(trip)
+                hold = apart
+            else:  # answered together: a fast line, or a peer that answered only its latest ping
+                if self._round_trips and trip < self.round_trip:
+                    self._round_trip(trip)  # such a reading can lower a known round trip, never seed or raise one
+                hold = max(answered["second"] - began - self.round_trip, 0.0)
+            report(wire, hold, self.round_trip)
+
+        async with self._send_lock:
+            state = snapshot() if snapshot is not None else None
+            self.observe("send", raw)
+            began = loop.time()
+            try:
+                first = await self.ws.ping()
+            except BaseException:
+                report(None, None, None)
+                raise
+            first.add_done_callback(lambda pong: receipt("first", began, pong))
+            try:
+                before = self._counter.sent
+                await self.ws.send(raw)
+                self.wrote = wire = self._counter.sent - before
+            except BaseException:
+                failed = True
+                raise
+            finally:  # whatever became of the write, exactly one report follows: a second receipt settles it
+                closing = loop.time()
+                try:
+                    second = await self.ws.ping()
+                except BaseException:  # the socket is gone; the write's own error already tells the caller
+                    receipt("second", closing, None)
+                    if not failed:
+                        raise
+                else:
+                    second.add_done_callback(lambda pong: receipt("second", closing, pong))
+        return state
 
     async def read(self):
         raw = await self.ws.recv()

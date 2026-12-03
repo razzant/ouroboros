@@ -1,7 +1,7 @@
 ---
 name: live_conversation
 description: Talk with Ouroboros using this room's ordinary memory, tools and controls.
-version: 0.1.52
+version: 0.1.53
 type: extension
 runtime: python3
 entry: plugin.py
@@ -31,6 +31,7 @@ key does not turn on calls; an unavailable selection is never replaced. The
 selected catalog supplies models, voices, supported controls, privacy and
 memory-window facts. Call instructions and engine choices apply to the next call.
 Microphone, speaker, camera and echo/noise/gain choices stay on this client and apply live.
+On a slow upload the voice comes first: a shown screen or camera reaches the voice smaller, or pauses, so speech does not wait behind it. The call says "Screen reduced · slow upload" or "Screen paused · slow upload", the voice is told, and the full picture returns when the line allows.
 Leaving the settings form ends a short device test. It does not end a call.
 
 Talk occupies Send while the composer is empty. Text or a file restores Send;

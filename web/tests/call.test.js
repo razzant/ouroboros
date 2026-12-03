@@ -622,6 +622,34 @@ test('a screen frame queued in the call socket is not a slow audio uplink', asyn
     } finally { f.session.stop(); }
 });
 
+test('a slow upload\'s reduced or paused picture is kept until the picture is whole, the share stops or the call ends', async () => {
+    const f = fixture();
+    const video = (status, kind) => f.session.receive(JSON.stringify({ type: 'video', status, kind }));
+    try {
+        await f.session.start(); f.sockets[0].connect();
+        f.state({ state: 'live' });
+        assert.equal(f.views.at(-1).video, null);
+        video('reduced', 'screen');
+        assert.deepEqual(f.views.at(-1).video, { status: 'reduced', kind: 'screen' });
+        video('paused', '');
+        assert.deepEqual(f.views.at(-1).video, { status: 'paused', kind: '' });
+        video('ok', 'screen');
+        assert.equal(f.views.at(-1).video, null);
+        // A status this page does not know belongs to a newer server: it changes nothing.
+        video('paused', 'camera'); const seen = f.views.length;
+        video('blurred', 'camera');
+        assert.equal(f.views.length, seen);
+        assert.deepEqual(f.session.view().video, { status: 'paused', kind: 'camera' });
+        // The share stopped: what the slow upload left of it is no longer news.
+        f.session.vision.stop();
+        assert.equal(f.views.at(-1).video, null);
+        video('reduced', 'camera');
+        f.state({ state: 'closed', reason: 'finished' });
+        assert.equal(f.views.at(-1).video, null);
+        assert.equal(f.session.state, 'closed');
+    } finally { f.session.stop(); }
+});
+
 test('permission and transport failures release everything; the microphone has one owner, then the next', async () => {
     const f = fixture(), other = fixture();
     try {

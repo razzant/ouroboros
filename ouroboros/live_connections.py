@@ -392,6 +392,9 @@ class PreparedConnection:
                 view._connection_quote = copy.deepcopy(host.quote)
                 view._connection_accounting = True
                 self.credentials = credentials
+                # What the call keeps about its line (pictures and speech share this socket) rides every connection
+                # of the call, its opening included.
+                self.session.line = getattr(host.state.get('attention'), 'uplink', None)
                 with credentials.activate():
                     try:
                         await self.session.open()
