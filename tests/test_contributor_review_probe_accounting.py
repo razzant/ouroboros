@@ -126,10 +126,13 @@ def test_isolated_key_probes_are_attempts_of_the_runs_own_ledger(tmp_path):
     assert first["result"].startswith("RuntimeError: no healthy OpenRouter key")
     sent = [(send["headers"]["Authorization"], send["payload"]["model"]) for send in first["sends"]]
     assert sent == [*((f"Bearer probe-key-{n}", _ONE) for n in range(1, 6)), ("Bearer probe-key-5", _TWO)]
-    for send in first["sends"]:  # the exact one-token payload on the exact route, with the public API's opt-out (#3578)
+    for send in first["sends"]:  # the exact one-token payload on the exact route
         model = send["payload"]["model"]
-        assert send["payload"] == {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}],
-                                   "plugins": [{"id": "context-compression", "enabled": False}]}
+        assert send["payload"] == {
+            "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}],
+            "plugins": [{"id": "context-compression", "enabled": False}],
+        }
+        assert send["payload"]["plugins"][0]["enabled"] is False
         assert (send["url"], send["timeout"]) == (_URL, 60)
         assert {key: send["headers"][key] for key in OPENROUTER_APP_HEADERS} == OPENROUTER_APP_HEADERS
     for detail in ("model_probe_http_403", "model_probe_unreadable", "model_probe_error:ReadTimeout",

@@ -38,7 +38,7 @@ from contextvars import ContextVar
 from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
-from ouroboros._outcome_tool_errors import SAFETY_HELD_STATUSES
+from ouroboros._outcome_tool_errors import HOST_INTERRUPTED, SAFETY_HELD_STATUSES
 from ouroboros.utils import append_jsonl, truncate_for_log
 
 CALL_STARTED = "tool_call_started"
@@ -46,8 +46,8 @@ CALL_SETTLED = "tool_call"
 CALL_WAIT_ENDED = "tool_call_timeout"
 # What the host settles when the handler returned nothing (``host_settlement``): its own failure (``host_error``), or
 # a control that ended the call (Pause, Cancel, a deadline, the spend rail), named in the row's ``control_reason``.
-HOST_INTERRUPTED = "interrupted"
 HOST_SETTLED_STATUSES = frozenset({"host_error", HOST_INTERRUPTED})
+TOOL_NOT_STARTED = "not_started"  # a member its cut batch never reached: no attempt, so only its answer
 _HANDLED_TOOL_REFUSALS = frozenset({"git_error", "review_blocked"})
 # Words the interruption types also carry when the host itself failed and no control of the work ended the call: an
 # authority the send needs could not be read (the owner-Pause fence, the model-sleep authority, the launch lock) or the
@@ -231,6 +231,16 @@ def host_settlement(exc: BaseException) -> Dict[str, str]:
     return {"status": HOST_INTERRUPTED, "control_reason": reason}
 
 
+def batch_member_settlement(exc: BaseException, *, started: bool, skipped: bool = False) -> Dict[str, Any]:
+    """What ``exc`` ending a batch leaves of one member. An attempt repeats its own settlement as an error, marked
+    ``invocation_not_started`` when typed facts prove its handler never ran; a member the batch never reached
+    (``skipped``) had no attempt: ``not_started``, its batch's control named, for its answer alone."""
+    facts = host_settlement(exc)
+    if skipped:
+        return {**facts, "status": TOOL_NOT_STARTED}
+    return {**facts, "is_error": True, **({} if started else {"invocation_not_started": True})}
+
+
 def claim_settlement(invocation: Optional[Dict[str, Any]]) -> bool:
     """Claim operation settlement once. A wait end never owns this fact."""
     if invocation is None:
@@ -277,6 +287,8 @@ def logical_calls(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
                                            "args": row.get("args")}
             calls.append(call)
         key = slot.get(str(row.get("type") or ""), "settled")
+        if key == "settled" and row.get("status") == "host_error":
+            call["host_error_seen"] = True  # a provisional error a real settlement may supersede, as the live card saw
         held = call.get(key)
         if held is None or (key == "settled" and held.get("status") in HOST_SETTLED_STATUSES
                             and row.get("status") not in HOST_SETTLED_STATUSES):
@@ -318,6 +330,9 @@ def replay_evidence(drive_root: pathlib.Path, task_id: str, want: int = 200, *, 
                 observations.append({**base, "fact": fact, "live": False,
                     "receipt": base["receipt"] or row.get("completion_control") is True,
                     "hostError": row.get("status") == "host_error",
+                    **({"notStarted": True} if slot == "settled" and row.get("invocation_not_started") is True else {}),
+                    **({"hadHostError": True} if slot == "settled" and call.get("host_error_seen")
+                       and row.get("status") != "host_error" else {}),
                     # The row's own recorded host time, as written; a row without one stays without
                     # (never reconstructed), so a reader can order a call by its first observation.
                     **({"ts": row["ts"]} if isinstance(row.get("ts"), str) and row["ts"] else {}),

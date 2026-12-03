@@ -6,6 +6,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 
+from ouroboros.contracts.realtime import RealtimeSetupError
+
+
 def recovery_refusal(task, turn):
     """A persisted transport intent cannot recreate its process-local authority."""
     request = (task.get("metadata") or {}).get("execution_transport")
@@ -46,6 +49,13 @@ class RealtimeTurn:
         from ouroboros.capability_evidence import record_route_facts
         evidence = record_route_facts(DATA_DIR, **args, facts=self.catalog_model.facts)
         limit = resolve_response_limit(DATA_DIR, **args, allow_fetch=False)
-        scope = self.observation_fingerprint()
+        try:
+            scope = self.observation_fingerprint()
+        except RealtimeSetupError as exc:
+            if exc.code != "credential_source":
+                raise
+            # The key moved after admission: the route stays this call's, its evidence unknown, so the connection's
+            # own credential read gives the owner that refusal rather than a fit on another route.
+            scope = ""
         route["window_observation_fp"] = scope
         return route, replace(evidence, route_fp=scope, response_limit=asdict(limit))
