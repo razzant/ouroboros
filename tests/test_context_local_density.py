@@ -1023,6 +1023,98 @@ def test_a_cloud_reviewers_receipt_outlives_the_local_wakes_that_fill_its_models
         assert [pair["route_fp"] for pair in bucket["pairs"]] == [remote] and "held" not in bucket
 
 
+GEMMA_RECEIPTS = ((45_634, 67_973), (49_083, 59_380))  # two accepted local own wakes (estimate, real) Astra replays
+
+
+@pytest.mark.parametrize("scenario", ["equal", "lower", "return"])
+def test_the_reviewers_own_five_remote_receipts_outlive_every_writer(routes, monkeypatch, tmp_path, scenario):
+    """Astra r23, through both settled-attempt writers and the plan seat's admission. ``held`` kept the densest five
+    rows a LOCAL row dropped. (equal, lower) Five remote receipts were held when a sixth came on day 89 at the same or
+    a lower density; five local wakes later the sort kept the older five, and once they expired the reviewer fell to
+    the cold 1.65 (limit 58 181) and refused a 60 000-token packet the development branch admits at 61 381.
+    (return) A REMOTE writer dropped a denser remote receipt after four local wakes and held nothing, so the reviewer
+    took the lighter receipt's 80 000 and admitted a 70 000 estimate that the pinned Qwen tokenizer counts at 141 487
+    for a 128 000 window (the development branch and r21 refuse it at 61 381 and 64 245). Now the reviewer keeps its
+    own five whoever writes: the densest fresh remote receipt and the four newest of the rest, held where ``pairs``,
+    the development branch's five, no longer has them."""
+    import socket
+    from datetime import datetime, timedelta, timezone
+
+    from ouroboros import context_anchor, reviewer_window
+    from ouroboros.provider_models import normalize_model_identity
+    from ouroboros.tools.plan_review_runtime import plan_slot_fit
+    from tests.test_context_anchor import _plan
+
+    model = "qwen/qwen3.5-9b" if scenario == "return" else "google/gemini-4-hydrogen"
+    remote, local = (ce.route_fingerprint(provider=provider, base_url="", model=model) for provider in ("openrouter",
+                                                                                                         "local"))
+    start = datetime(2026, 12 if scenario == "return" else 8, 1, tzinfo=timezone.utc)
+    clock = [start]
+    monkeypatch.setattr(ce, "utc_now", lambda: clock[0])
+    monkeypatch.setattr(ce, "utc_now_iso", lambda: clock[0].isoformat())
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda *_args, **_kw: 128_000)
+    monkeypatch.setattr(socket.socket, "connect", lambda *_args: pytest.fail("offline"))
+    seat = SimpleNamespace(slot_id="packet", model=model, effort="high", use_local=False, retrieves=False)
+
+    def at(hours, minutes=0, seconds=0):
+        clock[0] = start + timedelta(hours=hours, minutes=minutes, seconds=seconds)
+
+    def settled(provider, estimate, real):  # the attempt's own witness, then its accepted request's anchor
+        route_fp = remote if provider == "openrouter" else local
+        physical = SimpleNamespace(view_kind="own_wake", route_fp=route_fp, window_witness_bound=True,
+                                   window_observation_fp=route_fp, first_contact_plan=None,
+                                   response_reserve_tokens=8_192)
+        request = SimpleNamespace(provider=provider, model="local-model" if provider == "local" else model,
+                                  prompt_tokens_bounded_estimate=estimate, prompt_tokens_estimate=estimate,
+                                  physical_context=physical, drive_root=str(tmp_path), max_completion_tokens=8_192)
+        usage = {"prompt_tokens": real, "completion_tokens": 1, "provider": provider}
+        ce.observe_token_density(request, usage, drive_root_resolver=lambda _root: tmp_path)
+        plan = replace(_plan(model=model, provider=provider, window=80_000 if provider == "local" else 128_000),
+                       view_kind="own_wake", route_fp=route_fp, window_witness_bound=True)
+        context_anchor.record_input_anchor({"_last_round_cache_usage": usage}, plan, round_idx=1,
+                                           estimate_tokens=estimate)
+
+    def admitted(chars):
+        return bool(plan_slot_fit([seat], prompt_chars=chars, slot_prompt_chars={"packet": chars})[0])
+
+    def bucket():
+        return ce._read(tmp_path)["token_density"][normalize_model_identity(model)]
+
+    if scenario == "return":
+        settled("openrouter", 48_779, 69_418)  # 1.4231: a 70 000 estimate is over its limit, 64 245
+        assert not admitted(280_000)
+        for minute, receipt in enumerate(GEMMA_RECEIPTS * 2, 1):
+            at(0, minute)
+            settled("local", *receipt)
+        assert not admitted(280_000)
+        at(0, 5)
+        settled("openrouter", 48_779, 46_852)  # the lighter receipt: 0.9605
+        assert not admitted(280_000)  # 254338ab: its 80 000 admitted a request over the whole window
+        assert ce.resolve_review_token_density(tmp_path, model) == pytest.approx((69_418 / 48_779 * 1.05, "measured"))
+        assert [pair["route_fp"] for pair in bucket()["pairs"]] == [local, remote, local, local, local]
+        assert [pair["prompt_tokens"] for pair in bucket()["held"]] == [69_418]
+        return
+    fresh = 48_000 if scenario == "equal" else 45_500
+    for receipt in range(5):  # five remote receipts, seven hours apart
+        at(7 * receipt)
+        settled("openrouter", 50_000, 48_000)
+    for wake, hours in enumerate((48, 89 * 24)):  # five local wakes after the five, then after a sixth on day 89
+        if wake:
+            at(hours)
+            settled("openrouter", 50_000, fresh)
+        for minute in range(1, 6):
+            at(hours, minute)
+            settled("local", *GEMMA_RECEIPTS[(minute - 1) % 2])
+        assert admitted(240_000)
+    at(90 * 24 + 28, 0, 1)  # the first five expired a second ago; the sixth is 52 hours old
+    assert admitted(240_000)  # 254338ab: the cold 1.65, 58 181, under the 60 000 the development branch admits
+    assert ce.resolve_review_token_density(tmp_path, model) == pytest.approx((fresh / 50_000 * 1.05, "measured"))
+    assert [pair["route_fp"] for pair in bucket()["pairs"]] == [local] * 5  # the development branch's five
+    day89 = (start + timedelta(hours=89 * 24)).isoformat()
+    assert (fresh, day89) in {(pair["prompt_tokens"], pair["observed_at"]) for pair in bucket()["held"]}
+
+
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 
