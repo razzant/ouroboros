@@ -459,8 +459,10 @@ ROOM_BAR = """([room, lift]) => {
         strip: strip.content, strip_height: parseFloat(strip.height) };
 }"""
 # Scrolls the feed until a message's action (Reply, Copy and the like) has its middle `dy` px below the capsule row's
-# lower side (negative: inside the row) where a press at that middle would reach it, and returns the point (or null).
-# Each `dys` offset is tried on the newest actions first.
+# lower side (negative: inside the row) and returns a point on it, between two of the bar's capsules (in a gap of the
+# row, clear of both by a finger's reach where the pointer is coarse), where a press would reach the action: the gaps
+# are read from the capsules' own boxes, so the point does not hang on where a caption happens to put one. Each `dys`
+# offset is tried on the newest actions first; null when no action crosses a gap.
 EXPOSE = """async ([room, dys]) => {
     const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     const scope = room === 'project' ? document.querySelector('#project-panel') : document.querySelector('#page-chat');
@@ -468,21 +470,25 @@ EXPOSE = """async ([room, dys]) => {
     const bar = scope.querySelector(room === 'project' ? '.project-panel-bar' : '.chat-page-header');
     const edge = bar.querySelector(':scope > .room-edge[data-edge="tint"]').getBoundingClientRect().bottom;
     const capsules = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill, .app-page-title-row')]
-        .filter((c) => c.getClientRects().length).map((c) => c.getBoundingClientRect());
+        .filter((c) => c.getClientRects().length).map((c) => c.getBoundingClientRect()).sort((a, b) => a.left - b.left);
     const reach = matchMedia('(pointer: coarse)').matches ? 8 : 0;
+    const gaps = [];
+    let end = bar.getBoundingClientRect().left;
+    for (const c of capsules) { if (c.left - end > 2 * reach + 1) gaps.push([end + reach, c.left - reach]); end = Math.max(end, c.right); }
+    if (bar.getBoundingClientRect().right - end > 2 * reach + 1) gaps.push([end + reach, bar.getBoundingClientRect().right - reach]);
     const actions = [...feed.querySelectorAll(':is(.chat-message-actions, .system-message-actions) button')].reverse();
     for (const dy of dys) for (const action of actions) {
         if (!action.getClientRects().length) continue;
         let r = action.getBoundingClientRect();
+        const crossing = gaps.find(([a, b]) => r.left + 2 < b && a < r.right - 2);
+        if (!crossing) continue;
         feed.scrollTop += r.top + r.height / 2 - (edge + dy);
         await frames();  // a row asleep off screen (chat_row_sleep.js) wakes for hit testing at the next frame
         r = action.getBoundingClientRect();
-        const x = r.left + r.width / 2, y = r.top + r.height / 2;
+        const y = r.top + r.height / 2;
         if (Math.abs(y - (edge + dy)) > 1) continue;
-        if (!action.contains(document.elementFromPoint(x, y))) continue;
-        // Clear of every capsule by a finger's reach (ui.css .ui-hit-area: 8 px past a control), so the engine's tap
-        // adjustment does not snap the press onto one.
-        if (capsules.every((c) => x < c.left - reach || x > c.right + reach)) return { x, y, name: action.className };
+        const x = (Math.max(r.left + 2, crossing[0]) + Math.min(r.right - 2, crossing[1])) / 2;
+        if (action.contains(document.elementFromPoint(x, y))) return { x, y, name: action.className };
     }
     return null;
 }"""
@@ -502,6 +508,9 @@ FOCUS = """(room) => { const scope = room === 'project' ? document.querySelector
     return { name: el.className || el.localName, below: el.getBoundingClientRect().top - bar.bottom }; }"""
 
 
+NOON = datetime(2026, 12, 3, 12, 15, tzinfo=timezone.utc)
+
+
 # A phone's Project bar leaves 8 px between its capsules, where a finger's press snaps onto a capsule anyway: its narrow
 # room is pressed with a mouse (a narrow browser window), whose press lands where it is aimed.
 @pytest.mark.parametrize("width,room,host,touch", [(1100, "main", "", False), (1440, "project", "", False),
@@ -513,8 +522,14 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
     the capsules' lower side and no further, so a control just below it keeps its press and a capsule its own. The
     keyboard never leaves a focused feed control behind the bar, and a wheel over the feed scrolls it (DESIGN "A room's
     edges")."""
-    page = shell_ui["new_page"](viewport={"width": width, "height": 844}, has_touch=touch)
-    Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")})
+    page = shell_ui["new_page"](viewport={"width": width, "height": 844}, has_touch=touch, timezone_id="UTC")
+    transport = Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")})
+    # One clock and one next wake, so the consciousness chip says the same words at any hour the suite runs (a wake on
+    # the next day adds its date and widens the chip).
+    page.clock.set_fixed_time(NOON)
+    census = transport.body
+    transport.body = lambda **kwargs: {**census(**kwargs), "bg_consciousness_state": describe_consciousness_state(
+        {"next_wake_at": (NOON + timedelta(hours=1)).isoformat()}, True)}
     page.add_init_script(f"({PRESSES})()")
     facts = {"engine": shell_ui["engine"], "width": width, "room": room, "host": host, "touch": touch}
     feed = "#project-panel .chat-messages" if room == "project" else "#chat-messages"
