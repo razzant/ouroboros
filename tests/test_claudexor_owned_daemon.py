@@ -3260,6 +3260,8 @@ def test_daemon_env_strips_serving_ouroboros_roots_and_preserves_host_and_locato
         "_PYI_APPLICATION_HOME_DIR", task_scope,
     ):
         assert forbidden not in env, f"{forbidden} leaked into claudexord env"
+    # Windows reads every environment name back upper-cased: the task marker is gone in either spelling.
+    assert task_scope.upper() not in {key.upper() for key in env}, "the task scope marker leaked into claudexord env"
     assert str(repo_dir) not in env.get("PYTHONPATH", "").split(os_mod.pathsep)
     assert str(user_py) in env.get("PYTHONPATH", "").split(os_mod.pathsep)
     # With isolated HOME under this scrubbed env, launch_roots resolves away from live_data:
