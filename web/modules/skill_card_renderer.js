@@ -19,6 +19,7 @@ import {
     safeExternalHrefAttr as safeExternalUrl,
 } from './utils.js';
 import { installedTime } from './ui_helpers.js';
+import { SHELL_ICONS } from './page_icons.js';
 import { revealPastFade } from './scroll_fade.js';
 import { HELD_LINES } from './holds.js';
 import { hasSemanticVerdict, lifecycleMeta } from './review_presentation.js';
@@ -837,7 +838,7 @@ function menuHtml(skill, { reviewing, repairing, submit, settings = false, reaso
     } else if (skill.removal === 'delete') {
         items.push(`<button type="button" role="menuitem" class="skills-menu-item skills-delete-local" ${actionAttrs(skill.name, 'delete', `data-payload-root="${escapeHtml(skill.payload_root || '')}"`)}>Delete</button>`);
     }
-    return `<div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More actions for ${name}" aria-haspopup="menu" aria-expanded="false" data-skill-menu-trigger>⋮</button><dialog class="skills-card-menu-dialog" role="menu">${items.join('')}</dialog></div>`;
+    return `<div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="More actions for ${name}" title="More actions for ${name}" aria-haspopup="menu" aria-expanded="false" data-skill-menu-trigger>${SHELL_ICONS.more}</button><dialog class="skills-card-menu-dialog" role="menu">${items.join('')}</dialog></div>`;
 }
 
 function contributionVisibilityHtml(skill, options = {}) {

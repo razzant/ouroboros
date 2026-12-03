@@ -271,9 +271,9 @@ def test_legacy_and_scoped_receipts_keep_append_order_through_compaction(tmp_pat
 
 
 def test_annotation_compaction_asks_the_store_once_however_many_messages_it_keeps(tmp_path, monkeypatch):
-    """Past the threshold every append compacts. A transaction per annotated message cost the owner's busy server
-    seconds an append (each releases the GIL; 823 messages, 14.11); one statement asks for every source, and the
-    rows kept stay the per-message answer: each source's newest act, none of an absent source."""
+    """On a due compaction, one indexed statement checks all source IDs instead
+    of a transaction per message. The kept rows agree with the latest receipt
+    per act; an absent source contributes no rows."""
     from ouroboros import chat_annotations as journal
 
     counts = []

@@ -7,15 +7,18 @@ import {
     catalogNeedsText, catalogWhoHtml, chipHtml, declaredPermissionWords, factsText, officialMarkHtml, officialPromise, permissionWords, popularityText, relativeAge,
     routeExternalLink, skillDoorNameHtml, sourceAboutText, statusHtml, trayHtml, trustSentence, trustValueText, versionText,
 } from '../modules/skill_presentation.js';
+import { doorSignHtml } from '../modules/page_icons.js';
 
 const NOW = Date.parse('2026-10-17T15:00:00Z');
 
-test('a door name joins its › to its last character, a whole grapheme, in one run that does not break', () => {
-    // é written as e and a combining acute: the run takes both, so the › never stands apart from the letter it follows.
-    assert.equal(skillDoorNameHtml({ name: 'Cafe\u0301' }), '<span data-i18n-authored>Caf</span><span class="skills-card-name-end">'
-        + '<span data-i18n-authored>e\u0301</span><span class="skills-card-name-more" aria-hidden="true">›</span></span>');
-    assert.equal(skillDoorNameHtml({ name: 'x', title: '<b>' }), '<span data-i18n-authored>&lt;b</span><span class="skills-card-name-end">'
-        + '<span data-i18n-authored>&gt;</span><span class="skills-card-name-more" aria-hidden="true">›</span></span>', 'the title, escaped');
+test('a door name joins its sign to its last character, a whole grapheme, in one run that does not break', () => {
+    // é written as e and a combining acute: the run takes both, so the sign never stands apart from the letter it follows.
+    // The sign is the shared drawn chevron (the skill's sheet opens over this page), never a typed ›.
+    assert.equal(skillDoorNameHtml({ name: 'Cafe\u0301' }), '<span data-i18n-authored>Caf</span><span class="ui-door-end">'
+        + `<span data-i18n-authored>e\u0301</span>${doorSignHtml()}</span>`);
+    assert.equal(skillDoorNameHtml({ name: 'x', title: '<b>' }), '<span data-i18n-authored>&lt;b</span><span class="ui-door-end">'
+        + `<span data-i18n-authored>&gt;</span>${doorSignHtml()}</span>`, 'the title, escaped');
+    assert.match(doorSignHtml(), /^<span class="ui-door-sign" aria-hidden="true"><svg [^>]*data-glyph="fluent"/);
 });
 
 test('ages read as people say them', () => {

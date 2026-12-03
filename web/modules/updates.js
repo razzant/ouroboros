@@ -332,20 +332,12 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
 // The description arrives with status as `letter`. Main can write it independently or at the owner's
 // request. A check alone records facts. After Apply, the same text becomes history with its own range.
 
-// Hide this section for unmanaged checkouts and during the served-SHA reload.
-// An unchecked or unreadable channel can still have a saved description: keep
-// its text and writer visible without labelling that text as current.
-const LETTER_HIDDEN_VERDICTS = new Set(['unmanaged']);
-const LETTER_HIDDEN_PHASES = new Set(['restarting']);
 const LETTER_BUSY_PHASES = new Set(['preflighting', 'updating', 'restarting']);
-const LETTER_RELATIONS = new Set(['pending', 'applied', 'superseded', 'other']);
 // The request's own task statuses during which it may still save, and what each says: only `running` writes; the rest
 // wait to run (paused or held among them: the task's door shows which), were interrupted, or are asked to stop.
 const LIVE_REQUEST_STATUSES = new Map([['requested', 'is waiting to run'], ['scheduled', 'is waiting to run'],
     ['running', 'is still running'], ['interrupted', 'was interrupted'], ['cancel_requested', 'has been asked to stop']]);
-// `applied` is the one relation whose label changes: the running version IS the description's target, so the text is
-// history, not a preview. Text of another range than the update the section concerns reads "Earlier update", of
-// that target from another base "Different range", whether or not an update is on offer.
+// Applied prose is history, even when the running commit is the merge that adopted its target.
 const LETTER_LABELS = { pending: "What's new", applied: 'What changed in this version', superseded: "What's new", other: "What's new" };
 
 function noLetterView() {
@@ -357,26 +349,43 @@ const shortRange = (key) => (key?.base_sha && key?.target_sha
     ? `${String(key.base_sha).slice(0, 8)} → ${String(key.target_sha).slice(0, 8)}` : '');
 const sameRange = (a, b) => Boolean(a?.base_sha && a?.target_sha
     && a.base_sha === b?.base_sha && a.target_sha === b?.target_sha);
+const fitsFeed = (key, seen) => ['update_channel', 'target_ref'].every((field) =>
+    !key?.[field] || !seen?.[field] || key[field] === seen[field]);
+// One release line: its channel, and a branch channel's ref; Stable names each release by its own tag ref
+// (supervisor/update_source.py), so there the channel alone is the line.
+const sameLine = (key, checked) => Boolean(key?.update_channel && key.update_channel === checked?.update_channel
+    && (key.update_channel === 'stable' || (key.target_ref && key.target_ref === checked.target_ref)));
 
 function requestView(letter) {
     const request = letter?.request;
     if (!request?.task_id) return null;
-    const status = String(request.status || 'unknown');
+    const unobserved = request.status === 'running' && request.execution_observation === 'unknown';
+    const unknown = request.stop_state === 'unknown' || (unobserved && !request.stop_state && request.cancel_state !== 'pending');
+    const status = String(unknown ? 'unknown' : request.status || 'unknown');
     return { taskId: String(request.current_task_id || request.task_id), mode: String(request.mode || ''), key: request.key || {},
-        requestedAt: String(request.requested_at || ''), status, saved: request.saved === true,
-        live: LIVE_REQUEST_STATUSES.has(status), unknown: status === 'unknown',
+        requestedAt: String(request.requested_at || ''), replacesRevision: request.replaces_revision, status, saved: request.saved === true,
+        live: LIVE_REQUEST_STATUSES.has(status) && !request.stop_state && !unobserved, unknown: status === 'unknown', stop: request.stop_state,
         stopping: request.cancel_state === 'pending' || status === 'cancel_requested',
         held: LIVE_REQUEST_STATUSES.has(status) || status === 'unknown' };
 }
 
-// A failed letter projection still delivers current update and Apply facts. Only the previously
-// displayed prose, its provenance and its writer's identity can stand in for the unread record.
-export function retainUnreadLetter(status, previous) {
+// A failed source read can still read the local writer. Keep only prose the previous view showed
+// and do not carry it into a different known offer or feed. A readable null still clears it.
+export function retainUnreadLetter(status, previous, receipt = null) {
     const prior = previous?.letter;
-    if (!status.letter_unavailable || !prior) return status;
-    const { text, key, revision, author, author_version, target_version, written_at, request } = prior;
-    return { ...status, letter: { text, key, revision, author, author_version, target_version, written_at,
-        request: requestView(prior)?.held ? { ...request, status: 'unknown' } : request } };
+    if (!prior || (!status.letter_unavailable && (!status.letter || (status.check_ok !== false && !statusReadFailed(status))))) return status;
+    const shown = updateLetterView(previous, '', { taskId: receipt?.taskId, replacesRevision: receipt?.replacesRevision });
+    const { key, revision, author, author_version, target_version, written_at, request,
+        relation, description_current, checked_key, qualification } = prior;
+    const offered = { base_sha: status.running_sha ?? status.current_sha, target_sha: status.checked_target_sha || status.latest_sha };
+    const sameOffer = !status.available || sameRange(shown.partialFor || (description_current && key), offered);
+    const observedFeed = prior.observedFeed || { update_channel: previous.update_channel, target_ref: previous.target_ref };
+    const kept = sameOffer && fitsFeed(observedFeed, status.update_channel === 'stable' ? { update_channel: 'stable' } : status);
+    return { ...status, letter: { text: kept ? shown.markdown : '', key, revision, author, author_version, target_version,
+        written_at, relation, description_current, checked_key, qualification, observedOffer: kept ? shown.partialFor : null,
+        observedFeed: kept ? observedFeed : null,
+        request: !status.letter_unavailable ? status.letter.request
+            : requestView(prior)?.held ? { ...request, status: 'unknown', stop_state: undefined } : request } };
 }
 
 // A whole read failed. Keep the last attempt as presentation only: no live transaction,
@@ -408,23 +417,27 @@ function writerNote(request, own, replacing) {
     const range = own ? '' : shortRange(request.key), of = range ? ` of ${range}` : '', id = request.taskId;
     if (request.unknown) return `The description task’s status is unknown (task ${id}); no new author will be `
         + `requested until its status can be read.${range ? ` That task covers ${range}.` : ''}`;
-    const state = request.stopping ? 'has been asked to stop' : LIVE_REQUEST_STATUSES.get(request.status);
+    const state = request.stopping ? 'has been asked to stop' : ({ held: 'is on hold', pausing: 'is being paused' })[request.stop]
+        || LIVE_REQUEST_STATUSES.get(request.status);
     const asked = attemptTime(request.requestedAt), what = `description${of}${asked ? ` you asked for on ${asked}` : ''}`;
     if (request.saved) return `Ouroboros saved the description${of}; its task (${id}) ${state}.`;
-    return `${request.status === 'running' && !request.stopping ? `Ouroboros is writing the ${what}` : `The ${what} is `
+    return `${request.status === 'running' && !request.stop && !request.stopping ? `Ouroboros is writing the ${what}` : `The ${what} is `
         + `not saved yet; its task ${state}`} (task ${id}).${replacing ? ' The displayed text stays until its replacement is saved.' : ''}`;
 }
 
 // A press that got no usable answer. Only an answer that establishes the refusal says nothing was asked: a 400, or the
-// endpoint's own 409/503 facts (reason, legal_ranges, a running task). Any other failure (a 500, a gateway's error, an
-// unreadable or missing answer) may come after the admission, so its outcome stays unknown beside any writer the
-// status shows, and nothing is sent again.
+// endpoint's own 409/503 facts (reason, legal_ranges, a running task). A 503 task_status_unknown is shown in the
+// endpoint's own words, which name the writer whose status could not be read. Any other
+// failure (a 500, a gateway's error, an unreadable or missing answer) may come after the admission, so its outcome
+// stays unknown beside any writer the status shows, and nothing is sent again.
 export function requestFailureText(err) {
     const body = err?.body && typeof err.body === 'object' ? err.body : {};
+    const detail = String(err?.message || (err?.status ? `HTTP ${err.status}` : 'no readable answer'));
+    const said = /[.!?…]$/.test(detail) ? detail : `${detail}.`;
+    if (err?.status === 503 && body.reason === 'task_status_unknown') return said;
     const refused = err?.status === 400
         || ([409, 503].includes(err?.status) && Boolean(body.reason || body.legal_ranges || body.task_id));
-    const detail = String(err?.message || (err?.status ? `HTTP ${err.status}` : 'no readable answer'));
-    return refused ? `Could not request a description: ${/[.!?…]$/.test(detail) ? detail : `${detail}.`}`
+    return refused ? `Could not request a description: ${said}`
         : `This press received no confirmation (${detail}); whether it requested a description is unknown.`;
 }
 
@@ -454,87 +467,94 @@ export function headlineAction(verdict, letter, { taskId, pending } = {}) {
     return { ...choice, disabled: true, label: checkingDescription(pending) ? 'Checking…' : choice.label };
 }
 
-/** Project the panel's description and one section action from status and the client phase.
- * Check and describe follows the new offer; Write uses retained material after Apply. A held writer
- * permits Check alone. Omit an action already in the headline, and keep Rewrite in Details bound to
- * the shown text. A 'none' section is hidden; 'empty' can still show a request or a read failure.
- */
+/** The section projects one saved text, one offer and one writer. Write after Apply uses retained material.
+ * A held writer allows Check alone. The section never repeats the headline's action. `none` hides the
+ * section, while `empty` can still show the request or the failure that left the update without prose. */
 export function updateLetterView(data = {}, phase = '', operation = {}) {
-    // No record yet still offers Check and describe for an update on offer: the server checks the range.
     const letter = data?.letter && typeof data.letter === 'object' ? data.letter : {};
-    if (LETTER_HIDDEN_PHASES.has(phase)) return noLetterView();
+    if (phase === 'restarting') return noLetterView();
     const verdict = updateVerdict(data, phase);
-    if (LETTER_HIDDEN_VERDICTS.has(verdict.state)) return noLetterView();
+    if (verdict.state === 'unmanaged') return noLetterView();
     const unknownOffer = verdict.state === 'unchecked' || verdict.state === 'unknown';
 
-    const markdown = String(letter.text || '').trim();
-    const state = letter.state === 'failed' ? 'failed' : (markdown ? 'ready' : 'empty');
+    const savedText = String(letter.text || '').trim();
+    const key = letter.key, checked = letter.checked_key, facts = letter.qualification;
     const runningBase = String(data.running_sha ?? data.current_sha ?? '');
     const latestTarget = String(data.checked_target_sha || data.latest_sha || '');
     const checkedRange = { base_sha: runningBase, target_sha: latestTarget };
-    const canDescribe = data.available === true;
-    const offered = canDescribe && runningBase && latestTarget && runningBase !== latestTarget
-        && (!letter.checked_key || sameRange(letter.checked_key, checkedRange))
-        ? { ...(letter.checked_key || {}), ...checkedRange } : null;
-    // Two different checked SHAs do not prove an incoming change (a merge may already hold its target). With nothing
-    // on offer, Write follows the material retained for exactly the checked target: a check stores it only for a
-    // non-empty range and keeps it after apply. It names what to describe, not what the server adopted.
+    const readable = data.check_ok !== false && !statusReadFailed(data);
+    const canDescribe = readable && data.available === true;
+    const liveRange = canDescribe && runningBase && latestTarget && runningBase !== latestTarget
+        && data.latest_sha !== '' && (!data.latest_sha || data.latest_sha === latestTarget);
+    const offered = liveRange && (!checked || (sameRange(checked, checkedRange) && fitsFeed(checked, data)))
+        ? { ...checked, ...checkedRange } : null;
+    const level = readable && data.available === false && (data.check_ok === true || data.checked_at);
+    const history = level && runningBase && latestTarget; // Only known pins grant range-dependent actions.
+    // The last observation stands in where this answer says nothing: a status read or a check that failed.
+    const observation = data.letter_unavailable || (!readable && 'observedOffer' in letter);
+    const observed = observation && !readable;
+    // Apply and the card share the server's whole-range comparison, independent of VERSION, checkout and fact writes.
+    const exact = liveRange && sameRange(key, checkedRange) && letter.description_current === true && letter.relation !== 'applied';
+    const qualified = !observation && offered && sameRange(facts, offered); // Only this check's range speaks over review.
+    // An earlier package of this line covers part of the offer only by the check's positive witness (`target_in_offer`).
+    // An unread letter keeps the offer its last view showed, as an observation that grants no action of its own.
+    const partialFor = offered && savedText && letter.target_in_offer === true && key?.base_sha === runningBase
+        && sameLine(key, checked) ? offered
+        : observation && (observed || sameRange(letter.observedOffer, offered)) ? letter.observedOffer || null : null;
+    const request = requestView(letter);
+    const held = request?.held || operation.taskId;
+    // A pending press hides only its own earlier text; a readable writer supersedes that press and any receipt.
+    const revisionToReplace = request?.held && !data.letter_unavailable
+        ? (request.saved ? undefined : request.replacesRevision)
+        : operation.pressRevision ?? operation.replacesRevision;
+    const refreshing = partialFor && Number.isInteger(revisionToReplace) && revisionToReplace === letter.revision;
+    const markdown = !refreshing && (exact || partialFor || level || observed) ? savedText : '';
+    const state = letter.state === 'failed' ? 'failed' : (markdown ? 'ready' : 'empty');
+    // A level check can name a merge holding its official target. Only retained material gives Write a range there.
     const materialKey = letter.material?.key;
-    const consumed = !data.available && materialKey?.base_sha && materialKey.base_sha !== materialKey.target_sha
+    const consumed = history && materialKey?.base_sha && materialKey.base_sha !== materialKey.target_sha
         && materialKey.target_sha === latestTarget
         && (!data.update_channel || materialKey.update_channel === data.update_channel)
         && (!data.target_ref || materialKey.target_ref === data.target_ref) ? materialKey : null;
-    const request = requestView(letter);
-    if (!data.letter_unavailable && !markdown && !canDescribe && !consumed && !request?.held && state !== 'failed') return noLetterView();
-    // The host's own fact about the update on offer, whatever text is shown and whether or not one exists:
-    // only the check facts of exactly that range speak for it.
-    const over = offered && sameRange(letter.qualification, offered) ? updateOverReview(letter.qualification) : null;
+    if (!observation && !markdown && !canDescribe && !consumed && !held && state !== 'failed') return noLetterView();
+    const over = qualified ? updateOverReview(facts) : null;
 
-    const relation = markdown && LETTER_RELATIONS.has(letter.relation) ? letter.relation : (markdown ? 'other' : '');
+    const relation = markdown ? (Object.hasOwn(LETTER_LABELS, letter.relation) && !(level && !history) ? letter.relation : 'other') : '';
     const meta = {
-        authorVersion: String(letter.author_version || ''),
-        targetVersion: String(letter.target_version || ''),
-        writtenAt: String(letter.written_at || ''),
-        ageText: relativeAge(letter.written_at),
+        authorVersion: markdown ? String(letter.author_version || '') : '',
+        targetVersion: markdown ? String(letter.target_version || '') : '',
+        writtenAt: markdown ? String(letter.written_at || '') : '',
+        ageText: markdown ? relativeAge(letter.written_at) : '',
     };
-    // The server compares the shown text's complete source range. Neither the
-    // version label, a newer post-merge run nor mutable checkout HEAD moves it.
-    const descriptionCurrent = letter.description_current === true;
+    const descriptionCurrent = Boolean(markdown && !observation && (exact || (history && letter.description_current === true)));
     const failedKey = letter.latest_failed_key;
-    const failure = state === 'failed' && !descriptionCurrent && (!failedKey
-        || (failedKey.base_sha === runningBase && failedKey.target_sha === latestTarget))
+    const failure = readable && state === 'failed' && !descriptionCurrent
+        && (!failedKey || (sameRange(failedKey, checkedRange) && fitsFeed(failedKey, data)))
         ? { kind: String(letter.error_kind || ''), text: String(letter.error_text || ''),
             failedAt: String(letter.failed_at || ''), key: failedKey || null } : null;
-    // The range the section concerns: the update on offer, else its retained material, else the shown text's own.
-    const writeKey = offered || consumed || (markdown && letter.key?.base_sha ? letter.key : null);
-    // Which text this is and who writes are two comparisons with the package found (the update on offer, also when only
-    // the status's own check names it, else the retained material); another start makes another range for one target.
-    // The host's description_current (the text's range is the running base to the checked target) settles the first.
-    const found = offered || consumed || (canDescribe && !unknownOffer && runningBase && latestTarget
-        && runningBase !== latestTarget ? checkedRange : null), subject = found || writeKey;
-    const otherRange = Boolean(markdown && !descriptionCurrent && subject && !sameRange(letter.key, subject));
-    const otherBase = Boolean(otherRange && letter.key?.target_sha === subject.target_sha);
-    const movedPast = Boolean(markdown && !found && !unknownOffer && !descriptionCurrent && relation !== 'applied');
-    const rewriting = Boolean(writeKey && markdown && sameRange(letter.key, writeKey));
-    const held = request?.held || operation.taskId;
+    const found = offered || (exact ? key : consumed), writeKey = found || (history && markdown && key?.base_sha ? key : null);
+    const otherRange = Boolean(markdown && !descriptionCurrent && found && !sameRange(key, found));
+    const otherBase = otherRange && key?.target_sha === found.target_sha;
+    const movedPast = Boolean(markdown && history && !found && !descriptionCurrent && relation !== 'applied');
     const busy = Boolean(operation.pending) || !(DESCRIBING_CHECKS.has(verdict.state)
         || verdict.state === 'available' || verdict.state === 'available_unsafe');
     let action = null;
     if (held) {
         if (verdict.action?.id !== 'check') action = { id: 'check', label: 'Check', disabled: busy };
     } else if (canDescribe && headlineAction(verdict, letter, operation)?.id !== 'describe') {
-        action = { id: 'describe', label: 'Check and describe', disabled: busy };
-    } else if (writeKey && !rewriting && !offered) {
+        action = { id: 'describe', label: partialFor && !data.letter_unavailable ? 'Update description' : 'Check and describe',
+            disabled: busy };
+    } else if (consumed && !(markdown && sameRange(key, consumed)) && !data.letter_unavailable) {
         action = { id: 'write', mode: 'write', key: writeKey, label: 'Write description', disabled: busy };
     }
-    // Asking again for the shown text names its own range, an earlier update's included, whatever is on offer.
-    const rewrite = markdown && letter.key?.base_sha && letter.key?.target_sha && !held
-        ? { mode: 'rewrite', key: letter.key, label: 'Rewrite', disabled: busy } : null;
-    // A request writes the update the section concerns only for exactly its range; an ended one speaks only of that.
-    const samePackage = Boolean(request && sameRange(request.key, subject));
-    const ended = !data.letter_unavailable && samePackage ? endedRequestNote(request) : '';
+    const rewrite = markdown && (exact || history) && key?.base_sha && key?.target_sha && !held && !data.letter_unavailable
+        ? { mode: 'rewrite', key, label: 'Rewrite', disabled: busy } : null;
+    const samePackage = Boolean(request && sameRange(request.key, writeKey));
+    const ended = !observation && samePackage ? endedRequestNote(request) : ''; // Its end belongs to its own package.
+    const partialNote = markdown && partialFor
+        ? `This description covers an earlier update (${shortRange(key)}); changes found since are not in it.` : '';
     let textNote = '';
-    if (data.letter_unavailable) {
+    if (observation) {
         textNote = markdown ? 'Showing the last readable description until the next successful refresh.'
             : 'The next successful refresh will show whether a description is available.';
     } else if (failure) {
@@ -542,21 +562,20 @@ export function updateLetterView(data = {}, phase = '', operation = {}) {
         textNote = `Refresh failed${when ? ` on ${when}` : ''}. ${markdown ? 'Previous description kept.' : 'No description is available yet.'}`;
     } else if (!markdown) {
         textNote = request?.held ? '' : ended || 'No description of this update yet.';
-    } else if (otherRange) {
-        textNote = `This description covers ${otherBase ? 'the same target from another starting version'
-            : 'an earlier update'} (${shortRange(letter.key)}).`;
+    } else if (otherRange && !partialFor) {
+        textNote = otherBase
+            ? `This description covers the same target from another starting version (${shortRange(key)}).`
+            : `This description covers an earlier update (${shortRange(key)}).`;
     } else if (movedPast) {
         textNote = 'This description was written for an earlier update.';
-    } else if (offered && request?.held && !samePackage) textNote = 'This description covers the available update.';
+    } else if (exact && request?.held && !samePackage) textNote = 'This description covers the available update.';
     if (ended && markdown) textNote = textNote ? `${textNote} ${ended}` : ended;
-    // With no writer at all, an update on offer whose text is not the one shown is said to have none coming.
     const writer = data.letter_unavailable ? '' : writerNote(request, samePackage && !unknownOffer,
-        Boolean(markdown && request && sameRange(letter.key, request.key))) || (offered && markdown
-        && !sameRange(letter.key, offered) ? 'No request to describe the available update is open.' : '');
-    // A writer of another range holds the door; the update on offer is asked for by a press once that task ends.
-    const after = offered && request?.live && !samePackage && !(markdown && sameRange(letter.key, offered))
+        Boolean(markdown && request && sameRange(key, request.key)));
+    // Another range's known writer holds the door, including while it is paused.
+    const after = offered && request?.held && !request.unknown && !samePackage && !exact
         ? `The available update (${shortRange(offered)}) can be described once that task ends.` : '';
-    const note = [textNote, writer, after, !unknownOffer ? '' : verdict.state === 'unchecked'
+    const note = [textNote, partialNote, writer, after, !unknownOffer ? '' : verdict.state === 'unchecked'
         ? 'The selected channel has not been checked yet.' : 'The current update range is not known.'].filter(Boolean).join(' ');
 
     return {
@@ -566,10 +585,10 @@ export function updateLetterView(data = {}, phase = '', operation = {}) {
         meta,
         failure,
         descriptionCurrent,
-        label: (unknownOffer || data.letter_unavailable) && markdown ? 'Saved description' : otherBase ? 'Different range'
+        label: (observation || (level && !history)) && markdown ? 'Saved description' : otherBase ? 'Different range'
             : (otherRange || movedPast ? 'Earlier update' : (LETTER_LABELS[relation] || "What's new")),
-        note,
-        covers: markdown ? shortRange(letter.key) : '',
+        note, partialFor,
+        covers: markdown ? shortRange(key) : '',
         writeKey,
         action,
         rewrite,
@@ -608,8 +627,10 @@ export function restartStatusCanSettle(data, { afterBootNotice = false } = {}) {
 }
 
 // The live `log` frames of a task's own lifecycle: its start (agent.py), its end and a pause after it parked
-// (events_task_done.py, events_budget.py). A Pause or Stop request is a durable record only.
-const REQUEST_CUES = new Set(['task_started', 'task_done', 'budget_scope_paused']);
+// (events_task_done.py, events_budget.py), a Pause requested, settled, released or resumed (supervisor/owner_pause_control.py,
+// budget_resume.py) and a Stop requested (cancel_intents.py), from any window, before dispatch included.
+const REQUEST_CUES = new Set(['task_started', 'task_done', 'budget_scope_paused', 'owner_pause_requested',
+    'owner_pause_settled', 'owner_pause_released', 'owner_pause_resumed', 'cancel_intent']);
 
 // Updates is mounted for the SPA lifetime. Keep its reconnect episode local:
 // update_status_ready is transient and can arrive from the old generation, so
@@ -639,9 +660,9 @@ export function bindUpdateRefreshEvents({ ws, getPhase, reconcileRestart, loadSt
             loadStatus({ fetchRemote: false, preservePhase: true });
         }
     });
-    // The description task's own lifecycle frames cue a status read (its save sends update_progress_changed); a host
-    // retry's run under its own id with the request as root. The words follow that read, so a running task reads as
-    // running until it actually parks, and a Stop shows at the next status read (a frame, a reopen) as the host has it.
+    // The description task's own lifecycle frames cue one coalesced passive status read (its save sends
+    // update_progress_changed); a host retry's run under its own id with the request as root. The words follow that
+    // read, so a running task reads as running until it actually parks, and a Pause or Stop shows as the host has it.
     listen('log', (msg) => {
         const evt = msg?.data;
         const ids = getRequestTaskIds();
@@ -810,6 +831,7 @@ export function initUpdates({ mount, state, ws }) {
     const letterOverNames = page.querySelector('#updates-letter-over-names');
     const letterError = page.querySelector('#updates-letter-error');
     let pendingDescription = ''; // latest, check, write or rewrite, shared by both places a press can start
+    let pendingRefreshRevision; // Only the partial text visible at this window's press.
     let letterRefreshError = null;
     let letterRequestNotice = null; // this press's refusal or uncertainty
     let unrefreshedReceipt = null; // a confirmed reply stands until a successful status read
@@ -924,7 +946,8 @@ export function initUpdates({ mount, state, ws }) {
     }
 
     function descriptionOperation() {
-        return { pending: pendingDescription, taskId: unrefreshedReceipt?.taskId };
+        return { pending: pendingDescription, taskId: unrefreshedReceipt?.taskId,
+            pressRevision: pendingRefreshRevision, replacesRevision: unrefreshedReceipt?.replacesRevision };
     }
 
     function letterView() {
@@ -1054,6 +1077,7 @@ export function initUpdates({ mount, state, ws }) {
         letterRefreshError = null;
         letterRequestNotice = null;
         const statusAtPress = latestStatus;
+        pendingRefreshRevision = letterView().partialFor && statusAtPress?.letter?.target_in_offer === true ? statusAtPress.letter.revision : undefined;
         pendingDescription = 'latest';
         render();
         let reply = null;
@@ -1063,14 +1087,16 @@ export function initUpdates({ mount, state, ws }) {
         } catch (err) {
             recordDescriptionFailure(err);
         }
+        pendingRefreshRevision = undefined; // The press has answered; only its receipt or the actual writer can replace the text now.
         try {
             if (reply?.status === 'check_failed') letterRefreshError = checkFailure(reply.update, statusAtPress);
             // This press's answer may precede a status already read through WS. Only fill an unchanged view;
             // a failed check is an attempt fact, never a replacement for durable text or another window's writer.
-            else if (reply?.update && latestStatus === statusAtPress && !LETTER_BUSY_PHASES.has(phase)) {
-                latestStatus = retainUnreadLetter(reply.update, latestStatus);
+            const newerRead = latestStatus !== statusAtPress;
+            if (reply?.update && !newerRead && !LETTER_BUSY_PHASES.has(phase)) {
+                latestStatus = retainUnreadLetter(reply.update, latestStatus, unrefreshedReceipt);
             }
-            await reconcileDescriptionReply(reply);
+            await reconcileDescriptionReply(reply, newerRead ? statusAtPress : latestStatus);
         } finally {
             pendingDescription = '';
             render();
@@ -1102,6 +1128,7 @@ export function initUpdates({ mount, state, ws }) {
     // Write (the update just applied) and Rewrite (the shown text's range) are the owner's explicit requests for one
     // named range: one ordinary Main task reads it and saves a description; nothing repeats on its own.
     async function requestDescription(choice) {
+        const shown = latestStatus;
         pendingDescription = choice.mode;
         letterRequestNotice = null;
         render();
@@ -1114,7 +1141,7 @@ export function initUpdates({ mount, state, ws }) {
             } else recordDescriptionFailure(err);
         }
         try {
-            await reconcileDescriptionReply(reply);
+            await reconcileDescriptionReply(reply, shown);
         } finally {
             pendingDescription = '';
             render();
@@ -1128,12 +1155,15 @@ export function initUpdates({ mount, state, ws }) {
         }
     }
 
-    // All description doors retain a known receipt and the previous view when a passive read fails.
-    // A receipt identifies the task; only a later status read can establish whether it is still running.
-    async function reconcileDescriptionReply(reply) {
+    // Keep a confirmed receipt across unread status, not over a later observation of another live writer
+    // or this writer's end. The receipt identifies its task and replacement revision, never its liveness.
+    async function reconcileDescriptionReply(reply, shown) {
         const text = { queued: 'Description requested', writing: 'The request found an existing description task',
             current: 'This check found a saved description for its range', no_update: 'This check found no update to describe' }[reply?.status];
-        if (text) unrefreshedReceipt = { taskId: ['queued', 'writing'].includes(reply.status) ? reply.task_id : '',
+        const seen = latestStatus !== shown && !latestStatus?.letter_unavailable && requestView(latestStatus?.letter);
+        const sameWriter = seen && [seen.taskId, latestStatus.letter.request.task_id].includes(reply?.task_id);
+        if (text && !(reply.task_id && seen && (sameWriter ? !seen.held : seen.held))) unrefreshedReceipt = {
+            taskId: ['queued', 'writing'].includes(reply.status) ? reply.task_id : '', replacesRevision: reply.replaces_revision,
             text: `${text}${reply.task_id ? ` (task ${reply.task_id})` : ''}.` };
         await loadStatus({ fetchRemote: false, preservePhase: true });
     }
@@ -1261,7 +1291,7 @@ export function initUpdates({ mount, state, ws }) {
                     continue;
                 }
                 if (phase !== 'restarting') return;
-                latestStatus = retainUnreadLetter(data, latestStatus);
+                latestStatus = retainUnreadLetter(data, latestStatus, unrefreshedReceipt);
                 if (!data.letter_unavailable) unrefreshedReceipt = null;
                 if (restartStatusCanSettle(data, { afterBootNotice: currentAfterBootNotice })) {
                     restartNeeded = false;
@@ -1292,7 +1322,8 @@ export function initUpdates({ mount, state, ws }) {
                 try {
                     const status = await (options.fetchRemote
                         ? apiClient.updateCheck(latestStatus?.update_channel) : apiClient.updateStatus());
-                    const data = retainUnreadLetter(status, latestStatus);
+                    // A check that fetched nothing records no facts: the description keeps what it last showed.
+                    const data = retainUnreadLetter(status, latestStatus, unrefreshedReceipt);
                     // The explicit check's own outcome: its failure outlives a newer read queued meanwhile (render).
                     if (options.fetchRemote) letterRefreshError = data?.check_ok === false ? checkFailure(data, latestStatus) : null;
                     // The explicit check owns release discovery. A queued progress
@@ -1318,7 +1349,7 @@ export function initUpdates({ mount, state, ws }) {
                         warnings: [`status_error:${err.message || err}`], letter_unavailable: true,
                         check_ok: options.fetchRemote ? false : null,
                         checked_at: options.fetchRemote ? latestStatus?.checked_at : null,
-                    }, latestStatus);
+                    }, latestStatus, unrefreshedReceipt);
                     // A queued notice may preserve an installation phase, but never a read that has now finished.
                     if (!options.preservePhase || phase === 'loading' || phase === 'checking') {
                         setPhase(restartNeeded ? 'restart_needed' : '');
@@ -1556,9 +1587,9 @@ export function initUpdates({ mount, state, ws }) {
         getPhase: () => phase,
         reconcileRestart: reconcileRestartStatus,
         loadStatus,
-        // A late receipt and the writer observed through WS can name different tasks.
-        // Either task's own event is a reason to read again.
-        getRequestTaskIds: () => [requestView(latestStatus?.letter)?.taskId, unrefreshedReceipt?.taskId].filter(Boolean),
+        // The original request can own a Pause while a retry owns execution; a late receipt also names its own task.
+        getRequestTaskIds: () => [latestStatus?.letter?.request?.task_id, latestStatus?.letter?.request?.current_task_id,
+            unrefreshedReceipt?.taskId].filter(Boolean),
     });
     bindAppVersionRender({ getStatus: () => latestStatus, render });  // same lifetime as the panel
     window.addEventListener('ouro:dashboard-subtab-shown', (event) => {

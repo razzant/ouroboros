@@ -425,19 +425,49 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
 
     // `quiet`: a re-read that fails keeps the body already drawn (a reconnect's check is not the card failing).
     function load(record, revision, { quiet = false } = {}) {
-        readCardBody(record.id, revision).then((body) => {
-            if (destroyed || records.get(record.id) !== record) return;
-            // An earlier read that settles after a newer one never draws the older card back.
-            if (record.data && (Number(body?.revision) || 0) < (Number(record.data.revision) || 0)) return;
+        const promise = readCardBody(record.id, revision);
+        if (record.read?.promise === promise) return;
+        const read = record.read = { promise, changed: false };
+        const finishRead = () => {
+            if (destroyed || records.get(record.id) !== record || record.read !== read) return false;
+            record.read = null;
+            if (!read.changed) return true;
+            // A same-revision receipt arrived during this GET. Read after the signal rather than draw its older snapshot.
+            bodies.delete(record.id);
+            load(record, record.revision, { quiet });
+            return false;
+        };
+        promise.then((body) => {
+            if (!finishRead()) return;
+            // An earlier read never draws a body older than the revision the feed already knows.
+            const loadedRevision = Number(body.revision) || 0;
+            if (loadedRevision < record.revision) return;
+            record.revision = loadedRevision;
             retitle(record, body);
             const sameBody = record.data && record.data.revision === body.revision && record.data.kind === body.kind;
+            const updateComponents = body.kind === 'components' && record.data?.kind === 'components' && record.mounted;
             record.data = body;
-            // The same body drawn already: only its presses and pin can have changed; a running frame keeps running.
-            if (sameBody) write(() => { paintActions(record); if (body.kind === 'components') record.mounted?.update(body); });
+            // Only the component host can reconcile an actual new declaration and its live drafts. Frames still remount.
+            if (updateComponents || (sameBody && body.kind !== 'components')) write(() => {
+                paintActions(record);
+                if (updateComponents) {
+                    setStatus(record, '');
+                    record.mounted.update(body);
+                }
+            });
             else drawBody(record);
         }, (error) => {
-            if (destroyed || records.get(record.id) !== record || (quiet && record.data)) return;
-            if (error?.status === 404) showFallback(record, 'This card is no longer available.');
+            if (!finishRead() || (quiet && record.data)) return;
+            if (error?.status === 404) {
+                disposeBody(record);
+                showFallback(record, 'This card is no longer available.');
+            } else if (record.data?.kind === 'components' && record.mounted) {
+                // A failed read did not replace the declaration. Its drafts stay until a new body arrives.
+                write(() => {
+                    setStatus(record, `The card could not be loaded. ${errorWords(error).text}`, 'danger');
+                    record.status.insertAdjacentHTML('beforeend', ` ${button('Retry', 'data-card-retry')}`);
+                });
+            }
             // The shared failure words (U131); the raw text is the log's.
             else {
                 console.warn('card read failed', error);
@@ -452,9 +482,13 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         if (target.hasAttribute('data-card-retry')) {
             bodies.delete(record.id);
             widgetTabs = null;
-            record.data = null;
-            disposeBody(record);
-            showFallback(record, 'Loading the card…');
+            if (record.data?.kind === 'components' && record.mounted) {
+                write(() => setStatus(record, 'Loading the card…'));
+            } else {
+                record.data = null;
+                disposeBody(record);
+                showFallback(record, 'Loading the card…');
+            }
             load(record, record.revision);
         } else if (target.hasAttribute('data-card-open')) {
             // A card held after a start the page did not outlive starts without the state it saved: that may be the cause.
@@ -520,6 +554,8 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         const record = records.get(String(msg?.card?.card_id || ''));
         if (!record) return false;
         const revision = Number(msg.card.revision) || 0;
+        if (revision && revision < record.revision) return true;
+        if (record.read) record.read.changed = true;
         record.revision = Math.max(record.revision, revision);
         if (!record.data || revision > record.data.revision) {
             load(record, revision);
@@ -564,12 +600,17 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         }
     }
 
+    function releaseRecord(record) {
+        disposeBody(record);
+        // Presses can change without changing the declaration revision, including while this room has no row.
+        if ((record.data?.kind || record.node.dataset.cardKind) === 'components') bodies.delete(record.id);
+        records.delete(record.id);
+    }
+
     /** The rows inside a released subtree give back everything they hold. */
     function release(root) {
         for (const record of [...records.values()]) {
-            if (root !== record.bubble && !root?.contains?.(record.bubble)) continue;
-            disposeBody(record);
-            records.delete(record.id);
+            if (root === record.bubble || root?.contains?.(record.bubble)) releaseRecord(record);
         }
     }
 
@@ -587,8 +628,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             restRaf = 0;
             pendingNear.clear();
             unbindScrollRoot();
-            for (const record of records.values()) disposeBody(record);
-            records.clear();
+            for (const record of records.values()) releaseRecord(record);
             observer?.disconnect();
             messageHandlers.clear();
             destroyed = true;

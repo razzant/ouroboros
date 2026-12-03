@@ -189,6 +189,23 @@ def test_ui_control_scan_lists_fixed_text_and_only_counts_the_rest():
     assert interpolated == 3
 
 
+def test_ui_control_scan_reads_a_doors_drawn_sign_as_a_picture_after_fixed_words():
+    """A door's drawn sign (page_icons.js doorSignHtml) is a picture after its words: a door whose words are fixed is
+    listed by them, a literal or a translated literal's English (#4373 item 8 drew the sign where a typed › stood, and
+    the inventory had lost six doors as run-time text). Words built at run time stay counted, never invented."""
+    from scripts.ui_control_inventory import scan_controls
+
+    rows, interpolated = scan_controls(
+        """
+        <button type="button" class="skills-read-more ui-hit-area" data-open>Read more${doorSignHtml()}</button>
+        <button type="button" class="consciousness-inline-link" data-edit>${tr('places.circle.edit', 'Edit in circle')}${doorSignHtml(true)}</button>
+        <button type="button" class="consciousness-inline-link" data-all>${escapeHtml(fmt('All {n}', { n }))}${doorSignHtml()}</button>
+        """
+    )
+    assert rows == [("Read more", "skills-read-more ui-hit-area"), ("Edit in circle", "consciousness-inline-link")]
+    assert interpolated == 1, "words built at run time are counted, not invented"
+
+
 def test_ui_control_scan_names_a_shared_glyph_control_by_its_fixed_name():
     """A control holding one of the shell's shared glyphs alone (page_icons.js SHELL_ICONS: the way out ×, the reader's
     − and +) is icon-only: listed by its fixed accessible name, or a translated name's English, like an inline SVG

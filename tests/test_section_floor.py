@@ -811,6 +811,35 @@ def test_a_reader_of_the_manuals_alone_keeps_the_excerpt_whole_where_the_maps_pa
     assert not (tmp_path / "task_results/artifacts").exists()  # nothing is retained for an actor that cannot read it back
 
 
+def test_a_numberless_first_pass_lets_an_optional_excerpt_go_before_any_of_the_map(tmp_path, preferred="low"):
+    """#4321 (review r1): where the first pass after a numberless refusal asks more than my tellings can pay beside an
+    optional excerpt, the excerpt takes its map and the Body Map stays whole while every telling stands, though the
+    Map's own test passed and ``map_first`` would yield it first. A measured pass at the same ask keeps that order, so
+    the Map's parts remain the next step's to take."""
+    excerpt = HostSection("design_bible", "## Design bible\n\n" + "A rule of the room. " * 1_200, "## Design bible (map)")
+    memory = _mature_memory(30, 60, 6)
+    core = booked(_core(tmp_path, head=[excerpt], snapshot=memory), tmp_path, body="Its mechanism. " * 12)
+    shown = _plan(core, 2_000_000, preferred)
+    assert not _host_facts(shown) and _map_form(shown) == "whole" and excerpt.full_text in _text(shown)
+
+    def size(level):
+        return sum(memory_floor.tokens_of(chars(memory, level)) for chars in (memory_view.story_chars, memory_view.room_chars))
+
+    tellings = size(memory_view.FULL_VIEW) - size(memory_floor.telling_level(memory))  # what my tellings can pay
+    assert tellings > 2_000
+
+    def first_pass(**order):  # the window holds every form whole: only the refusal's own ask presses
+        return shown.reproject_for_route(window_tokens=2_000_000, known_window=True, ratio=1.0, output_reserve=RESERVE,
+            tool_schemas=[], start_mode=preferred, current_messages=shown.messages_for(preferred),
+            refused_tokens=tellings + 1_000, admitted=True, **order)
+
+    told = first_pass(tellings_only=True)
+    assert told.initial_mode == preferred and [row["section_id"] for row in _host_facts(told)] == ["design_bible"]
+    assert _map_form(told) == "whole" and excerpt.full_text not in _text(told) and _below_a_telling(told, preferred) == 0
+    measured = first_pass(telling_floor=True)
+    assert "body_map" in [row["section_id"] for row in _host_facts(measured)] and _map_form(measured) == "parts"
+
+
 @pytest.mark.parametrize("focus", ["root-max", "child-max", "root-low", "child-low", "root-nano"])
 def test_a_measured_recount_takes_the_body_map_to_its_parts_before_memory_goes_below_a_telling(tmp_path, focus):
     """A refusal or a re-count in the middle of a work, in every focus and mode (BIBLE P1): my tellings pay first and
@@ -846,6 +875,18 @@ def test_a_measured_recount_takes_the_body_map_to_its_parts_before_memory_goes_b
     assert stepped.initial_mode == lowered and _map_form(stepped) == "parts" and _below_a_telling(stepped, lowered) == 0
     deeper = recount(tellings + saving + 1_000)
     assert deeper.initial_mode == lowered and _map_form(deeper) == "parts" and _below_a_telling(deeper, lowered) > 0
+    # A numberless refusal's first pass asks everything and takes my tellings alone (#4321): the Map whole, no mode left.
+    # So it does on a known window too small for my tellings beside the whole Map (16,000: review r1 saw Max leave for
+    # Low and the Map's parts there; 32,000 is the control that held); what still overflows is the next refusal's books
+    # rung to step, never this pass. The measured floor above keeps its own order.
+    for window, asked in ((0, {"refused_tokens": 1, "slack_tokens": 2**31}), (0, {"refused_tokens": tellings + saving + 1_000}),
+                          (16_000, {"refused_tokens": 0, "slack_tokens": 2_000}),
+                          (32_000, {"refused_tokens": 0, "slack_tokens": 4_000})):
+        told = shown.reproject_for_route(window_tokens=window, known_window=bool(window), ratio=1.0, output_reserve=RESERVE,
+            tool_schemas=[], start_mode=preferred, current_messages=shown.messages_for(preferred), tellings_only=True,
+            admitted=True, **asked)
+        assert told.initial_mode == preferred and _map_form(told) == "whole" and _below_a_telling(told, preferred) == 0
+        assert any(told.projection(preferred).memory_facts["floor"]["steps"].values())
 
 
 def test_a_low_start_the_window_cannot_hold_steps_the_body_map_to_its_parts(tmp_path):

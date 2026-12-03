@@ -845,9 +845,10 @@ def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
 def _words_since_reuse(ctx: ToolContext, record: Dict[str, Any]) -> Dict[str, Any]:
     """One host fact beside a reused verdict: my human's rows this run holds now that no retained brief of that
     record names (``owner_relay.words_unseen_in``: by identity; a brief that cannot be read back names every
-    row). Nothing is held and no seat is bought: the author judges whether they change what was asked."""
+    row), each as every section prints it (``owner_words.words_block``: a form whose typing went unrecorded reads
+    as the host's data). Nothing is held and no seat is bought: the author judges whether they change what was asked."""
     from ouroboros.owner_relay import words_unseen_in
-    from ouroboros.owner_words import words_stamp
+    from ouroboros.owner_words import words_block
     from ouroboros.review_ledger import read_source
 
     briefs: List[str] = []
@@ -860,9 +861,9 @@ def _words_since_reuse(ctx: ToolContext, record: Dict[str, Any]) -> Dict[str, An
                 continue  # an unreadable brief names nothing as seen
     unseen = words_unseen_in(ctx, "\n".join(briefs))
     return {"owner_words_since_review": {
-        "host_fact": "This reused review's seats were not sent these words of your human; nothing is held or "
+        "host_fact": "This reused review's seats were not sent these owner input records; nothing is held or "
                      "bought again: judge whether they change what was asked.",
-        "rows": [f"{words_stamp(row)}\n{row['text']}" for row in unseen]}} if unseen else {}
+        "rows": [words_block(row) for row in unseen]}} if unseen else {}
 
 
 def _cycles_exhausted(ctx: ToolContext, wave: _Wave, held: int = 0) -> Optional[Dict[str, Any]]:

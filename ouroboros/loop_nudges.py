@@ -472,6 +472,9 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
             lines.append(f"Open delegated execution: {open_runs} of this task's runs have no recorded end; "
                          "ending this task now cancels those still running on the next custody pass "
                          "(delegate_wait shows each run's state).")
+        from ouroboros.process_census import live_task_scope_notice
+        if live_note := live_task_scope_notice(tools._ctx, drive_root, task_id):
+            lines.append(live_note)
     if not lines:
         return "", False, False
     if not lines[0].startswith("Before delivery"):

@@ -190,8 +190,13 @@ class SizeRefusal:
 
     @property
     def store_kind(self) -> str:
-        """The window record's kind (``context_window.WindowLimit``)."""
-        return "input" if self.meaning == "input" else "total"
+        """The window record's kind (``context_window.WindowLimit``). A number the refusal's own sentence leaves between
+        an input limit and a total is ``unknown``: it sizes this retry and is never recorded (#3334). A native load's
+        receipt (``nominal_window``, the load the request was dispatched under) states its own total whatever the
+        sentence says, so a numberless refusal under it records that total."""
+        if self.nominal_window and self.token_window == self.nominal_window:
+            return "total"
+        return "total" if self.meaning == "input_plus_reply" else self.meaning
 
     def to_json(self) -> Dict[str, Any]:
         row = asdict(self)
@@ -276,16 +281,25 @@ def _from_text(text: str) -> Optional[SizeRefusal]:
         return None
     if (found := form_numbers(text)) is not None or any(pattern.search(text) for _form, pattern in _COMPILED):
         return found  # a form that matched but names the reply alone stays None
-    from ouroboros.capability_evidence import _parse_ctx_requested
-    from ouroboros.context_budget import _parse_ctx_limit_number, context_overflow_message
+    from ouroboros.capability_evidence import _CTX_INPUT_PART, _CTX_MESSAGES_COUNT, _parse_ctx_requested
+    from ouroboros.context_budget import _ctx_limit_match, context_overflow_message
 
     if not context_overflow_message(text):
         return None
     low = text.lower()
     requested, reply, total = _parse_ctx_requested(text)
-    input_only = any(marker in low for marker in ("prompt is too long", "maximum input", "input token count"))
-    return SizeRefusal(window=_parse_ctx_limit_number(text), requested=requested, reply=reply, requested_total=total,
-                       meaning="input" if input_only else "total", source="text:shared-vocabulary")
+    limit = _ctx_limit_match(low)
+    window = int(limit.group(1).replace(",", "")) if limit else 0
+    input_only = ("prompt is too long" in low or "input token count" in low
+                  or limit and limit[0].startswith(("maximum input ", "maximum prompt ")))
+    # A message count or a request itemized entirely as input cannot distinguish an input cap from a shared
+    # window. SGLang's scheduler and model context-length forms still identify the total.
+    stated = total or (requested + reply if requested and reply else 0)
+    only_input = (not reply and (not total or total == requested)
+                  and (_CTX_MESSAGES_COUNT.search(text) or _CTX_INPUT_PART.search(text)))
+    ambiguous = window and (only_input or 0 < stated <= window)
+    return SizeRefusal(window=window, requested=requested, reply=reply, requested_total=total,
+                       meaning="input" if input_only else "unknown" if ambiguous else "total", source="text:shared-vocabulary")
 
 
 def parse(status: Optional[int], body: Any, message: str = "") -> Optional[SizeRefusal]:
@@ -466,15 +480,22 @@ def for_usage(usage: Any) -> SizeRefusal:
     return found or _from_text(refusal_sentence(usage or {})) or SizeRefusal()
 
 
-def refusal_measure(usage: Dict[str, Any], reply_allowance: int) -> Tuple[Optional[int], int, int]:
-    """The stated limit, reserved reply and provider-counted input for the recovery pass."""
+def refusal_measure(usage: Dict[str, Any], reply_allowance: int, *, response_only: bool = False,
+                    load_statement: Optional[Tuple[str, Optional[int]]] = None) -> Tuple[Optional[int], int, int]:
+    """Limit, reply and input for this recovery. Only the matching native load supplies its total;
+    the response alone decides whether the first memory pass has a stated limit."""
     fact = for_usage(usage)
     cited = usage.get("_last_llm_provider_answer") or {}
-    stated = fact.token_window or None
+    stated, kind = fact.token_window or None, fact.store_kind
+    if response_only:
+        stated, kind = (fact.window or None) if fact.units == "tokens" else None, fact.meaning
+    elif fact.nominal_window is not None and (not fact.ollama_scope or fact.ollama_read_sequence is None or
+            load_statement != (fact.ollama_scope, fact.ollama_read_sequence)):
+        stated = None
     if stated is None and fact.nominal_window is None:
-        stated = cited.get("limit") or None
+        stated, kind = cited.get("limit") or None, cited.get("limit_kind")
     requested, reply, total = (fact.requested, fact.reply, fact.requested_total) if stated else (0, 0, 0)
-    reply = 0 if cited.get("limit_kind") == "input" else reply or reply_allowance
+    reply = 0 if stated and kind == "input" else reply or reply_allowance
     return stated, reply, requested or max(0, total - reply)
 
 
@@ -561,8 +582,8 @@ def given_counts(fact: SizeRefusal) -> Dict[str, Any]:
                                                     ("total", fact.requested_total)) if value})
         if "input" in given:
             given["input_given"] = "stated"
-    if fact.token_window and not given.get("window"):
-        given["window"] = fact.token_window
+    if fact.window and "window" not in given:
+        given["window"] = fact.window
     return given
 
 
@@ -696,7 +717,8 @@ def response_counts(capture: Any, payload: dict) -> Optional[Dict[str, Any]]:
     text, tools = msg.get("content"), msg.get("tool_calls")
     if not tools and isinstance(text, str) and (
             capture.provider == "local" and not msg.get("reasoning_content") or capture.provider == "openai-compatible"
-            and not any(msg.get(key) for key in ("reasoning_content", "reasoning", "reasoning_details"))):
+            and not isinstance(msg.get("reasoning_content"), str)
+            and not any(msg.get(key) for key in ("reasoning", "reasoning_details"))):
         from ouroboros.llm_local import _split_leading_reasoning
 
         text = _split_leading_reasoning(text)[0]

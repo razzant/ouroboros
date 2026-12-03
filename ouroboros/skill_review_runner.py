@@ -202,6 +202,12 @@ def _read_review_job(path: pathlib.Path) -> Dict[str, Any]:
     return read_json_dict(path) or {}
 
 
+def review_job_recorded(drive_root: pathlib.Path, skill_name: str, digest: str) -> bool:
+    """Has a review job been saved for this exact release, including one that has since stopped?"""
+    job = _read_review_job(skill_state_dir_path(drive_root, skill_name) / _REVIEW_JOB_FILENAME)
+    return bool(digest and job.get("job_id") and job.get("content_hash") == digest)
+
+
 def _review_provenance(ctx: Any, source: str, skill_name: str) -> Dict[str, Any]:
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}

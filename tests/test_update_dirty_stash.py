@@ -3,7 +3,10 @@ history — it is stashed before the apply and restored as uncommitted content
 (boot finalize on success, rollback path on failure), with a disclosed, kept
 stash entry when an automatic restore would conflict."""
 
+import json
 import subprocess
+
+import pytest
 
 import supervisor.git_ops as git_ops
 import supervisor.update_merge as update_merge
@@ -146,11 +149,39 @@ def test_conflicting_restore_keeps_stash_and_discloses(tmp_path, monkeypatch):
     assert stash_sha in _git(repo, "stash", "list", "--format=%H").stdout
 
 
-def test_boot_finalize_restores_stash_and_is_replay_safe(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["source", "legacy_custom", "bound"])
+def test_boot_finalize_restores_stash_and_is_replay_safe(tmp_path, monkeypatch, kind):
+    import threading
+
+    from ouroboros import colab_bootstrap, update_channels
+    from supervisor import update_source
+    from tests.test_colab_bootstrap import _run_notebook_repo_recovery
+    from tests.test_recovery_point import _arm_colab_server_phase
+
+    resolve = git_ops._resolve_managed_update_target
     repo, head = _diverged_clean_repo(tmp_path, monkeypatch)
     pre = _git(repo, "rev-parse", "HEAD").stdout.strip()
     target = _git(repo, "rev-parse", "remote-sim").stdout.strip()
+    git_dir = repo / ".git"
+    meta_path = git_dir / git_ops.MANAGED_REPO_META_NAME
+    if kind != "source":
+        meta_path.write_text(json.dumps({
+            "schema_version": 1, "colab_source_mode": True, "source_branch": "ouroboros", "source_sha": target,
+            "managed_remote_branch": "ouroboros", "managed_remote_name": "managed", "managed_remote_url": str(repo),
+            "managed_local_branch": head, "managed_local_stable_branch": "ouroboros-stable",
+            "managed_remote_stable_branch": "ouroboros-stable",
+            **({"managed_repo_dir": str(repo.resolve())} if kind == "bound" else {}),
+        }), encoding="utf-8")
+        _git(repo, "update-ref", "refs/remotes/managed/ouroboros", target).check_returncode()
+        monkeypatch.setattr(update_channels, "get_update_channel", lambda: "development")
+        monkeypatch.setattr(git_ops, "_managed_update_target", update_source._managed_update_target)
+        monkeypatch.setattr(git_ops, "_resolve_managed_update_target", resolve)
+        assert update_merge.plan_managed_update_merge()["target_sha"] == target
+        assert git_ops.prepare_managed_update(expected_base_sha=pre, expected_target_sha=target, arm_intent=False)[0]
+    (repo / "a.txt").write_text("owner staged\n")
+    _git(repo, "add", "a.txt").check_returncode()
     (repo / "a.txt").write_text("owner work in flight\n")
+    (repo / "untracked.txt").write_text("untracked work\n")
     status, stash_sha, _error = update_merge.stash_local_changes_for_update("boot1")
     assert status == "ok" and stash_sha
     _git(repo, "merge", "-q", "--no-ff", "-m", "landed update", target)
@@ -161,13 +192,61 @@ def test_boot_finalize_restores_stash_and_is_replay_safe(tmp_path, monkeypatch):
         "pre_restart_smoke": "passed", "stash_sha": stash_sha,
     })
 
-    result = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+    if kind != "source":
+        # T has landed; U is now the channel tip. The temp repo intentionally
+        # lacks update_channels.py, exercising the pre-import migration guard.
+        landed = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        tree = _git(repo, "rev-parse", "HEAD^{tree}").stdout.strip()
+        newer = _git(repo, "commit-tree", tree, "-p", landed, "-m", "U")
+        newer.check_returncode()
+        _git(repo, "update-ref", "refs/remotes/managed/ouroboros", newer.stdout.strip()).check_returncode()
+        _git(repo, "remote", "add", "origin", str(tmp_path / "personal")).check_returncode()
+        settings_path = tmp_path / "settings.json"
+        settings = {"OUROBOROS_UPDATE_CHANNEL": "development"}
+        settings_path.write_text(json.dumps(settings), encoding="utf-8")
+        files = (git_dir / update_merge.UPDATE_TX_MARKER_NAME, meta_path, git_dir / "config", git_dir / "index", settings_path)
+        before = [path.read_bytes() for path in files]
+        _run_notebook_repo_recovery(repo, settings_path, settings)
+        assert colab_bootstrap.clone_or_update_repo(repo, str(repo), source_branch="ouroboros") == repo
+        assert "left unchanged" in colab_bootstrap.configure_colab_personal_origin(repo, tmp_path, {})["message"]
+        assert _git(repo, "rev-parse", "HEAD").stdout.strip() == landed
+        assert [path.read_bytes() for path in files] == before
+
+    if kind == "source":
+        result = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+    else:
+        import server
+        from supervisor import git_ops_reset
+
+        _git(repo, "update-ref", "refs/heads/ouroboros-stable", pre).check_returncode()
+        real_run = subprocess.run
+
+        def import_probe(cmd, **kwargs):
+            if len(cmd) == 3 and cmd[1] == "-c" and cmd[2].startswith("import ouroboros,"):
+                return subprocess.CompletedProcess(cmd, 0, "import_ok", "")
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", import_probe)
+        monkeypatch.setattr(git_ops_reset, "_SMOKED", {})
+        ready = threading.Event()
+        ready.set()
+        observed = _arm_colab_server_phase(server, monkeypatch, repo, git_ops.current_drive_root(), landed, ready, None)
+        server._boot_managed_update_tasks()
+        [result] = observed
+        assert _git(repo, "rev-parse", "refs/heads/ouroboros-stable").stdout.strip() == (landed if kind == "bound" else pre)
 
     assert result.get("finalized") is True, result
     assert (repo / "a.txt").read_text() == "owner work in flight\n"
+    assert (repo / "untracked.txt").read_text() == "untracked work\n"
+    assert _git(repo, "show", ":a.txt").stdout == "base\n"  # existing automatic restore omits --index
+    assert _git(repo, "show", f"{stash_sha}^2:a.txt").stdout == "owner staged\n"
     assert stash_sha in _git(repo, "stash", "list", "--format=%H").stdout
     # Replay (e.g. double boot task): no tx left, restored content untouched.
-    replay = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+    if kind == "source":
+        replay = update_merge.finalize_managed_update_on_boot(supervisor_ready=True)
+    else:
+        server._boot_managed_update_tasks()
+        _, replay = observed
     assert replay.get("finalized") is False
     assert (repo / "a.txt").read_text() == "owner work in flight\n"
 

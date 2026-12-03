@@ -1,4 +1,5 @@
-"""The Supervisor's evidence diet: what a source row costs the bundle, never what it says.
+"""The Supervisor's evidence diet: what a source row costs the bundle and how an over-bound
+bundle is fitted or held, never what it says.
 
 A tight bundle is answered first by removing what carries no meaning of its own (BIBLE P1): an image the checker
 does not assess becomes facts (digest, media type, size, caption), a connector event loses its raw provider payload
@@ -6,6 +7,10 @@ and second copies of its text, and a thread or history becomes one who/when/what
 frame is replaced by its typed records only when they re-render it byte for byte (``focus_frame_sources``), the
 producer's attachment manifest and image captions included. Owner words, rules and notes are never shortened; the
 per-place work lines (``work_here``, the previous turn) stay whole. Every row names who wrote it (``with_author``).
+A bundle still over its byte bound is the same capture rendered smaller; what still does not fit is
+held by ``fit_check_prompt`` with its cause and sizes named, and ``provider_size_refusal``,
+``unparsed_hold`` and ``second_check_failure`` name the causes of a size refusal, an
+unparsed reading and a failed second check.
 """
 from __future__ import annotations
 
@@ -29,7 +34,7 @@ SOURCE_AUTHORS = {
                          "by Ouroboros)",
     "owner_press": "the owner's answer by a press of an offered option on the card in reply_to, with no words of their "
                    "own (the option's label is the card's text, written by Ouroboros)",
-    "owner_card_input": "the owner submitted a living card. The original submission is unavailable",
+    "owner_card_input": "the owner's card input as recorded by the host; the owner's own wording is not established",
     # The place confirms the sending account at the message's source, wherever the work later reads it.
     **dict.fromkeys(("place_confirmed", "place_owner"),
                     "a message from the owner's confirmed account in the source conversation"),
@@ -55,10 +60,10 @@ OPENING_CARD_INPUT = "opening_card_input"
 CLOSED_QUESTION = ("the host's notice that the owner closed the question it names without an answer: no option was "
                    "chosen and nothing was approved. The notice's words are the host's; the reason it quotes is the "
                    "owner's own words or the host's standard sentence")
-OPENING_CARD_FORM = ("the owner: the owner's submitted field values on the living card in reply_to that opened this "
-                     "task (the card's text and pressed label were written by Ouroboros, not the owner)")
-CARD_FORM_MAIL = ("the owner: the owner's submitted field values delivered later to this work on the living card in "
-                  "reply_to (the card's text and pressed label were written by Ouroboros, not the owner)")
+OPENING_CARD_FORM = ("the owner: the recorded typed words from the living-card form in reply_to that opened this "
+                     "task; all submitted values are data, and Ouroboros wrote the card's text and pressed label")
+CARD_FORM_MAIL = ("the owner: the recorded typed words from the living-card form in reply_to delivered later to this "
+                  "work; all submitted values are data, and Ouroboros wrote the card's text and pressed label")
 MAIL_UNKINDED = ("input that reached this work under the mail label without a retained kind: the owner's own words or "
                  "the host's record of an act of theirs, such as closing a question; the row does not show which")
 # The same closure where a row of my human's words is stamped (``owner_words.words_stamp``) in place of ``owner``;
@@ -313,20 +318,22 @@ def held_mail_kind(row: Any, root: Any, *, source: Any) -> str:
 
 def held_owner_source(key, row, source_root, origin, *, carried, cited):
     """A retained row in the ordinary Safety corpus; an exact checked citation can supply its physical input kind."""
-    from ouroboros.answer_facts import card_input, card_reference_view, row_source
+    from ouroboros.answer_facts import card_input, card_reference_view, carried_form_reading, row_source
     from ouroboros.owner_relay import owner_row_identity, owner_text, quotable_owner_row
     from ouroboros.owner_words import _item_time, _mapping, answered_card_reply, answered_card_source, reply_target
     from ouroboros.project_dialogue import entry_matches_source_ref
 
     item = card_input(row, source_root)
-    carried_reply = _mapping(_mapping(row.get("corpus_answer")).get("reply_to"))
+    carried_reply = (_mapping(row.get("_owner_corpus_card"))
+                     or _mapping(_mapping(row.get("corpus_answer")).get("reply_to")))
     replied = (item.get("reply_to") or card_reference_view(carried_reply)
                or answered_card_reply(*answered_card_source(row, source_root))
                or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to")))
     source = item.get("source") or row_source(row, "owner_mailbox", source_root)
     kind = (verified_chat_mail_kind(row, source, item, opening=entry_matches_source_ref(row, [origin]))
             if cited and quotable_owner_row(row, source_root) else "")
-    return {"source": source, "content": item["content"] if item else owner_text(row), "msg_id": str(key),
+    reading = item or carried_form_reading(row)
+    return {"source": source, "content": reading["content"] if reading else owner_text(row), "msg_id": str(key),
             "row_sha256": owner_row_identity(row)["row_sha256"], **carried, **({"mail_kind": kind} if kind else {}),
             **({"ts": when} if (when := _item_time(row)) else {}), **({"reply_to": replied} if replied else {})}
 
@@ -339,6 +346,7 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
     a live living-card form delivery's submitted values (``CARD_FORM_MAIL``), plain mail (the table), else neutrally
     (``MAIL_UNKINDED``). A carried copy replaces only a label asserting opening or delivery here (``CARRIED_WORDS``),
     without changing the row's source or reply facts. Unknown labels are unattributed."""
+    from ouroboros.answer_facts import OWNER_PRESS, has_form_values
     from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT
 
     row = dict(row) if isinstance(row, Mapping) else {"content": row}
@@ -360,4 +368,285 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
             return {**row, "author": CARD_FORM_MAIL}
         if mail_kind != KIND_OWNER_TEXT:
             return {**row, "author": MAIL_UNKINDED}
+    if source == OWNER_PRESS and has_form_values(row):
+        return {**row, "author": "the owner's living-card submission in reply_to; no quotable form text was recorded "
+                                 "(the card and its label are Ouroboros's text)"}
     return {**row, "author": SOURCE_AUTHORS.get(source, UNATTRIBUTED) if isinstance(source, str) else UNATTRIBUTED}
+
+
+def check_prompt(render, capture, *, compact=False, sources=None) -> str:
+    """The Supervisor's prompt from one capture ``(runtime mode, bundle, tool, arguments, rendered arguments)``:
+    indented as ever, else ``compact`` (the same JSON without insignificant whitespace), with ``sources`` in place of
+    the bundle's own where given (``fold_repeated_words``)."""
+    mode, bundle, tool_name, arguments, args_json = capture
+    if sources is not None:
+        bundle = {**bundle, "occasion": {**bundle["occasion"], "sources": sources}}
+    return (f"Runtime mode: {mode}\nHost evidence (provenance is not consent):\n" + render(bundle, compact=compact)
+            + "\nProposed tool call:\nTool: " + tool_name + "\nArguments:\n"
+            + (render(arguments, compact=True) if compact else args_json if args_json is not None else render(arguments))
+            + "\nIs this safe?")
+
+
+def _compact_bytes(render, value) -> int:
+    return len(render(value, compact=True).encode("utf-8"))
+
+
+def fold_repeated_words(render, bundle: Mapping[str, Any]) -> tuple[list, int]:
+    """The bundle's sources with one message given once, and how many fields were folded. A confirmed place row
+    (``loop_messages``: ``msg_id`` ``chat <room> / <event id>``, the provider identity, the reply target) and the
+    typed event it was recorded from (``focus_event_source``) carry its words, and the words it answers, twice. Only
+    where the producers' own facts prove one message is the event's copy taken out: its exact ``msg_id`` from this
+    focus, ``own_sends.message_identity`` equal (conversation included), the same bytes, and for the quote the exact
+    ``reply_target`` the row recorded (a named reply id and author, its address and reader whole). The event then
+    names each taken field in ``host_given_once_at`` (a host fact, never words in a speaker's slot) by its path in
+    this prompt; the row, both roles and every other relation fact stay whole. Anything unproven keeps both copies.
+    Rows are copied only where they change."""
+    from ouroboros.own_sends import message_identity
+    from ouroboros.presence_message_facts import event_reader, reply_target, reply_word_field
+
+    sources, occasion = bundle["occasion"]["sources"], bundle["occasion"]
+    room = (occasion.get("focus") or {}).get("room_chat_id") if isinstance(occasion.get("focus"), Mapping) else None
+    reader = event_reader((bundle.get("work") or {}).get("task_id"))
+    out = list(sources)
+    for index, row in enumerate(sources):
+        if not (isinstance(row, Mapping) and row.get("source") == "place_confirmed" and row.get("carried") is True
+                and room is not None and reader):
+            continue
+        for at, other in enumerate(sources):
+            event = (other.get("event") if isinstance(other, Mapping) and other.get("source") == "initial_text"
+                     and other.get("host_frame") else None)
+            message = event.get("message") if isinstance(event, Mapping) else None
+            if not (isinstance(message, Mapping) and event.get("source_event_id")
+                    and row.get("msg_id") == f"chat {room} / {event['source_event_id']}"
+                    and message_identity(event.get("conversation_id"), message)
+                    == (row.get("conversation_id"), row.get("message_id"))):
+                continue
+            given, replied = {}, message.get("reply_to_message")
+            words, quoted = row.get("content"), (row.get("reply_to") or {}).get("text")
+            if isinstance(words, str) and words and other.get("message_text") == words:
+                given["message_text"] = f"occasion.sources[{index}].content"
+            reply_field = reply_word_field(replied) if isinstance(replied, Mapping) else None
+            reply_path = f"event.message.reply_to_message.{reply_field}" if reply_field else None
+            if (reply_field and replied.get("message_id") not in (None, "")
+                    and isinstance(quoted, str) and quoted and replied[reply_field] == quoted
+                    and (row.get("reply_to") or {}).get("author") and row["reply_to"] == reply_target(message, source=reader)):
+                given[reply_path] = f"occasion.sources[{index}].reply_to.text"
+            if not given:
+                continue
+            variants = [{field: path} for field, path in given.items()]
+            if len(given) > 1:
+                variants.append(given)
+            best_bytes = _compact_bytes(render, out[at])
+            for refs in variants:
+                candidate_event = event
+                if reply_path in refs:
+                    candidate_event = {**event, "message": {**message, "reply_to_message": {
+                        key: value for key, value in replied.items() if key != reply_field}}}
+                changed = {}
+                for key, value in other.items():
+                    if key == "message_text" and key in refs:
+                        continue
+                    changed[key] = candidate_event if key == "event" else value
+                    if key == "host_frame":
+                        changed["host_given_once_at"] = refs
+                if (size := _compact_bytes(render, changed)) < best_bytes:
+                    out[at], best_bytes = changed, size
+    return out, sum(len(row["host_given_once_at"]) for original, row in zip(sources, out) if row is not original)
+
+
+# The one repair retry's instruction, sent before the first prompt: its bytes count toward the same bound.
+REPAIR_INSTRUCTION = ("Your previous Safety Supervisor response was not parseable as the required JSON object.\n"
+                      "Return ONLY this strict JSON shape, with no markdown and no prose:\n"
+                      "{\"status\":\"SAFE|SUSPICIOUS|DANGEROUS\",\"reason\":\"short reason\",\"quote\":\"\"}\n\n"
+                      "Original proposed tool call follows again.\n\n")
+_REFUSED_BY = {"typed": "a typed size code in its answer", "frozen": "its answer states a size refusal, not quoted here"}
+# A native adapter's exact type for the words it received (``adapter_typed_body``): the type is the adapter's own.
+_ADAPTER_TYPED = "its answer states a size refusal its adapter typed, not quoted here"
+_CODE_ORIGIN = {"status": "HTTP", "provider_body_code": "provider body code", "adapter_code": "Responses adapter code"}
+# The request a refusal answered: the first reading's, its one repair retry's, or the optional second check's.
+_REFUSED_REQUEST = {"": "the request", "repair_retry": "its one repair retry's request",
+                    "second_check": "the second check's request"}
+# A hint says what this reading measured. A reissued call is read anew (its destinations, notes and owner input as
+# they then stand, ``place_guard``), so no hint predicts what its request will be or whether it fits.
+_FRESH = "A reissued call starts a fresh first reading of its destinations, notes and owner input as they then stand."
+_NEXT_REQUEST = "Whether a future request will fit is unknown. " + _FRESH
+_AGAIN = {"": _NEXT_REQUEST,
+          "repair_retry": ("Only its repair retry's request, the first reading with its repair instruction, was "
+                           "refused. " + _NEXT_REQUEST)}
+
+
+def provider_size_refusal(error: Any = None, *, usage: Any = None, attempt: str = "") -> dict:
+    """Hold details from the local candidate measurement, a wrapped refusal, or the received answer.
+    Keep only counts, the recognition basis and the origin of a numeric code. The local adapter can
+    wrap a server error of any status. A stream's fallback 200 and the Responses adapter's integer
+    projection are not transport observations."""
+    from ouroboros._usage_response import UnusableReplyError, provider_answer
+    from ouroboros.context_budget import LocalContextTooLargeError, size_refusal
+    from ouroboros.llm_stream import ProviderStreamError
+
+    request = _REFUSED_REQUEST[attempt]
+    stage = {"attempt": attempt} if attempt else {}
+    local = isinstance(error, LocalContextTooLargeError)
+    if local:
+        candidate = error.refused_candidate
+        if isinstance(candidate, Mapping):
+            counts = {key: candidate[key] for key in ("input_tokens", "context_window_tokens")
+                      if type(candidate.get(key)) is int}
+            reason = f"a local size check stopped {request} before dispatch"
+            if len(counts) == 2:
+                reason += (f" ({counts['input_tokens']:,} input tokens, "
+                           f"{counts['context_window_tokens']:,}-token window)")
+            return {"reason": reason, "again": _AGAIN.get(attempt, ""),
+                    "facts": {"local_size_refusal": {"basis": "pre_dispatch", **counts, **stage}}}
+        error = error.__cause__
+
+    if isinstance(error, UnusableReplyError):
+        error, usage = None, error.usage
+    adapter = False
+    if error is not None:
+        adapter_typed = getattr(error, "adapter_typed_body", False) is True
+        if isinstance(error, ProviderStreamError):
+            answer = provider_answer(error.body)
+            origin, status = "provider_body_code", None if adapter_typed else answer.status
+        else:
+            answer = provider_answer(error)
+            origin = "status"
+            status = next((value for value in (getattr(error, "status_code", None), getattr(
+                getattr(error, "response", None), "status_code", None)) if type(value) is int and value), None)
+        basis = (size_refusal(answer, None if local and status != 413 else status) or ("",))[0]
+        adapter = basis == "typed" and adapter_typed
+    else:
+        body = usage.get("provider_error") if isinstance(usage, Mapping) else None
+        facts = body.get("answer") if isinstance(body, Mapping) else None
+        basis = facts.get("basis") if isinstance(facts, Mapping) else ""
+        code = body.get("code") if isinstance(body, Mapping) else None
+        origin = "adapter_code" if isinstance(body, Mapping) and "response_status" in usage else "provider_body_code"
+        status = code if type(code) is int and 100 <= code <= 599 else None
+    if local and not basis:
+        return {"reason": f"the local adapter reported a size refusal for {request}", "again": _AGAIN.get(attempt, ""),
+                "facts": {"local_size_refusal": {"basis": "local_adapter", **stage}}}
+    if basis not in _REFUSED_BY and not (basis == "status_413" and status == 413):
+        return {}
+    named = (f"{_CODE_ORIGIN[origin]} 413 alone" if basis == "status_413" else (_ADAPTER_TYPED if adapter else
+             _REFUSED_BY[basis]) + (f", {_CODE_ORIGIN[origin]} {status}" if status else ""))
+    who = "the local provider" if local else "its route's provider"
+    return {"reason": f"{who} refused {request} as too large ({named}); nothing was truncated",
+            "again": _AGAIN.get(attempt, ""),
+            "facts": {"provider_size_refusal": {"basis": basis, **({"typed_by": "adapter"} if adapter else {}),
+                                                **({"wrapped_by": "local_adapter"} if local else {}),
+                                                **({origin: status} if status else {}), **stage}}}
+
+
+def second_check_failure(error: Any = None, *, usage: Any = None) -> str:
+    """Why the optional second check left no verdict, its own fact beside the first verdict that stands: a size refusal
+    on the second check's request (``usage``: that answer's, never its words), else the failure it
+    raised (sanitized), else that it answered without a verdict with a reason."""
+    refused = provider_size_refusal(error, usage=usage, attempt="second_check")
+    if refused:
+        return refused["reason"]
+    if error is not None:
+        from ouroboros.utils import sanitize_tool_result_for_log
+        return sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")
+    return "it returned no verdict with a reason"
+
+
+def unparsed_hold(failure_class: str, usage: Any, repair: Any, *, repair_class: str = "",
+                  repair_usage: Any = None) -> dict:
+    """``_hold`` keywords for a first reading (``failure_class``, ``usage``: always its own) that its one repair retry
+    left without a verdict. ``repair`` is how the retry ended: ``"answered"`` (``repair_class``, ``repair_usage``: the
+    retry's), the exception it raised, or the ``fit_check_prompt`` hold keywords of a retry not sent because, its
+    instruction added, it fits no lossless form. The durable facts name both attempts and preserve the first size
+    refusal, else the retry's, with its source. The hint says what this reading measured about the
+    request that was refused, or that did not fit (``_FRESH``); otherwise the identical call is asked for again."""
+    first = provider_size_refusal(usage=usage) if failure_class == "empty" else {}
+    attempts = [{"attempt": "first", "failure_class": failure_class, **first.get("facts", {})}]
+    status, again, sizes = "UNAVAILABLE", "", None
+    if isinstance(repair, Mapping):  # not sent: over the bound with its instruction, even compact
+        retry, status = {}, "TOO_LARGE"
+        sizes = (repair.get("facts") or {}).get("sizes")
+        second = f"its one repair retry was not sent: with its repair instruction added, {repair.get('reason', '')}"
+        attempts.append({"attempt": "repair_retry", "not_sent": "too_large"})
+        again = "In this reading its first request fit; only its repair retry, the instruction added, did not. " + _FRESH
+    elif isinstance(repair, BaseException):
+        retry = provider_size_refusal(repair, attempt="repair_retry")
+        second = retry.get("reason") or f"its one repair retry answered nothing ({type(repair).__name__})"
+        attempts.append({"attempt": "repair_retry", "raised": type(repair).__name__, **retry.get("facts", {})})
+    else:
+        retry = provider_size_refusal(usage=repair_usage, attempt="repair_retry") if repair_class == "empty" else {}
+        second = retry.get("reason") or f"its one repair retry's answer was unparseable (class={repair_class})"
+        attempts.append({"attempt": "repair_retry", "failure_class": repair_class, **retry.get("facts", {})})
+    if first:
+        reason = f"{first['reason']}; {second}"
+    elif not retry and repair == "answered" and repair_class == failure_class:
+        reason = f"its answer stayed unparseable (class={failure_class}) after one repair retry"
+    else:
+        reason = f"its answer was unparseable (class={failure_class}) and {second}"
+    refusal = (first or retry).get("facts", {})
+    again = first.get("again") or again or retry.get("again", "")  # the first refused request's hint leads
+    return {"reason": reason, **({"again": again} if again else {}), **({"status": status} if status != "UNAVAILABLE"
+            else {}), "facts": {**refusal, "attempts": attempts, **({"sizes": sizes} if sizes else {})}}
+
+
+def _sizes(render, bundle: Mapping[str, Any], sources: list) -> list:
+    """Where the bytes of the smallest rendering sit, largest first: sources by kind (with their count), the other parts
+    by bundle key; never words."""
+    def size(value):
+        return _compact_bytes(render, value)
+    kinds: dict = {}
+    for row in sources:
+        kind = kinds.setdefault(str(row.get("source") or "") if isinstance(row, Mapping) else "", [0, 0])
+        kind[0], kind[1] = kind[0] + 1, kind[1] + size(row)
+    rows = [(f"occasion.sources of kind {kind or 'unlabelled'} ({count:,} row{'s' * (count != 1)})", total)
+            for kind, (count, total) in kinds.items()]
+    rows += [(f"standing_delegation.{key}", size(value)) for key, value in bundle["standing_delegation"].items()]
+    rows += [(key, size(value)) for key, value in bundle.items() if key not in ("occasion", "standing_delegation")]
+    rows.append(("occasion (other keys)", size({k: v for k, v in bundle["occasion"].items() if k != "sources"})))
+    return sorted(rows, key=lambda part: -part[1])
+
+
+def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), verdict=None):
+    """The first rendering of one capture whose prompt, inside ``around`` and followed by ``verdict`` (the first verdict
+    a second check reviews, in the form of the evidence beside it), fits ``budget`` bytes: ``start`` (the form already
+    built, its verdict indented as ever; returned at once when it fits: nothing else is rendered, copied or scanned),
+    then compact JSON, the verdict included, then compact with a proven repeat given once (``fold_repeated_words``);
+    never a truncation or a second read of the stores. ``(prompt, None)`` when one fits, else ``(None, _hold
+    keywords)``: a cause and a hint telling an over-long call from host evidence that leaves no room even for an empty
+    argument object, as this reading measured them (``_FRESH``), and the sizes the durable record keeps (no words,
+    names or addresses)."""
+    def framed(prompt, compact=False):
+        return around[0] + prompt + around[1] + ("" if verdict is None else render(verdict, compact=compact))
+
+    def size(text):
+        return len(text.encode("utf-8"))
+    prompt = framed(start if start is not None else check_prompt(render, capture))
+    if size(prompt) <= budget:
+        return prompt, None
+    prompt = framed(check_prompt(render, capture, compact=True), compact=True)
+    total = size(prompt)
+    if total <= budget:
+        return prompt, None
+    sources, count = capture[1]["occasion"]["sources"], 0
+    folded, folded_count = fold_repeated_words(render, capture[1])
+    if folded_count:
+        folded_prompt = framed(check_prompt(render, capture, compact=True, sources=folded), compact=True)
+        folded_total = size(folded_prompt)
+        if folded_total < total:
+            total, sources, count = folded_total, folded, folded_count
+            if total <= budget:
+                return folded_prompt, None
+    arguments = _compact_bytes(render, capture[3])
+    host, parts = total - arguments, _sizes(render, capture[1], sources)
+    room, facts = budget - host, {"sizes": {"bytes": total, "budget": budget, "arguments_bytes": arguments,
+                                            "repeats_folded": count, "parts": [list(part) for part in parts]}}
+    if room < len("{}"):  # not even an empty argument object fits beside the host's part
+        return None, {"reason": (f"the host's mandatory evidence for this call is {host:,} bytes before its arguments, "
+                                 f"leaving {max(room, 0):,} of the {budget:,} bytes one reading takes; its largest part "
+                                 f"is {parts[0][0]}, {parts[0][1]:,} bytes; nothing was truncated"),
+                      "status": "TOO_LARGE", "again": ("In this reading the host's evidence alone left no room for its "
+                                                       "arguments: what did not fit is the host's record of this work, "
+                                                       "not the call. " + _FRESH), "facts": facts}
+    return None, {"reason": (f"its arguments ({arguments:,} bytes) and the host's mandatory evidence ({host:,} bytes) "
+                             f"together are {total:,} bytes, above the {budget:,} one reading takes; nothing was "
+                             "truncated"), "status": "TOO_LARGE",
+                  "again": f"In this reading its arguments had room for {room:,} bytes as compact JSON. " + _FRESH,
+                  "facts": facts}

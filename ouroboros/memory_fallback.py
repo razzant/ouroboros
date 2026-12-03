@@ -464,15 +464,16 @@ def _rows(root: pathlib.Path, read_rows: List[Tuple[Dict[str, Any], Dict[str, An
         cls = row_class(row, pos=pos, **lineage)
         author = {"label": f"{cls['author'].get('kind')}: {cls['author'].get('label')}"}
         if program_source(row) == "late_result":
-            items.append(_Row((address, row, pos), "", render_memory_row(address, row, author=author, model_reply=True),
+            items.append(_Row((address, row, pos), "", render_memory_row(address, row, author=author, model_reply=True, root=root),
                               "", address_only=True))
             continue
         task = str(row.get("task_id") or "")
         spoken = cls["lane"] == 1
-        line = render_memory_row(address, row, author=author, indent=INDENT, model_reply=True) if spoken or not task else ""
+        line = (render_memory_row(address, row, author=author, indent=INDENT, model_reply=True, root=root)
+                if spoken or not task else "")
         pointer = ""
         if spoken and cls["author"].get("kind") not in {"human", "agent"}:
-            chars = len(render_row_text(row, model_reply=True))
+            chars = len(render_row_text(row, model_reply=True, root=root))
             pointer = f"{memory_row_header(address, row, author=author)} (words, {chars} chars — read by address)"
         if cls["author"].get("kind") == "place_fact":
             pointer = f"{memory_row_header(address, row, author=author)} (reaction — read by address)"
