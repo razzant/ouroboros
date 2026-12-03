@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from ouroboros import context_fit, loop_round_limits
+from ouroboros import context_fit, loop_model_call, loop_round_limits
 from tests._first_contact import ANSWER, _episode, _run
 from tests.system_e2e.harness import ScriptedStubModel, StubHttpError
 
@@ -109,11 +109,12 @@ def test_the_retry_pays_its_own_facts_row_out_of_memory(tmp_path, monkeypatch, p
 
 def test_a_request_nothing_can_shorten_enough_is_never_sent_twice_unchanged(tmp_path, monkeypatch):
     """The neighbour: no memory to fold and a provider that holds nothing. Each send is smaller than the one it follows,
-    the passes earn at most one each, and the work ends by itself."""
+    the passes earn at most one each (no directly required handbook here, so no book yield), and the work ends by itself."""
     main, _text = _live(tmp_path, monkeypatch, pages=0, accepted=1, holds=lambda main, raw: False)
     refused = [row["raw"] for row in main[1:]]
     assert main[0]["status"] == 200 and all(row["status"] == 400 for row in main[1:])
-    assert refused == sorted(set(refused), reverse=True) and len(refused) == 4, refused
+    # The refused request, then one smaller retry for each pass that changed it.
+    assert refused == sorted(set(refused), reverse=True) and len(refused) == 1 + len(loop_model_call.REFUSAL_PASSES), refused
     assert all(row["owner"] for row in main)
 
 
