@@ -189,8 +189,9 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for a skill's sign-in offered in a conversation (C11, owner vision 27.11): a send_links link may give
     # `place` (skill-sign-in/<skill>/<service>) instead of `url`, so `url` leaves the item's required keys and the
     # description says so; every other entry is byte-identical (d2e98c6b... before).
+    # Rolled for #3769: show_card's description distinguishes submitted values from independently entered text.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "76678c7f9035089939103aa466eeb653337d1e725c6b91c7a189f83ba11c872a"
+        "bc2d3c0e56e9693ce0c8fbdcb7557f830db8865de0ca4ba61fa4b79139df9a93"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

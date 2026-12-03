@@ -324,10 +324,10 @@ def test_physical_window_replaces_words_with_resolvable_addresses(world, reply_t
     # Every byte remains readable even though neither body fits the request.
     for row in rows:
         address = format_address(row_address(row))
-        chunks, start = [], 0
+        chunks, start, fingerprint = [], 0, ""
         while True:
             chunk = _read(ctx, "memory_read", room_id=str(chat), rows=True, start=start,
-                          **{"from": address, "to": address})
+                          fingerprint=fingerprint, **{"from": address, "to": address})
             head, continuation, body = chunk.split("\n", 2)
             assert str(chat) in head and address in body
             fragment = re.search(r"\(chars \d+–\d+ of \d+\) (.*)", body, re.DOTALL)
@@ -335,7 +335,9 @@ def test_physical_window_replaces_words_with_resolvable_addresses(world, reply_t
             chunks.append(fragment[1])
             if continuation.startswith("complete:"):
                 break
-            next_start = int(re.search(r"\bstart=(\d+)", continuation)[1])
+            cursor = re.search(r"\bstart=(\d+) fingerprint=([0-9a-f]{64})\b", continuation)
+            assert cursor, continuation
+            next_start, fingerprint = int(cursor[1]), cursor[2]
             assert next_start > start
             start = next_start
         assert "".join(chunks) == row["text"]

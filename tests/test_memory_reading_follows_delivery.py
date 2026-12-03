@@ -4,6 +4,7 @@ a delegated draft covers only rows and notes its writer was shown or read, and a
 written before the stamp keeps the positional rule. Each guard is pinned in both directions."""
 import contextlib
 import dataclasses
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -209,15 +210,20 @@ def test_a_row_longer_than_one_page_counts_once_its_windows_reach_its_end(tmp_pa
     _snapshot, pos = _own(tmp_path, room)
     monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 1200)
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=int(room))
-    start, n = 0, 0
+    start, n, fingerprint = 0, 0, ""
     while True:
         n += 1
-        text = read(ctx, call_id=f"w{n}", room_id=room, rows=True, start=start,
+        text = read(ctx, call_id=f"w{n}", room_id=room, rows=True, start=start, fingerprint=fingerprint,
                     **{"from": _addr(long_row), "to": _addr(long_row)})
-        if "start=" not in text.split("\n")[1]:
+        continuation = text.split("\n", 2)[1]
+        if continuation.startswith("complete:"):
             break
+        cursor = re.search(r"\bstart=(\d+) fingerprint=([0-9a-f]{64})\b", continuation)
+        assert cursor, continuation
         assert not _room_shown(ctx, room).get("read")  # a window alone is not the row
-        start = int(text.split("start=")[1].split(" ")[0])
+        next_start, fingerprint = int(cursor[1]), cursor[2]
+        assert next_start > start
+        start = next_start
     assert n > 2 and _room_shown(ctx, room)["read"] == [[pos[_addr(long_row)], pos[_addr(long_row)]]]
 
 

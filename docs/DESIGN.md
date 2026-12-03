@@ -2101,9 +2101,10 @@ chip, no amber, no answer field. The bubble is the object, so the card adds no b
 an app in a tray — and a foot that says `Ouroboros made this` in meta ink with the card's capsules on the right:
 `Keep on Widgets` for a component card (then `Kept on Widgets` with `Undo`, or `Remove` when it was kept before; on
 the Widgets page the kept card says `kept from the chat` and its menu carries `Remove`) and `Make it a skill` for an
-app, which only puts a request into the draft. Until the body arrives, and whenever it cannot be read, the card shows
-its plain words (the text Telegram gets) with one status line — `Loading the card…`, the failure with Retry, `This
-card is no longer available.`, `This skill is off.` — never an empty box. A press on a card's control is the owner's:
+app, which only puts a request into the draft. Until the body arrives, the card shows its plain words (the text
+Telegram gets) with its loading, retry, unavailable or skill-off line. A failed quiet reconnect keeps the body on
+screen. An explicit refresh keeps a mounted form and draft with Retry on a transient failure; a `404` on that
+refresh replaces the body with its plain words and unavailable line. A press on a card's control is the owner's:
 it says `Sending…`, then `Sent ✓` (`Saved · the task reads it when it continues` until a paused task reads it) or
 the honest failure, and a control meant once locks after it counted. An app's
 frame reads the theme roles of the material it lies on (inside the dark Ouroboros voice, that voice's inks and
@@ -2282,8 +2283,7 @@ downward into a column in time order; `Show less` on the column's first card fol
 His words are the blue quote component, two lines until the note is opened; a folded
 stack whose tucked cards carry them adds the blue mark `Your words in N earlier notes`
 under the excerpt (singular for one; N counts cards, not quotations), so his words stay
-prominent while tucked (16 Oct rule), and a jump to a tucked
-row opens its stack before landing on it. Motion: the stack's height lands at once inside
+prominent while tucked (16 Oct rule). A relayed form separates the owner's act, independently entered words, and the host's account; exact submitted values are available under Submitted fields and never count as quoted words by themselves. A jump to a tucked row opens its stack before landing on it. Motion: the stack's height lands at once inside
 the reading write; fanning out, the front card glides from where the stack lay (never
 from below its place) while the older cards emerge from the stack's place, all on
 `--ease-sheet` and nothing overshooting (owner, 25 Oct); folding moves no card, only the

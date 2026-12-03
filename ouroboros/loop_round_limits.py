@@ -34,13 +34,7 @@ if TYPE_CHECKING:  # annotation-only names; lazy under future annotations, never
 
 
 def _loop():
-    """The parent loop module, read at call time.
-
-    The loop's members stay monkeypatch-addressable at their historical
-    ``ouroboros.loop`` bindings (tests rebind them there), so this leaf
-    resolves every cross-reference through the module at each call instead
-    of freezing whatever object a from-import saw at import time.
-    """
+    """Resolve the historical ``ouroboros.loop`` bindings at call time so tests can rebind them on the facade."""
     from ouroboros import loop
 
     return loop
@@ -331,11 +325,14 @@ def _drain_incoming_messages(
                                                                            kind=SECRET_OUTCOME_ROW_KIND))
                     ack_content(entry)
                     continue
-            from ouroboros.answer_facts import card_input
+            from ouroboros.answer_facts import OWNER_CARD_INPUT, card_input, submission_evidence_lines
             from ouroboros.owner_words import OWNER_PRESS
             from ouroboros.safety_evidence import mailbox_mail_kind
             living = card_input(entry, getattr(owner_ctx, "budget_drive_root", None) or drive_root)
             if kind in (KIND_QUIZ_CLOSED, KIND_CARD_INPUT):
+                if kind == KIND_CARD_INPUT and living.get("source") == OWNER_CARD_INPUT:
+                    dmsg = "\n".join(["[Card input] " + living["content"],
+                                      *submission_evidence_lines(living, opening=True)])
                 _loop()._record_owner_directive(
                     owner_ctx, source=living.get("source", "owner_mailbox"), content=living.get("content", dmsg),
                     origin={**_arrival(received=entry.get("ts")), "source_task_id": living.get("source_task_id"),
