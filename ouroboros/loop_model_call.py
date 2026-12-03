@@ -8,8 +8,6 @@ from __future__ import annotations
 from ouroboros.context_fit import _physical_context_for_fit, extract_plain_text_from_content, reclaim_low_water_margin
 from ouroboros.context_assembly_trace import bind_contribution_input, carry_contributions, settle_copied_contributions
 
-from ouroboros.config import runtime_setting
-
 import logging
 import contextlib
 import copy
