@@ -1000,6 +1000,7 @@ def test_ssh_keeps_apostrophe_in_the_remote_socket_path():
         validate_remote_door_dir("/srv/Team:archive/state/peer")
 
 
+@_POSIX_ONLY  # the stand's doors are Unix sockets; peer SSH is unsupported on Windows (IS_WINDOWS)
 def test_ssh_retry_is_bounded_after_many_failures(ssh_stand: Dict[str, Any]) -> None:
     holder = ssh_stand["make_holder"]()
     holder.request_stop()
@@ -1009,6 +1010,7 @@ def test_ssh_retry_is_bounded_after_many_failures(ssh_stand: Dict[str, Any]) -> 
     assert holder.status().next_retry_at is not None
 
 
+@_POSIX_ONLY  # the stand's doors are Unix sockets; peer SSH is unsupported on Windows (IS_WINDOWS)
 def test_stopped_ssh_kick_returns_without_reentering_status_lock(ssh_stand: Dict[str, Any]) -> None:
     holder = ssh_stand["make_holder"]()
     holder.request_stop()
