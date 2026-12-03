@@ -1,7 +1,7 @@
 """Read-only consciousness facts from places, current roots, durable results and the ledger's period view."""
 
 import contextlib
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import logging
 import pathlib
@@ -31,8 +31,17 @@ def _reading(store_name: str):
         raise
 
 
+def _zone_suffix(moment: datetime) -> str:
+    """`` (UTC+03:00)``: the zone the instant is printed in; the offset belongs to that moment
+    (a DST switch or a half-hour zone moves it), so it is read once, at the event."""
+    from ouroboros.deadline_utils import utc_offset_text
+
+    return f" ({utc_offset_text(moment)})"
+
+
 def _clock_of(iso_value: Any) -> str:
-    """Server-local clock, with a short date unless today (``?`` when absent)."""
+    """Server-local clock, with a short date unless today, and the zone it is printed in
+    (``?`` when absent): a reader in another zone must not read it as their own."""
     from ouroboros.deadline_utils import parse_deadline_ts
 
     parsed = parse_deadline_ts(str(iso_value or ""))
@@ -41,16 +50,13 @@ def _clock_of(iso_value: Any) -> str:
     at = parsed.astimezone(_DISPLAY_ZONE)
     today = datetime.fromtimestamp(time.time()).astimezone(_DISPLAY_ZONE).date()
     date = f"{at:%b} {at.day} " if at.date() != today else ""
-    return date + at.strftime("%H:%M")
+    return date + at.strftime("%H:%M") + _zone_suffix(at)
 
 
-def _zone_of(iso_value: Any) -> str:
-    """`` (UTC+03:00)``: the zone ``_clock_of`` prints that instant in (the server's), so a UTC server's time is not
-    read as the reader's own; "" when there is no instant."""
-    from ouroboros.deadline_utils import parse_deadline_ts, utc_offset_text
-
-    parsed = parse_deadline_ts(str(iso_value or ""))
-    return f" ({utc_offset_text(parsed.astimezone(_DISPLAY_ZONE))})" if parsed is not None else ""
+def clock_at(epoch: float) -> str:
+    """The server's local clock for an epoch instant, with the zone it is printed in."""
+    moment = datetime.fromtimestamp(float(epoch), timezone.utc).astimezone(_DISPLAY_ZONE)
+    return moment.strftime("%H:%M") + _zone_suffix(moment)
 
 
 def _when(iso_value: Any) -> str:
@@ -128,7 +134,7 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
         status, detail = "due", f"Due{since}; the wake-up has not started yet."
     else:
         wake_at = snapshot.get("next_wake_at")
-        status, detail = "sleeping", f"Sleeping until {_clock_of(wake_at)}{_zone_of(wake_at)}."
+        status, detail = "sleeping", f"Sleeping until {_clock_of(wake_at)}."
     drop = ("detail_note",) if requested_enabled is True else ("detail_note", "panic_choice_available")
     return {**{key: value for key, value in snapshot.items() if key not in drop},
             "enabled": requested_enabled, "status": status, "detail": detail, **({"detail_note": note} if note else {}),

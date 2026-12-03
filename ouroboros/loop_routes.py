@@ -98,6 +98,31 @@ def after_mail(limit: Any, plan: Any, mode: str, preferred: str, controls: dict)
     return model, local, effort, plan, mode
 
 
+def request_fit_current(plan: Any, model: str, use_local: bool, effort: Optional[str] = None, *,
+                        previous_effort: str = "") -> bool:
+    """Can a prepared fit still price the next send's API and effort?"""
+    from ouroboros.context_fit import effort_lengthens_request
+
+    provider = str(getattr(plan, "provider", "") or "")
+    surface = getattr(plan, "route_api_surface", "")
+    if provider == "openai" and not use_local:
+        from ouroboros.llm_attempt import ConnectionUnavailable
+        from ouroboros.provider_models import OPENAI_API_SURFACES
+        from ouroboros.response_limits import dispatch_target
+
+        try:
+            target = dispatch_target(model)
+        except ConnectionUnavailable:
+            pass  # Dispatch owns the typed refusal; there is no executable API to price.
+        else:
+            if target["provider"] != provider:  # A different transport cannot use this OpenAI fit.
+                return False
+            if OPENAI_API_SURFACES[target["api_surface"]] != OPENAI_API_SURFACES.get(surface or "chat_completions", surface):
+                return False
+    return effort is None or not effort_lengthens_request(
+        provider, getattr(plan, "start_reasoning_effort", previous_effort), effort, api_surface=surface)
+
+
 def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[Dict[str, Any]], route: tuple,
                                  context_fit_plan: Any, active_context_mode: str, preferred_mode: str,
                                  tool_schemas: List[Dict[str, Any]], llm: Any = None) -> tuple:
@@ -112,7 +137,6 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
     Returns ``(model, use_local, effort, plan, mode)``.
     """
     from ouroboros import route_choice
-    from ouroboros.context_fit import effort_lengthens_request
 
     selected = getattr(tools._ctx, "_authored_memory_plan", None)
     if selected is not None and selected.core_sha256 == getattr(context_fit_plan, "core_sha256", None):
@@ -135,9 +159,8 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
     if model != previous[0]:
         # Price the destination's sanitized wire, not reasoning it cannot replay.
         messages[:] = LLMClient.sanitize_reasoning_on_model_switch(messages, previous[0], model)
-    if ((model, use_local) != previous or role or switched  # a view that still fits is never rewritten for an effort alone
-            or effort_lengthens_request(str(getattr(context_fit_plan, "provider", "") or ""),
-                getattr(context_fit_plan, "start_reasoning_effort", route[2]), effort)):
+    if ((model, use_local) != previous or role or switched
+            or not request_fit_current(context_fit_plan, model, use_local, effort, previous_effort=route[2])):
         context_fit_plan, active_context_mode = _loop()._rebind_context_fit_plan(
             context_fit_plan, tools, messages, model=model, use_local=use_local, preferred_mode=preferred_mode,
             start_mode=active_context_mode, tool_schemas=tool_schemas, reasoning_effort=effort,
@@ -212,21 +235,40 @@ class _FirstContactHint:
 
     def __init__(self, ctx: Any) -> None:
         self.ctx, self.rebound, self.sent, self.spent = ctx, False, set(), None
+        self.api_moved: tuple[str, str] | None = None  # priced API, then the API authorized by the sender
+        self.measured_send_started = False
 
     def __call__(self, admit: Any) -> Any:
         def guarded(request: Any) -> Any:
             from ouroboros.context_window import first_contact_rebound
 
+            # The sender has already resolved and authorized this direct OpenAI target. Its private receipt
+            # binding names the actual API; we need neither its key nor another Settings read to compare it.
+            priced = getattr(request.physical_context, "planned_api_surface", "")
+            actual = (getattr(request, "provider_receipt_binding", None) or {}).get("api_surface") if priced else None
+            self.api_moved = (priced, actual) if actual and actual != priced and request.provider == "openai" else None
             self.rebound = not self.sent and first_contact_rebound(request.physical_context)
-            return False if self.rebound else admit(request)
+            return False if self.api_moved or self.rebound else admit(request)
         return guarded
+
+    def repeated_move(self, refitted_api: str, *, role: str, ordinary: bool) -> Exception:
+        """Only a fresh move during a correctly refitted, unsent ordinary call gives the round back to its loop."""
+        from ouroboros.model_wait import ModelWaitInterrupted
+        from ouroboros.route_choice import ROUTE_MOVED_WAKE
+        from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
+
+        if ordinary and self.api_moved and self.api_moved[0] == refitted_api:
+            return ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        return PhysicalAttemptPreconditionFailed("the OpenAI API changed again before its refit request was sent")
 
     def heard(self, capture: Any) -> None:
         from dataclasses import replace
         from ouroboros.physical_attempt_context import OBSERVED
 
-        if self.ctx is None or not (
-                getattr(getattr(capture, "physical_context", None), "first_contact_plan", None) or ("", False))[1]:
+        physical = getattr(capture, "physical_context", None)
+        if self.ctx is not None and getattr(physical, "planned_api_surface", "") and capture.state in OBSERVED:
+            self.measured_send_started = True  # never restart an already-dispatched transport retry budget
+        if self.ctx is None or not (getattr(physical, "first_contact_plan", None) or ("", False))[1]:
             return  # a call already returned, or no candidate a hint shaped: a helper's, an ordinary view's
         ctx, plan = self.ctx, self.ctx.context_fit_plan
         if capture.state in OBSERVED:
@@ -251,7 +293,7 @@ def first_contact_guard(ctx: Any) -> Iterator[_FirstContactHint]:
         try:
             yield hint
         except PhysicalAttemptPreconditionFailed:
-            if not hint.rebound:
+            if not (hint.api_moved or hint.rebound) or (hint.api_moved and hint.measured_send_started):
                 raise
         finally:
             hint.ctx = None  # a sender's late outcome, heard in its own thread, changes no later plan
@@ -262,4 +304,13 @@ def adopt_ordinary_first_contact(ctx: Any, disposition: Any) -> Any:
     its own send."""
     ctx.context_fit_plan = ordinary_view(ctx.context_fit_plan, ctx.tools._ctx, ctx.messages)
     ctx.active_context_mode = ctx.context_fit_plan.initial_mode
+    return _loop()._measure_round_main_fit(ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))
+
+
+def refit_unsent_api(ctx: Any, disposition: Any) -> Any:
+    """Remeasure the unsent round on the currently authorized connection, without carrying its old target."""
+    ctx.context_fit_plan, ctx.active_context_mode = _loop()._rebind_context_fit_plan(
+        ctx.context_fit_plan, ctx.tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
+        start_mode=ctx.active_context_mode, tool_schemas=ctx.tool_schemas, reasoning_effort=ctx.active_effort,
+        model_role=ctx.model_role, publish=getattr(ctx, "fallback_source", None) is None)
     return _loop()._measure_round_main_fit(ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))

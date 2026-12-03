@@ -248,7 +248,10 @@ def test_finished_main_turn_waits_for_a_model_title_before_it_becomes_a_project(
                     assert result["status"] == "completed" and result.get("origin_message_ref")
                     assert result.get("origin_message_text") == original
                     assert wait_until(lambda: tid not in _turn_ids(oracle), 30)
-                    assert wait_until(lambda: "naming" in stub.kinds(), 30)  # await the separate first-work title
+                    # #4587: the first-work namer asks no model when Light would queue on the local slot the turn runs on
+                    # (this loopback engine states its window; Light follows Main's route), decided when the turn started,
+                    # so the conversion below asks the only naming calls.
+                    assert "naming" not in stub.kinds()
                     facts["task_id"] = tid
                     page.reload(wait_until="domcontentloaded")
                     card = page.locator(f'#chat-messages .chat-live-card[data-task-id="{tid}"]')

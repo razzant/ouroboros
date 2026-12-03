@@ -65,6 +65,124 @@ def test_reselecting_a_full_tool_set_keeps_previously_omitted_tail_at_its_normal
     assert slot._route_left_out_tool_names == {'maintain_harness'}
 
 
+def test_revisiting_the_ceiling_announces_each_transition_once():
+    from copy import deepcopy
+    from ouroboros.window_learning import route_schema_trials
+
+    catalog = _catalog(129)
+    ctx = _round_ctx(deepcopy(catalog))
+    ctx.tools.schemas = lambda: deepcopy(catalog)
+    resident, messages = ctx.tool_schemas, ctx.messages
+    expected = []
+    for model in (OPENAI_MAIN, OPENAI_MAIN, "anthropic::fixture", OPENAI_MAIN, OPENAI_MAIN):
+        trial = route_schema_trials(ctx.tools, messages, resident, "max", model, False, reselect=True)("max")
+        rows = list(trial.notice)
+        trial.adopt(ctx.tools._ctx, resident, messages, by="route_rebind")
+        assert len(resident) == (128 if model == OPENAI_MAIN else 129)
+        expected.append([r["content"] for r in rows])
+    first, unchanged, back, again, still_unchanged = expected
+    assert unchanged == still_unchanged == []
+    assert len(first) == len(back) == len(again) == 1
+    assert again == first and "Not loaded for now:" in again[0]
+    omitted, = set(_names(catalog)) - set(_names(resident))
+    assert f"- {omitted}:" in again[0] and f"left them out: {omitted}." in back[0]
+    assert [r["content"] for r in messages[1:]] == [first[0], back[0], again[0]]
+
+
+def test_a_re_read_catalog_re_announces_a_displaced_name_only_when_its_guidance_changed():
+    """A re-selected route re-reads the catalog, and a displaced name can come back with a new
+    purpose: that change gets one fresh cut notice, the same purpose still omitted stays silent,
+    and after a return the next displacement announces the current cut whatever the guidance."""
+    from copy import deepcopy
+    from ouroboros.window_learning import route_schema_trials
+
+    catalog = _catalog(129)
+    omitted = [name for name in _names(catalog) if name.startswith("extra_")][-1]
+    ctx = _round_ctx(deepcopy(catalog))
+    ctx.tools.schemas = lambda: deepcopy(catalog)
+    resident, messages = ctx.tool_schemas, ctx.messages
+
+    def visit(model=OPENAI_MAIN):
+        trial = route_schema_trials(ctx.tools, messages, resident, "max", model, False, reselect=True)("max")
+        trial.adopt(ctx.tools._ctx, resident, messages, by="route_rebind")
+        return [row["content"] for row in trial.notice]
+
+    first, = visit()
+    assert f"\n- {omitted}: {omitted}\n" in first
+    assert ctx.tools._ctx._route_left_out_tool_purposes == {omitted: omitted}
+    assert visit() == []  # the same guidance still omitted, even after a fresh catalog read
+
+    re_read = _catalog(129)
+    for schema in re_read:
+        if schema["function"]["name"] == omitted:
+            schema["function"]["description"] = "A new purpose sentence."
+    ctx.tools.schemas = lambda: deepcopy(re_read)
+    again, = visit()
+    assert f"\n- {omitted}: A new purpose sentence.\n" in again and "Not loaded for now:" in again
+    assert ctx.tools._ctx._route_left_out_tool_purposes == {omitted: "A new purpose sentence."}
+    assert visit() == []  # the adopted notice already showed the new purpose
+
+    back, = visit("anthropic::fixture")  # a roomy route returns the tool and clears the remembered guidance
+    assert f"left them out: {omitted}." in back
+    assert not hasattr(ctx.tools._ctx, "_route_left_out_tool_names")
+    assert not hasattr(ctx.tools._ctx, "_route_left_out_tool_purposes")
+    redisplaced, = visit()
+    assert f"\n- {omitted}: A new purpose sentence.\n" in redisplaced
+
+
+def test_a_route_change_recomposes_an_overflowing_cap_from_the_current_catalog(monkeypatch):
+    from copy import deepcopy
+    from ouroboros.provider_models import PROVIDER_TOOL_SCHEMA_LIMITS
+    from ouroboros.window_learning import fit_route_tool_ceiling, route_schema_trials
+
+    monkeypatch.setitem(PROVIDER_TOOL_SCHEMA_LIMITS, 'openai', 3)
+    names = ('finish_task', 'stale_probe', 'fifth_probe', 'ordinary_work', 'extra_probe')
+    resident = [_schema(name) for name in names]
+    permitted = list(resident)
+    sweeps = []
+
+    def catalog():
+        sweeps.append(1)
+        return deepcopy(permitted)
+
+    slot = SimpleNamespace(_actor_loaded_tool_names={'extra_probe'})
+    registry = SimpleNamespace(_ctx=slot, callable_rows=lambda _ns: [], schemas=catalog)
+    messages = [{"role": "user", "content": "go"}]
+
+    def reselect(model):
+        return route_schema_trials(registry, messages, resident, "max", model, False, reselect=True)("max")
+
+    capped = reselect(OPENAI_MAIN)
+    assert _names(capped.schemas) == ['finish_task', 'stale_probe', 'extra_probe']
+    capped.adopt(slot, resident, messages, by="route_rebind")
+    roomy = reselect("anthropic::fixture")
+    assert _names(roomy.schemas) == list(names)
+    back, = roomy.notice
+    assert "left them out: fifth_probe, ordinary_work." in back["content"]
+    roomy.adopt(slot, resident, messages, by="route_rebind")
+    assert not hasattr(slot, "_route_left_out_tool_names")
+
+    # The skill is disabled after the last omissions were cleared by the roomy route.
+    permitted[:] = [schema for schema in resident if schema['function']['name'] != 'stale_probe']
+    sweeps.clear()
+    recomposed = reselect(OPENAI_MAIN)
+    assert sweeps == [1]
+    assert _names(recomposed.schemas) == ['finish_task', 'fifth_probe', 'extra_probe']
+    assert recomposed.left_out == ('ordinary_work',)
+    assert 'stale_probe' not in str(recomposed.notice)
+    recomposed.adopt(slot, resident, messages, by="route_rebind")
+    assert slot._route_left_out_tool_names == {'ordinary_work'}
+
+    # An ordinary round on the same capped route keeps the same selection policy without another catalog sweep.
+    sweeps.clear()
+    resident.append(_schema('late_probe'))
+    ctx = SimpleNamespace(tool_schemas=resident, active_model=OPENAI_MAIN, active_use_local=False,
+                          messages=messages, tools=registry, active_context_mode="max")
+    assert fit_route_tool_ceiling(ctx) is True
+    assert sweeps == []
+    assert _names(resident) == ['finish_task', 'fifth_probe', 'extra_probe']
+
+
 def test_a_catalog_within_the_ceiling_is_unchanged():
     at_ceiling = _catalog(128)
     kept, left_out = fit_tool_schemas_to_limit(at_ceiling, 128)
@@ -106,18 +224,19 @@ def test_main_fits_its_resident_list_in_place_and_names_what_it_left_out():
     assert ctx.tools._ctx._route_left_out_tool_names == {left_out}
 
     # The actor loads it again (enable_tools appends and records the actor's choice, which the ceiling keeps):
-    # it stays, another one goes, and one new notice names it.
+    # it stays, another one goes, and the return and the new cut are both visible.
     ctx.tools._ctx._actor_loaded_tool_names = {left_out}
     resident.append(_schema(left_out))
     rows = len(ctx.messages)
     loop_model_call._fit_route_tool_ceiling(ctx)
     assert len(resident) == 128 and left_out in _names(resident)
-    (second,) = ctx.tools._ctx._route_left_out_tool_names - {left_out}
-    assert len(ctx.messages) == rows + 1
+    (second,) = ctx.tools._ctx._route_left_out_tool_names
+    assert second != left_out and len(ctx.messages) == rows + 2
+    assert f"left them out: {left_out}." in ctx.messages[-2]["content"]
     assert f"Not loaded for now:\n- {second}: {second}\n" in ctx.messages[-1]["content"]
     assert "this task had 129 loaded" in ctx.messages[-1]["content"]
-    loop_model_call._fit_route_tool_ceiling(ctx)  # within the ceiling now: no third notice
-    assert len(ctx.messages) == rows + 1
+    loop_model_call._fit_route_tool_ceiling(ctx)  # within the ceiling now: no new notices
+    assert len(ctx.messages) == rows + 2
 
 
 def test_the_ceiling_keeps_a_tool_this_task_already_called():

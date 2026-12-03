@@ -208,16 +208,36 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     schemas = getattr(limit_ctx, "tool_schemas", None)
     density = usage.get("_context_measurement_density") or 1.0
     plan = getattr(tools._ctx, "context_fit_plan", None)
-    def measure(rows):
-        return math.ceil(estimate_context_prompt_tokens(rows, schemas, provider=getattr(plan, "provider", ""),
-            reasoning_effort=getattr(limit_ctx, "active_effort", ""), base_url=getattr(plan, "route_base_url", "")) * density)
+    from ouroboros.context_anchor import main_input_anchor
+    from ouroboros.context_measurement import _ordinary_rows, measured_book_placement
+
     capacity = usage.get("_context_capacity_total_tokens")
     reserve = usage.get("_context_response_reserve_tokens") or 0
     book = int(usage.get("_context_required_book_tokens") or 0)
+    mode = usage.get("_context_fit_mode") or getattr(limit_ctx, "active_context_mode", None)
+    placement = measured_book_placement(plan, mode, messages) if book and mode else None
+    shape = dict(provider=getattr(plan, "provider", ""), reasoning_effort=getattr(limit_ctx, "active_effort", ""),
+                 base_url=getattr(plan, "route_base_url", ""), api_surface=getattr(plan, "route_api_surface", ""))
+    anchor = None
+    # Keep the round's pricing basis; handbook placement only decides how to remove the handbook.
+    if (usage.get("_context_measurement_basis") == "fresh_route_usage"
+            and usage.get("_context_anchor_input_tokens") is not None):
+        anchor, _ = main_input_anchor(usage, plan)
+    price = anchor.measure if anchor is not None else lambda raw: math.ceil(raw * density)
+    # renewal_seed and physical_window_cut retain this leading row in every trial.
+    ordinary_lead = _ordinary_rows(messages[:1], placement)[0] if placement is not None else None
+
+    def measure(rows):
+        return price(estimate_context_prompt_tokens(rows, schemas, **shape))
+
+    def ordinary_measure(rows):
+        if ordinary_lead is not None:
+            return measure([ordinary_lead, *rows[1:]])
+        return measure(rows) - book
     # A required handbook is kept, never paid for: only what a view without it could not hold renews or cuts,
     # and an excess nothing measures is not guessed onto my memory. A known window that holds that view is the
     # task's typed incompatibility (``context_capacity``); an unknown one proves none.
-    if book and (capacity is None or measure(messages) - book + reserve <= capacity):
+    if book and (capacity is None or ordinary_measure(messages) + reserve <= capacity):
         usage[REQUIRED_BOOK_UNFIT_KEY] = capacity is not None
         return _cannot_help(limit_ctx, plan)
     usable = capacity - reserve if capacity is not None else None
@@ -227,9 +247,9 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     seed, record = renewal_view(messages, observation=getattr(tools._ctx, "_last_context_observation", None),
                                 drive_root=root, task_id=limit_ctx.task_id, measure=measure, usable_input=usable,
                                 density=density, hand_over=lambda rows: materialize_change_parts(tools._ctx, rows))
-    if capacity is not None and measure(seed) - book + reserve > capacity:
+    if capacity is not None and ordinary_measure(seed) + reserve > capacity:
         seed, cut = physical_window_cut(seed, drive_root=root, task_id=limit_ctx.task_id,
-                                        measure=lambda rows: measure(rows) - book, usable=usable, density=density)
+                                        measure=ordinary_measure, usable=usable, density=density)
         if cut:
             record = {**(record or {}), "physical_cut": cut}
     if measure(seed) >= measure(messages):

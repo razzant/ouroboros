@@ -12,6 +12,7 @@ go to ``OUROBOROS_UI_EVIDENCE_DIR`` (``room-work/<engine>``), with the facts rea
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import re
 
 import pytest
 
@@ -116,12 +117,15 @@ def test_refused_resumes_and_a_refused_start_stay_dated_on_their_rows(room_ui, m
     page = open_app(room_ui, transport, theme="light", viewport={"width": 1148, "height": 808})
     # The instants are fixed when this module is collected and the browser reads them later: a shard that passes
     # midnight dates them, as work_status.js `clock` does for any instant not of today. The expected words follow
-    # the same day the browser is in.
-    stamp = """(at) => { const d = new Date(at); return new Date().toDateString() === d.toDateString()
-        ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); }"""
+    # the same day the browser is in. Since #4580 that clock is the chat's one compact clock (utils.js clockTime):
+    # the 24-hour local time, never the locale's AM/PM, the day before it only off today.
+    stamp = """(at) => { const d = new Date(at), pad = n => String(n).padStart(2, '0');
+        const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        return new Date().toDateString() === d.toDateString()
+            ? hhmm : `${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, ${hhmm}`; }"""
     clock = page.evaluate(stamp, REFUSED)
     pressed = page.evaluate(stamp, PRESSED)
+    assert all(re.fullmatch(r"([A-Z][a-z]{2} \d{1,2}, )?\d\d:\d\d", moment) for moment in (clock, pressed)), (clock, pressed)
     trigger(page).click()
     opened = wait_facts(page, "main", lambda f: len(f["rows"]) == 4 and all(item["name"] for item in f["rows"]),
                         "four named rows in Main")
