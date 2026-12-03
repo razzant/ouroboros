@@ -562,25 +562,8 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
     }
 
     // Main has no status bar (#4366 retired its note strip): the line hangs from a zero-height anchor at the bar's
-    // bottom edge, as the room's work list does, made only while there is a line to say. It stands in flow there: the
-    // bar's own box grows by the line's height (a transparent bottom border the anchor hangs in), so everything measured
-    // from the bar (the feed's top reserve, the read band, Search, the phone keyboard's chrome) clears it, and gives
-    // the room back when the line goes (DESIGN "A computer that stops answering").
-    let anchor = null, reservedOn = null, sizes = null;
-    function reserveLine() {
-        const bar = banner && anchor && banner.parentElement === anchor ? anchor.parentElement : null;
-        const height = bar ? Math.ceil((banner.offsetTop || 0) + (banner.offsetHeight || 0)) : 0;
-        if (reservedOn && reservedOn !== bar && reservedOn.style) reservedOn.style.borderBottom = '';
-        reservedOn = height > 0 ? bar : null;
-        if (bar?.style) {
-            const border = height > 0 ? `${height}px solid transparent` : '';
-            if (bar.style.borderBottom !== border) bar.style.borderBottom = border;
-        }
-        if (reservedOn && !sizes && typeof ResizeObserver === 'function') {
-            sizes = new ResizeObserver(() => { if (!destroyed) reserveLine(); });  // a narrower bar wraps the line
-            sizes.observe(banner);
-        } else if (!reservedOn && sizes) { sizes.disconnect(); sizes = null; }
-    }
+    // bottom edge, as the room's work list does, made only while there is a line to say.
+    let anchor = null;
     function mainAnchor(wanted) {
         const bar = page.querySelector('.chat-page-header');
         if (!wanted || !bar) return null;
@@ -602,7 +585,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             ...(store.panicPending ? panicLines(store.panicPending.lines, label) : owedPanicLines(store.owed, store.panic, label))
                 .map((words) => ({ computer: '', words }))];
         const host = page.querySelector('.chat-panel-statusbar') || mainAnchor(lines.length > 0);
-        if (!lines.length || !host) { banner?.remove(); banner = null; anchor?.remove(); anchor = null; reserveLine(); return; }
+        if (!lines.length || !host) { banner?.remove(); banner = null; anchor?.remove(); anchor = null; return; }
         if (!banner) {
             banner = doc.createElement('div');
             banner.className = 'remote-outage';
@@ -612,7 +595,6 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         const html = lines.map(({ computer, words }) => `<p class="remote-outage-line">${computer ? `<span class="computer-mark-glyph" aria-hidden="true">${controlIcon('server', 12)}</span>` : ''}`
             + `<span>${esc(words)}</span>${computer ? `<button type="button" class="btn btn-default btn-sm" data-remote-check="${esc(computer)}">Check</button>` : ''}</p>`).join('');
         if (banner.dataset.html !== html) { banner.innerHTML = html; banner.dataset.html = html; }
-        reserveLine();
     }
 
     function paint() {
@@ -724,8 +706,6 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             page.removeEventListener('click', onClick);
             banner?.remove();
             anchor?.remove();
-            banner = null; anchor = null;
-            reserveLine();
         },
     };
 }
