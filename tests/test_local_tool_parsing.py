@@ -878,7 +878,7 @@ def test_gemma4_calls_its_template_renders_are_read_back_whole():
 # llama.cpp b12421 ``tests/test-chat.cpp`` (MIT), the Gemma 4 parser's own vectors, by the line each starts on: the
 # reply, its declared tools, and what this lane returns after a user turn (words, reasoning, calls). Where the strict
 # reading differs from llama.cpp's, the last field says how: llama.cpp also runs a call after words or inside a thought
-# never closed, takes any key, and drops the empty channels and the stray closer around an answer; here those replies
+# never closed, takes any key, and drops the empty thought and the stray closer after an answer; here those replies
 # keep their text verbatim. Its reasoning_format=none case (3149) and the continuation cases (3385 on) are not this
 # lane's.
 LLAMA_CPP_GEMMA4 = [
@@ -941,7 +941,7 @@ LLAMA_CPP_GEMMA4 = [
     (3372, "<|channel>thought\n<channel|>Hello, world!\nWhat's up?<|channel>thought\n<channel|><channel|>", [],
      ("Hello, world!\nWhat's up?<|channel>thought\n<channel|><channel|>", "", []), "llama.cpp: drops both"),
     (3378, "<|channel><|channel>thought\n<channel|>Hello, world!\nWhat's up?", [],
-     ("<|channel><|channel>thought\n<channel|>Hello, world!\nWhat's up?", "", []), "llama.cpp: drops the bare opener"),
+     ("Hello, world!\nWhat's up?", "", []), ""),
 ]
 
 
@@ -1154,8 +1154,11 @@ def test_a_request_that_forbids_tools_gets_a_gemma4_call_as_text(tmp_path, monke
     GCALL + "<channel|>" * 32000,
     "<|tool_call>call:get_time{a:" + "[" * 5000 + "]" * 5000 + "}<tool_call|>",  # past the recursion limit: text
     "<|tool_call>call:get_time{" + f"{Q}k{Q}:1," * 20000 + "z:1}<tool_call|>",
+    "<|channel>" * 32000 + GCALL,  # bare openers before no thought
+    "<|channel><|channel>thought x<channel|>" * 16000 + GCALL,  # a bare opener before each thought
 ], ids=["stray-closers", "thoughts", "thoughts-then-call", "empty-thoughts", "open-thought-then-spaces",
-        "named-calls", "calls", "call-then-closers", "deep-array", "quoted-keys"])
+        "named-calls", "calls", "call-then-closers", "deep-array", "quoted-keys", "bare-openers",
+        "bare-opener-before-each-thought"])
 def test_gemma4_replies_are_read_in_linear_time(reply):
     """The reader peels thoughts, finds markers and parses values by index, never by repeated slicing, searching or
     backtracking, so a looping small model's output costs one pass. The budget is this process's CPU time."""
@@ -1588,3 +1591,22 @@ def test_text_the_gemma4_reader_keeps_is_not_read_again_as_qwen(tmp_path, monkey
     ask = _local_lane(tmp_path, monkeypatch, [reply], template=GEMMA4_TEMPLATE)
     message, _payload = ask([{"role": "user", "content": "Note this."}], [_tool("get_time")])
     assert _shown(message) == shown
+
+
+@pytest.mark.parametrize("reply,shown", [
+    ("<|channel><|channel>thought\nplan<channel|>" + GCALL, ("", "plan", [("get_time", {})])),
+    ("<|channel><|channel><|channel>thought\nplan<channel|>" + GCALL, ("", "plan", [("get_time", {})])),
+    ("<|channel>thought\none<channel|><|channel><|channel>thought\ntwo<channel|>" + GCALL,
+     ("", "one\n\ntwo", [("get_time", {})])),
+    ("<|channel>\n<|channel>thought\nplan<channel|>" + GCALL, ("<|channel>\n<|channel>thought\nplan<channel|>" + GCALL,
+                                                             "", [])),
+    ("<|channel>" + GCALL, ("<|channel>" + GCALL, "", [])),
+    ("<|channel><|channel> opens a channel.", ("<|channel><|channel> opens a channel.", "", [])),
+], ids=["bare-opener-then-thought", "two-bare-openers", "bare-opener-before-a-second-thought",
+        "bare-opener-a-line-before", "bare-opener-before-a-call", "bare-openers-before-words"])
+def test_a_bare_opener_right_before_a_leading_thought_is_dropped_as_llama_cpp_drops_it(reply, shown):
+    """Review gtc-r3, Fable C12: a bare ``<|channel>`` directly before a leading thought is no text of the reply;
+    llama.cpp's grammar drops such openers there (gemma4.cpp 344-345) and its own vector is a reply that starts so
+    (test-chat.cpp 3378), so the thought and the calls after it read as without it. Anywhere else a bare opener keeps
+    the reply text."""
+    assert _read(reply) == shown

@@ -12,7 +12,8 @@ read as it was before.
 
 Such a reply is read in its template's order: a thought, then calls; the answer comes after the tool responses (the
 Gemma 4 template in ``tests/fixtures/local_reasoning/``, :232-263, :322-349). Its leading thought channels
-``<|channel>thought…<channel|>`` are reasoning, and a thought never closed is all reasoning: the reply ended inside it.
+``<|channel>thought…<channel|>`` are reasoning (a bare ``<|channel>`` right before one is dropped, as llama.cpp drops
+it), and a thought never closed is all reasoning: the reply ended inside it.
 The rest is calls only when it is nothing but whole calls ``<|tool_call>call:NAME{…}<tool_call|>`` of tools the
 request declared and did not forbid, each read to its end, every key one the template prints back bare as itself.
 Anything else is the reply's text, verbatim: words before, between or after calls, an undeclared tool, a cut call, a
@@ -65,6 +66,9 @@ GEMMA4_TAILS = ("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>",
 GEMMA4_CALL_ID = "call_gemma4_"  # the ids this reader gives its calls (``is_gemma4_call_id``)
 _OWN_CALL_ID = re.compile(re.escape(GEMMA4_CALL_ID) + r"[0-9]+")
 _LABEL = GEMMA4_OPEN + "thought"
+# Bare openers right before a thought label, which llama.cpp's grammar drops there (gemma4.cpp:344-345; its vector
+# test-chat.cpp:3378 is a reply that starts so).
+_BARE_OPENERS = re.compile("(?:" + re.escape(GEMMA4_OPEN) + "(?!thought))*")
 _SPACE = re.compile(r"[ \t\r\n]*")
 _NAME = re.compile(r"[^{\s<]+")
 _BARE_KEY = re.compile(r"[^:}]+")
@@ -216,9 +220,12 @@ def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, tail: Optional[str] = 
         return None
     thoughts: List[str] = []
     start = 0  # where the visible text starts: after the last leading thought
-    while reply.startswith(_LABEL, pos):
-        close = reply.find(GEMMA4_CLOSE, pos)
-        thoughts.append(reply[pos + len(_LABEL):close if close >= 0 else len(reply)])
+    while True:
+        label = _BARE_OPENERS.match(reply, pos).end()  # bare openers right before a thought are dropped
+        if not reply.startswith(_LABEL, label):
+            break
+        close = reply.find(GEMMA4_CLOSE, label)
+        thoughts.append(reply[label + len(_LABEL):close if close >= 0 else len(reply)])
         if close < 0:  # the reply ended inside its thought: all of it is reasoning
             reasoning = _joined(*thoughts)
             return {**msg, "content": "", **({"reasoning_content": reasoning} if reasoning else {})}
