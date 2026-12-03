@@ -58,7 +58,7 @@ def local_context_limits(max_tokens: int, evidence: Optional[Dict[str, Any]] = N
 
 
 # The model roles whose calls are Main's own work (``model_slots``: Main's slot; ``route_choice.LEAD_ROLE``: this work's
-# model). The owner's decision of 30.11, «Оставить рассуждение», is that Main on a local model reasons.
+# model). Main on the built-in model reasons; every other call keeps its template's default.
 MAIN_WORK_ROLES = frozenset({"main", "lead"})
 
 
@@ -73,7 +73,7 @@ def carry_template_effort(payload: Dict[str, Any], effort: Optional[str], *, kee
     that reads it (b12421 ``tools/server/server-context.cpp`` 1704-1716, ``common/chat.cpp`` 1077). The GGUF's template
     may default to off, so Main would never reason: Gemma 4's (``enable_thinking | default(false)``) and the shipped
     Qwen3.5-9B preset's (unsloth, revision 3885219b: only an explicit true opens ``<think>``). Service calls (Safety,
-    memory drafts, naming, translation) keep the template's default (council TC r2, 2026-12-02)."""
+    memory drafts, naming, translation) keep the template's default."""
     off = str(effort or "").strip().lower() == "none"
     if off or keeps_reasoning:
         payload.setdefault("extra_body", {})["chat_template_kwargs"] = {"enable_thinking": not off}

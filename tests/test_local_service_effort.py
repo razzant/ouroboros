@@ -10,9 +10,9 @@ retry after a model change). Safety and the memory draft are not changed here.
 ``none`` reaches each local wire in the form that server reads: on a compatible server ``reasoning_effort`` (llama.cpp)
 with ``chat_template_kwargs.enable_thinking: false`` beside it (vLLM and SGLang with a Qwen template); on the built-in
 server the switch alone, handed to whichever formatter is selected, counted and sent alike, and there Main's own work
-sends it true at every other effort (council TC r2, 02.12: Gemma 4's template and the shipped Qwen3.5-9B preset's do not
-reason unless told; the owner's 30.11 «Оставить рассуждение» is about Main, so service calls keep the template's
-default); native Ollama's ``think: false`` (``tests/test_llm_ollama_wire.py``). Each explicit refusal of a field costs one retry with the form the
+sends it true at every other effort: Main on the built-in model reasons, and Gemma 4's template and the shipped
+Qwen3.5-9B preset's do not reason unless told, while service calls keep the template's default; native Ollama's
+``think: false`` (``tests/test_llm_ollama_wire.py``). Each explicit refusal of a field costs one retry with the form the
 server takes, the attempt records the mode actually sent, evidence learned with the switch binds to that form, and a
 timeout never resends. A one-send rail gets exactly one more send when a local server refuses part of none's form,
 the host's own choice.
