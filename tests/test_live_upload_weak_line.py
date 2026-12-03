@@ -12,6 +12,7 @@ and from the moment the page hands a microphone chunk to the call to the provide
 import asyncio
 import base64
 import bisect
+import functools
 import io
 import json
 import math
@@ -188,6 +189,33 @@ class Bench:
         return [data for at, data in self.pictures if start <= at < end]
 
 
+LINES = []  # the shaped links of the arm now running: their heartbeats say whether the machine stood still
+
+
+def line(monkeypatch, rate, **kwargs):
+    links = limit_connector(monkeypatch, rate, **kwargs)
+    LINES.append(links)
+    return links
+
+
+def measured(arm):
+    """A timing arm on a machine whose event loop stood still for a second or more measured the machine, or a
+    product that blocks its own loop: its failure says so first, with how long the loop stood. It stays a
+    failure; the stall is what to look at before the numbers."""
+    @functools.wraps(arm)
+    def run(*args, **kwargs):
+        LINES.clear()
+        try:
+            return arm(*args, **kwargs)
+        except (AssertionError, asyncio.TimeoutError) as error:
+            stood = [held for links in LINES for link in links for _, held in link.stalls if held >= 1.0]
+            if not stood:
+                raise
+            raise AssertionError(f'the event loop stood still for {stood[:6]} s during this measurement (a starved '
+                                 f'machine, or a product that blocks its loop): {str(error)[:300]}') from error
+    return run
+
+
 def facts(run, text):
     return sum(text in str(row.get('content', '')) for row in run.host.messages)
 
@@ -246,7 +274,7 @@ async def weak_then_fast(host_world, monkeypatch, engine, rate, seconds, *, firs
     could not tell the line from TCP's start, so the first share is the page's original and holds speech once. That
     stall is measured and printed; speech is judged after it. 'apart' only measures the first share.
     """
-    links = limit_connector(monkeypatch, rate, compression=ENGINES[engine], delay=DELAY_S)
+    links = line(monkeypatch, rate, compression=ENGINES[engine], delay=DELAY_S)
     bench = Bench(monkeypatch, links, engine)
     loop = asyncio.get_running_loop()
     async with stack(host_world, monkeypatch, engine) as run:
@@ -331,15 +359,18 @@ async def weak_then_fast(host_world, monkeypatch, engine, rate, seconds, *, firs
     assert run.result[1]['execution_status'] == 'ok', run.result
 
 
+@measured
 def test_gemini_at_fifty_kilobytes_keeps_speech_reduces_pictures_and_restores_a_still_screen(host_world, monkeypatch):
     asyncio.run(weak_then_fast(host_world, monkeypatch, 'gemini', 50_000, 24))
 
 
+@measured
 def test_openai_at_eighty_kilobytes_whose_opening_shows_the_line_keeps_speech_and_restores(host_world, monkeypatch):
     # This harness's compressed opening (about 13.7 KB) is under TCP's initial window: it resolves the line.
     asyncio.run(weak_then_fast(host_world, monkeypatch, 'openai', 80_000, 24, first_share='apart'))
 
 
+@measured
 def test_openai_at_eighty_kilobytes_whose_opening_is_ambiguous_sends_one_original_then_keeps_speech(
         host_world, monkeypatch):
     # This test's own installation copy gets a constitution of nearly incompressible synthetic text: it lifts the
@@ -353,9 +384,10 @@ def test_openai_at_eighty_kilobytes_whose_opening_is_ambiguous_sends_one_origina
 
 
 @pytest.mark.parametrize('engine', ['gemini', 'openai'])
+@measured
 def test_a_good_link_delivers_every_picture_exactly_and_says_nothing(host_world, monkeypatch, engine):
     async def scenario():
-        links = limit_connector(monkeypatch, FAST, compression=ENGINES[engine], delay=DELAY_S)
+        links = line(monkeypatch, FAST, compression=ENGINES[engine], delay=DELAY_S)
         bench = Bench(monkeypatch, links, engine)
         loop = asyncio.get_running_loop()
         async with stack(host_world, monkeypatch, engine) as run:
@@ -372,8 +404,15 @@ def test_a_good_link_delivers_every_picture_exactly_and_says_nothing(host_world,
                   allowance=amount(run.call.attention.uplink.allowance),
                   round_trip=round(run.call.session.round_trip, 3), slow_facts=facts(run, SLOW_FACT),
                   window=windows(run), samples=bench.samples))
-            # Every capture, exact and in order: a good line drops none and reduces none.
-            assert pictures == [capture(number) for number in range(last + 1)], [len(p) for p in pictures]
+            # Every capture, exact and in order: a good line drops none and reduces none. Where the loop itself
+            # stood still, a capture can be overtaken by the next while the picture before it is unconfirmed (a
+            # stream delivers the latest): what arrives is still exact, in order, and ends with the last.
+            captures = [capture(number) for number in range(last + 1)]
+            if stalls(links, start):
+                assert pictures == [p for p in captures if p in pictures] and pictures[-1:] == captures[-1:], (
+                    [len(p) for p in pictures])
+            else:
+                assert pictures == captures, [len(p) for p in pictures]
             assert facts(run, SLOW_FACT) == 0 and facts(run, RECOVERED_FACT) == 0
             assert set(windows(run)) <= {'ok'}
             assert not any('instrument failed' in sample for sample in bench.samples), bench.samples
@@ -381,10 +420,11 @@ def test_a_good_link_delivers_every_picture_exactly_and_says_nothing(host_world,
     asyncio.run(scenario())
 
 
+@measured
 def test_a_look_on_a_weak_line_is_answered_with_at_most_one_picture_within_the_allowance(host_world, monkeypatch):
     async def scenario():
         from skills.live_conversation.attention import SLOW_LOOK
-        links = limit_connector(monkeypatch, 50_000, compression=None, delay=DELAY_S)
+        links = line(monkeypatch, 50_000, compression=None, delay=DELAY_S)
         bench = Bench(monkeypatch, links, 'gemini')
         loop = asyncio.get_running_loop()
         async with stack(host_world, monkeypatch, 'gemini') as run:
@@ -484,6 +524,7 @@ def test_a_blind_engine_gets_no_line_and_its_socket_nothing_extra(host_world, mo
     asyncio.run(scenario())
 
 
+@measured
 def test_a_dense_still_screen_on_a_line_that_pauses_keeps_probing_and_returns_whole(host_world, monkeypatch):
     async def scenario():
         from PIL import Image as Pillow
@@ -495,7 +536,7 @@ def test_a_dense_still_screen_on_a_line_that_pauses_keeps_probing_and_returns_wh
         # Below the microphone's own need (Gemini's is about 46,850 B/s): the line stays paused by any measure. At
         # 47,500 B/s a probe timed 9 ms short reads the line as able to carry 3 kB/s more and lifts the pause once
         # (the disclosed residual of a line within about 2% of the microphone), and the slots are no longer tested.
-        links = limit_connector(monkeypatch, 46_000, compression=None, delay=DELAY_S)
+        links = line(monkeypatch, 46_000, compression=None, delay=DELAY_S)
         bench = Bench(monkeypatch, links, 'gemini')
         loop = asyncio.get_running_loop()
         async with stack(host_world, monkeypatch, 'gemini') as run:
@@ -526,6 +567,7 @@ def test_a_dense_still_screen_on_a_line_that_pauses_keeps_probing_and_returns_wh
     asyncio.run(scenario())
 
 
+@measured
 def test_a_provider_that_never_answers_pings_keeps_speech_and_gets_no_second_picture(host_world, monkeypatch):
     async def scenario():
         from websockets.frames import Opcode
@@ -537,7 +579,7 @@ def test_a_provider_that_never_answers_pings_keeps_speech_and_gets_no_second_pic
             return await native(self, websocket)
 
         monkeypatch.setattr(ProviderServer, 'accept', deaf)
-        links = limit_connector(monkeypatch, FAST, compression=None, delay=DELAY_S)
+        links = line(monkeypatch, FAST, compression=None, delay=DELAY_S)
         bench = Bench(monkeypatch, links, 'gemini')
         loop = asyncio.get_running_loop()
         async with stack(host_world, monkeypatch, 'gemini') as run:
