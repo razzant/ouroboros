@@ -102,12 +102,16 @@ def test_stop_now_retires_its_killed_group_once_the_census_settles_and_never_whi
         return
     assert seen.count(shell) >= 2, "the settle bound read again before giving up"
     assert retained and observe_child_exit(shell)[0] == shell, "a group still reading live keeps its leader"
+    proc, again = retained[0], time.monotonic()
+    assert not shell_process.retire_tracked(proc) and not shell_process.retire_tracked(proc, killed=False)
+    assert time.monotonic() - again < 0.5, "the settle window never reopens: later probes of a live tree add no wait"
     monkeypatch.undo()
-    deadline = time.monotonic() + 5
-    while not shell_process.retire_tracked(retained[0]):
-        assert time.monotonic() < deadline, "the real census never settled the killed group"
-        time.sleep(0.01)
-    assert _gone(shell)
+    # An owner that knows only that its root died of the kill (the Git owners retire with a plain call) settles the
+    # same way: a first read that still says live is read again inside the handle's window.
+    shell_process._held(proc).pop("_ouroboros_settle_until")
+    seen = _census_live_first(monkeypatch, 2)
+    assert not shell_process.retire_tracked(proc, killed=False) and seen.count(shell) == 1, "the no-wait probe reads once"
+    assert shell_process.retire_tracked(proc) and seen.count(shell) >= 3 and _gone(shell)
 
 
 @posix_sh
