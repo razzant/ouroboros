@@ -1,0 +1,52 @@
+# Temporary test branch only. The product commit contains just the corrected test.
+name: Modal repository link (targeted)
+run-name: Modal repository link ${{ github.sha }}
+'on':
+  push:
+    branches: ['qa/4791-modal-link']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: ${{ github.repository == 'razzant/ouroboros' && github.run_attempt == '1' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Test the one-file correction itself
+        run: |
+          git switch --detach "$GITHUB_SHA^1"
+          test "$(git rev-parse HEAD^{tree})" = 'b4763812575a1034bf5b948971c1583ed9e56839'
+          test "$(git rev-parse HEAD^1)" = '937f9e44d85aca9645b7af600f0e56a244cfd0de'
+          test "$(git diff --name-only HEAD^1 HEAD)" = 'tests/test_toast_glide_browser.py'
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: setup-python
+          install-project: 'false'
+      - name: Install the two locked browser engines
+        timeout-minutes: 15
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/modal-browsers
+        run: python -m playwright install chromium webkit
+      - name: Run the modal-link case in each engine and the size checks
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/modal-browsers
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OURO_SIZE_RATCHET_BASE_REF: '937f9e44d85aca9645b7af600f0e56a244cfd0de'
+        run: |
+          python -IB scripts/safe_test.py --timeout 360 --evidence-dir "$RUNNER_TEMP/modal-evidence" -- python -m pytest -o addopts= -q -p no:cacheprovider -m 'ui_browser or size_ratchet' tests/test_toast_glide_browser.py::test_a_link_pressed_in_a_modal_answers_in_that_modal tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py tests/test_smoke.py --junitxml="$RUNNER_TEMP/4791.xml"
+      - name: Require two executed browsers and eight size checks
+        if: ${{ !cancelled() }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import os, json, xml.etree.ElementTree as ET
+          cases = list(ET.parse(Path(os.environ['RUNNER_TEMP'])/'4791.xml').getroot().iter('testcase'))
+          passed = {c.attrib['name'] for c in cases if not any(c.find(k) is not None for k in ('skipped', 'failure', 'error'))}
+          expected = {'test_a_link_pressed_in_a_modal_answers_in_that_modal[' + engine + ']' for engine in ('chromium', 'webkit')}
+          print('Named passed cases:', json.dumps(sorted(passed)))
+          assert expected <= passed and len(passed) == len(cases) == 10
+          PY
