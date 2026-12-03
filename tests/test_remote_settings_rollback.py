@@ -50,6 +50,8 @@ def old_body(tmp_path):
 
 _PRELUDE = r'''
 import asyncio, json, pathlib, socket, sys
+# The loop's own self-pipe is a loopback socketpair that Windows builds by connect(): made before the refusal below.
+LOOP = asyncio.new_event_loop()
 attempts = []
 def refuse(*args, **kwargs):
     attempts.append(repr(args[:2])[:200])
@@ -75,7 +77,7 @@ def post(handler, path, payload):
         request = Request({"type": "http", "method": "POST", "path": path, "headers": [], "query_string": b"",
                            "scheme": "http"}, receive)
         return await handler(request)
-    answer = asyncio.run(run())
+    answer = LOOP.run_until_complete(run())
     return answer.status_code, json.loads(answer.body)
 
 def outcome(fn):

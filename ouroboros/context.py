@@ -1382,6 +1382,13 @@ def build_context_fit_plan(
     its known window is refused before the capture (``context_start_bound``)."""
     from ouroboros import context_start_bound
 
+    # The first bound and full fit both precede the loop's handler installation.
+    # This text actor will bind enable_tools to the selected resident list at loop entry.
+    if nano_base is None and ctx is not None and getattr(tool_registry, "_ctx", None) is ctx:
+        from ouroboros.tools.tool_discovery import mark_text_schemas
+
+        ctx._schema_reference_registry = tool_registry
+        tool_schemas = mark_text_schemas(tool_registry, tool_schemas)
     preferred = str(preferred_mode or get_context_mode() or "max")
     connections = _connections(tool_registry, task)
     canonical_root, context_memory = _canonical_memory(env, memory, task)
@@ -1400,6 +1407,7 @@ def build_context_fit_plan(
         tool_schemas=tool_schemas,
         reasoning_effort=reasoning_effort,
         nano_base=nano_base,
+        tool_registry=tool_registry if ctx is not None and getattr(tool_registry, "_ctx", None) is ctx else None,
     )
 
 

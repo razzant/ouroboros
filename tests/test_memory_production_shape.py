@@ -180,11 +180,11 @@ def test_a_part_is_dated_and_ordered_by_its_rooms_own_rows_not_by_its_block(tmp_
     story = mv.render_story(snapshot)
     alpha_part, main_part, quiet = parts[f"legacy-b00-r{alpha}"], parts["legacy-b00-r1"], parts["legacy-b01-r1"]
     # Alpha's rows of block zero are 2, 3 and the owner's word that started it (row 5): 00:02 on, not the block's 00:00.
-    assert _dated(story, alpha_part) == "2026-09-01 00:02 → 2026-09-01 00:05"
+    assert _dated(story, alpha_part) == "2026-09-01 00:02Z → 2026-09-01 00:05Z"
     assert store.get(alpha_part)["covers"]["ts_span"]["start"] == "2026-09-01T00:00:00+00:00"  # the journal, untouched
-    assert _dated(story, main_part) == "2026-09-01 00:00 → 2026-09-01 00:05"
-    assert _dated(story, quiet) == "2026-09-02 00:00 → 2026-09-02 00:03 (block period)"
-    assert _dated(story, made.outer) == "2026-09-03 00:00 → 2026-09-03 00:01"  # the page over rows 10-11
+    assert _dated(story, main_part) == "2026-09-01 00:00Z → 2026-09-01 00:05Z"
+    assert _dated(story, quiet) == "2026-09-02 00:00Z → 2026-09-02 00:03Z (block period)"
+    assert _dated(story, made.outer) == "2026-09-03 00:00Z → 2026-09-03 00:01Z"  # the page over rows 10-11
     # Block zero by each room's first row (Main 0, Alpha 2, Transport 4) though the fold wrote Transport first; block
     # one likewise (Alpha's row 6 and Main's block position 6 in publication order, Beta's row 8); then my pages.
     expected = [main_part, alpha_part, parts["legacy-b00-r777"], parts[f"legacy-b01-r{alpha}"], quiet,
@@ -201,14 +201,14 @@ def test_a_part_is_dated_and_ordered_by_its_rooms_own_rows_not_by_its_block(tmp_
     # A part over Main's two blocks: its own rows from block zero, the block's period for block one.
     both = shape.part(tmp_path, "1", [main_part, quiet], text="Main's two old blocks, told once.")
     later = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
-    assert _dated(mv.render_story(later), both) == "2026-09-01 00:00 → 2026-09-02 00:03 (partly block period)"
+    assert _dated(mv.render_story(later), both) == "2026-09-01 00:00Z → 2026-09-02 00:03Z (partly block period)"
     assert mi.record_period(store, store.get(both), units) == mi.Period(
         {"start": "2026-09-01T00:00:00+00:00", "end": "2026-09-02T00:03:00+00:00", "incomplete": False}, 0, "mixed",
         ("block", "rows"))
     room = mv.render_room(later)
-    assert f"#### part {main_part} — 2026-09-01 00:00 → 2026-09-01 00:05 — under part {both}" in room
-    assert f"#### part {quiet} — 2026-09-02 00:00 → 2026-09-02 00:03 (block period) — under part {both}" in room
-    assert f"#### part {made.inner} — 2026-09-03 00:00 → 2026-09-03 00:01 — under part {made.outer}" in room
+    assert f"#### part {main_part} — 2026-09-01 00:00Z → 2026-09-01 00:05Z — under part {both}" in room
+    assert f"#### part {quiet} — 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period) — under part {both}" in room
+    assert f"#### part {made.inner} — 2026-09-03 00:00Z → 2026-09-03 00:01Z — under part {made.outer}" in room
 
 
 # --- the standing facts: the story's pages line and a room's facts, on the installation ---------------------
@@ -236,10 +236,10 @@ def test_the_standing_facts_count_the_helpers_parts_and_my_folded_page_and_show_
     # names its subject, not a card (``host_notice.standalone_host_row``), so it counts apart from the task facts.
     assert (facts["people"], facts["mine"], facts["host_notices"], facts["task_facts"]) == (1, 1, 1, 0)
     header = mv.render_room(snapshot).split("### This room now\n", 1)[1].split("\n", 1)[0]  # the room's last facts
-    assert header == (f"open 2026-09-03 00:05 → 2026-09-03 00:09; people {facts['people']}, mine {facts['mine']}, "
+    assert header == (f"open 2026-09-03 00:05Z → 2026-09-03 00:09Z; people {facts['people']}, mine {facts['mine']}, "
                       f"host notices {facts['host_notices']}, "
                       f"task facts {facts['task_facts']}, ~{facts['chars']} chars; my notes not yet sealed: 0; "
-                      "pages of this room: 2, last covered row 2026-09-03 00:06")
+                      "pages of this room: 2, last covered row 2026-09-03 00:06Z")
     assert "sealed up to" not in header and "through" not in header
     # Alpha: the note is unsealed and the room has no page; its one part counts in the story, not as a page.
     alpha = next(room for group in snapshot.conversations for room in group["rooms"] if room["room_id"] == made.alpha)["facts"]

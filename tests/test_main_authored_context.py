@@ -630,6 +630,23 @@ def test_main_schema_only_view_uses_the_active_envelope(main_loop, monkeypatch, 
     if mode == "nano":
         assert "query_code" not in before and "query_code" in after
         assert f.ctx._context_view_receipt["status"] == "applied"
+        # Drop the actor-selected schema at a real route-fit boundary; its definition comes
+        # back on the roomy route even though no earlier call used query_code.
+        from ouroboros import provider_models
+        from ouroboros.continuation_tools import capture_schema_choices
+        from ouroboros.window_learning import route_schema_trials
+
+        slot, resident = f.ctx, deepcopy(f.inputs[1]["tools"])
+        assert "query_code" in capture_schema_choices(slot)["actor_loaded_tool_names"]
+        monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", 1)
+        messages = deepcopy(f.messages)
+        cut = route_schema_trials(f.registry, messages, resident, "nano", "openai::test", False, reselect=True)("nano")
+        cut.adopt(slot, resident, messages, by="route_rebind")
+        assert "query_code" in cut.left_out
+        back = route_schema_trials(f.registry, messages, resident, "nano", "anthropic::test", False, reselect=True)("nano")
+        back.adopt(slot, resident, messages, by="route_rebind")
+        assert {s["function"]["name"] for s in resident} == after
+        assert any("Back in this request" in r["content"] and "query_code" in r["content"] for r in back.notice)
     else:
         assert before == after and f.ctx._context_view_receipt["status"] == "no_op"
     assert f.ctx._context_view_receipt["checkpoint_ref"] is None

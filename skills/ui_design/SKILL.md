@@ -1,6 +1,6 @@
 ---
 name: ui_design
-version: 2.0.10
+version: 2.0.11
 type: instruction
 os: any
 permissions: []

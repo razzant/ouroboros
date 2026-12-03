@@ -398,6 +398,48 @@ def test_a_load_goes_first_under_a_route_ceiling_after_selectors_and_history(reg
     assert _names(kept) == ["x", "new"] and left_out == ("a", "b")
 
 
+def test_full_loader_names_what_it_displaced_and_each_route_return(registry):
+    from ouroboros import loop as loop_module
+    from ouroboros.tool_policy import tool_purpose
+    from ouroboros.window_learning import route_schema_trials
+
+    # Only the fake listing is external to the registry. Keep the real route's 128 limit.
+    _servers(listing={"gitlab": GITLAB, "slack": [
+        {**SLACK[0], "name": f"fixture_{n:03d}", "description": f"Reads sample {n}."} for n in range(130)
+    ]})
+    base = initial_tool_schemas(registry)
+    selectors = {"enable_tools", "list_available_tools"}
+    resident = [s for s in base if s["function"]["name"] in selectors]
+    resident += [s for s in base if s["function"]["name"].startswith("mcp_slack__")][:126]
+    messages = []
+    slot = registry._ctx
+    narrow, roomy = "openai::gpt-fixture", "anthropic::fixture"
+    slot.active_model, slot.active_use_local = narrow, False
+    loop_module._setup_dynamic_tools(registry, resident, messages)
+    before = set(_names(resident))
+    added = "mcp_gitlab__get_merge_request"
+
+    receipt = registry.execute("enable_tools", {"tools": added})
+    (displaced,) = before - set(_names(resident))
+    purpose, cut = tool_purpose(registry.get_schema_by_name(displaced))
+    assert len(resident) == 128 and added in _names(resident)
+    assert f"- {displaced}: {purpose + ('…' if cut else '')!r}" in receipt
+
+    seen_returns = []
+    for index, model in enumerate((roomy, narrow, roomy)):
+        trial = route_schema_trials(registry, messages, resident, "max", model, False, reselect=True)("max")
+        proposed, notice = trial.price()
+        assert len(proposed) == (128 if index == 1 else 129)
+        if model == roomy:
+            back, = [row["content"] for row in notice if "Back in this request" in row["content"]]
+            assert displaced in back
+            seen_returns.append(back)
+        trial.adopt(slot, resident, messages, by="route_rebind")
+        assert bool(getattr(slot, "_route_left_out_tool_names", None)) == (model == narrow)
+    assert messages.count({"role": "user", "content": seen_returns[0]}) == 2
+    assert set(_names(resident)) == before | {added}
+
+
 def test_the_current_load_outranks_an_earlier_one_at_the_ceiling(registry, monkeypatch):
     from ouroboros import loop as loop_module, provider_models
 
@@ -410,7 +452,7 @@ def test_the_current_load_outranks_an_earlier_one_at_the_ceiling(registry, monke
     monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", 3)
     receipt = registry.execute("enable_tools", {"tools": "mcp_gitlab__get_merge_request"})
     assert "mcp_gitlab__get_merge_request" in _names(resident) and "mcp_gitlab__create_issue" not in _names(resident)
-    assert "leaves out: mcp_gitlab__create_issue" in receipt
+    assert "leaves out:\n- mcp_gitlab__create_issue:" in receipt
 
 
 def test_a_load_none_of_which_fits_is_a_typed_physical_limit(registry, monkeypatch):
@@ -572,7 +614,7 @@ def test_a_child_gateway_takes_only_mcp_names_and_a_nano_child_keeps_loading_phy
     assert "These MCP schemas are not added" in receipt
     assert "Call schemas loaded" in receipt and f"{ext}. The next request carries" in receipt
     assert len(resident) == limit and ext in _names(resident) and lookup not in _names(resident)
-    assert f"leaves out: {pinned}." in receipt
+    assert f"leaves out:\n- {pinned}: 'Channel history.'" in receipt
     notice = route_tool_limit_notice(registry._ctx.active_model, limit, len(initial), [pinned],
                                      selectors=usable_selectors(registry, resident), schemas=initial)
     assert "shows an MCP schema" in notice and pinned in notice
@@ -580,7 +622,7 @@ def test_a_child_gateway_takes_only_mcp_names_and_a_nano_child_keeps_loading_phy
     shown = registry.execute("enable_tools", {"tools": pinned})
     assert f"## {pinned}" in shown and "Channel history." in shown
     assert pinned not in _names(resident) and json.dumps(resident) == before
-    assert "enable_tools can show or load a selected schema" in receipt
+    assert "shows an MCP schema for a resident text gateway without taking a slot" in receipt
 
     nano = _child_registry(tmp_path, monkeypatch, profile="readonly", mode="nano")
     nano_resident = initial_tool_schemas(nano, context_mode="nano")
