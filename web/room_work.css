@@ -28,7 +28,7 @@
     color: var(--text-meta);
     font: inherit;
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
     cursor: pointer;
     transition: background 120ms ease;
 }
@@ -472,7 +472,7 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     backdrop-filter: var(--glass);
     font: inherit;
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
     cursor: pointer;
 }
 .rw-back[hidden] { display: none; }

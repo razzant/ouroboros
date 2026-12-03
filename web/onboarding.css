@@ -732,7 +732,7 @@ textarea::placeholder {
   stroke: none;
   font-family: inherit;
   font-size: var(--type-meta);
-  line-height: normal;
+  line-height: inherit;
 }
 
 .agents-rotation-sub {
@@ -1335,7 +1335,7 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio):focus {
   color: var(--text-primary);
   font: inherit;
   font-size: var(--type-meta);
-  line-height: var(--line-meta);
+  line-height: inherit;
   font-weight: 600;
 }
 .skills-starter-change:focus-visible,
@@ -1420,7 +1420,7 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio):focus {
 }
 .skills-starter-trust-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .skills-starter-trust-row strong { flex: 1 1 30%; min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
-.skills-starter-trust .selection-pill { padding: 6px 12px; font-size: var(--type-meta); line-height: normal; }
+.skills-starter-trust .selection-pill { padding: 6px 12px; font-size: var(--type-meta); line-height: inherit; }
 /* The entrance: each row comes, by position and opacity on the sheet curve, a 30 ms beat after the one above it in
    its own column, so both columns build at one pace (a column's twelfth place and later together: 700 ms in all).
    Only the paint that first shows the rows in an entry carries data-arrive, so a repaint or a refresh never plays it

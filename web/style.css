@@ -167,7 +167,7 @@ html[data-layout="docked"] .shell-back[data-named] {
     gap: var(--space-1);
     flex: 0 1 auto;
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
     font-weight: 600;
 }
 html[data-layout="docked"] .shell-back[data-named] > svg { flex: none; translate: var(--return-nudge, var(--back-nudge)); }
@@ -1439,7 +1439,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-crumb-sep {
     color: var(--text-muted);
     font-size: 12px;
-    line-height: normal;
+    line-height: inherit;
 }
 
 .files-list {
@@ -1504,7 +1504,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-entry-meta {
     color: var(--text-muted);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
 }
 
 /* The list's own sentence (an empty folder, no match, what Hidden files leaves out) is the shared empty state: quiet
@@ -2255,7 +2255,7 @@ html[data-layout="stack"] .chat-find {
 .status-badge {
     padding: 4px 10px;
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
     font-weight: 500;
     background: rgba(var(--composer-rgb), 0.78);
     backdrop-filter: var(--glass);
@@ -2302,7 +2302,7 @@ html[data-layout="stack"] .chat-find {
     color: var(--text-primary);
     box-shadow: var(--elev-rest);
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
     padding: 5px 14px;
     cursor: pointer;
     transition: var(--motion-tone);
@@ -2617,7 +2617,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-empty-welcome-label {
     color: var(--text-secondary);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 .chat-empty-welcome p {
@@ -2652,7 +2652,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .chat-bubble .sender {
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
     font-weight: 600;
     margin-bottom: 4px;
 }
@@ -2777,7 +2777,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     gap: 10px;
     color: var(--text-meta);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
 }
 
 .skill-review-meta {
@@ -2896,7 +2896,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 /* Air is spacing, never paleness: a timestamp keeps its meta ink. */
 .msg-time {
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
     color: var(--text-secondary);
     opacity: 1;
     margin-top: 6px;
@@ -2937,7 +2937,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .chat-bubble.progress .sender {
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
 }
 
 .chat-bubble.progress .message {
@@ -3236,7 +3236,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     gap: calc(var(--space-1) * 1.5);
     padding-block: calc(var(--space-1) / 2);
     padding-inline: var(--space-2) var(--space-3);
-    line-height: var(--line-meta);
     font-weight: 500;
     white-space: nowrap;
 }
@@ -3519,7 +3518,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     padding-block: var(--space-2);
     color: var(--text-meta);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     overflow-wrap: anywhere;
 }
 .chat-episode-history > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
@@ -3584,7 +3583,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     align-items: center;
     color: var(--text-secondary);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
 }
 
 .chat-live-meta-part {
@@ -3777,7 +3776,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     align-self: center;
     color: var(--text-secondary);
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
 }
 
 .review-seat-name {
@@ -3854,7 +3853,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     margin-inline-end: var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 
@@ -4324,7 +4323,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-live-line-repeat {
     color: var(--text-muted);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
 }
 
 .chat-live-line-time {
@@ -4447,7 +4446,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-live-line-loading {
     margin-top: 6px;
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     font-style: italic;
     color: var(--text-meta);
 }
@@ -5282,7 +5281,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     padding: var(--space-2) var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     font-weight: 500;
 }
 /* An engine named where it matters (computers.js): the monitor for This Mac, the one server glyph for an engine on a
@@ -5312,7 +5311,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .remote-session-note { display: block; color: var(--text-meta); }
 .remote-session-files { margin: 0; padding: 0; list-style: none; }
 /* Each delegated row's own computer, once one of the card's sessions runs on another computer. */
-.remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; }
 /* Under the room's bar, in flow (Main's note reserves its height; a Project's status bar is in the column): the
    product's floating surface, the computer's glyph, the line, Check at its end. */
 .remote-outage { display: flex; flex-direction: column; gap: var(--space-1); }
@@ -5421,7 +5420,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .voice-menu-name { font-weight: 500; }
 .voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
-.voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 500; }
+.voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 500; }
 .chat-composer-chips {
     display: flex;
     flex: 1 1 0;
@@ -6318,7 +6317,8 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
-.chat-model-section { font-weight: 500; }
+/* A section's label is one line: it keeps its context's leading; the sheet's notes and lead wrap at the scale's. */
+.chat-model-section { font-weight: 500; line-height: inherit; }
 /* The tier strip at the sheet's foot (processing_choice.js): the shared strip, Default beside it while there is a
    choice to leave, then what the choice applies to and what the tier under the mouse or focus means on this route,
    in a box as tall as its tallest explanation (hidden copies stacked in its one cell), so nothing jumps while a
@@ -6528,7 +6528,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
 
 .form-field label {
     font-size: 12px;
-    line-height: var(--line-meta);
+    line-height: inherit;
     color: var(--text-secondary);
 }
 
@@ -6720,7 +6720,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-campaign-main, .evo-campaign-lines, .evo-campaign-side { display: grid; gap: 3px; min-width: 0; }
 .evo-campaign-main { flex: 2 1 24rem; min-width: min(100%, 24rem); }
 .evo-campaign-line { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
-.evo-campaign-chip { height: 20px; padding: 0 8px; font-size: var(--type-meta); line-height: normal; font-weight: 500; }
+.evo-campaign-chip { height: 20px; padding: 0 8px; font-size: var(--type-meta); line-height: inherit; font-weight: 500; }
 .evo-campaign-side { flex: 1 1 17rem; }
 .evo-campaign-side .ui-status { margin: 0; }
 /* The pointer to the Consciousness tab is a quiet link with its state's dot (U071). Its state wraps on a narrow card
@@ -6801,7 +6801,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 
 .evo-chart { position: relative; margin: 2px 0 0; }
 .evo-chart svg { display: block; width: 100%; overflow: visible; }
-.evo-chart text { font-family: var(--font-sans); font-size: var(--type-meta); line-height: normal; fill: var(--text-meta); }
+.evo-chart text { font-family: var(--font-sans); font-size: var(--type-meta); line-height: inherit; fill: var(--text-meta); }
 .evo-chart .evo-ch-strong { fill: var(--text-primary); font-weight: 600; }
 .evo-chart .evo-ch-label { fill: var(--text-primary); font-weight: 600; paint-order: stroke; stroke: var(--evo-ring); stroke-width: 4px; stroke-linejoin: round; }
 .evo-chart .evo-ch-mlabel { fill: var(--text-meta); font-weight: 500; paint-order: stroke; stroke: var(--evo-ring); stroke-width: 4px; stroke-linejoin: round; }
@@ -6829,7 +6829,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px 16px 16px; border-radius: var(--radius-inner); background: var(--surface-tray); }
 .evo-detail-top { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 .evo-detail-top .evo-meta { flex: 1 1 auto; min-width: 0; }
-.evo-detail-version { color: var(--text-primary); font-size: var(--type-meta); line-height: normal; font-weight: 600; font-variant-numeric: tabular-nums; }
+.evo-detail-version { color: var(--text-primary); font-size: var(--type-meta); line-height: inherit; font-weight: 600; font-variant-numeric: tabular-nums; }
 .evo-detail-nav { display: flex; gap: 2px; margin-left: auto; }
 /* Under a finger the two arrows part by their sideways reaches. */
 @media (pointer: coarse) {
@@ -7024,7 +7024,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-room-day:last-child { border-bottom: 0; }
 .costs-room-date { color: var(--text-secondary); white-space: nowrap; }
 .costs-room-day[data-counting] .costs-room-date { color: var(--text-primary); font-weight: 600; }
-.costs-room-sofar { color: var(--text-meta); font-size: var(--type-meta); line-height: normal; font-weight: 400; }
+.costs-room-sofar { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 400; }
 .costs-room-none { grid-column: 2 / -1; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .costs-room-bar { display: flex; height: 8px; border-radius: var(--pill-radius); background: rgba(var(--neutral-rgb), 0.06); overflow: hidden; }
 .costs-room-bar > i { flex: 0 0 var(--share); min-width: 2px; background: var(--tone-crimson); }
@@ -7656,7 +7656,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 
 .activity-tag {
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     color: var(--text-meta);
 }
 
@@ -7771,7 +7771,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     user-select: none;
     color: var(--text-meta);
     font-size: 12px;
-    line-height: normal;
+    line-height: inherit;
     list-style: none;
     display: inline-flex;
     align-items: center;
@@ -8064,7 +8064,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     font-weight: 600;
     cursor: pointer;
 }
@@ -8094,7 +8094,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 .ui-chip.skills-chip { padding: 3px 10px; font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 500; }
@@ -8141,10 +8141,10 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
-.skills-detail-label { min-width: 72px; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 500; }
+.skills-detail-label { min-width: 72px; color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 500; }
 .skills-detail-value { min-width: 0; flex: 1 1 240px; overflow-wrap: anywhere; color: var(--text-primary); }
 .skills-detail-row[data-contribution-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-2); }
-.skills-detail-row code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); line-height: var(--line-meta); }
+.skills-detail-row code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); line-height: inherit; }
 .skills-review-block { display: grid; gap: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-block:empty { display: none; }
 .skills-review-current { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
@@ -8181,7 +8181,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-category-strip[hidden] { display: none; }
 .skills-browse-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
-.skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; }
 .skills-browse-filter > select.ui-control { width: auto; min-width: 0; }
 .skills-list-status:empty { display: none; }
 .skills-list-status { margin-bottom: var(--space-2); }
@@ -8284,7 +8284,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-dialog-lead { margin: var(--space-2) 0 0; color: var(--text-primary); font-size: var(--type-body); font-weight: 600; }
 .skills-dialog-error { margin: 0; }
 .skills-add-field { display: grid; gap: var(--space-1); }
-.skills-add-field > span { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
+.skills-add-field > span { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 600; }
 /* Add source: the optional revision and folder open under their own summary; a build's suggestions are offered cards. */
 .skills-add-more > summary { width: fit-content; cursor: pointer; color: var(--text-primary); font-size: var(--type-body); font-weight: 600; }
 .skills-add-more-fields { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
@@ -8337,7 +8337,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-sheet-details { max-width: 720px; margin: 0 auto; }
 .skills-sheet-facts { display: grid; gap: var(--space-1); margin: var(--space-2) 0 0; }
 .skills-sheet-facts div { display: grid; grid-template-columns: minmax(110px, 0.35fr) minmax(0, 1fr); gap: var(--space-2); }
-.skills-sheet-facts dt { color: var(--text-primary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
+.skills-sheet-facts dt { color: var(--text-primary); font-size: var(--type-meta); line-height: inherit; font-weight: 600; }
 .skills-sheet-facts dd { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 
 
@@ -8865,7 +8865,7 @@ dialog .confirm-dialog.is-simple {
 .widgets-card-source {
     color: var(--text-meta);
     font-size: 12px;
-    line-height: normal;
+    line-height: inherit;
 }
 
 .widgets-card-body > :first-child {
@@ -9208,7 +9208,7 @@ figure.widget-media {
     gap: 6px;
     color: var(--text-secondary);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
 }
 
 .widget-kanban-move select { min-width: 0; max-width: 112px; }
@@ -9235,7 +9235,7 @@ figure.widget-media {
 .widget-code-label {
     color: var(--text-meta);
     font-size: 12px;
-    line-height: var(--line-meta);
+    line-height: inherit;
     margin-bottom: 6px;
 }
 
@@ -9757,7 +9757,7 @@ html .nav-projects-list[data-finding] .nav-project-row[data-solo] { padding-bloc
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     font-weight: 600;
     text-align: left;
     cursor: pointer;
@@ -11218,7 +11218,7 @@ html[data-layout="stack"] .project-panel {
     margin-bottom: 8px;
     color: var(--text-meta);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 
@@ -11501,7 +11501,7 @@ html[data-layout="stack"] .project-panel {
 .chat-file-more.is-read {
     color: var(--accent-light);
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
     font-weight: 600;
 }
 
@@ -12337,7 +12337,7 @@ html[data-layout="stack"] .project-panel {
 .chat-quiz-option-chosen-cue {
     margin-inline-start: var(--space-2, 8px);
     font-size: var(--type-meta);
-    line-height: normal;
+    line-height: inherit;
     font-weight: 600;
 }
 .chat-quiz-option-recommended { color: var(--tone-recommended); }
@@ -12442,7 +12442,7 @@ html[data-layout="stack"] .project-panel {
     background: none;
     color: var(--accent-light);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
     cursor: pointer;
 }
 .chat-quiz-assumption {
