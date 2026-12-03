@@ -234,6 +234,20 @@ export function missKeyFor(text) {
 /** `{text, found}`: the translation (or the input) and whether the memory HAD an entry — an
  *  entry whose text equals its source ("Ouroboros") is found, not missing. */
 export function lookupString(text, element = null, entries = state.entries) {
+    return lookupRenderedString(text, element, entries);
+}
+
+function textForKeys(current, earlier, n) {
+    const text = entryText(current, n);
+    if (!earlier) return text;
+    const previous = entryText(earlier, n);
+    return previous !== null && (text === null || (PINNED[earlier.provenance] || 0) > (PINNED[current?.provenance] || 0))
+        ? previous : text;
+}
+
+// An earlier rendering of the same chrome competes within each scope, never across
+// scopes. Within that pair, provenance wins; equal sources keep the current key.
+function lookupRenderedString(text, element, entries = state.entries, earlier = '') {
     if (typeof text !== 'string') return { text, found: false };
     const parts = /^(\s*)([\s\S]*?)(\s*)$/.exec(text);
     const core = keyText(parts[2]);
@@ -241,17 +255,18 @@ export function lookupString(text, element = null, entries = state.entries) {
     if (element && state.scopes.length) {
         for (const scope of state.scopes) {
             if (!matchesScope(element, scope)) continue;
-            const scoped = entryText(entries[core + SCOPE_SEPARATOR + scope]);
+            const suffix = SCOPE_SEPARATOR + scope;
+            const scoped = textForKeys(entries[core + suffix], earlier && entries[earlier + suffix]);
             if (typeof scoped === 'string') return { text: parts[1] + unsigned(scoped, core) + parts[3], found: true };
         }
     }
-    const exact = entryText(entries[core]);
+    const exact = textForKeys(entries[core], earlier && entries[earlier]);
     if (typeof exact === 'string') return { text: parts[1] + unsigned(exact, core) + parts[3], found: true };
     const numbered = NUMBER_RE.exec(core);
     if (numbered && !/\d/.test(numbered[1] + numbered[3])) {
         const key = `${numbered[1]}{n}${numbered[3]}`;
         const value = Number(numbered[2].replace(',', '.'));
-        const templated = entryText(entries[key], value);
+        const templated = textForKeys(entries[key], earlier && entries[earlier.replace(numbered[2], '{n}')], value);
         if (typeof templated === 'string') return { text: parts[1] + unsigned(templated, key).split('{n}').join(numbered[2]) + parts[3], found: true };
     }
     return { text, found: false };
@@ -315,8 +330,8 @@ export function pendingMisses() { return Array.from(misses.keys()); }
 // tr / fmt — the seams host sentences and composed strings use
 // ---------------------------------------------------------------------------
 
-/** A catalog sentence by its stable code; `english` is the table's own text and the fallback. */
-export function tr(code, english = '') {
+/** A catalog sentence by stable code. `missing` may distinguish a miss from a pin equal to `english`. */
+export function tr(code, english = '', missing = english) {
     if (state.english) return english;
     const entry = state.entries[CODE_PREFIX + code];
     const text = entryText(entry);
@@ -326,12 +341,12 @@ export function tr(code, english = '') {
         // pin keeps rendering whatever the English says: a pin survives an upstream reword.
         if (entry.provenance === 'generated' && typeof entry.source === 'string' && keyText(entry.source) !== keyText(english)) {
             noteMiss(CODE_PREFIX + code, { source: english, stale: true });
-            return english;
+            return missing;
         }
         return unsigned(text, english);
     }
     noteMiss(CODE_PREFIX + code, { source: english });
-    return english;
+    return missing;
 }
 
 /**
@@ -381,6 +396,24 @@ export function fmtInto(element, key, params = {}, template = key) {
 // the DOM overlay
 // ---------------------------------------------------------------------------
 
+// EXTERNAL_LINK_MARK (page_icons.js) replaced the typed ↗. Consult the earlier spelling
+// only at marked links (including numbered slots), without aliasing dictionary keys globally.
+function externalLinkLabel(element) {
+    const nodes = element?.childNodes;
+    return element?.tagName === 'A' && nodes?.length === 2 && nodes[0].nodeType === TEXT_NODE
+        && nodes[1].closest?.('.external-link-mark[aria-hidden="true"]') === nodes[1] ? nodes[0] : null;
+}
+
+const externalLinkKey = (text) => `${text.trimEnd()} ↗`;
+const EDGE_ARROWS = /^(?:[\s\p{Bidi_Control}]*↗[\uFE0E\uFE0F]?)+[\s\p{Bidi_Control}]*|(?:[\s\p{Bidi_Control}]*↗[\uFE0E\uFE0F]?)+[\s\p{Bidi_Control}]*$/gu;
+
+/** Let the shared SVG draw the edge sign. Keep direction controls and meaningful inner arrows. */
+export function stripExternalLinkDecoration(text) {
+    return text.replace(EDGE_ARROWS, (edge) => edge.replace(/[^\p{Bidi_Control}]/gu, ''));
+}
+
+const externalLinkWords = (translated, source) => stripExternalLinkDecoration(translated) + source.slice(source.trimEnd().length);
+
 function isInlineComposite(element) {
     if (!element || element.nodeType !== ELEMENT_NODE || !element.childNodes) return false;
     let textCount = 0;
@@ -390,7 +423,8 @@ function isInlineComposite(element) {
             if (String(child.nodeValue).trim()) textCount += 1;
         } else if (child.nodeType === ELEMENT_NODE) {
             if (!INLINE_TAGS.has(child.tagName)) return false;
-            if (child.tagName !== 'BR' && child.childNodes && [...child.childNodes].some((n) => n.nodeType !== TEXT_NODE)) return false;
+            if (child.tagName !== 'BR' && child.childNodes && !externalLinkLabel(child)
+                && [...child.childNodes].some((n) => n.nodeType !== TEXT_NODE)) return false;
             inlineCount += 1;
         } else {
             return false;
@@ -399,28 +433,31 @@ function isInlineComposite(element) {
     return textCount > 0 && inlineCount > 0;
 }
 
-function inlineKey(element) {
+function inlineKey(element, typedExternalArrow = false) {
     let key = '';
     const slots = [];
     for (const child of element.childNodes) {
         if (child.nodeType === TEXT_NODE) key += child.nodeValue;
         else {
             slots.push(child);
-            const inner = child.tagName === 'BR' ? '' : [...(child.childNodes || [])].map((n) => n.nodeValue || '').join('');
+            const label = externalLinkLabel(child);
+            const inner = label ? (typedExternalArrow ? externalLinkKey(label.nodeValue) : label.nodeValue.trimEnd())
+                : child.tagName === 'BR' ? '' : [...(child.childNodes || [])].map((n) => n.nodeValue || '').join('');
             key += `<${slots.length}>${inner}</${slots.length}>`;
         }
     }
     return { key: keyText(key), slots };
 }
 
-function slotTexts(slots) {
-    return slots.map((slot) => (slot.childNodes && slot.childNodes.length === 1 && slot.childNodes[0].nodeType === TEXT_NODE
-        ? slot.childNodes[0].nodeValue : null));
+function slotTextNode(slot) {
+    const first = slot.childNodes?.[0];
+    return slot.childNodes?.length === 1 && first.nodeType === TEXT_NODE ? first : externalLinkLabel(slot);
 }
 
 function restoreSlotTexts(slots, texts) {
     slots.forEach((slot, index) => {
-        if (texts && typeof texts[index] === 'string' && slot.childNodes && slot.childNodes[0]) slot.childNodes[0].nodeValue = texts[index];
+        const node = slotTextNode(slot);
+        if (node && typeof texts?.[index] === 'string') node.nodeValue = texts[index];
     });
 }
 
@@ -434,9 +471,9 @@ function rebuildInline(element, translated, slots, doc) {
         const slot = slots[Number(match[1]) - 1];
         if (slot) {
             const inner = match[2];
-            if (!IMMUTABLE_INLINE.has(slot.tagName) && slot.tagName !== 'BR' && inner && slot.childNodes
-                && slot.childNodes.length === 1 && slot.childNodes[0].nodeType === TEXT_NODE) {
-                slot.childNodes[0].nodeValue = inner;
+            const node = slotTextNode(slot);
+            if (!IMMUTABLE_INLINE.has(slot.tagName) && slot.tagName !== 'BR' && inner && node) {
+                node.nodeValue = externalLinkLabel(slot) ? externalLinkWords(inner, node.nodeValue) : inner;
             }
             nodes.push(slot);
         } else {
@@ -469,9 +506,14 @@ export function createTranslator({
         // Our own last output still in place → retranslate from the stored English;
         // anything else means the app rewrote the node, so that value is the source.
         const source = node.__ouroOut !== undefined && current === node.__ouroOut ? node.__ouroSrc : current;
-        const { text: out, found } = lookupString(source, node.parentElement);
+        const external = externalLinkLabel(node.parentElement) === node;
+        const key = external ? keyText(externalLinkKey(source)) : source;
+        const { text: translated, found } = external
+            ? lookupRenderedString(source.trimEnd(), node.parentElement, state.entries, key)
+            : lookupString(source, node.parentElement);
+        const out = external ? (found ? externalLinkWords(translated, source) : source) : translated;
         if (out === source) {
-            if (!found && String(source).trim()) noteMiss(missKeyFor(source), { role: roleOf(node.parentElement) });
+            if (!found && String(source).trim()) noteMiss(missKeyFor(key), { role: roleOf(node.parentElement) });
             delete node.__ouroSrc;
             delete node.__ouroOut;
             if (current !== source) node.nodeValue = source;
@@ -524,26 +566,27 @@ export function createTranslator({
         const stash = prior && key === prior.out ? prior : null;
         if (prior && !stash) delete el.__ouroInline;
         const source = stash ? stash.src : key;
-        const { text: translated, found } = lookupString(source, el);
+        const earlier = stash ? stash.earlier : (slots.some(externalLinkLabel) ? inlineKey(el, true).key : '');
+        const { text: translated, found } = lookupRenderedString(source, el, state.entries, earlier);
         // Idempotent: our output stands and the translation has not changed → not one DOM write
         // (a write here would wake the observer, which would bring the node back here, forever).
         if (stash && translated === stash.text) return;
         if (stash) restoreSlotTexts(stash.slots, stash.slotTexts);  // the slots' English back before any rebuild
-        if (translated === source) {
+        if (translated === source || (earlier && translated === earlier)) {
             if (stash) {
                 el.replaceChildren(...stash.nodes);
                 delete el.__ouroInline;
             } else if (!found && source) {
-                noteMiss(source, { role: 'inline', tags: slots.length });
+                noteMiss(earlier || source, { role: 'inline', tags: slots.length });
             }
             return;
         }
         const originals = stash ? stash.nodes : [...el.childNodes];
         const originalSlots = stash ? stash.slots : slots;
-        const originalTexts = stash ? stash.slotTexts : slotTexts(slots);
+        const originalTexts = stash ? stash.slotTexts : slots.map((slot) => slotTextNode(slot)?.nodeValue ?? null);
         if (stash) el.replaceChildren(...stash.nodes);
         rebuildInline(el, translated, originalSlots, doc);
-        el.__ouroInline = { src: source, out: inlineKey(el).key, text: translated, nodes: originals, slots: originalSlots, slotTexts: originalTexts };
+        el.__ouroInline = { src: source, earlier, out: inlineKey(el).key, text: translated, nodes: originals, slots: originalSlots, slotTexts: originalTexts };
     }
 
     /** The composite a text node belongs to: its parent, or — for the text of an inline

@@ -1420,7 +1420,9 @@ def test_a_link_pressed_in_a_modal_answers_in_that_modal(toast_ui, tmp_path):
                 author_repo: 'https://github.com/example/demo', category: [] } });
         }""")
         dialog.wait_for()
-        press_link('example/demo ↗')
+        link = dialog.get_by_role('link', name='example/demo', exact=True)
+        link.locator('span[aria-hidden="true"] svg[data-glyph="fluent"]').wait_for(state='visible')
+        press_link('example/demo')
         press_link('its notes')
         assert page.evaluate('window.__watches.size') == 1
         # Closed with a notice still showing, it leaves with the sheet at once, not at its own time in a detached tree.

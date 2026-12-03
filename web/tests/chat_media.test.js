@@ -5,9 +5,13 @@ import test from 'node:test';
 import { documentMessageKey } from '../modules/chat_activity.js';
 import { bindComposerFileTargets, decorateContactSource, fileNames, linksMessageHtml, safeHttpUrl, signInPlace } from '../modules/chat_media.js';
 import { createComposerAttachments } from '../modules/chat_attachments.js';
-import { SHELL_ICONS } from '../modules/page_icons.js';
+import { SHELL_ICONS, fluentIcon } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
 import { NodeStub, fixture } from './helpers/media_dom.js';
+
+// Message Copy's brief outcome: the set's tick or cross at Copy's size, then Copy again.
+const COPIED = fluentIcon('checkmark', 14, 'regular');
+const COPY_FAILED = fluentIcon('dismiss', 14, 'regular');
 
 const styleCss = await readFile(new URL('../style.css', import.meta.url), 'utf8');
 
@@ -420,7 +424,7 @@ test('rejected clipboard writeText falls back to textarea copy', async () => {
 
         assert.equal(execCalls, 1);
         assert.equal(globalThis.document.activeElement, button, 'a keyboard owner stays on Copy');
-        assert.equal(button.textContent, '✓');
+        assert.equal(button.innerHTML, COPIED);
         assert.equal(button.attributes.get('aria-label'), 'Message copied');
         assert.equal(fx.tracker.created.filter((node) => node.tagName === 'TEXTAREA').at(-1).selectCalls, 1);
         assert.equal(globalThis.document.body.querySelectorAll('.chat-copy-fallback').length, 0);
@@ -446,7 +450,7 @@ test('a write the API settled copies once and never opens the selection fallback
         assert.deepEqual(writes, ['raw message']);
         assert.equal(execCalls, 0);
         assert.equal(fx.tracker.created.filter((node) => node.tagName === 'TEXTAREA').length, 0);
-        assert.equal(button.textContent, '✓');
+        assert.equal(button.innerHTML, COPIED);
     } finally {
         fx.controller.destroy();
         fx.restore();
@@ -467,7 +471,7 @@ test('a copy refused by the API and by the engine shows the failure, never the c
         button.focus();
         await button.click();
         assert.equal(execCalls, 1, 'the refused API still got its one selection attempt');
-        assert.equal(button.textContent, '✗');
+        assert.equal(button.innerHTML, COPY_FAILED);
         assert.equal(button.title, 'Copy failed');
         assert.equal(button.attributes.get('aria-label'), 'Copy failed');
         assert.equal(globalThis.document.activeElement, button, 'a keyboard owner stays on Copy');
@@ -488,7 +492,7 @@ test('throwing execCommand reports failure and removes the fallback textarea', a
 
         await button.click();
 
-        assert.equal(button.textContent, '✗');
+        assert.equal(button.innerHTML, COPY_FAILED);
         assert.equal(button.title, 'Copy failed');
         assert.equal(button.attributes.get('aria-label'), 'Copy failed');
         assert.equal(globalThis.document.body.querySelectorAll('.chat-copy-fallback').length, 0);
@@ -506,7 +510,7 @@ test('copy fallback reports failure when execCommand is unavailable', async () =
         const bubble = new NodeStub('div', fx.tracker);
         const button = fx.controller.attachCopyControl(bubble, 'raw message');
         await button.click();
-        assert.equal(button.textContent, '✗');
+        assert.equal(button.innerHTML, COPY_FAILED);
         assert.equal(button.attributes.get('aria-label'), 'Copy failed');
     } finally {
         fx.controller.destroy();
@@ -524,12 +528,16 @@ test('copy control is an always-visible icon button that marks the bubble (D12)'
         assert.equal(button.title, 'Copy');
         assert.equal(button.attributes.get('aria-label'), 'Copy message');
         assert.ok(button.querySelector('svg'), 'inline copy-icon SVG is present');
-        assert.match(button.innerHTML, /currentColor/);
+        const copyGlyph = fluentIcon('copy', 14, 'regular');
+        assert.equal(button.innerHTML, copyGlyph);
+        assert.match(copyGlyph, /<path d="[^"]+"/, 'the named Regular glyph actually exists');
         assert.equal(bubble.classList.contains('has-copy'), true,
             'bubble carries has-copy so CSS reserves the timestamp gutter');
 
         await button.click();
-        assert.equal(button.textContent, '✓', 'success swaps the icon for a checkmark');
+        assert.equal(button.innerHTML, COPIED, 'success swaps the icon for the set\'s checkmark');
+        assert.match(COPIED, /<path d="[^"]+"/, 'the named tick exists');
+        assert.match(COPY_FAILED, /<path d="[^"]+"/, 'the named cross exists');
         assert.equal(button.title, 'Message copied', 'title swaps in step with aria-label');
         assert.equal(button.attributes.get('aria-label'), 'Message copied');
     } finally {

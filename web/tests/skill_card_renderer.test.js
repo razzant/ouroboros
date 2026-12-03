@@ -11,6 +11,7 @@ import {
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
 import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
+import { FLUENT } from '../modules/fluent_glyphs.js';
 
 const LISTING = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions_v4.json', import.meta.url), 'utf8'));
 const row = (name) => structuredClone(LISTING.skills.find((skill) => skill.name === name));
@@ -89,7 +90,9 @@ test('each attention tray is one sentence with its own actions, visible without 
     assert.match(problems, /Installed, but it doesn’t run and gets no keys until you decide\./);
     assert.match(problems, />Read findings</);
     assert.match(problems, /data-skill-action="repair"[^>]*>Ask Ouroboros to fix</);
-    assert.match(problems, /skills-skip-btn[^>]*data-skill-action="attest_review"[^>]*><span class="skills-skip-glyph" aria-hidden="true"><svg[^>]*stroke="currentColor"/);
+    // Skip review keeps its warning beside its words: exactly the set's warning, as rendered.
+    const skip = problems.match(/skills-skip-btn[^>]*data-skill-action="attest_review"[^>]*><span class="skills-skip-glyph" aria-hidden="true"><svg [^>]*>(.*?)<\/svg><\/span>Skip review</);
+    assert.equal(skip?.[1], FLUENT['warning-20-filled']);
 
     const reviewing = traysOf(renderInstalledSkillCard(row('whoop-health')));
     assert.match(reviewing, /Ouroboros reviews it before it runs or gets your keys\./);

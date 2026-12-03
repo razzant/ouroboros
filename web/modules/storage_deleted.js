@@ -182,7 +182,7 @@ export function deletedProjectsHtml(count, { placeLabel, shown = {}, now = new D
         <details class="storage-group-fold" data-key="deleted-projects">
             <summary data-key="deleted-projects-open"><span class="storage-group-head"><span class="storage-group-label storage-deleted-label">Folders of deleted projects</span>
                 <span class="storage-place-size" data-i18n-fmt="storage.deleted.value">${text(value)}</span></span>
-                <span class="storage-group-said" data-i18n-fmt="storage.deleted.said">${text(saidLine(lists, placeLabel))}</span></summary>
+                <span class="storage-group-said" data-i18n-fmt="storage.deleted.said">${text(saidLine(lists, placeLabel))}</span><span class="ui-caret" aria-hidden="true"></span></summary>
             <div class="storage-group-open storage-deleted-open">
                 <p class="storage-meta">Deleting a project keeps its folder; nothing on this screen deletes it. Sizes are what each folder held at the last count, not space you would get back.</p>
                 ${lists.map((list) => listHtml(list, { placeLabel, shown, now, byPath })).join('')}
