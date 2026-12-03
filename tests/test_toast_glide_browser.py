@@ -2915,7 +2915,7 @@ BESIDE_SIDEBAR = """async ({ dir, host, count, unbound }) => {
     const { showToast } = await import('/static/modules/toast.js');
     for (let i = 0; i < count; i += 1) {
         showToast('A long notice that wraps its words inside the room. '.repeat(count > 1 ? 4 : 2), 'info',
-            { ttl: 0, haptic: false, action: { label: 'Retry', run() {} } });
+            { ttl: 0, haptic: false, action: { label: 'Retry', run() { window.__retried = (window.__retried || 0) + 1; } } });
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
     const column = document.getElementById('toast-stack');
@@ -2934,6 +2934,17 @@ BESIDE_SIDEBAR = """async ({ dir, host, count, unbound }) => {
         notices: notices.map((r) => ({ width: r.width, clear: clear(r) })),
         sidebar_takes_press: Boolean(at?.closest('#primary-sidebar')) };
 }"""
+
+
+def _assert_beside(fact):
+    """The bound column and its notices stand clear of the sidebar (a sub-pixel), on the sidebar's side in either
+    direction, and the sidebar's own edge takes its press; lifted, the same column crosses it and takes that press."""
+    bound, unbound = fact['bound'], fact['unbound']
+    assert unbound['column_clear'] < -0.5 and not unbound['sidebar_takes_press'], (
+        'the case: unbounded, the column crosses the sidebar', fact)
+    assert bound['column_clear'] >= -0.5, ('the column clears the sidebar', fact)
+    assert all(notice['clear'] >= -0.5 for notice in bound['notices']), ('every notice clears it', fact)
+    assert bound['sidebar_takes_press'], ("the sidebar's edge is its own", fact)
 
 
 @pytest.mark.parametrize('width,height', [(820, 1180), (844, 390), (1230, 838)], ids=['tablet', 'landscape', 'wide'])
@@ -2971,6 +2982,31 @@ def test_a_docked_page_notice_and_its_column_clear_the_sidebar(toast_ui, tmp_pat
         assert bound['column_clear'] >= -0.5, ('the column clears the sidebar', fact)
         assert all(notice['clear'] >= 18 for notice in bound['notices']), ('every notice clears it', fact)
         assert bound['sidebar_takes_press'] and not unbound['sidebar_takes_press'], ("the sidebar's edge is its own", fact)
+
+
+def test_a_docked_column_clears_the_sidebar_at_another_interface_size(toast_ui, tmp_path):
+    """At an Interface size other than 100 % (the product's own viewport scale, as a phone or tablet applies it) the
+    page is laid out wider than the box a fixed element spans, and a WebKit column keeps a real scrollbar: the bound is
+    a share of that box, so the cut column still stands clear of the sidebar and its edge takes the sidebar's press."""
+    mobile = {**toast_ui, 'new_page': lambda **options: toast_ui['new_page'](**options, is_mobile=True)}
+    page = _room(mobile, 900, 750, touch=True)
+    name = f'toast-beside-sidebar-scaled-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        facts['scale'] = page.evaluate('v => window.ouroViewportScale.set(v)', 110)
+        page.wait_for_function('() => window.ouroViewportScale.percent === 110')
+        page.evaluate(FRAMES)
+        page.evaluate(SIDEBAR, '560px')
+        case = {'dir': 'ltr', 'host': '', 'count': 8}
+        facts['case'] = {**case, 'bound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': False}),
+                         'unbound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': True})}
+        facts['layout'] = page.evaluate('() => ({ inner: innerWidth, fixed: visualViewport.width })')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    assert facts['scale'] == 'active' and facts['case']['bound']['layout'] == 'docked', facts
+    assert facts['case']['bound']['cut'], ('the case: a cut column', facts)
+    _assert_beside(facts['case'])
 
 
 def test_a_dragged_sidebar_leaves_the_docked_notice_beside_it(toast_ui, tmp_path):
