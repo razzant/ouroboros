@@ -1011,7 +1011,12 @@ def test_the_band_location_rests_on_the_current_folder_when_the_direction_turns(
     page.evaluate("() => { document.documentElement.dir = 'rtl'; window.dispatchEvent(new CustomEvent('ouro:language-changed')); }")
     page.evaluate(FRAMES)
     turned = page.evaluate(CURRENT_FOLDER)
-    assert turned["at"] >= turned["travel"] - 1 and turned["first"] and turned["last"], ("the folder you are in shows", turned)
+    # At the end of its travel the strip can leave the last fraction of a pixel past its edge (Chromium rounds a
+    # right-to-left scroll range down): the first letter is read within a pixel of the clear part, as in the own-direction
+    # case below.
+    (left, right), first = turned["part"], turned["letters"][:2]
+    assert turned["at"] >= turned["travel"] - 1 and left - 1 <= first[0] and first[1] <= right + 1 and turned["last"], (
+        "the folder you are in shows", turned)
     _capture(page, f"files-{engine}-band-location-rtl")
 
 
@@ -1037,8 +1042,8 @@ def test_a_folder_name_wider_than_the_band_rests_by_its_own_reading_direction(fi
 
 
 # The filter's example against the room its input lays it in: the words measured in the input's own font, and the
-# placeholder's box (an engine may keep its clear's room inside an empty search field: Chromium's box, and that of the
-# WebKit these tests run, is 14 px narrower than the field at a desk's type size).
+# placeholder's box (an engine keeps its clear's room inside an empty search field unless told not to: there Chromium's
+# box, and that of the WebKit these tests run, is 14 px narrower than the field at a desk's type size).
 FILTER_EXAMPLE = """() => { const filter = document.querySelector('#files-search'), pen = document.createElement('canvas').getContext('2d');
     pen.font = getComputedStyle(filter).font;
     const room = Math.min(parseFloat(getComputedStyle(filter, '::placeholder').width) || Infinity, filter.clientWidth);
@@ -1050,13 +1055,16 @@ def test_the_filter_example_is_whole_at_either_type_size(files_ui):
     """The filter's example ("Filter current folder...") stands whole in the band at a mouse's 14 px as at a finger's
     16 px (C-6 review, Neon N4 and Astra's polish): the list's head and the band read one basis that counts the search
     capsule's own chrome (its magnifier, gap and insets), where a basis in the words' em alone left a narrow window's
-    band 14 px short of the words. The desk's list head keeps the switch on the next line rather than cutting them
+    band 14 px short of the words. A wider face than the Mac's gets the room too (Linux's default sans needs 146.8 px at
+    14 px): an empty field keeps no room for its clear (ui.css), so the placeholder's box is the whole field. The desk's
+    list head keeps the switch on the next line rather than cutting them
     (test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filter_whole)."""
     ui = files_ui
     for width, height, touch in ((600, 838, False), (420, 838, False), (390, 844, True)):
         page, _ = _files_at(ui, width, height, touch)
         seen = page.evaluate(FILTER_EXAMPLE)
         assert seen["where"] == "band" and seen["words"] <= seen["room"], (width, touch, seen)
+        assert seen["room"] >= seen["field"] - 0.5, ("an empty field keeps no room for its clear", width, touch, seen)
         page.close()
 
 
@@ -1183,16 +1191,15 @@ FILTER_STATE = """() => { const filter = document.querySelector('#files-search')
             focus: document.activeElement?.id || null, value: filter.value}; }"""
 
 
+@pytest.mark.parametrize("files_ui", ["chromium"], indirect=True)
 def test_a_phone_turned_while_the_filter_composes_keeps_its_letters(files_ui):
     """A phone turned while the filter composes text (an input method's letters not yet committed; C-6 review, Astra
     A1): an engine ends the composition of a node it moves and keeps those letters before the committed text ("に日本"),
     so the header's binder moves nothing while a field it would move composes (page_header.js). Through the turn the
     filter stays shown and focused in the band with its letters; after the commit it takes the turned layout's place,
-    the list's head, holding the committed text alone. Chromium composes through CDP; Playwright's WebKit has no input
-    method driver, so the case is NOT_RUN there (the binder's own case is web/tests/page_header.test.js)."""
-    ui, engine = files_ui, files_ui["engine"]
-    if engine != "chromium":
-        pytest.skip("NOT_RUN: Playwright's WebKit has no input method composition driver")
+    the list's head, holding the committed text alone. Chromium alone: it composes through CDP, and Playwright's WebKit
+    has no input method driver (the binder's own case is web/tests/page_header.test.js)."""
+    ui = files_ui
     page, _ = _files_at(ui, 390, 844, True)
     page.locator("#files-search").focus()
     ime = page.context.new_cdp_session(page)
@@ -1208,7 +1215,7 @@ def test_a_phone_turned_while_the_filter_composes_keeps_its_letters(files_ui):
     page.evaluate(FRAMES)
     seen = page.evaluate(FILTER_STATE)
     assert seen == {"layout": "docked", "place": "list", "shown": True, "focus": "files-search", "value": "日本"}, seen
-    _capture(page, f"files-{engine}-turned-while-composing")
+    _capture(page, "files-chromium-turned-while-composing")
 
 
 SHOWN_ROWS = "() => [...document.querySelectorAll('#files-list .files-entry')].filter((row) => row.getClientRects().length).length"

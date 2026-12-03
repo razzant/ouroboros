@@ -1821,6 +1821,9 @@ textarea[placeholder]:where(:placeholder-shown) { overflow-x: hidden; }
 }
 .ui-search > input::placeholder { color: var(--text-meta); opacity: 1; }
 .ui-search > input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
+/* An empty field keeps no room for a clear it does not show yet, so its example reads up to the field's edge in any
+   face (the engines otherwise keep that room inside an empty field); the first typed letter brings the clear back. */
+.ui-search > input:placeholder-shown::-webkit-search-cancel-button { display: none; }
 .ui-search:not(:has(> button)):focus-within, .ui-search[data-focused] {
     outline-width: 2px;
     outline-offset: -2px;

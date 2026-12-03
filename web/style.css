@@ -1346,8 +1346,9 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-preview { padding-top: var(--files-band-h); }
 
 /* The filter (the one search capsule, ui.css .ui-search) keeps its example whole in its own type, a desk's 14 px as a
-   finger's 16 px: 11em holds the words and the engine's clear beside them, the rest is the capsule's own chrome (its
-   18 px magnifier, the gap after it and its two insets). The list's head and the band read this one basis. */
+   finger's 16 px: 11em holds the words, in a wider face than the Mac's too (an empty field keeps no room for its clear,
+   ui.css), the rest is the capsule's own chrome (its 18 px magnifier, the gap after it and its two insets). The list's
+   head and the band read this one basis. */
 #page-files {
     --files-filter-basis: calc(11em + 18px + 3 * var(--space-3) + 1px);
 }
