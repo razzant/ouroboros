@@ -328,7 +328,8 @@ DRAFT_ROWS = """(page) => [...page.querySelectorAll('.agent-use')].map((row) => 
     return {name: box.dataset.subagentField, labels: box.labels.length, own: box.labels[0] === row, height: r.height,
         minimum: px(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')), end: Math.round(end),
         label: box.getAttribute('aria-label'), described: (box.getAttribute('aria-describedby') || '').split(' ')
-            .includes(row.querySelector('.ui-row-meta').id)};
+            .includes(row.querySelector('.ui-row-meta').id),
+        cursor: [row, row.querySelector('.ui-row-title'), row.querySelector('.ui-row-meta')].map((node) => getComputedStyle(node).cursor)};
 })"""
 
 
@@ -350,6 +351,7 @@ def test_a_new_agents_boxes_are_pressed_by_their_rows(engine_ui, width, height, 
     for row, words in zip(rows, ("Available", "Reviewer")):
         assert row["labels"] == 1 and row["own"] and row["label"] == words and row["described"], row
         assert row["height"] >= row["minimum"] and abs(row["end"]) <= 1, row
+        assert row["cursor"] == ["pointer"] * 3, row  # the whole row reads as its press, as the product's other label rows
 
     def press(locator, dx=0.0):
         """A finger's tap on a phone, the mouse on a desk: at the centre of `locator`, or `dx` px past its inline start."""
@@ -377,4 +379,14 @@ def test_a_new_agents_boxes_are_pressed_by_their_rows(engine_ui, width, height, 
     page.wait_for_function("""() => { const input = [...document.querySelectorAll('#page-settings [data-settings-page="agents/scout"] [data-subagent-field="enabled"]')].at(-1);
         return input && !input.checked && input.getAttribute('aria-busy') !== 'true'; }""")
     assert len(server.posts) == writes + 1 and server.agent("scout").get("enabled") is False
+    # A short drag across a draft row's word selects no letters, as on the switch a saved agent shows; what the press
+    # does then is the engine's, as on the product's other label rows, so it is not asserted.
+    word = open_settings(page, "agents/new").locator('.agent-use:has([data-subagent-field="enabled"]) > .ui-row-title').evaluate(
+        """title => { const range = document.createRange(); range.selectNodeContents(title);
+            const r = range.getBoundingClientRect(); return {x: r.x, y: r.y + r.height / 2, width: r.width}; }""")
+    page.mouse.move(word["x"] + 3, word["y"])
+    page.mouse.down()
+    page.mouse.move(word["x"] + word["width"] - 3, word["y"], steps=5)
+    page.mouse.up()
+    assert page.evaluate("() => getSelection().toString()") == "", "a drag across the words selects nothing"
     assert not ui["errors"].unexpected(), ui["errors"].report()
