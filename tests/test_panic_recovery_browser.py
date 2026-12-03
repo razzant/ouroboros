@@ -596,18 +596,25 @@ def _main_left_and_back(page):
     page.locator('#primary-sidebar [data-nav-page="chat"]').click()
 
 
+NONE = "() => document.querySelectorAll('#toast-stack .toast').length === 0"
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_only_a_failed_census_read_speaks_and_startup_or_an_unowned_queue_is_quiet(spa, engine):
     """#4378: the host says why its list is not whole. A ready host's failed read is the notice with Retry; a saved queue
     not in this host's custody (a boot without a provider, every visit) is quiet and withdraws a notice standing, so a
     return to Main brings nothing back; an older host's silence, or a reason this page does not know, leaves the flag
     alone to decide, as before. Nothing here resumes any work."""
-    quiet = FakeCore(works=[], complete=False, reason="queue_unowned")
-    page, errors = spa(quiet, engine=engine, viewport=PHONE, theme="light", touch=True, ready="#chat-input")
-    _reads(page, quiet)
+    # A phone under a finger: a standing failure, then the quiet reason withdraws it there, and the phone stays quiet.
+    phone = FakeCore(works=[], complete=False, reason="read_failed")
+    page, errors = spa(phone, engine=engine, viewport=PHONE, theme="light", touch=True, ready="#toast-stack .toast")
+    phone.reason = "queue_unowned"
+    page.wait_for_function(NONE)
+    _reads(page, phone)
     assert page.locator("#toast-stack .toast").count() == 0 and page.locator(MESSAGE).count() == 0
     if engine == "chromium":
         capture(page, "panic-reason-queue-unowned-quiet", crop=False)
+    assert errors == [], "the phone's own page errors"
     page.close()
 
     core = FakeCore(works=[], complete=False, reason="read_failed")
@@ -621,7 +628,7 @@ def test_only_a_failed_census_read_speaks_and_startup_or_an_unowned_queue_is_qui
     page.wait_for_function("() => document.querySelectorAll('#toast-stack .toast:not(.is-hiding)').length === 1")
     assert core.state_reads > reads, "Retry read the state again"
     core.reason = "queue_unowned"
-    page.wait_for_function("() => document.querySelectorAll('#toast-stack .toast').length === 0")
+    page.wait_for_function(NONE)
     _main_left_and_back(page)
     _reads(page, core)
     core.reason = "not_ready"
@@ -629,7 +636,7 @@ def test_only_a_failed_census_read_speaks_and_startup_or_an_unowned_queue_is_qui
     assert page.locator("#toast-stack .toast").count() == 0, "a quiet reason withdrew it; a return brings nothing back"
     for reason in ("a_reason_from_a_newer_host", ...):  # the flag alone, as before: told again
         core.reason = "queue_unowned"
-        _reads(page, core, 1)
+        page.wait_for_function(NONE)
         core.reason = reason
         page.locator("#toast-stack .toast").wait_for()
     assert core.posts == [] and core.stops == [], "neither the notice nor its Retry resumes anything"
