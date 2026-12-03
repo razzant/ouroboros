@@ -1310,7 +1310,8 @@ QWEN_CORPUS = [
      ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML, None, None, [])),
     ("<think>\nplan\n</think>\n" + _READ_FILE_XML + "\nDone.", (_READ_FILE_XML + "\nDone.", None, "plan", [])),
     # Review gtc-r2, Opus N2: reasoning the template opened that starts with Gemma 4's own opener; and replies that
-    # start with a Gemma 4 marker. The prompt's own <think> comes first, so the Gemma 4 reader never reads them.
+    # start with a Gemma 4 marker. Behind these templates' exact count (no Gemma 4 tail) the Gemma 4 reader does not
+    # engage.
     ("<|channel>thought is how Gemma opens; I am Qwen.\n</think>\n\nAnswer: no.",
      ("Answer: no.", None, "<|channel>thought is how Gemma opens; I am Qwen.", [])),
     ("<|channel>thought opens, <channel|> closes.\n</think>\n\nAnswer: both.",
