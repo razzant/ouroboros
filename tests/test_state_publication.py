@@ -697,4 +697,4 @@ def test_a_saved_queue_whose_restore_raised_is_a_failed_read(serving, monkeypatc
     queue_snapshot._restore_pending(key, 3600, None)  # the same restore, now without the fault: it decides the queue
     payload = _payload(_get(serving.app))
     assert payload["panic_recovery_reason"] != "read_failed" and key not in queue_snapshot._RESTORE_FAILED, payload
-    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) in ((True, None), (False, "queue_unowned"))
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (True, None), "restored: in custody"
