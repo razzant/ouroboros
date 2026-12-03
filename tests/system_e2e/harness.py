@@ -265,6 +265,32 @@ def message_text(message) -> str:
     return ""
 
 
+_LOCAL_NOTICE_HEAD = re.compile(r"\A\[SYSTEM NOTICE\]\n[^\n]*?(\[END SYSTEM NOTICE(?: \d+)?\])")
+_HOST_ROW_HEADS = ("[SYSTEM NOTICE]", "[Host fact")
+
+
+def turn_texts(body: dict) -> list:
+    """A model call's user rows as the turn's own words, in order. A local route (a loopback stub names llama.cpp)
+    opens the first user message with the host context notice (``ouroboros.llm_messages.local_notice``:
+    ``[SYSTEM NOTICE]``, a header naming its end line, memory, the works at hand and recent activity, then that end
+    line), so other works' inputs ride in front of the turn's own; the host adds rows of its own too
+    (``[SYSTEM NOTICE]``, ``[Host fact``). Neither is the turn's input: the notice is cut off with the rest of its
+    message kept, and a row that is host text alone is left out."""
+    texts = []
+    for message in body.get("messages") or []:
+        if not (isinstance(message, dict) and message.get("role") == "user"):
+            continue
+        text = message_text(message)
+        opened = _LOCAL_NOTICE_HEAD.match(text)
+        if opened:
+            end = "\n" + opened.group(1)
+            closing = text.find(end, opened.end())
+            text = text[closing + len(end):].lstrip("\n") if closing >= 0 else ""
+        if text.strip() and not text.startswith(_HOST_ROW_HEADS):
+            texts.append(text)
+    return texts
+
+
 def body_text(body: dict) -> str:
     return "\n".join(message_text(m) for m in (body.get("messages") or []))
 
