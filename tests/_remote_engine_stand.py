@@ -139,13 +139,21 @@ def ask(line):  # a rider's request to the master its control file names (a port
     except (OSError, ValueError):
         return ""
 def as_destination(command):  # the command runs here, but logged in as the destination names: its login and computer
-    # name (``id -un``, ``uname -n``) are that account's, never this test host's; uids, files and the rest stay real
+    # name (``id -un``, ``uname -n``) are that account's, never this test host's; uids, files and the rest stay real.
+    # The command is the product's own ``sh -c '<script>'``, a new shell, so the answers ride on PATH, not functions.
     user, _, host = destination.rpartition("@")
     if not user:
         return command
-    import shlex
-    return (f'id() {{ if [ "$*" = -un ]; then echo {shlex.quote(user)}; else command id "$@"; fi; }}; '
-            f'uname() {{ if [ "$*" = -n ]; then echo {shlex.quote(host)}; else command uname "$@"; fi; }}; ' + command)
+    import shlex, shutil, tempfile
+    shims = tempfile.mkdtemp(prefix="fake-ssh-login-")
+    for name, flag, answer in (("id", "-un", user), ("uname", "-n", host)):
+        real = shutil.which(name) or f"/usr/bin/{name}"
+        with open(os.path.join(shims, name), "w") as shim:
+            shim.write(f'#!/bin/sh\nif [ "$*" = {flag} ]; then echo {shlex.quote(answer)}; '
+                       f'else exec {shlex.quote(real)} "$@"; fi\n')
+        os.chmod(os.path.join(shims, name), 0o755)
+    os.environ["PATH"] = shims + os.pathsep + os.environ.get("PATH", os.defpath)
+    return command
 refused = {"deny@": "Permission denied (publickey).", "unknown@": "Host key verification failed."}
 problem = next((text for prefix, text in refused.items() if destination.startswith(prefix)), "")
 if master:  # the session: it authenticates once, logs the host key it verified (-E) and serves its riders
