@@ -21,13 +21,21 @@ counts, confirm at once; a 5xx or a stream's error frame (a runner's crash answe
 read only where no repair send can follow (a one-send scope), and a second such pair confirms it. An accepted
 ordinary send whose turns the alternation would change deletes it (``ordinary_accepted``). Council S4, five seats,
 two rounds, 5 of 5 (04.12.2026).
+
+What the person needs to know about such a route is kept apart, for Settings › Models alone (``route_notes``): that its
+server refuses the ordinary copy and Ouroboros rebuilds it (``turns``, written where the record is confirmed), and that
+it refused a tool call and its result in both copies, which usually means its chat template has no tool support
+(``tools``; that refusal also reaches the loop typed, ``exchange_refused``). No send reads these facts and they never
+read the record: the decision stays the record above.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from threading import Lock
-from typing import Any, Dict, NoReturn, Optional, Tuple
+from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, alternating_turns
 from ouroboros.send_clock import alternating_layout
@@ -45,6 +53,18 @@ _REPLY_BUDGET_PARAMS = frozenset({"max_tokens", "max_completion_tokens", "max_ou
 _OTHER_CAUSE_TYPES = frozenset({"rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "authentication_error",
                                 "invalid_api_key", "permission_error", "billing_error", "model_not_found",
                                 "not_found_error", "overloaded_error", "timeout_error"})
+#: The display facts' namespace in ``capability_evidence.json``, one row per route as Settings › Models names it
+#: (``fact_key``), each fact dated (``seen``) with the server's kind (``path``); ``tools`` also names its evidence
+#: (``source``: ``refusal``). A row goes when its route disproves it (``note_accepted``), past the GC retention and
+#: past the row cap, at this namespace's own write.
+ROUTE_FACTS = "template_routes"
+_FACT_ROWS = 64
+#: The turn's words after the server's own sentence when that refusal was typed (``loop_transport``).
+TOOL_EXCHANGE_WORDS = (" The server refused this conversation once it carried a tool call and its result, in both forms "
+                       "Ouroboros can send; usually that means the model's chat template has no tool support. Ouroboros "
+                       "can only converse with this model here: it cannot use tools such as memory notes, files or "
+                       "tasks. For tools, use a model or build whose chat template supports them.")
+log = logging.getLogger(__name__)
 
 
 def _key(target: Dict[str, Any], handler: str) -> Optional[Tuple[str, str, str]]:
@@ -90,6 +110,8 @@ def remember_alternating(target: Dict[str, Any], handler: str, refusal: Optional
                 del _records[gone]
             if not (live and confirmed):
                 _records[key] = (now + _TERM_SEC, definite or live)
+    if definite or key is not None and live:  # a confirming pair: the dated display fact (``route_notes``)
+        _keep_fact(target, "turns", {})
 
 
 def ordinary_accepted(target: Dict[str, Any], handler: str, sent: Any, response: Any) -> None:
@@ -261,12 +283,14 @@ def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any
     return retry
 
 
-def role_order_unlearned(target: Dict[str, Any], first: BaseException, second: BaseException) -> NoReturn:
+def role_order_unlearned(target: Dict[str, Any], first: BaseException, second: BaseException,
+                         sent: Any = None) -> NoReturn:
     """The alternating copy's send failed: no record, the target keeps no alternating fact. The first refusal goes
     out as it would have, the second as its cause, only when the second is a refusal confirmed before generation;
     a second that states a size (the copy the template takes, or its reply, is past the window: ``_states_size``)
     goes out itself, the one fact a smaller request can answer, and so does one whose send began its answer, was
-    interrupted or ended unknown: its own receipt then says what no same-request retry may repeat."""
+    interrupted or ended unknown: its own receipt then says what no same-request retry may repeat. ``sent``: the
+    alternating copy that was refused, whose tool exchange may type the first (``exchange_refused``)."""
     layout = target.get("wire_layout")
     if isinstance(layout, dict):
         layout.pop(ALTERNATING_TURNS_KEY, None)
@@ -274,6 +298,7 @@ def role_order_unlearned(target: Dict[str, Any], first: BaseException, second: B
             target.pop("wire_layout", None)
     if _states_size(second) or not _refused_without_output(second):
         raise second
+    exchange_refused(target, first, sent, second)
     raise first from second
 
 
@@ -292,10 +317,10 @@ def body_refusal(response: Any, error: Dict[str, Any]) -> BaseException:
     return refused
 
 
-def alternating_sent(target: Dict[str, Any], refusal: BaseException, execute: Any) -> Any:
-    """``execute()``'s send of the alternating copy, once: its success is the route's record on native Ollama (``refusal``
-    decides which: ``remember_alternating``); its failure goes out as ``role_order_unlearned`` says. An accounting refusal
-    (no send, a precondition) is its own."""
+def alternating_sent(target: Dict[str, Any], refusal: BaseException, execute: Any, sent: Any = None) -> Any:
+    """``execute()``'s send of the alternating copy ``sent``, once: its success is the route's record on native
+    Ollama (``refusal`` decides which: ``remember_alternating``); its failure goes out as ``role_order_unlearned``
+    says. An accounting refusal (no send, a precondition) is its own."""
     from ouroboros.usage_accounting import UsageAccountingError
 
     try:
@@ -303,13 +328,14 @@ def alternating_sent(target: Dict[str, Any], refusal: BaseException, execute: An
     except UsageAccountingError:
         raise
     except Exception as second:
-        role_order_unlearned(target, refusal, second)
+        role_order_unlearned(target, refusal, second, sent)
     remember_alternating(target, "ollama/chat", refusal)
     return response
 
 
-async def alternating_sent_async(target: Dict[str, Any], refusal: BaseException, execute: Any) -> Any:
-    """``alternating_sent`` for a coroutine ``execute``."""
+async def alternating_sent_async(target: Dict[str, Any], refusal: BaseException, execute: Any,
+                                 sent: Any = None) -> Any:
+    """``alternating_sent`` for a coroutine ``execute``; the store's file work runs off the event loop."""
     from ouroboros.usage_accounting import UsageAccountingError
 
     try:
@@ -317,6 +343,137 @@ async def alternating_sent_async(target: Dict[str, Any], refusal: BaseException,
     except UsageAccountingError:
         raise
     except Exception as second:
-        role_order_unlearned(target, refusal, second)
-    remember_alternating(target, "ollama/chat", refusal)
+        await asyncio.to_thread(role_order_unlearned, target, refusal, second, sent)
+    await asyncio.to_thread(remember_alternating, target, "ollama/chat", refusal)
     return response
+
+
+def _tool_rows(messages: List[Any]) -> bool:
+    return any(isinstance(row, dict) and (row.get("role") == "tool" or row.get("tool_calls")) for row in messages)
+
+
+def _text_only(messages: List[Any]) -> bool:
+    """No image or other non-text part anywhere in the copy (a native Ollama row's ``images`` included): a server
+    without vision refuses that as surely as a template without tools refuses the exchange."""
+    return not any(isinstance(row, dict) and (row.get("images") or isinstance(row.get("content"), list) and any(
+        not isinstance(part, dict) or part.get("type") != "text" for part in row["content"])) for row in messages)
+
+
+def exchange_refused(target: Dict[str, Any], error: BaseException, sent: Any, second: Any = None) -> None:
+    """Both forms a strict template could take were refused before generation (``second``: the alternating copy's
+    refusal; on the built-in model its formatter refused both counts and ``error`` is the send's own) while the copy
+    ``sent`` carried a tool call or result in text only: ``error``, the server's own answer, is typed for the loop
+    (``tool_exchange_refused``: its words, no repeat of the same request) and the route keeps the fact ``tools``. Any
+    other refusal (an image in the copy, a size, a timeout, a copy without a tool exchange) stays as it is."""
+    messages = sent.get("messages") if isinstance(sent, dict) else None
+    if (isinstance(messages, list) and _tool_rows(messages) and _text_only(messages)
+            and refused_before_generation(error if second is None else second)):
+        error.tool_exchange_refused = True
+        _keep_fact(target, "tools", {"source": "refusal"})
+
+
+def _path(target: Dict[str, Any]) -> str:
+    """The server the person runs: the built-in model, native Ollama, or another OpenAI-compatible one."""
+    if str(target.get("provider") or "").strip().lower() == "local":
+        return "built_in"
+    return "ollama" if (target.get("ollama_record") or {}).get("protocol") == "ollama" else "server"
+
+
+def fact_key(route: Dict[str, Any]) -> str:
+    """A route as Settings › Models names it: the built-in model by its artifact, the file it serves or else the one
+    its settings name (``local_artifact_key``, as its maximum is bound), any other route by the saved provider,
+    endpoint and model (a send's ``capability_route``, the Models preview's route); "" when unknown."""
+    from ouroboros.capability_evidence import route_fingerprint
+
+    if route.get("use_local") or str(route.get("provider") or "").strip().lower() == "local":
+        try:
+            from ouroboros.config import runtime_settings
+            from ouroboros.local_model import get_manager, local_artifact_key
+
+            served = get_manager().serving_artifact()
+            saved = {} if served else runtime_settings()
+            artifact = (local_artifact_key(model_path=served["model_path"]) if served else
+                        local_artifact_key(saved.get("LOCAL_MODEL_SOURCE"), saved.get("LOCAL_MODEL_FILENAME")))
+        except Exception:
+            artifact = ""
+        return route_fingerprint(provider="local", model=artifact) if artifact else ""
+    return route_fingerprint(provider=str(route["provider"]), base_url=str(route.get("base_url") or ""),
+                             model=str(route.get("model") or "")) if route.get("provider") else ""
+
+
+def _route_of(target: Dict[str, Any]) -> Dict[str, Any]:
+    return target if _path(target) == "built_in" else (target.get("capability_route") or {})
+
+
+def _facts(key: str) -> Dict[str, Any]:
+    """The route's held facts, from the store's shared snapshot (a parse per file version, no lock); {} unread."""
+    from ouroboros import capability_evidence as ce
+
+    try:
+        rows = ce._read(ce.canonical_evidence_root()).get(ROUTE_FACTS) if key else None
+    except Exception:  # no store to read (an unusable data root): no fact
+        return {}
+    row = rows.get(key) if isinstance(rows, dict) else None
+    return row if isinstance(row, dict) else {}
+
+
+def _keep_fact(target: Dict[str, Any], fact: str, value: Optional[Dict[str, Any]] = None) -> None:
+    """Set this route's ``fact`` (``value``, dated and named by its path), or clear it (None); best effort, as an
+    observation's write is: a busy or failed store leaves the file as it was, and no send fails here."""
+    from ouroboros import capability_evidence as ce
+    from ouroboros.retention import get_gc_retention_days
+    from ouroboros.utils import utc_now_iso
+
+    try:
+        key = fact_key(_route_of(target))
+        if not key or value is None and fact not in _facts(key):
+            return
+        root, kept = ce.canonical_evidence_root(), get_gc_retention_days() * 86400.0
+        with ce._store_transaction(root):
+            data = ce._load(root)
+            held = data.get(ROUTE_FACTS) if isinstance(data.get(ROUTE_FACTS), dict) else {}
+            row = {name: item for name, item in (held.get(key) if isinstance(held.get(key), dict) else {}).items()
+                   if name != fact}
+            if value is not None:
+                row[fact] = {**value, "path": _path(target), "seen": utc_now_iso()}
+            rows = {name: other for name, other in held.items() if name != key and isinstance(other, dict) and min(
+                (ce._age_seconds(str(item.get("seen") or "")) for item in other.values() if isinstance(item, dict)),
+                default=float("inf")) <= kept}
+            data[ROUTE_FACTS] = dict(list({**rows, **({key: row} if row else {})}.items())[-_FACT_ROWS:])
+            ce._save(root, data)
+    except Exception:
+        log.debug("route fact %s not kept", fact, exc_info=True)
+
+
+def route_notes(route: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Settings › Models' facts of a saved route (``ResponseLimitPreview.route_notes``): ``fact`` (``turns`` or
+    ``tools``) with its ``path``, ``seen`` and, for ``tools``, ``source``; none past the GC retention."""
+    from ouroboros import capability_evidence as ce
+    from ouroboros.retention import get_gc_retention_days
+
+    row, kept = _facts(fact_key(route)), get_gc_retention_days() * 86400.0
+    return [{"fact": name, **row[name]} for name in ("turns", "tools")
+            if isinstance(row.get(name), dict) and ce._age_seconds(str(row[name].get("seen") or "")) <= kept]
+
+
+def note_accepted(target: Dict[str, Any], sent: Any) -> None:
+    """A copy this local route answered disproves its facts: an ordinary copy whose turns the alternating copy would
+    change, ``turns``; one carrying a tool call or result, ``tools``. A route that holds none reads the snapshot only."""
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    messages = sent.get("messages") if isinstance(sent, dict) else None
+    if not isinstance(messages, list) or not local_server_route(target):
+        return
+    held = _facts(fact_key(_route_of(target)))
+    if "turns" in held and not alternating_layout(target) and alternating_turns(messages)[0] is not messages:
+        _keep_fact(target, "turns")
+    if "tools" in held and _tool_rows(messages):
+        _keep_fact(target, "tools")
+
+
+async def note_accepted_async(target: Dict[str, Any], sent: Any) -> None:
+    """``note_accepted`` on an event loop: a local route's store work runs in a thread; any other route suspends nothing."""
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    if local_server_route(target):
+        await asyncio.to_thread(note_accepted, target, sent)

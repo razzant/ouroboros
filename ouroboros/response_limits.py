@@ -476,11 +476,13 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
 
 
 def response_limit_preview(drive_root, route: dict, *, account="", settings=None, role="main", window=None) -> dict:
-    """Owner projection: stored API evidence and a live local subscription catalog, without writes."""
+    """Owner projection: stored API evidence and a live local subscription catalog, without writes; ``route_notes``:
+    what the route's server showed of its chat template (``local_role_order.route_notes``)."""
     from ouroboros import capability_evidence as ce
     from ouroboros.context_fit import main_output_reserve_tokens
     from ouroboros.context_view_facts import window_projection
     from ouroboros.context_window import resolve_window, route_observation_scope
+    from ouroboros.local_role_order import route_notes
     from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
 
     model = route["model"]
@@ -545,7 +547,7 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     return {"route": {**route, "provider": provider, "base_url": base_url, "options": options or None},
             "response_limit": response, "response_ceiling": ceiling, "window": window_projection(record, under_way=role == "main"),
             "window_route": {**window_route, "route_fp": evidence.route_fp},
-            "window_ack": bool(window_ack)}
+            "window_ack": bool(window_ack), "route_notes": route_notes(route)}
 
 
 def response_allowance(model: str, requested: int, *, use_local=False, model_role="", credential_profile_id=None,

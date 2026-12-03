@@ -121,3 +121,11 @@ def test_a_fabricated_row_is_caught_and_a_real_retirer_resolves():
     assert resolves("ouroboros.review_checking.CheckingAreaUnavailable")
     assert not resolves("ouroboros.no_such_module.prune")
     assert lifetime("[record] chat history") == ("record", None)
+
+
+def test_the_route_facts_namespace_is_named_in_its_stores_row():
+    """``local_role_order``'s display facts live in the evidence store's row, which says how they stay bounded."""
+    from ouroboros.local_role_order import _FACT_ROWS, ROUTE_FACTS
+
+    cell = dict(ROWS)["state/capability_evidence.json"]
+    assert lifetime(cell) == ("bounded", None) and f"`{ROUTE_FACTS}`" in cell and f"newest {_FACT_ROWS}" in cell

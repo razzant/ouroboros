@@ -987,3 +987,32 @@ def test_stream_403_reaches_stored_result_and_card(tmp_path, monkeypatch, marked
     assert send_provider_death_notice(chat, 7, ctx.task_id, stored) is retained
     assert [(message, note["code"]) for message, note in incidents] == ([(words, code)] if retained else [])
     assert marker not in json.dumps([rows, usage["llm_call_refs"], primary, stored["terminal_provider_notice"], incidents])
+
+
+def test_a_local_template_that_refused_the_tool_exchange_ends_the_turn_in_its_words():
+    """A refusal ``local_role_order`` typed (both copies refused while they carried a tool call and its result): after
+    the server's own quoted sentence, the host's words say what was observed, the cause it usually means and the step
+    that exists; any other rejected request keeps the generic sentence."""
+    import httpx
+    import openai
+
+    from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS
+    from ouroboros.loop_llm_call import classify_llm_exception
+    from ouroboros.loop_transport import provider_terminal_fallback_text, stamp_owner_provider_message
+
+    flags = dict(is_context_overflow=False, is_transport_wait=False, waited_sec=0.0, is_deadline_exhausted=False)
+    said = "Only user, system and assistant roles are supported!"
+    body = {"error": {"code": 500, "message": said, "type": "server_error"}}
+    request = httpx.Request("POST", "http://127.0.0.1:8080/v1/chat/completions")
+    error = openai.APIStatusError(json.dumps(body), response=httpx.Response(500, json=body, request=request), body=body)
+    error.tool_exchange_refused = True  # as ``local_role_order.exchange_refused`` types it
+    kind = classify_llm_exception(error)
+    usage = {"_last_llm_error_kind": kind.kind, "_last_llm_provider_code": kind.provider_code,
+             "_last_llm_attempt_custody": "settled"}
+    stamp_owner_provider_message(usage, error, kind)  # the loop's own stamp of the failure
+    text = provider_terminal_fallback_text(usage, **flags)
+    assert text.startswith("⚠️ The model provider returned no usable response.")
+    assert text.index(said) < text.index(TOOL_EXCHANGE_WORDS.strip()) and "rejected as invalid" not in text
+    assert "usually" in TOOL_EXCHANGE_WORDS and "use a model or build whose chat template supports them" in text
+    other = provider_terminal_fallback_text({**usage, "_last_llm_provider_code": "invalid_request_error"}, **flags)
+    assert TOOL_EXCHANGE_WORDS.strip() not in other and "rejected as invalid for this route" in other

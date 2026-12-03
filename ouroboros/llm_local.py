@@ -24,7 +24,9 @@ from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
     project_local_system_prefix,
 )
-from ouroboros.local_role_order import alternating_route, ordinary_accepted, remember_alternating
+from ouroboros.local_role_order import (
+    alternating_route, exchange_refused, note_accepted, ordinary_accepted, remember_alternating,
+)
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.local_reply_grammar import read_gemma4_reply
 from ouroboros.llm_attempt import (
@@ -387,6 +389,8 @@ class _LocalLaneMixin:
                 if strict_target.get("local_input_measurement"):
                     remember_alternating(strict_target, "local")
                     return strict_target, strict
+                target["local_counts_refused"] = str(strict_target.get("local_input_unmeasured") or "").startswith(
+                    "formatter_measurement_failed")  # both copies: its send's refusal may be typed (``_chat_local``)
             return target, candidate
 
     def _chat_local(
@@ -440,11 +444,14 @@ class _LocalLaneMixin:
             err = str(exc)
             if is_size_refusal(exc, any_status=True):
                 raise LocalContextTooLargeError(err) from exc
+            if local_target.get("local_counts_refused"):  # the tool exchange, if it carried one (``local_role_order``)
+                exchange_refused(local_target, exc, candidate)
             # Exception-owned capture proves this attempt; prior ContextVar may be unrelated.
             if outcome_unknown_on_chain(exc):
                 raise  # Outer custody owns an unknown physical outcome.
             log.warning("Local model request failed: %s", exc)
             raise
+        note_accepted(local_target, candidate)  # the copy answered disproves the route's display facts
 
         resp_dict = resp.model_dump()
         usage = dict(resp_dict.get("usage") or {})

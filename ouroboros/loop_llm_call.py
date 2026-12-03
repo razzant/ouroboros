@@ -642,11 +642,8 @@ def _exception_status_code(exc: Exception) -> Optional[int]:
         value = getattr(exc, attr, None)
         if isinstance(value, int):
             return value
-        if isinstance(value, str) and value.isdigit():
-            try:
-                return int(value)
-            except ValueError:
-                pass
+        if isinstance(value, str) and value.isdecimal():  # int() reads every decimal digit, no other
+            return int(value)
     response = getattr(exc, "response", None)
     value = getattr(response, "status_code", None)
     if isinstance(value, int):
@@ -724,6 +721,8 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if str(getattr(exc, "code", "")).startswith("ollama_") and hasattr(exc, "retryable"): return LlmErrorClassification(exc.kind, exc.retryable, _exception_status_code(exc), exc.code)  # native Ollama verdicts (llm_ollama_wire) type their own repeat
     if getattr(exc, "code", "") == "model_outcome_unknown":
         return LlmErrorClassification("provider_outcome_unknown", False)
+    if getattr(exc, "tool_exchange_refused", False):  # a local chat template refused the tool exchange (local_role_order)
+        return LlmErrorClassification("bad_request", False, _exception_status_code(exc), "tool_exchange_refused")
     if codex_content_policy_denial(exc):
         return LlmErrorClassification(CODEX_CONTENT_POLICY_DENIED, False, _exception_status_code(exc), exc.code)
     if getattr(exc, "code", "") == "model_substituted": return LlmErrorClassification("model_substituted", False, 0, exc.code)  # a well-formed request the route answered with another model: chain-eligible, never cools the requested one

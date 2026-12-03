@@ -5,8 +5,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    buildModelIndex, compareNewerFirst, describeRoute, normalizeChoice, routeKey, routeSource, sameRoute, searchModels,
-    shortName, sourceUnlisted, typedRoute, windowWords,
+    buildModelIndex, compareNewerFirst, describeRoute, normalizeChoice, routeKey, routeNoteInto, routeSource, sameRoute,
+    searchModels, shortName, sourceUnlisted, typedRoute, windowWords,
 } from '../modules/chat_model_routes.js';
 import { mergeModelCatalog } from '../modules/settings_catalog.js';
 
@@ -284,4 +284,22 @@ test('published locality, not the suffix, determines whether a route has API pri
         ['OpenRouter (no key)', 'openrouter', '$4 in / $20 out', 'Cache write: $6.40 per 1M tokens.']);
     const local = describeRoute(index, { model: suffixed.value, use_local: true }, { tier: 'standard' });
     assert.deepEqual([local.sourceLabel, local.kind, local.price, local.cacheWrite], ['Local', '', '', '']);
+});
+
+test('the line about a route\'s chat template says the fact, its date and only the step its kind of server has', () => {
+    const said = (route_notes) => { const element = { textContent: 'stale', dataset: {} }; routeNoteInto(element, { route_notes }); return element; };
+    const seen = '2026-12-03T10:00:00+00:00';
+    const rebuilt = (path) => said([{ fact: 'turns', path, seen }]).textContent;
+    assert.match(rebuilt('server'), /^The chat template here refuses the ordinary request from Ouroboros, .*\(seen 3 Dec\)\. Serving the model's official chat template/);
+    assert.match(rebuilt('ollama'), /\(seen 3 Dec\)\. A newer build of this model in Ollama, where one exists, removes the rebuild\.$/);
+    assert.match(rebuilt('built_in'), /\(seen 3 Dec\)\. Another file of this model with a newer chat template, where one exists, removes the rebuild\.$/);
+    assert.ok(!rebuilt('ollama').includes('official chat template') && !rebuilt('built_in').includes('official chat template'));
+    const tools = said([{ fact: 'tools', path: 'ollama', seen, source: 'refusal' }]);
+    assert.match(tools.textContent, /^Conversation only here: .*\(seen 3 Dec\); usually the chat template has no tool support\. For tools, use a model or tag whose capabilities in Ollama include tools\.$/);
+    assert.equal(tools.dataset.i18nFmt, 'route note');  // composed through fmt: the overlay leaves it alone
+    // Evidence the words do not know, an unreadable date and no facts say nothing at all.
+    assert.equal(said([{ fact: 'tools', path: 'server', seen, source: 'something new' }]).textContent, '');
+    assert.equal(said([{ fact: 'turns', path: 'server', seen: 'not a date' }]).textContent, '');
+    assert.equal(said([]).textContent, '');
+    assert.equal(said(undefined).textContent, '');
 });

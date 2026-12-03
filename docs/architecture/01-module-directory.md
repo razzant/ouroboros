@@ -204,7 +204,7 @@ ouroboros/ — agent core and shared runtime (§6)
   llm.py — multi-provider LLM facade (function-shaped conversations; exact-route adaptation in request-wire leaves; §7)
   llm_routing.py, llm_attempt.py, llm_messages.py, llm_capability_policy.py, llm_fallback.py, llm_pricing.py, llm_openai_compatible.py, openai_responses.py, opencode_go.py, llm_anthropic.py, llm_gigachat.py, llm_local.py, llm_ollama*.py, llm_claudexor.py, llm_substitution.py — `llm.py` leaves: routes, attempt/cache, shaping, recovery, prices, wire formats (Go via compatible Chat), substitution (§6 Caller-owned subscription model calls)
   llm_helper_window.py — helper windows/replies (§6)
-  local_role_order.py — the turn order a strict chat template accepts on the person's own model: one more send after its refusal, the route's ten-minute record (§6 Prompt caching)
+  local_role_order.py — the turn order a strict chat template accepts on the person's own model: one more send after its refusal, the route's ten-minute record, and the dated facts Settings › Models shows about such a route (§6 Prompt caching)
   server_window.py, size_refusal.py, window_learning.py — limits, refusals, retry schemas (§6)
   llm_stream.py — SSE assembly inside one attempt (§6 Streams and transport waits)
   send_clock.py — Main prep clocks, candidate binding

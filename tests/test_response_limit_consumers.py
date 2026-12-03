@@ -465,3 +465,21 @@ def test_light_consolidation_and_memory_fit_plan_the_route_maximum(monkeypatch):
     consolidator._call_consolidation_llm(llm, prompt, "Probe")
     assert len(llm.calls) == 1 and llm.calls[0]["max_tokens"] == 4096
     assert memory_fallback._light_fit({"model": "test/model", "use_local": False})[0] == window - 4096
+
+
+def test_the_models_preview_carries_the_route_facts_of_its_own_route(transport):
+    """Settings › Models reads what the previewed route's server showed of its chat template (``local_role_order``):
+    the saved route's own facts, none of another model's."""
+    from ouroboros import local_role_order
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.response_limits import response_limit_preview
+
+    root, _client, _sent = transport
+    settings = {"OUROBOROS_MODEL": "openai-compatible::strict", "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:8080/v1",
+                "OPENAI_COMPATIBLE_API_KEY": "synthetic"}
+    route = _active_main_route(settings)
+    local_role_order._keep_fact({"provider": "openai-compatible", "capability_route": route}, "turns", {})
+    notes = response_limit_preview(root, route, settings=settings)["route_notes"]
+    assert [(note["fact"], note["path"]) for note in notes] == [("turns", "server")]
+    other = _active_main_route({**settings, "OUROBOROS_MODEL": "openai-compatible::other"})
+    assert response_limit_preview(root, other, settings=settings)["route_notes"] == []

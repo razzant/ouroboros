@@ -2103,3 +2103,229 @@ def test_a_named_go_template_admits_one_form_in_the_forced_final(monkeypatch, tm
     assert not getattr(look, "alternate_clock_free_sha256", None)
     assert users == [["FIRST", "SECOND"]]
     assert any("forced_candidate_drift" in str(event) for event in events) is (change != "none")
+
+
+# What Settings › Models shows about such a route (``route_notes``), and a template that takes no tool exchange: S5.
+
+SETTINGS = {"OUROBOROS_MODEL": "openai-compatible::mock-model", "OPENAI_COMPATIBLE_BASE_URL": V1,
+            "OPENAI_COMPATIBLE_API_KEY": "test-only"}  # what ``_compatible_target`` saves for the /v1 lane
+# A template without a tool role refuses any tool row, in any turn order (lmstudio's Mistral Small 3.2 copy says so).
+TOOLLESS = {"error": {"code": 500, "message": "Only user, system and assistant roles are supported!",
+                      "type": "server_error"}}
+EXCHANGE = [{"role": "assistant", "content": "", "tool_calls": [CALLS[0]]},
+            {"role": "tool", "tool_call_id": CALLS[0]["id"], "name": "get_value", "content": "42"}]
+
+
+def _saved_route():
+    """The saved /v1 route as the Models preview resolves it (``gateway.settings._active_main_route``)."""
+    from ouroboros.gateway.settings import _active_main_route
+
+    return _active_main_route(SETTINGS)
+
+
+def _seen(notes):
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    return [(note["fact"], note["path"], note.get("source")) for note in notes
+            if parse_deadline_ts(note["seen"]) is not None]
+
+
+def test_the_models_preview_and_the_send_name_one_route(monkeypatch):
+    """The send's route (``capability_route``) and the route the Models preview resolves from the same settings have
+    one key; another model or address is another route, and the built-in model is named by the file it serves."""
+    from ouroboros import local_model
+
+    target = _compatible_target(monkeypatch, V1)
+    route = _saved_route()
+    key = local_role_order.fact_key(target["capability_route"])
+    assert key and key == local_role_order.fact_key(route)
+    assert local_role_order.fact_key({**route, "model": "openai-compatible::another"}) != key
+    assert local_role_order.fact_key({**route, "base_url": "http://127.0.0.1:9/v1"}) != key
+    served = {"model_path": "/models/one.gguf", "port": 1}
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_artifact=lambda: dict(served)))
+    built_in = local_role_order.fact_key({"provider": "local", "use_local": True, "model": "any remote label"})
+    assert built_in and built_in == local_role_order.fact_key({"provider": "local"})
+    served["model_path"] = "/models/two.gguf"
+    assert local_role_order.fact_key({"provider": "local"}) not in {"", built_in}
+
+
+def test_a_rebuilt_route_keeps_a_dated_fact_until_its_ordinary_request_is_taken(tmp_path, monkeypatch, install_http,
+                                                                                data_root):  # noqa: F811
+    """The alternating copy's success leaves the saved route a dated fact (``turns``) that outlives the route's
+    record and a restart (a file, read again); an ordinary copy of the shape a strict template refuses, taken by the
+    route later, clears it; one without that shape proves nothing and leaves it. No send reads it."""
+    rows = _first_request(tmp_path, monkeypatch)
+    _strict_v1(install_http, monkeypatch, lambda n: (400, ROLES) if n == 1 else None)
+    route = _saved_route()
+    _main_send(rows)
+    notes = local_role_order.route_notes(route)
+    assert _seen(notes) == [("turns", "server", None)]
+    local_role_order._records.clear()  # the ten minutes passed, or the app restarted
+    assert local_role_order.route_notes(route) == notes
+    assert local_role_order.route_notes({**route, "model": "openai-compatible::another"}) == []
+    posts = _strict_v1(install_http, monkeypatch, lambda n: None)  # the person served a template that takes it
+    with sc.MainSendClock(None).bound():
+        LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS, reasoning_effort="high",
+                         max_tokens=64, no_proxy=True)
+    assert len(posts) == 1 and local_role_order.route_notes(route) == notes  # one user turn: no proof either way
+    _main_send(rows)
+    assert len(posts) == 2 and local_role_order.route_notes(route) == [] and not local_role_order._records
+
+
+@pytest.mark.parametrize("case", ["a tool exchange", "no tool exchange", "an image", "the copy past the window"])
+def test_a_tool_exchange_refused_in_both_copies_is_typed_and_kept(tmp_path, monkeypatch, install_http, data_root,
+                                                                  case):  # noqa: F811
+    """Both copies refused before generation while they carry a tool call and its result in text only: the server's
+    own first refusal goes out typed (``tool_exchange_refused``: not repeated, its words), and the route keeps a dated
+    ``tools`` fact a later taken exchange clears. Without a tool exchange, with an image in the copy, or with the
+    second refusal past the window, nothing is typed or kept and the refusal goes out as before."""
+    import openai
+
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    rows = _first_request(tmp_path, monkeypatch) + (EXCHANGE if case != "no tool exchange" else [])
+    if case == "an image":
+        rows.append({"role": "user", "content": [{"type": "text", "text": WORDS}, IMAGE]})
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (400, SIZE) if case == "the copy past the window" and n > 1
+                       else (500, TOOLLESS))
+    with pytest.raises(openai.APIStatusError) as refused:
+        _main_send(rows)
+    typed = case == "a tool exchange"
+    assert len(posts) == 2 and bool(getattr(refused.value, "tool_exchange_refused", False)) is typed
+    assert _seen(local_role_order.route_notes(_saved_route())) == ([("tools", "server", "refusal")] if typed else [])
+    said = classify_llm_exception(refused.value)
+    if typed:
+        assert (said.kind, said.retry_same_request, said.provider_code) == ("bad_request", False, "tool_exchange_refused")
+        assert refused.value.status_code == 500 and "Only user" in str(refused.value)  # the server's own answer
+        _strict_v1(install_http, monkeypatch, lambda n: None)  # a build whose template takes the exchange
+        _main_send(rows)
+        assert local_role_order.route_notes(_saved_route()) == []
+    else:
+        assert said.provider_code != "tool_exchange_refused"
+        past = case == "the copy past the window"  # a 500 no cause names is repeated as before; a size refusal is not
+        assert (said.kind, said.retry_same_request) == (("context_overflow", False) if past else ("provider_transient", True))
+
+
+def test_native_ollama_types_a_refused_tool_exchange_and_names_its_kind_of_server(tmp_path, monkeypatch, install_http,
+                                                                                    data_root):  # noqa: F811
+    """Native Ollama serving a GGUF's Jinja template without a tool role refuses both copies once they carry a tool
+    call and its result: the refusal goes out typed, the route keeps ``tools`` named by its kind of server (Ollama's
+    own step differs: a model or tag whose capabilities include tools), and a later taken exchange clears it."""
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    takes = []
+
+    def reply(body):
+        if not takes and any(row.get("role") == "tool" for row in body["messages"]):
+            return httpx.Response(500, json={"error": TOOLLESS["error"]["message"]})
+        return completed()
+
+    server = OllamaHTTP(reply=reply, template_source="gguf_chat_template")
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    route = {**_saved_route(), "base_url": OLLAMA}
+    rows = _first_request(tmp_path, monkeypatch) + EXCHANGE
+    with pytest.raises(Exception) as refused:
+        _main_send(rows)
+    assert len(server.posts) == 2 and getattr(refused.value, "tool_exchange_refused", False) is True
+    assert classify_llm_exception(refused.value).provider_code == "tool_exchange_refused"
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "ollama", "refusal")]
+    takes.append(True)
+    _main_send(rows)
+    assert len(server.posts) == 3 and local_role_order.route_notes(route) == []
+
+
+def _answered(status, body, base_url=V1):
+    """The SDK's error for a server's own answer ``status`` with ``body``."""
+    import openai
+
+    request = httpx.Request("POST", base_url + "/chat/completions")
+    return openai.APIStatusError(json.dumps(body), response=httpx.Response(status, json=body, request=request), body=body)
+
+
+def _built_in_by(data_root, monkeypatch, refuses):  # noqa: F811
+    """The built-in model whose formatter refuses what ``refuses(messages)`` names, at its count and at its send
+    (a 500, as its server answers a formatter's exception), serving one file. ``(client, sent)``."""
+    from ouroboros.local_model_server import input_fingerprint as fingerprint
+
+    sent = []
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "1")
+    evidence = lambda **_kw: {"context_window": 65_536, "confirmed": True, "process_id": 123,  # noqa: E731
+                              "source": "published_server_arguments", "port": 1}
+
+    def measure(payload, **_kw):
+        if refuses(payload["messages"]):
+            return {"supported": False, "input_is_exact": False, "input_tokens": None,
+                    "reason": "formatter_measurement_failed:TemplateError"}
+        return {"supported": True, "input_is_exact": True, "input_tokens": 100, "context_window": 65_536,
+                "process_id": 123, "native_input_sha256": fingerprint(payload), "output_limit_enforced": True,
+                "reasoning_included_in_limit": True}
+
+    def create(**candidate):
+        if refuses(candidate["messages"]):
+            raise _answered(500, TOOLLESS, "http://127.0.0.1:1/v1")
+        sent.append(copy.deepcopy(candidate))
+        return _Response(text="local")
+
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(
+        serving_context_evidence=evidence, measure_prepared_input=measure,
+        serving_artifact=lambda: {"model_path": "/models/fixture.gguf", "port": 1}))
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create))))
+    return client, sent
+
+
+def _tool_row(messages):
+    return any(row.get("role") == "tool" for row in messages)
+
+
+def _users_in_a_row(messages):
+    roles = [row["role"] for row in messages if row["role"] == "user" or row["role"] == "assistant"
+             and not row.get("tool_calls")]
+    return any(a == b == "user" for a, b in zip(roles, roles[1:]))
+
+
+@pytest.mark.parametrize("case", ["no tool role", "strict turn order"])
+def test_the_built_in_model_types_a_refusal_only_after_both_its_counts_refused(tmp_path, monkeypatch, data_root, case):  # noqa: F811
+    """The built-in model's formatter refused both counts and then the send, which carried a tool call and its result:
+    the send's own refusal goes out typed and the file keeps the ``tools`` fact. A formatter that only refuses the turn
+    order counts the alternating copy, which is sent: nothing is typed and the file keeps the ``turns`` fact."""
+    import openai
+
+    refuses = _tool_row if case == "no tool role" else _users_in_a_row
+    client, sent = _built_in_by(data_root, monkeypatch, refuses)
+    rows = _first_request(tmp_path, monkeypatch) + EXCHANGE
+    with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)), \
+            sc.main_send_scope(POLICY, []):
+        if case == "no tool role":
+            with pytest.raises(openai.APIStatusError) as refused:
+                client._chat_local(copy.deepcopy(rows), TOOLS, max_tokens=4096, tool_choice="auto")
+            assert refused.value.tool_exchange_refused is True and not sent
+        else:
+            client._chat_local(copy.deepcopy(rows), TOOLS, max_tokens=4096, tool_choice="auto")
+            assert len(sent) == 1 and not _users_in_a_row(sent[0]["messages"])
+    facts = _seen(local_role_order.route_notes({"provider": "local", "use_local": True}))
+    assert facts == ([("tools", "built_in", "refusal")] if case == "no tool role" else [("turns", "built_in", None)])
+
+
+def test_the_display_facts_stay_bounded(data_root):  # noqa: F811
+    """One row per route: the newest 64 are kept, and a row whose facts are past the GC retention is neither shown nor
+    kept past the namespace's next write."""
+    from ouroboros import capability_evidence as ce
+
+    targets = [{"provider": "openai-compatible", "base_url": V1, "capability_route": {
+        "provider": "openai-compatible", "model": f"openai-compatible::m{n}", "base_url": V1}} for n in range(70)]
+    for target in targets:
+        local_role_order._keep_fact(target, "turns", {})
+    rows = ce._read(data_root)[local_role_order.ROUTE_FACTS]
+    keys = [local_role_order.fact_key(target["capability_route"]) for target in targets]
+    assert list(rows) == keys[-64:]
+    old = keys[-1]
+    with ce._store_transaction(data_root):
+        data = ce._load(data_root)
+        data[local_role_order.ROUTE_FACTS][old]["turns"]["seen"] = "2000-01-01T00:00:00+00:00"
+        ce._save(data_root, data)
+    assert local_role_order.route_notes(targets[-1]["capability_route"]) == []
+    local_role_order._keep_fact(targets[0], "turns", {})
+    assert old not in ce._read(data_root)[local_role_order.ROUTE_FACTS]

@@ -32,7 +32,9 @@ from ouroboros.llm_ollama_policy import native_target_key as _identity
 from ouroboros.llm_ollama_wire import (  # noqa: F401 - error classes are this module's public names
     OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, names_go_template, native_error_body, payload_for)
 from ouroboros.llm_stream import ProviderStreamError
-from ouroboros.local_role_order import alternating_sent, alternating_sent_async, ordinary_accepted, role_order_refused
+from ouroboros.local_role_order import (
+    alternating_sent, alternating_sent_async, note_accepted, ordinary_accepted, role_order_refused,
+)
 from ouroboros.server_window import _positive, ollama_load, ollama_model_maximum, private_host, server_root
 
 
@@ -889,12 +891,13 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
                 raise
             payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                         temperature, stream, response_format, window, alternating=True)
-            response = alternating_sent(target, error, execute)
+            response = alternating_sent(target, error, execute, payload)
     finally:
         try:
             close_after_model_send(client)
         except httpx.RequestError:
             log.debug("Ollama client close failed after the send ended", exc_info=True)
+    note_accepted(target, payload)  # the copy answered disproves the route's display facts (``local_role_order``)
     return _result(response, target, payload)
 
 
@@ -961,10 +964,11 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
                 raise
             payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                         temperature, stream, response_format, window, alternating=True)
-            response = await alternating_sent_async(target, error, execute)
+            response = await alternating_sent_async(target, error, execute, payload)
     finally:
         try:
             await aclose_after_model_send(client)
         except httpx.RequestError:
             log.debug("Ollama client close failed after the send ended", exc_info=True)
+    await asyncio.to_thread(note_accepted, target, payload)  # as ``chat_ollama``, its store work off the event loop
     return _result(response, target, payload)
