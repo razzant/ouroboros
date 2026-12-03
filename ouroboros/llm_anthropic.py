@@ -262,25 +262,16 @@ class _AnthropicLaneMixin:
                     if target is not None else None
                 )
                 if assistant_blocks is None:
+                    from ouroboros.llm_messages import normalize_tool_call_arguments_object
+
                     assistant_blocks = self._anthropic_blocks_from_content(msg.get("content"))
                     for tool_call in msg.get("tool_calls") or []:
                         function = tool_call.get("function") or {}
-                        raw_args = function.get("arguments")
-                        parsed_args: Any = {}
-                        if isinstance(raw_args, str):
-                            try:
-                                parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                            except Exception:
-                                parsed_args = {"raw": raw_args}
-                        elif raw_args is not None:
-                            parsed_args = raw_args
-                        if not isinstance(parsed_args, dict):
-                            parsed_args = {"value": parsed_args}
                         assistant_blocks.append({
                             "type": "tool_use",
                             "id": str(tool_call.get("id") or ""),
                             "name": str(function.get("name") or ""),
-                            "input": parsed_args,
+                            "input": normalize_tool_call_arguments_object(function.get("arguments")),
                         })
                 self._coalesce_anthropic_message(anthropic_messages, "assistant", assistant_blocks)
                 continue

@@ -21,7 +21,9 @@ from ouroboros.llm_attempt import (
     _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
     openai_family_route, supports_message_cache_control,
 )
-from ouroboros.llm_messages import project_declared_system_prefix, project_local_system_prefix
+from ouroboros.llm_messages import (
+    normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
+)
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
@@ -271,9 +273,17 @@ class _OpenAICompatibleLaneMixin:
                     flatten_non_user_content_blocks=provider == "deepseek",
                     allow_cache_ttl=compatible,
                 ),
-                keep_reasoning_content=provider == "minimax" or bool(target.get("requires_reasoning_echo")),
+                keep_reasoning_content=(
+                    provider in {"minimax", "openai-compatible"} or bool(target.get("requires_reasoning_echo"))
+                ),
                 keep_reasoning_details=bool(target.get("reasoning_split")),
             )
+            if compatible and not target.get("requires_reasoning_echo"):
+                for _msg in clean_messages:
+                    if isinstance(_msg, dict) and "reasoning_content" in _msg and (
+                        _msg.get("role") != "assistant" or not isinstance(_msg.get("reasoning_content"), str)
+                    ):
+                        _msg.pop("reasoning_content", None)
             if target.get("requires_reasoning_echo"):
                 # A reasoning-echo route (DeepSeek) REQUIRES every assistant
                 # turn's ``reasoning_content`` on tool-bearing requests (v4-pro
@@ -285,6 +295,11 @@ class _OpenAICompatibleLaneMixin:
                     if isinstance(_msg, dict) and _msg.get("role") == "assistant":
                         if not isinstance(_msg.get("reasoning_content"), str):
                             _msg["reasoning_content"] = ""
+            requested_effort = normalize_reasoning_effort(reasoning_effort)
+            # Direct OpenAI Chat custom-ladder candidates normalize function rungs in
+            # ``request_wire_receipts._derive_physical_payload`` so custom rungs keep raw ``custom.input``.
+            if not (direct_openai and prepared_tools and requested_effort not in {"", "none"}):
+                clean_messages = normalize_replayed_tool_call_arguments(clean_messages)
             kwargs: Dict[str, Any] = {
                 "model": resolved_model,
                 "messages": clean_messages,
@@ -309,7 +324,6 @@ class _OpenAICompatibleLaneMixin:
                     # request without a leading system (a Light prompt) uses
                     # its caller-declared affinity instead.
                     kwargs["prompt_cache_key"] = cache_identity
-            requested_effort = normalize_reasoning_effort(reasoning_effort)
             if provider not in {"deepseek", "minimax", "zai"}:
                 # Every Chat Completions route carries the owner's effort in the
                 # standard field: direct OpenAI, Cloud.ru and any
@@ -422,11 +436,13 @@ class _OpenAICompatibleLaneMixin:
 
         kwargs: Dict[str, Any] = {
             "model": resolved_model,
-            "messages": self._copy_messages_with_cache_policy(
-                messages,
-                allow_message_cache_control=allow_message_cache,
-                flatten_tool_content_blocks=not allow_message_cache,
-                allow_cache_ttl=cache_model.startswith("anthropic/"),
+            "messages": normalize_replayed_tool_call_arguments(
+                self._copy_messages_with_cache_policy(
+                    messages,
+                    allow_message_cache_control=allow_message_cache,
+                    flatten_tool_content_blocks=not allow_message_cache,
+                    allow_cache_ttl=cache_model.startswith("anthropic/"),
+                )
             ),
             "max_tokens": max_tokens,
             "extra_body": extra_body,
@@ -615,28 +631,27 @@ class _OpenAICompatibleLaneMixin:
         msg.pop("annotations", None)
         if isinstance(usage.get("server_tool_use"), dict):
             usage["server_tool_use"] = dict(usage["server_tool_use"])
-        # Provider-private reasoning text on the OpenAI-compatible direct lanes
-        # (GLM / Z.AI / cloud.ru, legacy vLLM expose a top-level ``reasoning_content``).
-        # Unlike ``reasoning``/``reasoning_details`` (kept for same-family continuity
-        # and scrubbed only on a cross-family switch), strict vLLM/SGLang servers reject
-        # their OWN echoed ``reasoning_content`` with a 400 ``Extra inputs are not
-        # permitted`` on the very next same-model turn. Drop it here so it never enters
-        # the canonical transcript; the outbound scrubber is the second layer.
-        # DeepSeek is the inverse class: its documented tool contract REQUIRES the
-        # previous turns' ``reasoning_content`` back on every tools-bearing request
-        # (v4-pro enforces with a 400), so that lane KEEPS the field on the canonical
-        # assistant message — the same-family-continuity treatment ``reasoning_details``
-        # already gets. Cross-family sends strip it (sanitize_reasoning_on_model_switch
-        # + the outbound scrubber), and the deepseek outbound build replays it.
+        # Provider-private reasoning text on the direct lanes: Cloud.ru/Z.ai/OpenAI
+        # keep their strip (v6.39 B1: Cloud.ru rejects echoed ``reasoning_content``
+        # with 400). Generic ``openai-compatible`` follows "unknown is not no":
+        # string ``reasoning_content`` (explicit ``""`` included) stays on the
+        # canonical message and replays on the same route, while strict servers
+        # refusing it adapt via ``request_wire_recovery`` (``messages.reasoning_content``).
+        # DeepSeek requires its echo on tool-bearing turns; MiniMax keeps both
+        # continuation carriers verbatim. Non-string extras leave before display
+        # splitting so a malformed extra never masks ``<think>`` separation.
         provider = str(target.get("provider") or "")
         if provider == "openai-compatible":
-            # Native Ollama and compatible local servers share the built-in lane's reader.
-            # Tool-call history keeps its bytes and gains the common display projection.
-            from ouroboros.llm_local import split_message_reasoning
-            split_message_reasoning(msg)
+            if "reasoning_content" in msg and not isinstance(msg.get("reasoning_content"), str):
+                msg.pop("reasoning_content", None)
+            if not isinstance(msg.get("reasoning_content"), str):
+                # Native Ollama and compatible local servers share the built-in lane's reader.
+                # Explicit string reasoning_content (including "") means the server already separated it.
+                from ouroboros.llm_local import split_message_reasoning
+                split_message_reasoning(msg)
         # MiniMax's two continuation carriers stay verbatim, including unknown
         # shapes. Retention does not make an opaque value displayable or portable.
-        if provider not in {"deepseek", "minimax"}:
+        if provider not in {"deepseek", "minimax", "openai-compatible"}:
             msg.pop("reasoning_content", None)
         elif provider == "deepseek" and not isinstance(msg.get("reasoning_content", ""), str):
             # The SDK surfaces server extras verbatim (same hazard the

@@ -639,3 +639,36 @@ def test_reasoning_beside_parsed_calls_reaches_progress_as_reasoning_only():
         _emit_round_progress(parsed["content"], parsed, lambda text, **meta: shown.append((text, meta)), trace)
         assert shown == [(reply.split("\n</think>")[0], {"narration": True, "reasoning": True})]
         assert trace["reasoning_notes"] == []  # reasoning is not the model's narration of its work
+
+
+def test_build_local_candidate_normalizes_malformed_historical_arguments_for_qwen_jinja():
+    """Outbound local candidate normalizes malformed/NaN/non-dict historical arguments so Qwen3.5+
+    Jinja templates iterating arguments|items never crash, while canonical history stays untouched."""
+    import copy
+    from ouroboros.llm import LLMClient
+    from ouroboros.local_model_server import object_tool_arguments
+
+    valid_raw = '{"path": "a.py",  "limit": 3}'
+    history = [
+        {"role": "user", "content": "read"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": valid_raw}},
+            {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "cut'}},
+            {"id": "c3", "type": "function", "function": {"name": "read_file", "arguments": '{"n": NaN}'}},
+            {"id": "c4", "type": "function", "function": {"name": "read_file", "arguments": "[1, 2]"}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "tool", "tool_call_id": "c2", "content": "TOOL_ARG_ERROR"},
+        {"role": "tool", "tool_call_id": "c3", "content": "TOOL_ARG_ERROR"},
+        {"role": "tool", "tool_call_id": "c4", "content": "TOOL_ARG_ERROR"},
+    ]
+    before = copy.deepcopy(history)
+    _target, candidate = LLMClient(api_key="unused")._build_local_candidate(history, None, 256, "auto")
+    assert history == before
+    calls = candidate["messages"][1]["tool_calls"]
+    assert calls[0]["function"]["arguments"] == valid_raw
+    assert json.loads(calls[1]["function"]["arguments"]) == {"raw": '{"path": "cut'}
+    assert json.loads(calls[2]["function"]["arguments"]) == {"raw": '{"n": NaN}'}
+    assert json.loads(calls[3]["function"]["arguments"]) == {"value": [1, 2]}
+    converted = object_tool_arguments(candidate["messages"])
+    assert all(isinstance(c["function"]["arguments"], dict) for c in converted[1]["tool_calls"])
