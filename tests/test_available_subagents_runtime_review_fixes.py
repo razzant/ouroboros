@@ -75,9 +75,11 @@ def test_an_open_custody_debt_stores_beside_the_cause_it_never_replaces(tmp_path
 def test_delegate_start_recipes_match_the_fresh_start_schema():
     from ouroboros.tools import delegate
 
-    schema = next(
+    tool_schema = next(
         entry.schema for entry in delegate.get_tools() if entry.name == "delegate_start"
-    )["parameters"]
+    )
+    assert "the host attempts a start before the first round; read its receipt" in tool_schema["description"]
+    schema = tool_schema["parameters"]
     assert schema["required"] == []  # retry_of may omit prompt (#1614); recipes below still name it
     assert not ({"anyOf", "oneOf", "allOf"} & schema.keys())
     assert "required for direct starts including continue_from" in schema["properties"]["subagent_id"]["description"]

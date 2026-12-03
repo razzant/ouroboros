@@ -136,15 +136,31 @@ def authority_selection(authority: Dict[str, Any], task_id: str, fields: Any, *,
         payload["authority"] = chosen  # exact complete values, never previews
     omitted = []
     selected = set(keys)
+    # A non-empty selection lists every omitted field with size and hash, with one
+    # shared reread recipe only when there is a remainder (#4409). authority_fields=[]
+    # keeps a recipe per field; fields=None is unchanged.
+    compact = isinstance(fields, list) and len(fields) > 0
     for key, value in authority.items():
         if key in selected:
             continue
         field_text = encode({key: value})
-        omitted.append({"field": key, "complete_chars": len(field_text),
+        row = {"field": key, "complete_chars": len(field_text),
             "bytes": len(field_text.encode("utf-8")),
-            "complete_sha256": hashlib.sha256(field_text.encode("utf-8")).hexdigest(),
-            "source": {**source, "arguments": {**arguments, "authority_fields": [key]}}})
+            "complete_sha256": hashlib.sha256(field_text.encode("utf-8")).hexdigest()}
+        if not compact:
+            row["source"] = {**source, "arguments": {**arguments, "authority_fields": [key]}}
+        omitted.append(row)
     payload["omitted_fields"] = sorted(omitted, key=lambda row: row["field"])
+    if compact and omitted:
+        payload["omitted_fields_source"] = {**source,
+            "arguments": {**arguments, "authority_fields": []}}
+        payload["omitted_fields_note"] = (
+            "One row per omitted field: character count, byte count and sha256 of its "
+            "wrapped single-key JSON. omitted_fields_source is the current reread "
+            "recipe (same task, projection digest, presence scope); to read one "
+            "field, call get_task_result with authority_fields=[that field] and "
+            "page authority_source. authority_fields=[] returns the full per-field "
+            "index with every field's own recipe.")
     return payload
 
 

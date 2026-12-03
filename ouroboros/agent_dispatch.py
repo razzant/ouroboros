@@ -45,8 +45,8 @@ def dispatch_executor_note(decision: Optional[SubagentExecutorResolution],
     """The configured nanny's VISIBLE marker for its substrate ('' = silent).
 
     Only a configured agent-session row dispatches onto the delegated substrate (its
-    lane says ``configured_subagent``), and its nanny must know the host starts the
-    exact leaf and that its own rounds are for judgment. Every other dispatch, an
+    lane says ``configured_subagent``), and its nanny gets the attempted start,
+    route and receipt before supervising the leaf. Every other dispatch, an
     API row or a row-less child, runs natively and has nothing to announce. The note
     rides only the FINAL post-preflight dispatch (the call site runs after the
     delegate-visibility preflight), so a blocked child never receives it.
@@ -64,22 +64,22 @@ def dispatch_executor_note(decision: Optional[SubagentExecutorResolution],
     return (
         f"EXECUTOR: your parent selected the configured agent-session route ({route}). "
         "You are its Ouroboros NANNY." + cognition + "For fresh work the host attempts the exact leaf "
-        "before your first round without waiting; read its receipt. Restored supervision follows its continuation receipt; "
-        "the receipt states custody, and waiting is your own call "
-        "(delegate_wait when you want its facts). Your "
-        "supervisory rounds are for judgment — verify and integrate what the run "
-        "produces, answer its authorized questions, decide recovery — never for "
-        "rebuilding its work: co-building beside a delegated run is a "
-        "duplicate of already-paid work. After a terminal failure, replace through "
-        "delegate_start(prompt='') only once cancellation and terminal settlement are "
-        "verified; an unknown start outcome is retried with "
-        "delegate_start(retry_of=..., prompt=''). Auxiliary or API-backed work must be an "
-        "explicit separate child, so its authorship and spend remain visible. When "
-        "no physical run exists and none can be started, record the typed zero-run "
-        "terminal through verify_and_record(contract_kind=delegation_zero_run, "
-        "zero_run_decision=incomplete|unknown, zero_run_basis=...); that receipt is "
-        "terminal for this actor — after it is durably recorded, do not start a "
-        "physical leaf in the same task."
+        "before your first round without waiting; read its receipt. Restored supervision follows its "
+        "continuation receipt without repeating that start. Your common start floor with the leaf is the "
+        "assignment, owner words, marks and knowledge outline. Only shared input adds claimed and linked "
+        "room note heads; declared input can still carry explicitly selected notes. "
+        "You keep your inherited authority, and children inside the vendor session stay opaque. Only "
+        "delegation activity (delegate_start, schedule_subagent) resets your burn baseline, not supervision. "
+        "Give auxiliary work its own explicit child so its authorship and spend remain visible. "
+        "For started_uncustodied, the returned handle may already be live: recover custody, then read its "
+        "outcome or request cancellation; settle and dispose of any capture before replacement. For an "
+        "unconfirmed start with a retry token, delegate_start(retry_of=..., prompt='') can locate the accepted run "
+        "without sending, or, when permitted, re-send the recorded request under the same key. A miss "
+        "proves no absence. Use an empty-prompt replacement only after proven no-run or terminal settlement; "
+        "independent new work stays an explicit choice. Retry the exact route where admissible before "
+        "recording zero-run. Only when no physical leaf started and custody is clear, use "
+        "verify_and_record(contract_kind=delegation_zero_run, zero_run_decision=incomplete|unknown, "
+        "zero_run_basis=...). Once durably recorded, do not start a physical leaf in this task."
     )
 
 

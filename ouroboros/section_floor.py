@@ -250,13 +250,51 @@ def reheaded(block: Dict[str, Any], head: str, new_head: str) -> Dict[str, Any]:
     return changed
 
 
-def capture_system_projection(core, governance, story, room, mode, addressed, receipts, whole, *, shown, facts):
+@dataclass(frozen=True)
+class RequiredBookPlacement:
+    """The renderer's book block and its own note's text coordinates; never sent."""
+
+    block: int
+    note_span: Optional[Tuple[int, int]]
+
+    def after_rehead(self, delta: int) -> RequiredBookPlacement:
+        if self.note_span is None:
+            return self
+        start, end = self.note_span
+        return replace(self, note_span=(start + delta, end + delta))
+
+    def ordinary_system(self, system: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """An estimator copy, keeping the other blocks and the declared stable head."""
+        from ouroboros.llm_messages import STABLE_HEAD_KEY
+
+        tail = system[-1]
+        if self.note_span is not None:
+            start, end = self.note_span
+            text = tail['text']
+            if start:  # the nonempty part before the note owns a two-newline join
+                start -= 2
+            elif end < len(text):
+                end += 2  # the note was the first part; take its join to the next one
+            tail = {**tail, 'text': text[:start] + text[end:]}
+            if (head := tail.get(STABLE_HEAD_KEY)) and head['chars'] >= len(tail['text']):
+                tail.pop(STABLE_HEAD_KEY)
+        return [*system[:self.block], *system[self.block + 1:-1], tail]
+
+
+def capture_system_projection(core, governance, story, room, mode, addressed, receipts, whole, *, shown, facts,
+                              book_note_chars=0):
     """Render normally and keep its pieces for the selected projection, without opening sources again."""
     from ouroboros.context_assembly_trace import observe_system_layout
 
     live = []
     system = _system_blocks(core, governance, story, room, mode, addressed, whole, trace=live.append)
     report = observe_system_layout(core, governance, addressed, receipts, live, system, story_whole=whole, shown=shown)
+    common, handbook, _, _, head, _, _, _, _ = live[0]
+    if handbook and handbook[0].strip():
+        # The room producer appended its note; the system producer joined (head, room, dynamic).
+        end = (len(head) + 2 if head else 0) + len(room)
+        note_span = (end - book_note_chars, end) if book_note_chars else None
+        facts = {**facts, '_book_placement': RequiredBookPlacement(int(bool(common.strip())), note_span)}
     return system, {**facts, '_assembly_layout': report}
 
 
@@ -267,5 +305,6 @@ def projection_fields(system, facts):
     one taken when that view's bytes were rendered, never a reread of the sources or a held renderer string."""
     memory_facts = dict(facts)
     report = memory_facts.pop('_assembly_layout', None)
+    placement = memory_facts.pop('_book_placement', None)
     witnesses = report(system, memory_facts.get('first_contact_preference')) if report is not None else ()
-    return {'memory_facts': memory_facts, 'assembly_witnesses': witnesses or ()}
+    return {'memory_facts': memory_facts, 'assembly_witnesses': witnesses or (), 'book_placement': placement}

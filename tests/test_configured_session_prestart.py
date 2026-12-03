@@ -216,6 +216,7 @@ def test_a_start_refused_for_its_working_folder_says_so_and_offers_no_other_mode
     {"status": "refused", "reason": "credential_pool_exhausted", "run_id": "run-x"},
     {"status": "refused", "reason": "daemon_unreachable",
      "pending_invocation_id": "inv-1"},
+    {"status": "started_uncustodied", "run_id": "run-x", "pending_invocation_id": "inv-1"},
     # The producer's words that nothing was sent yield to a handle too.
     {"status": "refused", "reason": "readonly_inputs_unavailable", "definitely_unrun": True,
      "inputs_unprepared": True, "pending_invocation_id": "inv-1"},
@@ -250,6 +251,8 @@ def test_startup_refusal_classifier_preserves_ambiguous_wakes(
     parsed = json.loads(out)
     assert parsed["status"] == "configured_session_startup_fault"
     assert getattr(ctx, "_configured_startup_refusal", None) is None
+    if isinstance(payload, dict):
+        assert parsed["startup"] == payload  # the live handle or retry identity reaches supervision unchanged
     if isinstance(payload, dict) and payload.get("status") == "started_uncustodied":
         # A possibly-live run must also fence a false zero-run claim.
         assert ctx._configured_actor_bootstrap["physical_started"] is True
