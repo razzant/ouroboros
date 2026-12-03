@@ -265,28 +265,75 @@ def message_text(message) -> str:
     return ""
 
 
-_LOCAL_NOTICE_HEAD = re.compile(r"\A\[SYSTEM NOTICE\]\n[^\n]*?(\[END SYSTEM NOTICE(?: \d+)?\])")
-_HOST_ROW_HEADS = ("[SYSTEM NOTICE]", "[Host fact")
+_NOTICE_END_LINE = re.compile(r"\[END SYSTEM NOTICE(?: [1-9]\d*)?\]")
+
+
+class NoticeFrameError(AssertionError):
+    """A user turn opens with the local notice's own header but not with its whole frame: an unexpected wire."""
+
+
+def _after_local_notice(text: str):
+    """``text`` past the host context notice it opens with, framed exactly as ``ouroboros.llm_messages.local_notice``
+    frames it (``[SYSTEM NOTICE]``, ``HOST_CONTEXT_NOTICE_LOCAL`` naming the end line, a blank line, the body, the end
+    line), and the blank line ``_opened_by_notice`` puts before the person's content; None when ``text`` does not open
+    with that header. The end line is the one the header names: ``local_notice_end`` picks one neither the body nor the
+    content holds, so its first occurrence after the header closes the notice and a quoted end line stays content."""
+    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_LOCAL, LOCAL_NOTICE_END
+
+    lead, trail = HOST_CONTEXT_NOTICE_LOCAL.split(LOCAL_NOTICE_END)
+    opening = "[SYSTEM NOTICE]\n" + lead
+    if not text.startswith(opening):
+        return None
+    named = _NOTICE_END_LINE.match(text, len(opening))
+    if not named or not text.startswith(trail + "\n\n", named.end()):
+        raise NoticeFrameError(f"local notice header without its end line: {text[:200]!r}")
+    end = named.group(0)
+    closing = text.find("\n" + end, named.end() + len(trail) + 2)
+    if closing < 0:
+        raise NoticeFrameError(f"local notice never reaches its end line {end}: {text[:200]!r}")
+    rest = text[closing + 1 + len(end):]
+    if rest and not rest.startswith("\n\n"):
+        raise NoticeFrameError(f"local notice end line {end} not followed by a blank line: {rest[:200]!r}")
+    return rest[2:]
+
+
+def _without_local_notice(message: dict) -> dict:
+    """The first non-system message of a call with the local notice cut off, every other byte of it kept: a string
+    content (the notice alone, or leading it), or a list whose first text part leads with it or is it."""
+    content = message.get("content")
+    if isinstance(content, str):
+        rest = _after_local_notice(content)
+        return message if rest is None else {**message, "content": rest}
+    if isinstance(content, list) and content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
+        rest = _after_local_notice(content[0]["text"])
+        if rest is None:
+            return message
+        parts = ([{**content[0], "text": rest}] if rest else []) + list(content[1:])
+        return {**message, "content": parts}
+    return message
 
 
 def turn_texts(body: dict) -> list:
-    """A model call's user rows as the turn's own words, in order. A local route (a loopback stub names llama.cpp)
-    opens the first user message with the host context notice (``ouroboros.llm_messages.local_notice``:
-    ``[SYSTEM NOTICE]``, a header naming its end line, memory, the works at hand and recent activity, then that end
-    line), so other works' inputs ride in front of the turn's own; the host adds rows of its own too
-    (``[SYSTEM NOTICE]``, ``[Host fact``). Neither is the turn's input: the notice is cut off with the rest of its
-    message kept, and a row that is host text alone is left out."""
-    texts = []
+    """A model call's user rows, in order, as the stub's actor reads them. A local route (a loopback stub names
+    llama.cpp) opens the call's first message after the system one with the host context notice (#4571:
+    ``ouroboros.llm_messages.project_local_system_prefix``: memory, the works at hand and recent activity, closed by
+    the end line its header names), so other works' inputs and markers ride in front of the turn's own. That notice,
+    and only it, is cut off by its exact frame, from that first message only; every other row stays whole, an owner's
+    words that begin like host text included (each stub still finds its own work by its own marker). A row with no
+    text left (a notice alone) is not listed. A half-framed notice raises ``NoticeFrameError``. The strict-template
+    copy of #4770 (adjacent user turns joined by ``\\n\\n---\\n\\n``) keeps the notice at the same place."""
+    texts, first = [], True
     for message in body.get("messages") or []:
-        if not (isinstance(message, dict) and message.get("role") == "user"):
+        if not isinstance(message, dict) or message.get("role") == "system":
+            continue
+        if first:
+            first = False
+            if message.get("role") == "user":
+                message = _without_local_notice(message)
+        if message.get("role") != "user":
             continue
         text = message_text(message)
-        opened = _LOCAL_NOTICE_HEAD.match(text)
-        if opened:
-            end = "\n" + opened.group(1)
-            closing = text.find(end, opened.end())
-            text = text[closing + len(end):].lstrip("\n") if closing >= 0 else ""
-        if text.strip() and not text.startswith(_HOST_ROW_HEADS):
+        if text.strip():
             texts.append(text)
     return texts
 
