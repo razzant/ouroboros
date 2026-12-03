@@ -283,9 +283,14 @@ def _ff_to_origin_if_ahead(repo_dir: pathlib.Path, branch: str) -> bool:
     official HEAD that ``clone_or_update_repo`` already established.
     """
     cwd = str(repo_dir)
+    ref = f"refs/ouroboros-colab/personal/{branch}"
     try:
-        _run_colab_git_network(["fetch", "origin", branch], cwd=repo_dir)
-        rc = subprocess.run(["git", "merge", "--ff-only", f"origin/{branch}"], cwd=cwd, capture_output=True).returncode
+        # Updates → Check fetches independently; it does not own this ref.
+        _run_colab_git_network(["fetch", "--no-write-fetch-head", "--refmap=", "origin",
+                                f"+refs/heads/{branch}:{ref}"], cwd=repo_dir)
+        tip = subprocess.run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=cwd,
+                             capture_output=True, text=True, check=True).stdout.strip()
+        rc = subprocess.run(["git", "merge", "--ff-only", tip], cwd=cwd, capture_output=True).returncode
         return rc == 0
     except Exception:
         return False
@@ -294,11 +299,17 @@ def _ff_to_origin_if_ahead(repo_dir: pathlib.Path, branch: str) -> bool:
 def configure_colab_personal_origin(repo_dir: pathlib.Path, data_dir: pathlib.Path, settings: Dict[str, Any], *, branch: str = "ouroboros") -> Dict[str, Any]:
     """Configure the personal origin remote, creating a fork when needed, and
     best-effort restore prior self-modification commits pushed to that origin."""
+    from supervisor.git_ops_updates import FOREIGN_COLAB_CHECKOUT, colab_checkout_kind, colab_update_pending
+
+    if colab_checkout_kind(pathlib.Path(repo_dir)) == "foreign":
+        return {"ok": False, "message": FOREIGN_COLAB_CHECKOUT}
+    if colab_update_pending(pathlib.Path(repo_dir)):
+        return {"ok": False, "message": "Personal origin left unchanged during Colab update recovery."}
     token = str(settings.get("GITHUB_TOKEN") or "").strip()
     if not token:
         return {"ok": False, "error": "GITHUB_TOKEN is not configured"}
     from supervisor import git_ops
-    git_ops.init(pathlib.Path(repo_dir), pathlib.Path(data_dir), remote_url="")
+    git_ops.init(pathlib.Path(repo_dir), pathlib.Path(data_dir), "", *git_ops.managed_branch_defaults(pathlib.Path(repo_dir)))
     ok, message, resolved = git_ops.configure_personal_remote(str(settings.get("GITHUB_REPO") or ""), token, auto_fork=True, confirm_replace_origin=False)
     restored = False
     if ok and resolved:
@@ -314,7 +325,18 @@ def clone_or_update_repo(
     local_branch: str = "ouroboros",
 ) -> pathlib.Path:
     """Fetch one official channel while keeping the local work branch stable."""
+    from supervisor.git_ops import MANAGED_REPO_META_NAME
+    from supervisor.git_ops_updates import (
+        FOREIGN_COLAB_CHECKOUT, colab_checkout_kind, colab_update_pending, read_managed_repo_record,
+    )
+
     repo_dir = pathlib.Path(repo_dir)
+    record = read_managed_repo_record(repo_dir)
+    colab = colab_checkout_kind(repo_dir, record)
+    if colab == "foreign":
+        raise RuntimeError(FOREIGN_COLAB_CHECKOUT)
+    if colab_update_pending(repo_dir):
+        return repo_dir  # the existing transaction, not the latest feed, owns this startup
     fresh_clone = False
     if not (repo_dir / ".git").exists():
         if repo_dir.exists():
@@ -385,7 +407,7 @@ def clone_or_update_repo(
     if not remote_ref or not resolved:
         raise RuntimeError(target_error or f"official update target is unavailable: {branch_ref}")
 
-    if not official_ref_has_constitution(remote_ref, repo_dir=repo_dir):
+    if not official_ref_has_constitution(resolved, repo_dir=repo_dir):
         raise RuntimeError(
             f"official update target lacks a non-empty regular BIBLE.md: {remote_ref}"
         )
@@ -393,11 +415,11 @@ def clone_or_update_repo(
     if fresh_clone:
         # `git clone --no-checkout` still creates a local branch for the remote
         # HEAD. Never let that unrelated default override the selected channel.
-        subprocess.run(["git", "checkout", "-B", local_branch, remote_ref], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "checkout", "-B", local_branch, resolved], cwd=str(repo_dir), check=True)
     elif has_local_branch:
         subprocess.run(["git", "checkout", local_branch], cwd=str(repo_dir), check=True)
         can_fast_forward = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", "HEAD", remote_ref],
+            ["git", "merge-base", "--is-ancestor", "HEAD", resolved],
             cwd=str(repo_dir),
             capture_output=True,
         )
@@ -405,7 +427,7 @@ def clone_or_update_repo(
             # Failure here (for example local dirty files) must preserve the
             # checkout; the normal smart updater can reconcile it later.
             subprocess.run(
-                ["git", "merge", "--ff-only", remote_ref],
+                ["git", "merge", "--ff-only", resolved],
                 cwd=str(repo_dir),
                 capture_output=True,
                 check=False,
@@ -415,7 +437,7 @@ def clone_or_update_repo(
         # Local-ahead and truly diverged checkouts stay untouched. The selected
         # channel is persisted below and the normal smart updater owns merging.
     else:
-        subprocess.run(["git", "checkout", "-B", local_branch, remote_ref], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "checkout", "-B", local_branch, resolved], cwd=str(repo_dir), check=True)
     local_stable_branch = "ouroboros-stable"
     has_local_stable = subprocess.run(
         ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{local_stable_branch}"],
@@ -425,7 +447,7 @@ def clone_or_update_repo(
     if not has_local_stable:
         # Desktop creates this fallback from its bundled source SHA. Colab has
         # no bundle: prefer the fetched Stable channel even when the first run
-        # intentionally selected QA/Development, then never auto-advance it.
+        # intentionally selected QA/Development. Only the ready server advances it.
         stable_seed, _stable_sha, _stable_error = resolve_managed_update_target(
             "managed",
             "main",
@@ -446,7 +468,7 @@ def clone_or_update_repo(
     # Source-mode Colab owns the same managed-update contract as desktop. This
     # marker describes provenance/local branches; runtime settings choose the feed.
     atomic_write_json(
-        repo_dir / ".git" / "ouroboros-managed.json",
+        repo_dir / ".git" / MANAGED_REPO_META_NAME,
         {
             "schema_version": 1,
             "app_version": app_version,
@@ -459,6 +481,7 @@ def clone_or_update_repo(
             "managed_local_stable_branch": local_stable_branch,
             "managed_remote_stable_branch": "ouroboros-stable",
             "colab_source_mode": True,
+            **({"managed_repo_dir": str(repo_dir.resolve(strict=True))} if colab in ("", "bound") else {}),
         },
         trailing_newline=True,
     )

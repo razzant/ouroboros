@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.configured_subagents import (
     ALTERNATIVE_RECOMMENDATION,
@@ -857,6 +857,7 @@ def compile_install_preset(
     source: str = SOURCE_ONBOARDING_DEFAULT,
     capability: Optional[Mapping[str, Any]] = None,
     model_catalog: Sequence[Mapping[str, Any]] = (),
+    select_model_settings: Optional[Callable[[Mapping[str, Any]], Dict[str, Any]]] = None,
 ) -> SubscriptionInstallPreset:
     """Compile the install-time preset for the connected harnesses.
 
@@ -866,9 +867,13 @@ def compile_install_preset(
     notes); it is recorded in the receipt for disclosure and never gates a
     seat — an engine that answers a discovery list is the authority on what it
     can route.
+    ``select_model_settings`` limits the catalog's proposals before anything is
+    compiled with them; the preset's ``model_settings`` are the ones that remain.
     """
     settings = settings or {}
     model_settings = compile_model_settings(model_catalog, settings)
+    if select_model_settings is not None:
+        model_settings = select_model_settings(model_settings)
     settings = {**settings, **model_settings}
     connected = connected_preset_harnesses(discoveries)
     discovery = {str(d.harness_id): d for d in discoveries}

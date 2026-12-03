@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createLayerStack } from '../modules/layers.js';
 import { filesPageTemplate } from '../modules/files.js';
+import { SHELL_ICONS } from '../modules/page_icons.js';
 import { Stub } from './helpers/settings_dom.js';
 import { toneOf } from './helpers/button_html.js';
 
@@ -113,11 +114,18 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     const page = new Stub('div');
     page.innerHTML = filesPageTemplate();
     const toolbar = page.querySelector('.files-toolbar');
-    assert.deepEqual(toolbar.children.map((node) => node.id || node.className), ['files-search', 'ui-switch-field']);
+    // The filter is the one search capsule (ui.css .ui-search): the shared magnifier, then the field itself; beside it
+    // the Hidden files switch with its words. Read from the page's DOM.
+    const [capsule, switchField] = toolbar.children;
+    assert.equal(toolbar.children.length, 2);
+    assert.ok(capsule.classList.contains('ui-search') && switchField.classList.contains('ui-switch-field'));
+    const [glyph, filter] = capsule.children;
+    assert.equal(filter, page.querySelector('#files-search'));
+    assert.equal(glyph.querySelector('path')?.getAttribute('d'), / d="([^"]+)"/.exec(SHELL_ICONS.search)[1], 'the shared magnifier');
     const hidden = page.querySelector('#files-hidden');
     assert.equal(hidden.getAttribute('role'), 'switch');
     assert.ok(hidden.hasAttribute('checked'), 'on by default: the hidden entries are listed, after the folder\'s own');
-    assert.equal(toolbar.children[1].textContent, 'Hidden files');
+    assert.equal(switchField.textContent, 'Hidden files');
     assert.ok(page.querySelector('#files-preview-content').querySelector('.files-choose'), 'nothing chosen: the centred note');
     // The sheet read for what it says, spacing aside (the Files browser case measures the rows, the row and the centre).
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
@@ -130,7 +138,7 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     assert.match(rule('.files-entry[data-hidden-entry]'), /(?:^|;)color:var\(--text-meta\)(?:;|$)/);
     // A row too narrow for the filter's words beside the switch puts the switch on the next line: the filter is never cut.
     assert.match(rule('.files-toolbar'), /(?:^|;)flex-wrap:wrap(?:;|$)/);
-    assert.match(rule('.files-toolbar>input'), /(?:^|;)flex:1 1 [\d.]+em(?:;|$)/, 'the filter keeps room for its words in its own type');
+    assert.match(rule('.files-toolbar>.ui-search'), /(?:^|;)flex:1 1 [\d.]+em(?:;|$)/, 'the filter keeps room for its words in its own type');
     const centre = rule('.files-preview-content:has(>.files-choose)');
     assert.match(centre, /(?:^|;)display:grid(?:;|$)/);
     assert.match(centre, /(?:^|;)place-items:center(?:;|$)/);
@@ -220,7 +228,12 @@ test('a Files dialog takes its tone from its caller, never from its words', asyn
         vm.runInContext(source.match(new RegExp(`    async function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
     await context.showModal({ title: 'Delete the note?', message: 'This cannot be undone.', confirmLabel: 'Delete' });
     await context.showModal({ title: 'Remove the note?', message: 'This cannot be undone.', confirmLabel: 'Remove', danger: true });
-    assert.deepEqual(asked.splice(0).map((options) => options.danger), [false, true], 'the word Delete is not red and Remove is when the caller says so');
+    // Without a label of its own a Files dialog passes none (the shared dialog names its button), never an unasked "OK"
+    // (the fallback no caller used went with the owner's decision of 27.11.2026, #4373 item 2; review N3).
+    await context.showModal({ title: 'Proceed?', message: 'Check.' });
+    assert.deepEqual(asked.map((options) => options.confirmLabel), ['Delete', 'Remove', undefined], 'the caller\'s label, or none');
+    assert.deepEqual(asked.splice(0, 2).map((options) => options.danger), [false, true], 'the word Delete is not red and Remove is when the caller says so');
+    asked.splice(0);
     // Each of the page's three dialogs, opened by its own action, says its tone: leaving unsaved edits and deleting are
     // destructive, a new folder is not (whatever their words).
     context.state.editorDirty = true;

@@ -25,6 +25,19 @@ def answer_projects(route, rows):
     route.fulfill(json={"projects": [row for row in rows if not wanted or row["id"] == wanted[0]]})
 
 
+def press_native_clear(page, selector):
+    """A real press on the engine's own clear (×) of a filled search field, which Chromium and WebKit each draw at the
+    field's trailing end a little apart: presses step in from that end (one elsewhere only moves the caret). Returns how
+    far in the press that emptied the field landed, or None when none did (no clear is drawn)."""
+    field = page.locator(selector)
+    box = field.bounding_box()
+    for inset in range(2, 36, 2):
+        page.mouse.click(box["x"] + box["width"] - inset, box["y"] + box["height"] / 2)
+        if field.input_value() == "":
+            return inset
+    return None
+
+
 def producer_evidence_dir(fallback, name, *, env=()):
     """Where one test producer's published diagnostics (frames, DOM, JSON) go: one destination per invocation.
 

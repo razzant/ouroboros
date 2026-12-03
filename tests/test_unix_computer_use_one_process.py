@@ -523,6 +523,8 @@ def test_screenshot_with_unreadable_displays_has_no_mapped_input(tmp_path, monke
     assert "observation_id" not in out and "coord_transform" not in out
     assert out["input_geometry_evidence"] == "unavailable" and out["input_width"] is None
     assert "locked" in out["coordinate_note"] and "Capture only" in out["coordinate_note"]
+    assert out["screen_recording"] == "unknown" and "permissions_available" not in out
+    assert "wallpaper" in out["note"]
     assert receipt(api.tools["click"](x=10, y=10, observation_id=""))["dispatched"] is False
     assert inputs(state) == []
     # A clean-looking Finder ratio still cannot prove which display was captured.
@@ -540,6 +542,18 @@ def test_screenshot_with_unreadable_displays_has_no_mapped_input(tmp_path, monke
     assert "locked" in named["coordinate_note"] and "Capture only" in named["coordinate_note"]
     assert [args[0] for args in state["helper"]] == ["displays"], "no resolution is attempted without a display list"
     assert [argv for argv in state["calls"] if argv[0] == "screencapture"][-1][1:-1] == ["-x"], "the default capture: no -D"
+
+
+@pytest.mark.parametrize("recording", ["granted", "unknown"])
+def test_an_empty_display_list_keeps_the_helpers_permission_evidence(tmp_path, monkeypatch, recording):
+    module, api, _ = mac(tmp_path, monkeypatch, helper=lambda *_: {"ok": True, "displays": [], "screen_recording": recording})
+    monkeypatch.setattr(module, "_macos_logical_size", lambda: (0, 0))
+    out = receipt(api.tools["screenshot"](job_id="empty"))
+    assert out["ok"] is True and out["mapped_input_available"] is False
+    if recording == "granted":
+        assert out["permissions_available"] == ["screen_recording"]
+    else:
+        assert out["screen_recording"] == "unknown" and "permissions_available" not in out and "wallpaper" in out["note"]
 
 
 # --- optional retained-window observation wait ---

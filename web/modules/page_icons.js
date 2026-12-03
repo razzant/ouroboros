@@ -1,4 +1,6 @@
 import { FLUENT } from './fluent_glyphs.js';
+import { escapeHtmlAttr } from './ui_primitives.js';
+import { graphemes } from './utils.js';
 
 // The house glyphs are Fluent System Icons on a 20×20 canvas, filled with `currentColor` (fluent_glyphs.js): a place
 // or a thing wears a solid mark (Filled), an action inside a control a line glyph (Regular, drawn as a thin filled
@@ -115,3 +117,27 @@ export const SHELL_ICONS = {
     unpin: fillIcon(regular('pin-off'), 16),
     grip: fillIcon(regular('re-order-dots-vertical'), 16),
 };
+
+// A door's sign after its words (ui.css .ui-door-sign, DESIGN "A navigation row"): the chevron for a move inside its
+// place, ↗ (`out`) for a door out to another section. The door's producer says which, never its words, which carry no
+// mark of their own; the sign is decorative, the words name the door.
+const DOOR_OUT = fillIcon(regular('arrow-up-right'), 16);
+export const doorSignHtml = (out = false) =>
+    `<span class="ui-door-sign"${out ? ' data-out' : ''} aria-hidden="true">${out ? DOOR_OUT : SHELL_ICONS.chevron}</span>`;
+/** An entity's own name as its door's words (a skill's, an agent's, a key's, a server's: authored, never translated),
+ *  the sign after it: its last character and the sign one run that does not break (ui.css .ui-door-end), so a wrapped
+ *  name never leaves the sign alone on a line and a name that fits keeps one. */
+export function doorNameHtml(name, out = false) {
+    const characters = graphemes(String(name ?? '')), last = characters.pop() || '';
+    const words = (part) => `<span data-i18n-authored>${escapeHtmlAttr(part)}</span>`;
+    return `${words(characters.join(''))}<span class="ui-door-end">${words(last)}${doorSignHtml(out)}</span>`;
+}
+/** The same sign as an element, for a door built by DOM calls. */
+export function doorSignNode(doc, out = false) {
+    const sign = doc.createElement('span');
+    sign.className = 'ui-door-sign';
+    sign.setAttribute('aria-hidden', 'true');
+    if (out) sign.setAttribute('data-out', '');
+    sign.innerHTML = out ? DOOR_OUT : SHELL_ICONS.chevron;
+    return sign;
+}

@@ -299,7 +299,7 @@ HTTP_SHAPES: dict[str, Shape] = {
                                            note="read-only; writes nothing; 409 reset_interrupted: finish Reset in Settings"),
     "POST /api/onboarding/subagents/preview": Shape(
         "200:OnboardingSubagentsPreviewResponse 400,409,503:SettingsWriteRefusal", "OnboardingCompleteRequest",
-        note="read-only actor draft for the same payload completion would save"),
+        note="read-only draft with selected proposals applied; for matching completion send a nonblank Main, all shown models and the roster"),
     "POST /api/onboarding/model-catalog": Shape(
         "200:ModelCatalogResponse 400,409:SettingsWriteRefusal", "OnboardingCompleteRequest", query="provider_id",
         note="read-only; the model catalog of the access an unsaved setup draft names (its access fields alone)"),

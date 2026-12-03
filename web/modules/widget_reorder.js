@@ -363,7 +363,7 @@ export function cancelWidgetCardCarry(list) {
     boundLists.get(list)?.cancel?.();
 }
 
-// A card narrower than this keeps only ⋮ and the move handle beside its title; its lifecycle row goes under it (style.css).
+// A card narrower than this keeps only ⋯ and the move handle beside its title; its lifecycle row goes under it (style.css).
 const NARROW_CARD_PX = 360;
 const WIDTH_NAMES = new Map(WIDGET_WIDTH_STEPS.map(({ w, label }) => [w, label.toLowerCase()]));
 const widthName = (w) => WIDTH_NAMES.get(w) || `${w} columns`;

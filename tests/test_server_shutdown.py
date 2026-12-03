@@ -338,15 +338,33 @@ def test_update_finalizer_waits_for_real_supervisor_outcome(monkeypatch):
     assert calls == ["wait", "wait"]
 
 
-def test_boot_update_check_notifies_the_live_ui():
-    import inspect
-    import server
+@pytest.mark.parametrize("pending_colab", [False, True])
+def test_boot_update_check_notifies_the_live_ui(monkeypatch, pending_colab):
+    from contextlib import nullcontext
 
-    source = inspect.getsource(server._boot_managed_update_tasks)
-    assert '"type": "update_status_ready"' in source
-    assert source.index("compute_managed_update_status(fetch=True)") < source.index(
-        '"type": "update_status_ready"'
-    )
+    import server
+    from ouroboros.gateway import update_progress
+    from supervisor import git_ops, git_ops_updates
+
+    events = []
+    monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: True)
+    monkeypatch.setattr(server, "_supervisor_stop", threading.Event())
+    monkeypatch.setattr(server, "_restart_requested", threading.Event())
+    monkeypatch.setattr(server, "_exit_signalled", threading.Event())
+    monkeypatch.setattr(server.server_boot, "colab_update_bootstrap", lambda *_: False)
+    monkeypatch.setattr(server.store_switch, "capture_history_handoff", nullcontext)
+    monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(update_progress, "observe_boot", lambda *_a, **_kw: {})
+    monkeypatch.setattr(git_ops_updates, "colab_checkout_kind", lambda *_: "bound" if pending_colab else "")
+    monkeypatch.setattr(git_ops_updates, "colab_update_pending", lambda _: pending_colab)
+    monkeypatch.setattr(git_ops, "advance_recovery_point", lambda *_a, **_kw: "")
+    monkeypatch.setattr(git_ops, "compute_managed_update_status",
+                        lambda *, fetch: events.append(("check", fetch)) or {"available": True})
+    monkeypatch.setattr("ouroboros.update_letter.runtime_status", lambda _: {})
+    monkeypatch.setattr("ouroboros.update_letter.refresh_after_check", lambda _: None)
+    monkeypatch.setattr(server, "broadcast_ws_sync", lambda event: events.append(event))
+    server._boot_managed_update_tasks()
+    assert events == [("check", not pending_colab), {"type": "update_status_ready", "available": True, "check_ok": None}]
 
 
 def test_successful_boot_rollback_requests_restart_and_preserves_queue(monkeypatch):
