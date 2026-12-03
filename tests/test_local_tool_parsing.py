@@ -1519,3 +1519,55 @@ def test_behind_another_templates_exact_count_a_gemma4_example_stays_text(tmp_pa
     ask = _local_lane(tmp_path, monkeypatch, [GCALL], template=FIXTURES / f"llama-cpp-{name}-chat-template.jinja")
     message, _payload = ask([{"role": "user", "content": "Show the notation."}], [_tool("get_time")], effort=effort)
     assert _shown(message) == (GCALL, "", [])
+
+
+@pytest.mark.parametrize("reply,called", [
+    (GCALL, False),
+    ("<|channel>thought is a literal Gemma marker.\n</think>\n\n<tool_call>\n<function=get_time>\n</function>\n"
+     "</tool_call>", True),
+], ids=["a-gemma4-example", "a-qwen-call-after-a-gemma4-marker"])
+def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_count(monkeypatch, tmp_path, reply, called):
+    """Review gtc-r3, Astra: on the shipped Qwen3.5-9B Setup's Test and the chat read one reply alike. The Test takes
+    the exact count of the very request it sends and hands its fact to the reader call the lane makes, so a Gemma 4
+    example is no call and a Qwen call whose reasoning starts with a Gemma 4 marker is one, in both."""
+    from ouroboros import config, llm_attempt, local_model, settings_scales
+    from ouroboros import model_concurrency as mc
+    from ouroboros.local_model_probe import run_tool_calling_test
+    from ouroboros.local_model_server import input_fingerprint, served_formatter_call
+    from ouroboros.local_reply_grammar import gemma4_tail
+
+    template = QWEN_TEMPLATES["qwen35-9b"]
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=template)
+    chat, _payload = ask([{"role": "user", "content": "What time is it? Use the get_time tool."}], [_tool("get_time")])
+    assert bool(_calls(chat)) is called
+    render, counted = served_formatter_call(_vendor_render(template)), []
+
+    def measure(payload, expected_port=None):
+        counted.append((copy.deepcopy(payload), expected_port))
+        return {"supported": True, "input_is_exact": True, "input_tokens": 100, "context_window": 80000,
+                "process_id": 4242, "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
+                "reasoning_included_in_limit": True,
+                "gemma4_tail": gemma4_tail(render(None, **_as_the_vendor_reads(payload)))}
+
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(measure_prepared_input=measure))
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
+    monkeypatch.delenv("OUROBOROS_MODEL_MAX_CONCURRENCY", raising=False)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    monkeypatch.setattr(settings_scales, "effort_range", lambda settings=None: {
+        "min": "low", "recommended": "medium", "max": "high"})
+    mc.reset_for_tests()
+    sent = []
+
+    class Completions:
+        def create(self, **payload):
+            sent.append(payload)
+            message = SimpleNamespace(content=reply if payload.get("tools") else "Hello", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=SimpleNamespace(completion_tokens=1))
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda **_kwargs: SimpleNamespace(
+        chat=SimpleNamespace(completions=Completions()))))
+    result = run_tool_calling_test(8766)
+    assert result["tool_call_ok"] is called
+    assert [(payload, port) for payload, port in counted] == [(sent[-1], 8766)]  # the very request it sent, counted
