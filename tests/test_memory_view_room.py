@@ -1436,7 +1436,16 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
     }
     assert "9999" in conv_forms.folded_rooms([folded_only_group], {"F6a": ("proj:foldonly",)})
     assert "9999" in conv_forms.folded_rooms([folded_only_group], {"F6a": ("proj:foldonly", "unread")})
-    assert "9999" not in conv_forms.folded_rooms([folded_only_group], {"F6g": ("proj:foldonly",)})
+    # Under the group's line its folds stay shown and owe nothing; its unread word still does, as the line of a room
+    # where I spoke owes a telling unless the window's count names its unread words (test_memory_waiting's home test).
+    folds_alone = {**folded_only_group, "rooms": [{**folded_only_group["rooms"][0], "words": []}]}
+    assert "9999" not in conv_forms.folded_rooms([folds_alone], {"F6g": ("proj:foldonly",)})
+    assert "9999" in conv_forms.folded_rooms([folded_only_group], {"F6g": ("proj:foldonly",)})
+    # Repeats and reactions are host facts too: a room holding only those owes no telling under its line, so a sealed
+    # reply followed by reactions stays sealed (the unread word above still owes one).
+    repeats_alone = {**folded_only_group, "rooms": [{**folded_only_group["rooms"][0], "folds": [], "words": [
+        {**folded_only_group["rooms"][0]["words"][0], "id": "9999:r2", "rank": 1, "again": True}]}]}
+    assert "9999" not in conv_forms.folded_rooms([repeats_alone], {"F6g": ("proj:foldonly",)})
 
     # 2) Other conversations (Project alpha looking at Main & host-only beta):
     proj_task = {"id": "p-root", "chat_id": rooms["alpha"], "project_id": "alpha"}
