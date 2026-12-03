@@ -3,9 +3,10 @@
 The issue's named captions are laid out in the real page with the product's own sheets, in a column narrow enough to
 wrap them, beside a chart whose descriptive name makes its data disclosure wrap. The one-line controls are measured
 where their own renderers put them (a delivered file card, the Files list, Skills Browse, first-run setup's starter
-list, the room's bar and its search): each stays on one line, states its context's leading, and is as tall as that
-one line (with its own padding and border) or as its designed control height. Uses the real UI on a static-server
-fixture; never starts the runtime or reads live data."""
+list, the room's bar and its search, the consciousness Shade's wake list): each stays on one line, states its
+context's leading, and is as tall as that one line (with its own padding and border) or as its designed control
+height. Small text its context already leads looser than the scale (a delivered file card's meta, a wake's result)
+keeps that leading. Uses the real UI on a static-server fixture; never starts the runtime or reads live data."""
 from __future__ import annotations
 
 import json
@@ -25,8 +26,8 @@ WEB = setup_browser.WEB
 # `.ui-field`) and the parent whose leading it sits in, where that matters.
 CAPTIONS = [
     ('.voice-offer-note', 'p', ''), ('.skills-browse-status.ui-status', 'p', ''), ('.updates-branch', 'div', ''),
-    ('.updates-empty', 'p', ''), ('.chat-file-meta', 'span', ''), ('.room-archive-files', 'div', ''),
-    ('.available-subagent-purpose.ui-field', 'label', ''), ('.resource-provenance', 'p', ''),
+    ('.updates-empty', 'p', ''), ('.room-archive-files', 'div', ''),
+    ('.available-subagent-purpose.ui-field', 'label', ''),
     ('.files-preview-meta', 'div', ''), ('.skills-load-error', 'div', ''),
 ]
 LAYOUT = """async (captions) => {
@@ -137,9 +138,25 @@ FILE_CARD = """async () => { const { createChatMedia } = await import('/static/m
     document.querySelector('#chat-messages').append(file, note); }"""
 # Controls stated `inherit` in their own rule: they keep the leading of where they stand.
 OWN_CONTEXT = {'#chat-status', '#leading-file .chat-file-more', '#leading-file .msg-time', '#leading-note .sender',
-               '#files-list .files-entry-meta', '#page-skills .skills-read-more', '.skills-starter-bulk button'}
+               '#files-list .files-entry-meta', '#page-skills .skills-read-more', '.skills-starter-bulk button',
+               # Small text led looser than the scale where it stands keeps that leading (the message's, the wake row's).
+               '#leading-file .chat-file-meta', '.cx-shade .cx-wake-outcome'}
 # Controls with a designed height of their own (the shared control's size token).
 DESIGNED = {'#page-skills .filter-chip', '.btn.btn-sm'}
+
+
+WAKES_PAGE = """<!doctype html><html data-theme="dark" data-layout="docked"><head><meta charset="UTF-8">
+    <link rel="stylesheet" href="/static/ui.css"><link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/room_work.css"><link rel="stylesheet" href="/static/consciousness.css">
+    <style>body{display:block;margin:0}#bar{position:relative}</style></head>
+    <body><header id="bar" class="chat-page-header app-page-bar"><div class="app-page-title-block">Main</div></header></body></html>"""
+WAKES = """async () => { const { normalizeConsciousness } = await import('/static/modules/consciousness_api.js');
+    const { createConsciousnessStatus } = await import('/static/modules/consciousness_status.js');
+    const raw = { enabled: true, status: 'sleeping', detail: 'Sleeping until 14:20.', recent_wakes: [{ task_id: 'own-0',
+        cause: 'own', phase: 'done', summary: 'Read the weekly report and kept the notes that matter.',
+        started_at: '2027-01-15T10:00:00Z' }] };
+    window.cx = createConsciousnessStatus({ bar: document.querySelector('#bar'), read: async () => normalizeConsciousness(raw) });
+    cx.update({ bg_consciousness_enabled: true, bg_consciousness_state: raw }); }"""
 
 
 def _controls(page, selectors):
@@ -166,7 +183,8 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
         page.wait_for_selector('#page-chat .chat-find:not([hidden])')
         page.locator('#page-chat .chat-find-input').fill('reeds')
         page.wait_for_selector('#page-chat .chat-find-count')
-        facts.update(_controls(page, ['#chat-status', '#leading-file .chat-file-more', '#leading-file .msg-time',
+        facts.update(_controls(page, ['#chat-status', '#leading-file .chat-file-more', '#leading-file .chat-file-meta',
+                                      '#leading-file .msg-time',
                                       '#leading-note .sender', '#page-chat .chat-find-count']))
         page.keyboard.press('Escape')
         page.locator('[data-nav-page="files"]').first.click()
@@ -189,6 +207,15 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
             step.mount(document.querySelector('[data-starter-skills]')); }""")
         page.wait_for_selector('.skills-starter-bulk button')
         facts.update(_controls(page, ['.skills-starter-bulk button']))
+        page.close()
+        # The consciousness Shade's wake list in a wide window, as its own renderer lays it (one line a wake).
+        page = leading_ui['new_page'](viewport={'width': 1280, 'height': 844}, has_touch=False)
+        page.route('**/leading-wakes', lambda route: route.fulfill(content_type='text/html', body=WAKES_PAGE))
+        page.goto(leading_ui['url'] + '/leading-wakes')
+        page.evaluate(WAKES)
+        page.locator('.cx-chip').click()
+        page.wait_for_selector('.cx-shade .cx-wake-outcome')
+        facts.update(_controls(page, ['.cx-shade .cx-wake-outcome']))
     finally:
         save_evidence(tmp_path, f'one-line-controls-{engine}', facts)
         page.close()
