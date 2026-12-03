@@ -1,6 +1,6 @@
 # 12. Host Service, Companion Processes, and Chat IDs
 
-I reach outside via Host Service, companions, connector places, linked Ouroboros and meeting peers. Typed chat IDs target Main, Projects, the hidden chat or an agent. Connectors supply facts and identity; I judge. Focus voice, owner match, Safety and delivery use the event snapshot; other Safety/own wakes take the first valid identity among the newest 50 arrivals (`place_arrivals.py`). Browser status is account-scoped (§3). `onboarding_connections` invokes the connector only for one approved built-in setup-card POST with code and options. `places.json` leaves identity out to preserve wire and labels; account-scoped owner confirmation matches only `kind: user`. Silent can wake.
+I reach outside via Host Service, companions, connector places, linked Ouroboros and meeting peers. Typed chat IDs target Main, Projects, the hidden chat or an agent. Connectors supply facts and identity; I judge. Focus voice, owner match, Safety and delivery use the event snapshot; other Safety/own wakes take the first valid identity among the newest arrivals (`place_arrivals.py`). Browser status is account-scoped (§3). `onboarding_connections` invokes the connector only for one approved built-in setup-card POST with code and options. `places.json` leaves identity out to preserve wire and labels; account-scoped owner confirmation matches only `kind: user`. Silent can wake.
 
 ### Host Service boundary
 
