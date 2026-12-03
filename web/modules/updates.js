@@ -626,7 +626,7 @@ const REQUEST_CUES = new Set(['task_started', 'task_done', 'budget_scope_paused'
     'owner_pause_settled', 'owner_pause_released', 'owner_pause_resumed', 'cancel_intent']);
 
 // Updates is mounted for the SPA lifetime. update_status_ready is transient and can come from the old generation: it
-// counts only after the socket reopened, for the reads made while that socket stays open (a new one may be another
+// counts only after the socket reopened, for the answers applied while that socket stays open (a new one may be another
 // boot). A read that proved nothing (reconcileRestart resolves true) is read again, status only, with ws.js's growing
 // post-open pause, until one answers or the phase or restart episode ends; a cue's read replaces the pending one.
 export function bindUpdateRefreshEvents({ ws, getPhase, reconcileRestart, loadStatus, getRequestTaskIds = () => [] }) {
@@ -640,7 +640,7 @@ export function bindUpdateRefreshEvents({ ws, getPhase, reconcileRestart, loadSt
     const reconcile = (afterBootNotice) => {
         clearTimeout(reread);
         bootNoticed ||= afterBootNotice;
-        Promise.resolve(reconcileRestart({ afterBootNotice: bootNoticed && ws?.isConnected?.() !== false })).then((unread) => {
+        Promise.resolve(reconcileRestart({ afterBootNotice: bootNoticed })).then((unread) => {
             if (unread !== true) return void (rereadDelay = 2000);
             if (!restartReconnected || getPhase() !== 'restarting') return;
             clearTimeout(reread);
@@ -1297,7 +1297,7 @@ export function initUpdates({ mount, state, ws }) {
                 unread = statusReadFailed(data);
                 latestStatus = retainUnreadLetter(data, latestStatus, unrefreshedReceipt);
                 if (!data.letter_unavailable) unrefreshedReceipt = null;
-                if (restartStatusCanSettle(data, { afterBootNotice: noticed })) {
+                if (restartStatusCanSettle(data, { afterBootNotice: noticed && ws?.isConnected?.() !== false })) { // now, as it applies
                     restartNeeded = false;
                     setPhase('');
                     return;

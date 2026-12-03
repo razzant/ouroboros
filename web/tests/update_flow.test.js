@@ -363,13 +363,13 @@ function restartPanel(t) {
     const apiClient = new Proxy({}, { get: (target, name) => (name === 'updateStatus'
         ? () => new Promise((resolve, reject) => waiting.push({ resolve, reject }))
         : (...args) => commands.push([name, args])) });
-    const panel = Function('apiClient', `'use strict'; let phase = 'restarting', latestStatus = null,
+    const ws = new FakeWS();
+    const panel = Function('apiClient', 'ws', `'use strict'; let phase = 'restarting', latestStatus = null,
         unrefreshedReceipt = null, restartNeeded = true, restartReconcileInFlight = false,
         restartReconcileQueued = false, restartReconcileAfterBootNotice = false;
         const render = () => {}; const setPhase = (next) => { phase = next; }; const retainUnreadLetter = (data) => data;
         ${body}
-        return { reconcileRestartStatus, phase: () => phase };`)(apiClient);
-    const ws = new FakeWS();
+        return { reconcileRestartStatus, phase: () => phase };`)(apiClient, ws);
     const binding = bindUpdateRefreshEvents({ ws, getPhase: panel.phase, reconcileRestart: panel.reconcileRestartStatus,
         loadStatus: () => { throw new Error('an ordinary read during restarting'); } });
     binding.beginRestarting();
@@ -386,7 +386,8 @@ const ANSWERS = {
 };
 const EVENTS = { open: 'open', close: 'close', ready: 'update_status_ready', progress: 'update_progress_changed' };
 // Played step by step: a socket event, the answer to the oldest waiting read, the reread's pause (wait), then the
-// phase shown (R: still "Restarting…", S: settled) or that no read waits (none).
+// phase shown (R: still "Restarting…", S: settled) or that no read waits (none). stale: ws.js reports the late close of a
+// socket it already replaced; the current one stays open.
 const ORDERS = {
     'a failed read is read again until status answers; an answered boot phase waits for the next cue':
         'open fail R wait error R wait pending R wait none progress deferred S',
@@ -399,6 +400,17 @@ const ORDERS = {
     'nor a read queued behind an earlier one across the reopen': 'open ready close open fail pending R',
     'an earlier read\'s late answer does not settle past the reopened socket\'s own read':
         'open pending ready close open pending R pending R',
+    'its ready proves nothing once it closed, though the status answers before the next open; a new one\'s ready does':
+        'open ready close fail pending R open pending R ready pending S',
+    'nor for an answer already on its way when it closed': 'open pending ready close pending R open pending ready pending S',
+    'nor after the earlier read answered': 'open ready pending close pending R',
+    'nor for the reread on its way': 'open pending ready fail wait close pending R open pending ready pending S',
+    'closed, a failed read and a status error are still read again, and the deferred boot needs no ready':
+        'open ready close fail fail wait error R wait deferred S',
+    'the next open reads the boot that ended unseen': 'open ready close fail pending R none open deferred S',
+    'an open socket\'s ready settles the read queued behind a failed one': 'open ready fail pending S',
+    'and the one queued behind an answer from before it': 'open ready pending R pending S',
+    'an older socket\'s late close takes nothing from the open one': 'open pending ready stale pending S',
 };
 for (const [name, order] of Object.entries(ORDERS)) {
     test(`restart order: ${name}`, async (t) => {
@@ -408,6 +420,7 @@ for (const [name, order] of Object.entries(ORDERS)) {
             if (step === 'R' || step === 'S') assert.equal(panel.phase(), step === 'R' ? 'restarting' : '', `${order}: ${step}`);
             else if (step === 'none') assert.equal(panel.waiting.length, 0, `${order}: no read waits`);
             else if (step === 'wait') t.mock.timers.tick(30000);
+            else if (step === 'stale') panel.ws.listeners.get('close')?.({});
             else if (ANSWERS[step]) {
                 assert.ok(panel.waiting.length, `${order}: a read waits for "${step}"`);
                 ANSWERS[step](panel.waiting.shift());
