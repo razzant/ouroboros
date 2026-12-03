@@ -583,7 +583,7 @@ ouroboros/ — agent core and shared runtime (§6)
     verify.py — independent `verify` via pre-exec guards, not a process tool by design (§6 Tool capability and execution)
     services.py, kept_service_outputs.py — background services, outside-stop capture (§9)
     git_pr.py — five non-core PR tools
-    github.py, github_read.py, github_write.py — `github_read`/`github_write`/`pr_merge` (Project-bound `gh` unless read names `repo`, unprobed credentials)
+    github.py, github_read.py, github_write.py — `github_read`/`github_write`/`pr_merge` (Project-bound `gh` unless the call names `repo`, unprobed credentials)
     github_checks.py — checks rollup, source gaps, one deadline
     github_workflows.py, github_pr_write.py — workflow run/log/artifact reads; PR create/update
     plan_review_references.py — read-only references (no plan authority)

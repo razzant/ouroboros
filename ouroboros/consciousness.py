@@ -764,7 +764,7 @@ class BackgroundConsciousness:
             refusal, note = _persist_start(source, shown, stopped_here=self._stopped)  # a stop taken here, saved or not
             if refusal:
                 return refusal
-            from ouroboros.consciousness_view import on_sentence, panic_start_sentence
+            from ouroboros.consciousness_view import clock_at, on_sentence, panic_start_sentence
             self._seed_owed = own_time_seed.settle(self._drive_root)  # a fresh install's seed, before any wake can start
             if self._enabled:
                 return ("Consciousness is on." + note + panic_start_sentence(shown)
@@ -781,7 +781,7 @@ class BackgroundConsciousness:
                 last = max(self._last_wake_at, self._booted_at, skipped.timestamp() if skipped is not None else 0.0)
                 due = min(due, max(named, last + self.floor))
             self._set_next_wake(due, appointment=True)
-            at = time.strftime('%H:%M', time.localtime(self._next_wake_at))
+            at = clock_at(self._next_wake_at)
         if after_panic:  # resume owed replies and SSH holders only on a return from Panic
             from ouroboros.peer_ssh_manager import resume_peers_after_consciousness_return
             resume_peers_after_consciousness_return(self._drive_root)

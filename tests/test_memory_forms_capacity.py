@@ -63,19 +63,20 @@ def fingerprint(items):
     return hashlib.sha256("\n".join(items).encode()).hexdigest()
 
 
-# Replaced only from an explicit baseline worktree measurement, never from a failure.
+# Snapshot hashes: detached 89c7ded33216 plus Z on known UTC minutes only.
+# Removing those markers recovered every original snapshot byte. Capacity ceilings and readers are unchanged.
 BASELINE = {
-    "owner": {"snapshot": "caa4cce36ad5b360244e511cf54994f4d7ca289254045da2bee3d762cf3c1f69", "tokens": 18771,
+    "owner": {"snapshot": "b7271e32b57187b6cf969929cd6e4016a1ef20d4e4831e71100b0844111a56f9", "tokens": 18771,
               "readers": "bd260c811e47493b0a948fed576942b929d4ae2745c50a4e90c18cfbbde2248b"},
-    "read-people": {"snapshot": "b98fc234a49cf80e86ace1b7d532b105638c733c211cc8614574b89982b0f241", "tokens": 486,
+    "read-people": {"snapshot": "dd20f284cc3439ea45fb1a4ccfd0248c09d6d041227df9b18b947a03139e9ce5", "tokens": 486,
                     "readers": "ca54eb34a3a6cbf517646706f45dd8f05d45471a7490c5e0db1345b549a897b4"},
-    "replies-one": {"snapshot": "5407b6111bfdfb1d6e1dfc6df14652168a52d79b814cebca59039016cd3b034d", "tokens": 303,
+    "replies-one": {"snapshot": "ee2c10f36545d7e7c967af0a7ccc808a0c3069b537179bac68e9252214c153b6", "tokens": 303,
                     "readers": "1a7e15e2a43df8abc06ec27b06f44a3bdd8d67b56566ed2fe2beb4a3b634cdbd"},
-    "replies-many": {"snapshot": "a59312f879d90f0b118d04acf8f3139546111ee6a36b7ef57ac81aa428ceffaa", "tokens": 357,
+    "replies-many": {"snapshot": "c5ac1000f439ba1e37905cc6dcd0ee09ce7bd3dad65e3ab44e1fffa88f95824a", "tokens": 357,
                      "readers": "902a6267da74588ff5106fac2e2e9df67dffe8a7e0a0444d9ca72933b3d84f2d"},
-    "story-one": {"snapshot": "b70cfbb6b90eb431133f1808ac73bcb4fde2b2e4e7096807c72c26c095689769", "tokens": 270,
+    "story-one": {"snapshot": "b2ce1db7df67cb266b99d9c1e393fda1bbe819caacf7efea3f24093007534c9e", "tokens": 270,
                   "readers": "77e5f47672af9461c401f40520cade332e89214c7c17cc72c669d8d1376a4c20"},
-    "story-many": {"snapshot": "015f8c1d1954035470764b7ac385db3b889dcc3e162919dc236c39bc54684cfd", "tokens": 311,
+    "story-many": {"snapshot": "7c2e3ab7a9493fab37c9c167e4df13d98aea6e182ad9a1a75c5efc85c4d75ebe", "tokens": 311,
                    "readers": "41b604b7807b05c71bf72f03083ec05f5456df3e19aeddcb1e4075ed548abe3c"},
 }
 

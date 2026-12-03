@@ -448,11 +448,13 @@ def direct_openai_context_projections(
     provider: str,
     reasoning_effort: str,
     tool_choice: Any = "auto",
+    schema_reader: Optional[Callable[[set[str]], Optional[set[str]]]] = None,
+    declarations_only: bool = False,
 ) -> Tuple[Tuple[list[Dict[str, Any]], list[Dict[str, Any]]], ...]:
-    """Return every distinct transcript/catalog projection the ladder may send."""
+    """Return the ladder's transcript/catalog shapes, or just declarations for the schema segment."""
     from ouroboros.llm_messages import normalize_replayed_tool_call_arguments
 
-    canonical_messages = [copy.deepcopy(dict(item)) for item in messages]
+    canonical_messages = [] if declarations_only else [copy.deepcopy(dict(item)) for item in messages]
     canonical_tools = [copy.deepcopy(dict(item)) for item in tools or []]
     function_messages = normalize_replayed_tool_call_arguments(canonical_messages)
     if (
@@ -466,9 +468,10 @@ def direct_openai_context_projections(
             canonical_tools,
             tool_choice,
         )
-        custom_messages = project_messages_for_openai_custom(
+        custom_messages = [] if declarations_only else project_messages_for_openai_custom(
             canonical_messages,
             projected.catalog,
+            tool_choice=projected.tool_choice, schema_reader=schema_reader,
         )
         custom_tools = projected.catalog.wire_tools()
     except CustomToolProjectionError:
@@ -486,10 +489,11 @@ def projected_context_size_bytes(
     provider: str,
     reasoning_effort: str,
     tool_choice: Any = "auto",
+    schema_reader: Optional[Callable[[set[str]], Optional[set[str]]]] = None,
 ) -> int:
     projections = direct_openai_context_projections(
         messages, tools, provider=provider, reasoning_effort=reasoning_effort,
-        tool_choice=tool_choice,
+        tool_choice=tool_choice, schema_reader=schema_reader,
     )
     return max(
         len(json.dumps(

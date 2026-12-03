@@ -32,8 +32,10 @@ def _seed_orphan_swarm(data_dir: pathlib.Path) -> None:
     parent has no rows in the window, and a STALE progress floor (older than the
     child, so the server honestly keeps the lineage). Since #1872 no parent card
     is minted from a child's lineage, so the child is its own card, finished by
-    its final row; the parent's completed result on disk plays no part (the
-    durable-result reconcile is the #866 case in web/tests/chat_header_census.test.js).
+    its final row and the child's own completed result (since #4666 a child's
+    words with no recorded ending read as unfinished, never done); the parent's
+    completed result on disk plays no part (the durable-result reconcile is the
+    #866 case in web/tests/chat_header_census.test.js).
     The rows go into the dialogue store the running server reads (#1982): a log
     file written after it started is never read."""
     from ouroboros import dialogue_store
@@ -60,6 +62,12 @@ def _seed_orphan_swarm(data_dir: pathlib.Path) -> None:
         })
     results = data_dir / "task_results"
     results.mkdir(parents=True, exist_ok=True)
+    seed_result(data_dir, "swarm-child", {
+            "_schema_version": 1,
+            "task_id": "swarm-child",
+            "status": "completed",
+            "summary": "child finished",
+        })
     seed_result(data_dir, "swarm-root", {
             "_schema_version": 1,
             "task_id": "swarm-root",
