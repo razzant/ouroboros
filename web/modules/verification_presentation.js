@@ -158,7 +158,7 @@ export function placeReplayedEvidence(record, fold, evidence, carrierTs, formatT
         const settled = record.toolFold?.calls.get(seen.key)?.settlement;
         if (seen.fact !== 'settled' || !settled || settled.status !== seen.status || settled.hostError !== Boolean(seen.hostError)) continue;
         const view = refusedStepView(seen, seen.key, presentCall) || (seen.diagnostic ? toolStepDiagnostic({ ...seen.diagnostic, tool: seen.tool, ts: seen.ts,
-            is_error: seen.status === 'error' || seen.status === 'interrupted' }, seen.key) : checkFailureView(seen, seen.key));
+            invocation_not_started: settled.notStarted, is_error: seen.status === 'error' || seen.status === 'interrupted' }, seen.key) : checkFailureView(seen, seen.key));
         if (view) changed = placeToolDiagnostic(record, view, formatTs(view.sourceTs)) || changed;
     }
     return changed;

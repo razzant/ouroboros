@@ -9,6 +9,7 @@ import asyncio
 import base64
 import copy
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -250,6 +251,7 @@ class GeminiSession(JsonSession):
         # Native VAD speech belongs to this connection (not resumed): a replacement that never
         # heard ACTIVITY_START lets its completion settle carried words, so nothing waits forever.
         self.vad_active = False
+        self.vad_end = None  # Only a native START that opens this input can pair its END with input_done.
         self.output_pending = self.output_final = False
         self.output_caption = None
         self.usage = {}
@@ -412,6 +414,18 @@ class GeminiSession(JsonSession):
                                         'resume': False})]
         return []
 
+    def vad_position(self, activity):
+        # Google's VoiceActivity.audioOffset counts from the beginning of the audio stream.
+        # After native resume the host counts newly sent PCM from zero; Gemini's origin is unknown.
+        offset = activity.get('audioOffset')
+        if self.options.resume_handle or not isinstance(offset, str):
+            return {}
+        duration = re.fullmatch(r'([0-9]{1,12})(?:\.([0-9]{1,9}))?s', offset)
+        if not duration:
+            return {}
+        seconds, fraction = duration.groups(default='')
+        return {'audio_ms': int(seconds) * 1000 + int(fraction.ljust(9, '0')) / 1_000_000}
+
     async def convert(self, event):
         result = []
         thinking = 'thinkingConfig' in self.events[0]['setup']['generationConfig']
@@ -438,19 +452,23 @@ class GeminiSession(JsonSession):
         replayed_response = native_response and native_response in self.completed_responses
         if replayed_response:
             content = {}
-        if event.get('voiceActivity', {}).get('type') == 'ACTIVITY_START':
+        activity = event.get('voiceActivity', {})
+        if activity.get('type') == 'ACTIVITY_START':
             if self.input_boundary and 'owner' in self.text:
                 # The preceding utterance omitted `finished`. Settle it before
                 # opening this one, or an interrupted response's turnComplete
                 # can mistake those old words for the new speaker's completion.
                 result.append(self.finish_text('owner'))
-                result.append(LiveEvent('input_done'))
+                result.append(LiveEvent('input_done', self.vad_end or {}))
                 self.input_pending = False
+            self.vad_end = None if self.input_pending else {}
             if not self.input_pending:
-                result.append(LiveEvent('input_started'))
+                result.append(LiveEvent('input_started', self.vad_position(activity)))
             self.input_pending = self.vad_active = True
             self.input_final = self.input_boundary = False
-        elif event.get('voiceActivity', {}).get('type') == 'ACTIVITY_END':
+        elif activity.get('type') == 'ACTIVITY_END':
+            if self.vad_active and self.input_pending and self.vad_end is not None:
+                self.vad_end = self.vad_position(activity)
             self.input_boundary, self.vad_active = True, False
         if 'usageMetadata' in event and not replayed_response:
             self.usage.update(event['usageMetadata'])
@@ -491,6 +509,7 @@ class GeminiSession(JsonSession):
                         continue
                     self.caption_offsets.add(identity)
                 if speaker == 'owner' and not self.input_pending:
+                    self.vad_end = None
                     self.input_pending = True
                     self.input_final = False
                     # No native VAD start came first and transcription order is not guaranteed:
@@ -523,7 +542,7 @@ class GeminiSession(JsonSession):
                     else:
                         self.input_final = True
                         self.input_pending = False
-                        result.append(LiveEvent('input_done'))
+                        result.append(LiveEvent('input_done', self.vad_end or {}))
         for call in calls:
             cid = call['id']
             self.calls[cid] = call['name']
@@ -558,7 +577,7 @@ class GeminiSession(JsonSession):
             self.input_boundary = not self.vad_active
             if self.input_final:
                 if self.input_pending:
-                    result.append(LiveEvent('input_done'))
+                    result.append(LiveEvent('input_done', self.vad_end or {}))
                 self.input_pending = False
             was_busy = self.turn_busy
             self.turn_busy = content.get('interactionStatus') == 'IN_PROGRESS'
@@ -606,9 +625,12 @@ class GeminiSession(JsonSession):
 
     def finish_text(self, speaker):
         item, text = self.text.pop(speaker)
+        caption = {'speaker': speaker, 'item_id': item, 'text': text, 'final': True}
         if speaker == 'ouroboros':
             self.output_caption = (item, text)
-        return LiveEvent('caption', {'speaker': speaker, 'item_id': item, 'text': text, 'final': True})
+        elif self.vad_end:
+            caption.update(self.vad_end)
+        return LiveEvent('caption', caption)
 
     def final_captions(self):
         # Stop must preserve the text already received even if the provider

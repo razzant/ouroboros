@@ -207,6 +207,85 @@ def test_never_more_than_four_markers_and_no_schema_marker_without_a_slot(eviden
     assert "cache_control" not in json.dumps(kwargs["messages"][5])  # the cap keeps the earliest four
 
 
+@pytest.mark.parametrize("marked", [2, 3])
+def test_the_persons_own_server_marks_a_schema_where_its_system_blocks_left_room(evidence_root, marked):
+    """The person's own server is sent the leading system message as one string, which carries none of its blocks'
+    marks (``llm_openai_compatible.project_route_system``); the finalizer still counts them, so the last schema is
+    marked exactly where the same request sent as blocks marks it: with two marked blocks and the seal, yes; with
+    three, no (a server that refuses a schema mark answered that send before the join; Astra, sys-r1)."""
+    client = LLMClient(api_key="unused")
+    messages = _transcript()
+    if marked == 3:
+        messages[0]["content"][2]["cache_control"] = {"type": "ephemeral"}
+    decided = []
+    for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
+        target = {**_target(), "base_url": base_url}
+        kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
+                                             copy.deepcopy(TOOLS), skip_capability_fetch=True)
+        client._normalize_payload_cache_ttl(target, kwargs)
+        decided.append((type(kwargs["messages"][0]["content"]).__name__, "cache_control" in kwargs["tools"][-1]))
+    assert decided == [("list", marked == 2), ("str", marked == 2)]
+
+
+def test_the_persons_own_server_keeps_its_system_blocks_slots_under_the_cap(evidence_root):
+    """Joined into one string, the system blocks' marks still hold their slots under the four-mark cap
+    (``wire_layout["system_cache_marks"]``): with four marked blocks the seal's mark, a fifth, is dropped and disclosed
+    before the owner's TTL is stamped, as where the blocks go as a list, and with three it stays. A kept fifth took that
+    ``ttl`` to a server that refuses the field, on the one send ``single_physical_send`` allows (Astra, sys-r2)."""
+    client, seen = LLMClient(api_key="unused"), []
+    for marked in (3, 4):
+        messages = _transcript()
+        messages[0]["content"] = [{"type": "text", "text": f"block {index}", "cache_control": {"type": "ephemeral"}}
+                                  for index in range(marked)]
+        for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
+            target = {**_target(), "base_url": base_url}
+            kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
+                                                 copy.deepcopy(TOOLS), skip_capability_fetch=True)
+            client._normalize_payload_cache_ttl(target, kwargs)
+            shape, note = type(kwargs["messages"][0]["content"]).__name__, client._cache_breakpoint_tls.pending or {}
+            seen.append((shape, _markers({"messages": kwargs["messages"][1:]}), note.get("dropped")))
+    sealed = [{"type": "ephemeral", "ttl": "1h"}]
+    assert seen == [("list", sealed, None), ("str", sealed, None), ("list", [], 1), ("str", [], 1)], seen
+
+
+def test_the_persons_own_server_keeps_the_hour_a_joined_system_mark_asked_for(evidence_root, monkeypatch):
+    """Joined into one string, a system block's explicit ``ttl="1h"`` leaves the wire with its mark and still sets the
+    hour where it would have from its slot: with the owner's ``default`` the schema and the seal carry 1h in both
+    shapes and the send reports 1h; with ``5m`` the owner's tier is stamped in both (Astra, sys-r3)."""
+    client, seen = LLMClient(api_key="unused"), []
+    messages = _transcript()
+    messages[0]["content"] = [{"type": "text", "text": "policy", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                              {"type": "text", "text": "other"}]
+    for setting in ("default", "5m"):
+        monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", setting)
+        for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
+            target = {**_target(), "base_url": base_url}
+            kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
+                                                 copy.deepcopy(TOOLS), skip_capability_fetch=True)
+            ttl = client._normalize_payload_cache_ttl(target, kwargs)
+            rest = _markers({"tools": kwargs["tools"], "messages": kwargs["messages"][1:]})
+            seen.append((type(kwargs["messages"][0]["content"]).__name__, [mark.get("ttl") for mark in rest], ttl))
+    assert seen == [("list", ["1h", "1h"], "1h"), ("str", ["1h", "1h"], "1h"),
+                    ("list", ["5m", "5m"], "5m"), ("str", ["5m", "5m"], "5m")], seen
+
+
+def test_the_persons_own_server_keeps_the_first_blocks_key_across_review_rounds(evidence_root):
+    """The person's own server is sent the system message as one string, and the affinity key still names its first
+    block (``_prompt_cache_identity``, the block read back by its recorded range): two rounds of one review, whose
+    tails differ, share the key, the key the same request has where the blocks go as a list (Astra, Opus; sys-r1)."""
+    from ouroboros.tools.review_multi_model import triad_api_messages
+
+    client, prefix, sent = LLMClient(api_key="unused"), "Stable checklist.\n", []
+    for base_url in ("http://127.0.0.1:8080/v1", "https://gateway.example/v1"):
+        for tail in ("round 1", "round 2"):
+            rows, _bible = triad_api_messages(prefix + tail, len(prefix), "same task", layer="core")
+            kwargs = client._build_remote_kwargs({**_target(), "base_url": base_url}, rows, "high", 64, "auto", None,
+                                                 None, skip_capability_fetch=True)
+            sent.append((type(kwargs["messages"][0]["content"]).__name__, kwargs["prompt_cache_key"]))
+    assert [shape for shape, _key in sent] == ["str", "str", "list", "list"]
+    assert len({key for _shape, key in sent}) == 1
+
+
 def test_the_next_round_extends_the_previous_prefix(evidence_root):
     """Rows before the previous boundary stay byte-identical; that row keeps its text and
     loses only the moved mark, as on the OpenRouter ``anthropic/`` lane."""

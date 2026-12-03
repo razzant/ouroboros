@@ -617,6 +617,7 @@ def _attempt_request(
         source=str(request_source or ""),
         prompt_count_basis="" if target.get("settings_test") else "prompt",
         local_notice=copy.deepcopy((target.get("wire_layout") or {}).get("notice")),
+        system_spans=copy.deepcopy((target.get("wire_layout") or {}).get("system_spans")),
         prompt_cache_ttl=_applied_payload_cache_ttl(payload) or "",
         candidate_raw_sha256=raw_sha256,
         candidate_image_digests=tuple(sorted(payload_image_digests(image_context))) if image_context is not None else None,
@@ -782,6 +783,7 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
                 "assembly_witnesses": getattr(request.physical_context, "assembly_witnesses", ()),
                 "contribution_input": getattr(request.physical_context, "contribution_input", None),
                 **({"local_notice": request.local_notice} if request.local_notice else {}),
+                **({"system_spans": request.system_spans} if request.system_spans else {}),
             },
         )
         host_step("physical_candidate")
@@ -924,7 +926,11 @@ class _PayloadCachePolicyMixin:
         must precede a shorter one — 5m tools before 1h system is a hard 400) and never
         creates a marker on an earlier segment; a bare marker is the provider default and
         ranks as 5m; the ONLY marker it ever adds is on the last tool schema, and only when
-        the tools segment carries none and fewer than four markers are already declared.
+        the tools segment carries none and fewer than four markers are already declared (a
+        system message the person's own server is sent as one string declares the marks its
+        blocks carried, ``wire_layout["system_cache_marks"]``, and under the cap below they keep
+        their slots between the tool schemas and the messages, the first that asked for an hour,
+        ``system_cache_first_1h``, promoting the kept marks as it would from its slot).
         A tool-free payload therefore stays uncached HERE, and system/messages never gain a
         marker they did not declare; a tool-free lane is cached only by DECLARING its stable
         prefix at the caller, as the review surfaces and the safety supervisor do via
@@ -959,7 +965,8 @@ class _PayloadCachePolicyMixin:
         note: Optional[Dict[str, Any]] = None
         if _route_normalizes_cache_breakpoints(target):
             tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
-            if len(breakpoints) < self._MAX_CACHE_BREAKPOINTS and not any(
+            joined = int((target.get("wire_layout") or {}).get("system_cache_marks") or 0)  # gone with the list
+            if len(breakpoints) + joined < self._MAX_CACHE_BREAKPOINTS and not any(
                 isinstance(t, dict) and isinstance(t.get("cache_control"), dict) for t in tools
             ):
                 for tool in reversed(tools):
@@ -972,10 +979,13 @@ class _PayloadCachePolicyMixin:
                         breakpoints = self._payload_cache_breakpoints(payload)
                         break
             declared = len(breakpoints)
-            if declared > self._MAX_CACHE_BREAKPOINTS:
-                for holder in breakpoints[self._MAX_CACHE_BREAKPOINTS:]:
+            tool_marks = len(self._payload_cache_breakpoints({"tools": tools}))  # first; the joined marks next
+            kept_joined = min(joined, max(0, self._MAX_CACHE_BREAKPOINTS - tool_marks))
+            cap = self._MAX_CACHE_BREAKPOINTS - kept_joined
+            if declared > cap:
+                for holder in breakpoints[cap:]:
                     holder.pop("cache_control", None)
-                breakpoints = breakpoints[:self._MAX_CACHE_BREAKPOINTS]
+                breakpoints = breakpoints[:cap]
                 note = {"declared": declared, "kept": len(breakpoints),
                         "dropped": declared - len(breakpoints)}
             from ouroboros.config import resolve_prompt_cache_ttl
@@ -984,7 +994,9 @@ class _PayloadCachePolicyMixin:
             if global_ttl in _VALID_CACHE_TTLS:
                 for holder in breakpoints:
                     holder["cache_control"]["ttl"] = global_ttl
-            if any(str(b["cache_control"].get("ttl") or "") == "1h" for b in breakpoints):
+            hour = (target.get("wire_layout") or {}).get("system_cache_first_1h")  # a kept joined mark's own tier
+            if any(str(b["cache_control"].get("ttl") or "") == "1h" for b in breakpoints) or (
+                    global_ttl not in _VALID_CACHE_TTLS and type(hour) is int and 0 <= hour < kept_joined):
                 for holder in breakpoints:
                     holder["cache_control"]["ttl"] = "1h"
         if not hasattr(self, "_cache_breakpoint_tls"):

@@ -982,17 +982,37 @@ def test_ssh_keeps_apostrophe_in_the_remote_socket_path():
         validate_remote_door_dir("/srv/Team:archive/state/peer")
 
 
-def test_ssh_retry_is_bounded_after_many_failures(ssh_stand: Dict[str, Any]) -> None:
-    holder = ssh_stand["make_holder"]()
+@pytest.fixture
+def unstarted_ssh_holder(tmp_path: pathlib.Path) -> PeerSshHolder:
+    """Construct only the holder state; no SSH worker or socket fixture."""
+    return PeerSshHolder(
+        link_id="unit", alias="box", local_dir=tmp_path / "local",
+        remote_door_dir="/srv/letters", next_session=lambda: "000000000001",
+        drive_root=tmp_path, initial_backoff_sec=1.0, max_backoff_sec=3.0,
+    )
+
+
+def test_ssh_retry_is_bounded_after_many_failures(
+    unstarted_ssh_holder: PeerSshHolder, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    holder = unstarted_ssh_holder
+    retry_at = "2030-01-01T00:00:03+00:00"
+
+    def capped_retry_at(delay: float) -> str:
+        assert delay == 3.0
+        return retry_at
+
+    monkeypatch.setattr(peer_ssh, "_utc_iso_after", capped_retry_at)
     holder.request_stop()
     holder._consecutive_failures = 2000
     holder._wait_after_failure(PeerSshFailure(REASON_SESSION_CLOSED), immediate=False)
-    assert holder.status().consecutive_failures == 2001
-    assert holder.status().next_retry_at is not None
+    snap = holder.status()
+    assert snap.consecutive_failures == 2001
+    assert snap.next_retry_at == retry_at
 
 
-def test_stopped_ssh_kick_returns_without_reentering_status_lock(ssh_stand: Dict[str, Any]) -> None:
-    holder = ssh_stand["make_holder"]()
+def test_stopped_ssh_kick_returns_without_reentering_status_lock(unstarted_ssh_holder: PeerSshHolder) -> None:
+    holder = unstarted_ssh_holder
     holder.request_stop()
     status = holder.status
 
