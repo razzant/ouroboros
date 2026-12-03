@@ -1,7 +1,7 @@
 """The owned llama-cpp-python server: an input-measurement route, a replayed tool call rendered with object
-arguments first and with the JSON text the OpenAI wire carries only if the template fails on them
-(``served_formatter_call``), a request's own template arguments handed to the template (``TemplateArgumentsCarrier``),
-and the environment its managed launch starts with (last-position logits only)."""
+arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does), and always for
+a call the built-in Gemma 4 reader read, a request's own template arguments handed to the template
+(``TemplateArgumentsCarrier``), and the environment its managed launch starts with (last-position logits only)."""
 
 import contextlib
 import contextvars
@@ -11,6 +11,8 @@ import json
 import os
 from collections.abc import Mapping
 from typing import Any
+
+from ouroboros.local_reply_grammar import GEMMA4_CALL_ID, opened_thought
 
 # The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
 _TEMPLATE_ARGUMENTS: contextvars.ContextVar = contextvars.ContextVar("ouroboros_template_arguments", default={})
@@ -42,23 +44,27 @@ def input_fingerprint(payload: dict) -> str:
 
 class ReplayedArguments(dict):
     """A replayed call's arguments as the object their JSON text encodes, printing as that text: a template that
-    iterates, indexes, tests or ``tojson``-encodes them gets the mapping, and one that interpolates them
-    (``{{ function.arguments }}``) prints the very JSON the OpenAI wire carried, as it did before objects went first."""
+    iterates, indexes, tests or ``tojson``-encodes them gets the mapping, one that interpolates them
+    (``{{ function.arguments }}``) prints the JSON the OpenAI wire carried, and dot access reaches the mapping's keys
+    (``{{ function.arguments.text }}`` an argument named ``text``): the text sits in a private slot."""
+
+    __slots__ = ("__text",)
 
     def __init__(self, mapping: dict, text: str):
         super().__init__(mapping)
-        self.text = text
+        self.__text = text
 
     def __str__(self) -> str:
-        return self.text
+        return self.__text
 
 
-def object_tool_arguments(messages: Any) -> Any:
-    """Messages whose replayed tool-call arguments are objects (``ReplayedArguments``) instead of the JSON text the
-    OpenAI wire carries.
+def object_tool_arguments(messages: Any, *, read_as_gemma4: bool = False) -> Any:
+    """Messages whose replayed tool-call arguments are objects instead of the JSON text the OpenAI wire carries.
 
     Hugging Face chat templates may iterate a call's arguments (``tool_call.arguments|items`` in Qwen3.5 and later);
-    on text that fails, so the second round of every tool task would. Text that is not a JSON object stays."""
+    on text that fails, so the second round of every tool task would. Text that is not a JSON object stays.
+    ``read_as_gemma4`` converts only the calls the built-in Gemma 4 reader read (ids under
+    ``local_reply_grammar.GEMMA4_CALL_ID``), into ``ReplayedArguments``."""
     if not isinstance(messages, list):
         return messages
     converted = []
@@ -69,13 +75,15 @@ def object_tool_arguments(messages: Any) -> Any:
             for call in calls:
                 function = call.get("function") if isinstance(call, dict) else None
                 arguments = function.get("arguments") if isinstance(function, dict) else None
-                if isinstance(arguments, str):
+                if isinstance(arguments, str) and (not read_as_gemma4
+                                                   or str(call.get("id") or "").startswith(GEMMA4_CALL_ID)):
                     try:
                         parsed = json.loads(arguments)
                     except (ValueError, RecursionError):  # nesting past the decoder's depth stays text
                         parsed = None
                     if isinstance(parsed, dict):
-                        call = {**call, "function": {**function, "arguments": ReplayedArguments(parsed, arguments)}}
+                        value = ReplayedArguments(parsed, arguments) if read_as_gemma4 else parsed
+                        call = {**call, "function": {**function, "arguments": value}}
                 fixed.append(call)
             message = {**message, "tool_calls": fixed}
         converted.append(message)
@@ -104,27 +112,29 @@ def formatter_with_request_arguments(chat_formatter):
 
 
 def served_formatter_call(render):
-    """The Jinja formatter call this server makes, measurement's too: a replayed call's arguments go to the template
-    as the object their JSON text encodes (``object_tool_arguments``), and as the text only if it fails on the object.
+    """The Jinja formatter call this server makes: messages rendered as given and, only if the template fails on them,
+    again with object arguments: a template that prints the text keeps it, one that needs a mapping gets one
+    (measurement too).
 
-    A template may iterate the arguments (``tool_call.arguments|items``, Qwen3.5 and later), failing on text or, as
-    the shipped Qwen3.5-9B and Qwen3.6-35B-A3B presets' do, quietly dropping them, or print text in a notation its
-    model never wrote: Gemma 4's unsloth template writes ``call:read_file{"path": "/x"}`` where the model wrote
-    ``call:read_file{path:<|"|>/x<|"|>}`` (council TC, 2026-12-02). llama.cpp's own server hands a template that reads
-    arguments the object (b12421 ``common/chat.cpp`` ``func_args_not_string``). The object prints as its JSON text
-    (``ReplayedArguments``), so a template that interpolates the arguments renders what it rendered before; one that
-    takes only the text (functionary v3.2's) gets it once its object render fails. Limit, the template's own: Gemma
-    4's writes call-argument keys bare at every depth (``format_argument(…, escape_keys=False)``), so a key the model
-    had to quote (one holding ``:``, ``,``, ``{`` or ``}``) comes back unquoted on the next turn; llama.cpp's own server
-    renders that history the same way, and the call itself ran with the key as written."""
+    A call the built-in Gemma 4 reader read goes first as its object (``ReplayedArguments``): Gemma 4's template writes
+    an object in the notation its model wrote (``call:read_file{path:<|"|>/x<|"|>}``), so the next prompt continues
+    the last, and the JSON text in one it never wrote (``call:read_file{"path": "/x"}``). The reader admits only keys
+    that template prints back as themselves (``local_reply_grammar``). A template that cannot take the object gets
+    such a call as text, as every other call."""
     def call(self, *, messages, **kwargs):
-        objects = object_tool_arguments(messages)
-        if objects == messages:
-            return render(self, messages=messages, **kwargs)
+        read = object_tool_arguments(messages, read_as_gemma4=True)
+        if read != messages:
+            try:
+                return render(self, messages=read, **kwargs)
+            except Exception:
+                pass  # the text below, as for every other call
         try:
-            return render(self, messages=objects, **kwargs)
-        except Exception:
             return render(self, messages=messages, **kwargs)
+        except Exception:
+            objects = object_tool_arguments(messages)
+            if objects == messages:
+                raise
+            return render(self, messages=objects, **kwargs)
 
     call._ouroboros_served_call = True
     return call
@@ -197,11 +207,10 @@ def with_last_position_logits(environ: Mapping[str, str]) -> dict:
 
 
 def install_served_formatter_call() -> None:
-    """Patch this server process once, before any model loads: the Jinja formatter renders replayed tool arguments as
-    objects first (``served_formatter_call``), and every handler built from a formatter after this (a GGUF template,
-    ``hf-tokenizer-config``) hands that formatter the served request's template arguments
-    (``formatter_with_request_arguments``). The formats the vendor registers at import read no template arguments, at
-    count or at generation."""
+    """Patch this server process once, before any model loads: the Jinja formatter retries a failed render with object
+    tool arguments, and every handler built from a formatter after this (a GGUF template, ``hf-tokenizer-config``)
+    hands that formatter the served request's template arguments (``formatter_with_request_arguments``). The formats
+    the vendor registers at import read no template arguments, at count or at generation."""
     from llama_cpp import llama_chat_format
 
     formatter = llama_chat_format.Jinja2ChatFormatter
@@ -248,6 +257,8 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
         return {**result, "reason": f"formatter_measurement_failed:{type(error).__name__}"}
     return {**result, "supported": True, "input_is_exact": True, "input_tokens": len(tokens),
             "output_limit_enforced": True, "reasoning_included_in_limit": True, "reason": None,
+            # The thought the prompt ends inside, where the reply starts (``local_reply_grammar``); no prompt text.
+            "opened_thought": opened_thought(formatted.prompt),
             "tokenizer_template_provenance": {
                 "source": "serving_llama_formatter", "library_version": llama_cpp.__version__,
                 "chat_format": str(model.chat_format or ""),

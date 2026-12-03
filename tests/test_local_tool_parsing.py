@@ -42,9 +42,7 @@ class TestLocalToolCallParsing(unittest.TestCase):
             {"path": "README.md"},
         )
 
-    def test_words_before_the_calls_stay_the_replys_content(self):
-        """Text, then calls to the end of the reply, as llama.cpp reads Qwen (b12421 ``qwen3-coder.cpp``): its template
-        renders an assistant's content before its calls, so the words stay where the model sees them next turn."""
+    def test_rejects_mixed_prose_and_tool_calls(self):
         from ouroboros.llm import LLMClient
 
         msg = {
@@ -60,8 +58,7 @@ Sure, I will use the tool now.
 
         parsed = LLMClient._parse_tool_calls_from_content(msg, {"read_file"})
 
-        self.assertEqual([call["function"]["name"] for call in parsed["tool_calls"]], ["read_file"])
-        self.assertEqual(parsed["content"], "Sure, I will use the tool now.")
+        self.assertEqual(parsed, msg)
 
     def test_rejects_unknown_tool_names(self):
         from ouroboros.llm import LLMClient
@@ -115,49 +112,49 @@ Sure, I will use the tool now.
 
 
 class TestStripReasoningWrappers(unittest.TestCase):
-    """Qwen's leading reasoning wrappers before its first call (``local_reply_grammar``)."""
+    """Tests for LLMClient._strip_reasoning_wrappers."""
 
     def test_strips_think_block(self):
-        from ouroboros.local_reply_grammar import strip_reasoning_wrappers
+        from ouroboros.llm import LLMClient
         text = "<think>let me reason</think>\n<tool_call>{}</tool_call>"
-        cleaned, reasoning = strip_reasoning_wrappers(text)
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
         self.assertNotIn("<think>", cleaned)
         self.assertEqual(reasoning, "let me reason")
         self.assertIn("<tool_call>", cleaned)
 
     def test_strips_reasoning_block(self):
-        from ouroboros.local_reply_grammar import strip_reasoning_wrappers
+        from ouroboros.llm import LLMClient
         text = "<reasoning>deep thoughts</reasoning>\n<tool_call>{}</tool_call>"
-        cleaned, reasoning = strip_reasoning_wrappers(text)
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
         self.assertNotIn("<reasoning>", cleaned)
         self.assertEqual(reasoning, "deep thoughts")
 
     def test_no_wrapper_returns_unchanged(self):
-        from ouroboros.local_reply_grammar import strip_reasoning_wrappers
+        from ouroboros.llm import LLMClient
         text = "<tool_call>{}</tool_call>"
-        cleaned, reasoning = strip_reasoning_wrappers(text)
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
         self.assertEqual(cleaned, text)
         self.assertEqual(reasoning, "")
 
     def test_multiple_think_blocks_concatenated(self):
-        from ouroboros.local_reply_grammar import strip_reasoning_wrappers
+        from ouroboros.llm import LLMClient
         text = "<think>first</think><think>second</think><tool_call>{}</tool_call>"
-        cleaned, reasoning = strip_reasoning_wrappers(text)
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
         self.assertIn("first", reasoning)
         self.assertIn("second", reasoning)
         self.assertNotIn("<think>", cleaned)
 
     def test_empty_think_block(self):
-        from ouroboros.local_reply_grammar import strip_reasoning_wrappers
+        from ouroboros.llm import LLMClient
         text = "<think></think><tool_call>{}</tool_call>"
-        cleaned, reasoning = strip_reasoning_wrappers(text)
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
         self.assertEqual(reasoning, "")
         self.assertIn("<tool_call>", cleaned)
 
     def test_case_insensitive(self):
-        from ouroboros.local_reply_grammar import strip_reasoning_wrappers
+        from ouroboros.llm import LLMClient
         text = "<THINK>reasoning</THINK><tool_call>{}</tool_call>"
-        cleaned, reasoning = strip_reasoning_wrappers(text)
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
         self.assertEqual(reasoning, "reasoning")
         self.assertNotIn("<THINK>", cleaned)
 
@@ -217,16 +214,21 @@ class TestParseToolCallsWithThink(unittest.TestCase):
         self.assertEqual(len(parsed["tool_calls"]), 1)
         self.assertIsNone(parsed["content"])  # empty reasoning → None
 
-    def test_prose_before_a_call_is_its_content_and_prose_after_keeps_the_text(self):
-        """Prose before the calls is the reply's words beside them; prose after a call leaves the reply its text."""
+    def test_mixed_prose_without_think_still_rejected(self):
+        """Safety guard: prose without a think wrapper is NOT stripped → rejected."""
         from ouroboros.llm import LLMClient
 
-        call = '<tool_call>\n{"name": "read_file", "arguments": {"path": "f.py"}}\n</tool_call>'
-        parsed = LLMClient._parse_tool_calls_from_content({"content": f"Sure, I'll do that now.\n{call}"}, {"read_file"})
-        self.assertEqual(len(parsed["tool_calls"]), 1)
-        self.assertEqual(parsed["content"], "Sure, I'll do that now.")
-        msg = {"content": f"{call}\nDone, I read it.", "tool_calls": []}
-        self.assertIs(LLMClient._parse_tool_calls_from_content(msg, {"read_file"}), msg)
+        msg = {
+            "content": (
+                "Sure, I'll do that now.\n"
+                '<tool_call>\n{"name": "read_file", "arguments": {"path": "f.py"}}\n</tool_call>'
+            ),
+            "tool_calls": [],
+        }
+        parsed = LLMClient._parse_tool_calls_from_content(msg, {"read_file"})
+
+        # Must remain unchanged — safety guard in effect
+        self.assertEqual(parsed, msg)
 
     def test_unknown_tool_inside_think_wrapper_rejected(self):
         """Unknown tool name inside a think-wrapped response is still rejected."""
@@ -375,17 +377,15 @@ class TestCurrentQwenToolCalls(unittest.TestCase):
         self.assertEqual(parsed["tool_calls"][0]["function"]["name"], "read_file")
         self.assertEqual(parsed["reasoning"], "I should look first.")
 
-    def test_prose_between_or_after_calls_keeps_the_reply_text(self):
+    def test_prose_beside_or_between_calls_keeps_the_reply_text(self):
         from ouroboros.llm import LLMClient
 
         call = "<tool_call>\n<function=get_time>\n</function>\n</tool_call>"
-        for reply in (f"{call}\nAnd then:\n{call}", f"{call} done", f"Use {call} like this, then answer."):
+        for reply in (f"Sure, here it is.\n{call}", f"{call}\nAnd then:\n{call}", f"{call} done"):
             msg = {"content": reply, "tool_calls": []}
             self.assertIs(LLMClient._parse_tool_calls_from_content(msg, {"get_time"}), msg, reply)
         self.assertEqual(len(LLMClient._parse_tool_calls_from_content(
             {"content": f"{call}\n{call}"}, {"get_time"})["tool_calls"]), 2)
-        before = LLMClient._parse_tool_calls_from_content({"content": f"Sure, here it is.\n{call}"}, {"get_time"})
-        self.assertEqual((before["content"], len(before["tool_calls"])), ("Sure, here it is.", 1))
 
     def test_an_unknown_tool_or_stray_text_inside_the_function_is_refused(self):
         from ouroboros.llm import LLMClient
@@ -502,11 +502,7 @@ def test_the_wizard_presets_and_the_factory_window_start_a_fresh_install():
 class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
     """The second round of a tool task, and the reasoning shapes both paths must read alike."""
 
-    def test_a_replayed_call_renders_with_object_arguments_first_and_as_text_only_if_objects_fail(self):
-        """A template is handed a replayed call's arguments as the object they encode, whether it would fail on the
-        JSON text (Qwen3.5's ``arguments|items``) or print it in a notation its model never wrote (Gemma 4's unsloth
-        template, 27 of 113 templates the TC council rendered); llama.cpp's own server does the same
-        (``common/chat.cpp`` ``func_args_not_string``). Only a template that fails on the object gets the text."""
+    def test_a_replayed_call_renders_as_an_object_only_when_the_template_needs_one(self):
         from ouroboros.local_model_server import object_tool_arguments, served_formatter_call
 
         history = [{"role": "user", "content": "read it"},
@@ -522,23 +518,13 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
             seen.append(arguments)
             return "rendered"
 
-        def printing(_self, *, messages, **kwargs):  # a template that writes either as it is given
+        def printing(_self, *, messages, **kwargs):  # a template that writes the text as it is
             seen.append(messages[1]["tool_calls"][0]["function"]["arguments"])
-            return "rendered"
-
-        def texting(_self, *, messages, **kwargs):  # a template that takes the text alone (functionary v3.2)
-            arguments = messages[1]["tool_calls"][0]["function"]["arguments"]
-            if not isinstance(arguments, str):
-                raise TypeError("can only concatenate str")
-            seen.append(arguments)
             return "rendered"
 
         self.assertEqual(served_formatter_call(iterating)(None, messages=history), "rendered")
         self.assertEqual(seen.pop(), {"path": "README.md", "limit": 3})
         self.assertEqual(served_formatter_call(printing)(None, messages=history), "rendered")
-        self.assertEqual(seen, [{"path": "README.md", "limit": 3}])  # the object, and no second render
-        seen.clear()
-        self.assertEqual(served_formatter_call(texting)(None, messages=history), "rendered")
         self.assertEqual(seen.pop(), '{"path": "README.md", "limit": 3}')
         self.assertEqual(history[1]["tool_calls"][0]["function"]["arguments"], '{"path": "README.md", "limit": 3}')
         odd = [history[0], {"role": "assistant", "tool_calls": [{"function": {"name": "x", "arguments": "not json"}}]}]
@@ -661,15 +647,53 @@ def test_reasoning_beside_parsed_calls_reaches_progress_as_reasoning_only():
         assert trace["reasoning_notes"] == []  # reasoning is not the model's narration of its work
 
 
+def test_build_local_candidate_normalizes_malformed_historical_arguments_for_qwen_jinja():
+    """Outbound local candidate normalizes malformed/NaN/non-dict historical arguments so Qwen3.5+
+    Jinja templates iterating arguments|items never crash, while canonical history stays untouched."""
+    import copy
+    from ouroboros.llm import LLMClient
+    from ouroboros.local_model_server import object_tool_arguments
+
+    valid_raw = '{"path": "a.py",  "limit": 3}'
+    history = [
+        {"role": "user", "content": "read"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": valid_raw}},
+            {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "cut'}},
+            {"id": "c3", "type": "function", "function": {"name": "read_file", "arguments": '{"n": NaN}'}},
+            {"id": "c4", "type": "function", "function": {"name": "read_file", "arguments": "[1, 2]"}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "tool", "tool_call_id": "c2", "content": "TOOL_ARG_ERROR"},
+        {"role": "tool", "tool_call_id": "c3", "content": "TOOL_ARG_ERROR"},
+        {"role": "tool", "tool_call_id": "c4", "content": "TOOL_ARG_ERROR"},
+    ]
+    before = copy.deepcopy(history)
+    _target, candidate = LLMClient(api_key="unused")._build_local_candidate(history, None, 256, "auto")
+    assert history == before
+    calls = candidate["messages"][1]["tool_calls"]
+    assert calls[0]["function"]["arguments"] == valid_raw
+    assert json.loads(calls[1]["function"]["arguments"]) == {"raw": '{"path": "cut'}
+    assert json.loads(calls[2]["function"]["arguments"]) == {"raw": '{"n": NaN}'}
+    assert json.loads(calls[3]["function"]["arguments"]) == {"value": [1, 2]}
+    converted = object_tool_arguments(candidate["messages"])
+    assert all(isinstance(c["function"]["arguments"], dict) for c in converted[1]["tool_calls"])
+
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Gemma 4 on the built-in model (council TC r1, 2026-12-02): its calls and thought channels, read from the reply's text
+# Gemma 4 on the built-in model: a reply in its grammar from its first marker, read whole (``local_reply_grammar``)
 # ---------------------------------------------------------------------------------------------------------------------
 
 FIXTURES = Path(__file__).parent / "fixtures" / "local_reasoning"
 GEMMA4_TEMPLATE = FIXTURES / "unsloth-gemma-4-12b-it-chat-template.jinja"
+GOOGLE_GEMMA4_TEMPLATE = FIXTURES / "llama-cpp-google-gemma-4-31B-it-chat-template.jinja"
 QWEN35_TEMPLATE = FIXTURES / "llama-b12421-qwen35-9b-chat-template.jinja"
+QWEN_TEMPLATES = {name: FIXTURES / f"{file}-chat-template.jinja" for name, file in (
+    ("stand-qwen3.5-9b", "llama-b12421-qwen35-9b"), ("qwen35-9b", "unsloth-qwen3.5-9b"),
+    ("qwen38-27b", "unsloth-qwen3.8-27b"), ("qwen36-35b-a3b", "unsloth-qwen3.6-35b-a3b"))}
 Q = '<|"|>'  # Gemma 4's string delimiter
+GCALL = "<|tool_call>call:get_time{}<tool_call|>"
+QCALL = '<tool_call>{"name": "get_time", "arguments": {}}</tool_call>'
 
 
 def _tool(name, properties=None):
@@ -680,6 +704,20 @@ def _tool(name, properties=None):
 def _calls(message):
     return [(call["function"]["name"], json.loads(call["function"]["arguments"]))
             for call in message.get("tool_calls") or []]
+
+
+def _shown(message):
+    """``(words, reasoning, calls)`` of a read reply: an answer's reasoning or a call's, as progress reads them."""
+    return (message.get("content") or "", message.get("reasoning_content") or message.get("reasoning") or "",
+            _calls(message))
+
+
+def _read(reply, declared=("get_time",), **kwargs):
+    """``_shown`` of ``reply`` read by the Gemma 4 reader alone, or None where it does not engage."""
+    from ouroboros.local_reply_grammar import read_gemma4_reply
+
+    message = read_gemma4_reply({"role": "assistant", "content": reply}, [_tool(name) for name in declared], **kwargs)
+    return None if message is None else _shown(message)
 
 
 def _vendor_render(path):
@@ -706,9 +744,73 @@ def _vendor_render(path):
     return render
 
 
+def _as_the_vendor_reads(payload):
+    """The rows llama-cpp-python 0.3.38's request model keeps (``llama_types.py``): an assistant's content and calls, a
+    tool result's call id; and the template arguments the owned server hands the formatter."""
+    kept = {"assistant": ("role", "content", "tool_calls"), "tool": ("role", "content", "tool_call_id")}
+    rows = [{key: row[key] for key in kept.get(row["role"], ("role", "content")) if key in row}
+            for row in payload["messages"]]
+    return {"messages": rows, "tools": payload.get("tools"),
+            **((payload.get("extra_body") or {}).get("chat_template_kwargs") or {})}
+
+
+def _local_lane(tmp_path, monkeypatch, replies, template=None):
+    """``ask(messages, tools=None, effort="medium", model_role="main", tool_choice="auto") -> (message, payload)``: the
+    built-in lane, as Main's own work unless told otherwise, answering with the next of ``replies`` through a stand-in
+    SDK, the payload as the lane sent it. With ``template`` a stand-in owned server counts every candidate exactly,
+    rendering it through that template with the server's own formatter call and reporting what its count reports
+    (``local_model_server.measure_chat_input``), the thought the prompt ends inside included."""
+    from ouroboros import llm_local, local_model, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.local_model_server import input_fingerprint, served_formatter_call
+    from ouroboros.local_reply_grammar import opened_thought
+
+    queue, sent = list(replies), []
+
+    class Response:
+        def __init__(self, content):
+            self.body = {"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+        def model_dump(self):
+            return copy.deepcopy(self.body)
+
+    def create(**payload):
+        sent.append(copy.deepcopy(payload))
+        return Response(queue.pop(0))
+
+    manager = SimpleNamespace(serving_context_evidence=lambda **_kwargs: {})
+    if template is not None:
+        render = served_formatter_call(_vendor_render(template))
+        serving = {"context_window": 80000, "confirmed": True, "process_id": 4242}
+
+        def measure(payload, **_kwargs):
+            prompt = render(None, **_as_the_vendor_reads(payload))
+            return {**serving, "supported": True, "input_is_exact": True, "input_tokens": 100,
+                    "native_input_sha256": input_fingerprint(payload), "output_limit_enforced": True,
+                    "reasoning_included_in_limit": True, "opened_thought": opened_thought(prompt)}
+
+        manager = SimpleNamespace(serving_context_evidence=lambda **_kwargs: dict(serving),
+                                  measure_prepared_input=measure)
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    monkeypatch.setattr(llm_local, "local_context_limits", lambda maximum, evidence=None: (0, maximum))
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create))))
+
+    def ask(messages, tools=None, effort="medium", model_role="main", tool_choice="auto"):
+        with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="local-gemma4")):
+            message, _usage = client.chat(messages=copy.deepcopy(messages), model="local", use_local=True,
+                                          max_tokens=64, tools=tools, reasoning_effort=effort, model_role=model_role,
+                                          tool_choice=tool_choice)
+        return message, sent[-1]
+
+    return ask
+
+
 _PIECES = ["a", "b c", "x,y", "}{", "][", ":", "'", '"', "\\", "\n", "\t", "<|", "|>", '<|"', '"|>', "call:",
-           "<tool_call|>", "<|tool_call>", "<channel|>", "<|channel>", "</tool_call>", "é", "привет", "🌍", "0", "-1",
-           "true", "null", "{k:1}", ""]
+           "<tool_call|>", "<|tool_call>", "<channel|>", "<|channel>", "</tool_call>", "</think>", "é", "привет", "🌍",
+           "0", "-1", "true", "null", "{k:1}", ""]
 
 
 def _gemma4_value(rng, depth=0):
@@ -747,9 +849,9 @@ def _gemma4_turn(render, calls, thought=None):
 
 def test_gemma4_calls_its_template_renders_are_read_back_whole():
     """Round trip, fixed seed: the real Gemma 4 template renders an assistant turn with calls, alone or after its
-    thought, and the built-in lane reads back the same calls and thought. Strings may hold quotes, newlines, braces,
-    either grammar's markers and delimiter-like text; only the delimiter itself has no spelling."""
-    from ouroboros.llm import LLMClient
+    thought, and the reader reads back the same calls and thought, under ids that name it. Strings may hold quotes,
+    newlines, braces, either grammar's markers and delimiter-like text; only the delimiter itself has no spelling."""
+    from ouroboros.local_reply_grammar import GEMMA4_CALL_ID, read_gemma4_reply
 
     render = _vendor_render(GEMMA4_TEMPLATE)
     names = ["read_file", "run_shell", "x_y"]
@@ -758,220 +860,174 @@ def test_gemma4_calls_its_template_renders_are_read_back_whole():
             {"b": True, "c": False, "z": None}, {"list": [1, "two", [3, {"four": 4}], None, True]},
             {"nested": {"inner": {"deep": [{"k": "v"}]}}}, {"marks": "<|channel>thought\nnot mine<channel|>"},
             {"code": "def f(x):\n    return {'a': x}  # <tool_call|> <|tool_call>call:x{}"},
-            {"colon": "a:b:c", "brace": "}{", "bracket": "]["}]
+            {"colon": "a:b:c", "brace": "}{", "bracket": "]["}, {"content-type": "text", "key with space": 1}]
     cases = [([("read_file", arguments)], None) for arguments in hand]
-    rng = random.Random(20261202)
+    rng = random.Random(20261203)
     for _ in range(400):
         calls = [(rng.choice(names), {f"p{j}": _gemma4_value(rng) for j in range(rng.randint(0, 4))})
                  for _ in range(rng.randint(1, 3))]
         cases.append((calls, rng.choice([None, "I read it first, then compare.", "plan:\n- one\n- two"])))
     for calls, thought in cases:
         reply = _gemma4_turn(render, calls, thought)
-        parsed = LLMClient._parse_tool_calls_from_content({"role": "assistant", "content": reply}, set(names))
+        parsed = read_gemma4_reply({"role": "assistant", "content": reply}, [_tool(name) for name in names])
         assert _calls(parsed) == calls, reply
         assert (parsed["content"], parsed.get("reasoning", "")) == (None, thought or ""), reply
+        assert [call["id"] for call in parsed["tool_calls"]] == [f"{GEMMA4_CALL_ID}{i}" for i in range(len(calls))]
 
 
-_QWEN_PIECES = ["a", "b c", "{x}", '"q"', "\n", "<", ">", "é", "привет", "true", "42", "[1]", "None", ""]
-_QWEN_VALUES = {
-    "string": lambda rng: "".join(rng.choice(_QWEN_PIECES) for _ in range(rng.randint(0, 5))),
-    "integer": lambda rng: rng.randint(-10 ** 6, 10 ** 6),
-    "number": lambda rng: rng.choice([0.5, -2.25, 1e-05, 1.5e20]),
-    "boolean": lambda rng: rng.choice([True, False]),
-    "object": lambda rng: {"k": rng.choice([1, "v", None, [1, "x"]]), "<b>": "&'"},
-    "array": lambda rng: [rng.randint(0, 9), "s<p>", None],
-}
-
-
-def test_the_moved_qwen_reader_reads_back_its_templates_calls_and_words():
-    """The same round trip for Qwen 3.5's real template (the stand's, llama.cpp b12421), typed by the declared schema
-    as before the reader moved; words before the calls now stay the reply's content, where its template puts them."""
-    from ouroboros.llm import LLMClient
-
-    render = _vendor_render(QWEN35_TEMPLATE)
-    kinds = sorted(_QWEN_VALUES)
-    schemas = {name: {"type": "object", "properties": {f"{kind}_{name}": {"type": kind} for kind in kinds}}
-               for name in ("read_file", "run_shell")}
-    rng = random.Random(20261202)
-    for _ in range(200):
-        calls = [(name, {key: _QWEN_VALUES[key.split("_")[0]](rng)
-                         for key in rng.sample(sorted(schemas[name]["properties"]), rng.randint(0, 3))})
-                 for name in (rng.choice(sorted(schemas)) for _ in range(rng.randint(1, 3)))]
-        words, thought = rng.choice(["", "Let me check.", "Two things:\n- a\n- b"]), rng.choice(["", "Look first."])
-        message = {"role": "assistant", "content": words, "reasoning_content": thought, "tool_calls": [
-            {"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": arguments}}
-            for i, (name, arguments) in enumerate(calls)]}
-        text = render(messages=[{"role": "user", "content": "go"}, message], add_generation_prompt=False)
-        opened = "<|im_start|>assistant\n<think>\n"  # the generation prompt: the template opens the reasoning
-        start = text.rindex(opened) + len(opened)
-        reply = text[start:text.index("<|im_end|>", start)]
-        parsed = LLMClient._parse_tool_calls_from_content({"content": reply}, set(schemas), schemas)
-        assert _calls(parsed) == calls, reply
-        assert (parsed["content"], parsed.get("reasoning", "")) == (words or None, thought), reply
-
-
-# llama.cpp b12421 ``tests/test-chat.cpp`` (MIT), the Gemma 4 parser's own expectations, by the line each test starts
-# on: reply, declared tools, then the words, reasoning and calls expected. Its reasoning_format=none case (3149) and the
-# continuation cases (3385 on) are not this lane's: it always separates reasoning and never continues a final message.
+# llama.cpp b12421 ``tests/test-chat.cpp`` (MIT), the Gemma 4 parser's own vectors, by the line each starts on: the
+# reply, its declared tools, and what this lane returns after a user turn (words, reasoning, calls). Where the strict
+# reading differs from llama.cpp's, the last field says how: llama.cpp also runs a call after words or inside a thought
+# never closed, takes any key, and drops the empty channels and the stray closer around an answer; here those replies
+# keep their text verbatim. Its reasoning_format=none case (3149) and the continuation cases (3385 on) are not this
+# lane's.
 LLAMA_CPP_GEMMA4 = [
-    (3132, "Hello, world!", [], ("Hello, world!", "", [])),
+    (3132, "Hello, world!", [], ("Hello, world!", "", []), ""),
     (3135, "<|channel>thought\nI'm\nthinking<channel|>Hello, world!\nWhat's up?", [],
-     ("Hello, world!\nWhat's up?", "I'm\nthinking", [])),
-    (3142, "<|channel>thought<channel|>Hello, world!\nWhat's up?", [], ("Hello, world!\nWhat's up?", "", [])),
+     ("Hello, world!\nWhat's up?", "I'm\nthinking", []), ""),
+    (3142, "<|channel>thought<channel|>Hello, world!\nWhat's up?", [], ("Hello, world!\nWhat's up?", "", []), ""),
     (3156, f"<|tool_call>call:get_time{{city:{Q}London{Q}}}<tool_call|>", ["get_time"],
-     ("", "", [("get_time", {"city": "London"})])),
+     ("", "", [("get_time", {"city": "London"})]), ""),
     (3164, f"<|tool_call>call:get_time{{city:{Q}San Francisco{Q}}}<tool_call|>", ["get_time"],
-     ("", "", [("get_time", {"city": "San Francisco"})])),
-    (3171, "<|tool_call>call:empty_args{}<tool_call|>", ["empty_args"], ("", "", [("empty_args", {})])),
+     ("", "", [("get_time", {"city": "San Francisco"})]), ""),
+    (3171, "<|tool_call>call:empty_args{}<tool_call|>", ["empty_args"], ("", "", [("empty_args", {})]), ""),
     (3178, f"Hello, world!\nWhat's up?<|tool_call>call:get_time{{city:{Q}Paris{Q}}}<tool_call|>", ["get_time"],
-     ("Hello, world!\nWhat's up?", "", [("get_time", {"city": "Paris"})])),
+     (f"Hello, world!\nWhat's up?<|tool_call>call:get_time{{city:{Q}Paris{Q}}}<tool_call|>", "", []),
+     "llama.cpp: words, then the call"),
     (3185, f"<|tool_call>call:get_time{{city:{Q}Paris{Q}}}<tool_call|>", ["get_time"],
-     ("", "", [("get_time", {"city": "Paris"})])),
+     ("", "", [("get_time", {"city": "Paris"})]), ""),
     (3193, f"<|channel>thought\nI'm\nthinking<channel|><|tool_call>call:get_time{{city:{Q}Paris{Q}}}<tool_call|>",
-     ["get_time"], ("", "I'm\nthinking", [("get_time", {"city": "Paris"})])),
+     ["get_time"], ("", "I'm\nthinking", [("get_time", {"city": "Paris"})]), ""),
     (3205, f"<|channel>thought\nI'm\nthinking<|tool_call>call:get_time{{city:{Q}Paris{Q}}}<tool_call|>", ["get_time"],
-     ("", "I'm\nthinking", [("get_time", {"city": "Paris"})])),
+     ("", f"I'm\nthinking<|tool_call>call:get_time{{city:{Q}Paris{Q}}}<tool_call|>", []),
+     "llama.cpp: the thought ends at the call, which runs"),
     (3216, f"<|tool_call>call:get_time{{city:{Q}London{Q}}}<tool_call|>"
            f"<|tool_call>call:get_weather{{city:{Q}Paris{Q}}}<tool_call|>", ["get_time", "get_weather"],
-     ("", "", [("get_time", {"city": "London"}), ("get_weather", {"city": "Paris"})])),
+     ("", "", [("get_time", {"city": "London"}), ("get_weather", {"city": "Paris"})]), ""),
     (3228, "<|tool_call>call:special_function{arg1:42}<tool_call|>", ["special_function"],
-     ("", "", [("special_function", {"arg1": 42})])),
+     ("", "", [("special_function", {"arg1": 42})]), ""),
     (3235, "<|tool_call>call:special_function{arg1:-7}<tool_call|>", ["special_function"],
-     ("", "", [("special_function", {"arg1": -7})])),
-    (3242, "<|tool_call>call:amount{orig:3.14}<tool_call|>", ["amount"], ("", "", [("amount", {"orig": 3.14})])),
-    (3249, "<|tool_call>call:toggle{enabled:true}<tool_call|>", ["toggle"], ("", "", [("toggle", {"enabled": True})])),
+     ("", "", [("special_function", {"arg1": -7})]), ""),
+    (3242, "<|tool_call>call:amount{orig:3.14}<tool_call|>", ["amount"], ("", "", [("amount", {"orig": 3.14})]), ""),
+    (3249, "<|tool_call>call:toggle{enabled:true}<tool_call|>", ["toggle"],
+     ("", "", [("toggle", {"enabled": True})]), ""),
     (3256, "<|tool_call>call:toggle{enabled:false}<tool_call|>", ["toggle"],
-     ("", "", [("toggle", {"enabled": False})])),
+     ("", "", [("toggle", {"enabled": False})]), ""),
     (3263, "<|tool_call>call:set_nullable{value:null}<tool_call|>", ["set_nullable"],
-     ("", "", [("set_nullable", {"value": None})])),
+     ("", "", [("set_nullable", {"value": None})]), ""),
     (3270, f"<|tool_call>call:todo_list{{todos:[{Q}buy milk{Q},{Q}walk dog{Q}]}}<tool_call|>", ["todo_list"],
-     ("", "", [("todo_list", {"todos": ["buy milk", "walk dog"]})])),
+     ("", "", [("todo_list", {"todos": ["buy milk", "walk dog"]})]), ""),
     (3277, f"<|tool_call>call:set_config{{config:{{theme:{Q}dark{Q},count:3}}}}<tool_call|>", ["set_config"],
-     ("", "", [("set_config", {"config": {"theme": "dark", "count": 3}})])),
-    (3284, "<|tool_call>call:todo_list{todos:[]}<tool_call|>", ["todo_list"], ("", "", [("todo_list", {"todos": []})])),
+     ("", "", [("set_config", {"config": {"theme": "dark", "count": 3}})]), ""),
+    (3284, "<|tool_call>call:todo_list{todos:[]}<tool_call|>", ["todo_list"],
+     ("", "", [("todo_list", {"todos": []})]), ""),
     (3291, "<|tool_call>call:set_config{config:{}}<tool_call|>", ["set_config"],
-     ("", "", [("set_config", {"config": {}})])),
-    (3298, "<|tool_call>call:amount{orig:1.5e10}<tool_call|>", ["amount"], ("", "", [("amount", {"orig": 1.5e10})])),
+     ("", "", [("set_config", {"config": {}})]), ""),
+    (3298, "<|tool_call>call:amount{orig:1.5e10}<tool_call|>", ["amount"],
+     ("", "", [("amount", {"orig": 1.5e10})]), ""),
     (3340, f"<|tool_call>call:shape{{edits:[{{newText:{Q}b{Q},oldText:{Q}a{Q}}}],path:{Q}f.c{Q}}}<tool_call|>",
-     ["shape"], ("", "", [("shape", {"edits": [{"newText": "b", "oldText": "a"}], "path": "f.c"})])),
+     ["shape"], ("", "", [("shape", {"edits": [{"newText": "b", "oldText": "a"}], "path": "f.c"})]), ""),
     (3347, f"<|tool_call>call:shape{{count:3,edits:[],headers:{{{Q}accept:lang{Q}:{Q}en{Q},'content-type':{Q}text{Q}}},"
            f"mode:{Q}fast{Q},options:{{b:1,a:[true]}},path:{Q}f{Q}}}<tool_call|>", ["shape"],
-     ("", "", [("shape", {"count": 3, "edits": [], "headers": {"accept:lang": "en", "content-type": "text"},
-                          "mode": "fast", "options": {"b": 1, "a": [True]}, "path": "f"})])),
+     (f"<|tool_call>call:shape{{count:3,edits:[],headers:{{{Q}accept:lang{Q}:{Q}en{Q},'content-type':{Q}text{Q}}},"
+      f"mode:{Q}fast{Q},options:{{b:1,a:[true]}},path:{Q}f{Q}}}<tool_call|>", "", []),
+     "llama.cpp: the call, with a key its template prints back as two"),
     (3353, f"<|tool_call>call:shape{{edits:[],headers:{{\"content-type\":{Q}text{Q}}},path:{Q}f{Q}}}<tool_call|>",
-     ["shape"], ("", "", [("shape", {"edits": [], "headers": {"content-type": "text"}, "path": "f"})])),
-    (3360, "<|channel>thought\n<channel|>Hello, world!\nWhat's up?<channel|>", [], ("Hello, world!\nWhat's up?", "", [])),
+     ["shape"], ("", "", [("shape", {"edits": [], "headers": {"content-type": "text"}, "path": "f"})]), ""),
+    (3360, "<|channel>thought\n<channel|>Hello, world!\nWhat's up?<channel|>", [],
+     ("Hello, world!\nWhat's up?<channel|>", "", []), "llama.cpp: drops the stray closer"),
     (3366, "<|channel>thought\n<channel|>Hello, world!\nWhat's up?<|channel>thought\n<channel|>", [],
-     ("Hello, world!\nWhat's up?", "", [])),
+     ("Hello, world!\nWhat's up?<|channel>thought\n<channel|>", "", []), "llama.cpp: drops the empty thought"),
     (3372, "<|channel>thought\n<channel|>Hello, world!\nWhat's up?<|channel>thought\n<channel|><channel|>", [],
-     ("Hello, world!\nWhat's up?", "", [])),
-    (3378, "<|channel><|channel>thought\n<channel|>Hello, world!\nWhat's up?", [], ("Hello, world!\nWhat's up?", "", [])),
-]
-
-# Shapes llama.cpp reads with the generation prompt in front (b12421 common/chat.cpp:1812): after a tool response with
-# reasoning on, Gemma 4's template ends the prompt with "<|channel>thought\n", so the reply starts inside the thought
-# and closes it, or goes straight into a call. These run after a tool result (``after_tool``); the same text after a
-# user turn is the reply's words. A lone closer after an answer is the stray token llama.cpp drops. Then two calls with
-# whitespace between and inside them and keys quoted every way llama.cpp accepts.
-OWN_GEMMA4 = [
-    ("Checking the clock.<channel|><|tool_call>call:get_time{}<tool_call|>", ["get_time"],
-     ("", "Checking the clock.", [("get_time", {})]), True),
-    ("Checking the clock.<|tool_call>call:get_time{}<tool_call|>", ["get_time"],
-     ("", "Checking the clock.", [("get_time", {})]), True),
-    ("It was noon there.<channel|>It is noon.", [], ("It is noon.", "It was noon there.", []), True),
-    ("Reading the clock.<channel|>", [], ("", "Reading the clock.", []), True),
-    ("<channel|>It is noon.", [], ("It is noon.", "", []), True),
-    ("It was noon there.<channel|>It is noon.", [], ("It was noon there.<channel|>It is noon.", "", []), False),
-    ("Checking the clock.<|tool_call>call:get_time{}<tool_call|>", ["get_time"],
-     ("Checking the clock.", "", [("get_time", {})]), False),
-    ("It is noon.<channel|>", [], ("It is noon.", "", []), False),
-    ("<|channel><channel|>Answer.", [], ("Answer.", "", []), False),
-    ("<|channel>thought\nT<channel|><channel|>Answer.", [], ("Answer.", "T", []), False),
-    ("<|tool_call>call:get_time{}<tool_call|><channel|>", ["get_time"], ("", "", [("get_time", {})]), False),
-    ("<|tool_call>call:get_time{}<tool_call|><|channel>thought\n<channel|>", ["get_time"],
-     ("", "", [("get_time", {})]), False),
-    (f"<|tool_call>call:get_time{{{Q}city{Q}:{Q}Paris{Q}}}<tool_call|>\n<|tool_call>call:get_weather{{\"city\":{Q}Oslo"
-     f"{Q}, 'days': [1, 2.5, -3e2], opts : {{deep:{{a:null,b:true}}}}}}<tool_call|>", ["get_time", "get_weather"],
-     ("", "", [("get_time", {"city": "Paris"}),
-               ("get_weather", {"city": "Oslo", "days": [1, 2.5, -300.0], "opts": {"deep": {"a": None, "b": True}}})]),
-     False),
+     ("Hello, world!\nWhat's up?<|channel>thought\n<channel|><channel|>", "", []), "llama.cpp: drops both"),
+    (3378, "<|channel><|channel>thought\n<channel|>Hello, world!\nWhat's up?", [],
+     ("<|channel><|channel>thought\n<channel|>Hello, world!\nWhat's up?", "", []), "llama.cpp: drops the bare opener"),
 ]
 
 
-def _local_lane(tmp_path, monkeypatch, replies):
-    """``ask(messages, tools=None, effort="medium", model_role="main") -> (message, payload)``: the built-in lane, as
-    Main's own work unless told otherwise, answering with the next of ``replies`` through a stand-in SDK, the payload
-    as the lane sent it."""
-    from ouroboros import llm_local, local_model, usage_accounting as ua
-    from ouroboros.llm import LLMClient
-
-    queue, sent = list(replies), []
-
-    class Response:
-        def __init__(self, content):
-            self.body = {"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
-
-        def model_dump(self):
-            return copy.deepcopy(self.body)
-
-    def create(**payload):
-        sent.append(copy.deepcopy(payload))
-        return Response(queue.pop(0))
-
-    client = LLMClient(api_key="unused")
-    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_context_evidence=lambda: {}))
-    monkeypatch.setattr(llm_local, "local_context_limits", lambda maximum, evidence=None: (0, maximum))
-    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
-        completions=SimpleNamespace(create=create))))
-
-    def ask(messages, tools=None, effort="medium", model_role="main"):
-        with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="local-gemma4")):
-            message, _usage = client.chat(messages=copy.deepcopy(messages), model="local", use_local=True,
-                                          max_tokens=64, tools=tools, reasoning_effort=effort, model_role=model_role)
-        return message, sent[-1]
-
-    return ask
-
-
-def _shown(message):
-    """``(words, reasoning, calls)`` of what the lane returned: a call's words and reasoning as progress reads them."""
-    from ouroboros.llm_messages import DISPLAY_KEY
-
-    if message.get("tool_calls"):
-        display = message.get(DISPLAY_KEY) or {}
-        return display.get("text", message.get("content") or ""), message.get("reasoning", ""), _calls(message)
-    return message.get("content"), message.get("reasoning_content", ""), []
-
-
-_AFTER_A_TOOL_RESULT = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [
-    {"id": "c0", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}]},
-    {"role": "tool", "tool_call_id": "c0", "content": "12:00"}]
-
-
-@pytest.mark.parametrize("reply,declared,expected,after_tool",
-                         [(*vector[1:], False) for vector in LLAMA_CPP_GEMMA4] + OWN_GEMMA4,
-                         ids=[f"test-chat.cpp:{vector[0]}" for vector in LLAMA_CPP_GEMMA4]
-                         + [f"own-{i}" for i in range(len(OWN_GEMMA4))])
-def test_the_built_in_lane_reads_gemma4_replies_as_llama_cpp_does(tmp_path, monkeypatch, reply, declared, expected,
-                                                                  after_tool):
-    """Each reply through the lane as Main's own work at effort medium: after a user turn, and for the shapes only a
-    prompt left open can make, after a tool result (the lane tells the reader the template opened the thought)."""
-    from ouroboros.llm_messages import DISPLAY_KEY
-
+@pytest.mark.parametrize("line,reply,declared,expected,departure", LLAMA_CPP_GEMMA4,
+                         ids=[f"test-chat.cpp:{vector[0]}" for vector in LLAMA_CPP_GEMMA4])
+def test_the_built_in_lane_reads_llama_cpps_gemma4_vectors_strictly(tmp_path, monkeypatch, line, reply, declared,
+                                                                    expected, departure):
+    """Each vector through the lane as Main's own work at effort medium, after a user turn."""
     ask = _local_lane(tmp_path, monkeypatch, [reply])
-    rows = _AFTER_A_TOOL_RESULT if after_tool else [{"role": "user", "content": "go"}]
-    message, _payload = ask(rows, [_tool(name) for name in {*declared, "get_time"}] if after_tool or declared else None)
+    message, _payload = ask([{"role": "user", "content": "go"}], [_tool(name) for name in declared] or None)
     assert _shown(message) == expected
     if message.get("tool_calls"):  # nothing of the reply's markup goes back: its template renders the calls
-        assert message["content"] is None and (DISPLAY_KEY in message) is bool(expected[0])
+        assert message["content"] is None
+
+
+# Shapes only a prompt left open can make: after a tool response with reasoning on, the Unsloth template ends the prompt
+# with "<|channel>thought\n" (:386-388), so the reply starts inside the thought; llama.cpp's own copy of Google's
+# template ends the same prompt with "<tool_response|>" (:340) and opens nothing. Each reply, then what it reads as
+# after that prompt from each template.
+AFTER_A_TOOL_RESPONSE = [
+    ("It is 15:27.<channel|>", ("", "It is 15:27.", []), ("It is 15:27.<channel|>", "", [])),
+    ("I will check again.<channel|>" + GCALL, ("", "I will check again.", [("get_time", {})]),
+     ("I will check again.<channel|>" + GCALL, "", [])),
+    ("Checked.<channel|>It is 15:27.", ("It is 15:27.", "Checked.", []), ("Checked.<channel|>It is 15:27.", "", [])),
+    ("<channel|>It is 15:27.", ("It is 15:27.", "", []), ("<channel|>It is 15:27.", "", [])),
+    ("Still thinking about it", ("", "Still thinking about it", []), ("Still thinking about it", "", [])),
+    ("Checking.<|tool_call>call:get_time{}<tool_call|>", ("", "Checking.<|tool_call>call:get_time{}<tool_call|>", []),
+     ("Checking.<|tool_call>call:get_time{}<tool_call|>", "", [])),
+    (GCALL, ("", GCALL, []), ("", "", [("get_time", {})])),
+    ("<|channel>thought\nAgain.<channel|>" + GCALL, ("", "<|channel>thought\nAgain.", [("get_time", {})]),
+     ("", "Again.", [("get_time", {})])),
+]
+_AFTER_A_TOOL_RESULT = [{"role": "user", "content": "What time is it?"}, {"role": "assistant", "content": "",
+    "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "c0", "content": "15:27"}]
+
+
+@pytest.mark.parametrize("reply,unsloth,google", AFTER_A_TOOL_RESPONSE)
+def test_after_a_tool_response_a_reply_is_read_from_where_its_prompt_left_the_model(tmp_path, monkeypatch, reply,
+                                                                                   unsloth, google):
+    """The lane reads a reply from where the rendered prompt left the model, as the owned server's count saw it, never
+    from the last row's role or the switch: both templates get the same request (review gtc-r2, Astra #6)."""
+    for template, expected in ((GEMMA4_TEMPLATE, unsloth), (GOOGLE_GEMMA4_TEMPLATE, google)):
+        ask = _local_lane(tmp_path, monkeypatch, [reply], template=template)
+        message, payload = ask(_AFTER_A_TOOL_RESULT, [_tool("get_time")])
+        assert payload["extra_body"] == {"chat_template_kwargs": {"enable_thinking": True}}
+        assert _shown(message) == expected, template.name
+
+
+def test_the_count_reports_the_thought_a_prompt_ends_inside_and_no_prompt_text(monkeypatch):
+    """The owned server's count (``measure_chat_input``) says which thought, if any, the rendered prompt ends inside,
+    from the very render generation uses; the prompt's text stays out of the result."""
+    import types
+
+    from ouroboros.local_model_server import measure_chat_input
+
+    def handler_from(chat_formatter):
+        def handler(**kwargs):
+            return chat_formatter(**kwargs)
+        return handler
+
+    chat_format = types.ModuleType("llama_cpp.llama_chat_format")
+    chat_format.chat_formatter_to_chat_completion_handler = handler_from
+    package = types.ModuleType("llama_cpp")
+    package.__version__, package.llama_chat_format = "0.3.38", chat_format
+    monkeypatch.setitem(sys.modules, "llama_cpp", package)
+    monkeypatch.setitem(sys.modules, "llama_cpp.llama_chat_format", chat_format)
+    request = {"messages": copy.deepcopy(_AFTER_A_TOOL_RESULT), "tools": [_tool("get_time")]}
+    for template, switch, opened in ((GEMMA4_TEMPLATE, True, "<|channel>thought\n"), (GEMMA4_TEMPLATE, False, ""),
+                                     (GOOGLE_GEMMA4_TEMPLATE, True, "")):
+        render = _vendor_render(template)
+
+        def formatter(**kwargs):
+            return SimpleNamespace(prompt=render(**{key: value for key, value in kwargs.items() if value is not None},
+                                                 enable_thinking=switch), added_special=True)
+
+        model = SimpleNamespace(chat_handler=handler_from(formatter), chat_format="", _chat_handlers={},
+                                n_ctx=lambda: 80000, tokenize=lambda text, **_kwargs: list(range(len(text) // 4)))
+        result = measure_chat_input(model, request)
+        assert result["supported"] and result["opened_thought"] == opened, template.name
+        assert "What time is it?" not in json.dumps(result)
 
 
 GEMMA4_STAYS_TEXT = [
-    "Gemma calls a tool as <|tool_call>call:get_time{}<tool_call|> and then reads the result.",  # quoted in prose
-    "Write <|tool_call> first.<|tool_call>call:get_time{}<tool_call|>",  # the first opener starts the calls: a quote
-    "<|tool_call>call:get_time{}<tool_call|> Done.",  # text after the calls
-    "<|tool_call>call:get_time{}<tool_call|> and <|tool_call>call:get_time{}<tool_call|>",  # text between calls
+    "<|tool_call>call:get_time{}<tool_call|> Done.",  # words after the calls
+    "<|tool_call>call:get_time{}<tool_call|> and <|tool_call>call:get_time{}<tool_call|>",  # words between calls
     f"<|tool_call>call:get_time{{city:{Q}Par",  # cut inside a string
     f"<|tool_call>call:get_time{{city:{Q}Paris{Q}}}",  # no closing marker
     "<|tool_call>get_time{}<tool_call|>",  # no call: keyword
@@ -983,64 +1039,120 @@ GEMMA4_STAYS_TEXT = [
     "<|tool_call>call:get_time{city:Paris}<tool_call|>",  # a bare word is no value
     "<|tool_call>call:rm_rf{}<tool_call|>",  # an undeclared name
     "<|tool_call>call:get_time{}<tool_call|><|tool_call>call:rm_rf{}<tool_call|>",  # one undeclared name refuses all
-    '<tool_call>\n{"name": "get_time", "arguments": {}}\n</tool_call><|tool_call>call:get_time{}<tool_call|>',  # mixed
-    '<|tool_call>call:get_time{}<tool_call|><tool_call>\n{"name": "get_time", "arguments": {}}\n</tool_call>',  # mixed
-    "<|channel>thought\nI will call <|tool_call>call:get_time{}<tool_call|> later<channel|>It is noon.",  # ends a thought
+    GCALL + "\n" + QCALL,  # a mixed batch (review gtc-r2, Astra #2)
+    # Keys the template would print back as other keys (Astra #4): structure, a delimiter, an edge space, a quote.
+    f"<|tool_call>call:get_time{{{Q}x:1,y{Q}:2}}<tool_call|>",
+    f"<|tool_call>call:get_time{{headers:{{{Q}accept:lang{Q}:{Q}en{Q}}}}}<tool_call|>",
+    f"<|tool_call>call:get_time{{{Q}a,b{Q}:1}}<tool_call|>",
+    f"<|tool_call>call:get_time{{{Q}[a]{Q}:1}}<tool_call|>",
+    f"<|tool_call>call:get_time{{{Q}a{{b}}{Q}:1}}<tool_call|>",
+    f"<|tool_call>call:get_time{{{Q} a{Q}:1}}<tool_call|>",
+    f"<|tool_call>call:get_time{{'\"a\"':1}}<tool_call|>",
+    f"<|tool_call>call:get_time{{{Q}{Q}:1}}<tool_call|>",
+    f"<|tool_call>call:get_time{{a{Q}b:1}}<tool_call|>",
 ]
 
 
 @pytest.mark.parametrize("reply", GEMMA4_STAYS_TEXT)
-def test_a_gemma4_call_that_is_not_whole_declared_and_last_stays_the_replys_text(reply):
-    from ouroboros.llm import LLMClient
-
-    msg = {"role": "assistant", "content": reply, "tool_calls": []}
-    assert LLMClient._parse_tool_calls_from_content(msg, {"get_time"}) is msg
-
-
-def test_a_call_counts_only_by_a_name_the_request_declared():
-    from ouroboros.llm import LLMClient
-
-    for reply in ("<|tool_call>call:get_time{}<tool_call|>", "<tool_call>\n<function=get_time>\n</function>\n</tool_call>"):
-        msg = {"role": "assistant", "content": reply, "tool_calls": []}
-        assert LLMClient._parse_tool_calls_from_content(msg, set()) is msg
-        assert _calls(LLMClient._parse_tool_calls_from_content(msg, {"get_time"})) == [("get_time", {})]
+def test_a_gemma4_reply_that_is_not_only_whole_declared_calls_is_its_text_verbatim(tmp_path, monkeypatch, reply):
+    ask = _local_lane(tmp_path, monkeypatch, [reply])
+    message, _payload = ask([{"role": "user", "content": "go"}], [_tool("get_time")])
+    assert _shown(message) == (reply, "", [])
 
 
-def test_gemma4_words_before_a_call_reach_progress_as_its_narration():
-    """A Gemma 4 call's words have no place in its template's history (it renders content after the tool responses,
-    ending the turn), so they live in the display projection, which progress reads as the model's words."""
-    from ouroboros.llm import LLMClient
-    from ouroboros.loop_messages import _emit_round_progress
-
-    parsed = LLMClient._parse_tool_calls_from_content(
-        {"role": "assistant", "content": "Let me check the time.<|tool_call>call:get_time{}<tool_call|>"}, {"get_time"})
-    shown, trace = [], {"reasoning_notes": []}
-    _emit_round_progress(parsed["content"], parsed, lambda text, **meta: shown.append((text, meta)), trace)
-    assert (parsed["content"], _calls(parsed)) == (None, [("get_time", {})])
-    assert shown == [("Let me check the time.", {"narration": True})]
-
-
-def _as_the_vendor_reads(payload):
-    """The rows llama-cpp-python 0.3.38's request model keeps (``llama_types.py``): an assistant's content and calls, a
-    tool result's call id; and the template arguments the owned server hands the formatter."""
-    kept = {"assistant": ("role", "content", "tool_calls"), "tool": ("role", "content", "tool_call_id")}
-    rows = [{key: row[key] for key in kept.get(row["role"], ("role", "content")) if key in row}
-            for row in payload["messages"]]
-    return {"messages": rows, "tools": payload.get("tools"),
-            **((payload.get("extra_body") or {}).get("chat_template_kwargs") or {})}
+def test_a_gemma4_reply_is_read_strictly_in_its_templates_order():
+    """Thought then calls: the calls; thought then words: the words; words then a call: the text, which the Gemma 4
+    reader leaves to the reader every other reply goes to; an undeclared tool: the text, verbatim."""
+    thought = "<|channel>thought\nI need the time.<channel|>"
+    assert _read(thought + GCALL) == ("", "I need the time.", [("get_time", {})])
+    assert _read(thought + "\n\n" + GCALL + "\n" + GCALL + "\n") == ("", "I need the time.", [("get_time", {})] * 2)
+    assert _read(thought + "It is noon.") == ("It is noon.", "I need the time.", [])
+    assert _read(thought + "Let me check." + GCALL) == ("Let me check." + GCALL, "I need the time.", [])
+    assert _read(thought + "<|channel>thought\nAnd the date.<channel|>" + GCALL) == (
+        "", "I need the time.\n\nAnd the date.", [("get_time", {})])
+    assert _read("<|channel>thought\nStill planning") == ("", "Still planning", [])
+    assert _read("Let me check." + GCALL) is None and _read("  \n" + GCALL) == ("", "", [("get_time", {})])
+    assert _read(thought + GCALL, declared=()) == (GCALL, "I need the time.", [])
+    assert _read(GCALL + "<channel|>") == ("", "", [("get_time", {})])  # the runtime's trailing empty channels
+    assert _read(GCALL + "<|channel>thought\n<channel|>") == ("", "", [("get_time", {})])
+    assert _read(GCALL, tool_choice="none") == (GCALL, "", [])
+    assert _read("<channel|>" + GCALL) is None  # a closer opens nothing: not this grammar's first marker
 
 
-def test_a_parsed_gemma4_call_goes_back_as_the_model_wrote_it_and_the_next_round_continues(tmp_path, monkeypatch):
-    """The return path through the lane and the owned server's formatter call: the template is handed the call's
-    arguments as an object, so the next prompt holds the call byte for byte as generated (keys sorted, strings in
-    the delimiter) where the JSON text would read ``call:read_file{"limit": 20, …}``; its words stay on display only;
-    and with nothing added after a result, the next round's prompt continues the last one exactly."""
+@pytest.mark.parametrize("reply", [
+    "> Example: " + GCALL,
+    "Example from the manual:\n\n    " + GCALL,
+    "```\n" + GCALL + "\n```",
+    "<|channel>thought\nThe manual says:\n```\n" + GCALL + "\n```\n<channel|>```\n" + GCALL + "\n```",
+    "<|channel>thought\nAn example: <channel|>> " + GCALL,
+], ids=["blockquote", "indented-code", "fence", "thought-then-fence", "thought-then-blockquote"])
+def test_a_markdown_example_of_a_call_is_text(tmp_path, monkeypatch, reply):
+    """Review gtc-r2, Astra #1: a call shown in Markdown never runs."""
+    ask = _local_lane(tmp_path, monkeypatch, [reply])
+    message, _payload = ask([{"role": "user", "content": "Show the notation."}], [_tool("get_time")])
+    assert _calls(message) == [] and reply.endswith(message["content"])
+
+
+def test_a_refused_call_keeps_its_whole_text_with_no_reasoning_read_out_of_it(tmp_path, monkeypatch):
+    """Review gtc-r2, Astra #5: a refused Gemma 4 call is the reply's text whole; no other grammar reads it again."""
+    raw = f"<|tool_call>call:note{{text:{Q}line one\n</think>\nline two{Q}}}<tool_call|>"
+    ask = _local_lane(tmp_path, monkeypatch, [raw, raw])
+    refused, _payload = ask([{"role": "user", "content": "Note it."}], [_tool("get_time")])
+    assert (refused["content"], refused.get("reasoning_content"), _calls(refused)) == (raw, None, [])
+    called, _payload = ask([{"role": "user", "content": "Note it."}], [_tool("note")])
+    assert _calls(called) == [("note", {"text": "line one\n</think>\nline two"})]
+
+
+def test_a_request_that_forbids_tools_gets_a_gemma4_call_as_text(tmp_path, monkeypatch):
+    """``tool_choice`` none, as llama.cpp reads it (b12421 gemma4.cpp:354); a Qwen reply is read as the target reads
+    it, whatever ``tool_choice`` says."""
+    ask = _local_lane(tmp_path, monkeypatch, [GCALL, GCALL, QCALL])
+    for choice, expected in (("none", (GCALL, "", [])), ("auto", ("", "", [("get_time", {})]))):
+        message, payload = ask([{"role": "user", "content": "Give the notation."}], [_tool("get_time")],
+                               tool_choice=choice)
+        assert (payload["tool_choice"], _shown(message)) == (choice, expected)
+    message, _payload = ask([{"role": "user", "content": "Give the notation."}], [_tool("get_time")],
+                            tool_choice="none")
+    assert _calls(message) == [("get_time", {})]
+
+
+@pytest.mark.parametrize("reply", [
+    "<channel|> " * 32000,  # a looping small model's stray closers
+    "<|channel>thought x<channel|>" * 32000 + "Answer",
+    "<|channel>thought x<channel|>" * 32000 + GCALL,
+    "<|channel>thought\n<channel|>" * 32000 + "x",
+    "<|channel>thought" + " " * 300000 + "x",
+    "<|tool_call>call: x " * 20000 + GCALL,
+    GCALL * 20000,
+    GCALL + "<channel|>" * 32000,
+    "<|tool_call>call:get_time{a:" + "[" * 5000 + "]" * 5000 + "}<tool_call|>",  # past the recursion limit: text
+    "<|tool_call>call:get_time{" + f"{Q}k{Q}:1," * 20000 + "z:1}<tool_call|>",
+], ids=["stray-closers", "thoughts", "thoughts-then-call", "empty-thoughts", "open-thought-then-spaces",
+        "named-calls", "calls", "call-then-closers", "deep-array", "quoted-keys"])
+def test_gemma4_replies_are_read_in_linear_time(reply):
+    """The reader peels thoughts, finds markers and parses values by index, never by repeated slicing, searching or
+    backtracking, so a looping small model's output costs one pass. The budget is this process's CPU time."""
+    import time
+
+    from ouroboros.local_reply_grammar import read_gemma4_reply
+
+    for opened in ("", "<|channel>thought\n"):
+        began = time.process_time()
+        read_gemma4_reply({"content": reply}, [_tool("get_time")], opened=opened)
+        assert time.process_time() - began < 0.5
+
+
+def test_a_gemma4_call_goes_back_as_the_model_wrote_it_and_the_next_round_continues(tmp_path, monkeypatch):
+    """The return path through the lane and the owned server's formatter call: the template gets the reader's call as
+    an object, so the next prompt holds the call byte for byte as generated (keys sorted, strings in the delimiter)
+    where the JSON text would read ``call:read_file{"limit": 20, …}``; with nothing added after a result, the next
+    round's prompt continues the last one exactly."""
     from ouroboros.local_model_server import served_formatter_call
 
     template = served_formatter_call(_vendor_render(GEMMA4_TEMPLATE))
     first = f"<|tool_call>call:read_file{{limit:20,path:{Q}/tmp/a b,c}}.txt{Q}}}<tool_call|>"
     second = f"<|tool_call>call:read_file{{path:{Q}заметки/a.md{Q}}}<tool_call|>"
-    ask = _local_lane(tmp_path, monkeypatch, [f"Let me read it.{first}", second, "Both are read."])
+    ask = _local_lane(tmp_path, monkeypatch, [first, second, "Both are read."])
     tools = [_tool("read_file", {"path": {"type": "string"}, "limit": {"type": "integer"}})]
     rows, prompts = [{"role": "user", "content": "Read both files."}], []
     for result in ("one", "two", None):
@@ -1053,39 +1165,18 @@ def test_a_parsed_gemma4_call_goes_back_as_the_model_wrote_it_and_the_next_round
     assert prompts[2].startswith(prompts[1] + second)
 
 
-def test_a_template_that_interpolates_the_arguments_prints_the_json_it_printed_before(tmp_path):
-    """Objects go first, but print as their JSON text (``ReplayedArguments``): a template that interpolates
-    ``{{ function.arguments }}`` renders the JSON the wire carried, not a Python dict, while one that reads keys gets
-    the mapping (review gtc-r1, Astra #7; on the council's 173 templates none renders worse than with the text)."""
-    from ouroboros.llm import LLMClient
-    from ouroboros.local_model_server import served_formatter_call
-
-    printing, keyed = tmp_path / "printing.jinja", tmp_path / "keyed.jinja"
-    printing.write_text('{% for m in messages %}{% if m.tool_calls %}<tool_call>{"name": '
-                        '"{{ m.tool_calls[0].function.name }}", "arguments": {{ m.tool_calls[0].function.arguments }}}'
-                        '</tool_call>{% endif %}{% endfor %}', encoding="utf-8")
-    keyed.write_text("{% for m in messages %}{% if m.tool_calls %}{% for k, v in m.tool_calls[0].function.arguments"
-                     "|items %}{{ k }}={{ v }};{% endfor %}{% endif %}{% endfor %}", encoding="utf-8")
-    args = {"enabled": True, "path": "заметки/a.md"}
-    rows = [{"role": "user", "content": "U"}, {"role": "assistant", "content": "", "tool_calls": [
-        {"id": "abc", "type": "function", "function": {"name": "get_time", "arguments": json.dumps(args)}}]}]
-    printed = served_formatter_call(_vendor_render(printing))(None, messages=rows)
-    assert printed == '<tool_call>{"name": "get_time", "arguments": ' + json.dumps(args) + '}</tool_call>'
-    assert _calls(LLMClient._parse_tool_calls_from_content({"content": printed}, {"get_time"})) == [("get_time", args)]
-    assert served_formatter_call(_vendor_render(keyed))(None, messages=rows) == "enabled=True;path=заметки/a.md;"
-
-
 def test_with_reasoning_on_the_thought_the_template_opens_is_read_and_each_call_goes_back_whole(tmp_path, monkeypatch):
     """Effort medium asks Gemma 4's template to reason: it opens the system turn with ``<|think|>`` and, after a tool
-    response, ends the prompt inside a thought the reply then closes. That thought is the call's reasoning, and the
-    call itself goes back as written."""
+    response, ends the prompt inside a thought the reply then closes (the count reports it). That thought is the
+    call's reasoning, and the call itself goes back as written."""
     from ouroboros.local_model_server import served_formatter_call
 
     template = served_formatter_call(_vendor_render(GEMMA4_TEMPLATE))
     first = f"<|tool_call>call:read_file{{path:{Q}a.md{Q}}}<tool_call|>"
     second = f"<|tool_call>call:read_file{{path:{Q}b.md{Q}}}<tool_call|>"
     ask = _local_lane(tmp_path, monkeypatch, [f"<|channel>thought\nFirst a.md.<channel|>{first}",
-                                              f"Now b.md.<channel|>{second}", "Both are read."])
+                                              f"Now b.md.<channel|>{second}", "Both are read."],
+                      template=GEMMA4_TEMPLATE)
     tools = [_tool("read_file", {"path": {"type": "string"}})]
     rows, prompts, replies = [{"role": "user", "content": "Read both files."}], [], []
     for result in ("one", "two", None):
@@ -1097,20 +1188,21 @@ def test_with_reasoning_on_the_thought_the_template_opens_is_read_and_each_call_
     assert prompts[0].startswith("<bos><|turn>system\n<|think|>\n")
     assert prompts[1].endswith(f"<|tool_response>response:read_file{{value:{Q}one{Q}}}<tool_response|>"
                                "<|channel>thought\n")
-    assert [(_shown(message)[1:]) for message in replies[:2]] == [
-        ("First a.md.", [("read_file", {"path": "a.md"})]), ("Now b.md.", [("read_file", {"path": "b.md"})])]
+    assert [_shown(message) for message in replies[:2]] == [
+        ("", "First a.md.", [("read_file", {"path": "a.md"})]), ("", "Now b.md.", [("read_file", {"path": "b.md"})])]
     assert first in prompts[1] and second in prompts[2]
 
 
 def test_in_the_loops_shape_the_next_prompt_continues_the_last_and_the_call_follows_as_written(tmp_path, monkeypatch):
     """Every loop round ends in a user row (the round's facts), so the template opens no thought and renders no past
     one: with Main reasoning, the next prompt starts with the last, then the call exactly as the model wrote it; only
-    the thought before it is evaluated again (review gtc-r1: Astra #8, Fable F5)."""
+    the thought before it is evaluated again."""
     from ouroboros.local_model_server import served_formatter_call
 
     template = served_formatter_call(_vendor_render(GEMMA4_TEMPLATE))
     call = f"<|tool_call>call:read_file{{path:{Q}a.md{Q}}}<tool_call|>"
-    ask = _local_lane(tmp_path, monkeypatch, [f"<|channel>thought\nRead a.md first.<channel|>{call}", "Done."])
+    ask = _local_lane(tmp_path, monkeypatch, [f"<|channel>thought\nRead a.md first.<channel|>{call}", "Done."],
+                      template=GEMMA4_TEMPLATE)
     tools = [_tool("read_file", {"path": {"type": "string"}})]
     rows = [{"role": "user", "content": "Read a.md."}, {"role": "user", "content": "[facts of round 1]"}]
     message, payload = ask(rows, tools, effort="medium")
@@ -1123,10 +1215,121 @@ def test_in_the_loops_shape_the_next_prompt_continues_the_last_and_the_call_foll
     assert message["reasoning"] == "Read a.md first." and "Read a.md first." not in second
 
 
+def test_a_gemma4_calls_replayed_arguments_print_as_their_json_and_name_their_own_keys(tmp_path):
+    """Review gtc-r2, Astra #7 and Opus N5: a template that interpolates a reader's call's arguments prints the JSON the
+    wire carried; one that reads ``arguments.text`` gets the argument named text, or its default, never that JSON.
+    Only the Gemma 4 reader's calls are objects: any other call keeps the text the target hands the template."""
+    from ouroboros.local_model_server import served_formatter_call
+
+    path = tmp_path / "template.jinja"
+    path.write_text("{% for m in messages %}{% for c in m.tool_calls or [] %}"
+                    "{{ c.function.arguments.text|default('missing') }}|{{ c.function.arguments }};"
+                    "{% endfor %}{% endfor %}", encoding="utf-8")
+    with_text, without = json.dumps({"text": "hello", "count": 2}), json.dumps({"count": 2})
+    rows = [{"role": "user", "content": "U"}, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": "note", "arguments": arguments}}
+        for call_id, arguments in (("call_gemma4_0", with_text), ("call_gemma4_1", without),
+                                   ("call_local_0", with_text))]}]
+    rendered = served_formatter_call(_vendor_render(path))(None, messages=rows)
+    assert rendered == f"hello|{with_text};missing|{without};missing|{with_text};"
+
+
+def _the_targets_formatter_call(render):
+    """The target's ``local_model_server.served_formatter_call`` (origin/ouroboros 3f6eb1e03), written out: the messages
+    as given, and every call's JSON-object arguments as objects only if the template fails on them."""
+    def call(self, *, messages, **kwargs):
+        try:
+            return render(self, messages=messages, **kwargs)
+        except Exception:
+            objects = [{**message, "tool_calls": [{**call, "function": {**call["function"], "arguments": json.loads(
+                call["function"]["arguments"])}} for call in message["tool_calls"]]} if message.get("tool_calls")
+                else message for message in messages]
+            return render(self, messages=objects, **kwargs)
+
+    return call
+
+
+_READ_FILE_XML = "<tool_call>\n<function=read_file>\n<parameter=path>\n/x\n</parameter>\n</function>\n</tool_call>"
+_READ_FILE_JSON = '<tool_call>\n{"name": "read_file", "arguments": {"path": "/x", "limit": 3}}\n</tool_call>'
+_N1 = "The test expects <|tool_call>call:get_time{}<tool_call|> to be read as a call; I'll open the file."
+# Each reply and what the target's lane returns for it (origin/ouroboros 3f6eb1e03, ``llm_local._chat_local``):
+# content, the reasoning beside calls, the reasoning beside an answer, the calls.
+QWEN_CORPUS = [
+    ("Hello. I am Ouroboros.", ("Hello. I am Ouroboros.", None, None, [])),
+    ("I am greeting my human.\n</think>\n\nHello.", ("Hello.", None, "I am greeting my human.", [])),
+    ("<think>\nA greeting.\n</think>\n\nHello.", ("Hello.", None, "A greeting.", [])),
+    ("\n</think>\n\nHi again.", ("Hi again.", None, None, [])),
+    ("Gemma closes a thought with <channel|> after its reasoning.\n</think>\n\nThe closer is `<channel|>`.",
+     ("The closer is `<channel|>`.", None, "Gemma closes a thought with <channel|> after its reasoning.", [])),
+    ("Gemma 4 ends a thought with `<channel|>`; that is all.",
+     ("Gemma 4 ends a thought with `<channel|>`; that is all.", None, None, [])),
+    ("Read it.\n</think>\n" + _READ_FILE_XML, (None, "Read it.", None, [("read_file", {"path": "/x"})])),
+    (_READ_FILE_JSON, (None, None, None, [("read_file", {"path": "/x", "limit": 3})])),
+    ("Both.\n</think>\n\n" + _READ_FILE_XML + "\n" + _READ_FILE_JSON,
+     (None, "Both.", None, [("read_file", {"path": "/x"}), ("read_file", {"path": "/x", "limit": 3})])),
+    ("Let me check.\n" + _READ_FILE_XML, ("Let me check.\n" + _READ_FILE_XML, None, None, [])),
+    # Review gtc-r2, Opus N1 and Fable N1: a thought the template opened quotes a whole Gemma 4 call, then a real call.
+    (_N1 + "\n</think>\n\n" + _READ_FILE_XML, (None, _N1, None, [("read_file", {"path": "/x"})])),
+    ("The test expects `<|tool_call>call:get_time{}<tool_call|>` to be read as a call.\n</think>\n\n" + _READ_FILE_XML,
+     (None, "The test expects `<|tool_call>call:get_time{}<tool_call|>` to be read as a call.", None,
+      [("read_file", {"path": "/x"})])),
+    ("The failing vector is <|tool_call>call:get_time{}<tool_call|>; I should read the test.\n</think>\n\n"
+     + _READ_FILE_XML, (None, "The failing vector is <|tool_call>call:get_time{}<tool_call|>; I should read the test.",
+                        None, [("read_file", {"path": "/x"})])),
+    ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML,
+     ("Not `<|tool_call>call:get_time{}<tool_call|>` but:\n" + _READ_FILE_XML, None, None, [])),
+    ("<think>\nplan\n</think>\n" + _READ_FILE_XML + "\nDone.", (_READ_FILE_XML + "\nDone.", None, "plan", [])),
+]
+
+
+@pytest.mark.parametrize("reply,expected", QWEN_CORPUS, ids=[f"reply-{i}" for i in range(len(QWEN_CORPUS))])
+@pytest.mark.parametrize("name", sorted(QWEN_TEMPLATES))
+def test_a_qwen_reply_is_read_and_goes_back_exactly_as_the_target_reads_and_renders_it(tmp_path, monkeypatch, name,
+                                                                                    reply, expected):
+    """The owner's choice for this reader: the shipped presets' parsing does not change by a byte. On each shipped
+    preset's template and the stand's, the reply reads as the target reads it, and the next request, its call
+    replayed, renders byte for byte as the target's formatter call renders it; the one change on that wire is the
+    documented switch Main's own work sends (``enable_thinking`` true at medium)."""
+    from ouroboros.local_model_server import served_formatter_call
+
+    render = _vendor_render(QWEN_TEMPLATES[name])
+    tools = [_tool("read_file", {"path": {"type": "string"}, "limit": {"type": "integer"}}), _tool("get_time")]
+    ask = _local_lane(tmp_path, monkeypatch, [reply, reply], template=QWEN_TEMPLATES[name])
+    rows = [{"role": "user", "content": "Read /x."}]
+    message, payload = ask(rows, tools)
+    assert (message["content"], message.get("reasoning"), message.get("reasoning_content"), _calls(message)) == expected
+    assert set(message) <= {"role", "content", "tool_calls", "reasoning", "reasoning_content"}
+    follow = rows + [message] + [{"role": "tool", "tool_call_id": call["id"], "content": "ok"}
+                                 for call in message.get("tool_calls") or []]
+    _next, payload = ask(follow, tools)
+    vendor = _as_the_vendor_reads(payload)
+    assert served_formatter_call(render)(None, **vendor) == _the_targets_formatter_call(render)(None, **vendor)
+    assert payload.get("extra_body") == {"chat_template_kwargs": {"enable_thinking": True}}
+
+
+@pytest.mark.parametrize("reply,expected,targets", [
+    ("<|channel>thought is how Gemma opens; I am Qwen.\n</think>\n\nAnswer: no.",
+     ("", "is how Gemma opens; I am Qwen.\n</think>\n\nAnswer: no.", []),
+     ("Answer: no.", "<|channel>thought is how Gemma opens; I am Qwen.", [])),
+    ("<|channel>thought opens, <channel|> closes.\n</think>\n\nAnswer: both.",
+     ("closes.\n</think>\n\nAnswer: both.", "opens,", []),
+     ("Answer: both.", "<|channel>thought opens, <channel|> closes.", [])),
+], ids=["thought-never-closed", "thought-closed"])
+def test_a_reply_whose_first_marker_is_gemma4s_is_read_by_its_reader_whatever_wrote_it(tmp_path, monkeypatch, reply,
+                                                                                    expected, targets):
+    """Review gtc-r2, Opus N2: a Qwen reply whose reasoning starts with Gemma 4's opener. The reader engages on the
+    reply's first marker, and no prompt opened a Gemma 4 thought, so it reads the reply as Gemma 4's; the target
+    splits it at ``</think>`` (``targets``). The r3 report names this departure from a byte-equal Qwen path."""
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=QWEN_TEMPLATES["qwen36-35b-a3b"])
+    message, _payload = ask([{"role": "user", "content": "go"}], [_tool("get_time")])
+    assert _shown(message) == expected != targets
+
+
 def test_setups_test_reads_a_gemma4_call_in_the_mode_main_works_in(monkeypatch, tmp_path):
-    """The Settings and setup Test reads its tool-call reply through the lane's own reader, and asks it in Main's mode:
-    the template switch at the owner's working effort (true at medium, false at none), so a Gemma 4 call passes as
-    Main gets it, after a thought, with or without the empty channel Gemma 4 may write first."""
+    """The Settings and setup Test reads its tool-call reply through the lane's two readers, and asks it in Main's
+    mode: the template switch at the owner's working effort (true at medium, false at none) with room for the thought
+    a reasoning model writes first, so a Gemma 4 call passes as Main gets it, after a thought or after the empty one
+    Gemma 4 writes with reasoning off; a Qwen call as before."""
     from ouroboros import config, llm_attempt, settings_scales
     from ouroboros import model_concurrency as mc
     from ouroboros.local_model_probe import run_tool_calling_test
@@ -1139,9 +1342,11 @@ def test_setups_test_reads_a_gemma4_call_in_the_mode_main_works_in(monkeypatch, 
     mc.reset_for_tests()
     sent = []
     for effort, switch, call in (
-            ("medium", True, "<|channel>thought\nThe tool tells the time.<channel|><|tool_call>call:get_time{}<tool_call|>"),
-            ("medium", True, "<|tool_call>call:get_time{}<tool_call|>"),
-            ("none", False, "<|channel>thought\n<channel|><|tool_call>call:get_time{}<tool_call|>")):
+            ("medium", True, "<|channel>thought\nThe tool tells the time.<channel|>" + GCALL),
+            ("medium", True, GCALL),
+            ("none", False, "<|channel>thought\n<channel|>" + GCALL),
+            ("medium", True, "The tool tells the time.\n</think>\n\n<tool_call>\n<function=get_time>\n</function>\n"
+                             "</tool_call>")):
         monkeypatch.setattr(settings_scales, "effort_range", lambda settings=None, effort=effort: {
             "min": "low", "recommended": effort, "max": "high"})
 
@@ -1161,190 +1366,4 @@ def test_setups_test_reads_a_gemma4_call_in_the_mode_main_works_in(monkeypatch, 
         assert (result["tool_call_ok"], result["success"], result["details"]) == (True, True, "All tests passed")
         chat, tool = sent[-2:]
         assert "extra_body" not in chat and tool["extra_body"] == {"chat_template_kwargs": {"enable_thinking": switch}}
-
-
-# --- Reasoning only where the grammar puts it; calls only outside quotations (review gtc-r1, 2026-12-02) ------------
-
-GCALL = "<|tool_call>call:get_time{}<tool_call|>"
-QCALL = '<tool_call>{"name": "get_time", "arguments": {}}</tool_call>'
-
-
-@pytest.mark.parametrize("reply,effort,expected", [
-    # Qwen 3.5 reasoning the template opened, which names a Gemma 4 marker before its own closing line.
-    ("Gemma closes a thought with <channel|> after its reasoning.\n</think>\n\nThe closer is `<channel|>`.", "medium",
-     ("The closer is `<channel|>`.", "Gemma closes a thought with <channel|> after its reasoning.")),
-    ("Gemma writes <|channel>thought before its answer.\n</think>\n\nAnswer: it opens a channel.", "medium",
-     ("Answer: it opens a channel.", "Gemma writes <|channel>thought before its answer.")),
-    ("I am checking the spelling `<|channel>`.\n</think>\nFinal answer.", "medium",
-     ("Final answer.", "I am checking the spelling `<|channel>`.")),
-    # Answers without reasoning that name a marker, in prose, in code or inside JSON.
-    ("Gemma 4 ends a thought with `<channel|>`; that is all.", "none",
-     ("Gemma 4 ends a thought with `<channel|>`; that is all.", "")),
-    ("Gemma ends a thought with <channel|> and then answers.", "none",
-     ("Gemma ends a thought with <channel|> and then answers.", "")),
-    ('{"summary": "The reader ends a thought at <channel|> and reads on.", "files": ["a.py"]}', "none",
-     ('{"summary": "The reader ends a thought at <channel|> and reads on.", "files": ["a.py"]}', "")),
-    ("```\nanswer = text.split('<channel|>')[1]\n```", "none", ("```\nanswer = text.split('<channel|>')[1]\n```", "")),
-], ids=["qwen-names-closer", "qwen-names-opener", "qwen-names-opener-in-code", "code", "prose", "json", "fence"])
-def test_a_plain_answer_that_names_a_gemma4_marker_reads_as_it_did_before(tmp_path, monkeypatch, reply, effort,
-                                                                         expected):
-    """On every shipped (Qwen) preset an answer that merely names Gemma 4's channel markers is read as before this
-    reader existed (``_split_leading_reasoning``): reasoning only where its grammar puts it, never cut at a mention."""
-    ask = _local_lane(tmp_path, monkeypatch, [reply])
-    message, _payload = ask([{"role": "user", "content": "go"}], effort=effort)
-    assert (message["content"], message.get("reasoning_content", "")) == expected
-    if expected[0].startswith("{"):
-        json.loads(message["content"])
-
-
-@pytest.mark.parametrize("raw", [
-    '<|tool_call>call:unlisted{note:<|"|>before<channel|>after<|"|>}<tool_call|>',
-    '<tool_call>' + json.dumps({"name": "unlisted", "arguments": {"note": "before<channel|>after"}}) + '</tool_call>',
-], ids=["gemma", "qwen"])
-def test_a_refused_call_keeps_its_whole_text(tmp_path, monkeypatch, raw):
-    ask = _local_lane(tmp_path, monkeypatch, [raw])
-    message, _payload = ask([{"role": "user", "content": "Describe this notation."}], [_tool("get_time")])
-    assert (_calls(message), message["content"], message.get("reasoning_content")) == ([], raw, None)
-
-
-@pytest.mark.parametrize("layout", ["> ", "    ", "```\n", "> Note:\n> "],
-                         ids=["blockquote", "indented-code", "open-fence", "quoted-paragraph"])
-@pytest.mark.parametrize("call", [GCALL, QCALL], ids=["gemma", "qwen"])
-def test_a_call_that_markdown_quotes_stays_text(call, layout):
-    from ouroboros.llm import LLMClient
-
-    msg = {"role": "assistant", "content": "Example from the manual.\n\n" + layout + call}
-    assert LLMClient._parse_tool_calls_from_content(msg, {"get_time"}) is msg
-    plain = {"role": "assistant", "content": "Let me check.\n" + call}  # words then a call: a call
-    assert _calls(LLMClient._parse_tool_calls_from_content(plain, {"get_time"})) == [("get_time", {})]
-
-
-@pytest.mark.parametrize("reply", [QCALL + "<channel|>" + GCALL, GCALL + "\n</think>\n" + QCALL],
-                         ids=["qwen-then-gemma", "gemma-then-qwen"])
-def test_a_whole_call_of_the_other_grammar_before_the_calls_keeps_the_text(tmp_path, monkeypatch, reply):
-    """No closer turns the first of two grammars' calls into reasoning so that the second runs alone."""
-    ask = _local_lane(tmp_path, monkeypatch, [reply])
-    message, _payload = ask([{"role": "user", "content": "test"}], [_tool("get_time")])
-    assert (_calls(message), message.get("reasoning")) == ([], None)
-
-
-@pytest.mark.parametrize("reply,declared,words", [
-    ("Use <|tool_call> no.\n" + QCALL, "get_time", "Use <|tool_call> no."),
-    ('Replace `<tool_call>` here.<|tool_call>call:edit_file{path:<|"|>a.py<|"|>}<tool_call|>', "edit_file",
-     "Replace `<tool_call>` here."),
-], ids=["qwen-call", "gemma-call"])
-def test_the_other_grammars_marker_named_in_the_words_is_words(reply, declared, words):
-    from ouroboros.llm import LLMClient
-    from ouroboros.llm_messages import DISPLAY_KEY
-
-    parsed = LLMClient._parse_tool_calls_from_content({"role": "assistant", "content": reply}, {declared})
-    assert [name for name, _ in _calls(parsed)] == [declared]
-    assert (parsed["content"] or parsed[DISPLAY_KEY]["text"]) == words
-
-
-def test_a_marker_quoted_inside_a_closed_thought_is_the_thoughts_own_words(tmp_path, monkeypatch):
-    thought = "The manual spells it `<|tool_call>`."
-    ask = _local_lane(tmp_path, monkeypatch, ["<|channel>thought\n" + thought + "\n<channel|>" + GCALL])
-    message, _payload = ask([{"role": "user", "content": "What time is it?"}], [_tool("get_time")])
-    assert (_calls(message), message["reasoning"]) == ([("get_time", {})], thought)
-
-
-def test_qwen_words_keep_a_literal_think_example_and_a_call_cut_short_reasoning_is_reasoning():
-    from ouroboros.llm import LLMClient
-
-    prose = "In XML, `<think>sample</think>` is literal."
-    parsed = LLMClient._parse_tool_calls_from_content({"content": prose + "\n" + QCALL}, {"get_time"})
-    assert (_calls(parsed), parsed["content"], parsed.get("reasoning")) == ([("get_time", {})], prose, None)
-    for reply in ("plan it</think>" + QCALL, "<think>plan it\n" + QCALL):  # closed on its line; never closed
-        parsed = LLMClient._parse_tool_calls_from_content({"content": reply}, {"get_time"})
-        assert (_calls(parsed), parsed["content"], parsed["reasoning"]) == ([("get_time", {})], None, "plan it")
-
-
-@pytest.mark.parametrize("call", [GCALL, QCALL], ids=["gemma", "qwen"])
-def test_a_request_that_forbids_tools_gets_its_text_whole(tmp_path, monkeypatch, call):
-    """``tool_choice`` none with tools in the catalog: the reply is text, as llama.cpp reads it (b12421 gemma4.cpp:354)."""
-    from ouroboros import llm_local, local_model, usage_accounting as ua
-    from ouroboros.llm import LLMClient
-
-    sent = []
-    client = LLMClient(api_key="unused")
-    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_context_evidence=lambda: {}))
-    monkeypatch.setattr(llm_local, "local_context_limits", lambda maximum, evidence=None: (0, maximum))
-    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
-        completions=SimpleNamespace(create=lambda **payload: sent.append(payload) or SimpleNamespace(model_dump=lambda: {
-            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": call}}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1}})))))
-    for choice, calls in (("none", []), ("auto", [("get_time", {})])):
-        with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="tool-choice")):
-            message, _usage = client.chat(messages=[{"role": "user", "content": "Give the notation."}], model="local",
-                                          use_local=True, tools=[_tool("get_time")], tool_choice=choice, max_tokens=64)
-        assert (sent[-1]["tool_choice"], _calls(message), message["content"]) == (
-            choice, calls, call if choice == "none" else None)
-
-
-@pytest.mark.parametrize("reply", [
-    "<channel|> " * 32000,  # a looping small model's stray closers
-    "Answer" + "<channel|>" * 32000,
-    "<|channel>thought x<channel|>" * 32000 + "Answer",
-    "<|channel>thought x<channel|>" * 32000 + "<|tool_call>call:get_time{}<tool_call|>",
-    "x" + "<|channel>thought\n<channel|>" * 32000,
-    "<|channel>thought" + " " * 300000 + "x",
-    "`<channel|>` " * 32000 + "<channel|>Answer",
-    "Use <|tool_call> now. " * 32000,
-    "<|tool_call>call: x " * 20000 + "<|tool_call>call:get_time{}<tool_call|>",
-    "<tool_call> x " * 20000 + '<tool_call>{"name": "get_time", "arguments": {}}</tool_call>',
-    "<|tool_call>call:get_time{}<tool_call|>" * 20000,
-    "<|tool_call>call:get_time{a:" + "[" * 5000 + "]" * 5000 + "}<tool_call|>",  # past the recursion limit: text
-    "<think>" * 8000,  # Qwen: an opener looping unclosed (the wrapper chain is read from the head once)
-    "<reasoning>" * 8000,
-], ids=["stray-closers", "answer-then-closers", "thoughts", "thoughts-then-call", "empty-thoughts",
-        "open-thought-then-spaces", "closers-in-code", "quoted-openers", "named-gemma-calls", "named-qwen-calls", "calls",
-        "deep-array", "unclosed-think", "unclosed-reasoning"])  # a whole parameter as the id outgrows Windows' limit
-@pytest.mark.parametrize("thought_open", [False, True], ids=["after-user", "after-tool"])
-def test_local_replies_are_read_in_linear_time(reply, thought_open):
-    """The reader peels channels, finds markers and parses values by index, never by repeated slicing, searching or
-    backtracking, so a looping small model's output costs one pass. The budget is this process's CPU time."""
-    import time
-
-    from ouroboros.llm import LLMClient
-    from ouroboros.local_reply_grammar import read_answer
-
-    for read in (lambda text: read_answer(text, thought_open=thought_open),
-                 lambda text: LLMClient._parse_tool_calls_from_content({"content": text}, {"get_time"},
-                                                                       thought_open=thought_open)):
-        began = time.process_time()
-        read(reply)
-        assert time.process_time() - began < 0.5
-
-
-def test_build_local_candidate_normalizes_malformed_historical_arguments_for_qwen_jinja():
-    """Outbound local candidate normalizes malformed/NaN/non-dict historical arguments so Qwen3.5+
-    Jinja templates iterating arguments|items never crash, while canonical history stays untouched."""
-    import copy
-    from ouroboros.llm import LLMClient
-    from ouroboros.local_model_server import object_tool_arguments
-
-    valid_raw = '{"path": "a.py",  "limit": 3}'
-    history = [
-        {"role": "user", "content": "read"},
-        {"role": "assistant", "content": "", "tool_calls": [
-            {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": valid_raw}},
-            {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "cut'}},
-            {"id": "c3", "type": "function", "function": {"name": "read_file", "arguments": '{"n": NaN}'}},
-            {"id": "c4", "type": "function", "function": {"name": "read_file", "arguments": "[1, 2]"}},
-        ]},
-        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
-        {"role": "tool", "tool_call_id": "c2", "content": "TOOL_ARG_ERROR"},
-        {"role": "tool", "tool_call_id": "c3", "content": "TOOL_ARG_ERROR"},
-        {"role": "tool", "tool_call_id": "c4", "content": "TOOL_ARG_ERROR"},
-    ]
-    before = copy.deepcopy(history)
-    _target, candidate = LLMClient(api_key="unused")._build_local_candidate(history, None, 256, "auto")
-    assert history == before
-    calls = candidate["messages"][1]["tool_calls"]
-    assert calls[0]["function"]["arguments"] == valid_raw
-    assert json.loads(calls[1]["function"]["arguments"]) == {"raw": '{"path": "cut'}
-    assert json.loads(calls[2]["function"]["arguments"]) == {"raw": '{"n": NaN}'}
-    assert json.loads(calls[3]["function"]["arguments"]) == {"value": [1, 2]}
-    converted = object_tool_arguments(candidate["messages"])
-    assert all(isinstance(c["function"]["arguments"], dict) for c in converted[1]["tool_calls"])
+        assert tool["max_tokens"] == 1024

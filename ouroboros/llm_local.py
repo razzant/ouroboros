@@ -21,9 +21,11 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import DISPLAY_KEY, normalize_replayed_tool_call_arguments, project_local_system_prefix
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
+from ouroboros.local_reply_grammar import read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
     _candidate_before_dispatch,
+    _exact_local_measurement,
     _execute_candidate,
     _finalized_physical_candidate,
     is_size_refusal,
@@ -398,26 +400,23 @@ class _LocalLaneMixin:
         choices = resp_dict.get("choices") or [{}]
         msg = (choices[0] if choices else {}).get("message") or {}
 
-        # Gemma 4's template ends the prompt inside a thought only after a tool response with reasoning on (its
-        # generation prompt); the reply then starts within it. Every loop round ends in a user row, so there it is not.
-        rows = candidate.get("messages") or [{}]
-        switch = ((candidate.get("extra_body") or {}).get("chat_template_kwargs") or {}).get("enable_thinking")
-        thought_open = isinstance(rows[-1], dict) and rows[-1].get("role") == "tool" and switch is True
-        # A request that forbids tools (``tool_choice`` none, as llama.cpp's parsers take it) gets its text whole.
-        if not msg.get("tool_calls") and msg.get("content") and clean_tools and candidate.get("tool_choice") != "none":
+        # A Gemma 4 reply, one in its grammar from its first marker, is read whole (``local_reply_grammar``), from where
+        # the rendered prompt left the model: the thought the count saw it open, if any. Any other reply as before.
+        opened = _exact_local_measurement(local_target, candidate).get("opened_thought")
+        gemma4 = read_gemma4_reply(msg, clean_tools, opened=str(opened or ""), tool_choice=candidate.get("tool_choice"))
+        if gemma4 is not None:
+            msg = gemma4
+        elif not msg.get("tool_calls") and msg.get("content") and clean_tools:
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
             allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}
-            msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas, thought_open=thought_open)
+            msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas)
         msg = stamp_display(dict(msg))
-        if not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
+        if gemma4 is None and not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
             # A plain answer's leading reasoning is the model's own, not the reply: keep it beside the answer. An empty
-            # reasoning block goes too, so its bare tags never reach the owner. Imported here: that grammar imports this
-            # module for Qwen's reasoning reader.
-            from ouroboros.local_reply_grammar import read_answer
-
+            # reasoning block goes too, so its bare tags never reach the owner.
             content = str(msg["content"])
-            answer, reasoning = read_answer(content, thought_open=thought_open)
+            answer, reasoning = _split_leading_reasoning(content)
             if answer != content:
                 msg = {**msg, "content": answer, **({"reasoning_content": reasoning} if reasoning else {})}
 

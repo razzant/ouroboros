@@ -125,14 +125,11 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
         tool_calls = list(getattr(msg, "tool_calls", None) or []) if msg else []
         if msg and not tool_calls and getattr(msg, "content", None):
             from ouroboros.llm import LLMClient
+            from ouroboros.local_reply_grammar import read_gemma4_reply
 
-            parsed = LLMClient._parse_tool_calls_from_content(
-                {
-                    "content": msg.content,
-                    "tool_calls": [],
-                },
-                {"get_time"},
-            )
+            # The lane's two readers (``llm_local._chat_local``): a Gemma 4 reply whole, any other as Qwen's.
+            reply = {"content": msg.content, "tool_calls": []}
+            parsed = read_gemma4_reply(reply, tools) or LLMClient._parse_tool_calls_from_content(reply, {"get_time"})
             tool_calls = parsed.get("tool_calls") or []
         if tool_calls:
             result["tool_call_ok"] = True

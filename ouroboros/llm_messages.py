@@ -45,9 +45,9 @@ STABLE_HEAD_KEY = "_stable_head"
 # handbook "D", identity and story "B", the changing block "C". A local send that joins the blocks records it beside
 # each block's range, so a witness is located only in its own role (``context_assembly_trace``); host-only.
 BLOCK_ROLE_KEY = "_block_role"
-# A reply's display projection, ``{"text", "reasoning"}``: where its history bytes hold both (``llm_local.stamp_display``
-# reads a local server's reasoning out of them), or neither: a built-in Gemma 4 call's words, which its template has no
-# place for (``local_reply_grammar``). Progress and salvage read it; no send carries it.
+# A reply's display projection, ``{"text", "reasoning"}``, where its history bytes hold both
+# (``llm_local.stamp_display``, the one reader of a local server's reasoning grammar). Progress and salvage read it;
+# no send carries it.
 DISPLAY_KEY = "_display"
 
 # One send-copy policy. These are host custody/presentation fields, never model
