@@ -58,6 +58,9 @@ log = logging.getLogger(__name__)
 # thread reading one right now.
 _RESTORED: set = set()
 _RESTORING: dict = {}
+# Snapshot paths whose restore in this process raised: their saved queue was not decided, by a known failure.
+# Read only by observers that report why a census is not whole (saved_queue_unread); no custody decision uses it.
+_RESTORE_FAILED: set = set()
 
 
 def _keeps_saved_queue(path: Any, *held: Any, require_readable: bool = False) -> bool:
@@ -103,6 +106,13 @@ def _saved_queue_decision(path: Any) -> bool | None:
 def saved_queue_decision() -> bool | None:
     """Serving-process knowledge alone; None leaves the decision to the saved document."""
     return _saved_queue_decision(_queue().QUEUE_SNAPSHOT_PATH)
+
+
+def saved_queue_unread() -> bool:
+    """Whether a known failure, not custody alone, keeps the saved queue undecided: its restore raised in this
+    process, or the saved pause envelopes could not be read at boot and wait for their retry."""
+    return bool(_queue().PRIOR_DIRECT_ROOTS.get("retry_pausing_envelopes")) or (
+        str(pathlib.Path(_queue().QUEUE_SNAPSHOT_PATH).absolute()) in _RESTORE_FAILED)
 
 
 def saved_queue_unowned(*, require_readable: bool = False) -> bool:
@@ -996,6 +1006,7 @@ def _publish_restored():
 
 
 def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -> int:
+    _RESTORE_FAILED.discard(key)
     try:
         from ouroboros.queue_observation import load_queue_document, queue_stamp
         snap = load_queue_document(_queue().DRIVE_ROOT, fresh=True)  # restore mutates what it reads
@@ -1080,6 +1091,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
             _publish_restored()
         return restored
     except Exception:
+        _RESTORE_FAILED.add(key)
         log.warning("Failed to restore pending queue from snapshot", exc_info=True)
         return 0
 

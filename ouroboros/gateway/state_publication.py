@@ -330,9 +330,10 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
 def _panic_queue_state(drive_root: str, tasks_ready: bool) -> str:
     """Whether the Panic census may speak for the saved queue: ``ready``, or why not: ``not_ready`` (tasks are
     starting), ``queue_unowned`` (the saved queue is not in this process's custody, so its census says nothing about
-    it either way) or ``read_failed`` (the saved queue could not be read)."""
+    it either way) or ``read_failed`` (the saved queue could not be read, or this process failed to read or restore
+    it: a known failure, never reported as unowned)."""
     from supervisor import queue
-    from supervisor.queue_snapshot import saved_queue_unowned
+    from supervisor.queue_snapshot import saved_queue_unowned, saved_queue_unread
 
     if not tasks_ready:
         return "not_ready"
@@ -340,7 +341,9 @@ def _panic_queue_state(drive_root: str, tasks_ready: bool) -> str:
     if not queue.owns_live_queue(drive_root):
         return "queue_unowned"
     try:
-        return "queue_unowned" if saved_queue_unowned(require_readable=True) else "ready"
+        if not saved_queue_unowned(require_readable=True):
+            return "ready"
+        return "read_failed" if saved_queue_unread() else "queue_unowned"
     except (OSError, ValueError):
         return "read_failed"
 

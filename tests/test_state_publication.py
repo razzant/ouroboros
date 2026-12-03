@@ -6,6 +6,7 @@ again; the health answer takes no executor hop and no store read; the client sha
 """
 import asyncio
 import json
+import pathlib
 import threading
 import types
 
@@ -657,3 +658,43 @@ def test_health_answers_without_an_executor_hop_or_a_store_read(serving, monkeyp
 def test_health_before_any_publication_reports_no_jobs(serving):
     payload = json.loads(asyncio.run(gateway_state.api_health(_request(serving.app))).body)
     assert payload["boot"]["jobs"] == {}
+
+
+SAVED = {"pending": [{"id": "saved", "task": {"id": "saved", "chat_id": 1}}], "running": []}
+
+
+def test_a_saved_queue_this_process_failed_to_read_at_boot_is_a_failed_read(serving, monkeypatch):
+    """The saved pause envelopes could not be read at boot: the saved queue stays undecided until their retry, by a
+    known failure. A ready host that owns the live queue says read_failed, never unowned; once the retry has read
+    them, the reason follows the queue again."""
+    _ready_boot(serving, monkeypatch)
+    monkeypatch.setitem(serving.queue.PRIOR_DIRECT_ROOTS, "retry_pausing_envelopes", {"door": "app_stop", "fences": (set(), False, False)})
+    payload = _payload(_get(serving.app))
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (False, "read_failed")
+    serving.queue.PRIOR_DIRECT_ROOTS.pop("retry_pausing_envelopes")
+    payload = _payload(_get(serving.app))
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (True, None)
+
+
+def test_a_saved_queue_whose_restore_raised_is_a_failed_read(serving, monkeypatch):
+    """A restore of a valid saved queue that raised (logged and swallowed at boot) leaves its rows undecided by a
+    known failure: read_failed on a ready host that owns the live queue, never unowned; once a restore of it
+    succeeds, or its custody is otherwise settled, the reason follows the queue again."""
+    from supervisor import queue_snapshot
+
+    _ready_boot(serving, monkeypatch)
+    serving.queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps(SAVED), encoding="utf-8")
+    key = str(pathlib.Path(serving.queue.QUEUE_SNAPSHOT_PATH).absolute())
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("restore broke")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue_snapshot, "normalize_for_restore", broken)
+        assert queue_snapshot._restore_pending(key, 3600, None) == 0
+    payload = _payload(_get(serving.app))
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (False, "read_failed")
+    queue_snapshot._restore_pending(key, 3600, None)  # the same restore, now without the fault: it decides the queue
+    payload = _payload(_get(serving.app))
+    assert payload["panic_recovery_reason"] != "read_failed" and key not in queue_snapshot._RESTORE_FAILED, payload
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) in ((True, None), (False, "queue_unowned"))
