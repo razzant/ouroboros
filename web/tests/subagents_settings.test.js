@@ -991,6 +991,7 @@ test('access edit saves and clones the lower choice, resets for API and restores
     assert.equal(editor.setting.items[0].access, 'workspace_write');
     assert.equal(changes.at(-1).items[0].route.access, undefined);
     assert.match(control('access').attributes['aria-describedby'], /-access-help/);
+    assert.match(control('model').attributes['aria-describedby'], /^actor-\S+-meta$/, 'a field without words of its own is described by the row alone');
     dom.row().querySelector('[data-subagent-duplicate]').emit('click');
     assert.equal(editor.setting.items.length, 3);
     assert.equal(editor.setting.items[1].access, 'workspace_write');

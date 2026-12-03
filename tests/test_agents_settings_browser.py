@@ -310,3 +310,71 @@ def test_the_list_and_an_agents_page_keep_their_shape(subscription_ui, width, he
     _no_sideways_scroll(page, "agents/a05")
     setup_browser.capture(page, name.format("agent-end"))
     assert not ui["errors"].unexpected(), ui["errors"].report()
+
+
+@pytest.fixture(params=["chromium", "webkit"])
+def engine_ui(request, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", request.param)
+    return request.getfixturevalue("subscription_ui")
+
+
+# Each of an unsaved agent's In use rows as the page draws it: whether its box has one label and it is the row, the
+# row's height against the touch minimum, how far the box stands from the row's inline end, and its name and description.
+DRAFT_ROWS = """(page) => [...page.querySelectorAll('.agent-use')].map((row) => {
+    const box = row.querySelector('input[data-subagent-field]'), r = row.getBoundingClientRect(), b = box.getBoundingClientRect();
+    const style = getComputedStyle(row), px = (value) => parseFloat(value) || 0;
+    const end = style.direction === 'rtl' ? b.left - r.left - px(style.borderLeftWidth) - px(style.paddingLeft)
+        : r.right - px(style.borderRightWidth) - px(style.paddingRight) - b.right;
+    return {name: box.dataset.subagentField, labels: box.labels.length, own: box.labels[0] === row, height: r.height,
+        minimum: px(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')), end: Math.round(end),
+        label: box.getAttribute('aria-label'), described: (box.getAttribute('aria-describedby') || '').split(' ')
+            .includes(row.querySelector('.ui-row-meta').id)};
+})"""
+
+
+@pytest.mark.parametrize("width,height,direction", [(390, 844, "ltr"), (1087, 740, "ltr"), (390, 844, "rtl")])
+def test_a_new_agents_boxes_are_pressed_by_their_rows(engine_ui, width, height, direction):
+    """#4376: on an unsaved agent's page Available and Reviewer are boxes of the form with their own Save, and each row
+    is its box's label: a press on the words or beside the box toggles that box and never its neighbour's, the box keeps
+    the row's end where a saved agent's switch stands, under a finger the label is at least the touch minimum tall, Space
+    and Save work, and a saved agent's switch still writes at once."""
+    ui = engine_ui
+    page, server, level = _agents(ui, SCENE, viewport={"width": width, "height": height})
+    page.evaluate("(dir) => { document.documentElement.dir = dir; }", direction)
+    level.locator("[data-subagent-add]").click()
+    new = settings_page(page, "agents/new")
+    boxes = {name: new.locator(f'[data-subagent-field="{name}"]') for name in ("enabled", "review_eligible")}
+    boxes["enabled"].wait_for(state="visible")
+    rows = new.evaluate(DRAFT_ROWS)
+    assert [row["name"] for row in rows] == ["enabled", "review_eligible"], rows
+    for row, words in zip(rows, ("Available", "Reviewer")):
+        assert row["labels"] == 1 and row["own"] and row["label"] == words and row["described"], row
+        assert row["height"] >= row["minimum"] and abs(row["end"]) <= 1, row
+
+    def press(locator, dx=0.0):
+        """A finger's tap on a phone, the mouse on a desk: at the centre of `locator`, or `dx` px past its inline start."""
+        box = locator.bounding_box()
+        x = box["x"] + box["width"] / 2 if not dx else (box["x"] + box["width"] + dx if direction == "rtl" else box["x"] - dx)
+        (page.touchscreen.tap if width < 720 else page.mouse.click)(x, box["y"] + box["height"] / 2)
+
+    for name in boxes:
+        before = {key: box.is_checked() for key, box in boxes.items()}
+        press(new.locator(f'.agent-use:has([data-subagent-field="{name}"]) > .ui-row-title'))
+        after = {key: box.is_checked() for key, box in boxes.items()}
+        assert after == {**before, name: not before[name]}, (name, before, after)
+        press(boxes[name], dx=6)  # just beside the box, inside its row
+        assert {key: box.is_checked() for key, box in boxes.items()} == before, name
+    boxes["enabled"].focus()
+    page.keyboard.press("Space")
+    assert not boxes["enabled"].is_checked() and server.posts == [], "a box of the form writes nothing by itself"
+    new.locator('[data-subagent-field="model"]').fill("qwen/qwen3.8-max")
+    new.locator("[data-editor-save]").click()
+    page.wait_for_function("() => document.querySelectorAll('#page-settings [data-settings-page=\"agents\"] [data-entry-id]').length === 4")
+    assert server.roster["items"][-1]["enabled"] is False and "review_eligible" not in server.roster["items"][-1]
+    # A saved agent's Available is still the switch that writes at once.
+    writes = len(server.posts)
+    open_entry(page, "scout").locator('.agent-use:has([data-subagent-field="enabled"]) .ui-switch').click()
+    page.wait_for_function("""() => { const input = [...document.querySelectorAll('#page-settings [data-settings-page="agents/scout"] [data-subagent-field="enabled"]')].at(-1);
+        return input && !input.checked && input.getAttribute('aria-busy') !== 'true'; }""")
+    assert len(server.posts) == writes + 1 and server.agent("scout").get("enabled") is False
+    assert not ui["errors"].unexpected(), ui["errors"].report()

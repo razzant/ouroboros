@@ -75,6 +75,8 @@ export function accessEditorDom() {
                         if (selector === '[data-subagent-status]') return status;
                         if (selector === '[data-subagent-status-reason]') return reason;
                         if (selector === '[data-subagent-last-review]') return lastReview;
+                        const id = selector.match(/^\[id="([^"]+)"\]$/)?.[1];  // a description the row's markup holds
+                        if (id) return match[2].includes(`id="${id}"`) ? { id } : null;
                         return fields.get(selector.match(/data-subagent-field="([^"]+)"/)?.[1]) || null;
                     },
                     querySelectorAll: (selector) => selector === '[data-subagent-field]' ? [...fields.values()] : [],
