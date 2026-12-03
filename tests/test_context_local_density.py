@@ -982,8 +982,9 @@ GEMMA_RECEIPTS = ((45_634, 67_973), (49_083, 59_380))  # two accepted local own 
 TARGET_REVIEW_DENSITY = 67_973 / 45_634 * 1.05  # the development branch's reviewer after her local wakes: their density
 
 
-def _review_world(monkeypatch, tmp_path, model, start):
-    """A cloud plan seat (window 128 000), both settled-attempt density writers and a controlled clock."""
+def _review_world(monkeypatch, tmp_path, model, start, *, local_seat=False):
+    """A plan seat on the cloud (or ``local_seat``) with a 128 000 window, both settled-attempt density writers and a
+    controlled clock."""
     import socket
     from datetime import timedelta
 
@@ -1000,7 +1001,7 @@ def _review_world(monkeypatch, tmp_path, model, start):
     monkeypatch.setattr(socket.socket, "connect", lambda *_args: pytest.fail("offline"))
     fps = {provider: ce.route_fingerprint(provider=provider, base_url="", model=model) for provider in ("openrouter",
                                                                                                          "local")}
-    seat = SimpleNamespace(slot_id="packet", model=model, effort="high", use_local=False, retrieves=False)
+    seat = SimpleNamespace(slot_id="packet", model=model, effort="high", use_local=local_seat, retrieves=False)
 
     def at(hours, minutes=0, seconds=0):
         clock[0] = start + timedelta(hours=hours, minutes=minutes, seconds=seconds)
@@ -1080,16 +1081,19 @@ def test_a_cloud_reviewer_admits_what_the_development_branch_admits_after_local_
     assert "held" not in world.bucket()
 
 
-def test_review_density_and_pairs_follow_the_development_branch_whoever_writes(routes, monkeypatch, tmp_path):
-    """S1 (r25), over a random history under one model name of own wakes (local and cloud), cloud owner turns and
-    ordinary local starts, through both writers: after every write the model's bucket keeps the development branch's
-    five of the written view (the densest, the newest of equals, then the four newest) and the reviewer reads its
-    densest fresh row, or the cold 1.65, as there; an ordinary local start's row never enters it (``local-model``)."""
+def test_review_density_and_pairs_are_the_development_branchs_for_own_wakes_and_cloud_rows(routes, monkeypatch,
+                                                                                           tmp_path):
+    """S1 (r25), a pin that holds by construction: over a random history under one model name of own wakes (local and
+    cloud) and cloud owner turns, through both writers, after every write the model's bucket keeps the development
+    branch's five of the written view (the densest, the newest of equals, then the four newest) and the reviewer reads
+    its densest fresh row, or the cold 1.65: the development branch's bucket and reader, so its admission. (An ordinary
+    local start is the disclosed difference: ``test_ordinary_local_starts_leave_a_reviewer_softer_or_colder...``.)"""
     import random
     from datetime import datetime, timezone
 
     model, rng, minutes = "google/gemini-4-hydrogen", random.Random(4528), 0
     world = _review_world(monkeypatch, tmp_path, model, datetime(2026, 8, 1, tzinfo=timezone.utc))
+
     def density(row):
         return ce._density_of(row["prompt_chars"], row["prompt_tokens"])
 
@@ -1106,20 +1110,57 @@ def test_review_density_and_pairs_follow_the_development_branch_whoever_writes(r
     for _ in range(160):
         minutes += rng.choice((1, 60, 7 * 60, 24 * 60, 30 * 24 * 60, 91 * 24 * 60))  # some writes outlive the TTL
         world.at(0, minutes)
-        provider, view = rng.choice((("local", "own_wake"), ("openrouter", "own_wake"), ("openrouter", "owner_turn"),
-                                     ("local", "owner_turn")))
+        provider, view = rng.choice((("local", "own_wake"), ("openrouter", "own_wake"), ("openrouter", "owner_turn")))
         before, estimate = world.bucket().get("pairs", []), rng.randint(30_000, 90_000)
         world.settled(provider, view, estimate, int(estimate * rng.choice((0.9, 1.21, 1.4895, 1.6))))
         after = world.bucket().get("pairs", [])
         new = [row for row in after if row not in before]
-        if (provider, view) == ("local", "owner_turn"):  # an ordinary local start files in the lane's bucket
-            assert after == before
-            continue
         assert len(new) <= 1 and after == (kept(fresh(before) + new, view) if new else before)
         live = fresh(after)
         assert ce.resolve_review_token_density(tmp_path, model) == pytest.approx(
             (max(map(density, live)) * ce.MEASURED_DENSITY_SAFETY_FACTOR, "measured") if live
             else (ce.COLD_START_TOKEN_DENSITY, "cold_conservative"))
+
+
+@pytest.mark.parametrize("case", ["softer-light-receipt", "softer-own-wake", "colder-no-receipt",
+                                  "colder-expired-receipt", "colder-local-reviewer"])
+def test_ordinary_local_starts_leave_a_reviewer_softer_or_colder_than_the_development_branch(routes, monkeypatch,
+                                                                                             tmp_path, case):
+    """The disclosed difference (r25, the council's examples): a local Main under a model name a reviewer also uses
+    files its ordinary starts in ``local-model``, which no reviewer reads, where the development branch files them under
+    that name. Until the name has its own receipts the reviewer can be softer than there (Grok H5; Astra: an ordinary
+    turn and an own wake) or colder (Grok H6; Opus A, and D: a local reviewer under Main's name). The outcome there is
+    stated per case; here the ordinary starts' rows never reach the name. Four cases held on r24 (304304c4) already; the
+    own-wake case is S1's (r24 left the wake's row out too and priced the seat cold, 58 181)."""
+    from datetime import datetime, timezone
+
+    model = "qwen/qwen3.5-9b"
+    world = _review_world(monkeypatch, tmp_path, model, datetime(2026, 8, 1, tzinfo=timezone.utc),
+                          local_seat=case == "colder-local-reviewer")
+
+    def starts(count=5):  # ordinary local starts a minute apart, alternating her two receipts
+        for minute in range(1, count + 1):
+            world.at(1, minute)
+            world.settled("local", "owner_turn", *GEMMA_RECEIPTS[(minute - 1) % 2])
+
+    if case == "softer-light-receipt":  # there: refused at 61 381 (the starts' 1.564); here 1.0085, 80 000
+        world.settled("openrouter", "own_wake", 48_779, 46_852)
+        starts()
+        chars, admitted, density = 280_000, True, (46_852 / 48_779 * 1.05, "measured")
+    elif case == "softer-own-wake":  # there: refused at 61 381; here the wake's 1.2703 alone, 75 573
+        world.at(0, 30)
+        world.settled("local", "own_wake", *GEMMA_RECEIPTS[1])
+        starts(1)
+        chars, admitted, density = 280_000, True, (59_380 / 49_083 * 1.05, "measured")
+    else:  # there: admitted at 61 381 (the starts' 1.564); here the cold 1.65, 58 181
+        if case == "colder-expired-receipt":
+            world.settled("openrouter", "own_wake", 50_000, 48_000)
+        starts()
+        world.at(90 * 24, 0, 1)
+        chars, admitted, density = 240_000, False, (ce.COLD_START_TOKEN_DENSITY, "cold_conservative")
+    assert world.admitted(chars) is admitted
+    assert ce.resolve_review_token_density(tmp_path, model) == pytest.approx(density)
+    assert not [row for row in world.bucket().get("pairs", []) if row["view_kind"] == "owner_turn"]
 
 
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
