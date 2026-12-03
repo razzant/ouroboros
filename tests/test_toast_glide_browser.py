@@ -84,6 +84,73 @@ def test_a_dismissed_toast_leaves_and_the_one_below_glides_into_its_place(toast_
         assert sum(1 for step in steps if step < -0.5) >= 3, ('it glides over several frames', steps)
 
 
+# Two kept notices on the page's stack or in a modal dialog's own (toast.js `host`): the first one's arrival frame by
+# frame, then its close pressed: what the leaving one is, what a press where it stood reaches and where its sibling
+# stands at once, then frame by frame (the leaving one's paint, the sibling's place) until it is removed.
+ARRIVE_AND_LEAVE = """async (where) => {
+    const { showToast } = await import('/static/modules/toast.js');
+    const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+    let host = null;
+    if (where === 'dialog') {
+        host = document.createElement('dialog');
+        Object.assign(host.style, { width: '640px', height: '420px' });
+        document.body.append(host);
+        host.showModal();
+    }
+    const show = (text) => showToast(text, 'info', { ttl: 0, haptic: false, host });
+    const first = show('The notice that leaves.'), second = show('The notice that stays.');
+    const entering = getComputedStyle(first).animationName;
+    const arrival = [];
+    for (let i = 0; i < 12; i += 1) { arrival.push(first.getBoundingClientRect().top); await frame(); }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const place = first.getBoundingClientRect().toJSON();
+    first.querySelector('.toast-dismiss').click();
+    const style = getComputedStyle(first);
+    const at = document.elementFromPoint(place.left + place.width / 2, place.top + place.height / 2);
+    const leaving = { name: style.animationName, visibility: style.visibility, pressed: first.contains(at),
+        sibling_pressed: second.contains(at), sibling_top: second.getBoundingClientRect().top };
+    const departure = [];
+    while (first.isConnected && departure.length < 60) {
+        departure.push({ visibility: getComputedStyle(first).visibility, sibling_top: second.getBoundingClientRect().top });
+        await frame();
+    }
+    return { entering, arrival, place, leaving, departure, rest: second.getBoundingClientRect().top, gone: !first.isConnected,
+        stack: first.closest('.toast-stack')?.className || second.parentElement.className };
+}"""
+
+
+@pytest.mark.parametrize('where', ['page', 'dialog'])
+@pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
+def test_under_reduced_motion_a_notice_appears_and_leaves_at_once(toast_ui, tmp_path, reduce, where):
+    """Under reduced motion a notice neither rises nor sinks: it is there, and once closed it neither shows nor takes a
+    press while it waits to be removed, its sibling in its place at once (DESIGN "Motion"). Ordinary motion keeps the
+    arrival and the fade."""
+    page = _open(toast_ui, *WIDE)
+    if reduce:
+        page.emulate_media(reduced_motion='reduce')
+    facts = {'engine': toast_ui['engine'], 'reduce': reduce, 'where': where}
+    try:
+        facts.update(page.evaluate(ARRIVE_AND_LEAVE, where))
+    finally:
+        save_evidence(tmp_path, f'toast-motion-{toast_ui["engine"]}-{where}-{"reduced" if reduce else "motion"}', facts)
+        page.close()
+    leaving, place = facts['leaving'], facts['place']
+    assert facts['gone'], ('removed after its short interval', facts)
+    assert ('toast-stack--room' in facts['stack']) == (where == 'dialog'), ('the case: the stack under study', facts)
+    if reduce:
+        assert facts['entering'] == 'none' and leaving['name'] == 'none', ('no arrival and no fade', facts)
+        assert max(facts['arrival']) - min(facts['arrival']) < 0.5, ('it does not move as it appears', facts)
+        assert leaving['visibility'] == 'hidden' and not leaving['pressed'], ('closed, it neither shows nor takes a press', facts)
+        assert all(step['visibility'] == 'hidden' for step in facts['departure']), ('nor while it awaits removal', facts)
+        assert all(abs(step['sibling_top'] - facts['rest']) < 0.5 for step in facts['departure']), ('its sibling at once', facts)
+        if where == 'page':
+            assert leaving['sibling_pressed'] and abs(facts['rest'] - place['top']) < 0.5, ('in its place, taking its press', facts)
+    else:
+        assert facts['entering'] == 'toast-in' and leaving['name'] == 'toast-out', facts
+        assert max(facts['arrival']) - min(facts['arrival']) > 1, ('the case: it rises as it appears', facts)
+        assert leaving['visibility'] == 'visible', ('it fades where it stood', facts)
+
+
 STACK = '#toast-stack'
 CLOSE = f'{STACK} .toast-dismiss'
 PHONE = (320, 568)

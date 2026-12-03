@@ -7929,8 +7929,11 @@ html[data-layout="docked"] #toast-stack {
    only the measured shift). */
 .toast { transition: transform var(--motion-close) var(--ease-sheet); }
 .toast[data-gliding] { transform: translateY(var(--toast-shift, 0px)); transition: none; }
+/* Under reduced motion a notice appears and leaves at once: a leaving one is already out of flow with its siblings in
+   its place, so it stops showing and taking presses while it waits to be removed. */
 @media (prefers-reduced-motion: reduce) {
-    .toast { transition: none; }
+    .toast { transition: none; animation: none; }
+    .toast.is-hiding { animation: none; visibility: hidden; }
 }
 
 .skills-tab-panel {
