@@ -1035,6 +1035,7 @@ class _Call:
             finally:
                 for _ in calls:
                     self.tool_queue.task_done()
+                self.attention.awaited = None  # a look's claim ends with its batch, written or handed to a fit
                 self.tools_running = self.language_switch = False
                 self.hub.send_activity("idle")
 

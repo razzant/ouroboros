@@ -17,6 +17,7 @@ import json
 import math
 import random
 import statistics
+import sys
 from functools import lru_cache
 
 import pytest
@@ -290,31 +291,39 @@ async def weak_then_fast(host_world, monkeypatch, engine, rate, seconds, *, firs
         if first_share == 'whole':
             assert first_original, summary
         assert gaps and max(gaps) < 1.0, summary
+        # The gaps end at the last chunk that arrived: what the page said in this interval must have arrived too,
+        # all but the second a queue may hold (fifty 20 ms chunks).
+        assert summary['speech']['captured'] - summary['speech']['received'] <= 50, summary
         assert all(len(p) < len(screen()) for p in pictures[0 if first_share == 'bounded' else 1:]), summary
         # Speech is late only behind a picture: between pictures it is back at its own baseline, and over the run
         # it does not drift later (CONSENSUS_v4 §6, payback). Both measures: the socket's and the page's.
         for base, first, final in ((baseline, early, late), (page_baseline, page_early, page_late)):
             assert first and final and min(final) <= base + 0.1, summary
             assert statistics.median(final) <= max(statistics.median(first), base) + 0.15, summary
-        # Told once, whichever capture the report found and however a steady line's samples wobble (they rise
-        # 31913 -> 32007 -> 32013 -> 32058 in one run: a fraction of a percent is not a line that grew).
-        assert facts(run, SLOW_FACT) == 1, summary
-        assert {'reduced', 'paused'} & set(windows(run)), summary
+        # Every change of the window's line is told once, and a steady line has one: whichever capture the report
+        # found, however its samples wobble (31913 -> 32007 -> 32013 -> 32058 in one run is not a line that grew).
+        # Where the event loop's clock ticks every 15.6 ms (Windows before Python 3.13) a hold reads 4 % either
+        # way, and on a line this close to the microphone's need that can cross the pause threshold and back.
+        changes = [status for status in windows(run) if status != 'ok']
+        assert facts(run, SLOW_FACT) == len(changes) >= 1, summary
+        assert len(changes) == 1 or sys.platform == 'win32', summary
 
         for link in links:
             link.rate = FAST
         freed = loop.time()
         # A still screen: no new capture. The exact original of the last one must follow by itself (§4, §7).
         await run.wait(lambda: capture(last) in bench.received(freed), timeout=60)
-        await run.wait(lambda: facts(run, RECOVERED_FACT) == 1, timeout=30)
         await run.wait(lambda: windows(run)[-1:] == ['ok'], timeout=30)
+        await run.wait(lambda: facts(run, RECOVERED_FACT) == windows(run).count('ok'), timeout=30)
         returned = loop.time() - freed
         after = bench.received(freed)
         print('WEAK_LINE', engine, 'freed', dict(seconds_to_original=round(returned, 2), sizes=[len(p) for p in after],
               slow_facts=facts(run, SLOW_FACT), recovered_facts=facts(run, RECOVERED_FACT), window=windows(run),
               allowance=amount(uplink.allowance), most_images=bench.most_images,
               samples=bench.samples[len(summary['samples']):]))
-        assert facts(run, SLOW_FACT) == 1 and facts(run, RECOVERED_FACT) == 1
+        whole = windows(run).count('ok')
+        assert facts(run, SLOW_FACT) == len(windows(run)) - whole and facts(run, RECOVERED_FACT) == whole
+        assert whole == 1 or sys.platform == 'win32', windows(run)
         if engine == 'openai':
             # The same source's picture replaces the one before it (delete, then create).
             assert bench.most_images == 1, bench.most_images
@@ -430,6 +439,34 @@ def test_a_look_on_a_weak_line_is_answered_with_at_most_one_picture_within_the_a
                 # Nothing follows a look's result on its own: no timer re-send in `asked`.
                 assert look['after'] == [], summary
             assert sum(len(look['pictures']) for look in looks) == 1, summary
+            assert not run.running.done()
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())
+
+
+def test_a_look_whose_picture_went_by_a_lane_that_does_not_fence_holds_no_later_look_back(host_world, monkeypatch):
+    """A look's claim on the line ends when its own picture is written between pings. A lane that writes it
+    plainly (an earlier conversation's batch told as a host fact, a fallback row) never does: the claim ends
+    with the look's tool batch all the same, or no picture would go for the rest of the call."""
+    async def scenario():
+        from skills.live_conversation.attention import SLOW_LOOK
+        async with stack(host_world, monkeypatch, 'gemini') as run:
+            attention, session = run.call.attention, run.call.session
+            attention.mode = 'asked'
+            assert session.fences
+            session.write_picture = lambda payload, *, snapshot=None: session.write(payload, snapshot=snapshot)
+            run.page.share(True, 'screen')
+            for number, cid in enumerate(('look-plain-1', 'look-plain-2')):
+                run.page.video(capture(number))
+                await run.wait(lambda: any(f.data == capture(number) for f in attention.frames.values()))
+                await run.wait(lambda: not run.call.pending_offers and run.call.quiet())
+                run.wire.tool(cid, 'attend', {'see': None, 'look': True, 'revisit_after_s': None})
+                await run.wait(lambda: cid in run.wire.outputs)
+                result = run.wire.outputs[cid]
+                result = json.loads(result['output'] if isinstance(result, dict) else result)
+                await run.quiet()
+                assert SLOW_LOOK not in str(result['frames']), (cid, result)
+                assert attention.awaited is None and attention.uplink.launches == 0, cid
             assert not run.running.done()
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())

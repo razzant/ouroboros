@@ -41,7 +41,6 @@ class Rendition(NamedTuple):
     size: tuple      # its pixels
     full: tuple      # the pixels of the page's own picture
     price: int       # wire bytes the socket is expected to carry for it
-    whole: int       # the same for the page's own picture
     original: bool   # the page's own bytes, untouched
 
 
@@ -81,22 +80,24 @@ def price(data: bytes, *, deflate: bool) -> int:
     return len(encoded) + ENVELOPE_BYTES
 
 
-def fit(data: bytes, mime: str, allowance: float, *, deflate: bool, above: int = 0) -> Optional[Rendition]:
-    """The most detailed rendition within `allowance`: the page's bytes if they fit, else pixels given up last.
+def fit(data: bytes, mime: str, allowance: float, *, deflate: bool) -> Optional[Rendition]:
+    """The most detailed rendition within `allowance`: the page's bytes if they fit, else pixels given up last;
+    None when nothing of the picture fits.
 
-    `above` asks for one that costs more than a rendition already delivered; None when nothing does.
     Every candidate is really encoded and priced: a guess from the pixel count rules out pictures that fit.
     Blocking: decoding and encoding belong in a worker thread.
     """
     from PIL import Image
 
+    if allowance <= ENVELOPE_BYTES:
+        return None  # not even an empty picture message: nothing is decoded to learn that
     raw = price(data, deflate=False)
     # Compressing only to learn a price is spent where the plain length alone would cut the picture.
     whole = raw if raw <= allowance or not deflate else price(data, deflate=True)
     with Image.open(io.BytesIO(data)) as opened:
         full = opened.size
         if whole <= allowance:
-            return Rendition(data, mime, full, full, whole, whole, True) if whole > above else None
+            return Rendition(data, mime, full, full, whole, True)
         image = opened.convert("RGB")
 
     def encoded(side, quality):
@@ -104,8 +105,7 @@ def fit(data: bytes, mime: str, allowance: float, *, deflate: bool, above: int =
             (max(1, round(full[0] * side)), max(1, round(full[1] * side))), Image.LANCZOS)
         out = io.BytesIO()
         scaled.save(out, "JPEG", quality=quality)
-        return Rendition(out.getvalue(), "image/jpeg", scaled.size, full, price(out.getvalue(), deflate=deflate),
-                         whole, False)
+        return Rendition(out.getvalue(), "image/jpeg", scaled.size, full, price(out.getvalue(), deflate=deflate), False)
 
     best = None
     # Re-encoding at the page's own quality and size returns the page's picture: start one step below it.
@@ -118,7 +118,7 @@ def fit(data: bytes, mime: str, allowance: float, *, deflate: bool, above: int =
         # with little detail cannot cross (its rungs can lie a factor of thirty apart).
         best, low, high = None, SMALLEST_SIDE, 1.0
         candidate = encoded(low, QUALITIES[-1])
-        while candidate.price > allowance and min(candidate.size) > 8:
+        while candidate.price > allowance and max(candidate.size) > 8:
             # A dense picture can cost more than the allowance even at an eighth of its side. What goes then is
             # a measurement of the line more than a view, and the voice is told its size: without it a paused
             # line could never show that it is back.
@@ -133,7 +133,7 @@ def fit(data: bytes, mime: str, allowance: float, *, deflate: bool, above: int =
                     best, low = candidate, middle
                 else:
                     high = middle
-    return best if best is not None and best.price > above else None
+    return best
 
 
 class Uplink:
@@ -151,6 +151,7 @@ class Uplink:
         self.rate = 0.0             # what the line last showed it carries, bytes per second
         self.flying = 0             # fenced pictures not acknowledged yet
         self.launches = 0           # pictures ever written: lets a look tell whether its own has gone yet
+        self.proven = False         # a picture's own fence has reported: the line showed what it does with one
         self.bound = False          # the last measurement did not really raise the allowance: the line holds it
         self.free_at = 0.0          # when the speech that queued behind the last picture has caught up
         self.retry_at = 0.0         # the next slot, while the line holds the allowance
@@ -183,7 +184,7 @@ class Uplink:
         if before == math.inf or not explained(wire, hold, rtt):
             self.measure(wire, hold, rtt)
             self.allowance = min(before, self.allowance)
-            self.bound = True  # an opening never raises: whatever stood, the line holds it
+            self.bound = self.allowance < math.inf  # an opening never raises: what a limit stood, the line holds
 
     def launched(self) -> None:
         """A picture is being written between its two pings."""
@@ -193,6 +194,7 @@ class Uplink:
     def sampled(self, wire: int, hold: float, rtt: float) -> None:
         """A picture's fence returned."""
         self.flying = max(0, self.flying - 1)
+        self.proven = True
         microphone, wait = self.microphone(), 0.0
         if hold > SHORTEST_S:
             # Every picture that held the line owes speech its time, whatever it says about the allowance.
@@ -202,10 +204,13 @@ class Uplink:
             padded = hold + SPREAD_S
             spare = wire / padded - microphone
             wait = padded * microphone / spare if spare > 0 else HORIZON_S
-        elif self.allowance < math.inf and self.rate:
-            # Too short to time, on a line already known to be slow: its bytes still took their time there.
-            spare = self.rate - microphone
-            wait = wire / self.rate * microphone / spare if spare > 0 else HORIZON_S
+        elif self.allowance < math.inf:
+            # Too short to time, on a line already known to be slow: its bytes still took their time there, at
+            # the rate the line last showed or the one this write itself proves, whichever is higher (a line
+            # that has just recovered is not charged at the rate it had).
+            rate = max(self.rate, wire / SHORTEST_S)
+            spare = rate - microphone
+            wait = wire / rate * microphone / spare if spare > 0 else HORIZON_S
         if microphone:
             self.free_at = max(self.free_at, self.clock() + min(wait, HORIZON_S))
         self.measure(wire, hold, rtt)
@@ -238,7 +243,7 @@ class Uplink:
                 # horizon: on a line already known to be slow, that sizes the next one.
                 self.allowance = min(self.allowance, payback)
         self.allowance = max(self.allowance, 0.0)
-        self.bound = self.allowance < before * RISE
+        self.bound = self.allowance <= before or self.allowance < before * RISE
 
     def lost(self) -> None:
         """The socket ended under a fence: no measurement."""
@@ -253,13 +258,15 @@ class Uplink:
         """What the next picture may cost: the allowance, or the probe when the line is paused."""
         return PROBE_BYTES if self.paused else self.allowance
 
-    def clear(self) -> bool:
+    def clear(self, mine: int = 0) -> bool:
         """No fence is outstanding and the last picture's cost to speech is repaid. A paused line's probe
-        waits for its slot instead: its 8 KiB are the price of learning that the line is back. A line that has
-        reported and shown no limit holds nothing behind a fence: the pictures of one moment (two sharing peers)
-        go together as they always did."""
-        unlimited = self.allowance == math.inf and self.launches > self.flying
-        return (not self.flying or unlimited) and (self.paused or self.clock() >= self.free_at)
+        waits for its slot instead: its 8 KiB are the price of learning that the line is back.
+
+        `mine` fences are this moment's own. On a line that has carried a picture and shown no limit, the
+        pictures two sharing peers show at one boundary go together, as they always did. A picture of a later
+        moment waits for every fence: a line that dropped since would otherwise take a pile of them."""
+        together = mine if self.allowance == math.inf and self.proven else 0
+        return self.flying <= together and (self.paused or self.clock() >= self.free_at)
 
     def slot_due(self) -> bool:
         return self.clock() >= self.retry_at

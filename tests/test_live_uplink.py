@@ -175,6 +175,12 @@ def test_a_fast_write_is_worth_at_least_the_probe():
     assert not uplink.paused and uplink.allowance >= PROBE_BYTES
 
 
+def test_an_opening_tcp_explains_leaves_an_unlimited_call_as_it_was():
+    uplink = Uplink(lambda: 0.0)
+    uplink.opened(14_886, 0.015, 0.21)
+    assert uplink.allowance == math.inf and not uplink.bound and not uplink.paused
+
+
 def test_an_opening_on_a_limited_call_lowers_but_never_raises():
     uplink, _ = limited_at(20_000)
     uplink.opened(14_886, 0.015, 0.21)
@@ -297,13 +303,30 @@ def test_bound_says_whether_the_last_sample_raised_the_allowance():
 
 # -- the renderer -----------------------------------------------------------------------------------------
 
-def test_fit_returns_the_pages_own_bytes_when_they_fit_and_nothing_above_them(screen):
+def test_fit_returns_the_pages_own_bytes_when_they_fit(screen):
     whole = price(screen, deflate=False)
     rendition = fit(screen, 'image/jpeg', whole, deflate=False)
     assert rendition.original and rendition.data == screen and rendition.mime == 'image/jpeg'
-    assert rendition.size == rendition.full == (1280, 800) and rendition.price == rendition.whole == whole
-    assert fit(screen, 'image/jpeg', math.inf, deflate=False, above=whole) is None
-    assert fit(screen, 'image/jpeg', math.inf, deflate=False, above=whole + 1) is None
+    assert rendition.size == rendition.full == (1280, 800) and rendition.price == whole
+
+
+def test_fit_decodes_nothing_for_an_allowance_under_an_empty_picture_message():
+    assert fit(b'not a picture', 'image/jpeg', module.ENVELOPE_BYTES, deflate=False) is None
+    with pytest.raises(Exception):  # with room for a picture the bytes are read, and these are not one
+        fit(b'not a picture', 'image/jpeg', 10_000, deflate=False)
+
+
+def test_a_long_narrow_strip_still_has_a_probe():
+    """A companion's panorama: at an eighth of its side the short side is already eight pixels and the strip
+    still costs more than the probe. The halving goes on while the long side can shrink."""
+    chance = random.Random(64)
+    blocks = bytes(255 if byte & 1 else 0 for byte in chance.randbytes(2_048 * 8 * 3))  # saturated 8-pixel noise
+    strip = Image.frombytes('RGB', (2_048, 8), blocks).resize((16_384, 64), Image.NEAREST)
+    eighth = strip.resize((2_048, 8), Image.LANCZOS)
+    assert price(jpeg(eighth, quality=40), deflate=False) > PROBE_BYTES
+    probe = fit(jpeg(strip), 'image/jpeg', PROBE_BYTES, deflate=False)
+    assert probe is not None and probe.price <= PROBE_BYTES and probe.full == (16_384, 64)
+    assert min(probe.size) < 8 < max(probe.size)
 
 
 def test_a_full_size_picture_at_lower_quality_is_preferred_to_fewer_pixels(screen):
@@ -418,8 +441,14 @@ def test_a_write_too_short_to_time_still_pays_speech_back_on_a_limited_line():
     starved, clock = link(GEMINI_MIC)
     starved.allowance, starved.rate = 19_200, 40_000   # the line carries less than the microphone needs
     starved.launched()
-    starved.sampled(2_380, 0.0496, 0.16)
+    starved.sampled(1_900, 0.0496, 0.16)                # too short to time there: under 40,000 B/s for 50 ms
     assert starved.free_at - clock.now == pytest.approx(8.0)
+
+    recovered, clock = link(GEMINI_MIC)
+    recovered.allowance, recovered.rate = 19_200, 50_000   # limited at 50 kB/s, and the line has just come back
+    recovered.launched()
+    recovered.sampled(18_243, 0.003, 0.16)
+    assert recovered.free_at - clock.now < 0.05, 'this write itself shows the line: not charged at the rate it had'
 
 
 def test_payback_never_moves_earlier():
@@ -454,22 +483,37 @@ def test_an_opening_that_keeps_a_limit_says_the_line_holds_it():
     assert uplink.allowance == 20_000 and uplink.bound
 
 
-def test_an_unlimited_line_that_has_reported_lets_pictures_of_one_moment_go_together():
+def test_a_line_that_carried_a_picture_without_a_limit_lets_one_moments_pictures_go_together_and_no_others():
     uplink, _ = link(GEMINI_MIC)
     uplink.launched()
-    assert not uplink.clear(), 'before any report the first fence still holds the next picture'
+    assert not uplink.clear(1), 'before any report even its own moment waits for the first fence'
+    uplink.lost()
+    uplink.launched()
+    assert not uplink.clear(1), 'a picture lost with its socket showed nothing about the line'
     uplink.sampled(20_000, 0.01, 0.16)
     assert uplink.allowance == math.inf and uplink.clear()
     uplink.launched()
-    assert uplink.flying == 1 and uplink.clear(), 'two sharing peers\' pictures of one moment go together'
+    assert uplink.flying == 1 and uplink.clear(1), 'two sharing peers\' pictures of one moment go together'
+    assert not uplink.clear(), 'a later moment waits for the fence: the line may have dropped since'
     uplink.launched()
-    assert uplink.clear()
+    assert uplink.clear(2) and not uplink.clear(1)
 
     limited, _ = limited_at(50_000)
     limited.launched()
     limited.sampled(20_000, 0.01, 0.16)
     limited.launched()
-    assert not limited.clear(), 'a limited line holds every picture behind an outstanding fence'
+    assert not limited.clear(1), 'a limited line holds every picture behind an outstanding fence'
+
+
+def test_a_line_that_stays_at_nothing_is_held_and_a_rise_from_nothing_is_a_rise():
+    uplink, _ = link(GEMINI_MIC)
+    for _ in range(2):  # 20 kB/s under a 46.85 kB/s microphone: nothing, and nothing again
+        uplink.launched()
+        uplink.sampled(20_000, 1.0, 0.16)
+        assert uplink.allowance == 0 and uplink.bound
+    uplink.launched()
+    uplink.sampled(7_963, 0.004, 0.16)  # the probe crosses at once: the line is back
+    assert uplink.allowance >= PROBE_BYTES and not uplink.bound
 
 
 def test_bound_needs_a_real_rise_not_the_wobble_of_a_steady_line():
