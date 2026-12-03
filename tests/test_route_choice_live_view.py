@@ -390,6 +390,18 @@ def test_an_unreadable_view_pins_inside_the_scope_like_any_other(monkeypatch):
     assert route_choice.route_settings_view() is not None  # outside the scope the repaired document answers
 
 
+def test_an_openai_plan_cannot_price_an_openrouter_route():
+    from types import SimpleNamespace
+
+    from ouroboros.loop_routes import request_fit_current
+    from ouroboros.response_limits import dispatch_target
+
+    save_owner(_document("old"))
+    model = "openai/gpt-test"  # Bare model ID at OpenRouter, not a direct OpenAI connection.
+    assert dispatch_target(model)["provider"] == "openrouter"
+    assert not request_fit_current(SimpleNamespace(provider="openai", route_api_surface="chat_completions"), model, False)
+
+
 @contextlib.contextmanager
 def _live_openai_round(monkeypatch, before, failure=None):
     """A named OpenAI route (``openai@work``) priced by a real fit and sent by the SDK into a ``MockTransport`` peer.
