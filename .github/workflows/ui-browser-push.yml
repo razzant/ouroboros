@@ -1,147 +1,83 @@
-# Manual browser proof; retain the filename for existing dispatch clients.
-# The default `full` calls the same complete lane as ci.yml's manual/tag runs.
-# Only this entry offers a PARTIAL DIAGNOSTIC, in a separate job: it cannot
-# substitute for the complete lane required by a release. No push/PR/schedule.
-name: UI browser (manual)
-run-name: ${{ inputs.diagnostic && inputs.diagnostic != 'full' && format('PARTIAL DIAGNOSTIC UI - {0}', inputs.diagnostic) || 'UI browser full lane' }}
-
-on:
+# One sign-in label fixture. Temporary QA branch only; not a release check.
+name: Skills link labels (targeted)
+run-name: Skills link labels ${{ github.sha }}
+'on':
   workflow_dispatch:
     inputs:
-      diagnostic:
-        description: Full lane or a partial UI-only diagnostic (never full-suite proof)
-        type: choice
-        default: full
-        options:
-          - full
-          - viewport
-          - inflight
-
+      sha:
+        description: Exact QA commit to verify
+        required: true
+        type: string
 permissions:
   contents: read
-
-# No concurrency group: one requested qualification must not cancel or replace
-# another. Full manual runs exercise the complete lane regardless of path changes.
-
 jobs:
-  # The complete lane's one weight table, frozen once before its first leg, as ci.yml's `shard-plan` does.
-  shard-plan:
-    name: shard-plan
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.diagnostic == 'full' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: ./.github/actions/shard-plan
-
-  # Exactly one of the next two jobs runs: the complete lane for `full`, otherwise one scenario.
-  ui-smoke:
-    name: ui-smoke
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.diagnostic == 'full' }}
-    needs: shard-plan
-    uses: ./.github/workflows/ui-browser.yml
-    # A called workflow cannot raise its caller's token: the lane reads this run's
-    # shard plan (actions) and the accepted-failure issues (issues), as from ci.yml.
-    permissions:
-      contents: read
-      actions: read
-      issues: read
-
-  # Never full-lane proof: one scenario, with no lane guard, no shard, no manifest,
-  # no reconciliation and no browser-tools smoke. Its name says so wherever it shows.
-  ui-diagnostic:
-    name: ${{ inputs.diagnostic && inputs.diagnostic != 'full' && format('PARTIAL DIAGNOSTIC UI - {0}', inputs.diagnostic) || 'ui-diagnostic' }}
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic != 'full' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 115
+  inspect:
+    if: ${{ github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/qa/3372-skills-link' && github.sha == inputs.sha && github.run_attempt == '1' }}
+    runs-on: macos-15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
-      - uses: ./.github/actions/setup-python-env
-        with:
-          interpreter: shipped  # the SQLite and journal mode fresh installs run, as the full lane
-          install-project: 'false'
-        id: setup_python
-      # Bounded downloads with one retry, the reviewed Node first, as the full lane installs them (#2895).
-      - name: Install UI smoke Chromium and WebKit
-        id: install_browsers
-        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
-        timeout-minutes: 70
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
-      - name: Run PARTIAL DIAGNOSTIC host UI scenario
-        id: ui_diagnostic
-        if: ${{ !cancelled() && steps.install_browsers.outcome == 'success' }}
-        env:
-          DIAGNOSTIC: ${{ inputs.diagnostic }}
-          OUROBOROS_RUN_UI_SMOKE: "1"
-          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Take the test driver and check out the product itself
         shell: bash
         run: |
-          case "$DIAGNOSTIC" in
-            viewport) target=tests/test_ui_smoke_playwright.py::test_ui_smoke_live_card_mutations_preserve_viewport ;;
-            inflight) target=tests/test_ui_smoke_inflight_indicator.py::test_ui_smoke_chat_inflight_indicator_lifecycle ;;
-            *) echo "Unknown UI diagnostic selection" >&2; exit 2 ;;
-          esac
-          python -I -S scripts/safe_test.py --evidence-dir "${{ runner.temp }}/ci-raw/ui/host" \
-            -- python -m pytest "$target" -m ui_browser -q --tb=short \
-            --junitxml="${{ runner.temp }}/ci-private/ui/host.xml" \
-            --ci-evidence-dir="${{ runner.temp }}/ci-evidence/ui/host"
-      - name: Upload UI test evidence
-        id: ui_evidence
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          set -euo pipefail
+          cp devtools/qa_3372_skills_link.py "$RUNNER_TEMP/check-link.py"
+          git switch --detach "$GITHUB_SHA^1"
+          test "$(git rev-parse HEAD)" = 'e89c49a60930f4c5d2a426782b2bf567af4a3059'
+          test "$(git rev-parse HEAD^{tree})" = '5ff12faf7f5277261d81fe129de0183b83be8780'
+      - uses: ./.github/actions/setup-python-env
         with:
-          name: ui-ci-${{ inputs.diagnostic }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-evidence/ui/
-          retention-days: 30
-          if-no-files-found: warn
-      # The run's declared diagnostics, apart from its projection, as the full lane publishes them.
-      - name: Select UI diagnostics for publication
-        id: ui_diagnostics_export
-        if: ${{ !cancelled() && steps.install_browsers.outcome == 'success' }}
-        continue-on-error: true
-        run: python -m ouroboros.test_evidence export-diagnostics "${{ runner.temp }}/ci-raw/ui" "${{ runner.temp }}/ci-diagnostics/ui"
-      - name: Upload UI diagnostics
-        id: ui_diagnostics
-        if: ${{ !cancelled() && steps.ui_diagnostics_export.outcome != 'skipped' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ui-diagnostics-${{ inputs.diagnostic }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-diagnostics/ui/
-          retention-days: 30
-          if-no-files-found: ignore
-      - name: Summarize host UI test results
-        id: ui_summary
-        if: ${{ !cancelled() }}
-        continue-on-error: true
+          interpreter: setup-python
+          install-project: 'false'
+      - name: Check size against the product's base
         env:
-          PRODUCER_OUTCOME: ${{ steps.ui_diagnostic.outcome }}
-          ARTIFACT_OUTCOME: ${{ steps.ui_evidence.outcome }}
-          ARTIFACT_URL: ${{ steps.ui_evidence.outputs.artifact-url }}
-          DIAGNOSTIC: ${{ inputs.diagnostic }}
-        run: >-
-          python -m tests.ci_evidence summarize
-          --evidence-dir "${{ runner.temp }}/ci-evidence/ui/host"
-          --producer-outcome "$PRODUCER_OUTCOME" --scope "$DIAGNOSTIC"
-          --artifact-outcome "$ARTIFACT_OUTCOME" --artifact-url "$ARTIFACT_URL"
-          --summary "$GITHUB_STEP_SUMMARY"
-      - name: Disclose incomplete UI diagnostics
-        continue-on-error: true
-        if: >-
-          ${{ !cancelled() &&
-          (steps.ui_summary.outcome != 'success' ||
-           steps.ui_evidence.outcome != 'success' || steps.ui_evidence.outputs.artifact-url == '' ||
-           steps.ui_diagnostics_export.outcome == 'failure' || steps.ui_diagnostics.outcome == 'failure') }}
+          OURO_SIZE_RATCHET_BASE_REF: 'd331b909b080c36d43eae41ebaebbbbe122e9b93'
+        run: python -IB scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/size-evidence" -- python -m pytest -o addopts= -q -m size_ratchet tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py tests/test_smoke.py --junitxml="$RUNNER_TEMP/3372-size.xml"
+      - name: Install the browsers matched to the locked Playwright
+        timeout-minutes: 15
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/link-browsers
+        run: python -m playwright install chromium webkit
+      - name: Inspect the mounted Skills sheet
+        timeout-minutes: 6
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/link-browsers
         run: |
-          echo "::warning::UI diagnostics are incomplete; see the original test and reporting steps."
-          echo "UI diagnostics_incomplete. The original test outcomes are unchanged." >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          python -IB "$RUNNER_TEMP/check-link.py" "$PWD" '5ff12faf7f5277261d81fe129de0183b83be8780' "$RUNNER_TEMP/link-output"
+      - name: Check the new Files layout with the shared glyphs
+        timeout-minutes: 10
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/link-browsers
+          OUROBOROS_RUN_UI_SMOKE: '1'
+        run: python -IB scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/files-evidence" -- python -m pytest -o addopts= -q tests/test_ui_smoke_files_project_drafts.py::test_files_retains_document_and_submits_one_write --junitxml="$RUNNER_TEMP/3372-files.xml"
+      - name: Report executed checks without publishing raw runner XML
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, xml.etree.ElementTree as ET
+          p = pathlib.Path(os.environ['RUNNER_TEMP'])
+          report = {}
+          for label, expected in [('size', 8), ('files', 2)]:
+              xml = p / ('3372-' + label + '.xml')
+              cases = list(ET.parse(xml).getroot().iter('testcase')) if xml.exists() else []
+              report[label] = [{'name': c.get('name'), 'outcome': next((k for k in ('failure','error','skipped') if c.find(k) is not None), 'passed')} for c in cases]
+          (p/'3372-selected.json').write_text(json.dumps(report))
+          assert len(report['size']) == 8 and len(report['files']) == 2 and all(c['outcome']=='passed' for cases in report.values() for c in cases), report
+          PY
+      - name: Save just the synthetic page observations
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: skills-link-observations-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/link-output/*.png
+            ${{ runner.temp }}/link-output/report.json
+            ${{ runner.temp }}/3372-selected.json
+          if-no-files-found: warn
+          retention-days: 7
