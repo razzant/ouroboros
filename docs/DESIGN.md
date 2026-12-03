@@ -846,7 +846,8 @@ state of a place is shown by the place: news (a read failed, a restore landed in
 or row of its own, while a place's state (a gap, an upgrade in progress) stays in that place. A toast announces news
 once: its words are read and selected and ignore presses, its visible keyboard-reachable × only hides it, an action
 (Open, a way back) is its own button under the words, and hover or focus pauses its timer. The page's stack stands at
-the room's top corner, top right in a left-to-right interface; a blocking surface (the document reader, a file dialog,
+the room's top corner, top right in a left-to-right interface, and in a docked room the notice and its scroll column
+clear the sidebar; a blocking surface (the document reader, a file dialog,
 the Model sheet) shows its own notices, and the page's wait behind it, their time held. A toast wears the shared float
 material without a rim; its tone is its words' ink; its × is small and plain, no plate, in its top corner, one line of
 words centred on it, and under a finger the ×'s reach and the action's never meet.

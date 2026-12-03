@@ -2828,6 +2828,124 @@ def test_page_notices_follow_an_open_search_that_moves_with_its_room(toast_ui, t
     assert facts['narrow_again']['stack']['top'] == pytest.approx(own['top'], abs=0.5), ('back at its corner', facts)
 
 
+# A docked page with a wide sidebar (Telegram's host simulated as host_telegram.js publishes it: its mode on the root and
+# asymmetric side insets), one long notice with its action or eight of them cut into a scrolling column read to its
+# end. `unbound` lifts the docked bound, so the same page shows the case it guards. Sides are the sidebar's end and the
+# column's start: physical right and left in a left-to-right interface, mirrored otherwise.
+BESIDE_SIDEBAR = """async ({ dir, host, count, unbound }) => {
+    const root = document.documentElement;
+    root.dir = dir;
+    for (const [side, px] of [['left', '12px'], ['right', '24px']]) {
+        if (host) root.style.setProperty(`--tg-safe-area-inset-${side}`, px);
+        else root.style.removeProperty(`--tg-safe-area-inset-${side}`);
+    }
+    if (host) root.dataset.telegramFullscreen = host; else delete root.dataset.telegramFullscreen;
+    let lift = document.getElementById('lift-docked-bound');
+    if (!lift) { lift = document.createElement('style'); lift.id = 'lift-docked-bound'; document.head.append(lift); }
+    lift.textContent = unbound ? 'html[data-layout="docked"] #toast-stack { max-inline-size: none; }' : '';
+    const stack = document.getElementById('toast-stack');
+    stack?.querySelectorAll('.toast').forEach((toast) => toast.dispose());
+    const { showToast } = await import('/static/modules/toast.js');
+    for (let i = 0; i < count; i += 1) {
+        showToast('A long notice that wraps its words inside the room. '.repeat(count > 1 ? 4 : 2), 'info',
+            { ttl: 0, haptic: false, action: { label: 'Retry', run() {} } });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const column = document.getElementById('toast-stack');
+    column.scrollTop = column.scrollHeight;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const box = (el) => el.getBoundingClientRect().toJSON();
+    const sidebar = box(document.getElementById('primary-sidebar')), border = box(column);
+    const rtl = dir === 'rtl';
+    const clear = (r) => (rtl ? sidebar.left - r.right : r.left - sidebar.right);
+    const notices = [...column.querySelectorAll('.toast:not(.is-hiding)')].map(box);
+    // A press on the sidebar just inside its end, level with the column's middle, reaches the sidebar.
+    const x = rtl ? sidebar.left + 2 : sidebar.right - 2, y = (border.top + border.bottom) / 2;
+    const at = document.elementFromPoint(x, y);
+    return { layout: root.dataset.layout, sidebar: sidebar.width, border, cut: column.hasAttribute('tabindex'),
+        scrolled: column.scrollTop, scrollbar: column.offsetWidth - column.clientWidth, column_clear: clear(border),
+        notices: notices.map((r) => ({ width: r.width, clear: clear(r) })),
+        sidebar_takes_press: Boolean(at?.closest('#primary-sidebar')) };
+}"""
+
+
+@pytest.mark.parametrize('width,height', [(820, 1180), (844, 390), (1230, 838)], ids=['tablet', 'landscape', 'wide'])
+def test_a_docked_page_notice_and_its_column_clear_the_sidebar(toast_ui, tmp_path, width, height):
+    """Docked, the page's notice column is the room's (DESIGN "Notices"): with the sidebar dragged wide, neither a
+    notice nor the column's border box (its shadow room and, once cut, its scrollbar) reaches over the sidebar, in
+    either direction, on Telegram's expanded and fullscreen hosts; a press on the sidebar's edge stays the sidebar's.
+    In a wide window the notice keeps its own width."""
+    page = _room(toast_ui, width, height)
+    name = f'toast-beside-sidebar-{toast_ui["engine"]}-{width}x{height}'
+    facts = []
+    try:
+        page.evaluate(SIDEBAR, '500px')
+        for direction in ('ltr', 'rtl'):
+            for host in ('', 'expanded', 'active'):
+                for count in (1, 8):
+                    case = {'dir': direction, 'host': host, 'count': count}
+                    facts.append({**case, 'bound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': False}),
+                                  'unbound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': True})})
+        page.evaluate(BESIDE_SIDEBAR, {'dir': 'ltr', 'host': '', 'count': 8, 'unbound': False})
+        setup_browser.capture(page, name)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    for fact in facts:
+        bound, unbound = fact['bound'], fact['unbound']
+        assert bound['layout'] == 'docked', fact
+        if fact['count'] > 1:
+            assert bound['cut'] and bound['scrolled'] > 0, ('the case: a cut column read to its end', fact)
+        if width == 1230:
+            assert bound['notices'] == unbound['notices'] and bound['border'] == unbound['border'], ('as before', fact)
+            assert all(abs(notice['width'] - 420) < 0.5 for notice in bound['notices']), ('its own width', fact)
+            continue
+        assert unbound['column_clear'] < -40, ('the case: unbounded, the column reaches over the sidebar', fact)
+        assert bound['column_clear'] >= -0.5, ('the column clears the sidebar', fact)
+        assert all(notice['clear'] >= 18 for notice in bound['notices']), ('every notice clears it', fact)
+        assert bound['sidebar_takes_press'] and not unbound['sidebar_takes_press'], ("the sidebar's edge is its own", fact)
+
+
+def test_a_dragged_sidebar_leaves_the_docked_notice_beside_it(toast_ui, tmp_path):
+    """The sidebar's handle dragged wider and back: once the drag ends the notice and its column stand beside the
+    sidebar, and back narrow the notice takes its own width again. While the drag runs the column follows the width the
+    drag ends on (panel_widths.js writes it then), which the evidence records."""
+    page = _room(toast_ui, 820, 1180)
+    name = f'toast-sidebar-drag-{toast_ui["engine"]}'
+    facts = {}
+    case = {'dir': 'ltr', 'host': '', 'count': 1, 'unbound': False}
+    try:
+        page.evaluate(SIDEBAR, '280px')
+        facts['narrow'] = page.evaluate(BESIDE_SIDEBAR, case)
+        handle = page.locator('#primary-sidebar .resize-handle').bounding_box()
+        x, y = handle['x'] + handle['width'] / 2, handle['y'] + handle['height'] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 100, y, steps=5)
+        page.mouse.move(x + 200, y, steps=5)
+        page.evaluate(FRAMES)
+        facts['during'] = page.evaluate(BESIDE_SIDEBAR, case)
+        page.mouse.up()
+        page.evaluate(FRAMES)
+        facts['wide'] = page.evaluate(BESIDE_SIDEBAR, case)
+        handle = page.locator('#primary-sidebar .resize-handle').bounding_box()
+        page.mouse.move(handle['x'] + handle['width'] / 2, y)
+        page.mouse.down()
+        page.mouse.move(x, y, steps=10)
+        page.mouse.up()
+        page.evaluate(FRAMES)
+        facts['back'] = page.evaluate(BESIDE_SIDEBAR, case)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        print(json.dumps(facts))
+        page.close()
+    assert facts['wide']['sidebar'] > facts['narrow']['sidebar'] + 150, ('the case: the drag widened the sidebar', facts)
+    assert facts['wide']['column_clear'] >= -0.5 and facts['wide']['notices'][0]['clear'] >= 18, facts
+    assert facts['wide']['notices'][0]['width'] < 420, ('the case: the notice narrowed beside it', facts)
+    assert abs(facts['back']['sidebar'] - facts['narrow']['sidebar']) < 4, ('the case: dragged back narrow', facts)
+    assert abs(facts['back']['notices'][0]['width'] - 420) < 0.5 and facts['back']['column_clear'] >= -0.5, facts
+
+
 def test_a_search_covered_by_a_project_holds_no_notice(toast_ui, tmp_path):
     """Main's open search holds the stack below it only while it is what is seen there: a Project laid over Main beside
     it covers the search, and the notice stands at its own corner until the Project closes (toast.js)."""
