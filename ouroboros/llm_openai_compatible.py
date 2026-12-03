@@ -22,7 +22,8 @@ from ouroboros.llm_attempt import (
     openai_family_route, supports_message_cache_control,
 )
 from ouroboros.llm_messages import (
-    normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
+    BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, normalize_replayed_tool_call_arguments, project_declared_system_prefix,
+    project_local_system_prefix,
 )
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
@@ -163,14 +164,72 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     A local server (``local_server_route``) gets one system message and the notice before the task
     (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
     OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
-    that family."""
+    that family. The person's own server is sent that system message as one string whatever moved
+    (``_one_system_string``), each block's place in it and its role stamped as ``wire_layout["system_spans"]`` for
+    the readers of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the
+    range after them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first
+    that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
+    folds its own copy (``llm_local``)."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
     projected, moved_blocks, notice = project_local_system_prefix(messages)
-    if moved_blocks:
-        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice}
+    layout = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice} if moved_blocks else {}
+    if str(target.get("provider") or "").strip().lower() != "local":
+        projected, spans, marks = _one_system_string(projected)
+        if spans:
+            layout["system_spans"] = spans
+            if notice is not None:  # where C starts in the string: after the declared stable blocks
+                notice["stable_blocks"] = int(messages[0][STABLE_PREFIX_BLOCKS_KEY])
+        if marks:
+            layout["system_cache_marks"] = len(marks)
+        if (hour := next((i for i, mark in enumerate(marks) if mark.get("ttl") == "1h"), None)) is not None:
+            layout["system_cache_first_1h"] = hour  # the first of those marks that asked for an hour
+    if layout:
+        target["wire_layout"] = layout
     return projected
+
+
+def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[list], List[Dict]]:
+    """``messages`` with a leading system message of text blocks as one string, each block's ``[start, end]`` in it
+    (then the role its assembler gave the block, ``BLOCK_ROLE_KEY``, where it gave one, so a reader locates a block
+    only in its own role), and the cache marks those blocks carried on non-empty text, in order (the marks the
+    compatible lane's send copy kept, ``_copy_messages_with_cache_policy``); any other shape comes back as it is,
+    with no spans and no marks.
+
+    llama.cpp hands a list of parts as it is to a template that iterates them, and a template that also takes a
+    string may print only the first part (Mistral Small 3.2, Magistral, Devstral, Gemma 3: 18 of 110 templates
+    surveyed on 01.12.2026; Main's system message shrank to its first 257 of about 7,000 characters, silently) or
+    every part with no seam between them (Qwen 3.5: "…`docs/DEVELOPMENT.md`.## Available subagents"). The blocks
+    are joined by the blank line they were composed with, as the built-in model's sender joins them. Their cache
+    hints go with the list (a local server reads none), but the finalizer still counts them in their slots, with the
+    hour one of them asked for (``LLMClient._normalize_payload_cache_ttl``): a server that refuses a schema mark is
+    sent none where the blocks left it no room, and the marks that stay keep the hour they had beside the list."""
+    leading = messages[0] if messages and isinstance(messages[0], dict) else {}
+    blocks = leading.get("content")
+    if leading.get("role") != "system" or not isinstance(blocks, list) or not blocks or not all(
+            isinstance(block, dict) and str(block.get("type") or "text") == "text"
+            and isinstance(block.get("text"), str) for block in blocks):
+        return messages, [], []
+    spans, start = [], 0
+    for block in blocks:
+        spans.append([start, start + len(block["text"]), *([block[BLOCK_ROLE_KEY]] if BLOCK_ROLE_KEY in block else [])])
+        start = spans[-1][1] + 2  # the blank line before the next block
+    marks = [block["cache_control"] for block in blocks
+             if isinstance(block.get("cache_control"), dict) and block["text"].strip()]
+    return [{**leading, "content": "\n\n".join(block["text"] for block in blocks)}, *messages[1:]], spans, marks
+
+
+def _joined_blocks_read_back(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``messages`` with a leading system string this route joined read back as its blocks, by the ranges it recorded
+    (``wire_layout["system_spans"]``), for the affinity key alone: ``_prompt_cache_identity`` names the first
+    non-empty block, as before the join, so the rounds of one review keep one key while the server gets the string."""
+    spans = (target.get("wire_layout") or {}).get("system_spans")
+    content = messages[0].get("content") if messages and isinstance(messages[0], dict) else None
+    if not spans or not isinstance(content, str):
+        return messages
+    blocks = [{"type": "text", "text": content[span[0]:span[1]]} for span in spans]
+    return [{**messages[0], "content": blocks}, *messages[1:]]
 
 
 def _bounded_response_metadata_label(value: Any) -> Optional[str]:
@@ -314,7 +373,7 @@ class _OpenAICompatibleLaneMixin:
             if direct_openai or compatible:
                 cache_identity = self._prompt_cache_identity(
                     str(target.get("usage_model") or resolved_model),
-                    clean_messages,
+                    _joined_blocks_read_back(target, clean_messages),
                 ) or self._explicit_cache_affinity_identity(
                     str(target.get("usage_model") or resolved_model), cache_affinity,
                 )
