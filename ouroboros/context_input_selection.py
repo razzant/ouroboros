@@ -521,6 +521,16 @@ def unconsumed_input(messages: List[Dict[str, Any]], plan: Any, usage: Any, slot
     return None if _answer(usage)[0] or getattr(slot, COLD_RETURN_ATTR, False) or replies > own else index
 
 
+def exact_start_unread(ctx: Any) -> bool:
+    """Whether ``project_start_input`` may move this round's input: unread, whole, beside a view its start's local
+    exact count admitted. The caller refreshes the Runtime section before moving it (Astra r26)."""
+    plan = ctx.context_fit_plan
+    projection = plan.projection(ctx.active_context_mode) if hasattr(plan, "projection") else None
+    index = unconsumed_input(ctx.messages, plan, ctx.accumulated_usage, ctx.tools._ctx)
+    return (index is not None and bool((getattr(projection, "memory_facts", None) or {}).get(EXACT_VIEW_KEY))
+            and projection.user_content_json is None and ctx.messages[index].get("content") == json.loads(plan.user_content_json))
+
+
 def project_start_input(ctx: Any) -> bool:
     """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
     beside the minimum view its start's local exact count admitted without the round's own lines, with the view the

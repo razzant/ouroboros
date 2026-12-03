@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 import json
 import math
+import pathlib
 from types import SimpleNamespace
 
 import pytest
@@ -1130,10 +1131,11 @@ def test_ordinary_local_starts_leave_a_reviewer_softer_or_colder_than_the_develo
     """The disclosed difference (r25, the council's examples): a local Main under a model name a reviewer also uses
     files its ordinary starts in ``local-model``, which a reviewer of that name never reads, where the development
     branch files them under that name. The reviewer can then be softer than there (Grok H5; Astra: an ordinary turn and
-    an own wake) or colder (Grok H6; Opus A, and D: a local reviewer under Main's name). New cloud receipts under the
-    name do not end it: the two buckets can keep different rows (Astra r25: a dense cloud receipt there evicted on a
-    local turn, kept here, excludes a packet until its own 90 days run out), so the difference lasts at most 90 days
-    from the newest differing row's own write. A reviewer named after the lane (``local-model``, with or without
+    an own wake) or colder (Grok H6; Opus A, and D: a local reviewer under Main's name). A new cloud receipt under the
+    name may keep it, since the two buckets can keep different rows (Astra r25: a dense cloud receipt of day 85 that
+    the development branch evicted for the cloud row of day 89 while its local row was still kept, kept here, excludes
+    a packet until its own 90 days run out), or may end it (Astra r26: a denser shared receipt levelled both limits at
+    57 142 on day 92), so the difference lasts at most 90 days from the newest differing row's own write. A reviewer named after the lane (``local-model``, with or without
     " (local)") reads the lane's whole bucket instead, a cold start's count included (Astra r25; disclosed, not pinned
     here). The outcome there is stated per case; here the ordinary starts' rows never reach the name. Four cases held on
     r24 (304304c4) already; the own-wake case is S1's (r24 left the wake's row out too and priced the seat cold,
@@ -1312,6 +1314,62 @@ def test_a_pointer_walk_that_fails_sends_the_pointer_in_the_view_its_count_admit
     assert len(sent) == 1 and passes[0] == "task_input_by_source" and message["content"] == "Reply."
     assert "[Exact task input source]" in _flat(sent[0]["messages"]) and call.context_fit_plan is plan
     assert "pointer's walk failed" in caplog.text and "could not be written" in caplog.text
+
+
+@pytest.mark.parametrize("finished", [5, 1, 0], ids=["refresh-frees-room", "refresh-frees-too-little", "refresh-frees-nothing"])
+def test_a_refused_exactly_admitted_start_sends_its_refreshed_whole_input_before_its_pointer(routes, monkeypatch, tmp_path,
+                                                                                            finished):
+    """Astra r26 (her probe ``queue_transition.py``): works the start listed as running finish before its first send,
+    which its count's missing round lines refuse. r19-r26 replaced the unread input by its pointer when the retry was
+    chosen and sent it before the Runtime refresh: the model got the pointer and every finished work as active, where
+    the development branch, refreshing first, sent the whole task with the current list. The refresh comes first:
+    where it frees the room the whole input goes out at the reserve; where it frees too little or nothing, the exact
+    pointer goes out, in the refreshed view, before any memory pass, its reply following that view."""
+    from ouroboros import context_input_selection as selection, context_sections, live_works
+    from ouroboros.focus import normalize_focus
+    from ouroboros.task_results import write_task_result
+    from ouroboros.utils import utc_now_iso
+    from tests._shared import write_queue_document
+
+    ids, capture = [f"neighbour{i:02d}" for i in range(5)], live_works.context_present
+
+    def listed(root, done=0):  # the host's queue: the works that still run, each with its focus
+        works = []
+        for i, tid in enumerate(ids[done:], done):
+            focus = normalize_focus(f"Neighbour {i}: " + "an independent work's focus line. " * 6,
+                                    {"reader": "get_task_result", "task_id": tid}, task_id=tid, authored_at=utc_now_iso())
+            write_task_result(root, tid, "running", title="Independent work", chat_id=73, focus=focus)
+            works.append({"id": tid, "attempt": 1, "task": {"id": tid, "type": "task", "text": "Independent work",
+                                                            "chat_id": 73, "focus": focus}})
+        write_queue_document(pathlib.Path(root) / "state" / "queue_snapshot.json",
+                             {"ts": utc_now_iso(), "pending": [], "running": works})
+
+    def running(env, task):  # five works run while the start is captured
+        if not (pathlib.Path(env.drive_root) / "state" / "queue_snapshot.json").exists():
+            listed(env.drive_root)
+        return capture(env, task)
+
+    monkeypatch.setattr(live_works, "context_present", running)
+    env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path)
+    assert all(tid in _flat(plan.messages_for("nano")) for tid in ids)
+    for tid in ids[:finished]:
+        write_task_result(env.drive_root, tid, "completed", result="Completed before the request.")
+    listed(env.drive_root, finished)
+    order, refresh, move = [], context_sections.refresh_runtime_for_overflow, selection.project_start_input
+    monkeypatch.setattr(context_sections, "refresh_runtime_for_overflow", lambda call: order.append(("refresh", refresh(call))) or order[-1][1])
+    monkeypatch.setattr(selection, "project_start_input", lambda call: order.append(("pointer", move(call))) or order[-1][1])
+    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert order == [("refresh", finished > 0)] + [("pointer", True)] * (finished < 5)  # the refresh first, then the pointer
+    request, whole = _flat(sent[-1]["messages"]), json.loads(plan.user_content_json)
+    assert message["content"] == "Reply." and not any(tid in request for tid in ids[:finished])  # the current list
+    assert all(tid in request for tid in ids[finished:])
+    assert not [step for step in passes if step.startswith("context_reclaim")]  # memory kept whole
+    if finished == 5:
+        assert len(sent) == 1 and whole in request and "[Exact task input source]" not in request
+        assert sent[0]["max_tokens"] <= 8_192 and "task_input_by_source" not in passes
+    else:
+        assert whole not in request and "[Exact task input source]" in request and passes[0] == "task_input_by_source"
+        assert sent[-1]["max_tokens"] > 8_192
 
 
 def test_the_pairwise_start_fit_reads_the_input_its_start_chose_after_a_send_moved_it(routes, monkeypatch, tmp_path):

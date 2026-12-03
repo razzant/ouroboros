@@ -1332,8 +1332,10 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
         learn_window_from_refusal(ctx, _loop(), failed_capture, _context_fit_round_id(ctx))
     # The model-free change already made (the steps below) earns the first retry; memory keeps that view's unless refused.
     rebound = ctx.active_context_mode != mode or (bool(ctx.messages) and ctx.messages[0] != shown)
-    from ouroboros.context_input_selection import project_start_input
-    prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else
+    from ouroboros.context_input_selection import exact_start_unread, project_start_input
+    from ouroboros.context_sections import refresh_runtime_for_overflow
+    prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else  # Astra r26: refresh, then move
+                REFRESHED_INPUT_STEP if exact_start_unread(ctx) and refresh_runtime_for_overflow(ctx) else
                 INPUT_POINTER_STEP if project_start_input(ctx) else REBOUND_VIEW_STEP if rebound else
                 RESERVE_REPLY_STEP if sent_reply_tokens(failed_capture) > MAIN_REPLY_RESERVE_TOKENS else "")
     return _recover_context_overflow(ctx, failed_capture, cost, prepared=prepared, sized=sized)
@@ -1345,6 +1347,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
 # receives the view as applied and walks nothing again. The fallback chain and the end of the path follow in the caller.
 WAKE_DELIVERY_STEP = "wake_delivery"  # the change applied before the passes, when there was one
 INPUT_POINTER_STEP = "input_pointer"  # or owner-Nano's exact input pointer beside a view its start counted exactly
+REFRESHED_INPUT_STEP = "refreshed_input"  # or, before that pointer, its whole input beside a Runtime refresh that shrank
 REBOUND_VIEW_STEP = "rebound_view"  # or the view the refusal's route rebind narrowed
 RESERVE_REPLY_STEP = "reserve_reply"  # or, its reply raised past the reserve (#4392), the same view at the reserve
 
@@ -1424,7 +1427,9 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
 
     ``prepared`` names a change the caller already made without a model (a wake's stored-source delivery, owner-Nano's
     exact input pointer, the view a route rebind narrowed after the refusal, or a refused raised reply lowered to the
-    reserve): it is retried first, then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``).
+    reserve): it is retried first, then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``). An
+    unread input its start's exact count admitted whole is moved only after the Runtime refresh: a refresh that
+    shrank the request retries it whole first (``REFRESHED_INPUT_STEP``), and the pointer takes the refresh's place.
     """
     def _skipped(reason: str) -> Tuple[Any, float, str]:
         _emit_overflow_retry_skipped(ctx, reason)
@@ -1444,8 +1449,13 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     provider_started = getattr(failed_capture, "predicted_free_tokens", None) is None
     for steps in ((prepared,),) * bool(prepared) + (("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
         if steps == ("runtime_refresh",):
+            from ouroboros.context_input_selection import project_start_input
             from ouroboros.context_sections import refresh_runtime_for_overflow
-            if not refresh_runtime_for_overflow(ctx):
+            if prepared == REFRESHED_INPUT_STEP:  # refreshed already; the whole input refused again: its pointer, before memory
+                if not project_start_input(ctx):
+                    continue
+                steps = (INPUT_POINTER_STEP,)
+            elif not refresh_runtime_for_overflow(ctx):
                 continue
         elif steps != (prepared,):
             key = (fit.measurement.round_id, "+".join(steps))
