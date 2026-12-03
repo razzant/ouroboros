@@ -158,6 +158,15 @@ def local_twin_fps(model: Any) -> frozenset:
     return frozenset(fps)
 
 
+def local_route_fps(store: Dict[str, Any], model_id: Any) -> frozenset:
+    """Local routes' fingerprints: those the built-in lane's own bucket holds and a local Main's under ``model_id``'s
+    or the configured name (``local_twin_fps``). Their rows that an older release filed under the configured cloud or
+    Claudexor model's name measured the local tokenizer, never that model's, with or without the lane's row beside."""
+    entry = store.get(LOCAL_DENSITY_MODEL)
+    return local_twin_fps(model_id) | frozenset(str(pair.get("route_fp")) for pair in (
+        entry.get("pairs") or [] if isinstance(entry, dict) else []) if isinstance(pair, dict) and pair.get("route_fp"))
+
+
 def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, local: Any = None,
                        sendable: Optional[int] = None) -> str:
     """The witness bucket a start resolves ``route_fp`` in, after a cold local start's one count of what it sends.

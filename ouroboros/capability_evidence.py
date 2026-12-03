@@ -674,7 +674,16 @@ def record_token_density(
                 )
                 if index != densest_index
             ][:_TOKEN_DENSITY_MAX_PAIRS - 1]
-            store[fp] = {"pairs": [*other_views, densest, *newest_rest]}
+            # A remote tokenizer's row a local route's row drops here (an own wake's, Astra r22) stays the reviewer's
+            # witness until it expires (``resolve_review_token_density``); no other reader sees ``held``.
+            from ouroboros.context_measurement import local_route_fps
+            local, kept = local_route_fps(store, fp), [densest, *newest_rest]
+            evicted = [pair for _index, pair in indexed_pairs if pair not in kept] if route in local else []
+            dropped = [*(entry.get("held") or []), *evicted]
+            held = sorted((pair for pair in dropped if isinstance(pair, dict) and str(pair.get("route_fp") or "")
+                           not in local and _age_seconds(str(pair.get("observed_at") or "")) < _TOKEN_DENSITY_TTL_SEC),
+                          key=lambda pair: -_density_of(pair.get("prompt_chars"), pair.get("prompt_tokens")))
+            store[fp] = {"pairs": [*other_views, *kept], **({"held": held[:_TOKEN_DENSITY_MAX_PAIRS]} if held else {})}
             if _save(drive_root, data):
                 _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars), str(source or ""))
     except Exception:
@@ -707,7 +716,7 @@ def _normalized_density_model(model_id: str) -> str:
 
 
 def _fresh_density_pairs(
-    store: Dict[str, Any], model_id: str = "", *, basis: str = "",
+    store: Dict[str, Any], model_id: str = "", *, basis: str = "", held: bool = False,
 ) -> List[Tuple[Dict[str, Any], float]]:
     # Exact-route lookup spans storage keys: the local lane records "local-model"
     # while the route fingerprint binds the configured model name.
@@ -718,28 +727,17 @@ def _fresh_density_pairs(
     # image routes, so letting it stay authoritative for its 14-day TTL after
     # an upgrade re-poisons exactly what the basis fix cures (the cost is a
     # brief cold start at 1.0). The review resolver passes no basis: its
-    # text-heavy witnesses measure the same on either basis.
+    # text-heavy witnesses measure the same on either basis; ``held`` (the reviewer's) adds a bucket's ``held`` rows.
     entries = [store.get(model_id) or {}] if model_id else list(store.values())
     return [
         (pair, density)
         for entry in entries if isinstance(entry, dict)
-        for pair in (entry.get("pairs") or []) if isinstance(pair, dict)
+        for pair in [*(entry.get("pairs") or []), *(entry.get("held") or [] if held else [])] if isinstance(pair, dict)
         if _age_seconds(str(pair.get("observed_at") or "")) < _TOKEN_DENSITY_TTL_SEC
         and (not basis or str(pair.get("basis") or "") == basis)
         for density in [_density_of(pair.get("prompt_chars"), pair.get("prompt_tokens"))]
         if density > 0
     ]
-
-
-def _local_route_fps(store: Dict[str, Any], model_id: Any) -> frozenset:
-    """Local routes' fingerprints: those the built-in lane's own bucket holds and a local Main's under ``model_id``'s
-    or the configured name (``local_twin_fps``). Their rows that an older release filed under the configured cloud or
-    Claudexor model's name measured the local tokenizer, never that model's, with or without the lane's row beside."""
-    from ouroboros.context_measurement import LOCAL_DENSITY_MODEL, local_twin_fps
-
-    entry = store.get(LOCAL_DENSITY_MODEL)
-    return local_twin_fps(model_id) | frozenset(str(pair.get("route_fp")) for pair in (
-        entry.get("pairs") or [] if isinstance(entry, dict) else []) if isinstance(pair, dict) and pair.get("route_fp"))
 
 
 _SUBAGENT_TREE_VIEWS = frozenset({"child", "nanny"})
@@ -751,7 +749,7 @@ def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
     any view of this exact route), of any size: ``(this exact route's, its model bucket's)``. Only a Claudexor model
     has a bucket: its accounts share one engine, serializer and tokenizer; a local route's row in it is not one of them,
     except for a view the development branch's rules read (``context_measurement.TARGET_DENSITY_VIEWS``)."""
-    from ouroboros.context_measurement import TARGET_DENSITY_VIEWS
+    from ouroboros.context_measurement import TARGET_DENSITY_VIEWS, local_route_fps
     route = str(route_fp or "").strip()
     allowed = {view_kind, "owner_turn"} if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
 
@@ -760,7 +758,7 @@ def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
                    if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
-    local = (_local_route_fps(store, model_id) if _engine_route(model_id) and view_kind not in TARGET_DENSITY_VIEWS
+    local = (local_route_fps(store, model_id) if _engine_route(model_id) and view_kind not in TARGET_DENSITY_VIEWS
              else frozenset())
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
                    if _engine_route(model_id) and item[0].get("route_fp") and same_view(item)
@@ -840,14 +838,17 @@ def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float,
     already-conservative floor (paid run 2026-09-04: a gemini-3.8-flash row at
     1.81 sized gpt-5.6-terra, measured 0.87-0.96, at 1.90 and cut its scope cap
     from 575,757 to 499,627 of a 1,050,000-token window). A local route's row filed
-    under this model's name (``_local_route_fps``) is no witness of it either."""
+    under this model's name (``context_measurement.local_route_fps``) is no witness of it either; a remote witness
+    its view's retention dropped for an own wake's rows is held for this read until it expires
+    (``record_token_density``)."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
-        from ouroboros.context_measurement import LOCAL_DENSITY_MODEL
+        from ouroboros.context_measurement import LOCAL_DENSITY_MODEL, local_route_fps
 
         model = _normalized_density_model(model_id)
-        local = _local_route_fps(store, model_id) if model != LOCAL_DENSITY_MODEL else frozenset()
-        exact = [item for item in _fresh_density_pairs(store, model) if str(item[0].get("route_fp") or "") not in local]
+        local = local_route_fps(store, model_id) if model != LOCAL_DENSITY_MODEL else frozenset()
+        exact = [item for item in _fresh_density_pairs(store, model, held=True)
+                 if str(item[0].get("route_fp") or "") not in local]
         if exact:
             return max(item[1] for item in exact) * MEASURED_DENSITY_SAFETY_FACTOR, "measured"
     except Exception:

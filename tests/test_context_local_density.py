@@ -974,6 +974,55 @@ def test_an_accepted_wakes_density_crosses_its_routes_new_spelling_as_on_the_dev
     assert plan.projection("nano").calibration_ratio == pytest.approx(accepted if wake else own)
 
 
+@pytest.mark.parametrize("view", ["own_wake", "owner_turn"], ids=["own-wakes", "ordinary-starts"])
+def test_a_cloud_reviewers_receipt_outlives_the_local_wakes_that_fill_its_models_bucket(routes, monkeypatch, tmp_path,
+                                                                                         view):
+    """Astra r22: a cloud reviewer (window 128 000) holds one remote receipt, 48 000 tokens for an estimate of 50 000:
+    its packet limit is 80 000. With local Main on, five own wakes file their accepted requests' density under the
+    configured name (r22, as the development branch does); the fifth evicts that receipt from its view's five, and the
+    reviewer, which reads no local route's row, fell to the cold 1.65 (58 181) and ``plan_slot_fit`` left the seat out
+    of a 60 000-token packet. The receipt is held for the reviewer until it expires, while an own wake reads the same
+    five records as the development branch. Five ordinary starts file in the lane's bucket and never touch it."""
+    import socket
+
+    from ouroboros import context_anchor, reviewer_window
+    from ouroboros.provider_models import normalize_model_identity
+    from ouroboros.tools.plan_review_runtime import plan_slot_fit
+    from tests.test_context_anchor import _plan
+
+    gemini = "google/gemini-4-hydrogen"
+    remote, local = (ce.route_fingerprint(provider=provider, base_url="", model=gemini) for provider in ("openrouter",
+                                                                                                          "local"))
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda *_args, **_kw: 128_000)
+    monkeypatch.setattr(socket.socket, "connect", lambda *_args: pytest.fail("offline"))
+    seat = SimpleNamespace(slot_id="packet", model=gemini, effort="high", use_local=False, retrieves=False)
+
+    def settled(provider, route_fp, view_kind, estimate, real):
+        plan = replace(_plan(model=gemini, provider=provider, window=80_000 if provider == "local" else 128_000),
+                       view_kind=view_kind, route_fp=route_fp, window_witness_bound=True)
+        context_anchor.record_input_anchor({"_last_round_cache_usage": {"prompt_tokens": real, "provider": provider}},
+                                           plan, round_idx=1, estimate_tokens=estimate)
+
+    def admitted():  # a 240 000-character packet: 60 000 estimated tokens
+        return bool(plan_slot_fit([seat], prompt_chars=240_000, slot_prompt_chars={"packet": 240_000})[0])
+
+    settled("openrouter", remote, "own_wake", 50_000, 48_000)
+    assert admitted()
+    for estimate, real in ((45_000, 67_000), (64_000, 79_000)) * 2 + ((45_000, 67_000),):  # five, each a new density
+        settled("local", local, view, estimate, real)
+    assert admitted()  # the remote receipt's 80 000, never the cold 1.65's 58 181
+    assert ce.resolve_review_token_density(tmp_path, gemini) == pytest.approx((48_000 / 50_000 * 1.05, "measured"))
+    bucket = ce._read(tmp_path)["token_density"][normalize_model_identity(gemini)]
+    if view == "own_wake":  # the development branch's five, the remote receipt held apart for the reviewer
+        assert [pair["route_fp"] for pair in bucket["pairs"]] == [local] * 5
+        assert [pair["route_fp"] for pair in bucket["held"]] == [remote]
+        assert ce.resolve_main_token_density(tmp_path, remote, gemini, estimate_tokens=50_000,
+                                             view_kind="own_wake")[1] == "cold_estimate"  # no other reader sees it
+    else:  # the lane's bucket took the ordinary starts: the receipt never moved
+        assert [pair["route_fp"] for pair in bucket["pairs"]] == [remote] and "held" not in bucket
+
+
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 
