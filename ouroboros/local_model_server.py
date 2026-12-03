@@ -14,6 +14,10 @@ from typing import Any
 
 from ouroboros.local_reply_grammar import gemma4_tail, is_gemma4_call_id
 
+LOCAL_WIRE_MODEL = "local-model"
+LOCAL_WIRE_API_KEY = "local"  # The built-in client's placeholder, not a discovered credential.
+MEASURE_CHAT_PATH = "/extras/measure_chat"
+
 # The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
 _TEMPLATE_ARGUMENTS: contextvars.ContextVar = contextvars.ContextVar("ouroboros_template_arguments", default={})
 
@@ -223,6 +227,12 @@ def install_served_formatter_call() -> None:
         handler_with_request_arguments._ouroboros_served_call = True
         llama_chat_format.chat_formatter_to_chat_completion_handler = handler_with_request_arguments
 
+def _chat_handler(model, chat_format):
+    # Match Llama.create_chat_completion's handler precedence without calling it.
+    return (model.chat_handler or model._chat_handlers.get(model.chat_format)
+            or chat_format.get_chat_completion_handler(model.chat_format))
+
+
 def measure_chat_input(model: Any, payload: dict) -> dict:
     """Render through the selected provider formatter without running inference.
 
@@ -238,8 +248,7 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
               "native_input_sha256": input_fingerprint(payload),
               "output_limit_enforced": False, "reasoning_included_in_limit": None,
               "reason": "selected_formatter_not_measurable"}
-    handler = (model.chat_handler or model._chat_handlers.get(model.chat_format)
-               or llama_chat_format.get_chat_completion_handler(model.chat_format))
+    handler = _chat_handler(model, llama_chat_format)
     generic = llama_chat_format.chat_formatter_to_chat_completion_handler(lambda **kwargs: None)
     if getattr(handler, "__code__", None) is not generic.__code__:
         return result
@@ -267,8 +276,48 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
             }}
 
 
+def loaded_chat_status(proxy: Any) -> str:
+    """Observe the loaded selection on the audited llama-cpp-python 0.3.19 and 0.3.38.
+
+    An exact request alias wins; an unmatched name chooses the first configured
+    default even with several aliases. Calling the proxy could load a different
+    model. This is readiness metadata, not an inference test.
+    """
+    import llama_cpp
+
+    if getattr(llama_cpp, "__version__", None) not in ("0.3.19", "0.3.38") or proxy is None:
+        return "unavailable"
+    try:
+        selected = LOCAL_WIRE_MODEL if LOCAL_WIRE_MODEL in proxy else proxy._default_model_alias
+        model = proxy._current_model
+        if not isinstance(selected, str) or not selected:
+            return "unavailable"
+        if model is None or proxy._current_model_alias != selected:
+            return "selected_model_not_loaded"
+        vocab_only, embeddings = model.model_params.vocab_only, model.context_params.embeddings
+        native, context = model._model.model, model._ctx.ctx
+        if type(vocab_only) is not bool or type(embeddings) is not bool or not native or not context:
+            return "unavailable"
+        if vocab_only:
+            return "no_weights"
+        decoder = llama_cpp.llama_model_has_decoder(native)
+        if decoder is False:
+            return "no_decoder"
+        pooling = llama_cpp.llama_pooling_type(context)
+        if type(pooling) is not int:
+            return "unavailable"
+        if embeddings or pooling != llama_cpp.LLAMA_POOLING_TYPE_NONE:
+            return "embedding_or_pooling_mode"  # No positive chat evidence; not a claim that dual use is impossible.
+        if decoder is True and callable(_chat_handler(model, llama_cpp.llama_chat_format)):
+            return "ready"
+    except (AttributeError, RuntimeError, TypeError, ValueError, KeyError):
+        pass  # The loaded objects did not supply the audited metadata contract.
+    return "unavailable"
+
+
 def with_measurement_route(app):
     """Reuse the server's authentication, model proxy and inference exclusion lock."""
+    from anyio import WouldBlock
     from fastapi import Depends
     from llama_cpp.server import app as server_app
     from llama_cpp.server.types import CreateChatCompletionRequest
@@ -279,7 +328,22 @@ def with_measurement_route(app):
         async with server_app.llama_inner_lock:
             yield server_app._llama_proxy
 
-    @app.post("/extras/measure_chat", dependencies=[Depends(server_app.authenticate)])
+    @app.get(MEASURE_CHAT_PATH, dependencies=[Depends(server_app.authenticate)], include_in_schema=False)
+    async def readiness():
+        # Never wait behind a live stream or take the outer lock that asks it to stop.
+        lock = server_app.llama_inner_lock
+        try:
+            lock.acquire_nowait()
+        except WouldBlock:
+            status = "unavailable"
+        else:
+            try:
+                status = loaded_chat_status(server_app._llama_proxy)
+            finally:
+                lock.release()
+        return {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": status}
+
+    @app.post(MEASURE_CHAT_PATH, dependencies=[Depends(server_app.authenticate)])
     async def measure(body: CreateChatCompletionRequest, proxy=Depends(measurement_model)):
         # The vendor model drops the template's own arguments; the count takes them as the carrier bound them.
         counted = {**body.model_dump(), "chat_template_kwargs": _TEMPLATE_ARGUMENTS.get()}

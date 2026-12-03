@@ -53,6 +53,72 @@ def build(drive, route_resolver, *, text="Continue in this room.", mode="nano", 
                                           route_resolver=route_resolver, tool_registry=tool_registry)
 
 
+def test_start_prices_the_same_capped_catalog_and_notice_as_main(drive, monkeypatch):
+    from ouroboros import loop_model_call
+    from ouroboros.tools.registry import ToolContext
+    from tests.test_route_tool_schema_limit import OPENAI_MAIN, _catalog, _round_ctx
+
+    catalog = _catalog(129)
+    catalog[next(i for i, item in reversed(list(enumerate(catalog)))
+                 if item["function"]["name"].startswith("extra_"))]["function"]["description"] = "Large schema. " + "x" * 1_600_000
+    sample = _round_ctx(catalog)
+    monkeypatch.setattr(context, "_connections", lambda *_args: ("", ""))
+    seen = []
+    estimate = fit.estimate_context_prompt_tokens
+
+    def observe(rows, tools=None, **kwargs):
+        if len(tools or ()) == 128:
+            seen.extend(row["content"] for row in rows if isinstance(row.get("content"), str)
+                        and "at most 128 tool schemas" in row["content"])
+        return estimate(rows, tools, **kwargs)
+
+    monkeypatch.setattr(fit, "estimate_context_prompt_tokens", observe)
+    env, memory = scale.env_on(drive)
+    sample.tools._ctx = ToolContext(repo_dir=env.repo_dir, drive_root=drive)
+    task = {"id": "capped", "type": "task", "chat_id": 1, "text": "go"}
+    route = {"provider": "openai", "model": OPENAI_MAIN,
+             "_resolved_target": {"api_surface": "chat.completions"}}
+    plan = context.build_context_fit_plan(env, memory, task, preferred_mode="max",
+        ctx=sample.tools._ctx, tool_registry=sample.tools, tool_schemas=catalog,
+        route_resolver=lambda *_args, **_kwargs: (route, evidence(350_000)))
+    sample.messages = plan.messages_for(plan.initial_mode)
+    assert plan.initial_mode == "max"
+    assert loop_model_call._fit_route_tool_ceiling(sample)
+    assert len(sample.tool_schemas) == 128
+    assert sample.messages[-1]["content"] in seen
+    assert all(len(row["function"]["description"]) < 100 for row in sample.tool_schemas)
+
+
+@pytest.mark.parametrize("surface,wire", [("", "chat.completions"), ("chat_completions", "chat.completions"),
+                                         ("responses", "responses")])
+def test_resolved_openai_surface_controls_the_start_and_round_shape(drive, monkeypatch, surface, wire):
+    from ouroboros import openai_chat_dispatch
+    from ouroboros.llm_fallback import _wire_surface
+    from ouroboros.response_limits import bind_context_route
+
+    calls = []
+    actual = openai_chat_dispatch.direct_openai_context_projections
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(openai_chat_dispatch, "direct_openai_context_projections", counted)
+    env, memory = scale.env_on(drive)
+    route = {"provider": "openai", "model": "openai::demo", "use_local": False}
+    bind_context_route(route, {"OPENAI_API_KEY": "synthetic-key", "OPENAI_API_SURFACE": surface})
+    assert _wire_surface(route["_resolved_target"]) == wire
+    chat = wire == "chat.completions"
+    task = {"id": "api-surface", "type": "task", "chat_id": 1, "text": "go"}
+    plan = context.build_context_fit_plan(env, memory, task, preferred_mode="max", reasoning_effort="high",
+        tool_schemas=scale.tools(), route_resolver=lambda *_args, **_kw: (route, evidence(350_000)))
+    assert bool(calls) is chat
+    calls.clear()
+    fit.measure_main_fit(plan, plan.messages_for(plan.initial_mode), scale.tools(), profile="owner_max",
+                         rendered_mode=plan.initial_mode, round_id="test", reasoning_effort="high")
+    assert bool(calls) is chat
+
+
 def capture_spy(monkeypatch, *, fail=False, before=None):
     seen = []
     real = context._capture_memory_view
@@ -523,7 +589,7 @@ def test_the_early_refusal_names_the_window_in_effect_with_its_own_source_and_da
     unfit = raised.value
     assert unfit.memory_measured is False and unfit.window["source"] == "refusal" and unfit.window["tokens"] == 25_000
     custom = _refused_call_window_line(unfit, RouteFacts(None, None, 10_000, "estimator", "No published window", "2026-10-21"))
-    assert "source: refusal" in custom and "2026-11-25 10:02" in custom and "declares no window" in custom
+    assert "source: refusal" in custom and "2026-11-25 10:02Z" in custom and "declares no window" in custom
     assert "not recorded" not in custom and "No published window" not in custom
     shipped = _refused_call_window_line(unfit, RouteFacts(25_000, None, 10_000, "estimator", "the engine's catalogue",
                                                           "2026-11-26"))
@@ -565,9 +631,9 @@ def test_a_refusal_names_the_window_record_of_the_mode_that_binds(drive, monkeyp
     line = _refused_call_window_line(unfit, RouteFacts(None, None, 10_000, "estimator", "No published window", "2026-10-21"))
     if sources == "two":
         assert (unfit.window["source"], unfit.window["kind"], unfit.window["tokens"]) == ("refusal", "input", 12_000)
-        assert ("an input limit of 12,000 plus the reserve; source: refusal (provider stated); observed: 2026-11-25 10:02"
+        assert ("an input limit of 12,000 plus the reserve; source: refusal (provider stated); observed: 2026-11-25 10:02Z"
                 in line), line
     else:
         assert (unfit.window["source"], unfit.window["kind"]) == ("owner_ack", "total")
-        assert "a total; source: owner confirmation; observed: 2026-11-21 09:00" in line, line
+        assert "a total; source: owner confirmation; observed: 2026-11-21 09:00Z" in line, line
     assert "owner_ack" not in line and "user_setting" not in line

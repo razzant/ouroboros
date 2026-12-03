@@ -937,3 +937,125 @@ def test_applied_action_snapshot_is_recursively_immutable_and_commits_bound_fact
     assert wire._commit_wire_compatibility_at(tmp_path, receipt).committed
     committed = _actions_at(tmp_path, pending.profile)
     assert committed[0]["fields"] == ["temperature"]
+
+
+def test_processing_rebind_keeps_the_bound_projection_after_catalog_changes():
+    from ouroboros.request_wire_receipts import rebind_processing_candidate
+    from ouroboros.request_wire_recovery import request_wire_call_scope
+    from tests.test_openai_chat_dispatch_review import _long_tool
+
+    source = {**_payload(), "service_tier": "flex", "tools": [_long_tool("probe"), _long_tool("other")]}
+    available, reads = {"probe"}, []
+
+    def reader(names):
+        reads.append(names & available)
+        return reads[-1]
+
+    with request_wire_call_scope(reader):
+        candidate = bind_wire_candidate(
+            target=_target(), api_surface="chat.completions", source_payload=source,
+            candidate_spec=WireCandidateSpec("openai_chat_custom", "high", "requested_wire_form"),
+            requested_effort="high", ladder_ordinal=1,
+        )
+        before = candidate.physical_payload()
+        assert any("Host tool schema reference" in row.get("content", "") for row in before["messages"])
+        available.clear()
+        available.add("other")
+        other_source = {**source, "messages": [{"role": "user", "content": "Another request."}]}
+        with pytest.raises(ValueError):
+            rebind_processing_candidate(candidate, target=_target(), source_payload=other_source,
+                                        field_name="service_tier", standard_value="default")
+        with pytest.raises(ValueError):
+            rebind_processing_candidate(candidate, target={**_target(), "base_url": "https://other.example/v1"},
+                                        source_payload=source, field_name="service_tier", standard_value="default")
+        rebuilt, new_source, send_target = rebind_processing_candidate(
+            candidate, target=_target(), source_payload=source, field_name="service_tier", standard_value="default",
+        )
+    assert reads == [{"probe"}]
+    assert rebuilt.physical_payload() == {**before, "service_tier": "default"}
+    assert new_source == {**source, "service_tier": "default"}
+    assert rebuilt.custom_catalog_sha256 == candidate.custom_catalog_sha256
+    assert send_target == _target()
+
+
+@pytest.mark.parametrize("initially_visible", [False, True])
+def test_field_retry_uses_the_bound_projection_not_current_visibility(initially_visible):
+    from ouroboros.request_wire_recovery import (
+        current_wire_candidate, plan_wire_retry_from_body_error, register_wire_candidate, request_wire_call_scope,
+    )
+    from tests.test_openai_chat_dispatch_review import _long_tool
+
+    source = {**_payload(), "tools": [_long_tool("probe"), _long_tool("other")]}
+    available = {"probe"} if initially_visible else set()
+
+    def reader(names):
+        return names & available
+
+    with request_wire_call_scope(reader):
+        candidate = bind_wire_candidate(
+            target=_target(), api_surface="chat.completions", source_payload=source,
+            candidate_spec=WireCandidateSpec("openai_chat_custom", "high", "requested_wire_form"),
+            requested_effort="high", ladder_ordinal=1,
+        )
+        original = candidate.physical_payload()
+        register_wire_candidate(candidate, target=_target(), source_payload=source)
+        available.clear()
+        available.add("other")
+        outcome = plan_wire_retry_from_body_error({
+            "status": 400, "param": "temperature", "message": "Unsupported parameter: temperature",
+        })
+        expected = {key: value for key, value in original.items() if key != "temperature"}
+        assert outcome == expected and "temperature" in original
+        assert current_wire_candidate().custom_catalog_sha256 == candidate.custom_catalog_sha256
+        assert len(current_wire_candidate().pending) == 1
+        fresh = bind_wire_candidate(
+            target=_target(), api_surface="chat.completions", source_payload=source,
+            candidate_spec=candidate.candidate_spec, requested_effort="high", ladder_ordinal=1,
+        )
+        assert fresh.physical_payload()["messages"] != original["messages"]
+
+
+@pytest.mark.parametrize("prior_field_repair", [False, True])
+def test_standard_messages_retry_records_its_own_headers(prior_field_repair):
+    from ouroboros.llm_attempt import processing_contract_headers
+    from ouroboros.request_wire_recovery import (
+        current_wire_candidate, plan_next_wire_retry, prepare_wire_payload_for_send,
+        register_wire_candidate, request_wire_call_scope,
+    )
+    from ouroboros.transport_custody import ProcessingNotStarted
+
+    target = {
+        "provider": "anthropic", "resolved_model": "claude-example", "usage_model": "anthropic/claude-example",
+        "base_url": "https://api.anthropic.example/v1", "processing_preference": "fast",
+        "processing_native_origin": "preference",
+        "contract_headers": {"anthropic-beta": "another-beta,fast-mode-2026-02-01"},
+    }
+    source = {
+        "model": "claude-example", "messages": [{"role": "user", "content": "ordinary fixture"}],
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"},
+        "speed": "fast", "temperature": 0.2,
+    }
+    applications = ()
+    if prior_field_repair:
+        profile = build_request_wire_profile(target, source, api_surface="messages")
+        applications = (WireAppliedAction.pending(PendingWireAction(profile, {
+            "kind": "drop_field", "fields": ["temperature"], "reason_code": "provider_unsupported_field",
+        })),)
+    candidate = bind_wire_candidate(
+        target=target, api_surface="messages", source_payload=source,
+        candidate_spec=WireCandidateSpec("none", "high", "requested_wire_form"),
+        requested_effort="high", ladder_ordinal=1, applied_actions=applications,
+    )
+    refusal = ProcessingNotStarted(RuntimeError("synthetic Fast refusal"), reason="rate_limit")
+    refusal.physical_attempt_capture = _capture(candidate, provider_status_code=429)
+    with request_wire_call_scope():
+        register_wire_candidate(candidate, target=target, source_payload=source)
+        result = plan_next_wire_retry(source, error=refusal, target=target, processing_only=True)
+        assert result == {**candidate.physical_payload(), "speed": "standard"}
+        send = {**target, "contract_headers": processing_contract_headers(target, result)}
+        assert send["contract_headers"] == {"anthropic-beta": "another-beta"}
+        assert prepare_wire_payload_for_send(send, result, api_surface="messages") == result
+        sent = current_wire_candidate()
+        assert sent.accepted_profile == build_request_wire_profile(send, result, api_surface="messages")
+        assert sent.accepted_profile.contract_headers_sha256 != candidate.accepted_profile.contract_headers_sha256
+        assert sent.pending == ()

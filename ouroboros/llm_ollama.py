@@ -609,9 +609,11 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
 
 
 def _result(response, target):
+    from ouroboros._usage_response import preserve_round_finish
     from ouroboros.llm_attempt import attach_processing_receipt
     from ouroboros.llm_local import split_message_reasoning
-    split_message_reasoning(response["choices"][0]["message"])
+    msg = response["choices"][0]["message"]
+    split_message_reasoning(msg)
     usage = dict(response["usage"])
     usage.update(response_finish_reason=response["choices"][0]["finish_reason"],
                  cached_tokens=usage.get("prompt_tokens_details", {}).get("cached_tokens"),
@@ -624,7 +626,8 @@ def _result(response, target):
     if isinstance(target.get("wire_layout"), dict):
         usage["wire_layout"] = dict(target["wire_layout"])
     attach_processing_receipt(target, usage)
-    return response["choices"][0]["message"], usage
+    preserve_round_finish(usage, msg, value=response.get("done_reason"), present="done_reason" in response)
+    return msg, usage
 
 
 def _metadata_reader(client, target):

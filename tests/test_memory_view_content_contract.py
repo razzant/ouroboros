@@ -390,7 +390,7 @@ def _released(world, writer, mark_id, reason):
 def _at(world, sequence):
     """The UTC minute of the journal record at ``sequence``: when its change was made."""
     record = ChronicleStore(world.memory.drive_root).records(after_seq=sequence - 1, limit=1)[0]
-    return datetime.datetime.fromisoformat(record["ts"]).astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+    return datetime.datetime.fromisoformat(record["ts"]).astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%MZ")
 
 
 @pytest.fixture

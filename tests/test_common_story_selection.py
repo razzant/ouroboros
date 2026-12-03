@@ -259,7 +259,7 @@ def test_a_later_page_of_a_proposal_whose_state_changed_is_refused_never_joined(
     _pages, again = _proposal(tmp_path, **proposal)
     assert f"acting selection now: {chosen['node_id']} (shown=True, replaces 2)" in again
     assert _memory_read(ctx, node_id=g, fingerprint=fingerprint).startswith(
-        "⚠️ TOOL_ARG_ERROR: fingerprint continues a proposed_selection read")
+        "⚠️ TOOL_ARG_ERROR: fingerprint continues a row window, a proposed_selection read")
 
 
 def test_a_complete_first_proposal_still_names_the_fingerprint_an_explicit_later_range_needs(tmp_path, monkeypatch):
@@ -573,7 +573,7 @@ def test_the_room_names_the_account_that_tells_its_records_through_nesting_and_n
     alpha_task = {"id": "rootA001", "chat_id": rooms["alpha"]}
     g = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1])["node_id"]
     _write(tmp_path, kind="selection", target_id=g, replaces=[a1], reason="told through it")
-    line = (f"### Records of this room my accounts tell\n- 1 record, 2026-09-03 00:03 → 2026-09-03 00:03: told in my "
+    line = (f"### Records of this room my accounts tell\n- 1 record, 2026-09-03 00:03Z → 2026-09-03 00:03Z: told in my "
             f"story by my account {g}; memory_read(room_id='{alpha}') lists each with its words and teller")
     snapshot = _snapshot(tmp_path, alpha_task)
     room = mv.render_room(snapshot)
@@ -605,7 +605,7 @@ def test_the_room_names_the_account_that_tells_its_records_through_nesting_and_n
     _write(tmp_path, kind="selection", target_id=one, replaces=[b1], reason="one")
     _write(tmp_path, kind="selection", target_id=other, replaces=[p12], reason="other")
     main = mv.render_room(_snapshot(tmp_path))
-    assert main.count("my accounts tell\n- ") == 1 and f"- 2 records, 2026-09-03 00:00 → 2026-09-03 00:02: told in my story by my accounts {one}, {other}; " in main
+    assert main.count("my accounts tell\n- ") == 1 and f"- 2 records, 2026-09-03 00:00Z → 2026-09-03 00:02Z: told in my story by my accounts {one}, {other}; " in main
 
 
 def _folded_page_told(root, *, fold_first):
@@ -623,7 +623,7 @@ def _folded_page_told(root, *, fold_first):
 
 
 def _assert_folded_page_pointer(root, p12, part, g):
-    line = (f"### Records of this room my accounts tell\n- 1 record, 2026-09-03 00:02 → 2026-09-03 00:02: told in my story by "
+    line = (f"### Records of this room my accounts tell\n- 1 record, 2026-09-03 00:02Z → 2026-09-03 00:02Z: told in my story by "
             f"my account {g}; memory_read(room_id='1') lists each with its words and teller")
     room = mv.render_room(_snapshot(root))
     assert line in room and f"node_id='{p12}'" not in room  # told: it leaves the page under its part, the line stands
@@ -774,3 +774,82 @@ def _proposal_with(root, plan, **proposal):
         if text.split("\n", 2)[1].endswith("complete"):
             return pages, "".join(page.split("\n", 2)[2] for page in pages)
         bound = dict(zip(("start", "fingerprint"), _continuation(text)))
+
+
+@pytest.mark.parametrize("surface", ["chat_completions", "responses"])
+def test_selection_preview_prices_the_captured_capped_tool_shape(tmp_path, monkeypatch, surface):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ouroboros import context_fit as cf, openai_chat_custom, tool_policy
+    from ouroboros.model_wait import task_model_wait_scope
+    from ouroboros.response_limits import bind_context_route
+    from ouroboros.tools.registry import ToolRegistry
+    from ouroboros.tools.tool_discovery import mark_text_schemas
+    from tests import _memory_scale_fixture as scale
+    from tests.test_context_start_bound import evidence
+    from tests.test_openai_chat_dispatch_review import _long_tool
+    from tests.test_route_tool_schema_limit import OPENAI_MAIN, _catalog, _names
+
+    _, _, _, page, _, _ = _rooms(tmp_path)
+    account = _write(tmp_path, kind="account", text=G_TEXT, sources=[page])["node_id"]
+    task = {"id": "capped", "type": "task", "chat_id": 1, "text": "Continue"}
+    snap = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
+    route = {"provider": "openai", "model": OPENAI_MAIN, "use_local": False}
+    bind_context_route(route, {"OPENAI_API_KEY": "synthetic-key", "OPENAI_API_SURFACE": surface})
+    catalog = _catalog(129)
+    tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    tools._ctx._schema_reference_registry = tools
+    catalog[0] = _long_tool(_names(catalog)[0])
+    catalog[_names(catalog).index("enable_tools")] = tools.get_schema_by_name("enable_tools")
+    monkeypatch.setattr(tools, "callable_rows", lambda *_a, **_kw: [{"name": name} for name in _names(catalog)])
+    seen, read_notes, estimate, reference = [], [], cf.estimate_context_prompt_tokens, openai_chat_custom._field_reference
+
+    def observe(rows, tools=None, **kwargs):
+        notices = tuple(r["content"] for r in rows if "at most 128 tool schemas" in str(r.get("content")))
+        if notices:
+            seen.append((tuple(_names(tools)), notices, kwargs["api_surface"]))
+        return estimate(rows, tools, **kwargs)
+
+    def observe_reference(*args):
+        text = reference(*args)
+        if text:
+            read_notes.append(text)
+        return text
+
+    monkeypatch.setattr(cf, "estimate_context_prompt_tokens", observe)
+    monkeypatch.setattr(openai_chat_custom, "_field_reference", observe_reference)
+    with task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=False) as wait:
+        wait.tool_context = tools._ctx
+        plan = cf.build_context_fit_plan(SimpleNamespace(drive_root=tmp_path), scale.core(tmp_path, snap), task,
+            preferred_mode="max", tool_schemas=mark_text_schemas(tools, catalog), tool_registry=tools,
+            reasoning_effort="high", route_resolver=lambda *_a, **_kw: (route, evidence(1_000_000)))
+    priced, = set(seen)
+    assert len(priced[0]) == 128 and priced[2] == surface and plan.initial_mode == "max"
+    if surface == "chat_completions":
+        assert read_notes and all('"schema_only":true' in note for note in read_notes)
+    else:
+        assert not read_notes
+    expected_notes = set(read_notes)
+
+    def unavailable(*_a, **_kw):
+        pytest.fail("the preview queried current tool availability or rebuilt the cap notice")
+
+    monkeypatch.setattr(tool_policy, "route_tool_limit_notice", unavailable)
+    monkeypatch.setattr(tools, "callable_rows", unavailable)
+    before = tree(tmp_path)
+    seen.clear()
+    read_notes.clear()
+    _, read = _proposal_with(tmp_path, plan, target_id=account, replaces=[page])
+    assert set(seen) == {priced} and set(read_notes) == expected_notes
+    assert "- now: starts Max;" in read and "- with this selection: starts Max;" in read
+    assert tree(tmp_path) == before
+
+    seen.clear()
+    _, missing = _proposal_with(tmp_path, replace(plan, model="openai::unmeasured-rebind"),
+                                target_id=account, replaces=[page])
+    assert not seen and "- now: not measured (the tool ceiling frame for this route and mode was not captured)" in missing
+    if expected_notes:
+        without_read = replace(plan, start_tool_price=replace(plan.start_tool_price, references=()))
+        _, missing = _proposal_with(tmp_path, without_read, target_id=account, replaces=[page])
+        assert "- now: not measured (the tool schema reference price was not captured)" in missing

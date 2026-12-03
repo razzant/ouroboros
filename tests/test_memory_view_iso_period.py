@@ -35,15 +35,15 @@ from tests.test_memory_reader_bounds import whole
 @pytest.mark.parametrize("value, expected", [
     ("2026-07-01", "2026-07-01 00:00"),
     ("2026-07-01 00:30:12", "2026-07-01 00:30"),
-    ("2026-07-01T00:30:12Z", "2026-07-01 00:30"),
-    ("2026-07-01T00:30:12.123456+03:30", "2026-06-30 21:00"),
-    ("2026-07-01T00:30:12-03:30", "2026-07-01 04:00"),
+    ("2026-07-01T00:30:12Z", "2026-07-01 00:30Z"),
+    ("2026-07-01T00:30:12.123456+03:30", "2026-06-30 21:00Z"),
+    ("2026-07-01T00:30:12-03:30", "2026-07-01 04:00Z"),
     # Native parsing remains first; the fallback must keep these offsets too.
-    ("2026-07-01T00:00:00+00:00:30", "2026-06-30 23:59"),
-    ("2026-07-01T00:00:00+00:00:30.500000", "2026-06-30 23:59"),
-    ("20260701T003012Z", "2026-07-01 00:30"),
-    ("2026-W27-3T00:30:12+03:30", "2026-06-30 21:00"),
-    ("2026W273T003012-0330", "2026-07-01 04:00"),
+    ("2026-07-01T00:00:00+00:00:30", "2026-06-30 23:59Z"),
+    ("2026-07-01T00:00:00+00:00:30.500000", "2026-06-30 23:59Z"),
+    ("20260701T003012Z", "2026-07-01 00:30Z"),
+    ("2026-W27-3T00:30:12+03:30", "2026-06-30 21:00Z"),
+    ("2026W273T003012-0330", "2026-07-01 04:00Z"),
     ("2026-W27", "2026-06-29 00:00"),
     ("2026W273", "2026-07-01 00:00"),
 ])
@@ -53,13 +53,13 @@ def test_minute_formats_recognized_iso_dates_in_utc(value, expected):
 
 @pytest.mark.parametrize("digits", [1, 2, 3, 4, 6, 7, 8, 100_000, 100_013])
 @pytest.mark.parametrize("prefix, suffix, expected", [
-    ("2026-07-01T00:00:00.", "+03:30", "2026-06-30 20:30"),
-    ("20260701T000000,", "-0330", "2026-07-01 03:30"),
-    ("2026-W27-3T00:00:00.", "Z", "2026-07-01 00:00"),
-    ("2026-07-01T00:00:00.", "+00:00:30", "2026-06-30 23:59"),
-    ("2026-07-01T00:00:00.", "+00:00:30.5", "2026-06-30 23:59"),
-    ("20260701T000000,", "+000030.5", "2026-06-30 23:59"),
-    ("2026-W27-3T00:00:00.", "-00:00:59.95", "2026-07-01 00:01"),
+    ("2026-07-01T00:00:00.", "+03:30", "2026-06-30 20:30Z"),
+    ("20260701T000000,", "-0330", "2026-07-01 03:30Z"),
+    ("2026-W27-3T00:00:00.", "Z", "2026-07-01 00:00Z"),
+    ("2026-07-01T00:00:00.", "+00:00:30", "2026-06-30 23:59Z"),
+    ("2026-07-01T00:00:00.", "+00:00:30.5", "2026-06-30 23:59Z"),
+    ("20260701T000000,", "+000030.5", "2026-06-30 23:59Z"),
+    ("2026-W27-3T00:00:00.", "-00:00:59.95", "2026-07-01 00:01Z"),
 ])
 def test_fraction_precision_does_not_become_display_length(digits, prefix, suffix, expected):
     assert mv._minute(prefix + "1" * digits + suffix) == expected
@@ -68,11 +68,11 @@ def test_fraction_precision_does_not_become_display_length(digits, prefix, suffi
 @pytest.mark.parametrize("digits", [1, 4, 7, 100_013])
 def test_offset_fraction_uses_microseconds_without_rounding(digits):
     fraction = "5" * digits
-    assert mv._minute("2026-07-01T00:00:00-00:00:59." + fraction) == "2026-07-01 00:00"
+    assert mv._minute("2026-07-01T00:00:00-00:00:59." + fraction) == "2026-07-01 00:00Z"
     # Padding or truncation in the time and the offset must agree at a minute boundary.
-    assert mv._minute("2026-07-01T00:00:30." + fraction + "+00:00:30.5") == "2026-07-01 00:00"
+    assert mv._minute("2026-07-01T00:00:30." + fraction + "+00:00:30.5") == "2026-07-01 00:00Z"
     assert mv._minute("2026-07-01T00:00:30.5+00:00:30." + fraction) == (
-        "2026-07-01 00:00" if digits == 1 else "2026-06-30 23:59")
+        "2026-07-01 00:00Z" if digits == 1 else "2026-06-30 23:59Z")
 
 
 @pytest.mark.parametrize("value", [
@@ -260,7 +260,8 @@ def test_port_reads_each_form_as_native_312_does(text, expected):
     elif expected in (None, "OVERFLOW"):
         assert shown == text
     else:
-        assert shown == expected
+        parsed = here or mi._iso_312(text)
+        assert shown == expected + ("Z" if parsed.tzinfo is not None else "")
 
 
 def _corpus():
@@ -308,7 +309,7 @@ def test_display_compatibility_does_not_expand_fresh_transfer_admission(tmp_path
     else:
         assert result.ok, result
         assert ChronicleStore(tmp_path).get(record["id"])["metadata"] == record["metadata"]
-    assert mv._minute(start) == "2026-07-01 00:00"
+    assert mv._minute(start) == "2026-07-01 00:00Z"
 
 
 def _publish_history(root):
@@ -338,10 +339,12 @@ def _publish_history(root):
     entries = []
     for number, (start, minute) in enumerate(forms):
         written, written_minute = forms[(number + 1) % len(forms)]
+        displayed = []
         for value, expected in ((start, minute), (written, written_minute)):
             native = datetime.datetime.fromisoformat(value)
             native = native.astimezone(datetime.timezone.utc) if native.tzinfo else native
             assert native.strftime("%Y-%m-%d %H:%M") == expected
+            displayed.append(expected + ("Z" if native.tzinfo is not None else ""))
         ident = f"iso-transfer-{number}"
         stated = {**STATED, "start": start}
         words = f"Original chapter {number}.\nСохранённые слова.\n"
@@ -350,7 +353,7 @@ def _publish_history(root):
         record["source_refs"] = [chat_chain.retain_memory_source(
             SimpleNamespace(drive_root=root, task_id=MOVED["task_id"]), ident, original, "json")]
         _publish(root, record)
-        entries.append({"record": ChronicleStore(root).get(ident), "minute": minute, "written_minute": written_minute,
+        entries.append({"record": ChronicleStore(root).get(ident), "minute": displayed[0], "written_minute": displayed[1],
                         "source_sha256": hashlib.sha256(original).hexdigest()})
     (root / "writer.json").write_text(json.dumps({"python": sys.version, "entries": entries}), encoding="utf-8")
 
@@ -402,7 +405,7 @@ def test_real_312_publication_replays_with_short_full_and_f3_periods(tmp_path):
         page = _memory_read(_ctx(tmp_path), node_id=record["id"])
         head, (first, end, total, next_start) = page.split("\n", 1)[0], _parse_window(page)
         assert (first, end, next_start) == (0, total, None) and len(page) <= LIMIT and len(head) < 2_000
-        assert f"; stated period {entry['minute']} → 2026-07-31 00:00; " in head
+        assert f"; stated period {entry['minute']} → 2026-07-31 00:00Z; " in head
         assert f"; written {entry['written_minute']}; " in head
         assert f"\ntext:\n{record['text']}" in page and "retained source: memory_read(source_ref=" in page
         assert meta["stated_period"]["start"] not in page and meta["legacy_written_at"] not in page
@@ -418,7 +421,7 @@ def test_real_312_publication_replays_with_short_full_and_f3_periods(tmp_path):
         "part", "1", "part:1:probe", member_ids=ids, head_sequence=store.room_head("1")), None, len).prompt
     for entry in receipt["entries"]:
         record, meta = entry["record"], entry["record"]["metadata"]
-        period = entry["minute"] + " → 2026-07-31 00:00 (stated by its source)"
+        period = entry["minute"] + " → 2026-07-31 00:00Z (stated by its source)"
         assert f"#### {record['id']} — {period} — " in full and f"written {entry['written_minute']}" in full
         assert mv._indented(record["text"]) in full
         assert record["id"] in f3 and record["text"] not in f3
@@ -427,7 +430,7 @@ def test_real_312_publication_replays_with_short_full_and_f3_periods(tmp_path):
         for shown in (full, f3, fold):
             assert meta["stated_period"]["start"] not in shown and meta["legacy_written_at"] not in shown
     earliest = min(entry["minute"] for entry in receipt["entries"])
-    assert f"{earliest} → 2026-07-31 00:00 (stated by its source)" in f3 and earliest == "2026-06-29 12:00"
+    assert f"{earliest} → 2026-07-31 00:00Z (stated by its source)" in f3 and earliest == "2026-06-29 12:00"
     assert "Main was quiet." in full and "retold record" in f3  # old helper memory still present
     assert "1" * 100 not in full + f3 + fold
     assert store.log_path.read_bytes() == journal
@@ -436,3 +439,12 @@ def test_real_312_publication_replays_with_short_full_and_f3_periods(tmp_path):
 
 if __name__ == "__main__":
     _publish_history(Path(sys.argv[1]))
+
+
+def test_the_memory_minute_marks_only_the_moments_whose_zone_is_known():
+    assert mi.minute("2026-11-28T09:30:00+00:00") == "2026-11-28 09:30Z"
+    assert mi.minute("2026-11-28T09:30:00+03:00") == "2026-11-28 06:30Z"  # the instant's own zone, shown in UTC
+    assert mi.minute("2026-11-28 09:30") == "2026-11-28 09:30"            # naive: no zone we cannot know
+    assert mi.minute("2026-11-28") == "2026-11-28 00:00"                  # a date alone keeps the minute's old semantics
+    assert mi.minute("not a date") == "not a date"                          # unknown values stay as they are
+    assert mi.minute("") == ""

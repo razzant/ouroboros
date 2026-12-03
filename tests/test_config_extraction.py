@@ -36,6 +36,7 @@ _ADDED_OWNERS = {
     "supervisor_settings_view": safety_config,
     "_safety_values": safety_config,
     "_resolved_safety_configuration": safety_config,
+    "_proposal_input": safety_config,
     "safety_configuration_requires_owner": safety_config,
     "normalize_consciousness_safety": safety_config,
     "OWNER_RULES_KEY": safety_config,

@@ -94,7 +94,7 @@ def test_unpriced_http_or_stream_fault_and_unsent_fallback(main_call, monkeypatc
         assert deciding["failure_code"] == "content_filter"
         assert "the provider's content filter stopping this request" in first and "context window" not in first
         ending = {key: usage.get(key) for key in ("terminal_provider_notice", "terminal_provider_cause", "terminal_origin")}
-        short = "The provider's content filter stopped this request"
+        short = "The provider's content filter stopped this request."
         _check_project_history(tmp_path, ending, short=short)
         # The owner line is generated from the typed fact, never lifted from arbitrary notice prose.
         ending["terminal_provider_notice"] = "Synthetic private diagnostic\nSynthetic detail"

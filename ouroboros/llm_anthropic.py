@@ -54,7 +54,7 @@ from ouroboros.request_wire_recovery import (
 from ouroboros.usage_accounting import UsageAccountingError, last_physical_attempt_capture, UsageScope, usage_scope
 from ouroboros._usage_response import (
     cache_pricing_usage, cache_write_split, cache_write_total, malformed_token_counts, native_prompt_tokens,
-    observed_processing_mode, reported_price, text_token_counts,
+    observed_processing_mode, preserve_round_finish, reported_price, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, anthropic_token_counts, token_count
 
@@ -446,6 +446,7 @@ class _AnthropicLaneMixin:
         stop_reason = resp_dict.get("stop_reason")
         if stop_reason:
             message["stop_reason"] = str(stop_reason)
+        preserve_round_finish(usage, message, present="stop_reason" in resp_dict, value=stop_reason)
         if isinstance(details := resp_dict.get("stop_details"), dict):  # a refusal's category and explanation: a call fact
             usage["stop_details"] = {key: details.get(key) for key in ("category", "explanation")}
         message = retain_native_assistant_content(message, content_blocks, target)
