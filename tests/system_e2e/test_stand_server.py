@@ -81,9 +81,9 @@ COGNITION_DOORS = {"handle_task", "build_llm_messages", "_context_facts", "rende
 
 
 def _own_input(body: Dict[str, Any]) -> str:
-    """The first user words of a model call that are not the host's: the input of the turn it serves. The system prompt and,
-    on this loopback (local) route, the host context notice opening the first user message list everything else at work, and
-    the host's own rows name other roots (``turn_texts``)."""
+    """The first user words of a model call: the input of the turn it serves. The system prompt and, on this loopback
+    (local) route, the host context notice opening the first user message list everything else at work; ``turn_texts``
+    cuts that notice off by its own frame and leaves every row whole."""
     users = turn_texts(body)
     return users[0] if users else ""
 

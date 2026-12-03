@@ -68,8 +68,8 @@ class Provider:
     @staticmethod
     def marker_of(body: dict) -> str:
         """The request's own work: its newest marker (a room's later work carries the earlier ones in its context).
-        The production wire may carry text blocks and host framing, not a bare prompt string; the host context notice and
-        host rows list the other works at hand and are no work's own words (``turn_texts``)."""
+        The production wire may carry text blocks and host framing, not a bare prompt string; the host context notice
+        lists the other works at hand and is no work's own words (``turn_texts`` cuts it off, every row stays whole)."""
         from tests.system_e2e.harness import turn_texts
 
         markers = re.findall(r"\bROOM_WIRE_[A-Z_]+\b", "\n".join(turn_texts(body)))
