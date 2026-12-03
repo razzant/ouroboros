@@ -153,3 +153,121 @@ def test_the_count_route_fingerprints_the_switch_the_host_sent(native_model, mon
     result = asyncio.run(run())
     assert native_model.seen[-1]["enable_thinking"] is False
     assert result["native_input_sha256"] == input_fingerprint(candidate)
+
+
+@pytest.mark.parametrize("aliases,default,current,mode,expected", [
+    (("managed",), "managed", "managed", "decoder", "ready"),
+    (("configured", "other"), "configured", "configured", "decoder", "ready"),
+    (("configured", "local-model"), "configured", "local-model", "decoder", "ready"),
+    (("configured", "local-model"), "configured", "configured", "decoder", "selected_model_not_loaded"),
+    (("configured", "other"), "configured", "other", "decoder", "selected_model_not_loaded"),
+    (("configured",), "configured", "configured", "embedding", "embedding_or_pooling_mode"),
+    (("configured",), "configured", "configured", "pooled", "embedding_or_pooling_mode"),
+    (("configured",), "configured", "configured", "encoder", "no_decoder"),
+    (("configured",), "configured", "configured", "vocab-only", "no_weights"),
+    (("configured",), "configured", "configured", "unknown", "unavailable"),
+])
+def test_loaded_chat_status_observes_the_wires_current_selection(monkeypatch, aliases, default, current, mode, expected):
+    import sys
+    from types import SimpleNamespace
+
+    from ouroboros.local_model_server import loaded_chat_status
+
+    monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(
+        __version__="0.3.37" if mode == "unknown" else "0.3.38", LLAMA_POOLING_TYPE_NONE=0,
+        llama_model_has_decoder=lambda _: mode != "encoder",
+        llama_pooling_type=lambda _: int(mode == "pooled"),
+        llama_chat_format=SimpleNamespace(),
+    ))
+
+    class Proxy:
+        _default_model_alias = default
+        _current_model_alias = current
+        _current_model = SimpleNamespace(
+            model_params=SimpleNamespace(vocab_only=mode == "vocab-only"),
+            context_params=SimpleNamespace(embeddings=mode == "embedding"),
+            _model=SimpleNamespace(model=object()), _ctx=SimpleNamespace(ctx=object()),
+            chat_handler=lambda **_: pytest.fail("readiness must not invoke the chat handler"),
+        )
+
+        def __iter__(self):
+            return iter(aliases)
+
+        def __call__(self, *args):
+            pytest.fail("selecting through the vendor proxy can load a model")
+
+    assert loaded_chat_status(Proxy()) == expected
+
+
+def test_owned_chat_readiness_get_uses_vendor_auth_and_inner_lock(monkeypatch):
+    import anyio
+
+    fastapi = pytest.importorskip("fastapi")
+    llama = pytest.importorskip("llama_cpp")
+    server = pytest.importorskip("llama_cpp.server.app")
+    from ouroboros.local_model_server import LOCAL_WIRE_API_KEY, LOCAL_WIRE_MODEL, MEASURE_CHAT_PATH
+
+    if llama.__version__ not in ("0.3.19", "0.3.38"):
+        pytest.skip("The positive receiver case requires an audited llama-cpp-python runtime")
+
+    def must_not_run(*args, **kwargs):
+        pytest.fail("GET must not call the proxy, load the model or invoke the handler")
+
+    native, context = object(), object()
+    proxy = object.__new__(server.LlamaProxy)
+    proxy._model_settings_dict = {"configured-default": None, LOCAL_WIRE_MODEL: None}
+    proxy._default_model_alias = "configured-default"
+    proxy._current_model_alias = LOCAL_WIRE_MODEL
+    proxy._current_model = SimpleNamespace(
+        model_params=SimpleNamespace(vocab_only=False), context_params=SimpleNamespace(embeddings=False),
+        _model=SimpleNamespace(model=native), _ctx=SimpleNamespace(ctx=context), chat_handler=must_not_run,
+    )
+    monkeypatch.setattr(server.LlamaProxy, "__call__", must_not_run)
+    monkeypatch.setattr(server.LlamaProxy, "load_llama_from_model_settings", must_not_run)
+    monkeypatch.setattr(server, "_llama_proxy", proxy)
+    monkeypatch.setattr(server, "_server_settings", SimpleNamespace(api_key="local"))
+    observed = []
+
+    async def run():
+        inner, outer = anyio.Lock(), anyio.Lock()
+        monkeypatch.setattr(server, "llama_inner_lock", inner)
+        monkeypatch.setattr(server, "llama_outer_lock", outer)
+
+        def has_decoder(ptr):
+            assert ptr is native and inner.locked()
+            observed.append("decoder")
+            return True
+
+        def pooling_type(ptr):
+            assert ptr is context and inner.locked()
+            observed.append("pooling")
+            return llama.LLAMA_POOLING_TYPE_NONE
+
+        monkeypatch.setattr(llama, "llama_model_has_decoder", has_decoder)
+        monkeypatch.setattr(llama, "llama_pooling_type", pooling_type)
+        app = with_template_arguments(with_measurement_route(fastapi.FastAPI()))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+            async def get(headers=None):
+                response = await asyncio.wait_for(client.get(MEASURE_CHAT_PATH, headers=headers), timeout=3)
+                assert not response.request.content
+                return response
+
+            headers = {"Authorization": f"Bearer {LOCAL_WIRE_API_KEY}"}
+            for refused in (None, {"Authorization": "Bearer wrong-test-value"}):
+                assert (await get(refused)).status_code == 401
+            assert not observed
+            async with outer:  # A waiting chat must not block this read of the inner lock.
+                ready = await get(headers)
+                assert ready.status_code == 200
+                assert ready.json() == {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": "ready"}
+                assert not inner.locked() and outer.locked()
+                assert observed == ["decoder", "pooling"]
+            async with inner:
+                busy = await get(headers)
+                assert busy.status_code == 200
+                assert busy.json() == {**ready.json(), "chat_readiness": "unavailable"}
+                assert inner.locked() and not outer.locked()
+                assert observed == ["decoder", "pooling"]
+        assert proxy._current_model_alias == LOCAL_WIRE_MODEL
+
+    asyncio.run(run())

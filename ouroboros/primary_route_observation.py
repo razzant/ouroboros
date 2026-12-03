@@ -15,7 +15,7 @@ from typing import Any
 
 OBSERVATION_INTERVAL_SEC = 120.0
 OBSERVATION_TIMEOUT_SEC = 3.0
-#: The primary's own last accepted call (``_last_round_cache_usage`` shape) and the ``binding`` it answered on.
+#: The primary's own last accepted call and its ``request_binding`` (when its receipt proves one).
 PRIMARY_CALL_KEY = "_primary_accepted_call"
 #: This round's provider content refusals (``note_content_refusal``) with what their calls' rows lack: the upstream,
 #: the money as reported and the provider's own words. Read with the round's ``llm_call_refs`` rows, keyed to that
@@ -23,11 +23,40 @@ PRIMARY_CALL_KEY = "_primary_accepted_call"
 #: (``round_failure_words``); another round's are dropped. In this process's memory only: no checkpoint keeps it.
 ROUND_REFUSALS_KEY = "_round_refusals"
 #: A spare's closing: the means open to it, no advice (``route_facts_text``; ``with_refusal_facts`` read by a spare).
-_SPARE_CLOSING = ('Facts, not an instruction: stay on this route, return with switch_model(primary="return") '
-                  '(the next real request tests the primary; a refusal there moves on to configured routes again), '
-                  'or return and wait for it with switch_model(primary="wait"). '
-                  "No timer returns this task; a primary-route observation, when shown, "
-                  "is non-generating metadata and never proves that the primary generates.")
+_SPARE_STAY = "stay on this route"
+_SPARE_RETURN = ('return with switch_model(primary="return") '
+                 '(the next real request tests the primary; a refusal there moves on to configured routes again)')
+_SPARE_WAIT = 'return and wait for it with switch_model(primary="wait")'
+_SPARE_NO_TIMER = ("No timer returns this task; a primary-route observation, when shown, "
+                   "is non-generating metadata and never proves that the primary generates.")
+_SPARE_CLOSING = (f'Facts, not an instruction: {_SPARE_STAY}, {_SPARE_RETURN}, or {_SPARE_WAIT}. '
+                  f"{_SPARE_NO_TIMER}")
+
+
+def _payment_basis(name: str, local: bool) -> str:
+    """What a binding itself says about payment (``tell_fallback_trial``): never an earlier answer's money, which
+    belongs to its own binding (``route_facts_text``), nor a price for a call yet to come."""
+    from ouroboros.provider_models import ZAI_PLAN_ENDPOINTS, capability_base_url, provider_for_model
+
+    if local:
+        return "the built-in local route has no provider charge"
+    provider = provider_for_model(name)
+    if provider == "claudexor":
+        return "a Claudexor model route; its account selection does not establish billing"
+    if provider == "openai-compatible":
+        return "an OpenAI-compatible API connection; its address and credential do not establish billing"
+    if provider == "zai":
+        description = {ZAI_PLAN_ENDPOINTS["coding"]: "Z.ai Coding Plan", ZAI_PLAN_ENDPOINTS["payg"]: "Z.ai pay-as-you-go"}
+        from ouroboros.credential_refusal import CredentialMissing
+
+        try:
+            plan = description.get(capability_base_url(name))
+        except CredentialMissing:  # the notice must not preempt the named connection's own admission verdict
+            plan = None
+        if plan:
+            return f"configured {plan} endpoint; this does not establish the individual call's charge"
+        return "a Z.ai API connection; its configured payment plan could not be read"
+    return "API billing by the configured connection; this does not establish the individual call's charge"
 
 
 def failure_facts(usage: dict) -> dict:
@@ -45,7 +74,9 @@ def failure_facts(usage: dict) -> dict:
 # What a failed call leaves as the turn's reason (``loop_llm_call._record_llm_call_error``, ``note_withheld_route``).
 TURN_REASON_KEYS = ("_last_llm_failure", "_last_llm_error", "_last_llm_resource_refusal", "_last_llm_error_kind",
                     "_last_llm_retry_same_request", "_last_llm_attempt_custody", "_last_llm_reset_at",
-                    "_last_llm_status_code", "_last_llm_provider_code", "_last_llm_route_withheld")
+                    "_last_llm_status_code", "_last_llm_provider_code", "_last_llm_route_withheld",
+                    "_last_llm_provider_message", "_last_llm_provider_message_cut", "_last_llm_provider_answer",
+                    "_last_llm_provider_fields", "_last_llm_provider_call_id")
 
 
 def turn_reason(usage: dict) -> dict:
@@ -115,28 +146,37 @@ def own_call_record(usage: dict, answered: bool, meta_before, failure_before) ->
     return row if isinstance(row, dict) and row is not before else {}
 
 
-def fallback_route_words(tool_ctx, model: str, use_local: bool, role: str, waiter, *, pin_note: bool = False,
-                         own_call: dict | None = None) -> str:
-    """A configured route in the owner's words. Before its send (``own_call`` None) it is named by what the dispatch
-    will use: a task-local wait override replaces the configured choice for this role, or selects Auto, so the same
-    binding speaks here as at the send. After a send, ``own_call`` is the record that call left: it names the route
-    (``call_route``) and its account is the one its request carried (``call_account``); a record naming none, or no
-    call of its own (``{}``), names no account."""
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, route_binding, task_model_binding
+def _prepared_binding(tool_ctx, model: str, use_local: bool, role: str, waiter) -> tuple[str, bool, str]:
+    """The configured binding a request would use, including a task's explicit pin or Auto."""
+    from ouroboros.model_slots import route_binding, task_model_binding
     from ouroboros.provider_models import provider_for_model
 
     overrides = waiter.overrides if waiter else None
-    if own_call is None:
-        name, local, _account = route_binding(model, use_local, role, overrides=overrides)
-        _role, bound = task_model_binding({"model_role": role, "task_metadata": getattr(tool_ctx, "task_metadata", {})},
-                                          overrides=overrides)
-        account = bound.strip() if bound is not None else str(model_role_option(MODEL_ACCOUNTS_KEY, role, model=name) or "")
-    else:
-        (name, local), account = call_route(own_call, model, use_local), call_account(own_call)
+    name, local, account = route_binding(model, use_local, role, overrides=overrides)
+    if not local and provider_for_model(name) == "claudexor":
+        _, bound = task_model_binding({"model_role": role, "task_metadata": getattr(tool_ctx, "task_metadata", {})},
+                                     overrides=overrides)
+        if bound is not None:
+            account = bound.strip()
+    return name, local, account
+
+
+def _route_words(binding, *, pin_note: bool = False) -> str:
+    from ouroboros.provider_models import provider_for_model
+
+    name, local, account = binding
     note = ""
-    if provider_for_model(name) == "claudexor" and account is not None:
+    if not local and provider_for_model(name) == "claudexor" and account is not None:
         note = f" (account: {account or 'Auto'}{'; pinned account: siblings were not tried' if pin_note and account else ''})"
     return f"{name}{' (local)' if local else ''}{note}"
+
+
+def fallback_route_words(tool_ctx, model: str, use_local: bool, role: str, waiter, *, pin_note: bool = False,
+                         own_call: dict | None = None) -> str:
+    """Before a send describe its configured binding; afterwards name only what the call itself carried."""
+    binding = (_prepared_binding(tool_ctx, model, use_local, role, waiter) if own_call is None
+               else (*call_route(own_call, model, use_local), call_account(own_call)))
+    return _route_words(binding, pin_note=pin_note)
 
 
 def fallback_adoption_text(tool_ctx, model: str, use_local: bool, role: str, waiter, usage: dict, *,
@@ -155,6 +195,15 @@ def fallback_adoption_text(tool_ctx, model: str, use_local: bool, role: str, wai
             else f"⚡ Fallback: {adopted}, with no usable answer{fallback_reason_text(usage, model, named=False, fresh=fresh)}")
 
 
+def recorded_stream_403(failure: dict) -> bool:
+    """Privacy of a recorded frame does not depend on the terminal verdict or its attempt end."""
+    from ouroboros.llm_stream import STREAM_403_WORDS
+
+    kind = failure.get("stream_403_display_kind")
+    return (isinstance(kind, str) and kind in STREAM_403_WORDS) or (
+        failure.get("status_code") == 403 and failure.get("reported_stream_timeout") is True)
+
+
 def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed_model: str,
                      failure: dict, waiter, usage: dict | None = None, round_idx: int | None = None,
                      answered: bool = True, own_call: dict | None = None) -> str:
@@ -171,7 +220,9 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     rewrites what was sent.
     """
     from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
+    from ouroboros.llm_stream import STREAM_403_TIMEOUT_WORDS, STREAM_403_WORDS
     from ouroboros.loop_messages import cached_tariff_text
+    from ouroboros.loop_transport import stream_403_display_kind
     from ouroboros.model_slots import route_binding
     from ouroboros.provider_models import provider_for_model
 
@@ -179,7 +230,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     if not isinstance(primary, dict) or not primary.get("model"):
         return ""
     overrides = waiter.overrides if waiter else None
-    target = route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides)
+    target = _prepared_binding(tool_ctx, primary["model"], bool(primary["use_local"]), primary["role"], waiter)
 
     def label(binding, route_role: str) -> str:
         name, local, account = binding
@@ -209,7 +260,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
                   f"{tariff(str(call.get('model') or model), use_local, str(call.get('provider') or ''))}.")
     prior, current = usage.get(PRIMARY_CALL_KEY) or {}, tariff(target[0], target[1]) + "."
     where = f"(round {prior.get('round')}{', ' + prior['llm_call_id'] if prior.get('llm_call_id') else ''})"
-    answered_on = prior.get("binding")
+    answered_on = prior.get("request_binding")
     if not prior:
         before = "No accepted primary call is retained in this task's route-facts record" + current
     elif isinstance(answered_on, list) and answered_on == list(target):
@@ -220,13 +271,19 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
                      if isinstance(answered_on, list) else f" Its last accepted call {where} has no recorded binding")
                   + f": {_call_money(prior)}.")
     code, reset = str(failure.get("failure_code") or "an error"), str(failure.get("reset_at") or "")
-    detail = ", ".join(template.format(failure[key]) for key, template in (  # the recorded code may be a type name
-        ("status_code", "HTTP {}"), ("provider_code", "code {}"), ("resource_refusal", "resource refusal {}"))
-        if failure.get(key))
     meaning = {"provider_outcome_unknown": " That attempt's outcome and cost stay unknown.",
                "transport_unavailable": " The complete request did not reach the provider; generation did not start."}.get(code, "")
-    error = (f" Recorded error text: {json.dumps(str(failure['error']), ensure_ascii=False)}."
-             if failure.get("error") else "")
+    if recorded_stream_403(failure):
+        frame = stream_403_display_kind(failure)
+        code, detail = frame or "stream_403", "HTTP 403"  # not the frame's free-form error.type
+        words = STREAM_403_TIMEOUT_WORDS if failure.get("reported_stream_timeout") else STREAM_403_WORDS[frame or "unattributed_403"]
+        error = " " + words
+    else:
+        detail = ", ".join(template.format(failure[key]) for key, template in (
+            ("status_code", "HTTP {}"), ("provider_code", "code {}"), ("resource_refusal", "resource refusal {}"))
+            if failure.get(key))
+        error = (f" Recorded error text: {json.dumps(str(failure['error']), ensure_ascii=False)}."
+                 if failure.get("error") else "")
     acting = (route_binding(model, use_local, role, overrides=overrides) if own_call is None
               else (*call_route(own_call, model, use_local), call_account(own_call)))
     from ouroboros.lead_fact import chooser_words, primary_basis
@@ -253,14 +310,21 @@ def failed_attempt_facts(usage: dict, model: str, use_local: bool, *, fresh: boo
     record, and what the host did. Never a cause the host did not establish, a unit the provider did not state,
     advice, or the printed exception. "" unless the last failure row is this route's own (``fresh``:
     ``loop_transport.fallback_reason_text``)."""
-    from ouroboros.loop_transport import _DIAGNOSTIC_POINTER, _OWNER_QUOTE_LIMIT, _failure_words
+    from ouroboros.loop_transport import (_DIAGNOSTIC_POINTER, _OWNER_QUOTE_LIMIT, _failure_words, provider_stamp,
+                                          reported_failure_cause, reported_failure_words, stream_403_display_kind)
 
-    failure, answer = usage.get("_last_llm_failure") or {}, usage.get("_last_llm_provider_answer") or {}
-    if not fresh or failure.get("model") != model:
+    failure = usage.get("_last_llm_failure") or {}
+    if not fresh or failure.get("model") != model or failure.get("use_local") not in (None, use_local):
         return ""
     # The round's own verdict: the seam may have recognised size after the row was written (``cited_limit_refusal``).
-    kind = str(usage.get("_last_llm_error_kind") or failure.get("failure_code") or "")
-    fields = usage.get("_last_llm_provider_fields") or {}
+    kind = str(failure.get("failure_code") or "")
+    if usage.get("_last_llm_error_kind") == "context_overflow" and usage.get("_last_llm_failure") is failure:
+        kind = "context_overflow"  # the host can recognize size after the row was stamped
+    cause = reported_failure_cause(failure)
+    if frame := stream_403_display_kind(failure):
+        return "[ATTEMPT FACTS] " + reported_failure_words(frame)
+    stamp = provider_stamp(usage, failure)
+    fields, answer = stamp.get("_last_llm_provider_fields") or {}, stamp.get("_last_llm_provider_answer") or {}
     words, codes = {}, {}
     for who, text, history in answer.get("said") or ():  # the current path, and the quoted sentence wherever it stood
         if not history or text == answer.get("sentence"):
@@ -269,6 +333,8 @@ def failed_attempt_facts(usage: dict, model: str, use_local: bool, *, fresh: boo
         codes.setdefault(who, []).append(code)
     said = [f'{who or "the provider"} said "{" / ".join(texts)}"' + (f' (code {", ".join(codes[who])})' if who in codes else "")
             for who, texts in words.items()]
+    if cause:
+        said.append(reported_failure_words(cause))
     said += [f'its {label} was "{fields[key]}"' for key, label in (("code", "typed error code"), ("parameter", "parameter"))
              if isinstance(fields.get(key), str) and fields[key].strip()]
     estimate, raw, window = (usage.get(f"_context_{name}") for name in ("prompt_estimate", "raw_input_tokens", "window"))
@@ -287,6 +353,73 @@ def failed_attempt_facts(usage: dict, model: str, use_local: bool, *, fresh: boo
             f"a usable answer at {failure.get('ts') or 'an unrecorded time'}{' with HTTP ' + str(failure['status_code']) if failure.get('status_code') else ''}"
             f"{': ' + '; '.join(said) if said else '; it carried no sentence the host can quote'}.{size} {did}"
             + (f" {_DIAGNOSTIC_POINTER}" if "[cut here]" in "".join(said) else ""))
+
+
+#: A time-bound selection record for the alternate's first request. Once admitted it stays byte-identical in history.
+FALLBACK_TRIAL_KIND = "fallback_trial"
+_TRIAL_TOOL_FACTS = "\nThat request's fitted schema offered "
+
+
+def project_fallback_trial(rows: list, schemas: list, trial: dict) -> dict | None:
+    """Only project this candidate's not-yet-admitted row, never search for an earlier selection by kind."""
+    from ouroboros.context_budget import bound_host_row, host_row_intact
+
+    row = next((candidate for candidate in reversed(rows) if candidate is trial or candidate == trial), None)
+    if not host_row_intact(row):
+        return None
+    fn = next((s["function"] for s in schemas or () if (s.get("function") or {}).get("name") == "switch_model"), {})
+    options = fn.get("parameters", {}).get("properties", {}).get("primary", {}).get("enum", ())
+    requests = [f'switch_model(primary="{option}")' for option in ("return", "wait") if option in options]
+    base = row["content"].split(_TRIAL_TOOL_FACTS, 1)[0]
+    text = base + (_TRIAL_TOOL_FACTS + " or ".join(requests) +
+                   " as optional requests for that round; the tool would report whether it accepted the request."
+                   if requests else "")
+    if row["content"] != text:
+        row.update(bound_host_row(FALLBACK_TRIAL_KIND, text))
+    return row
+
+
+def _round_content_stop(usage: dict, round_idx: int) -> bool:
+    """Whether a call of this exact round met a provider content stop, either recorded form (a filtered reply, a
+    content-policy 403 frame)."""
+    from ouroboros.loop_transport import stream_403_display_kind
+
+    if any(row.get("round") == round_idx for row in usage.get(ROUND_REFUSALS_KEY, ())):
+        return True
+    this_round = f"{usage.get('execution_id')}:round:{round_idx}"
+    return any(row.get("round_id") == this_round and (row.get("failure_code") == "content_filter"
+                                                       or stream_403_display_kind(row) in {"content_filter", "unattributed_403"})
+               for row in _round_rows(usage, round_idx))
+
+
+def tell_fallback_trial(messages: list, *, tool_ctx, model: str, use_local: bool, role: str, waiter,
+                        is_primary: bool | None, usage: dict, round_idx: int) -> dict | None:
+    """Append the candidate's selection record; its measured request projects the fitted tools before admission."""
+    primary = getattr(tool_ctx, "primary_route", None)
+    if (is_primary is not False or not isinstance(primary, dict) or not primary.get("model")
+            or _round_content_stop(usage, round_idx)):
+        return
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.lead_fact import chooser_words, primary_basis
+    from ouroboros.utils import utc_now_iso
+
+    binding = _prepared_binding(tool_ctx, model, use_local, role, waiter)
+    lead = _prepared_binding(tool_ctx, primary["model"], bool(primary["use_local"]), primary["role"], waiter)
+    if binding == lead:  # an owner's wait-card choice can point back to the primary
+        return
+    chooser = chooser_words(primary_basis(tool_ctx), (getattr(tool_ctx, "task_metadata", None) or {}).get("lead"))
+    prior = usage.get(PRIMARY_CALL_KEY) or {}
+    billing = prior.get("billing") if prior.get("request_binding") == list(lead) else None
+    past = (f" The engine reported {billing.replace('_', ' ')} billing for the last accepted call on this primary binding."
+            if billing in ("subscription_entitlement", "metered") else "")
+    messages.append(row := bound_host_row(FALLBACK_TRIAL_KIND,
+        f"[SYSTEM NOTICE]\n[Fallback route] At {utc_now_iso()} the host selected {_route_words(binding)} "
+        f"as the fallback (role {role}) while preparing this request in round {round_idx}. "
+        f"The task's primary then was {_route_words(lead)} (role {primary['role']}{'; ' + chooser if chooser else ''}). "
+        f"The primary's payment: {_payment_basis(*lead[:2])}.{past} The selected route's payment: {_payment_basis(*binding[:2])}. "
+        "That selection required no action to stay on the route and scheduled no automatic return. "
+        "This is a record of that request, not a later route decision or instruction."))
+    return row
 
 
 def tell_failed_attempt(messages: list, facts: str, asked: str) -> dict | None:
@@ -417,16 +550,69 @@ def round_failure_words(usage: dict, round_idx) -> str:
     """Every failure of round ``round_idx`` when its calls met a provider content refusal (its rows say so, kept record
     or not), each kind in the host's words with the routes that met it and how often; "" for any other round (the
     forced final's prompt, the terminal)."""
-    from ouroboros.loop_transport import _failure_words
+    from ouroboros.loop_transport import _failure_words, _unsent_call, stream_403_display_kind
 
+    this_round = f"{usage.get('execution_id')}:round:{round_idx}"  # a 403 frame's kind: this execution's rows only
     kinds: dict = {}
     for row in _round_rows(usage, round_idx):
-        if code := row.get("failure_code"):
+        row_round = row.get("round_id")
+        if _unsent_call(row) or (row_round and row_round != this_round):
+            continue
+        frame = stream_403_display_kind(row) if row_round == this_round else ""
+        if code := ("stream_content_policy_stop" if frame == "content_filter" else frame) or (
+                "server_timeout" if row.get("reported_stream_timeout") else row.get("failure_code")):
             routes, route = kinds.setdefault(code, {}), _ask_route(row)
             routes[route] = routes.get(route, 0) + 1
-    return "" if "content_filter" not in kinds else " This round's failed asks: " + "; ".join(
+    return "" if not ({"content_filter", "stream_content_policy_stop"} & kinds.keys()) else " This round's failed asks: " + "; ".join(
         f"{_failure_words(code)} on " + ", ".join(f"{route} {_times(count)}" for route, count in routes.items())
         for code, routes in kinds.items()) + "."
+
+
+def round_display_failure(usage: dict, round_idx) -> dict:
+    """The exact round's last potentially sent failure (display only). A later summary answer or skipped route
+    cannot displace it. If every recorded attempt stayed local, keep the acting route's pre-send fact instead."""
+    from ouroboros.loop_transport import _unsent_call, deciding_failure
+
+    this_round = f"{usage.get('execution_id')}:round:{round_idx}"
+    deciding = deciding_failure(usage)
+    if round_idx is None or not usage.get("llm_call_refs"):
+        return deciding if round_idx is None or deciding.get("round_id") == this_round else {}
+    rows = [row for row in _round_rows(usage, round_idx) if row.get("round_id") == this_round]
+    if sent := next((row for row in reversed(rows) if row.get("failure_code") and not _unsent_call(row)), None):
+        return sent
+    if not rows or not all(row.get("failure_code") and _unsent_call(row) for row in rows):
+        return {}
+    for bound in (usage.get("_acting_route_failure") or {}, deciding):
+        if bound.get("round_id") == this_round and (call_id := bound.get("llm_call_id")):
+            if own := next((row for row in rows if row.get("llm_call_id") == call_id), None):
+                return own
+    return rows[0]  # absent a surviving route selection, the round's entry failure is not a skipped alternative
+
+
+#: Received refusals a terminal names by their own kind (their words and codes: ``task_finalization``).
+_REFUSAL_CAUSES = frozenset({"bad_request", "request_too_large", "quota_exhausted", "auth_error"})
+
+
+def terminal_display_cause(usage: dict, round_idx) -> str:
+    """Presentation cause of the selected failure, not a send decision or an inferred outage."""
+    from ouroboros.loop_transport import (_unsent_call, display_outcome_unknown, received_terminal_failure,
+                                          reported_failure_cause, server_refusal_cause, stream_403_display_kind)
+
+    failure = round_display_failure(usage, round_idx)
+    frame = stream_403_display_kind(failure)
+    if frame == "unattributed_403" or display_outcome_unknown(usage, failure):
+        return frame if frame == "unattributed_403" else "provider_outcome_unknown"
+    if _unsent_call(failure):
+        return "request_not_sent"
+    if frame:
+        return frame
+    cause = reported_failure_cause(failure)
+    if server := server_refusal_cause(failure):
+        # Keep the received server seam (including its Details) even when there is a finer diagnostic.
+        return ({"diagnostic:server_overloaded": "server_is_overloaded", "diagnostic:request_timeout": "server_timeout"}
+                .get(cause, server) if server == "server_error" else server)
+    code = str(failure.get("failure_code") or "")
+    return cause or (code if code == "content_filter" or (code in _REFUSAL_CAUSES and received_terminal_failure(failure)) else "")
 
 
 def unasked_refusal_row(usage: dict, model: str, use_local: bool) -> str:
@@ -558,7 +744,18 @@ def record_primary_return_request(owner, model: str, use_local: bool, role: str)
         owner._execution_trace.setdefault("primary_return_requests", []).append(row)
 
 
-def record_round_route_result(ctx, role: str, *, accepted: bool) -> None:
+def _request_binding(receipt: dict) -> list | None:
+    """Use the accepted request's model, locality and pin (or Auto), not its serving account."""
+    from ouroboros.provider_models import provider_for_model
+
+    name, local = receipt.get("model"), receipt.get("use_local")
+    if not isinstance(name, str) or not name or not isinstance(local, bool):
+        return None
+    account = call_account(receipt) if not local and provider_for_model(name) == "claudexor" else ""
+    return [name, local, account] if account is not None else None
+
+
+def record_round_route_result(ctx, role: str, *, accepted: bool, own_call: dict | None = None) -> None:
     from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait
     from ouroboros.utils import utc_now_iso
@@ -584,11 +781,13 @@ def record_round_route_result(ctx, role: str, *, accepted: bool) -> None:
 
     accepted_return(owner, ctx.active_model, ctx.active_use_local, role, binding)
     primary, call = getattr(owner, "primary_route", None), accepted_call(ctx.accumulated_usage, getattr(ctx, "round_idx", None))
-    if (isinstance(primary, dict) and primary.get("model") and call
-            and tuple(binding) == route_binding(primary["model"], bool(primary["use_local"]), primary["role"],
-                                                overrides=waiter.overrides if waiter else None)):
-        ctx.accumulated_usage[PRIMARY_CALL_KEY] = {**call, "binding": list(binding)}  # its own facts and binding
-        owner._primary_view = None  # the primary answered on its own view: nothing is held for a return any more
+    if isinstance(primary, dict) and primary.get("model") and call:
+        if (role == primary["role"] and own_call and (call_id := call.get("llm_call_id"))
+                and call_id == own_call.get("llm_call_id")):
+            ctx.accumulated_usage[PRIMARY_CALL_KEY] = {**call, "request_binding": _request_binding(own_call)}
+        if tuple(binding) == route_binding(primary["model"], bool(primary["use_local"]), primary["role"],
+                                           overrides=waiter.overrides if waiter else None):
+            owner._primary_view = None  # the primary answered on its own view: nothing is held for a return any more
     previous = getattr(owner, "_accepted_route_binding", None)
     previous_observed = getattr(owner, "_accepted_model_route", None)
     owner._accepted_route_binding = binding

@@ -188,7 +188,8 @@ def test_each_attempt_names_the_candidate_that_just_failed_in_its_own_words(tmp_
         "alt-b": ("provider_body_error", {"message": cut, "message_truncated": True}),
     }
     usage = {"_last_llm_error_kind": "bad_request", "_last_llm_provider_message": "Upstream request failed.",
-             "_last_llm_failure": {"model": "primary", "failure_code": "bad_request"}}
+             "_last_llm_provider_call_id": "primary-call",
+             "_last_llm_failure": {"model": "primary", "llm_call_id": "primary-call", "failure_code": "bad_request"}}
     progress, dispatched = [], []
 
     def call(ctx):
@@ -196,7 +197,8 @@ def test_each_attempt_names_the_candidate_that_just_failed_in_its_own_words(tmp_
         if ctx.active_model not in failures:
             return {"role": "assistant", "content": "done"}, 0.0, "max"
         usage["_last_llm_error_kind"], failure = failures[ctx.active_model]
-        usage["_last_llm_failure"] = {"model": ctx.active_model, "failure_code": usage["_last_llm_error_kind"]}
+        usage["_last_llm_failure"] = {"model": ctx.active_model, "llm_call_id": f"call-{len(dispatched)}",
+                                     "failure_code": usage["_last_llm_error_kind"]}
         stamp_owner_provider_message(usage, failure)
         return None, 0.0, "max"
 
@@ -315,7 +317,9 @@ def test_the_walks_end_never_lends_the_last_route_an_earlier_routes_sentence(tmp
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     usage, progress, dispatched = {"_last_llm_error_kind": "bad_request", "_last_llm_provider_message": "Only primary said this.",
-                                   "_last_llm_failure": {"model": "primary", "failure_code": "bad_request"}}, [], []
+                                    "_last_llm_provider_call_id": "primary-call",
+                                    "_last_llm_failure": {"model": "primary", "llm_call_id": "primary-call",
+                                                          "failure_code": "bad_request"}}, [], []
 
     def out_of_time(ctx):
         dispatched.append(ctx.active_model)
