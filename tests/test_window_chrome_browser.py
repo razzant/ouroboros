@@ -573,8 +573,8 @@ def test_from_the_minimum_window_width_every_top_control_clears_the_lights(subsc
 @pytest.mark.parametrize("room", ["main", "project"])
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_band_presses_over_a_scrolled_transcript_are_the_title_bars(request, monkeypatch, tmp_path, width, room, engine):
-    """A room opens at its newest message, so older rows lie under its header, which paints over them but lets a
-    press between its groups through. In the band such a press must still be the title bar's: it drags and a
+    """A room opens at its newest message, so older rows lie under its header, which paints over them; its strip takes
+    a press between its groups. In the band such a press must still be the title bar's: it drags and a
     double-click is the window's, and the link or button hidden under the header gets neither. The header's
     controls, the transcript below the band and the feed's scrollbar keep their presses; without the band
     (full screen, the ordinary bar) the header is as in a browser again."""
@@ -643,4 +643,5 @@ def test_band_presses_over_a_scrolled_transcript_are_the_title_bars(request, mon
     assert all(control["own"] for control in facts["header"]), facts["header"]
     assert facts["gutter"]["edge"] and facts["gutter"]["scrollbar"] <= GUTTER, facts["gutter"]
     assert facts["below"] == {"drags": ["drag", "drag", "double-click"], "clicks": [below]}
-    assert facts["catcher"] not in ("none", "normal") and facts["released"] in ("none", "normal")
+    # Without the band the bar keeps its strip across its capsule row, as in a browser (DESIGN "A room's edges").
+    assert facts["catcher"] not in ("none", "normal") and facts["released"] not in ("none", "normal")

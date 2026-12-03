@@ -431,6 +431,173 @@ def test_floating_headers_gap_notice_and_immediate_selection(shell_ui, tmp_path,
         page.close()
 
 
+def _addressed(chat_id, room):
+    """Rows with durable addresses, so each answer carries its action strip (Reply, Copy); answers of every length put
+    their actions at many places across the room."""
+    rows = []
+    for index in range(32):
+        for second, role in ((0, "user"), (30, "assistant")):
+            ts = f"2026-10-14T09:{index:02d}:{second:02d}Z"
+            text = (f"{room} question {index}?" if role == "user"
+                    else f"{room} answer {index}. " + "n" * (2 * index))
+            rows.append({"role": role, "text": text, "content": text, "ts": ts, "chat_id": chat_id,
+                         "history_id": f"{room}-{index}-{second}", "row_address": f"row:{chat_id}@{ts}#{index:02d}{second:02d}aaaaaaaa"})
+    return rows
+
+
+# The room's bar and its feed; `lift` lifts the bar's strip (the case without it). The capsule row ends where the bar's
+# tint ends (A room's edges: the edge ends at the capsules' lower side).
+ROOM_BAR = """([room, lift]) => {
+    const scope = room === 'project' ? document.querySelector('#project-panel') : document.querySelector('#page-chat');
+    const bar = scope.querySelector(room === 'project' ? '.project-panel-bar' : '.chat-page-header');
+    let style = document.getElementById('lift-bar-strip');
+    if (!style) { style = document.createElement('style'); style.id = 'lift-bar-strip'; document.head.append(style); }
+    style.textContent = lift ? ':is(.chat-page-header, .project-panel-bar)::after { content: none !important; }' : '';
+    const strip = getComputedStyle(bar, '::after');
+    return { top: bar.getBoundingClientRect().top, bottom: bar.getBoundingClientRect().bottom,
+        capsules: bar.querySelector(':scope > .room-edge[data-edge="tint"]').getBoundingClientRect().bottom,
+        strip: strip.content, strip_height: parseFloat(strip.height) };
+}"""
+# Scrolls the feed until a message's action (Reply, Copy and the like) has its middle `dy` px below the capsule row's
+# lower side (negative: inside the row) where a press at that middle would reach it, and returns the point (or null).
+# Each `dys` offset is tried on the newest actions first.
+EXPOSE = """async ([room, dys]) => {
+    const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const scope = room === 'project' ? document.querySelector('#project-panel') : document.querySelector('#page-chat');
+    const feed = scope.querySelector('.chat-messages, #chat-messages');
+    const bar = scope.querySelector(room === 'project' ? '.project-panel-bar' : '.chat-page-header');
+    const edge = bar.querySelector(':scope > .room-edge[data-edge="tint"]').getBoundingClientRect().bottom;
+    const capsules = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill, .app-page-title-row')]
+        .filter((c) => c.getClientRects().length).map((c) => c.getBoundingClientRect());
+    const reach = matchMedia('(pointer: coarse)').matches ? 8 : 0;
+    const actions = [...feed.querySelectorAll(':is(.chat-message-actions, .system-message-actions) button')].reverse();
+    for (const dy of dys) for (const action of actions) {
+        if (!action.getClientRects().length) continue;
+        let r = action.getBoundingClientRect();
+        feed.scrollTop += r.top + r.height / 2 - (edge + dy);
+        await frames();  // a row asleep off screen (chat_row_sleep.js) wakes for hit testing at the next frame
+        r = action.getBoundingClientRect();
+        const x = r.left + r.width / 2, y = r.top + r.height / 2;
+        if (Math.abs(y - (edge + dy)) > 1) continue;
+        if (!action.contains(document.elementFromPoint(x, y))) continue;
+        // Clear of every capsule by a finger's reach (ui.css .ui-hit-area: 8 px past a control), so the engine's tap
+        // adjustment does not snap the press onto one.
+        if (capsules.every((c) => x < c.left - reach || x > c.right + reach)) return { x, y, name: action.className };
+    }
+    return null;
+}"""
+# Every press a feed control receives is recorded and stopped there (a probe of what a real press reaches).
+PRESSES = """() => { window.__feedPresses = []; document.addEventListener('click', (event) => {
+    const control = event.target instanceof Element ? event.target.closest('button, a[href], [role="button"]') : null;
+    if (!control || !control.closest('.chat-messages, #chat-messages')) return;
+    window.__feedPresses.push(control.className); event.preventDefault(); event.stopPropagation(); }, true); }"""
+TAKEN = "() => window.__feedPresses.splice(0).length"
+AT = """([x, y]) => { const at = document.elementFromPoint(x, y);
+    return { feed: Boolean(at?.closest('.chat-messages, #chat-messages')), bar: Boolean(at?.closest('.chat-page-header, .project-panel-bar')) }; }"""
+# Every focus the keyboard lands on inside the feed, and how far it stands below the bar.
+FOCUS = """(room) => { const scope = room === 'project' ? document.querySelector('#project-panel') : document.querySelector('#page-chat');
+    const el = document.activeElement, feed = scope.querySelector('.chat-messages, #chat-messages');
+    if (!feed.contains(el)) return null;
+    const bar = scope.querySelector(room === 'project' ? '.project-panel-bar' : '.chat-page-header').getBoundingClientRect();
+    return { name: el.className || el.localName, below: el.getBoundingClientRect().top - bar.bottom }; }"""
+
+
+# A phone's Project bar leaves 8 px between its capsules, where a finger's press snaps onto a capsule anyway: its narrow
+# room is pressed with a mouse (a narrow browser window), whose press lands where it is aimed.
+@pytest.mark.parametrize("width,room,host,touch", [(1100, "main", "", False), (1440, "project", "", False),
+                                                  (390, "main", "", True), (390, "project", "", False),
+                                                  (390, "main", "typing", True), (390, "main", "telegram", True)])
+def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room, host, touch):
+    """A message's actions scrolled behind the room's bar show between its capsules but do not act there: the bar's
+    strip takes a real press (a mouse on a desk, a finger on a phone) across the capsule row on every surface, down to
+    the capsules' lower side and no further, so a control just below it keeps its press and a capsule its own. The
+    keyboard never leaves a focused feed control behind the bar, and a wheel over the feed scrolls it (DESIGN "A room's
+    edges")."""
+    page = shell_ui["new_page"](viewport={"width": width, "height": 844}, has_touch=touch)
+    Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")})
+    page.add_init_script(f"({PRESSES})()")
+    facts = {"engine": shell_ui["engine"], "width": width, "room": room, "host": host, "touch": touch}
+    feed = "#project-panel .chat-messages" if room == "project" else "#chat-messages"
+    press = page.touchscreen.tap if touch else page.mouse.click
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-input")
+        if room == "project" and width >= 720:
+            # A docked Project as wide as the owner drags it, so its bar has room between its capsules.
+            page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
+        if room == "project":
+            page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
+            page.wait_for_selector("#project-panel.open .rw-trigger")
+        page.wait_for_selector(f"{feed} .chat-message-reply")
+        if host == "typing":
+            page.evaluate("() => document.body.classList.add('keyboard-open')")
+        if host == "telegram":
+            page.evaluate("""() => { const h = document.documentElement; h.dataset.telegramFullscreen = 'active';
+                h.style.setProperty('--tg-safe-area-inset-top', '47px'); h.style.setProperty('--tg-content-safe-area-inset-top', '46px'); }""")
+        page.wait_for_timeout(500)
+        facts["bar"] = page.evaluate(ROOM_BAR, [room, False])
+        # A Reply between the capsules, where a press would reach it were the strip lifted.
+        page.evaluate(ROOM_BAR, [room, True])
+        point = page.evaluate(EXPOSE, [room, [-6, -12, -18, -3]])
+        page.evaluate(ROOM_BAR, [room, False])
+        facts["point"] = point
+        assert point, ("the case: a message's action between the capsules", facts)
+        # With the strip the press is the bar's.
+        facts["at"] = page.evaluate(AT, [point["x"], point["y"]])
+        press(point["x"], point["y"])
+        page.wait_for_timeout(250)
+        facts["held"] = page.evaluate(TAKEN)
+        # The case: the same press with the strip lifted reaches the message's action.
+        page.evaluate(ROOM_BAR, [room, True])
+        press(point["x"], point["y"])
+        page.wait_for_timeout(250)
+        facts["lifted"] = page.evaluate(TAKEN)
+        page.evaluate(ROOM_BAR, [room, False])
+        # Just below the capsule row the feed is the feed's.
+        below = page.evaluate(EXPOSE, [room, [3]])
+        facts["below"] = below
+        if below:
+            press(below["x"], below["y"])
+            page.wait_for_timeout(250)
+            facts["below_taken"] = page.evaluate(TAKEN)
+        # A capsule still takes its own press.
+        bar = '#project-panel .project-panel-bar' if room == 'project' else '#page-chat .chat-page-header'
+        page.locator(f"{bar} .rw-trigger").click(trial=True)
+        # The keyboard: back through the feed's controls from the newest, then forward again.
+        page.evaluate(f"() => {{ const f = document.querySelector('{feed}'); f.scrollTop = f.scrollHeight; }}")
+        page.locator(f"{feed} .chat-message-reply").last.focus()
+        landings = []
+        # WebKit's Tab reaches buttons with Option held, as Safari's does.
+        step = "Alt+Tab" if shell_ui["engine"] == "webkit" else "Tab"
+        for key in [f"Shift+{step}"] * 14 + [step] * 6:
+            page.keyboard.press(key)
+            landing = page.evaluate(FOCUS, room)
+            if landing:
+                landings.append(landing)
+        facts["focus"] = landings
+        if width >= 720:
+            top = page.evaluate(f"() => {{ const f = document.querySelector('{feed}'); f.scrollTop = f.scrollHeight; return f.scrollTop; }}")
+            box = page.locator(feed).bounding_box()
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page.mouse.wheel(0, -300)
+            page.wait_for_timeout(300)
+            facts["wheel"] = top - page.evaluate(f"() => document.querySelector('{feed}').scrollTop")
+    finally:
+        record(f"room-bar-row-{room}-{host or 'plain'}-{width}-{shell_ui['engine']}", facts)
+        page.close()
+    bar = facts["bar"]
+    assert bar["strip"] not in ("none", "normal"), facts
+    assert abs(bar["top"] + bar["strip_height"] - bar["capsules"]) <= 0.5, ("down to the capsules' lower side", facts)
+    assert facts["lifted"] == 1, ("the case: without the strip the press acts on the feed", facts)
+    assert facts["at"] == {"feed": False, "bar": True} and facts["held"] == 0, ("the bar takes the press", facts)
+    if bar["bottom"] - bar["capsules"] >= 3:
+        assert facts["below"] and facts["below_taken"] == 1, ("a control just below the capsules keeps its press", facts)
+    assert len(facts["focus"]) >= 6, ("the case: the keyboard walks the feed", facts)
+    assert all(landing["below"] >= -0.5 for landing in facts["focus"]), ("no focus behind the bar", facts)
+    if width >= 720:
+        assert facts["wheel"] > 50, ("a wheel over the feed scrolls it", facts)
+
+
 def test_toast_focus_timeout_and_disposal(shell_ui):
     page = shell_ui["page"]
     Transport(page)

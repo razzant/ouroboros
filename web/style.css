@@ -543,18 +543,10 @@ html[data-layout="docked"] #primary-sidebar {
     box-sizing: border-box;
     padding-top: var(--window-chrome-row);
 }
-/* Each room's header floats over its transcript and lets a press between its groups through to the row beneath, a
-   link or button the owner cannot see: inside the header's row this strip takes such a press for the title bar. The
-   header's groups stay above it; the feed keeps its scrollbar (the global 6px ::-webkit-scrollbar). */
+/* In the band a room's bar strip (A room's edges) is the title bar's too: it spans at least the band's row, so a press
+   there between the bar's groups drags the window. */
 :root[data-window-chrome="integrated"] :is(.chat-page-header, .project-panel-bar)::after {
-    content: "";
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 6px;
-    height: var(--window-chrome-row);
-    z-index: -1;
-    pointer-events: auto;
+    height: max(var(--window-chrome-row), var(--edge-chips-end));
 }
 /* On a desk a room's bar (Main's, a docked Project's) is the band's row too, as every page's header is
    (.app-page-header[data-lead] below): its capsules are centred on the lights' line at every Interface size, the
@@ -2456,8 +2448,10 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     overflow-x: hidden;
     /* A feed mounted outside a room (the card gallery's stand) keeps the ordinary inset. */
     padding-inline: var(--room-gutter, var(--space-4)) calc(var(--room-gutter, var(--space-4)) - var(--chat-feed-lane, 0px));
-    /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js). */
+    /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js);
+       a control reached by the keyboard is scrolled clear of the same reserve. */
     padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
+    scroll-padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
     padding-bottom: 0;
     display: flex;
     flex-direction: column;
@@ -13183,6 +13177,19 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
 :is(.chat-page-header, .project-panel-bar) {
     --edge-taper: var(--control-h-float);
     --edge-chips-end: var(--edge-chips-measured, calc(50% + var(--control-h-float) / 2));
+}
+/* A room's bar floats over its transcript and would let a press between its capsules through to the row beneath, a
+   link or button the owner cannot see: this strip across the capsule row takes it for the bar, from the top down to the
+   capsules' lower side and no further, so a control just below them, in the bar's padding, keeps its press. The bar's
+   groups stand above it; the feed keeps its scrollbar lane at the inline end (the global 6px ::-webkit-scrollbar). */
+:is(.chat-page-header, .project-panel-bar)::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline: 0 6px;
+    height: var(--edge-chips-end);
+    z-index: -1;
+    pointer-events: auto;
 }
 :is(.chat-page-header, .project-panel-bar) > .room-edge[data-edge="tint"] { --edge-run: var(--edge-taper); }
 :is(.chat-page-header, .project-panel-bar) > .room-edge {
