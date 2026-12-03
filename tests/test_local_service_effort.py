@@ -486,12 +486,14 @@ def _completion(content):
     ("low", "fallback:0", "", None), ("medium", "fallback:1", "subagent:reader", None),
 ], ids=["none", "low-unnamed", "low-safety", "high-light", "none-main", "low-main", "high-lead", "medium-mains-fallback",
         "none-leads-fallback", "low-safetys-fallback", "medium-a-childs-fallback"])
+@pytest.mark.parametrize("entry", ["chat", "chat_async"])
 def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkeypatch, tmp_path, effort, model_role,
-                                                                 work_role, switch):
+                                                                 work_role, switch, entry):
     """The count (``/extras/measure_chat``) and the generation the SDK sends carry the same switch, and the
     count's fingerprint names it: off for ``none``; on for any other effort of Main's own work, on its fallback rows
     too (the loop names the work a ``fallback:N`` send serves; Safety's own chain names none); for any other call no
-    switch, the template's own default (Safety's 60 s and 2,000 tokens assume it)."""
+    switch, the template's own default (Safety's 60 s and 2,000 tokens assume it). Both client entries alike (review
+    gtc-r3, Fable F: ``chat_async`` passes ``work_role`` on as ``chat`` does)."""
     from ouroboros import usage_accounting
     from ouroboros.local_model_server import input_fingerprint
 
@@ -513,10 +515,12 @@ def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkey
                         http_client=httpx.Client(transport=httpx.MockTransport(respond)))
     client = LLMClient(api_key="unused")
     monkeypatch.setattr(client, "_get_local_client", lambda: sdk)
+    request = dict(messages=[{"role": "user", "content": "Name this"}], model="local", use_local=True,
+                   reasoning_effort=effort, max_tokens=64, model_role=model_role,
+                   **({"work_role": work_role} if work_role else {}))
     with usage_accounting.usage_scope(usage_accounting.UsageScope(drive_root=tmp_path, task_id="built-in-switch")):
-        message, usage = client.chat(messages=[{"role": "user", "content": "Name this"}], model="local",
-                                     use_local=True, reasoning_effort=effort, max_tokens=64, model_role=model_role,
-                                     **({"work_role": work_role} if work_role else {}))
+        message, usage = (asyncio.run(client.chat_async(**request)) if entry == "chat_async"
+                          else client.chat(**request))
     sdk.close()
     assert message["content"] == "Weekly totals" and len(counted) == len(wire) == 1
     assert (counted[0].get("extra_body") or {}).get("chat_template_kwargs") == switch  # the counted candidate

@@ -1571,3 +1571,20 @@ def test_setups_test_reads_its_reply_as_the_chat_does_from_its_own_requests_coun
     result = run_tool_calling_test(8766)
     assert result["tool_call_ok"] is called
     assert [(payload, port) for payload, port in counted] == [(sent[-1], 8766)]  # the very request it sent, counted
+
+
+@pytest.mark.parametrize("reply,shown", [
+    (f"<|tool_call>call:note{{text:{Q}{QCALL}{Q}}}<tool_call|>",
+     (f"<|tool_call>call:note{{text:{Q}{QCALL}{Q}}}<tool_call|>", "", [])),
+    (f"<|tool_call>call:get_time{{text:{Q}{QCALL}", (f"<|tool_call>call:get_time{{text:{Q}{QCALL}", "", [])),
+    ("<|channel>thought\nplan<channel|>" + QCALL, (QCALL, "plan", [])),
+    (GCALL + " and then " + QCALL, (GCALL + " and then " + QCALL, "", [])),
+], ids=["refused-call-quoting-a-qwen-call", "cut-string-quoting-a-qwen-call", "thought-then-a-qwen-call",
+        "words-then-a-qwen-call"])
+def test_text_the_gemma4_reader_keeps_is_not_read_again_as_qwen(tmp_path, monkeypatch, reply, shown):
+    """Review gtc-r3, Fable F (her mutation L2): what the Gemma 4 reader returns, calls or text, is the reading; the
+    Qwen reader does not read that text again. A whole Qwen call written after a Gemma 4 thought stays text (the Qwen
+    reader would run it), and so does one quoted inside a refused or cut Gemma 4 call or after words."""
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=GEMMA4_TEMPLATE)
+    message, _payload = ask([{"role": "user", "content": "Note this."}], [_tool("get_time")])
+    assert _shown(message) == shown
