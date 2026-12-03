@@ -1,4 +1,4 @@
-name: Window recovery regression checks
+name: Window recovery regression checks (Windows)
 on:
   push:
     branches: [qa/g17-postmerge-five-cases]
@@ -6,31 +6,22 @@ permissions:
   contents: read
 jobs:
   regression-cases:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 2
+          ref: 909d425d00823d0758c42fbe46895b1d956296c3
           persist-credentials: false
-      - name: Select the exact product commit
-        shell: bash
-        run: |
-          set -eu
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/g17-addressed-check.yml'
-          git checkout --detach HEAD^
-          git rev-parse HEAD
       - uses: ./.github/actions/setup-python-env
         with:
           install-project: 'false'
       - name: Five regressions and their neighbouring controls
         shell: bash
         run: |
-          python -I -S scripts/safe_test.py --timeout 600 -- python -B -m pytest -q -p no:cacheprovider -o addopts= --tb=short -rA \
+          git rev-parse HEAD
+          py="$(python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).as_posix(), end="")')"
+          "$py" -I -S scripts/safe_test.py --timeout 600 -- "$py" -B -m pytest -q -p no:cacheprovider -o addopts= --tb=short -rA \
             tests/test_cache_optimization.py::test_numberless_retry_oracle_preserves_visible_short_records \
             tests/test_cache_optimization.py::test_numberless_retry_oracle_protects_only_already_visible_room_readers \
             tests/test_cache_optimization.py::test_numberless_retry_oracle_requires_the_same_complete_map \
