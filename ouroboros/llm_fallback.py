@@ -201,7 +201,7 @@ class _RecoveryLadderMixin:
             ) and not re.search(
                 r"(?:^|[\s,(\[{])(?:extra_body\.)?cache(?=\s*[:=])"
                 r"|\b(?:parameter|field|property|argument|supplied)[\s:=]+['\"`]?cache\b(?![_-])"
-                r"|['\"`](?:extra_body\.)?cache['\"`]\s*(?:is\s+not|not\s+supported|not\s+permitted|unknown|unexpected|unrecognized|extra|invalid)",
+                r"|['\"`](?:extra_body\.)?cache['\"`]\s*(?:is\s+not|not\s+supported|not\s+permitted|unknown|unexpected|was\s+unexpected|unrecognized|extra|invalid)",
                 text,
             ):
                 return None

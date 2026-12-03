@@ -1008,7 +1008,7 @@ def _named_message_reasoning_content(
             or not _field_is_present(payload, MESSAGE_REASONING_CONTENT_FIELD)):
         return ""
     unknown, tp = _UNKNOWN_FIELD.search(low), evidence.typed_param
-    valid_tp = tp == "reasoning_content" or (tp.startswith("messages.") and tp.endswith(".reasoning_content"))
+    valid_tp = bool(tp and re.fullmatch(r"(?:messages(?:\[\d+\]|\.\d+)\.)?reasoning_content", tp))
     if (unknown and unknown.group(1) != "reasoning_content") or (tp and not valid_tp):
         return ""
     named = valid_tp or (unknown is not None and unknown.group(1) == "reasoning_content") or "reasoning_content" in _error_tokens(low)
@@ -1050,7 +1050,7 @@ def _field_less_hint_drop(
     the request carries markers or assistant reasoning_content."""
     if evidence.status not in {400, 422} or not any(marker in low for marker in _SCHEMA_VALIDATION_MARKERS):
         return None
-    if _field_is_present(payload, "cache_control") and (not evidence.typed_param or "content" in evidence.typed_param):
+    if _field_is_present(payload, "cache_control") and (not evidence.typed_param or "content" in evidence.typed_param.split(".")):
         return _field_drop("cache_control")
     if (provider == "openai-compatible" and not evidence.typed_param and not _UNKNOWN_FIELD.search(low)
             and not _value_implicated(evidence, low)
@@ -1138,17 +1138,14 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
             for item in existing
         ):
             return None
-        # Track speculative blind cache_control drops so a subsequent reasoning_content drop never
-        # promotes unattributed Round-1 cache speculation to durable storage while keeping disclosure honest.
+        # Track speculative blind cache_control drops so any subsequent repair never promotes
+        # unattributed Round-1 cache speculation to durable storage while keeping disclosure honest.
         phys_cur = registered.candidate.physical_payload()
         speculative_cache = (
             pending.action.get("fields") == ("cache_control",)
             and not _named_cache_hint(phys_cur, evidence, evidence.message.lower())
         )
-        compound_blind = (
-            pending.action.get("fields") == (MESSAGE_REASONING_CONTENT_FIELD,)
-            and state.speculative_cache_drop
-        )
+        compound_blind = state.speculative_cache_drop
         applied = WireAppliedAction.reactive(pending, task_local=registered.candidate.task_local)
         applications = (*existing, applied)
         if len(applications) > _MAX_COMPOSED_ACTIONS:

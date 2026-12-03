@@ -621,6 +621,17 @@ def test_unpaired_overflow_or_nonfinite_arguments_stay_terminal_in_ollama(instal
         chat(asynchronous=False, messages=dup)
     assert not server.posts
 
+    dup_results = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "get_value", "arguments": '{"broken":'}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "r1"},
+        {"role": "tool", "tool_call_id": "c1", "content": "r2"},
+    ]
+    with pytest.raises(OllamaUnsupportedRequest):
+        chat(asynchronous=False, messages=dup_results)
+    assert not server.posts
+
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

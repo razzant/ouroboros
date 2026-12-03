@@ -603,21 +603,28 @@ def test_fastapi_422_body_prefix_and_echoed_cache_control_and_foreign_path_guard
     assert len(sent_echo) == 2 and _has_markers(sent_echo[1]) and not _has_reasoning_content(sent_echo[1])
     assert wire.endpoint_cache_hint_refusal("openai-compatible", target_echo["base_url"]) == ""
 
-    # B5 & WARN-5: value-error echoing 'extra' or foreign ['body', 'foo', 'reasoning_content'] must NOT drop reasoning_content.
+    # B5, WARN-5, WARN-W2-1 & W2-B2: value-error echoing 'extra', foreign ['body', 'foo', 'reasoning_content'],
+    # or nested tool_calls path must NOT drop reasoning_content OR cache_control (tested with sealed=True too!),
+    # while bracket-indexed messages[2].reasoning_content DOES repair cleanly.
     target_guard = _target(model="fastapi-value-guard")
-    kwargs_guard = client._build_remote_kwargs(
-        copy.deepcopy(target_guard), _transcript_with_reasoning(sealed=False),
-        "high", 512, "auto", None, None, skip_capability_fetch=True,
-    )
+    kwargs_guard, _ = _payload(target_guard, _transcript_with_reasoning(sealed=True))
     for err_body in (
         {"detail": [{"type": "literal_error", "loc": ["body", "messages", 2, "reasoning_content"],
                      "msg": "Input should be 'approved' (got extra tokens)"}]},
         {"detail": [{"type": "extra_forbidden", "loc": ["body", "foo", "reasoning_content"],
                      "msg": "Extra inputs are not permitted"}]},
+        {"detail": [{"type": "extra_forbidden", "loc": ["body", "messages", 2, "tool_calls", 0, "function", "reasoning_content"],
+                     "msg": "Extra inputs are not permitted"}]},
     ):
         with request_wire_call_scope():
             prepare_wire_payload_for_send(target_guard, kwargs_guard, api_surface="chat.completions")
             assert plan_wire_retry_from_exception(_Refusal(err_body, 422)) is None
+    with request_wire_call_scope():
+        prepare_wire_payload_for_send(target_guard, kwargs_guard, api_surface="chat.completions")
+        bracket_repaired = plan_wire_retry_from_exception(_Refusal(
+            {"error": {"message": "Unsupported parameter", "param": "messages[2].reasoning_content"}}, 400,
+        ))
+    assert bracket_repaired is not None and not _has_reasoning_content(bracket_repaired) and _has_markers(bracket_repaired)
 
     # WARN-1: blind compound retry preserves honest applied_actions disclosure in usage["request_wire"] with 0 store writes.
     target_disc = _target(model="strict-compound-disclosure")
@@ -673,6 +680,7 @@ def test_carrier_less_optional_retry_and_cache_param_guard_both_directions():
         RuntimeError("unsupported parameter: cache"),
         RuntimeError("Unrecognized request argument supplied: cache"),
         RuntimeError('400 json: unknown field "cache"'),
+        RuntimeError("400 Additional properties are not allowed ('cache' was unexpected)"),
     ):
         stripped = client._retry_without_prompt_cache_parameter(base_kwargs, compat_target, allowed)
         assert stripped is not None and "cache" not in (stripped.get("extra_body") or {}), allowed

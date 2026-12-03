@@ -111,14 +111,15 @@ def native_messages(messages, image_urls=None, *, notice=None):
         if message.get("reasoning"):
             row["thinking"] = message["reasoning"]
         if message.get("tool_calls"):
-            paired_ids = set()
+            paired_counts = {}
             cursor = index + 1
             while cursor < n_projected:
                 later = projected[cursor]
                 if later.get("role") == "assistant":
                     break
                 if later.get("role") == "tool" and later.get("tool_call_id"):
-                    paired_ids.add(later["tool_call_id"])
+                    tid = later["tool_call_id"]
+                    paired_counts[tid] = paired_counts.get(tid, 0) + 1
                 cursor += 1
             call_id_counts = {}
             for call in message["tool_calls"]:
@@ -129,7 +130,7 @@ def native_messages(messages, image_urls=None, *, notice=None):
                 function = copy.deepcopy(call["function"])
                 args = function.get("arguments", {})
                 cid = call.get("id")
-                if cid and cid in paired_ids and call_id_counts.get(cid) == 1:
+                if cid and paired_counts.get(cid) == 1 and call_id_counts.get(cid) == 1:
                     function["arguments"] = normalize_tool_call_arguments_object(args)
                 else:
                     if isinstance(args, str):
