@@ -5418,8 +5418,8 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .ui-popup .voice-menu-item[aria-checked="true"] { background: var(--accent-12); }
 .voice-menu-item[aria-checked="true"] .voice-menu-name { color: var(--accent-light); }
 .voice-menu-name { font-weight: 500; }
-.voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
-.voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
+.voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; }
+.voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); line-height: inherit; font-weight: 600; }
 .voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 500; }
 .chat-composer-chips {
     display: flex;
@@ -6478,7 +6478,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
 .card-model-act:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 .card-model-act-label { flex: 0 0 auto; font-weight: 500; }
 /* What the act does goes under its name where the line cannot hold both. */
-.card-model-act-sub { flex: 1 1 14ch; min-width: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.card-model-act-sub { flex: 1 1 14ch; min-width: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; overflow-wrap: anywhere; }
 
 
 /* Trays (DESIGN.md design bible; an object is ui.css .ui-card, which every card takes in its markup). Inside an object
@@ -11434,7 +11434,7 @@ html[data-layout="stack"] .project-panel {
     margin-top: 2px;
     color: var(--text-meta);
     font-size: var(--type-meta);
-    line-height: var(--line-meta);
+    line-height: inherit;
 }
 
 .chat-file-more { display: inline-flex; align-items: center; color: var(--text-meta); }
