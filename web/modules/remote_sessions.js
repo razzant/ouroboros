@@ -337,7 +337,7 @@ function storeFor(api) {
             places: new Map(),  // run id -> last addressed custody fact (place and return, not policy)
             facts: new Map(),  // run id -> its own RemoteSessionFacts (live, or asked for by id: an ended one's too)
             ambiguous: new Set(),  // run ids more than one listed session carries: neither speaks for a card
-            saved: false,  // a computer is saved: the runs still changing are read again on the timer
+            saved: false,  // a computer is saved (as the newest state body carrying the list said): read again on the timer
             timer: 0,  // the page's one half-minute read (armPoll), set only while it has work
             wanted: new Map() };  // a room -> the run ids its cards show
         stores.set(api, store);
@@ -567,7 +567,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
     function mainAnchor(wanted) {
         const bar = page.querySelector('.chat-page-header');
         if (!wanted || !bar) return null;
-        if (!anchor?.isConnected) {
+        if (!anchor || !bar.contains(anchor)) {  // none yet, or a bar drawn anew
             anchor = doc.createElement('div');
             anchor.className = 'remote-outage-anchor';
             bar.appendChild(anchor);
@@ -590,8 +590,8 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             banner = doc.createElement('div');
             banner.className = 'remote-outage';
             banner.setAttribute('role', 'status');
-            host.append(banner);
         }
+        if (banner.parentElement !== host) host.append(banner);  // a host made anew (Main's anchor) takes the line kept
         const html = lines.map(({ computer, words }) => `<p class="remote-outage-line">${computer ? `<span class="computer-mark-glyph" aria-hidden="true">${controlIcon('server', 12)}</span>` : ''}`
             + `<span>${esc(words)}</span>${computer ? `<button type="button" class="btn btn-default btn-sm" data-remote-check="${esc(computer)}">Check</button>` : ''}</p>`).join('');
         if (banner.dataset.html !== html) { banner.innerHTML = html; banner.dataset.html = html; }
@@ -678,7 +678,10 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
     return {
         update() {
             if (destroyed) return;
-            computers = computersOf(latest?.()) || computers;
+            // Only a state body that carries the list says whether a computer is saved: a room with none yet (a retired
+            // snapshot, a page still reading) knows nothing and changes nothing the page's other rooms learnt.
+            const seen = computersOf(latest?.());
+            if (seen) { computers = seen; store.saved = Boolean(seen.engines.length); }
             cards.clear();
             const wanted = new Set();
             for (const record of records.values()) {
@@ -688,7 +691,6 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
                 for (const id of runs) wanted.add(id);
             }
             store.wanted.set(room, wanted);
-            store.saved = Boolean(computers?.engines?.length);
             const since = Date.now() - store.at;
             const unasked = [...wanted].some((id) => !store.places.has(id));  // a removed computer's run is asked too
             if ((store.saved && since > READ_EVERY_MS) || (unasked && since > ASK_AGAIN_MS)) void readSessions(store, api);

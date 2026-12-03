@@ -673,3 +673,70 @@ test('every room of a page shares one half-minute read, armed only while a compu
     } finally { for (const room of rooms) room.destroy(); }
     assert.equal(armed.size, 0, 'the last room gone takes the read with it');
 });
+
+test('only a state body carrying the list says a computer is saved: a room without one changes nothing, the read stays', async (t) => {
+    const env = setup(t);
+    const armed = new Map();
+    let serial = 0;
+    const realSet = globalThis.setInterval, realClear = globalThis.clearInterval;
+    globalThis.setInterval = (fn, ms) => { const id = ++serial; if (ms === 30_000) armed.set(id, fn); return id; };
+    globalThis.clearInterval = (id) => { armed.delete(id); };
+    t.after(() => { globalThis.setInterval = realSet; globalThis.clearInterval = realClear; });
+    let state = null, reads = 0;
+    const saved = { computers: { ...STATE.computers, engines: [{ name: 'vps', label: 'build-box', enabled: true, trusted: true }] } };
+    const api = { engineConnections: async () => ({ sessions: [], places: [], panic: [],
+        connections: [{ name: 'vps', owed_stops: { runs: ++reads === 1 ? 1 : 0, starts: 0 } }] }) };
+    const room = () => {
+        const { page } = roomPage(env);
+        return { page, view: createRemoteSessions({ page, records: new Map(), latest: () => state, api, win: null }) };
+    };
+    const tick = async () => { for (const fn of [...armed.values()]) fn(); await settle(); };
+
+    const early = room();
+    early.view.update();
+    assert.equal(armed.size, 0, 'no state body yet: nothing is known saved, nothing is owed, no timer');
+    early.view.destroy();
+
+    state = saved;
+    const main = room();
+    main.view.update();
+    await settle();
+    assert.equal(armed.size, 1, 'a saved computer arms the one read');
+    assert.match(main.page.textContent, /stop/, "Main says Emergency Stop's owed stop");
+
+    state = null;  // the snapshot retired (a socket closed and opened): the next room knows nothing yet
+    const project = room();
+    project.view.update();
+    project.view.destroy();
+    assert.equal(armed.size, 1, 'a room opened and closed without a state body leaves the read armed');
+    await tick();
+    assert.equal(reads, 2, 'the half-minute read still runs');
+    assert.equal(main.page.querySelector('.remote-outage'), null, 'and Main no longer says the stop that was answered');
+
+    state = { computers: { ...STATE.computers, engines: [] } };  // an explicit empty list
+    main.view.update();
+    assert.equal(armed.size, 0, 'no computer saved: the read stands down');
+    state = saved;
+    main.view.update();
+    assert.equal(armed.size, 1);
+    main.view.destroy();
+    assert.equal(armed.size, 0, 'the last room closed takes the read with it');
+});
+
+test('a line kept while Main\'s bar is drawn anew hangs under the new bar', async (t) => {
+    const env = setup(t);
+    const { page, note: bar } = roomPage(env);
+    const api = { engineConnections: async () => ({ sessions: [], places: [], panic: [],
+        connections: [{ name: 'vps', owed_stops: { runs: 1, starts: 0 } }] }) };
+    const remote = createRemoteSessions({ page, records: new Map(), latest: () => STATE, api, win: null });
+    try {
+        remote.update();
+        await settle();
+        assert.ok(bar.querySelector('.remote-outage'));
+        bar.remove();
+        const fresh = new NodeStub('div'); fresh.className = 'chat-page-header';
+        page.appendChild(fresh);
+        remote.update();
+        assert.ok(fresh.querySelector('.remote-outage'), 'the kept line goes under the bar drawn anew');
+    } finally { remote.destroy(); }
+});
