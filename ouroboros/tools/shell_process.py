@@ -587,6 +587,7 @@ def _record_group(proc) -> None:
 
 def _kill_process_group(proc):
     """Kill a subprocess tree through the tree owner (a tracked Windows child: its own Job)."""
+    _held(proc)["_ouroboros_kill_requested"] = True  # this owner's own kill: its retirement may settle (retire_tracked)
     kill_process_tree(proc)
 
 
@@ -622,8 +623,9 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, kille
         held["_ouroboros_retirement_pending"] = True
     if proc.poll() is None:
         return False
-    remains = (_tree_remains(proc, live_groups=live_groups) if live_groups is not None else settled_remains(
-        lambda: _tree_remains(proc), held, proc.poll() == -9 if killed is None else killed))  # -9: died of SIGKILL
+    own = held.get("_ouroboros_kill_requested") or proc.poll() == -9  # this registry's kill, or a root dead of SIGKILL
+    remains = (_tree_remains(proc, live_groups=live_groups) if live_groups is not None
+               else settled_remains(lambda: _tree_remains(proc), held, bool(own if killed is None else killed)))
     if remains is not False:
         return False
     if held.get("_ouroboros_group_held") and not retained_child_group(proc, release=True):
@@ -672,9 +674,8 @@ def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
             _end_tree(proc)
         procs += late
     alive = [proc for proc in procs if not _exit_observed(proc, deadline)]
-    for proc in procs:
-        if proc not in alive:
-            retire_tracked(proc)
+    for proc in (proc for proc in procs if proc not in alive):
+        retire_tracked(proc, killed=False)  # the stop's own deadline was its wait: retirement adds none
     with _start_settled:
         unpublished = _spawning_subprocesses
     if alive or unpublished:

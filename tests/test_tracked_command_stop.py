@@ -106,9 +106,20 @@ def test_stop_now_retires_its_killed_group_once_the_census_settles_and_never_whi
     assert not shell_process.retire_tracked(proc) and not shell_process.retire_tracked(proc, killed=False)
     assert time.monotonic() - again < 0.5, "the settle window never reopens: later probes of a live tree add no wait"
     monkeypatch.undo()
+    held = shell_process._held(proc)
+    held.pop("_ouroboros_settle_until")
+    # The ordinary stop's own deadline is its only wait: a tree it saw empty that reads live again at retirement adds
+    # none, even with the handle's settle window unopened, and stays named.
+    from ouroboros import process_containment
+    flips = iter([False])
+    monkeypatch.setattr(process_containment, "process_group_has_live_members", lambda _pgid: next(flips, True))
+    stopping = time.monotonic()
+    shell_process.kill_all_tracked_subprocesses(deadline=time.monotonic())
+    assert time.monotonic() - stopping < 0.5 and proc in shell_process._active_subprocesses
+    monkeypatch.undo()
     # An owner that knows only that its root died of the kill (the Git owners retire with a plain call) settles the
     # same way: a first read that still says live is read again inside the handle's window.
-    shell_process._held(proc).pop("_ouroboros_settle_until")
+    held.pop("_ouroboros_settle_until", None)
     seen = _census_live_first(monkeypatch, 2)
     assert not shell_process.retire_tracked(proc, killed=False) and seen.count(shell) == 1, "the no-wait probe reads once"
     assert shell_process.retire_tracked(proc) and seen.count(shell) >= 3 and _gone(shell)
