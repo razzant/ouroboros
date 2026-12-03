@@ -1,0 +1,44 @@
+name: Peer holder state and architecture opening
+on:
+  push:
+    branches: [qa/peer-holder-state-4589]
+permissions:
+  contents: read
+jobs:
+  named-cases:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify the sole difference from the product commit
+        shell: bash
+        run: |
+          set -eu
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/qa-peer-holder-state.yml'
+          git rev-parse HEAD^ HEAD^{tree}
+      - uses: ./.github/actions/setup-python-env
+        with:
+          profile: test
+          interpreter: shipped
+          install-project: 'false'
+      - name: Exercise just the two holder controls and the chapter opening
+        shell: bash
+        run: |
+          set -eu
+          if [ "$RUNNER_OS" = Windows ]; then
+            py=./.venv/Scripts/python.exe
+          else
+            py=./.venv/bin/python
+          fi
+          "$py" -c 'import platform, socket, sys; print(platform.system(), sys.version, "AF_UNIX exposed:", hasattr(socket, "AF_UNIX"))'
+          "$py" -I -S scripts/safe_test.py -- "$py" -m pytest -o addopts= -p no:cacheprovider -vv --tb=short \
+            tests/test_peer_ssh.py::test_ssh_retry_is_bounded_after_many_failures \
+            tests/test_peer_ssh.py::test_stopped_ssh_kick_returns_without_reentering_status_lock \
+            tests/test_docs_sync.py::test_every_architecture_chapter_opens_in_the_first_person_without_volatile_numbers
