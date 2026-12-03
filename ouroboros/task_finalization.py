@@ -32,6 +32,7 @@ import pathlib
 import stat
 from typing import Any, Dict, List
 
+from ouroboros.llm_stream import STREAM_403_WORDS
 from ouroboros.utils import json_dumps_utf8, path_for_prose, sanitize_tool_result_for_log, truncate_review_artifact
 from ouroboros.observability import stamp_finalization_enqueue
 
@@ -173,8 +174,44 @@ def terminal_notice_text(result: Dict[str, Any], *, include_empty: bool = False)
     ) if part)
 
 
-_SERVER_NOTICE_CODES = {"server_is_overloaded": "provider_overloaded", "server_error": "provider_server_error",
-                        "server_timeout": "provider_server_timeout"}
+#: One stamped terminal cause, one incident (#3547/#4284): its code and short phrase for the card's provider line and the
+#: secondary incident; an unstamped ending keeps the outage default. A server refusal's line is its notice's first line
+#: (``terminal_incident_view``); an install's own limit gives the card no provider line.
+_PROVIDER_INCIDENTS = {
+    "local_capacity": ("local_model_capacity", "This task stopped because no local model slot freed up for its last request"),
+    "local_engine": ("local_engine_silent", "This task stopped because the local Claudexor engine did not answer"),
+    "server_is_overloaded": ("provider_overloaded", "This task stopped after the model provider reported overload"),
+    "server_error": ("provider_server_error", "This task stopped after the model provider returned a server error"),
+    "server_timeout": ("provider_server_timeout", "This task stopped after the model provider reported a server timeout"),
+    "content_filter": ("provider_content_refusal", STREAM_403_WORDS["content_filter"]),
+    "access_refused": ("provider_access_refused", STREAM_403_WORDS["access_refused"]),
+    "unattributed_403": ("provider_outcome_unknown", STREAM_403_WORDS["unattributed_403"]),
+    "provider_outcome_unknown": ("provider_outcome_unknown", "The request has no confirmed provider outcome."),
+    "request_not_sent": ("model_request_not_sent", "The model request did not start generation"),
+    "bad_request": ("provider_request_refused", "The request was rejected as invalid for this route"),
+    "resource_unavailable": ("provider_resource_unavailable", "The provider reported that a requested resource was unavailable."),
+    "request_too_large": ("provider_request_too_large", "The provider rejected the request as too large"),
+    "quota_exhausted": ("provider_quota_refused", "The provider rejected the request for quota or billing reasons"),
+    "rate_limit": ("provider_rate_limited", "The model provider limited the request rate"),
+    "auth_error": ("provider_auth_refused", "Authentication or authorization was refused by the provider"),
+}
+_SERVER_CAUSES = ("server_is_overloaded", "server_error", "server_timeout")
+_OUTAGE = ("provider_outage", "A model-provider outage stopped this task")
+_DIAGNOSTIC_INCIDENTS = {
+    "server_overloaded": "server_is_overloaded", "server_error": "server_error", "request_timeout": "server_timeout",
+    "insufficient_quota": "quota_exhausted", "quota_exceeded": "quota_exhausted", "usage_limit_reached": "quota_exhausted",
+    "rate_limit_error": "rate_limit", "rate_limit_exceeded": "rate_limit",
+    "invalid_token": "auth_error", "context_length_exceeded": "request_too_large", "resource_unavailable": "resource_unavailable",
+}
+
+
+def _provider_incident(cause: str) -> tuple[str, str]:
+    if cause.startswith("diagnostic:"):
+        from ouroboros.loop_transport import reported_failure_words
+        if words := reported_failure_words(cause):
+            kind = _DIAGNOSTIC_INCIDENTS.get(cause.removeprefix("diagnostic:"), "bad_request")
+            return _PROVIDER_INCIDENTS[kind][0], words
+    return _PROVIDER_INCIDENTS.get(cause, _OUTAGE)
 
 
 _BOOK_REFUSALS = {"required_book", "required_book_unsent"}
@@ -189,19 +226,21 @@ def terminal_incident_view(cause: str, notice: str) -> tuple[str, dict]:
 
         row = required_book_row(notice, cause)
         return row["text"], {"notice": row["notice"]}
-    if not notice or not (code := _SERVER_NOTICE_CODES.get(cause)):
+    if not notice or cause not in _SERVER_CAUSES:
         return "", {}
     phrase, _, details = notice.partition("\n")
     phrase = phrase.removeprefix("⚠️ ")
-    return phrase, fields(code, details=details)  # the whole exact displayed phrase localizes, including a salvage pointer
+    # The whole exact displayed phrase localizes, including a salvage pointer.
+    return phrase, fields(_PROVIDER_INCIDENTS[cause][0], details=details)
 
 
 def provider_incident_line(record: Dict[str, Any]) -> str:
     """The short terminal cause, never the provider's diagnostic details."""
     cause = str(record.get("terminal_provider_cause") or "")
-    if cause == "content_filter":
-        return "The provider's content filter stopped this request"
-    return terminal_incident_view(cause, str(record.get("terminal_provider_notice") or ""))[0]
+    if cause in _SERVER_CAUSES or cause in _BOOK_REFUSALS:
+        return terminal_incident_view(cause, str(record.get("terminal_provider_notice") or ""))[0]
+    code, words = _provider_incident(cause)
+    return words if code not in {"provider_outage", "local_model_capacity", "local_engine_silent"} else ""
 
 
 def send_provider_death_notice(
@@ -222,15 +261,8 @@ def send_provider_death_notice(
     # details. The task's result keeps its own text.
     cause = str(final_result.get("terminal_provider_cause") or "")
     notice = str(final_result.get("terminal_provider_notice") or "")
-    code, said = {"local_capacity": ("local_model_capacity", "This task stopped because no local model slot freed up for its last request"),
-                  "local_engine": ("local_engine_silent", "This task stopped because the local Claudexor engine did not answer"),
-                  "server_is_overloaded": ("provider_overloaded", "This task stopped after the model provider reported overload"),
-                  "server_error": ("provider_server_error", "This task stopped after the model provider returned a server error"),
-                  "server_timeout": ("provider_server_timeout", "This task stopped after the model provider reported a server timeout")}.get(
-        cause, ("provider_outage", "A model-provider outage stopped this task"))
+    code, said = _provider_incident(cause)
     phrase = provider_incident_line(final_result)
-    if cause == "content_filter":
-        code = "provider_content_refusal"
     details = "\n\n".join(part for part in (f"task {task_id}", notice, plan_note) if part)
     ctx.send_with_budget(
         chat_id, phrase or f"{said}; its partial work and workspace files are kept.",

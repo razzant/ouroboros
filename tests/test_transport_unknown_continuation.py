@@ -422,6 +422,211 @@ def test_unknown_policy_admits_configured_session_model_to_managed_continuation(
     assert not episode.interactive
 
 
+def _selected_recovery(monkeypatch, tmp_path, model, remote_target, respond, *, use_local, notes=None):
+    import socket
+
+    from ouroboros.llm import LLMClient
+
+    def no_socket(*_a, **_kw):
+        pytest.fail("fixture left the in-process metadata transport")
+
+    monkeypatch.setattr(socket.socket, "connect", no_socket)
+    monkeypatch.setattr(socket.socket, "connect_ex", no_socket)
+    original = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: original(**kw, transport=httpx.MockTransport(respond)))
+    llm = LLMClient(api_key="fixture-only")
+    monkeypatch.setattr(llm, "_resolve_remote_target", lambda *_a, **_kw: dict(remote_target))
+    monkeypatch.setattr(llm, "chat", lambda **_kw: pytest.fail("reachability must not generate"))
+    previous = {"physical_attempt_id": "lost-fixture", "model": model, "outcome": "unknown"}
+    episode = transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", outcome_custody=previous)
+    ctx = SimpleNamespace(task_id="t", active_model=model, active_use_local=use_local, model_role="main", task_metadata={})
+    messages, usage = [], {"_pending_transport_outcome": dict(previous)}
+    granted = transport.continue_unknown_transport(episode, llm=llm, tools=SimpleNamespace(_ctx=ctx),
+        messages=messages, accumulated_usage=usage, drive_logs=tmp_path, task_id="t", model=model,
+        emit_progress=lambda text, **_kw: notes.append(text) if notes is not None else None)
+    return granted, messages, usage, previous
+
+
+@pytest.mark.parametrize("fault", [
+    "", "no-launch", "bare-port", "other-port", "other-model", "foreign-pid", "rebound", "unavailable",
+    "old-server", "embedding-mode", "wrong-type", "redirect", "malformed",
+])
+def test_managed_local_unknown_recovers_only_on_its_own_live_launch(monkeypatch, tmp_path, fault):
+    """A selected built-in lane recovers only from its OWN endpoint, never from the remote route a model string names.
+
+    Without our own confirmed launch on the lane's port (none, an unconfirmed binding, another port) that address is
+    not even asked. With it, the exact serving process must report the lane's selected chat target, without a
+    generation, and remain bound after the read. Embedding mode and gaps do not admit another attempt.
+    """
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "18086")
+    port = 18087 if fault == "other-port" else 18086
+    binding = ({"context_window": None, "confirmed": False, "source": "serving_window_unobserved", "process_id": None}
+               if fault == "no-launch" else {"port": port, "process_id": 13, "confirmed": fault != "bare-port"})
+    manager = SimpleNamespace(serving_context_evidence=lambda **_: dict(binding))
+    monkeypatch.setattr("ouroboros.local_model.get_manager", lambda: manager)
+    seen = []
+
+    def respond(request):
+        seen.append((request.method, str(request.url)))
+        assert not request.content
+        assert request.headers.get("authorization") == "Bearer local"
+        if fault == "rebound":
+            binding["process_id"] += 1
+        if fault == "redirect":
+            return httpx.Response(302, headers={"Location": "https://foreign.invalid/"})
+        if fault == "malformed":
+            return httpx.Response(200, content=b"not JSON")
+        status = {"unavailable": 503, "old-server": 405}.get(fault, 200)
+        return httpx.Response(status, json={
+            "process_id": 14 if fault == "foreign-pid" else 13,
+            "model": "other" if fault == "other-model" else "local-model",
+            "chat_readiness": {"embedding-mode": "embedding_or_pooling_mode", "wrong-type": True}.get(fault, "ready"),
+        })
+
+    # This string would normally be a subscription-backed binding, but the actual
+    # dispatch is built-in and ignores this spelling.
+    notes = []
+    granted, messages, usage, previous = _selected_recovery(monkeypatch, tmp_path, "claudexor::codex=not-used",
+        {"provider": "openrouter", "base_url": "https://foreign.invalid/v1"}, respond, use_local=True, notes=notes)
+    asked = fault not in ("no-launch", "bare-port", "other-port")
+    assert seen == ([("GET", "http://127.0.0.1:18086/extras/measure_chat")] if asked else []), seen
+    assert granted is (fault == "")
+    if granted:
+        recovery = usage["transport_recovery"]
+        assert recovery["previous_attempt"] == previous and recovery["old_outcome"] == "unknown"
+        assert recovery["connectivity"]["program"] == "llama-cpp-python"
+        assert recovery["connectivity"]["model"] == "local-model"
+        assert len(messages) == 1 and "unknown" in messages[0]["content"]
+        assert len(notes) == 1 and "new built-in local attempt has no provider charge" in notes[0]
+    else:
+        assert not messages and not notes and usage["_pending_transport_outcome"] == previous
+
+
+@pytest.mark.parametrize("evidence", [
+    "lmstudio-llm", "lmstudio-embeddings", "lmstudio-untyped", "lmstudio-other-model", "catalog-only",
+    "vllm-ready", "vllm-other-model", "vllm-render-only", "vllm-dead-engine", "vllm-no-allow",
+    "llama-ambiguous-text", "llama-other-model",
+])
+def test_compatible_unknown_requires_the_selected_loaded_model(monkeypatch, tmp_path, evidence):
+    """A compatible local server recovers only on typed evidence that the selected model generates: LM Studio's REST
+    v0 listing (the docs-derived fixture) names it loaded as a generating type, so an embeddings model under the same
+    id or a row without a type proves nothing; vLLM requires its model card, health and Chat Completions route.
+    The real b12421 llama.cpp props and catalog do not carry a fact distinguishing generation from embedding mode.
+    """
+    from pathlib import Path
+
+    seen = []
+    vllm, lmstudio = evidence.startswith("vllm-"), evidence.startswith("lmstudio-")
+    fixtures = Path(__file__).parent / "fixtures/server_windows"
+    model, prefix, query = "fixture", "", ""
+    catalog = {"object": "list", "data": [{"id": model, "object": "model"}]}
+    if lmstudio:
+        document = json.loads((fixtures / "lmstudio-0.4-api-v0-models.json").read_text(encoding="utf-8"))
+        loaded = next(row for row in document["data"] if row["state"] == "loaded")
+        model = loaded["id"]
+        if evidence == "lmstudio-embeddings":
+            loaded["type"] = "embeddings"
+        elif evidence == "lmstudio-untyped":
+            del loaded["type"]
+        elif evidence == "lmstudio-other-model":
+            loaded["id"] = "other"
+    llama = evidence.startswith("llama-")
+    if llama:
+        props = json.loads((fixtures / "llama-b12421-props.json").read_text(encoding="utf-8"))
+        catalog = json.loads((fixtures / "llama-b12421-v1-models.json").read_text(encoding="utf-8"))
+        model = props["model_alias"] if evidence == "llama-ambiguous-text" else "other"
+    if vllm:
+        catalog = json.loads((fixtures / "vllm-0.33-v1-models.json").read_text(encoding="utf-8"))
+        model = catalog["data"][0]["id"]
+        if evidence == "vllm-other-model":
+            catalog["data"][0]["id"] = "other"
+        prefix, query = "/selected", "route=fixture%2Fselected"
+    base_url = f"http://127.0.0.1:18087{prefix}/v1"
+    if query:
+        base_url += "?" + query
+
+    def respond(request):
+        seen.append(request)
+        path = request.url.path.removeprefix(prefix)
+        if path == "/props" and llama:
+            return httpx.Response(200, json=props)
+        if path == "/api/v0/models" and lmstudio:
+            return httpx.Response(200, json=document)
+        if path == "/v1/models":
+            return httpx.Response(200, json=catalog)
+        if path == "/health":
+            return httpx.Response(503 if evidence == "vllm-dead-engine" else 200)
+        if path == "/v1/chat/completions" and evidence != "vllm-render-only":
+            return httpx.Response(405, headers={} if evidence == "vllm-no-allow" else {"Allow": "POST"})
+        return httpx.Response(404)
+
+    granted, messages, usage, previous = _selected_recovery(monkeypatch, tmp_path, f"openai-compatible::{model}",
+        {"provider": "openai-compatible", "base_url": base_url, "keyless": True, "resolved_model": model},
+        respond, use_local=False)
+    assert seen and all(
+        (r.url.scheme, r.url.host, r.url.port, r.url.query) == ("http", "127.0.0.1", 18087, query.encode())
+        and r.url.path.startswith(prefix + "/") and not r.content for r in seen
+    )
+    requests = [(r.method, r.url.path.removeprefix(prefix)) for r in seen]
+    assert all(method == "GET" or (method, path) == ("HEAD", "/v1/chat/completions") for method, path in requests)
+    if llama:
+        assert requests[-1] == ("GET", "/props")
+        assert all(method == "GET" and path == "/api/version" for method, path in requests[:-1])
+    extra = [pair for pair in requests if pair[1] in ("/v1/models", "/health", "/v1/chat/completions")]
+    expected = [("GET", "/v1/models")] if vllm or evidence == "catalog-only" else []
+    if vllm and evidence != "vllm-other-model":
+        expected.append(("GET", "/health"))
+        if evidence != "vllm-dead-engine":
+            expected.append(("HEAD", "/v1/chat/completions"))
+    assert extra == expected
+    assert granted is (evidence in ("lmstudio-llm", "vllm-ready")), requests
+    if granted:
+        recovery = usage["transport_recovery"]
+        assert len(messages) == 1 and recovery["previous_attempt"] == previous
+        assert recovery["old_outcome"] == "unknown"
+        assert recovery["connectivity"]["program"] == ("vLLM" if vllm else "LM Studio")
+        assert recovery["connectivity"]["model"] == model
+    else:
+        assert not messages and usage["_pending_transport_outcome"] == previous
+
+
+@pytest.mark.parametrize(("base_url", "granted"), [
+    ("http://127.0.0.1:18087", False),
+    ("http://127.0.0.1:18087/v1", True),
+])
+def test_lmstudio_readiness_follows_the_clients_own_api_target(monkeypatch, tmp_path, base_url, granted):
+    """LM Studio's native v0 listing names a loaded generating model, but the OpenAI-compatible client composes
+    every request path from the configured base: without the server's own ``/v1`` prefix its chat would go
+    where the server does not serve one, so the native document cannot establish readiness. The path is read
+    from the configuration; no other route is asked."""
+    from pathlib import Path
+
+    seen = []
+    fixtures = Path(__file__).parent / "fixtures/server_windows"
+    document = json.loads((fixtures / "lmstudio-0.4-api-v0-models.json").read_text(encoding="utf-8"))
+    model = next(row for row in document["data"] if row["state"] == "loaded")["id"]
+
+    def respond(request):
+        seen.append(request)
+        if request.url.path == "/api/v0/models":
+            return httpx.Response(200, json=document)
+        return httpx.Response(404)
+
+    allowed, messages, usage, previous = _selected_recovery(monkeypatch, tmp_path, f"openai-compatible::{model}",
+        {"provider": "openai-compatible", "base_url": base_url, "keyless": True, "resolved_model": model},
+        respond, use_local=False)
+    assert allowed is granted
+    paths = [(r.method, r.url.path) for r in seen]
+    assert paths[-1] == ("GET", "/api/v0/models")  # the server's own document was read
+    assert not [pair for pair in paths if pair[1] in ("/v1/models", "/health", "/v1/chat/completions")]
+    if granted:
+        recovery = usage["transport_recovery"]
+        assert recovery["connectivity"]["program"] == "LM Studio"
+        assert recovery["connectivity"]["model"] == model
+    else:
+        assert not messages and usage["_pending_transport_outcome"] == previous
+
+
 @pytest.mark.parametrize("fault", ["", "wrong_model", "loading", "proxy", "cloud", "redirect", "wrong_capability", "llamacpp"])
 def test_local_model_recovery_requires_fresh_ollama_and_model(monkeypatch, fault):
     from ouroboros.llm import LLMClient
