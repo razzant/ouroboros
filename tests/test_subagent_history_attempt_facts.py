@@ -136,9 +136,14 @@ def test_failed_attempt_history_survives_successful_served_trace_projection(tmp_
     broken = {**refs["llm_call_refs"][0], "provider": None}
     with pytest.raises(ExecutorFailure, match="incomplete served-call identity"):
         _served_telemetry({"trace_refs": {"llm_call_refs": [broken]}})
-    mixed = {**refs["llm_call_refs"][0], "resolved_model": "different-model"}
+    # A second call served by another model, its own row consistent (resolved and reported agree): mixed across calls.
+    mixed = {**refs["llm_call_refs"][0], "resolved_model": "different-model", "reported_model": "different-model"}
     with pytest.raises(ExecutorFailure, match="mixed served models"):
         _served_telemetry({"trace_refs": {"llm_call_refs": [refs["llm_call_refs"][0], mixed]}})
+    # One row whose resolved model disagrees with the model the provider reported is refused on its own (#4568).
+    disagreeing = {**refs["llm_call_refs"][0], "resolved_model": "different-model"}
+    with pytest.raises(ExecutorFailure, match="reported a different served model"):
+        _served_telemetry({"trace_refs": {"llm_call_refs": [refs["llm_call_refs"][0], disagreeing]}})
 
 
 def _no_history_scan(*args, **kwargs):
