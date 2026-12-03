@@ -13183,12 +13183,13 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
 /* A room's bar floats over its transcript and would let a press between its capsules through to the row beneath, a
    link or button the owner cannot see: this strip across the capsule row takes it for the bar, from the top down to the
    capsules' lower side and no further, so a control just below them, in the bar's padding, keeps its press. The bar's
-   groups stand above it; the feed keeps its scrollbar lane at the inline end (the global 6px ::-webkit-scrollbar). */
+   groups stand above it; the feed keeps its scrollbar lane at the inline end: the lane the room measures
+   (--chat-feed-lane, chat.js), at least the global 6px ::-webkit-scrollbar (an overlay scrollbar measures none). */
 :is(.chat-page-header, .project-panel-bar)::after {
     content: "";
     position: absolute;
     inset-block-start: 0;
-    inset-inline: 0 6px;
+    inset-inline: 0 max(6px, var(--chat-feed-lane, 0px));
     height: var(--edge-chips-end);
     z-index: -1;
     pointer-events: auto;

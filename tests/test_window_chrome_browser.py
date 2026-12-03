@@ -160,13 +160,14 @@ TRANSCRIPT_CLICKS = """() => { window.__transcriptClicks = []; document.addEvent
     window.__transcriptClicks.push(control.getAttribute('href') || control.className);
     if (control.matches('a[href]')) event.preventDefault();
 }, true); }"""
-# Band points over Main's column, short of the scrollbar gutter, where a press would reach the transcript.
+# Band points over Main's column, short of the scrollbar's lane (the one the room measures, at least the gutter), where
+# a press would reach the transcript.
 BAND_REACH = """([top, gutter]) => {
     const feed = document.getElementById('chat-messages');
-    const r = feed.getBoundingClientRect();
+    const r = feed.getBoundingClientRect(), lane = Math.max(gutter, feed.offsetWidth - feed.clientWidth);
     const reached = [];
     for (let y = 0.5; y < top; y += 1)
-        for (let x = r.left + 0.5; x < r.right - gutter; x += 4)
+        for (let x = r.left + 0.5; x < r.right - lane; x += 4)
             if (feed.contains(document.elementFromPoint(x, y))) reached.push([x, y]);
     return reached;
 }"""
@@ -195,8 +196,31 @@ HEADER_CONTROLS = """() => [...document.querySelectorAll('.chat-page-header :is(
     .map((el) => [el, el.getBoundingClientRect()]).filter(([, r]) => r.width > 0 && r.height > 0)
     .map(([el, r]) => { const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
         return { name: el.dataset.chatCommand || el.id || el.className, y: r.top, own: Boolean(hit && el.contains(hit)) }; })"""
-GUTTER_FACTS = """(top) => { const feed = document.getElementById('chat-messages'); const r = feed.getBoundingClientRect();
-    return { scrollbar: feed.offsetWidth - feed.clientWidth, edge: document.elementFromPoint(r.right - 1, top / 2) === feed }; }"""
+# The feed's measured scrollbar lane in the band: at the lane the engine draws every pixel is the feed's (its
+# scrollbar's); at a widened one (an accessibility scrollbar), which the room measures as its lane, no pixel is the
+# bar's strip (the bar's own box: its ::after). A capsule group the bar lays out by the lane is the group's own matter.
+GUTTER_FACTS = """async (top) => { const feed = document.getElementById('chat-messages');
+    const bar = feed.closest('#page-chat, .project-panel').querySelector('.chat-page-header');
+    const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const lane = () => { const r = feed.getBoundingClientRect(), width = feed.offsetWidth - feed.clientWidth, xs = [];
+        for (let i = 1; i <= width; i += 1) xs.push(r.right - i + 0.5);  // each pixel of the lane at its middle
+        if (!width) xs.push(r.right - 1);  // an overlay scrollbar: the feed's own edge
+        const hits = xs.map((x) => document.elementFromPoint(x, top / 2));
+        return { scrollbar: width, lane: getComputedStyle(feed).getPropertyValue('--chat-feed-lane').trim(),
+            edge: hits.every((hit) => hit === feed), strip: hits.some((hit) => hit === bar),
+            covered: hits.map((hit, i) => [xs[i], hit?.className]).filter((_, i) => hits[i] !== feed) }; };
+    const drawn = lane();
+    const wide = document.createElement('style');
+    wide.textContent = ':is(#chat-messages, .chat-messages)::-webkit-scrollbar { width: 18px; }';
+    document.head.append(wide);
+    feed.style.overflowY = 'hidden'; void feed.offsetWidth; feed.style.overflowY = '';  // the engine redraws its lane
+    window.dispatchEvent(new Event('resize'));
+    for (let i = 0; i < 20 && getComputedStyle(feed).getPropertyValue('--chat-feed-lane').trim() !== `${feed.offsetWidth - feed.clientWidth}px`; i += 1) await frames();
+    const widened = lane();
+    wide.remove(); feed.style.overflowY = 'hidden'; void feed.offsetWidth; feed.style.overflowY = '';
+    window.dispatchEvent(new Event('resize'));
+    await frames();
+    return { ...drawn, widened }; }"""
 CATCHER = "getComputedStyle(document.querySelector('.chat-page-header'), '::after').content"
 
 
@@ -641,7 +665,7 @@ def test_band_presses_over_a_scrolled_transcript_are_the_title_bars(request, mon
     assert facts["press"] == {"drags": ["drag"], "clicks": []}, f"a band press over the hidden {hidden}"
     assert facts["double"] == {"drags": ["drag", "drag", "double-click"], "clicks": []}
     assert all(control["own"] for control in facts["header"]), facts["header"]
-    assert facts["gutter"]["edge"] and facts["gutter"]["scrollbar"] <= GUTTER, facts["gutter"]
+    assert facts["gutter"]["edge"] and not facts["gutter"]["widened"]["strip"], facts["gutter"]
     assert facts["below"] == {"drags": ["drag", "drag", "double-click"], "clicks": [below]}
     # Without the band the bar keeps its strip across its capsule row, as in a browser (DESIGN "A room's edges").
     assert facts["catcher"] not in ("none", "normal") and facts["released"] not in ("none", "normal")

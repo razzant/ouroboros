@@ -645,6 +645,51 @@ def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(
     assert [each for each in landings if not each["own"]] == [], ("every focused control is the one at its middle", facts)
 
 
+WIDE_LANE = """async (dir) => { const root = document.documentElement, feed = document.getElementById('chat-messages');
+    const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    root.dir = dir;
+    const wide = document.createElement('style');
+    wide.textContent = '#chat-messages::-webkit-scrollbar { width: 18px; }';
+    document.head.append(wide);
+    feed.style.overflowY = 'hidden'; void feed.offsetWidth; feed.style.overflowY = '';  // the engine redraws its lane
+    window.dispatchEvent(new Event('resize'));
+    for (let i = 0; i < 20 && getComputedStyle(feed).getPropertyValue('--chat-feed-lane').trim() !== '18px'; i += 1) await frames();
+    feed.scrollTop = 0;
+    await frames();
+    const r = feed.getBoundingClientRect(), bar = document.querySelector('#page-chat .chat-page-header');
+    const strip = bar.getBoundingClientRect().top + parseFloat(getComputedStyle(bar, '::after').height);
+    const x = dir === 'rtl' ? r.left + 9 : r.right - 9, y = r.top + 12;
+    return { x, y, strip, lane: getComputedStyle(feed).getPropertyValue('--chat-feed-lane').trim(),
+        drawn: feed.offsetWidth - feed.clientWidth, feed: document.elementFromPoint(x, y) === feed }; }"""
+
+
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+def test_a_widened_scrollbar_beside_the_bar_keeps_its_drag(shell_ui, direction):
+    """A reader with a wider scrollbar (an accessibility setting) grabs its thumb beside the room's bar: the bar's strip
+    leaves the lane the room measures, so a real drag there moves the feed, in either direction."""
+    if shell_ui["engine"] != "webkit":
+        pytest.skip("headless Chromium hides its scrollbars (Playwright's --hide-scrollbars): only WebKit draws a lane")
+    page = shell_ui["new_page"](viewport={"width": 1100, "height": 838}, has_touch=False)
+    Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main")})
+    facts = {"engine": shell_ui["engine"], "direction": direction}
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        page.wait_for_timeout(500)
+        facts.update(page.evaluate(WIDE_LANE, direction))
+        page.mouse.move(facts["x"], facts["y"])
+        page.mouse.down()
+        page.mouse.move(facts["x"], facts["y"] + 160, steps=20)
+        page.mouse.up()
+        page.wait_for_timeout(200)
+        facts["scrolled"] = page.evaluate("() => document.getElementById('chat-messages').scrollTop")
+    finally:
+        record(f"room-wide-lane-{direction}-{shell_ui['engine']}", facts)
+        page.close()
+    assert facts["drawn"] == 18 and facts["lane"] == "18px" and facts["y"] < facts["strip"], ("the case: a wide lane by the strip", facts)
+    assert facts["feed"] and facts["scrolled"] > 100, ("the drag moves the feed", facts)
+
+
 def test_toast_focus_timeout_and_disposal(shell_ui):
     page = shell_ui["page"]
     Transport(page)
