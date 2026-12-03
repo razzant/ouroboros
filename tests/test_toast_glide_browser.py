@@ -2912,7 +2912,7 @@ BESIDE_SIDEBAR = """async ({ dir, host, count, unbound }) => {
     if (host) root.dataset.telegramFullscreen = host; else delete root.dataset.telegramFullscreen;
     let lift = document.getElementById('lift-docked-bound');
     if (!lift) { lift = document.createElement('style'); lift.id = 'lift-docked-bound'; document.head.append(lift); }
-    lift.textContent = unbound ? 'html[data-layout="docked"] #toast-stack { max-inline-size: none; }' : '';
+    lift.textContent = unbound ? 'html[data-layout="docked"]:has(#primary-sidebar) #toast-stack { max-inline-size: none; }' : '';
     const stack = document.getElementById('toast-stack');
     stack?.querySelectorAll('.toast').forEach((toast) => toast.dispose());
     const { showToast } = await import('/static/modules/toast.js');
@@ -3034,6 +3034,30 @@ def test_a_docked_column_clears_the_sidebar_at_another_interface_size(toast_ui, 
     assert facts['scale'] == 'active' and facts['case']['bound']['layout'] == 'docked', facts
     assert facts['case']['bound']['cut'], ('the case: a cut column', facts)
     _assert_beside(facts['case'])
+
+
+SETUP_NOTICE = """async () => { const { showToast } = await import('/onboarding/static/modules/toast.js');
+    showToast('Imported 42 new and replaced 18 translations from your pack into this installation.', 'info',
+        { ttl: 0, haptic: false });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const toast = document.querySelector('#toast-stack .toast');
+    return { layout: document.documentElement.dataset.layout, sidebar: Boolean(document.getElementById('primary-sidebar')),
+        width: toast?.getBoundingClientRect().width }; }"""
+
+
+@pytest.mark.parametrize('width', [720, 768])
+def test_a_docked_page_without_a_sidebar_keeps_its_notices_width(toast_ui, width):
+    """First-run setup has no sidebar, though from 720 px its layout is docked: its notices keep their own 420 px; the
+    docked bound is the sidebar's (DESIGN "Notices")."""
+    page = toast_ui['new_page'](viewport={'width': width, 'height': 900})
+    try:
+        page.goto(toast_ui['url'] + '/onboarding')
+        page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
+        facts = page.evaluate(SETUP_NOTICE)
+    finally:
+        page.close()
+    assert facts['layout'] == 'docked' and not facts['sidebar'], ('the case: a docked page with no sidebar', facts)
+    assert facts['width'] == pytest.approx(420, abs=0.5), ('its own width', facts)
 
 
 def test_a_dragged_sidebar_leaves_the_docked_notice_beside_it(toast_ui, tmp_path):

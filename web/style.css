@@ -7889,8 +7889,9 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 }
 /* Docked, the column is the room's: it starts where the sidebar ends, so neither a notice nor the column's shadow room,
    nor its scrollbar once cut, covers the sidebar; the notices wrap inside it. Its width is a share of the box a fixed
-   element spans (100%), not of 100vw, which is wider where the Interface size scales the page. */
-html[data-layout="docked"] #toast-stack {
+   element spans (100%), not of 100vw, which is wider where the Interface size scales the page. Only where a sidebar
+   stands: a docked page without one (first-run setup) keeps its notices' own width. */
+html[data-layout="docked"]:has(#primary-sidebar) #toast-stack {
     max-inline-size: calc(100% - var(--app-inset-start) - var(--sidebar-effective-width));
 }
 /* Cut (toast.js names it a region), the column takes the pointer itself, as any scrolling box does: a wheel or a finger
