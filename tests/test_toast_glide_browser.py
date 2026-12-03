@@ -85,8 +85,9 @@ def test_a_dismissed_toast_leaves_and_the_one_below_glides_into_its_place(toast_
 
 
 # Two kept notices on the page's stack or in a modal dialog's own (toast.js `host`): the first one's arrival frame by
-# frame, then its close pressed: what the leaving one is, what a press where it stood reaches and where its sibling
-# stands at once, then frame by frame (the leaving one's paint, the sibling's place) until it is removed.
+# frame, then its close pressed: what the leaving one is, what a press on the sibling where it now stands reaches (a
+# dialog's stack is anchored at its foot, so the leaving one, pinned where it stood, drops onto that place) and where
+# the sibling stands at once, then frame by frame (the leaving one's paint, the sibling's place) until it is removed.
 ARRIVE_AND_LEAVE = """async (where) => {
     const { showToast } = await import('/static/modules/toast.js');
     const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
@@ -106,9 +107,10 @@ ARRIVE_AND_LEAVE = """async (where) => {
     const place = first.getBoundingClientRect().toJSON();
     first.querySelector('.toast-dismiss').click();
     const style = getComputedStyle(first);
-    const at = document.elementFromPoint(place.left + place.width / 2, place.top + place.height / 2);
-    const leaving = { name: style.animationName, visibility: style.visibility, pressed: first.contains(at),
-        sibling_pressed: second.contains(at), sibling_top: second.getBoundingClientRect().top };
+    const stands = second.getBoundingClientRect();
+    const at = document.elementFromPoint(stands.left + stands.width / 2, stands.top + stands.height / 2);
+    const leaving = { name: style.animationName, visibility: style.visibility, top: first.getBoundingClientRect().top,
+        pressed: first.contains(at), sibling_pressed: second.contains(at), sibling_top: stands.top };
     const departure = [];
     while (first.isConnected && departure.length < 60) {
         departure.push({ visibility: getComputedStyle(first).visibility, sibling_top: second.getBoundingClientRect().top });
@@ -140,11 +142,12 @@ def test_under_reduced_motion_a_notice_appears_and_leaves_at_once(toast_ui, tmp_
     if reduce:
         assert facts['entering'] == 'none' and leaving['name'] == 'none', ('no arrival and no fade', facts)
         assert max(facts['arrival']) - min(facts['arrival']) < 0.5, ('it does not move as it appears', facts)
-        assert leaving['visibility'] == 'hidden' and not leaving['pressed'], ('closed, it neither shows nor takes a press', facts)
+        assert leaving['visibility'] == 'hidden', ('closed, it does not show', facts)
+        assert leaving['sibling_pressed'] and not leaving['pressed'], ('a press on the sibling is the sibling\'s', facts)
         assert all(step['visibility'] == 'hidden' for step in facts['departure']), ('nor while it awaits removal', facts)
         assert all(abs(step['sibling_top'] - facts['rest']) < 0.5 for step in facts['departure']), ('its sibling at once', facts)
         if where == 'page':
-            assert leaving['sibling_pressed'] and abs(facts['rest'] - place['top']) < 0.5, ('in its place, taking its press', facts)
+            assert abs(facts['rest'] - place['top']) < 0.5, ('in its place', facts)
     else:
         assert facts['entering'] == 'toast-in' and leaving['name'] == 'toast-out', facts
         assert max(facts['arrival']) - min(facts['arrival']) > 1, ('the case: it rises as it appears', facts)
