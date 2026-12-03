@@ -506,13 +506,10 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]]) -> Counter:
         except RecursionError:  # nesting this reader decodes but cannot encode here
             atoms[UNENCODABLE_SOURCE_ATOM] += 1
 
+    from ouroboros.llm_messages import normalize_tool_call_arguments_object
+
     def arguments(value: Any) -> Any:
-        if isinstance(value, str):
-            try:
-                return json.loads(value)
-            except (TypeError, ValueError, RecursionError):
-                pass
-        return value
+        return normalize_tool_call_arguments_object(value) if isinstance(value, str) else value
 
     def content(value: Any) -> Any:
         if isinstance(value, list) and all(isinstance(p, Mapping) and p.get("type") in WIRE_TEXT_TYPES for p in value):
@@ -561,8 +558,6 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]]) -> Counter:
             elif block.get("type") == "tool_result":
                 call = calls_by_id.get(str(block.get("tool_use_id") or "")) or last_call
                 add("result", *call, result_content(block.get("content")))
-        if role == "assistant" and message.get("reasoning_content"):
-            add("reasoning", message["reasoning_content"])
         calls = message.get("tool_calls") or []
         if message.get("function_call"):
             calls = [{"function": message["function_call"]}]

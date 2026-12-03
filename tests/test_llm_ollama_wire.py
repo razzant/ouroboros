@@ -573,6 +573,33 @@ def test_malformed_replayed_arguments_are_terminal_before_dispatch(install_http,
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("arguments", "expected"), [
+    ('{"broken":', {"raw": '{"broken":'}),
+    ('{"x": NaN}', {"raw": '{"x": NaN}'}),
+    ('[1, 2]', {"value": [1, 2]}),
+])
+def test_paired_malformed_and_nondict_replayed_arguments_normalize_before_dispatch(
+    install_http, asynchronous, arguments, expected,
+):
+    """D2-A: a paired historical tool episode (assistant call + tool result) normalizes malformed/NaN/non-dict
+    arguments to a strict JSON object before Ollama dispatch while unpaired calls still fail closed above."""
+    server = install_http(OllamaHTTP())
+    messages = [
+        {"role": "user", "content": "run"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call1", "type": "function", "function": {"name": "get_value", "arguments": arguments}}]},
+        {"role": "tool", "tool_call_id": "call1", "content": "TOOL_ARG_ERROR"},
+    ]
+    before = copy.deepcopy(messages)
+    message, _usage = chat(asynchronous=asynchronous, messages=messages)
+    assert message["content"] == "391" and len(server.posts) == 1
+    sent_call = server.posts[0]["messages"][1]["tool_calls"][0]
+    assert sent_call["function"]["arguments"] == expected
+    assert messages == before
+
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("frame", [None, [], "invalid", 3])
 def test_non_object_response_is_terminal_integrity_failure(install_http, asynchronous, stream, frame):

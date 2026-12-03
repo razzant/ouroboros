@@ -186,6 +186,24 @@ class _RecoveryLadderMixin:
         text = str(exc or "").lower()
         if param not in text:
             return None
+        if param == "cache":
+            import re
+            from ouroboros.request_wire_recovery import _UNKNOWN_FIELD, _wire_rejection
+
+            ev = _wire_rejection(exc)
+            unk = _UNKNOWN_FIELD.search(text)
+            if (ev.typed_param and ev.typed_param.rsplit(".", 1)[-1] != "cache") or (
+                unk and unk.group(1) != "cache"
+            ):
+                return None
+            if ev.typed_param.rsplit(".", 1)[-1] != "cache" and not (
+                unk and unk.group(1) == "cache"
+            ) and not re.search(
+                r"(?:['\"`]|(?:extra_body|body)\.)cache(?:['\"`]|\b(?![_-]))"
+                r"|\b(?:parameter|field|property|argument)\s+cache\b",
+                text,
+            ):
+                return None
         if not any(
             marker in text
             for marker in (
@@ -488,7 +506,8 @@ class _RecoveryLadderMixin:
         # Discard a prior aborted ladder's pin note and omission fact.
         pop_reasoning_pin_note()
         pop_replay_omission()
-        replayed = self._has_replayed_reasoning_metadata(kwargs.get("messages") or [])
+        replayed = (bool(target.get("supports_openrouter_extensions"))
+                    and self._has_replayed_reasoning_metadata(kwargs.get("messages") or []))
         transport_timeout = kwargs.get("timeout")
         prior_capture = None
 
@@ -683,7 +702,8 @@ class _RecoveryLadderMixin:
         # Discard a prior aborted ladder's pin note and omission fact.
         pop_reasoning_pin_note()
         pop_replay_omission()
-        replayed = self._has_replayed_reasoning_metadata(kwargs.get("messages") or [])
+        replayed = (bool(target.get("supports_openrouter_extensions"))
+                    and self._has_replayed_reasoning_metadata(kwargs.get("messages") or []))
         transport_timeout = kwargs.get("timeout")
         prior_capture = None
 

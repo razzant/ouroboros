@@ -450,14 +450,17 @@ def direct_openai_context_projections(
     tool_choice: Any = "auto",
 ) -> Tuple[Tuple[list[Dict[str, Any]], list[Dict[str, Any]]], ...]:
     """Return every distinct transcript/catalog projection the ladder may send."""
+    from ouroboros.llm_messages import normalize_replayed_tool_call_arguments
+
     canonical_messages = [copy.deepcopy(dict(item)) for item in messages]
     canonical_tools = [copy.deepcopy(dict(item)) for item in tools or []]
+    function_messages = normalize_replayed_tool_call_arguments(canonical_messages)
     if (
         str(provider or "").strip().lower() != "openai"
         or str(reasoning_effort or "").strip().lower() in {"", "none"}
         or infer_tool_dialect({"tools": canonical_tools}) != "function"
     ):
-        return ((canonical_messages, canonical_tools),)
+        return ((function_messages, canonical_tools),)
     try:
         projected = project_function_tool_request_to_openai_custom(
             canonical_tools,
@@ -469,9 +472,9 @@ def direct_openai_context_projections(
         )
         custom_tools = projected.catalog.wire_tools()
     except CustomToolProjectionError:
-        return ((canonical_messages, canonical_tools),)
+        return ((function_messages, canonical_tools),)
     return (
-        (canonical_messages, canonical_tools),
+        (function_messages, canonical_tools),
         (custom_messages, custom_tools),
     )
 

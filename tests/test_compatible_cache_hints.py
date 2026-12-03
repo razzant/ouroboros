@@ -385,3 +385,205 @@ def test_settings_names_a_learned_refusal_on_its_endpoint_until_it_expires(evide
                                                     "reason_code": "provider_unsupported_field"})
     path.write_text(json.dumps(store))
     assert wire.endpoint_cache_hint_refusal("openai-compatible", base) == ""  # another field taught nothing about hints
+
+
+# ---------------------------------------------------------------------------
+# messages.reasoning_content recovery on openai-compatible (D5a–D5d, D6-B)
+# ---------------------------------------------------------------------------
+
+REASONING_EXTRA = {"error": {"message": "messages.1.reasoning_content: Extra inputs are not permitted",
+                             "type": "invalid_request_error"}}
+PYDANTIC_REASONING_422 = {
+    "detail": [{
+        "type": "extra_forbidden",
+        "loc": ["body", "messages", 2, "reasoning_content"],
+        "msg": "Extra inputs are not permitted",
+        "input": "reasoning high effort cache thought prose",
+    }]
+}
+
+
+def _transcript_with_reasoning(*, sealed=True, empty_reasoning=False):
+    messages = _transcript(rounds=1) if sealed else [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_0", "type": "function", "function": {"name": "zeta_tool", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_0", "content": "first output"},
+    ]
+    messages[2]["reasoning_content"] = "" if empty_reasoning else "step-by-step thought"
+    return messages
+
+
+def _has_reasoning_content(candidate):
+    return any(isinstance(m, dict) and "reasoning_content" in m for m in candidate.get("messages") or [])
+
+
+@pytest.mark.parametrize(("body", "status"), [
+    (REASONING_EXTRA, 400),
+    (PYDANTIC_REASONING_422, 422),
+], ids=["openai-400", "pydantic-422-echoed-prose"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_named_reasoning_content_refusal_drops_only_reasoning_content_learns_and_never_notes_omission(
+    evidence_root, tmp_path, body, status, asynchronous,
+):
+    import asyncio
+    from ouroboros.reasoning_artifacts import note_replay_omission, pop_replay_omission
+
+    target = _target()
+    messages = _transcript_with_reasoning(sealed=True)
+    kwargs, _ = _payload(target, messages)
+    sent = []
+
+    def create(**candidate):
+        candidate.pop("timeout", None)
+        sent.append(copy.deepcopy(candidate))
+        if _has_reasoning_content(candidate):
+            raise _Refusal(body, status=status)
+        return _Response()
+
+    async def create_async(**candidate):
+        return create(**candidate)
+
+    client = LLMClient(api_key="unused")
+
+    async def run_async():
+        note_replay_omission(True)
+        with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "async", task_id="rc-async")):
+            resp = await client._create_chat_completion_with_retries_async(create_async, copy.deepcopy(kwargs), target)
+            _m, usage = client._normalize_remote_response(resp.model_dump(), target, skip_cost_fetch=True)
+        return usage, pop_replay_omission()
+
+    def run_sync():
+        note_replay_omission(True)
+        with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "sync", task_id="rc-sync")):
+            resp = client._create_chat_completion_with_retries(create, copy.deepcopy(kwargs), target)
+            _m, usage = client._normalize_remote_response(resp.model_dump(), target, skip_cost_fetch=True)
+        return usage, pop_replay_omission()
+
+    usage, omitted = asyncio.run(run_async()) if asynchronous else run_sync()
+    assert len(sent) == 2
+    assert _has_reasoning_content(sent[0]) and not _has_reasoning_content(sent[1])
+    # Echoed "reasoning high effort cache" in Pydantic input must NOT drop effort or cache markers.
+    assert sent[1].get("reasoning_effort") == sent[0].get("reasoning_effort") == "high"
+    assert _has_markers(sent[1])
+    assert omitted is False  # D6-B: compatible drop does not fire OpenRouter replay omission
+    assert _learned(evidence_root) == [wire.MESSAGE_REASONING_CONTENT_FIELD]
+    # Must NOT pollute endpoint_cache_hint_refusal.
+    assert wire.endpoint_cache_hint_refusal("openai-compatible", target["base_url"]) == ""
+    assert '"messages.reasoning_content"' in json.dumps(usage["request_wire"]["applied_actions"])
+
+    # Second call on the same route applies learned drop before first send.
+    sent2 = []
+    with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "second", task_id="rc-2")):
+        client._create_chat_completion_with_retries(
+            lambda **c: (sent2.append(copy.deepcopy(c)), _Response())[1],
+            copy.deepcopy(_payload(target, _transcript_with_reasoning(sealed=True, empty_reasoning=True))[0]),
+            target,
+        )
+    assert len(sent2) == 1 and not _has_reasoning_content(sent2[0])
+
+
+def test_composed_effort_then_reasoning_content_recovery_preserves_dropped_effort(evidence_root, tmp_path):
+    """D5a: dropping reasoning_effort then dropping messages.reasoning_content keeps BOTH drops composed."""
+    target = _target()
+    kwargs, _ = _payload(target, _transcript_with_reasoning(sealed=False))
+    sent = []
+
+    def create(**candidate):
+        candidate.pop("timeout", None)
+        sent.append(copy.deepcopy(candidate))
+        if "reasoning_effort" in candidate:
+            raise _Refusal({"error": {"message": "Unknown parameter: 'reasoning_effort'", "param": "reasoning_effort"}})
+        if _has_reasoning_content(candidate):
+            raise _Refusal(REASONING_EXTRA)
+        return _Response()
+
+    client = LLMClient(api_key="unused")
+    with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "composed", task_id="composed")):
+        client._create_chat_completion_with_retries(create, copy.deepcopy(kwargs), target)
+    assert len(sent) == 3
+    assert "reasoning_effort" in sent[0] and _has_reasoning_content(sent[0])
+    assert "reasoning_effort" not in sent[1] and _has_reasoning_content(sent[1])
+    assert "reasoning_effort" not in sent[2] and not _has_reasoning_content(sent[2])
+
+
+def test_field_less_422_solo_reasoning_learns_while_compound_cache_plus_reasoning_does_not_learn(evidence_root, tmp_path):
+    """D5c: a field-less 422 with ONLY messages.reasoning_content learns cleanly; when both cache_control
+    and messages.reasoning_content are present and a blind cache_control drop fails before reasoning_content
+    succeeds, the compound recovery stays non-learning so cache_control is not falsely burned for 14 days."""
+    client = LLMClient(api_key="unused")
+
+    # Solo (no cache markers): learns messages.reasoning_content.
+    target_solo = _target(model="strict-solo")
+    kwargs_solo = client._build_remote_kwargs(
+        copy.deepcopy(target_solo), _transcript_with_reasoning(sealed=False),
+        "high", 512, "auto", None, None, skip_capability_fetch=True,
+    )
+    assert not _has_markers(kwargs_solo) and _has_reasoning_content(kwargs_solo)
+    sent_solo = []
+    with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "solo", task_id="solo")):
+        resp = client._create_chat_completion_with_retries(
+            lambda **c: (sent_solo.append(copy.deepcopy(c)),
+                         (_Response() if not _has_reasoning_content(c) else (_ for _ in ()).throw(_Refusal(UNRELATED, 422))))[1],
+            copy.deepcopy(kwargs_solo), target_solo,
+        )
+        client._normalize_remote_response(resp.model_dump(), target_solo, skip_cost_fetch=True)
+    assert len(sent_solo) == 2 and not _has_reasoning_content(sent_solo[1])
+    assert _learned(evidence_root) == [wire.MESSAGE_REASONING_CONTENT_FIELD]
+
+    # Compound (both cache_control AND reasoning_content, server rejects ONLY reasoning_content with blind 422):
+    target_comp = _target(model="strict-compound")
+    kwargs_comp, _ = _payload(target_comp, _transcript_with_reasoning(sealed=True))
+    assert _has_markers(kwargs_comp) and _has_reasoning_content(kwargs_comp)
+    sent_comp = []
+    with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "comp", task_id="comp")):
+        resp = client._create_chat_completion_with_retries(
+            lambda **c: (sent_comp.append(copy.deepcopy(c)),
+                         (_Response() if not _has_reasoning_content(c) else (_ for _ in ()).throw(_Refusal(UNRELATED, 422))))[1],
+            copy.deepcopy(kwargs_comp), target_comp,
+        )
+        client._normalize_remote_response(resp.model_dump(), target_comp, skip_cost_fetch=True)
+    assert len(sent_comp) == 3
+    assert _has_markers(sent_comp[0]) and _has_reasoning_content(sent_comp[0])
+    assert not _has_markers(sent_comp[1]) and _has_reasoning_content(sent_comp[1])
+    assert not _has_markers(sent_comp[2]) and not _has_reasoning_content(sent_comp[2])
+    # Compound sequence did NOT poison the store with cache_control or messages.reasoning_content for strict-compound!
+    path = evidence_root / "state" / wire.REQUEST_WIRE_STATE_FILE
+    store = json.loads(path.read_text(encoding="utf-8"))
+    comp_records = [
+        r for entry in store["profiles"].values()
+        if entry.get("profile", {}).get("model") == "strict-compound"
+        for r in entry.get("records") or ()
+    ]
+    assert comp_records == []
+
+
+def test_carrier_less_optional_retry_and_cache_param_guard_both_directions():
+    """D5b & D5d: carrier-less retry repairs messages.reasoning_content only for openai-compatible,
+    and _retry_without_prompt_cache_parameter does not mis-strip extra_body.cache on echoed prose."""
+    from ouroboros.request_wire_recovery import plan_nonlearning_optional_retry
+
+    payload = {
+        "model": "bonsai",
+        "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "a", "reasoning_content": "thought"},
+            {"role": "user", "content": "next"},
+        ],
+    }
+    err = _Refusal(PYDANTIC_REASONING_422, status=422)
+    repaired = plan_nonlearning_optional_retry(payload, error=err, target={"provider": "openai-compatible"})
+    assert repaired is not None and not _has_reasoning_content(repaired)
+    assert plan_nonlearning_optional_retry(payload, error=err, target={"provider": "deepseek"}) is None
+
+    # D5d: param="cache" matches only structured param or unknown-parameter wording, not prose mentioning "cache".
+    client = LLMClient(api_key="unused")
+    compat_target = _target()
+    base_kwargs = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"cache": {"type": "ephemeral"}}}
+    prose_err = _Refusal({"error": {"message": "messages.1.reasoning_content: input 'check cache' extra forbidden"}}, 422)
+    assert client._retry_without_prompt_cache_parameter(base_kwargs, compat_target, prose_err) is None
+    real_err = _Refusal({"error": {"message": "Unknown parameter: 'cache'", "param": "cache"}}, 400)
+    stripped = client._retry_without_prompt_cache_parameter(base_kwargs, compat_target, real_err)
+    assert stripped is not None and "cache" not in (stripped.get("extra_body") or {})
+

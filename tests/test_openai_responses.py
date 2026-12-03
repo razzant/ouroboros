@@ -629,3 +629,27 @@ def test_public_async_call_sends_responses_and_keeps_the_one_shot_rule(tmp_path,
     assert captured[0]["store"] is False and "messages" not in captured[0]
     assert message["tool_calls"][0]["id"] == "call_1" and RESPONSES_RECEIPT_KEY in message
     assert len(usage["ledger_attempt_ids"]) == 1 and usage["response_status"] == "completed"
+
+
+def test_fallback_assistant_items_normalize_malformed_arguments_without_touching_valid_json():
+    """Fallback Responses history projection normalizes malformed/NaN/non-dict function_call arguments
+    to strict JSON objects while keeping valid JSON objects byte-identical."""
+    from ouroboros.openai_responses import _assistant_items
+
+    valid_raw = '{"b": 1,  "a": 2}'
+    items = _assistant_items({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": valid_raw}},
+            {"id": "c2", "type": "function", "function": {"name": "f", "arguments": '{"cut": 1'}},
+            {"id": "c3", "type": "function", "function": {"name": "f", "arguments": '{"x": NaN}'}},
+            {"id": "c4", "type": "function", "function": {"name": "f", "arguments": "[1, 2]"}},
+        ],
+    })
+    args = [item["arguments"] for item in items if item.get("type") == "function_call"]
+    assert args[0] == valid_raw
+    assert json.loads(args[1]) == {"raw": '{"cut": 1'}
+    assert json.loads(args[2]) == {"raw": '{"x": NaN}'}
+    assert json.loads(args[3]) == {"value": [1, 2]}
+

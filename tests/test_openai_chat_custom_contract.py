@@ -969,3 +969,40 @@ def test_memory_text_tools_project_whole_where_parameter_prose_does_not_arrive(n
     if name.startswith(("update_", "workpad_write")):
         assert lead.index("mode='edit'") < lead.index("mode='overwrite'")  # edit first
         assert "content" not in entry.schema["parameters"].get("required", [])
+
+
+def test_direct_openai_projections_normalize_function_rung_and_keep_custom_input_raw():
+    """D4a: on direct OpenAI Chat, the function rung normalizes malformed historical function arguments
+    to strict JSON objects while the custom rung leaves custom.input verbatim."""
+    import copy
+    import json
+    from ouroboros.openai_chat_dispatch import direct_openai_context_projections
+
+    raw_cut = '{"path": "unterminated'
+    tools = [{"type": "function", "function": {
+        "name": "read_file",
+        "description": "Read a file",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+    }}]
+    messages = [
+        {"role": "user", "content": "read"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": raw_cut}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "TOOL_ARG_ERROR"},
+    ]
+    before = copy.deepcopy(messages)
+    projections = direct_openai_context_projections(
+        messages, tools, provider="openai", reasoning_effort="high", tool_choice="auto",
+    )
+    assert messages == before
+    assert len(projections) == 2
+    (fn_msgs, _fn_tools), (custom_msgs, _custom_tools) = projections
+    # Custom rung keeps raw custom.input untouched.
+    assert custom_msgs[1]["tool_calls"][0]["type"] == "custom"
+    assert custom_msgs[1]["tool_calls"][0]["custom"]["input"] == raw_cut
+    # Function rung normalizes malformed function.arguments to strict JSON object.
+    fn_call = fn_msgs[1]["tool_calls"][0]
+    assert fn_call["type"] == "function"
+    assert json.loads(fn_call["function"]["arguments"]) == {"raw": raw_cut}
+

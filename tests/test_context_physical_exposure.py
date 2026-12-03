@@ -377,3 +377,34 @@ def test_structured_sent_input_nesting_past_this_encoder_is_counted_without_fail
     atoms = cc._source_atoms(sent)
     assert atoms[cc.UNENCODABLE_SOURCE_ATOM] == 2  # the call and its result, which names the call
     assert cc.exposed_context_units(canonical, sent) == (_ref(cc._atomic_units(canonical)[0]),)
+
+
+def test_dropped_reasoning_content_and_normalized_malformed_arguments_still_prove_exposure():
+    """D3a/D3b: stripping reasoning_content on send and normalizing malformed/non-dict/NaN tool arguments
+    to strict JSON objects on the wire both preserve exposure matching for compact_context, while a different
+    malformed payload stays unproven."""
+    from ouroboros.llm_messages import normalize_replayed_tool_call_arguments
+
+    canonical = source("call-1", "TOOL_ARG_ERROR")
+    canonical[0]["reasoning_content"] = "internal reasoning dropped by strict server"
+    canonical[0]["tool_calls"][0]["function"]["arguments"] = '{"path": "a.py'
+    [unit] = cc.context_units(canonical, scope="dialogue")
+
+    sent = normalize_replayed_tool_call_arguments(canonical)
+    sent[0].pop("reasoning_content", None)
+    assert sent[0]["tool_calls"][0]["function"]["arguments"] == '{"raw": "{\\"path\\": \\"a.py"}'
+    assert cc.exposed_context_units(canonical, sent) == (_ref(unit),)
+
+    # Non-dict and NaN arguments also match their normalized wire projection.
+    for raw_args in ("[1, 2]", '{"x": NaN}'):
+        canon2 = source("call-2", "TOOL_ARG_ERROR")
+        canon2[0]["tool_calls"][0]["function"]["arguments"] = raw_args
+        [u2] = cc.context_units(canon2, scope="dialogue")
+        sent2 = normalize_replayed_tool_call_arguments(canon2)
+        assert cc.exposed_context_units(canon2, sent2) == (_ref(u2),)
+
+    # Negative direction: a different malformed string does NOT prove the canonical unit exposed.
+    different = copy.deepcopy(sent)
+    different[0]["tool_calls"][0]["function"]["arguments"] = '{"raw": "{\\"path\\": \\"other.py"}'
+    assert cc.exposed_context_units(canonical, different) == ()
+
