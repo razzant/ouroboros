@@ -1101,6 +1101,10 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
         execution_status = EXECUTION_FAILED
         reason_code = usage_reason or REASON_EMPTY_FINAL_TEXT
         failure = {"kind": "agent", "reason_code": reason_code}
+    elif usage_status == EXECUTION_CANCELLED:
+        execution_status = EXECUTION_CANCELLED
+        reason_code = usage_reason or EXECUTION_CANCELLED
+        failure = None
     elif (
         (usage_status == EXECUTION_DEGRADED and usage_reason == REASON_AUTHORING_HANDOVER_INCOMPLETE)
         or bool(llm_trace.get("authoring_handover_incomplete"))
@@ -1196,7 +1200,7 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
         objective.update(status=OBJECTIVE_FAIL, source="task_completion", reason="author_stop")
     outcome_axes = {
         "schema_version": 1,
-        "lifecycle": {"status": "completed"},
+        "lifecycle": {"status": "cancelled" if execution_status == EXECUTION_CANCELLED else "completed"},
         "execution": {
             "status": execution_status,
             **({"task_completion": completion} if completion else {}),

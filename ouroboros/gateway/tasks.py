@@ -785,25 +785,12 @@ def _create_task_from_body(request: Request, body: Any, *, host_facts: Optional[
 _TASKS_LIST_DEFAULT_LIMIT = 50
 _TASKS_LIST_MAX_LIMIT = 500
 
-# Bulk evidence fields omitted from LIST rows (v6.9x P2): they are the megabyte
-# carriers of a task summary and have zero code consumers on the list surface
-# (result_index and the UI detail views read them from GET /api/tasks/{id},
-# which keeps the full envelope). `result` stays — pinned by test_headless_cli.
-_LIST_ROW_OMITTED_FIELDS = frozenset({
-    "loop_outcome",
-    "trace_refs",
-    "verification_ledger",
-    "review_evidence",
-    "subagent_envelope",
-})
 
 def _compact_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Compact LIST projection: drop the five bulk evidence fields, keep the
-    summary contract (task_id, status, ts/updated_at, result, description/
-    objective/title/role, lineage, project_id, reason_code, artifact_status,
-    workspace fields, the TASK_COST_META_FIELDS, outcome_axes — all preserved
-    because the projection is subtractive, never a whitelist)."""
-    return short_gist({key: value for key, value in row.items() if key not in _LIST_ROW_OMITTED_FIELDS})
+    """Compact LIST projection: drop megabyte evidence/custody carriers while preserving summary fields."""
+    from ouroboros.gateway.task_list_projection import compact_list_row
+
+    return short_gist(compact_list_row(row))
 
 
 def _tasks_list_payload(
@@ -1520,6 +1507,7 @@ def _normalize_attachments(value: Any) -> List[Dict[str, str]]:
 
 
 def _queue_snapshot(drive_root: pathlib.Path) -> Dict[str, Any]:
+    from ouroboros.gateway.task_list_projection import compact_queue_snapshot
     from ouroboros.queue_observation import load_queue_document
     try:
         from ouroboros.project_admission import project_hold_fact
@@ -1533,7 +1521,7 @@ def _queue_snapshot(drive_root: pathlib.Path) -> Dict[str, Any]:
                 # Activity names the run as its card does, never by its whole order.
                 if name := derived_run_name(task):
                     task["suggested_name"] = name
-        return snapshot
+        return compact_queue_snapshot(snapshot)
     except Exception:
         return {}
 
