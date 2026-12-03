@@ -478,15 +478,19 @@ def _completion(content):
             "usage": {"prompt_tokens": 42, "completion_tokens": 3, "total_tokens": 45}}
 
 
-@pytest.mark.parametrize(("effort", "model_role", "switch"), [
-    ("none", "", {"enable_thinking": False}), ("low", "", None), ("low", "safety", None), ("high", "light", None),
-    ("none", "main", {"enable_thinking": False}), ("low", "main", {"enable_thinking": True}),
-    ("high", "lead", {"enable_thinking": True}),
-], ids=["none", "low-unnamed", "low-safety", "high-light", "none-main", "low-main", "high-lead"])
+@pytest.mark.parametrize(("effort", "model_role", "work_role", "switch"), [
+    ("none", "", "", {"enable_thinking": False}), ("low", "", "", None), ("low", "safety", "", None),
+    ("high", "light", "", None), ("none", "main", "", {"enable_thinking": False}),
+    ("low", "main", "", {"enable_thinking": True}), ("high", "lead", "", {"enable_thinking": True}),
+    ("medium", "fallback:0", "main", {"enable_thinking": True}), ("none", "fallback:0", "lead", {"enable_thinking": False}),
+    ("low", "fallback:0", "", None), ("medium", "fallback:1", "subagent:reader", None),
+], ids=["none", "low-unnamed", "low-safety", "high-light", "none-main", "low-main", "high-lead", "medium-mains-fallback",
+        "none-leads-fallback", "low-safetys-fallback", "medium-a-childs-fallback"])
 def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkeypatch, tmp_path, effort, model_role,
-                                                                 switch):
+                                                                 work_role, switch):
     """The count (``/extras/measure_chat``) and the generation the SDK sends carry the same switch, and the
-    count's fingerprint names it: off for ``none``; on for any other effort of Main's own work; for any other call no
+    count's fingerprint names it: off for ``none``; on for any other effort of Main's own work, on its fallback rows
+    too (the loop names the work a ``fallback:N`` send serves; Safety's own chain names none); for any other call no
     switch, the template's own default (Safety's 60 s and 2,000 tokens assume it)."""
     from ouroboros import usage_accounting
     from ouroboros.local_model_server import input_fingerprint
@@ -511,7 +515,8 @@ def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkey
     monkeypatch.setattr(client, "_get_local_client", lambda: sdk)
     with usage_accounting.usage_scope(usage_accounting.UsageScope(drive_root=tmp_path, task_id="built-in-switch")):
         message, usage = client.chat(messages=[{"role": "user", "content": "Name this"}], model="local",
-                                     use_local=True, reasoning_effort=effort, max_tokens=64, model_role=model_role)
+                                     use_local=True, reasoning_effort=effort, max_tokens=64, model_role=model_role,
+                                     **({"work_role": work_role} if work_role else {}))
     sdk.close()
     assert message["content"] == "Weekly totals" and len(counted) == len(wire) == 1
     assert (counted[0].get("extra_body") or {}).get("chat_template_kwargs") == switch  # the counted candidate
@@ -536,8 +541,8 @@ def test_mains_own_work_on_the_built_in_model_is_told_to_reason_at_every_effort_
 
 
 def test_a_budget_lookahead_prices_the_switch_its_send_will_carry(monkeypatch):
-    """Main's lookahead (``task_pacing``) prepares the candidate with its role, so its price is of the switch Main's
-    send carries; a service role's lookahead carries none."""
+    """Main's lookahead (``task_pacing``) prepares the candidate with its role, a fallback row's with the role whose
+    work it serves, so its price is of the switch Main's send carries; a service role's lookahead carries none."""
     from ouroboros import task_pacing
 
     seen = []
@@ -547,12 +552,49 @@ def test_a_budget_lookahead_prices_the_switch_its_send_will_carry(monkeypatch):
             seen.append(model_role)
             raise RuntimeError("stop here")
 
-    for role in ("main", "safety"):
+    for role, work in (("main", ""), ("safety", ""), ("fallback:0", "main"), ("fallback:0", "")):
         with pytest.raises(RuntimeError, match="stop here"):
             task_pacing.prospective_wrapup_attempt_request(
                 llm=Lane(), messages=[{"role": "user", "content": "hi"}], model="local", reasoning_effort="high",
-                use_local=True, model_role=role)
-    assert seen == ["main", "safety"]
+                use_local=True, model_role=role, **({"work_role": work} if work else {}))
+    assert seen == ["main", "safety", "main", "fallback:0"]
+
+
+@pytest.mark.parametrize(("metadata", "role", "work"), [
+    ({}, "fallback:0", "main"),  # a root's fallback row serves Main's own work
+    ({"lead": {"source": "owner", "model": "x", "use_local": False}}, "fallback:1", "lead"),  # this work's model
+    ({"model_role": "consciousness"}, "fallback:0", "consciousness"),  # a Consciousness wake's row stays its own
+    ({"configured_subagent": {"selected_subagent_id": "reader", "route": {"kind": "api_model"}}}, "fallback:0",
+     "subagent:reader"),
+    ({}, "main", None), ({}, "safety", None),  # no fallback row: the send's own role, nothing more to name
+], ids=["root", "lead", "consciousness", "configured-child", "main", "safety"])
+def test_the_loops_send_options_name_the_work_a_fallback_row_serves(metadata, role, work):
+    """The one seam the round's call, its wrap-up and the lookahead ask a send's options from
+    (``model_slots.send_processing_options``) names a ``fallback:N`` row's work by the work's own binding, so Main's
+    own work keeps its template switch on the built-in model as a fallback; the loop's rows of other work, and Safety's
+    chain, which asks no options here, stay their own."""
+    from ouroboros.model_slots import send_processing_options
+
+    options = send_processing_options(metadata, "local", True, role)
+    assert options.get("work_role") == work
+
+
+def test_a_fallback_rows_options_reach_the_call_and_the_wrap_up_alike(monkeypatch):
+    """The loop's call takes the options whole (``loop_llm_call.call_llm_with_retry``), as the wrap-up's lookahead
+    and forced send take ``task_pacing.wrapup_model_options``: a Main root acting on a fallback row names Main."""
+    import inspect
+
+    from ouroboros import task_pacing
+    from ouroboros.loop_llm_call import call_llm_with_retry
+
+    assert "work_role" in inspect.signature(call_llm_with_retry).parameters
+    assert "work_role" in inspect.signature(task_pacing.prospective_wrapup_attempt_request).parameters
+    owner = SimpleNamespace(task_metadata={}, context_fit_plan=SimpleNamespace(model_role="fallback:0"),
+                            model_turn_state=None)
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner), model_role="", active_model="local",
+                          active_use_local=True)
+    options = task_pacing.wrapup_model_options(ctx)
+    assert (options["model_role"], options["work_role"]) == ("fallback:0", "main")
 
 
 def test_the_input_fingerprint_names_the_template_switch_in_either_carrier():

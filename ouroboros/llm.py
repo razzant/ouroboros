@@ -304,6 +304,7 @@ class LLMClient(
         caller_dispatch_deadline_ts: Optional[float] = None,
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
+        work_role: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
 
@@ -329,7 +330,9 @@ class LLMClient(
         (``deadline_utils.caller_deadline_scoped``). ``chat_conversation_id`` is
         caller-owned wire affinity, separate from cache, role and billing scope;
         no identity is inherited by other calls. A service call's ``SERVICE_EFFORT`` is chosen here, on the route
-        this attempt finally takes (``llm_openai_compatible.resolve_service_effort``)."""
+        this attempt finally takes (``llm_openai_compatible.resolve_service_effort``). ``work_role`` names the role
+        whose work a fallback row's send serves (``model_slots.send_processing_options``); the built-in lane's template
+        switch reads it in place of ``model_role``."""
         from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
@@ -340,7 +343,8 @@ class LLMClient(
         with capture_attempt_ids() as attempt_ids:
             if use_local:
                 turn_state_for_route(model_turn_state, "local")
-                local_kwargs = {"timeout": timeout, **({"model_role": model_role} if model_role else {})}
+                role = work_role or model_role  # whose work the send serves (``work_role``)
+                local_kwargs = {"timeout": timeout, **({"model_role": role} if role else {})}
                 if reasoning_effort is not None:
                     local_kwargs["reasoning_effort"] = reasoning_effort
                 if processing_preference is not None:
@@ -405,6 +409,7 @@ class LLMClient(
         caller_dispatch_deadline_ts: Optional[float] = None,
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
+        work_role: str = "",
         response_format: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
@@ -425,7 +430,8 @@ class LLMClient(
 
             def local_call():
                 adopt_physical_attempt_capture(None)
-                local_kwargs = {"timeout": timeout, **({"model_role": model_role} if model_role else {})}
+                role = work_role or model_role  # whose work the send serves (``work_role``)
+                local_kwargs = {"timeout": timeout, **({"model_role": role} if role else {})}
                 if reasoning_effort is not None:
                     local_kwargs["reasoning_effort"] = reasoning_effort
                 if processing_preference is not None:

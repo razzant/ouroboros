@@ -58,7 +58,8 @@ def local_context_limits(max_tokens: int, evidence: Optional[Dict[str, Any]] = N
 
 
 # The model roles whose calls are Main's own work (``model_slots``: Main's slot; ``route_choice.LEAD_ROLE``: this work's
-# model). Main on the built-in model reasons; every other call keeps its template's default.
+# model); a fallback row of that work arrives under it (``work_role``, ``model_slots.send_processing_options``). Main
+# on the built-in model reasons; every other call keeps its template's default.
 MAIN_WORK_ROLES = frozenset({"main", "lead"})
 
 
