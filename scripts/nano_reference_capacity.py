@@ -103,16 +103,16 @@ def memory_limit(window: int, frame: int, extra: int = 0) -> int:
 
 FRAME_LIMIT = WINDOW - REPLY_FLOOR - work_floor(WINDOW) - MEMORY_CHOICE  # 36 808: the frame that leaves 20 000
 PROMISED_M = memory_limit(WINDOW, FRAME_LIMIT)  # 20 000: the memory promised beside a frame at its allowance
-# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r12: 30.11.2026,
-# ouroboros d9ee5125 merged in 4cd959eb, three runs (spread 0): #4571's local notice opening the task added 92 to rest.
+# A fresh install's first-round frame F by part, without this machine's strings (``machine_free``); r22: 03.12.2026,
+# ouroboros 2bec396c merged in fcdfb20a, three runs (spread 0): its tool texts and book index added 81 / 93 to rest.
 # It may grow by FRAME_TOLERANCE (their spread rounded up to 50, at most 150); a change growing it more takes the
 # tokens from M(W) and re-measures these numbers, date and commit, in its PR.
 FRAME_PARTS = ("governance", "round_facts", "notices", "extension_tools", "rest")
 FRAME_REFERENCE = {
-    "qwen35": {"F": 35_452, "governance": 17_993, "round_facts": 554, "notices": 54, "extension_tools": 323,
-               "rest": 16_528},
-    "gemma4": {"F": 36_298, "governance": 18_341, "round_facts": 591, "notices": 60, "extension_tools": 450,
-               "rest": 16_856},
+    "qwen35": {"F": 35_527, "governance": 17_987, "round_facts": 554, "notices": 54, "extension_tools": 323,
+               "rest": 16_609},
+    "gemma4": {"F": 36_386, "governance": 18_336, "round_facts": 591, "notices": 60, "extension_tools": 450,
+               "rest": 16_949},
 }
 FRAME_TOLERANCE = 50
 
