@@ -254,7 +254,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         attachments.stage(files);
     });
 
-    bindComposerFileTargets({ page, inputArea: byId('input-area'), input, stagePendingFiles: attachments.stage });
+    const releaseFileTargets = bindComposerFileTargets({ page, inputArea: byId('input-area'), input, stagePendingFiles: attachments.stage });
 
     const inputHistory = loadChatInputHistory(sessionStorage, CHAT_INPUT_HISTORY_KEY);
     let inputHistoryIndex = inputHistory.length;
@@ -624,6 +624,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             for (const dispose of contributed) dispose();
             plusMenu.destroy();
             attachments.destroy();
+            releaseFileTargets();
             disposePreviewFade();
             ownerControls.destroy();
             inputSizing.dispose();

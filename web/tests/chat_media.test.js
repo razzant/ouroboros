@@ -835,7 +835,10 @@ function composerTargetStub() {
                 if (force) classes.add(name); else classes.delete(name);
             },
         },
-        addEventListener(type, fn) { listeners.set(type, fn); },
+        addEventListener(type, fn, options) {
+            listeners.set(type, fn);
+            options?.signal?.addEventListener('abort', () => listeners.delete(type));
+        },
         fire(type, event) {
             const fn = listeners.get(type);
             assert.ok(fn, `no ${type} listener bound`);
@@ -850,7 +853,7 @@ test('bindComposerFileTargets stages pasted images and dropped files', () => {
     const inputArea = composerTargetStub();
     const input = composerTargetStub();
     const staged = [];
-    bindComposerFileTargets({ page, inputArea, input, stagePendingFiles: (files) => staged.push(...Array.from(files)) });
+    const release = bindComposerFileTargets({ page, inputArea, input, stagePendingFiles: (files) => staged.push(...Array.from(files)) });
 
     // A clipboard image is staged under a generated name; the browser's own
     // paste is suppressed so the image never lands in the textarea as text.
@@ -885,12 +888,22 @@ test('bindComposerFileTargets stages pasted images and dropped files', () => {
     assert.equal(staged.length, 2);
     assert.equal(staged[1].name, 'dropped.txt');
 
+    // A room kept hidden (a Project room behind the one shown in the same panel) takes no drag.
+    page.hidden = true;
+    page.fire('dragenter', { preventDefault() { throw new Error('a hidden room keeps the default'); }, dataTransfer: { types: ['Files'] } });
+    assert.ok(!inputArea.classes.has('drag-active'));
+    page.hidden = false;
+
     // A drag carrying no files is not ours: never captured, never armed.
     page.fire('dragenter', {
         preventDefault() { throw new Error('a text drag must keep its default'); },
         dataTransfer: { types: ['text/plain'] },
     });
     assert.ok(!inputArea.classes.has('drag-active'));
+
+    // Released with its composer, the room keeps no drag listener of a composer that is gone.
+    release();
+    for (const type of ['dragenter', 'dragover', 'dragleave', 'drop']) assert.throws(() => page.fire(type, fileDrag()), /no .* listener bound/);
 });
 
 // --- Owner attachments (DESIGN "Chat attachments") ---------------------------------

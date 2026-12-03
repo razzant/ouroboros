@@ -202,9 +202,12 @@ export function decorateContactSource(bubble, contact) {
 export function bindComposerFileTargets({ page, inputArea, input, stagePendingFiles }) {
     // The two implicit routes a file takes into the composer beside
     // "+" → Attach file: an image pasted into the textarea, and a file dropped
-    // anywhere on the page. Both end in the caller's local stager, so
-    // nothing uploads before Send, and the drop target is the whole page
-    // while only the input area shows the active state.
+    // anywhere on the room. Both end in the caller's local stager, so
+    // nothing uploads before Send, and the drop target is the whole room
+    // while only the input area shows the active state. A Project room's bar
+    // stands beside its page in the panel (several rooms kept there, the others
+    // hidden), so the drop covers the panel for the room shown; the returned
+    // disposer releases those listeners with the composer.
     input.addEventListener('paste', (e) => {
         const items = e.clipboardData && e.clipboardData.items;
         if (!items) return;
@@ -216,10 +219,7 @@ export function bindComposerFileTargets({ page, inputArea, input, stagePendingFi
                 if (!blob) continue;
                 const ext = (item.type.split('/')[1] || 'png').split(';')[0].trim() || 'png';
                 const ts = Date.now() + i;
-                const safeBlob = blob instanceof File
-                    ? new File([blob], `clipboard-${ts}.${ext}`, { type: blob.type })
-                    : new File([blob], `clipboard-${ts}.${ext}`, { type: item.type });
-                pastedImages.push(safeBlob);
+                pastedImages.push(new File([blob], `clipboard-${ts}.${ext}`, { type: blob.type }));  // getAsFile gives a File
             }
         }
         if (!pastedImages.length) return;
@@ -227,34 +227,38 @@ export function bindComposerFileTargets({ page, inputArea, input, stagePendingFi
         stagePendingFiles(pastedImages);
     });
 
+    const room = page.closest?.('.project-panel') || page;
+    const listening = new AbortController();
+    const dragged = (event) => isFileDrag(event) && !page.hidden;
     let fileDragDepth = 0;
     function setFileDragActive(active) {
         inputArea.classList.toggle('drag-active', Boolean(active));
     }
-    page.addEventListener('dragenter', (event) => {
-        if (!isFileDrag(event)) return;
+    room.addEventListener('dragenter', (event) => {
+        if (!dragged(event)) return;
         event.preventDefault();
         fileDragDepth += 1;
         setFileDragActive(true);
-    });
-    page.addEventListener('dragover', (event) => {
-        if (!isFileDrag(event)) return;
+    }, { signal: listening.signal });
+    room.addEventListener('dragover', (event) => {
+        if (!dragged(event)) return;
         event.preventDefault();
         if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
         setFileDragActive(true);
-    });
-    page.addEventListener('dragleave', (event) => {
-        if (!isFileDrag(event)) return;
+    }, { signal: listening.signal });
+    room.addEventListener('dragleave', (event) => {
+        if (!dragged(event)) return;
         fileDragDepth = Math.max(0, fileDragDepth - 1);
         if (fileDragDepth === 0) setFileDragActive(false);
-    });
-    page.addEventListener('drop', (event) => {
-        if (!isFileDrag(event)) return;
+    }, { signal: listening.signal });
+    room.addEventListener('drop', (event) => {
+        if (!dragged(event)) return;
         event.preventDefault();
         fileDragDepth = 0;
         setFileDragActive(false);
         stagePendingFiles(event.dataTransfer?.files || []);
-    });
+    }, { signal: listening.signal });
+    return () => listening.abort();
 }
 
 export function createChatMedia({

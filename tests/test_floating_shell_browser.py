@@ -10,7 +10,7 @@ import pytest
 
 from ouroboros.consciousness_view import describe_consciousness_state
 from tests.test_design_system_gate_browser import open_nav
-from tests.test_room_work_browser import PROJECT, Transport, activity, progress, reading
+from tests.test_room_work_browser import OTHER_PROJECT, PROJECT, Transport, activity, progress, reading
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture, subscription_ui as subscription_ui
 from tests.test_window_chrome_browser import record
 
@@ -666,6 +666,66 @@ def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(
     assert len(landings) >= 30 and any(each["latest"] for each in landings), ("the case: a walk with the button shown", facts)
     assert min(back) < back[0] and max(forth) > min(back), ("the case: the walk scrolls to both ends", facts)
     assert [each for each in landings if not each["own"]] == [], ("every focused control is the one at its middle", facts)
+
+
+# A file dragged over a gap of a room's bar, where its strip takes the pointer: each drag event on the element there
+# (whether the page cancelled it), the rooms whose input area shows the drop state, and each room's staged files.
+BAR_DROP = """([scope, barSel]) => {
+    const bar = document.querySelector(scope).querySelector(barSel), b = bar.getBoundingClientRect();
+    const caps = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill')]
+        .filter((c) => c.getClientRects().length).map((c) => c.getBoundingClientRect());
+    const y = (Math.min(...caps.map((c) => c.top)) + Math.max(...caps.map((c) => c.bottom))) / 2;
+    let x = null, at = null;
+    for (let px = b.left + 4; px < b.right - 4 && at !== bar; px += 4) { x = px; at = document.elementFromPoint(px, y); }
+    if (at !== bar) return null;
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
+    const fire = (type) => { const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
+        clientX: x, clientY: y }); at.dispatchEvent(event); return event.defaultPrevented; };
+    const rooms = () => [...document.querySelectorAll('#page-chat, .chat-instance-panel')];
+    const enter = fire('dragenter'), over = fire('dragover');
+    const active = rooms().filter((r) => r.querySelector('.drag-active')).map((r) => r.id);
+    const drop = fire('drop');
+    return { enter, over, drop, active, rooms: Object.fromEntries(rooms().map((r) => [r.id,
+        { hidden: r.hidden, staged: r.querySelectorAll('.attach-badge').length }])) };
+}"""
+
+
+def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
+    """The bar's strip takes the pointer across its capsule row, so a file dragged over a gap of the bar reaches the
+    room it stands for: the drop state shows, the drop is the page's own (never the browser's, which would open the
+    file), and the file is staged in the room shown. A Project's bar stands beside its page in the panel, which keeps
+    other Project rooms hidden there: only the room shown takes it; Main's bar stands in Main's page, as before."""
+    page = shell_ui["new_page"](viewport={"width": 1440, "height": 844}, has_touch=False)
+    Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project"),
+                                                              43: _addressed(43, "Other")})
+    facts = {"engine": shell_ui["engine"]}
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-input")
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        facts["main"] = page.evaluate(BAR_DROP, ["#page-chat", ".chat-page-header"])  # before a Project docks beside it
+        page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
+        for project in (PROJECT, OTHER_PROJECT):
+            page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", project)
+            page.wait_for_selector("#project-panel.open .rw-trigger:not([hidden])")
+        page.wait_for_timeout(500)
+        facts["project"] = page.evaluate(BAR_DROP, ["#project-panel", ".project-panel-bar"])
+    finally:
+        record(f"room-bar-drop-{shell_ui['engine']}", facts)
+        page.close()
+    project, main = facts["project"], facts["main"]
+    assert project and main, ("the case: a gap of each bar where its strip takes the pointer", facts)
+    panels = {room: each for room, each in project["rooms"].items() if room != "page-chat"}
+    shown = [room for room, each in panels.items() if not each["hidden"]]
+    assert len(shown) == 1 and len(panels) >= 2, ("the case: one Project room shown, another kept hidden", facts)
+    assert project["enter"] and project["over"] and project["drop"], ("the drop is the page's own", facts)
+    assert project["active"] == shown, ("the drop state shows in the room shown, only there", facts)
+    assert {room: each["staged"] for room, each in panels.items()} == {room: int(room in shown) for room in panels}, (
+        "the file is staged in the room shown, never in a hidden one", facts)
+    assert project["rooms"]["page-chat"]["staged"] == 1, ("Main keeps only its own drop", facts)
+    assert main["enter"] and main["over"] and main["drop"] and main["active"] == ["page-chat"], ("Main as before", facts)
+    assert main["rooms"]["page-chat"]["staged"] == 1, ("Main stages its own drop", facts)
 
 
 WIDE_LANE = """async (dir) => { const root = document.documentElement, feed = document.getElementById('chat-messages');
