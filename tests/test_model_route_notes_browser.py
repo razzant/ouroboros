@@ -27,9 +27,9 @@ NOTES = {
                         "request in a form it accepts (seen 3 Dec). Serving the model's official chat template, or a newer "
                         "build of this model where one exists, removes the rebuild."),
     "no tools": ([{"fact": "tools", "path": "server", "seen": SEEN, "source": "refusal"}],
-                 "Conversation only here: a tool call and its result were refused in every form Ouroboros can send (seen "
-                 "3 Dec); usually the chat template has no tool support. For tools, use a model or build whose chat "
-                 "template supports them."),
+                 "A tool call and its result were refused in every form Ouroboros can send (seen 3 Dec). Usually the chat "
+                 "template has no tool support, so here the model can only converse. For tools, use a model or build "
+                 "whose chat template supports them."),
 }
 
 

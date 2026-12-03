@@ -2329,3 +2329,47 @@ def test_the_display_facts_stay_bounded(data_root):  # noqa: F811
     assert local_role_order.route_notes(targets[-1]["capability_route"]) == []
     local_role_order._keep_fact(targets[0], "turns", {})
     assert old not in ce._read(data_root)[local_role_order.ROUTE_FACTS]
+
+
+# The council's round-1 corrections (C6): clearing follows the fact's source, no rewrite of a fresh identical fact.
+
+LOCAL_ROUTE = {"provider": "openai-compatible", "base_url": V1, "capability_route": {
+    "provider": "openai-compatible", "model": "openai-compatible::fixture", "base_url": V1}}
+
+
+@pytest.mark.parametrize("source", ["refusal", "server", "count"])
+def test_an_answered_tool_exchange_clears_only_a_fact_a_refusal_made(data_root, source):  # noqa: F811
+    """A `tools` fact a refusal made is disproved by the route answering a copy that carries a tool exchange; one a
+    server statement or a measurement made is not (a template that drops the catalogue answers such a copy too): only
+    its own kind of evidence or another served identity changes it."""
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": source})
+    route = LOCAL_ROUTE["capability_route"]
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", source)]
+    sent = {"messages": [{"role": "user", "content": "task"}, *EXCHANGE, {"role": "user", "content": "clock"}]}
+    local_role_order.note_accepted(LOCAL_ROUTE, sent)
+    assert _seen(local_role_order.route_notes(route)) == ([] if source == "refusal" else [("tools", "server", source)])
+
+
+def test_an_identical_fresh_fact_takes_no_lock_and_keeps_its_date(data_root, monkeypatch):  # noqa: F811
+    """Seeing the same fact again (same kind of server, same source) while its date is fresh writes nothing and takes
+    no lock; a changed source, or the same fact past the refresh bound, is written."""
+    from ouroboros import capability_evidence as ce
+
+    taken, store = [], ce._store_transaction
+    monkeypatch.setattr(ce, "_store_transaction", lambda root: (taken.append(root), store(root))[1])
+    route = LOCAL_ROUTE["capability_route"]
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "refusal"})
+    first = local_role_order.route_notes(route)
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "refusal"})
+    assert len(taken) == 1 and local_role_order.route_notes(route) == first
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "server"})
+    assert len(taken) == 2 and _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")]
+    from datetime import datetime, timedelta, timezone
+
+    older = (datetime.now(timezone.utc) - timedelta(hours=13)).isoformat()  # past the 12-hour refresh, inside retention
+    with store(data_root):
+        data = ce._load(data_root)
+        data[local_role_order.ROUTE_FACTS][local_role_order.fact_key(route)]["tools"]["seen"] = older
+        ce._save(data_root, data)
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "server"})
+    assert len(taken) == 3 and local_role_order.route_notes(route)[0]["seen"] > older

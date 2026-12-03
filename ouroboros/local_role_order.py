@@ -55,9 +55,11 @@ _OTHER_CAUSE_TYPES = frozenset({"rate_limit_error", "rate_limit_exceeded", "insu
                                 "not_found_error", "overloaded_error", "timeout_error"})
 #: The display facts' namespace in ``capability_evidence.json``, one row per route as Settings › Models names it
 #: (``fact_key``), each fact dated (``seen``) with the server's kind (``path``); ``tools`` also names its evidence
-#: (``source``: ``refusal``). A row goes when its route disproves it (``note_accepted``), past the GC retention and
-#: past the row cap, at this namespace's own write.
+#: (``source``): ``refusal`` here, which an answered tool exchange disproves (``note_accepted``); a server's statement
+#: or a measurement is another writer's, changed only by its own kind of evidence or another served identity. A row
+#: goes when its route disproves it, past the GC retention and past the row cap, at this namespace's own write.
 ROUTE_FACTS = "template_routes"
+REFUSAL = "refusal"
 _FACT_ROWS = 64
 #: The turn's words after the server's own sentence when that refusal was typed (``loop_transport``).
 TOOL_EXCHANGE_WORDS = (" The server refused this conversation once it carried a tool call and its result, in both forms "
@@ -369,7 +371,7 @@ def exchange_refused(target: Dict[str, Any], error: BaseException, sent: Any, se
     if (isinstance(messages, list) and _tool_rows(messages) and _text_only(messages)
             and refused_before_generation(error if second is None else second)):
         error.tool_exchange_refused = True
-        _keep_fact(target, "tools", {"source": "refusal"})
+        _keep_fact(target, "tools", {"source": REFUSAL})
 
 
 def _path(target: Dict[str, Any]) -> str:
@@ -379,10 +381,11 @@ def _path(target: Dict[str, Any]) -> str:
     return "ollama" if (target.get("ollama_record") or {}).get("protocol") == "ollama" else "server"
 
 
-def fact_key(route: Dict[str, Any]) -> str:
+def fact_key(route: Dict[str, Any], settings: Optional[Dict[str, Any]] = None) -> str:
     """A route as Settings › Models names it: the built-in model by its artifact, the file it serves or else the one
-    its settings name (``local_artifact_key``, as its maximum is bound), any other route by the saved provider,
-    endpoint and model (a send's ``capability_route``, the Models preview's route); "" when unknown."""
+    its settings name (``settings``, else the runtime's; ``local_artifact_key``, as its maximum is bound), any other
+    route by the saved provider, endpoint and model (a send's ``capability_route``, the Models preview's route);
+    "" when unknown."""
     from ouroboros.capability_evidence import route_fingerprint
 
     if route.get("use_local") or str(route.get("provider") or "").strip().lower() == "local":
@@ -391,7 +394,7 @@ def fact_key(route: Dict[str, Any]) -> str:
             from ouroboros.local_model import get_manager, local_artifact_key
 
             served = get_manager().serving_artifact()
-            saved = {} if served else runtime_settings()
+            saved = {} if served else settings if settings is not None else runtime_settings()
             artifact = (local_artifact_key(model_path=served["model_path"]) if served else
                         local_artifact_key(saved.get("LOCAL_MODEL_SOURCE"), saved.get("LOCAL_MODEL_FILENAME")))
         except Exception:
@@ -405,28 +408,40 @@ def _route_of(target: Dict[str, Any]) -> Dict[str, Any]:
     return target if _path(target) == "built_in" else (target.get("capability_route") or {})
 
 
-def _facts(key: str) -> Dict[str, Any]:
-    """The route's held facts, from the store's shared snapshot (a parse per file version, no lock); {} unread."""
+def _facts(key: str, root: Any = None) -> Dict[str, Any]:
+    """The route's held facts in the store at ``root`` (the canonical one by default), from its shared snapshot (a
+    parse per file version, no lock); {} unread."""
     from ouroboros import capability_evidence as ce
 
     try:
-        rows = ce._read(ce.canonical_evidence_root()).get(ROUTE_FACTS) if key else None
+        rows = ce._read(root if root is not None else ce.canonical_evidence_root()).get(ROUTE_FACTS) if key else None
     except Exception:  # no store to read (an unusable data root): no fact
         return {}
     row = rows.get(key) if isinstance(rows, dict) else None
     return row if isinstance(row, dict) else {}
 
 
+def _fresh(held: Any, value: Dict[str, Any]) -> bool:
+    """``held`` says ``value`` and is younger than half a confirmed observation's TTL (as an Ollama window record is
+    kept, ``llm_ollama_policy``): seen again, it keeps its date and its write takes no lock."""
+    from ouroboros import capability_evidence as ce
+
+    return (isinstance(held, dict) and {name: item for name, item in held.items() if name != "seen"} == value
+            and ce._age_seconds(str(held.get("seen") or "")) < ce._CONFIRMED_TTL_SEC / 2)
+
+
 def _keep_fact(target: Dict[str, Any], fact: str, value: Optional[Dict[str, Any]] = None) -> None:
     """Set this route's ``fact`` (``value``, dated and named by its path), or clear it (None); best effort, as an
-    observation's write is: a busy or failed store leaves the file as it was, and no send fails here."""
+    observation's write is: a busy or failed store leaves the file as it was, and no send fails here. The same fact
+    seen again while fresh is left as it is (``_fresh``)."""
     from ouroboros import capability_evidence as ce
     from ouroboros.retention import get_gc_retention_days
     from ouroboros.utils import utc_now_iso
 
     try:
         key = fact_key(_route_of(target))
-        if not key or value is None and fact not in _facts(key):
+        held = _facts(key).get(fact)
+        if not key or (held is None if value is None else _fresh(held, {**value, "path": _path(target)})):
             return
         root, kept = ce.canonical_evidence_root(), get_gc_retention_days() * 86400.0
         with ce._store_transaction(root):
@@ -445,20 +460,24 @@ def _keep_fact(target: Dict[str, Any], fact: str, value: Optional[Dict[str, Any]
         log.debug("route fact %s not kept", fact, exc_info=True)
 
 
-def route_notes(route: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Settings › Models' facts of a saved route (``ResponseLimitPreview.route_notes``): ``fact`` (``turns`` or
-    ``tools``) with its ``path``, ``seen`` and, for ``tools``, ``source``; none past the GC retention."""
+def route_notes(route: Dict[str, Any], *, drive_root: Any = None,
+                settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Settings › Models' facts of a resolved route in the store at ``drive_root`` under ``settings`` (the preview's
+    own, ``ResponseLimitPreview.route_notes``): ``fact`` (``turns`` or ``tools``) with its ``path``, ``seen`` and, for
+    ``tools``, ``source``; none past the GC retention. A read never moves a date."""
     from ouroboros import capability_evidence as ce
     from ouroboros.retention import get_gc_retention_days
 
-    row, kept = _facts(fact_key(route)), get_gc_retention_days() * 86400.0
+    row, kept = _facts(fact_key(route, settings), drive_root), get_gc_retention_days() * 86400.0
     return [{"fact": name, **row[name]} for name in ("turns", "tools")
             if isinstance(row.get(name), dict) and ce._age_seconds(str(row[name].get("seen") or "")) <= kept]
 
 
 def note_accepted(target: Dict[str, Any], sent: Any) -> None:
     """A copy this local route answered disproves its facts: an ordinary copy whose turns the alternating copy would
-    change, ``turns``; one carrying a tool call or result, ``tools``. A route that holds none reads the snapshot only."""
+    change, ``turns``; one carrying a tool call or result, a ``tools`` fact a refusal made (one a statement or a
+    measurement made stays: a template that drops the catalogue answers such a copy too). A route that holds none reads
+    the snapshot only."""
     from ouroboros.llm_openai_compatible import local_server_route
 
     messages = sent.get("messages") if isinstance(sent, dict) else None
@@ -467,7 +486,7 @@ def note_accepted(target: Dict[str, Any], sent: Any) -> None:
     held = _facts(fact_key(_route_of(target)))
     if "turns" in held and not alternating_layout(target) and alternating_turns(messages)[0] is not messages:
         _keep_fact(target, "turns")
-    if "tools" in held and _tool_rows(messages):
+    if (held.get("tools") or {}).get("source") == REFUSAL and _tool_rows(messages):
         _keep_fact(target, "tools")
 
 

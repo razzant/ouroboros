@@ -101,8 +101,8 @@ const REBUILT_STEPS = {
 const TOOL_STEPS = { server: 'For tools, use a model or build whose chat template supports them.',
     ollama: 'For tools, use a model or tag whose capabilities in Ollama include tools.',
     built_in: 'For tools, use a model file whose chat template supports them.' };
-const TOOL_SOURCES = { refusal: 'Conversation only here: a tool call and its result were refused in every form Ouroboros '
-    + 'can send (seen {seen}); usually the chat template has no tool support.' };
+const TOOL_SOURCES = { refusal: 'A tool call and its result were refused in every form Ouroboros can send (seen {seen}). '
+    + 'Usually the chat template has no tool support, so here the model can only converse.' };
 
 /** The line under a model in Settings › Models about its route's chat template, written into `element` (the overlay
  *  leaves the composed words alone): each fact dated, then its step; empty without one. */

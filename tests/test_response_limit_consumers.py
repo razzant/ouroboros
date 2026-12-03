@@ -483,3 +483,32 @@ def test_the_models_preview_carries_the_route_facts_of_its_own_route(transport):
     assert [(note["fact"], note["path"]) for note in notes] == [("turns", "server")]
     other = _active_main_route({**settings, "OUROBOROS_MODEL": "openai-compatible::other"})
     assert response_limit_preview(root, other, settings=settings)["route_notes"] == []
+
+
+def test_the_models_preview_reads_route_facts_from_its_own_store_under_its_own_settings(transport, tmp_path):
+    """The preview reads the route facts of the store it is given (``drive_root``) under the settings it is given:
+    another root's facts, and a stopped built-in model's file that only those settings name, are found there, never
+    in the process's canonical store or under its global settings (council S5, round 1)."""
+    from ouroboros import local_role_order
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.response_limits import response_limit_preview
+
+    canonical, _client, _sent = transport
+    other = tmp_path / "other-root"
+    (other / "state").mkdir(parents=True)
+    own = {"OUROBOROS_MODEL": "openai-compatible::strict", "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:8080/v1",
+           "OPENAI_COMPATIBLE_API_KEY": "synthetic"}
+    built_in = {**own, "USE_LOCAL_MAIN": True, "LOCAL_MODEL_SOURCE": "/models/saved.gguf", "LOCAL_MODEL_FILENAME": ""}
+    routes = {"server": (_active_main_route(own), own), "built_in": (_active_main_route(built_in), built_in)}
+    keys = {"server": ce.route_fingerprint(provider="openai-compatible", base_url=routes["server"][0]["base_url"],
+                                           model=own["OUROBOROS_MODEL"]),
+            "built_in": ce.route_fingerprint(provider="local", model="/models/saved.gguf")}
+    with ce._store_transaction(other):
+        data = ce._load(other)
+        data[local_role_order.ROUTE_FACTS] = {key: {"turns": {"path": path, "seen": ce.utc_now_iso()}}
+                                              for path, key in keys.items()}
+        assert ce._save(other, data)
+    for path, (route, settings) in routes.items():
+        notes = response_limit_preview(other, route, settings=settings)["route_notes"]
+        assert [(note["fact"], note["path"]) for note in notes] == [("turns", path)], path
+        assert response_limit_preview(canonical, route, settings=settings)["route_notes"] == [], path

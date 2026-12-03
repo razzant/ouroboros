@@ -547,7 +547,9 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     return {"route": {**route, "provider": provider, "base_url": base_url, "options": options or None},
             "response_limit": response, "response_ceiling": ceiling, "window": window_projection(record, under_way=role == "main"),
             "window_route": {**window_route, "route_fp": evidence.route_fp},
-            "window_ack": bool(window_ack), "route_notes": route_notes(route)}
+            "window_ack": bool(window_ack), "route_notes": route_notes(
+                {**route, "provider": provider, "base_url": window_route.get("base_url", "")},
+                drive_root=drive_root, settings=settings)}
 
 
 def response_allowance(model: str, requested: int, *, use_local=False, model_role="", credential_profile_id=None,

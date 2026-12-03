@@ -295,7 +295,8 @@ test('the line about a route\'s chat template says the fact, its date and only t
     assert.match(rebuilt('built_in'), /\(seen 3 Dec\)\. Another file of this model with a newer chat template, where one exists, removes the rebuild\.$/);
     assert.ok(!rebuilt('ollama').includes('official chat template') && !rebuilt('built_in').includes('official chat template'));
     const tools = said([{ fact: 'tools', path: 'ollama', seen, source: 'refusal' }]);
-    assert.match(tools.textContent, /^Conversation only here: .*\(seen 3 Dec\); usually the chat template has no tool support\. For tools, use a model or tag whose capabilities in Ollama include tools\.$/);
+    // The observation first, then what it usually means, then the step (council S5, round 1).
+    assert.match(tools.textContent, /^A tool call and its result were refused in every form Ouroboros can send \(seen 3 Dec\)\. Usually the chat template has no tool support, so here the model can only converse\. For tools, use a model or tag whose capabilities in Ollama include tools\.$/);
     assert.equal(tools.dataset.i18nFmt, 'route note');  // composed through fmt: the overlay leaves it alone
     // Evidence the words do not know, an unreadable date and no facts say nothing at all.
     assert.equal(said([{ fact: 'tools', path: 'server', seen, source: 'something new' }]).textContent, '');
