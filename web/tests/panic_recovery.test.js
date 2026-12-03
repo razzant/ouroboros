@@ -685,6 +685,29 @@ test('the host\'s reason decides the notice: only a failed read speaks; startup 
     }
 });
 
+test('a closed notice stays closed for that host run, through a whole read or a quiet reason, with or without tab storage', (t) => {
+    const READY = (since) => ({ supervisor_ready: true, boot: { tasks_ready: true, since } });
+    const said = (reason, since, complete = false) => ({ ...census([], complete, READY(since)), panic_recovery_reason: complete ? null : reason });
+    const refusing = { getItem: () => null, setItem: () => { throw new Error('QuotaExceededError'); }, removeItem: () => {} };
+    for (const [name, storage] of [['writable', null], ['refusing writes', refusing]]) {
+        const n = noticeTrack();
+        const r = rig(t, { notify: n.notify, extra: { storage: storage || n.storage, isVisible: () => true } });
+        r.panic.snapshot(said('read_failed', 'run-1'), 1);
+        assert.equal(n.told.length, 1, name);
+        n.close(n.told[0]);
+        // Failures that come and go in the same run: a whole read and a quiet reason each end the episode, the close holds.
+        r.panic.snapshot(said(null, 'run-1', true), 2);
+        r.panic.snapshot(said('read_failed', 'run-1'), 3);
+        r.panic.snapshot(said('queue_unowned', 'run-1'), 4);
+        r.panic.snapshot(said('read_failed', 'run-1'), 5);
+        assert.equal(n.told.length, 1, `closed in this run: not told again (${name})`);
+        // A new run of the host is told again.
+        r.panic.snapshot(said('read_failed', 'run-2'), 6);
+        assert.equal(n.told.length, 2, `a new host run is told (${name})`);
+        r.panic.destroy();
+    }
+});
+
 test('an older host that names no completeness is taken as neither whole, incomplete nor stopped', async (t) => {
     const r = rig(t);
     const old = rows => ({ panic_recovery: rows, projects: census([]).projects });
