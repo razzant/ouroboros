@@ -87,11 +87,11 @@ def loaded(slot, size):
                                       handoff(slot))
 
 
-def beating(slot, size, measure="current"):
-    """A macOS heartbeat of the slot's own process and task in its row's handoff, measured now, left ``size`` on it."""
+def beating(slot, size, measure="current", *, at):
+    """A macOS heartbeat of the slot's own process and handoff, measured at a test-chosen monotonic time."""
     conversation_lane.note_carrier_rss(slot, {"rss_bytes": size, "rss_measure": measure, "pid": slot.proc.pid,
-                                              "phase_generation": handoff(slot), "at": time.monotonic()},
-                                       slot.busy_task_id, time.time(), handoff(slot))
+                                              "phase_generation": handoff(slot), "at": at},
+                                       slot.busy_task_id, generation=handoff(slot))
 
 
 def macos(monkeypatch, available_gib=9):
@@ -683,7 +683,6 @@ def test_a_macos_measurement_rides_the_dated_facts_and_darwin_admission_uses_f_t
     assert starts() == 0 and pool_admission.facts()["reason"] == "memory_full"
 
     # 2. Tighter F_tight (< reserve + T) admits 0 while acting == 1 (memory_full), floor = 1 when acting == 0, 0 on critical.
-    loaded(assigning.original, GIB)
     ticks = iter(range(2, 100))
 
     def alarming():
@@ -751,13 +750,15 @@ def test_a_tasks_loaded_context_sizes_its_process_once_before_any_beat_and_the_n
     jumps to ``requested``, whose frame carries it. The next task's small start on the same live process keeps the
     size and is not charged; a replacement in the slot has none, and a late frame of the old process moves neither of
     its sizes."""
+    import datetime as dt
     from types import SimpleNamespace
 
     from ouroboros import cost_projection
-    from supervisor.events_worker_reports import _handle_task_heartbeat
+    from supervisor import events_worker_reports
     from supervisor.worker_chat_lane import pooled_turn_phases
 
     taken = measuring(monkeypatch, 2 * GIB, 4 * GIB)
+    monkeypatch.setattr(conversation_lane, "time", SimpleNamespace(monotonic=iter((10, 20)).__next__))
     monkeypatch.setattr(cost_projection, "live_root_cost_projection", lambda *a, **k: {})
     slot, sent = assigning.original, []
     slot.rss = {"rss_bytes": GIB // 8, "rss_measure": "current"}
@@ -778,10 +779,18 @@ def test_a_tasks_loaded_context_sizes_its_process_once_before_any_beat_and_the_n
 
     del workers.RUNNING["owner"]  # its task_done: the warm process takes the next task
     slot.busy_task_id = "next"
-    workers.RUNNING["next"] = {"task": task("next"), "worker_id": 0, "attempt": 1, "started_at": time.time(),
-                               "last_heartbeat_at": 0.0}
-    _handle_task_heartbeat({"type": "task_heartbeat", "task_id": "next", "phase": "start", "ts": utc_now(),
-                            "_carrier_rss": {"rss_bytes": GIB // 8, "rss_measure": "current"}}, ctx)
+    # The plain beat's wall time must be newer than the start and the last liveness stamp.
+    started_at = 1_700_000_000
+    beat_at = started_at + 1
+    monkeypatch.setattr(events_worker_reports, "time", SimpleNamespace(time=lambda: beat_at + 1))
+    next_meta = {"task": task("next"), "worker_id": 0, "attempt": 1, "started_at": started_at,
+                 "last_heartbeat_at": started_at}
+    workers.RUNNING["next"] = next_meta
+    stamp = dt.datetime.fromtimestamp(beat_at, tz=dt.timezone.utc).isoformat()
+    events_worker_reports._handle_task_heartbeat({
+        "type": "task_heartbeat", "task_id": "next", "phase": "start", "ts": stamp,
+        "_carrier_rss": {"rss_bytes": GIB // 8, "rss_measure": "current"}}, ctx)
+    assert (next_meta["last_heartbeat_at"], slot.rss["task_id"]) == (beat_at, "next")
     assert pool_admission.loaded_size(slot) == 2 * GIB
     assert starts() == 4 and pool_admission.facts()["unsized_processes"] == 0, "a warm process is not fresh"
 
@@ -820,6 +829,8 @@ def test_a_beat_is_never_a_loaded_size_and_a_frame_of_another_process_or_generat
 
     size = {"now": GIB // 8}
     measuring(monkeypatch)
+    # Early beat, loaded reading, growth, smaller resident beat, lifetime peak.
+    monkeypatch.setattr(conversation_lane, "time", SimpleNamespace(monotonic=iter((10, 20, 30, 40, 50)).__next__))
     monkeypatch.setattr(conversation_lane, "carrier_rss",
                         lambda: {"rss_bytes": size["now"], "rss_measure": size.get("measure", "current")})
     monkeypatch.setattr(cost_projection, "live_root_cost_projection", lambda *a, **k: {})
@@ -910,7 +921,7 @@ def test_an_acting_unsized_process_is_charged_its_growth_to_the_loaded_mean_unti
     from ouroboros.engine_facts import engine_pool_line
 
     macos(monkeypatch)
-    beating(assigning.original, GIB // 8)  # a beat of its own task's current row
+    beating(assigning.original, GIB // 8, at=10)  # a beat of its own task's current row
     worker = affirm_ready(workers.Worker(1, Process(501), InputQueue(), busy_task_id="loaded"))
     spare = affirm_ready(workers.Worker(2, Process(502), InputQueue()))
     carrier = affirm_ready(workers.Worker(3, Process(503), InputQueue(), lane="conversation"))
@@ -927,41 +938,48 @@ def test_an_acting_unsized_process_is_charged_its_growth_to_the_loaded_mean_unti
         2 * GIB, "loaded_mean", 1, charge, "memory_room", True)
     queue.persist_queue_snapshot("unsized_charge")
     assert "typical worker 2048 MiB (loaded_mean), 1 acting unsized charged 1.9 GiB" in engine_pool_line(assigning.root)
-    beating(assigning.original, GIB // 8, "peak")
+    beating(assigning.original, GIB // 8, "peak", at=20)
     assert starts() == 3 and pool_admission.facts()["unsized_charge_bytes"] == 2 * GIB, "a peak is no resident"
     assigning.original.busy_task_id = "short"  # a short task this process ran before, never sized
-    beating(assigning.original, 2 * GIB)
+    beating(assigning.original, 2 * GIB, at=30)
     assigning.original.busy_task_id = "owner"
     assert starts() == 3 and pool_admission.facts()["unsized_charge_bytes"] == 2 * GIB, "another task's is no credit"
 
     # A Resume (``_bind_running``): the same task id, attempt, slot and ``started_at``, a new handoff token. T = 2 GiB,
     # 8 GiB of room, the process holding 2 GiB: 4 start when that size is this handoff's, 3 when it is not.
+    import datetime as dt
     from types import SimpleNamespace
 
     from ouroboros import cost_projection
-    from supervisor.events_worker_reports import _handle_task_heartbeat
+    from supervisor import events_worker_reports
 
     monkeypatch.setattr(cost_projection, "live_root_cost_projection", lambda *a, **k: {})
     ctx = SimpleNamespace(DRIVE_ROOT=assigning.root, RUNNING=workers.RUNNING, WORKERS=workers.WORKERS,
                           bridge=SimpleNamespace(push_log=lambda row: None))
+    wall = int(assigning.meta["last_heartbeat_at"])
+    monkeypatch.setattr(events_worker_reports, "time", SimpleNamespace(time=lambda: wall))
 
-    def late(generation):  # a beat of that handoff's endpoint served now, spoken after the row's newest
+    def late(generation, at):  # wall time for liveness is independent of the memory reading's monotonic stamp
+        nonlocal wall
+        wall += 1
         stamped = assigning.meta["last_heartbeat_at"]
-        _handle_task_heartbeat({"type": "task_heartbeat", "task_id": "owner", "phase": "running", "ts": utc_now(),
-                                "_carrier_rss": {"rss_bytes": 2 * GIB, "rss_measure": "current", "pid": 42,
-                                                 "phase_generation": generation, "at": time.monotonic()}}, ctx)
+        spoken = dt.datetime.fromtimestamp(wall, tz=dt.timezone.utc).isoformat()
+        events_worker_reports._handle_task_heartbeat({
+            "type": "task_heartbeat", "task_id": "owner", "phase": "running", "ts": spoken,
+            "_carrier_rss": {"rss_bytes": 2 * GIB, "rss_measure": "current", "pid": 42,
+                             "phase_generation": generation, "at": at}}, ctx)
         assert assigning.meta["last_heartbeat_at"] > stamped, "liveness is the beat's either way"
 
     assigning.meta["phase_generation"] = "g1"
-    beating(assigning.original, 2 * GIB)
+    beating(assigning.original, 2 * GIB, at=40)
     assert starts() == 4 and pool_admission.facts()["unsized_charge_bytes"] == 0, "its own handoff's 2 GiB"
     assigning.meta["phase_generation"] = "g2"
     assert starts() == 3 and pool_admission.facts()["unsized_charge_bytes"] == 2 * GIB, "the recorded g1 beat: none"
-    late("g1")
+    late("g1", 50)
     assert assigning.original.rss["phase_generation"] == "g1" and starts() == 3, "a late g1 beat is refused"
-    late("g2")
+    late("g2", 60)
     assert starts() == 4 and pool_admission.facts()["unsized_charge_bytes"] == 0, "the new handoff's own beat"
-    late("g1")
+    late("g1", 70)
     assert assigning.original.rss["phase_generation"] == "g2" and starts() == 4, "it never displaces the current one"
     park(assigning)
     assert starts() == 4

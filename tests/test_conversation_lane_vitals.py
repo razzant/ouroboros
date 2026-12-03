@@ -87,6 +87,8 @@ def test_a_carried_turn_on_macos_sizes_its_carrier_once_its_context_is_in_it_and
     from supervisor.worker_chat_lane import CarrierTurn
 
     sizes = iter([100 * MIB, 900 * MIB, 950 * MIB])
+    # Early beat, loaded reading, later growth: do not depend on the resolution of the host clock.
+    monkeypatch.setattr(conversation_lane, "time", SimpleNamespace(monotonic=iter((10, 20, 30)).__next__))
     monkeypatch.setattr(conversation_lane, "IS_MACOS", True)
     monkeypatch.setattr(conversation_lane, "os", SimpleNamespace(getpid=lambda: 1007))  # the carrier slot's process
     monkeypatch.setattr(conversation_lane, "carrier_rss",
