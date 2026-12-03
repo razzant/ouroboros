@@ -192,15 +192,16 @@ class _RecoveryLadderMixin:
 
             ev = _wire_rejection(exc)
             unk = _UNKNOWN_FIELD.search(text)
-            if (ev.typed_param and ev.typed_param.rsplit(".", 1)[-1] != "cache") or (
+            if (ev.typed_param and ev.typed_param not in {"cache", "extra_body.cache"}) or (
                 unk and unk.group(1) != "cache"
             ):
                 return None
-            if ev.typed_param.rsplit(".", 1)[-1] != "cache" and not (
+            if ev.typed_param not in {"cache", "extra_body.cache"} and not (
                 unk and unk.group(1) == "cache"
             ) and not re.search(
-                r"(?:['\"`]|(?:extra_body|body)\.)cache(?:['\"`]|\b(?![_-]))"
-                r"|\b(?:parameter|field|property|argument)\s+cache\b",
+                r"(?:^|[\s,(\[{])(?:extra_body\.)?cache(?=\s*[:=])"
+                r"|\b(?:parameter|field|property|argument|supplied)[\s:=]+['\"`]?cache\b(?![_-])"
+                r"|['\"`](?:extra_body\.)?cache['\"`]\s*(?:is\s+not|not\s+supported|not\s+permitted|unknown|unexpected|unrecognized|extra|invalid)",
                 text,
             ):
                 return None
@@ -210,6 +211,7 @@ class _RecoveryLadderMixin:
                 "unsupported",
                 "not supported",
                 "unknown parameter",
+                "unknown field",
                 "unrecognized",
                 "unexpected keyword",
                 "unexpected field",

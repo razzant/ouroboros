@@ -1005,4 +1005,3 @@ def test_direct_openai_projections_normalize_function_rung_and_keep_custom_input
     fn_call = fn_msgs[1]["tool_calls"][0]
     assert fn_call["type"] == "function"
     assert json.loads(fn_call["function"]["arguments"]) == {"raw": raw_cut}
-

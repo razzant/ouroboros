@@ -672,4 +672,3 @@ def test_build_local_candidate_normalizes_malformed_historical_arguments_for_qwe
     assert json.loads(calls[3]["function"]["arguments"]) == {"value": [1, 2]}
     converted = object_tool_arguments(candidate["messages"])
     assert all(isinstance(c["function"]["arguments"], dict) for c in converted[1]["tool_calls"])
-

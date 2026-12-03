@@ -467,15 +467,26 @@ def test_openai_compatible_preserves_string_reasoning_content_including_empty_an
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
         }
         msg, _usage = client._normalize_remote_response(
-            {**compat_target, "provider": other_provider, "usage_model": f"{other_provider}/m"},
-            {**compat_target, "provider": other_provider, "usage_model": f"{other_provider}/m"},
-            skip_cost_fetch=True,
-        ) if False else client._normalize_remote_response(
             resp_dict,
             {**compat_target, "provider": other_provider, "usage_model": f"{other_provider}/m"},
             skip_cost_fetch=True,
         )
         assert "reasoning_content" not in msg
+
+    # Explicit empty reasoning_content="" must NOT trigger </think> display splitting of visible text (B2).
+    resp_empty_rc = {
+        "id": "chatcmpl-c3",
+        "choices": [{"message": {
+            "role": "assistant",
+            "content": "first visible paragraph\n</think>\nsecond paragraph",
+            "reasoning_content": "",
+        }}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    msg_empty, _ = client._normalize_remote_response(resp_empty_rc, compat_target, skip_cost_fetch=True)
+    assert msg_empty["reasoning_content"] == ""
+    assert msg_empty["content"] == "first visible paragraph\n</think>\nsecond paragraph"
+    assert "reasoning" not in msg_empty
 
     # Outbound send preserves string (incl. "") and strips None/non-str + OpenRouter-only metadata.
     history = [
@@ -504,11 +515,20 @@ def test_openai_compatible_preserves_string_reasoning_content_including_empty_an
         )
         assert all("reasoning_content" not in m for m in other_kwargs["messages"])
 
-    # Cross-family switch still strips reasoning_content.
+    # Cross-family switch AND same-gateway different-model switch both strip reasoning_content (B6);
+    # same compatible connection + same model preserves it.
     cross = LLMClient.sanitize_reasoning_on_model_switch(
         history, "openai-compatible::model-a", "anthropic/claude-opus-5.5",
     )
     assert all("reasoning_content" not in m for m in cross)
+    same_gw_other_model = LLMClient.sanitize_reasoning_on_model_switch(
+        history, "openai-compatible::model-a", "openai-compatible::model-b",
+    )
+    assert all("reasoning_content" not in m for m in same_gw_other_model)
+    same_gw_same_model = LLMClient.sanitize_reasoning_on_model_switch(
+        history, "openai-compatible::model-a", "openai-compatible::model-a",
+    )
+    assert same_gw_same_model[1]["reasoning_content"] == "thought 1"
 
 
 def test_normalize_replayed_tool_call_arguments_matrix():
@@ -542,12 +562,21 @@ def test_normalize_replayed_tool_call_arguments_matrix():
         assert json.loads(normalize_tool_call_arguments_json(non_dict)) == expected
 
     deep_truncated = '{"x": ' + "[" * 200_000
-    for bad in ('{"cmd": "python -c', '{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}', '{"x": 1e400}', deep_truncated):
+    lone_surrogate = r'"\ud800"'
+    for bad in ('{"cmd": "python -c', '{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}', '{"x": 1e400}', deep_truncated, lone_surrogate):
         obj = normalize_tool_call_arguments_object(bad)
         assert obj == {"raw": bad}
         encoded = normalize_tool_call_arguments_json(bad)
+        encoded.encode("utf-8")  # must be strictly UTF-8 encodable for physical_candidate_bytes (B7)
         parsed = json.loads(encoded, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
         assert parsed == {"raw": bad}
+
+    # Deeply nested Python dict (~600 levels) must not crash with RecursionError (WARN-3).
+    deep_dict: dict = {"leaf": 1}
+    for _ in range(650):
+        deep_dict = {"a": deep_dict}
+    norm_deep = normalize_tool_call_arguments_object(deep_dict)
+    assert isinstance(norm_deep, dict) and json.dumps(norm_deep, allow_nan=False).encode("utf-8")
 
     canonical = [
         {"role": "assistant", "content": "", "tool_calls": [
@@ -619,4 +648,3 @@ def test_openai_compatible_openrouter_and_anthropic_normalize_malformed_historic
     # Strict JSON dump succeeds (no NaN float leaked).
     json.dumps(anth_messages, allow_nan=False)
     assert history == before
-

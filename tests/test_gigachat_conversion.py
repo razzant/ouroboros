@@ -275,4 +275,3 @@ def test_convert_messages_normalizes_malformed_nondict_and_nan_tool_arguments():
         {"value": [1, 2]},
     ]
     json.dumps(fn_args, allow_nan=False)
-

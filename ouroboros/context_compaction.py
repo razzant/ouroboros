@@ -509,7 +509,7 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]]) -> Counter:
     from ouroboros.llm_messages import normalize_tool_call_arguments_object
 
     def arguments(value: Any) -> Any:
-        return normalize_tool_call_arguments_object(value) if isinstance(value, str) else value
+        return value if isinstance(value, dict) else normalize_tool_call_arguments_object(value)
 
     def content(value: Any) -> Any:
         if isinstance(value, list) and all(isinstance(p, Mapping) and p.get("type") in WIRE_TEXT_TYPES for p in value):

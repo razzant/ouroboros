@@ -130,6 +130,8 @@ class _WireCallState:
     disclosures: Tuple[Mapping[str, Any], ...] = ()
     physical_payload: Optional[Mapping[str, Any]] = None
     logical_payload_sha256: str = ""
+    speculative_cache_drop: bool = False
+    suppress_commit: bool = False
 
 
 _WIRE_CALL_STATE: contextvars.ContextVar[_WireCallState] = contextvars.ContextVar(
@@ -715,8 +717,11 @@ def _wire_rejection(error: Any) -> _WireRejection:
     message = str(node.get("message") or str(error or "")).lower()
     param = typed_param = str(node.get("param") or getattr(error, "param", "") or "").lower()
     if not param and isinstance(body.get("detail"), list):
-        locs = [".".join(str(p) for p in d["loc"]).lower() for d in body["detail"]
-                if isinstance(d, Mapping) and isinstance(d.get("loc"), list) and d["loc"]]
+        locs = [
+            ".".join(str(p) for p in (d["loc"][1:] if str(d["loc"][0]).lower() == "body" else d["loc"])).lower()
+            for d in body["detail"] if isinstance(d, Mapping) and isinstance(d.get("loc"), list) and d["loc"]
+        ]
+        locs = [loc for loc in locs if loc]
         if locs and len({loc.rsplit(".", 1)[-1] for loc in locs}) == 1:
             param = typed_param = locs[0]
     code = str(node.get("code") or getattr(error, "code", "") or "").lower()
@@ -1002,16 +1007,15 @@ def _named_message_reasoning_content(
     if (provider != "openai-compatible" or evidence.status not in {400, 422}
             or not _field_is_present(payload, MESSAGE_REASONING_CONTENT_FIELD)):
         return ""
-    unknown = _UNKNOWN_FIELD.search(low)
-    if (unknown and unknown.group(1) != "reasoning_content") or (
-            evidence.typed_param and evidence.typed_param.rsplit(".", 1)[-1] != "reasoning_content"):
+    unknown, tp = _UNKNOWN_FIELD.search(low), evidence.typed_param
+    valid_tp = tp == "reasoning_content" or (tp.startswith("messages.") and tp.endswith(".reasoning_content"))
+    if (unknown and unknown.group(1) != "reasoning_content") or (tp and not valid_tp):
         return ""
-    named = (evidence.typed_param.rsplit(".", 1)[-1] == "reasoning_content"
-             or (unknown is not None and unknown.group(1) == "reasoning_content")
-             or "reasoning_content" in _error_tokens(low))
+    named = valid_tp or (unknown is not None and unknown.group(1) == "reasoning_content") or "reasoning_content" in _error_tokens(low)
     if not named or (not unknown and not any(m in low for m in _HINT_REFUSAL_MARKERS)):
         return ""
-    return MESSAGE_REASONING_CONTENT_FIELD if (unknown or not _value_implicated(evidence, low) or "extra" in low) else ""
+    extra = "extra_forbidden" in low or "extra inputs" in low
+    return MESSAGE_REASONING_CONTENT_FIELD if (unknown or not _value_implicated(evidence, low) or extra) else ""
 
 
 # A refusal of a request field, said of a cache hint the message or its path names.
@@ -1021,13 +1025,11 @@ _SCHEMA_VALIDATION_MARKERS = ("extra inputs", "extra_forbidden", "input should b
 
 
 def _named_cache_hint(payload: Mapping[str, Any], evidence: _WireRejection, low: str) -> str:
-    """The narrowest prompt-cache hint carrier a refusal names and the request carries, else "".
-
-    A ``ttl`` beside ``cache_control`` names only the ttl keys, a ``tools.N.cache_control`` path
-    only the tool markers, any other ``cache_control`` every marker. A drop that still fails
-    composes into the next one inside the same call; ``prompt_cache_key`` is an ordinary
-    optional field of the loop in ``_classify_action``.
-    """
+    """The narrowest prompt-cache hint carrier a refusal names and the request carries, else ""."""
+    unknown = _UNKNOWN_FIELD.search(low)
+    if (unknown and unknown.group(1) not in {"cache_control", "ttl"}) or (
+            evidence.typed_param and "cache_control" not in evidence.typed_param):
+        return ""
     named = f"{evidence.param} {low}"
     if "cache_control" not in named or not any(marker in low for marker in _HINT_REFUSAL_MARKERS):
         return ""
@@ -1045,14 +1047,14 @@ def _field_less_hint_drop(
     payload: Mapping[str, Any], evidence: _WireRejection, low: str, *, provider: str = "",
 ) -> Optional[Dict[str, Any]]:
     """One marker-free retry for a schema-validation refusal that names no field of ours while
-    the request carries markers (a strict server refusing the one-part text list a marked row
-    became, say). Like every reactive drop it is learned only if that retry succeeds; when it
-    fails too, the markers are gone and the provider's own error stands."""
+    the request carries markers or assistant reasoning_content."""
     if evidence.status not in {400, 422} or not any(marker in low for marker in _SCHEMA_VALIDATION_MARKERS):
         return None
-    if _field_is_present(payload, "cache_control"):
+    if _field_is_present(payload, "cache_control") and (not evidence.typed_param or "content" in evidence.typed_param):
         return _field_drop("cache_control")
-    if provider == "openai-compatible" and _field_is_present(payload, MESSAGE_REASONING_CONTENT_FIELD):
+    if (provider == "openai-compatible" and not evidence.typed_param and not _UNKNOWN_FIELD.search(low)
+            and not _value_implicated(evidence, low)
+            and _field_is_present(payload, MESSAGE_REASONING_CONTENT_FIELD)):
         return _field_drop(MESSAGE_REASONING_CONTENT_FIELD)
     return None
 
@@ -1136,18 +1138,17 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
             for item in existing
         ):
             return None
-        # Blind field-less compound (cache_control failed -> try messages.reasoning_content too):
-        # keep per-call non-learning so working cache hints on Round 1 are never falsely retired.
-        if (pending.action.get("fields") == (MESSAGE_REASONING_CONTENT_FIELD,)
-                and not _named_message_reasoning_content(
-                    registered.candidate.physical_payload(), evidence, evidence.message.lower(),
-                    provider=registered.candidate.accepted_profile.provider)
-                and any(item.source == "pending" and "cache_control" in (item.action.get("fields") or ())
-                        for item in existing)):
-            repaired = registered.candidate.physical_payload()
-            _drop_message_reasoning_content(repaired)
-            _WIRE_CALL_STATE.set(replace(state, current=None, settled=None, physical_payload=copy.deepcopy(repaired)))
-            return repaired
+        # Track speculative blind cache_control drops so a subsequent reasoning_content drop never
+        # promotes unattributed Round-1 cache speculation to durable storage while keeping disclosure honest.
+        phys_cur = registered.candidate.physical_payload()
+        speculative_cache = (
+            pending.action.get("fields") == ("cache_control",)
+            and not _named_cache_hint(phys_cur, evidence, evidence.message.lower())
+        )
+        compound_blind = (
+            pending.action.get("fields") == (MESSAGE_REASONING_CONTENT_FIELD,)
+            and state.speculative_cache_drop
+        )
         applied = WireAppliedAction.reactive(pending, task_local=registered.candidate.task_local)
         applications = (*existing, applied)
         if len(applications) > _MAX_COMPOSED_ACTIONS:
@@ -1169,6 +1170,12 @@ def _plan_retry(evidence: _WireRejection, classify: Any = _classify_action) -> O
             source_payload=registered.source_payload,
             target=registered.target,
         )
+        if speculative_cache or compound_blind:
+            _WIRE_CALL_STATE.set(replace(
+                _WIRE_CALL_STATE.get(),
+                speculative_cache_drop=state.speculative_cache_drop or speculative_cache,
+                suppress_commit=state.suppress_commit or compound_blind,
+            ))
         if template_effort(registered.candidate.physical_payload()) and (
                 pending.action.get("kind") == "set_value"
                 or {"reasoning_effort", NESTED_TEMPLATE_FIELD} & set(pending.action.get("fields") or ())):
@@ -1269,7 +1276,8 @@ def plan_nonlearning_optional_retry(
         return None
     evidence = _wire_rejection(error)
     status, low = evidence.status, evidence.message
-    if status is None or not 400 <= status < 500 or status in _NON_COMPATIBILITY_4XX:
+    if (status is None or not 400 <= status < 500 or status in _NON_COMPATIBILITY_4XX
+            or any(token in evidence.code for token in _NON_COMPATIBILITY_CODE_TOKENS)):
         return None
     provider = str((target or {}).get("provider") or "").strip().lower()
     if (_named_message_reasoning_content(payload, evidence, low, provider=provider)
@@ -1438,6 +1446,8 @@ def finalize_wire_response(
         _WIRE_CALL_STATE.set(state)
     except (TypeError, ValueError):
         _WIRE_CALL_STATE.set(replace(state, settled=None))
+        return
+    if state.suppress_commit:
         return
     try:
         observation = observe_wire_semantics(

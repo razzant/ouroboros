@@ -598,6 +598,30 @@ def test_paired_malformed_and_nondict_replayed_arguments_normalize_before_dispat
     assert messages == before
 
 
+@pytest.mark.parametrize("bad_args", ['{"x": 1e400}', {"x": float("nan")}])
+def test_unpaired_overflow_or_nonfinite_arguments_stay_terminal_in_ollama(install_http, bad_args):
+    """B8 / WARN-2: unpaired 1e400 overflow, non-finite dicts, and duplicate call IDs stay terminal."""
+    from ouroboros.llm_ollama_wire import OllamaUnsupportedRequest
+
+    server = install_http(OllamaHTTP())
+    unpaired = [{"role": "assistant", "content": "", "tool_calls": [
+        {"id": "call1", "type": "function", "function": {"name": "get_value", "arguments": bad_args}}]}]
+    with pytest.raises(OllamaUnsupportedRequest):
+        chat(asynchronous=False, messages=unpaired)
+    assert not server.posts
+
+    dup = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "dup", "type": "function", "function": {"name": "get_value", "arguments": "{}"}},
+            {"id": "dup", "type": "function", "function": {"name": "get_value", "arguments": '{"broken":'}},
+        ]},
+        {"role": "tool", "tool_call_id": "dup", "content": "ok"},
+    ]
+    with pytest.raises(OllamaUnsupportedRequest):
+        chat(asynchronous=False, messages=dup)
+    assert not server.posts
+
+
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])

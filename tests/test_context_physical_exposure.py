@@ -408,3 +408,9 @@ def test_dropped_reasoning_content_and_normalized_malformed_arguments_still_prov
     different[0]["tool_calls"][0]["function"]["arguments"] = '{"raw": "{\\"path\\": \\"other.py"}'
     assert cc.exposed_context_units(canonical, different) == ()
 
+    # Non-string canonical arguments (None, list) also match their normalized wire projections (INFO-1).
+    for non_str in (None, [1, 2]):
+        canon_ns = source("call-ns", "ok")
+        canon_ns[0]["tool_calls"][0]["function"]["arguments"] = non_str
+        [u_ns] = cc.context_units(canon_ns, scope="dialogue")
+        assert cc.exposed_context_units(canon_ns, normalize_replayed_tool_call_arguments(canon_ns)) == (_ref(u_ns),)

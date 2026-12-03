@@ -96,7 +96,7 @@ def native_messages(messages, image_urls=None, *, notice=None):
     """``notice``: the local projection's insertion fact (``llm_messages.project_local_system_prefix``), the one
     witness of a notice the host put in; a message quoting one is the person's text."""
     from ouroboros.llm_messages import (
-        _reject_non_json_constant, normalize_tool_call_arguments_object, project_wire_messages,
+        _decode_strict_json, _strict_json_value_ok, normalize_tool_call_arguments_object, project_wire_messages,
     )
 
     result, names = [], {}
@@ -104,6 +104,7 @@ def native_messages(messages, image_urls=None, *, notice=None):
         image_urls = []
     own = notice.get("message") if isinstance(notice, dict) and notice.get("part") == "own" else None
     projected = project_wire_messages(messages)
+    n_projected = len(projected)
     for index, message in enumerate(projected):
         parts = _content_rows(message["role"], message.get("content"), image_urls, notice_part=index == own)
         row = parts[-1]
@@ -111,26 +112,38 @@ def native_messages(messages, image_urls=None, *, notice=None):
             row["thinking"] = message["reasoning"]
         if message.get("tool_calls"):
             paired_ids = set()
-            for later in projected[index + 1:]:
+            cursor = index + 1
+            while cursor < n_projected:
+                later = projected[cursor]
                 if later.get("role") == "assistant":
                     break
                 if later.get("role") == "tool" and later.get("tool_call_id"):
                     paired_ids.add(later["tool_call_id"])
+                cursor += 1
+            call_id_counts = {}
+            for call in message["tool_calls"]:
+                cid = call.get("id")
+                call_id_counts[cid] = call_id_counts.get(cid, 0) + 1
             row["tool_calls"] = []
             for call in message["tool_calls"]:
                 function = copy.deepcopy(call["function"])
                 args = function.get("arguments", {})
-                if call.get("id") in paired_ids:
+                cid = call.get("id")
+                if cid and cid in paired_ids and call_id_counts.get(cid) == 1:
                     function["arguments"] = normalize_tool_call_arguments_object(args)
                 else:
-                    try:
-                        function["arguments"] = (
-                            json.loads(args, parse_constant=_reject_non_json_constant)
-                            if isinstance(args, str) else args
-                        )
-                    except (ValueError, RecursionError) as error:
-                        raise OllamaUnsupportedRequest("Ollama tool arguments must be valid JSON") from error
-                    if not isinstance(function["arguments"], dict):
+                    if isinstance(args, str):
+                        ok, parsed = _decode_strict_json(args)
+                        if not ok:
+                            raise OllamaUnsupportedRequest("Ollama tool arguments must be valid JSON")
+                        if not isinstance(parsed, dict):
+                            raise OllamaUnsupportedRequest("Ollama tool arguments must be a JSON object")
+                        function["arguments"] = parsed
+                    elif isinstance(args, dict):
+                        if not _strict_json_value_ok(args):
+                            raise OllamaUnsupportedRequest("Ollama tool arguments must be valid JSON")
+                        function["arguments"] = args
+                    else:
                         raise OllamaUnsupportedRequest("Ollama tool arguments must be a JSON object")
                 row["tool_calls"].append({"id": call["id"], "function": function})
                 names[call["id"]] = function["name"]

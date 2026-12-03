@@ -696,7 +696,8 @@ def response_counts(capture: Any, payload: dict) -> Optional[Dict[str, Any]]:
     text, tools = msg.get("content"), msg.get("tool_calls")
     if not tools and isinstance(text, str) and (
             capture.provider == "local" and not msg.get("reasoning_content") or capture.provider == "openai-compatible"
-            and not any(msg.get(key) for key in ("reasoning_content", "reasoning", "reasoning_details"))):
+            and not isinstance(msg.get("reasoning_content"), str)
+            and not any(msg.get(key) for key in ("reasoning", "reasoning_details"))):
         from ouroboros.llm_local import _split_leading_reasoning
 
         text = _split_leading_reasoning(text)[0]

@@ -548,7 +548,9 @@ def test_field_less_422_solo_reasoning_learns_while_compound_cache_plus_reasonin
     assert _has_markers(sent_comp[0]) and _has_reasoning_content(sent_comp[0])
     assert not _has_markers(sent_comp[1]) and _has_reasoning_content(sent_comp[1])
     assert not _has_markers(sent_comp[2]) and not _has_reasoning_content(sent_comp[2])
-    # Compound sequence did NOT poison the store with cache_control or messages.reasoning_content for strict-compound!
+    # Compound sequence keeps honest request_wire disclosure while NOT poisoning the durable store (WARN-1).
+    _m_comp, usage_comp = client._normalize_remote_response(_Response().model_dump(), target_comp, skip_cost_fetch=True)
+    # (Already normalized once above; check directly on the captured call inside scope below.)
     path = evidence_root / "state" / wire.REQUEST_WIRE_STATE_FILE
     store = json.loads(path.read_text(encoding="utf-8"))
     comp_records = [
@@ -559,9 +561,86 @@ def test_field_less_422_solo_reasoning_learns_while_compound_cache_plus_reasonin
     assert comp_records == []
 
 
+def test_fastapi_422_body_prefix_and_echoed_cache_control_and_foreign_path_guards(evidence_root, tmp_path):
+    """CRITICAL-2, CRITICAL-3, B5, WARN-1, WARN-5: FastAPI 422 ['body', <field>] recovers ordinary fields
+    without stripping cache_control; echoed 'cache_control' inside reasoning_content input never poisons
+    cache_control; foreign/value-rejected reasoning_content paths never drop reasoning_content; and blind
+    compound discloses both applied actions honestly while keeping the durable store empty."""
+    client = LLMClient(api_key="unused")
+
+    # CRITICAL-2: FastAPI 422 ['body', 'reasoning_effort'] and ['body', 'prompt_cache_key'] recover while keeping markers.
+    for field in ("reasoning_effort", "prompt_cache_key"):
+        target = _target(model=f"fastapi-{field}")
+        kwargs, _ = _payload(target)
+        body = {"detail": [{"type": "extra_forbidden", "loc": ["body", field], "msg": "Extra inputs are not permitted"}]}
+        sent = []
+        with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / field, task_id=field)):
+            resp = client._create_chat_completion_with_retries(
+                lambda **c: (sent.append(copy.deepcopy(c)),
+                             (_Response() if field not in c else (_ for _ in ()).throw(_Refusal(body, 422))))[1],
+                copy.deepcopy(kwargs), target,
+            )
+            client._normalize_remote_response(resp.model_dump(), target, skip_cost_fetch=True)
+        assert len(sent) == 2 and field not in sent[1] and _has_markers(sent[1]), field
+
+    # CRITICAL-3: Pydantic 422 on messages.2.reasoning_content echoing 'cache_control' drops ONLY reasoning_content.
+    target_echo = {**_target(model="fastapi-echo-cache"), "base_url": "https://echo-gateway.example/v1"}
+    kwargs_echo, _ = _payload(target_echo, _transcript_with_reasoning(sealed=True))
+    echo_422 = {"detail": [{
+        "type": "extra_forbidden",
+        "loc": ["body", "messages", 2, "reasoning_content"],
+        "msg": "Extra inputs are not permitted",
+        "input": "check cache_control in llm_messages.py",
+    }]}
+    sent_echo = []
+    with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "echo", task_id="echo")):
+        resp = client._create_chat_completion_with_retries(
+            lambda **c: (sent_echo.append(copy.deepcopy(c)),
+                         (_Response() if not _has_reasoning_content(c) else (_ for _ in ()).throw(_Refusal(echo_422, 422))))[1],
+            copy.deepcopy(kwargs_echo), target_echo,
+        )
+        client._normalize_remote_response(resp.model_dump(), target_echo, skip_cost_fetch=True)
+    assert len(sent_echo) == 2 and _has_markers(sent_echo[1]) and not _has_reasoning_content(sent_echo[1])
+    assert wire.endpoint_cache_hint_refusal("openai-compatible", target_echo["base_url"]) == ""
+
+    # B5 & WARN-5: value-error echoing 'extra' or foreign ['body', 'foo', 'reasoning_content'] must NOT drop reasoning_content.
+    target_guard = _target(model="fastapi-value-guard")
+    kwargs_guard = client._build_remote_kwargs(
+        copy.deepcopy(target_guard), _transcript_with_reasoning(sealed=False),
+        "high", 512, "auto", None, None, skip_capability_fetch=True,
+    )
+    for err_body in (
+        {"detail": [{"type": "literal_error", "loc": ["body", "messages", 2, "reasoning_content"],
+                     "msg": "Input should be 'approved' (got extra tokens)"}]},
+        {"detail": [{"type": "extra_forbidden", "loc": ["body", "foo", "reasoning_content"],
+                     "msg": "Extra inputs are not permitted"}]},
+    ):
+        with request_wire_call_scope():
+            prepare_wire_payload_for_send(target_guard, kwargs_guard, api_surface="chat.completions")
+            assert plan_wire_retry_from_exception(_Refusal(err_body, 422)) is None
+
+    # WARN-1: blind compound retry preserves honest applied_actions disclosure in usage["request_wire"] with 0 store writes.
+    target_disc = _target(model="strict-compound-disclosure")
+    kwargs_disc, _ = _payload(target_disc, _transcript_with_reasoning(sealed=True))
+    with request_wire_call_scope(), usage_scope(UsageScope(drive_root=tmp_path / "disc", task_id="disc")):
+        resp = client._create_chat_completion_with_retries(
+            lambda **c: (_Response() if not _has_reasoning_content(c) else (_ for _ in ()).throw(_Refusal(UNRELATED, 422))),
+            copy.deepcopy(kwargs_disc), target_disc,
+        )
+        _m, usage_disc = client._normalize_remote_response(resp.model_dump(), target_disc, skip_cost_fetch=True)
+    applied_fields = [f for a in usage_disc["request_wire"]["applied_actions"] for f in ((a.get("action") or {}).get("fields") or ())]
+    assert "cache_control" in applied_fields and wire.MESSAGE_REASONING_CONTENT_FIELD in applied_fields
+    store_after = json.loads((evidence_root / "state" / wire.REQUEST_WIRE_STATE_FILE).read_text(encoding="utf-8"))
+    assert not any(
+        entry.get("profile", {}).get("model") == "strict-compound-disclosure" and entry.get("records")
+        for entry in store_after["profiles"].values()
+    )
+
+
 def test_carrier_less_optional_retry_and_cache_param_guard_both_directions():
-    """D5b & D5d: carrier-less retry repairs messages.reasoning_content only for openai-compatible,
-    and _retry_without_prompt_cache_parameter does not mis-strip extra_body.cache on echoed prose."""
+    """D5b, D5d, CRITICAL-1, B11: carrier-less retry repairs messages.reasoning_content only for
+    openai-compatible and skips policy codes; _retry_without_prompt_cache_parameter accepts all real
+    cache refusal wordings while rejecting echoed prose mentioning 'cache'."""
     from ouroboros.request_wire_recovery import plan_nonlearning_optional_retry
 
     payload = {
@@ -576,14 +655,24 @@ def test_carrier_less_optional_retry_and_cache_param_guard_both_directions():
     repaired = plan_nonlearning_optional_retry(payload, error=err, target={"provider": "openai-compatible"})
     assert repaired is not None and not _has_reasoning_content(repaired)
     assert plan_nonlearning_optional_retry(payload, error=err, target={"provider": "deepseek"}) is None
+    policy_err = _Refusal({"error": {"code": "content_policy_violation", "message": "reasoning_content is not supported"}}, 400)
+    assert plan_nonlearning_optional_retry(payload, error=policy_err, target={"provider": "openai-compatible"}) is None
 
-    # D5d: param="cache" matches only structured param or unknown-parameter wording, not prose mentioning "cache".
+    # D5d + CRITICAL-1: both directions for extra_body.cache stripping.
     client = LLMClient(api_key="unused")
     compat_target = _target()
     base_kwargs = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"cache": {"type": "ephemeral"}}}
-    prose_err = _Refusal({"error": {"message": "messages.1.reasoning_content: input 'check cache' extra forbidden"}}, 422)
-    assert client._retry_without_prompt_cache_parameter(base_kwargs, compat_target, prose_err) is None
-    real_err = _Refusal({"error": {"message": "Unknown parameter: 'cache'", "param": "cache"}}, 400)
-    stripped = client._retry_without_prompt_cache_parameter(base_kwargs, compat_target, real_err)
-    assert stripped is not None and "cache" not in (stripped.get("extra_body") or {})
-
+    for blocked in (
+        _Refusal({"error": {"message": "messages.1.reasoning_content: input 'check cache' extra forbidden"}}, 422),
+        RuntimeError("400 messages.1.reasoning_content: Extra inputs are not permitted (input: 'cache')"),
+    ):
+        assert client._retry_without_prompt_cache_parameter(base_kwargs, compat_target, blocked) is None
+    for allowed in (
+        _Refusal({"error": {"message": "Unknown parameter: 'cache'", "param": "cache"}}, 400),
+        RuntimeError("400 unknown parameter: cache"),
+        RuntimeError("unsupported parameter: cache"),
+        RuntimeError("Unrecognized request argument supplied: cache"),
+        RuntimeError('400 json: unknown field "cache"'),
+    ):
+        stripped = client._retry_without_prompt_cache_parameter(base_kwargs, compat_target, allowed)
+        assert stripped is not None and "cache" not in (stripped.get("extra_body") or {}), allowed

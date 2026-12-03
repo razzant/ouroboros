@@ -642,10 +642,11 @@ class _OpenAICompatibleLaneMixin:
         if provider == "openai-compatible":
             if "reasoning_content" in msg and not isinstance(msg.get("reasoning_content"), str):
                 msg.pop("reasoning_content", None)
-            # Native Ollama and compatible local servers share the built-in lane's reader.
-            # Tool-call history keeps its bytes and gains the common display projection.
-            from ouroboros.llm_local import split_message_reasoning
-            split_message_reasoning(msg)
+            if not isinstance(msg.get("reasoning_content"), str):
+                # Native Ollama and compatible local servers share the built-in lane's reader.
+                # Explicit string reasoning_content (including "") means the server already separated it.
+                from ouroboros.llm_local import split_message_reasoning
+                split_message_reasoning(msg)
         # MiniMax's two continuation carriers stay verbatim, including unknown
         # shapes. Retention does not make an opaque value displayable or portable.
         if provider not in {"deepseek", "minimax", "openai-compatible"}:

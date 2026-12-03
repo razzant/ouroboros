@@ -652,4 +652,3 @@ def test_fallback_assistant_items_normalize_malformed_arguments_without_touching
     assert json.loads(args[1]) == {"raw": '{"cut": 1'}
     assert json.loads(args[2]) == {"raw": '{"x": NaN}'}
     assert json.loads(args[3]) == {"value": [1, 2]}
-

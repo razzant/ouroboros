@@ -87,13 +87,35 @@ def _reject_non_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant: {token}")
 
 
-def _strict_json_value_ok(value: Any) -> bool:
-    """Confirm a decoded or caller-supplied Python object emits strict RFC 8259 JSON (no NaN/Infinity)."""
+def _utf8_ok(text: str) -> bool:
     try:
-        json.dumps(value, ensure_ascii=False, allow_nan=False)
+        text.encode("utf-8")
         return True
-    except (TypeError, ValueError, RecursionError):
+    except UnicodeEncodeError:
         return False
+
+
+def _safe_raw_text(value: Any) -> str:
+    try:
+        text = value if isinstance(value, str) else repr(value)
+    except RecursionError:
+        return "<unrepresentable nested arguments>"
+    return text if _utf8_ok(text) else json.dumps(text, ensure_ascii=True)
+
+
+def _strict_json_dumps(value: Any) -> Optional[str]:
+    """Emit strict UTF-8 RFC 8259 JSON (no NaN/Infinity/lone surrogates), else None."""
+    try:
+        dumped = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        dumped.encode("utf-8")
+        return dumped
+    except (TypeError, ValueError, RecursionError, UnicodeEncodeError):
+        return None
+
+
+def _strict_json_value_ok(value: Any) -> bool:
+    """Confirm a decoded or caller-supplied Python object emits strict UTF-8 RFC 8259 JSON."""
+    return _strict_json_dumps(value) is not None
 
 
 def _decode_strict_json(raw: str) -> Tuple[bool, Any]:
@@ -110,29 +132,41 @@ def normalize_tool_call_arguments_object(raw_args: Any) -> Dict[str, Any]:
     """Project historical function tool-call arguments to a strict-JSON object mapping on a send copy.
 
     Canonical history stays untouched. Empty/missing text becomes ``{}``; valid non-object JSON becomes
-    ``{"value": parsed}``; truncated, malformed, non-finite (NaN/Infinity/overflow) or overly deep inputs
-    become ``{"raw": raw_text}`` without losing the original bytes.
+    ``{"value": parsed}``; truncated, malformed, non-finite (NaN/Infinity/overflow), lone-surrogate, or
+    overly deep inputs become ``{"raw": raw_text}`` without losing the original bytes.
     """
     if raw_args is None:
         return {}
     if isinstance(raw_args, dict):
-        return copy.deepcopy(raw_args) if _strict_json_value_ok(raw_args) else {"raw": repr(raw_args)}
+        dumped = _strict_json_dumps(raw_args)
+        if dumped is not None:
+            try:
+                return json.loads(dumped)
+            except (ValueError, RecursionError):
+                pass
+        return {"raw": _safe_raw_text(raw_args)}
     if isinstance(raw_args, str):
         if not raw_args.strip():
             return {}
         ok, parsed = _decode_strict_json(raw_args)
         if not ok:
-            return {"raw": raw_args}
+            return {"raw": _safe_raw_text(raw_args)}
         return parsed if isinstance(parsed, dict) else {"value": parsed}
-    return {"value": copy.deepcopy(raw_args)} if _strict_json_value_ok(raw_args) else {"raw": repr(raw_args)}
+    dumped = _strict_json_dumps(raw_args)
+    if dumped is not None:
+        try:
+            return {"value": json.loads(dumped)}
+        except (ValueError, RecursionError):
+            pass
+    return {"raw": _safe_raw_text(raw_args)}
 
 
 def normalize_tool_call_arguments_json(raw_args: Any) -> str:
-    """Project historical function tool-call arguments to a strict JSON-object string on a send copy.
+    """Project historical function tool-call arguments to a strict UTF-8 JSON-object string on a send copy.
 
-    A string that already decodes as a strict JSON object is returned byte-identical so valid tool calls
-    never shift prompt-cache prefixes. Empty/missing text becomes ``"{}"``; invalid/non-finite/deep inputs
-    become ``{"raw": ...}``; valid non-object JSON becomes ``{"value": ...}``.
+    A string that already decodes as a strict UTF-8 JSON object is returned byte-identical so valid tool
+    calls never shift prompt-cache prefixes. Empty/missing text becomes ``"{}"``; invalid/non-finite/
+    lone-surrogate/deep inputs become ``{"raw": ...}``; valid non-object JSON becomes ``{"value": ...}``.
     """
     if raw_args is None:
         return "{}"
@@ -140,11 +174,12 @@ def normalize_tool_call_arguments_json(raw_args: Any) -> str:
         if not raw_args.strip():
             return "{}"
         ok, parsed = _decode_strict_json(raw_args)
-        if ok and isinstance(parsed, dict):
+        if ok and isinstance(parsed, dict) and _utf8_ok(raw_args):
             return raw_args
-        envelope = {"value": parsed} if ok else {"raw": raw_args}
-        return json.dumps(envelope, ensure_ascii=False, allow_nan=False)
-    return json.dumps(normalize_tool_call_arguments_object(raw_args), ensure_ascii=False, allow_nan=False)
+        envelope = {"value": parsed} if ok else {"raw": _safe_raw_text(raw_args)}
+        return _strict_json_dumps(envelope) or json.dumps(envelope, ensure_ascii=True, allow_nan=False)
+    obj = normalize_tool_call_arguments_object(raw_args)
+    return _strict_json_dumps(obj) or json.dumps(obj, ensure_ascii=True, allow_nan=False)
 
 
 def normalize_replayed_tool_call_arguments(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -874,7 +909,10 @@ class _MessageShapingMixin:
         the FAMILY produces (and alone can validate) a thinking-block signature."""
         norm = (normalize_model_identity(str(model or "")) or str(model or "")).strip().lower().lstrip("~")
         if "/" in norm:
-            return norm.split("/", 1)[0]
+            prefix = norm.split("/", 1)[0]
+            if prefix == "openai-compatible" or prefix.startswith("openai-compatible@"):
+                return norm
+            return prefix
         return norm
 
     @classmethod
