@@ -1354,12 +1354,19 @@ def _publish_result_refusal_fact(ctx: ToolContext, text: str, reason: str) -> st
 
 
 def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, continue_seats: Any = None,
-                          _resolved_binding: Any = None, **args: Any) -> str:
+                          author_conclusion: Any = None, _resolved_binding: Any = None, **args: Any) -> str:
     from ouroboros.review_continuation import ContinuationRefused
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.review_waiting import publish_delivery
-    from ouroboros.tools.review_collection import collect_change
+    from ouroboros.tools.review_collection import collect_change, conclude_change
 
+    if author_conclusion is not None:  # the author's $0 word on a recorded code review's change (owner 1A)
+        try:
+            if review_reference is None or args or continue_seats is not None:
+                raise ValueError("author_conclusion goes with the exact review_reference alone")
+            return json.dumps(conclude_change(ctx, review_reference, author_conclusion), ensure_ascii=False, indent=2)
+        except (ValueError, LookupError) as exc:
+            return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)], effect="No reviewer was dispatched.")
     if review_reference is None and continue_seats is not None:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", ["continue_seats needs the exact review_reference"],
                                 effect="No reviewer was dispatched.")
@@ -1448,6 +1455,7 @@ def _names(description: str) -> Dict[str, Any]:
 
 def get_tools() -> List[ToolEntry]:
     from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
+    from ouroboros.review_doctrine import CONCLUSION_STATES
     from ouroboros.review_waiting import wake_on_schema
     properties = {
         "wake_on": wake_on_schema(),
@@ -1458,6 +1466,13 @@ def get_tools() -> List[ToolEntry]:
         # The lead fits the direct-OpenAI custom description bound by a few characters (#2628): the seat
         # shape lives in the prose and in parse_selections' $0 refusal, not in this wire's schema clause.
         "continue_seats": {"type": "array", "items": {"type": "object"}, "description": CONTINUE_SEATS_SCHEMA["description"]},
+        # The same bound: its shape lives in this prose and in conclude_change's $0 refusal (Astra RQ1 F12).
+        "author_conclusion": {"type": "object", "description": (
+            "With review_reference alone, $0: {state: " + " | ".join(CONCLUSION_STATES) + ", rationale}: that code "
+            "review's change was given up, merged with no pr_merge receipt, or is in work (again, or beyond the one "
+            "delivery a merge ends). No seat is sent; no verdict, answer, standing, brief or card changes; a window "
+            "that cannot hold the work may show a concluded review's decisions as their list, each reviewer's words "
+            "one read away.")},
         "root": _string("The bound repository: the active workspace or the system repository.",
                         enum=list(ROOTS), default="active_workspace"),
         "workspace_root": _string("A registered folder to review instead (schedule_subagent's workspace_root policy)."),

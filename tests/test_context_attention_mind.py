@@ -493,6 +493,27 @@ def test_size_facts_name_the_change_disputes_parts_and_split_its_decisions_from_
             "records 3; current 3, earlier 9; 1 earlier whole-checkout row uncounted")
 
 
+def test_size_facts_count_a_cuts_decision_list_as_review_decisions_and_say_how_many_records_it_lists():
+    """#4410's facts after owner 1A: a concluded record's decision list (``display: 2``) is the producer kind review
+    decisions, never another delivered row, and the split, from typed meta alone, keeps its decisions' standing and
+    says how many records show as their decision list."""
+    from unittest.mock import patch
+
+    from ouroboros import review_history_view as view
+    from ouroboros import review_resident_rows as resident
+    from ouroboros.context_view_facts import _producer_kind
+    from tests.test_review_index_row import concluded_history, ref
+
+    _history, mandatory = concluded_history()
+    parts = view._change_rows(mandatory, "facts-task")
+    listed = resident.decision_list_row(parts[0], source=ref("cut", {"rows": 3}), position=2)
+    messages = [{"role": "system", "content": "Core."}, {"role": "user", "content": "The assignment."}, listed, *parts[1:]]
+    assert [_producer_kind(messages, i, 1) for i in range(2, len(messages))] == ["review decisions"] * 3
+    with patch.object(resident, "_resident_view", side_effect=AssertionError("decoded")):
+        assert resident.decisions_split(messages) == "records 2 (1 as their decision list); current 5, earlier 0, open 1"
+        assert resident.decisions_split([*messages[:2], *parts]) == "records 2; current 5, earlier 0, open 1"
+
+
 def test_facts_line_counts_each_kind_in_rows_and_names_the_largest_part_once(tmp_path):
     """×N counts what it says, transcript rows: two batches of one call and two results are six rows of tool calls
     and results (Astra rev1 C3, 27.11: the line said ×2). The largest single part is named once: after the kinds

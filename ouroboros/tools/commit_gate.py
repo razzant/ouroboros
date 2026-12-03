@@ -1138,9 +1138,15 @@ def record_bound_commit_success(ctx: ToolContext, commit_message: str, started_a
                                              cwd=ctx.repo_dir).split() if commit_sha else [""]
         except Exception:
             tree, parents = "", []
+        from ouroboros import body_candidate
+        from ouroboros.review_history_view import queue_review_history_context
+
         ledger.note_commit_landing(ledger.ledger_root(ctx), record_id, landing if authored else None, {
             "commit_sha": commit_sha, "tree_sha": tree, "parent_sha": (parents or [""])[0],
-            "author_subject": subject if authored else ""} if commit_sha else None)
+            "author_subject": subject if authored else "",  # a private candidate's: it ends nothing until adopted
+            "candidate_branch": str(body_candidate.descriptor(ctx).get("branch") or "") if body_candidate.is_bound(ctx)
+            else ""} if commit_sha else None)
+        queue_review_history_context(ctx, family="commit")  # the accounts read the landing; no body is news
 
 
 def _read_only_why(ctx, attempt, record, staged):

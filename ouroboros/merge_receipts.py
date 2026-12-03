@@ -60,7 +60,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import review_ledger
-from ouroboros.review_doctrine import public_commit_landings
+from ouroboros.review_doctrine import CONCLUSIONS_KEY, MERGED_UNDER_KEY, public_commit_landings
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
 from ouroboros.update_qualification import commit_summary, merge_qualification
@@ -885,7 +885,9 @@ def project_history_rows(drive_root: Any, rows: List[Dict[str, Any]], receipts_o
 
 
 def _later_review(drive_root: Any, receipt: Dict[str, Any]) -> Dict[str, Any]:
-    """The named record's newer revision and, on FAIL, an exact saved reviewer report for the existing reader."""
+    """The named record's latest revision since the receipt that no note names (a merge kept on the record or the
+    author's word on its change names the revision it wrote; Astra RQ1M M3) and, on FAIL, an exact saved reviewer
+    report for the existing reader."""
     frozen = (receipt.get("review") or {}).get("record") or {}
     if ((receipt.get("outcome") or {}).get("status") != "merged" or not frozen.get("record_id")
             or (frozen.get("state") == "settled" and (frozen.get("verdict") or {}).get("aggregate") == "FAIL")):
@@ -895,10 +897,14 @@ def _later_review(drive_root: Any, receipt: Dict[str, Any]) -> Dict[str, Any]:
     except (OSError, ValueError):
         return {}
     before, after = frozen.get("revision"), current.get("revision")
-    if (current.get("record_id") != frozen["record_id"] or type(before) is not int or type(after) is not int
-            or after <= before):
+    noted = {item.get("revision") for key in (MERGED_UNDER_KEY, CONCLUSIONS_KEY) for item in current.get(key) or []
+             if isinstance(item, dict)}
+    if current.get("record_id") != frozen["record_id"] or type(before) is not int or type(after) is not int:
         return {}
-    evidence = {"kind": "merge_review", "record_id": current["record_id"], "revision": after,
+    reviewed = max((revision for revision in range(before + 1, after + 1) if revision not in noted), default=None)
+    if reviewed is None:
+        return {}
+    evidence = {"kind": "merge_review", "record_id": current["record_id"], "revision": reviewed,
                 "verdict": (current.get("verdict") or {}).get("aggregate") if current.get("state") == "settled" else ""}
     if evidence["verdict"] != "FAIL":
         return evidence

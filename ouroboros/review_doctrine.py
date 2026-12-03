@@ -9,7 +9,8 @@ report is a gap, never a fabricated verification. The fact is not an input to
 Cyber Pro also freezes ``evidence_at_decision`` when the author chooses.
 The ``landing`` field (kind ``commit_landing``) is a different fact, written only after Git succeeds,
 as is the record's ``commit_landings``: each commit that landed under it, against the reviewed tree,
-with the author decision that governed that commit.
+with the author decision that governed that commit. Whether a code record's change ended at all is
+read from such facts (``concluded_records``): a merge receipt, a landing or the author's conclusion.
 """
 
 from __future__ import annotations
@@ -547,7 +548,8 @@ def commit_landing_fact(subject: Any, commit: Any, *, recorded_at: str, decision
     return {"commit_sha": sha, "tree_sha": tree, "parent_sha": str(commit.get("parent_sha") or ""),
             "reviewed_subject": relation, "author_subject": author,
             "author_disposition": str(governed.get("disposition") or ""), "author_reason": str(governed.get("rationale") or ""),
-            "recorded_at": str(recorded_at or "")}
+            "recorded_at": str(recorded_at or ""),
+            **({"candidate_branch": str(commit["candidate_branch"])} if commit.get("candidate_branch") else {})}
 
 
 def landed_record(record: Dict[str, Any], landing: Any, commit: Any, *, recorded_at: str,
@@ -580,6 +582,107 @@ def public_commit_landings(record: Any) -> List[Dict[str, str]]:
              "reviewed_subject": row.get("reviewed_subject") if row.get("reviewed_subject") in _RELATIONS else "unknown"}
             for row in rows if isinstance(row, dict) and _OBJECT_NAME.fullmatch(str(row.get("commit_sha") or ""))
             ] if isinstance(rows, list) else []
+
+
+# The author's own word on a code review's change, kept on the review record beside its findings and never one of
+# their author decisions (``review_collection.conclude_change``): the change was given up, merged where no receipt
+# records it, or is in work (again, or beyond the one delivery a merge ends). Each word is kept, the latest stands.
+CONCLUSIONS_KEY = "author_conclusions"
+CONCLUSION_STATES = ("abandoned", "merged", "in_work")
+# A merge another task's ``pr_merge`` recorded naming this record (``tools/github.py``): what its own work reads.
+MERGED_UNDER_KEY = "merged_under"
+
+
+def _without_revision(fact: Dict[str, Any]) -> Dict[str, Any]:  # the ledger revision a note wrote is custody
+    return {key: value for key, value in fact.items() if key != "revision"}
+
+
+def _when(text: Any) -> Optional[Any]:
+    """An ISO time as an aware UTC moment (a naive one read as UTC), else ``None``: unknown."""
+    from datetime import datetime, timezone
+
+    try:
+        moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+
+
+def concluded_records(drive_root: Any, tasks: Iterable[str], records: Dict[str, Dict[str, Any]],
+                      succeeds: Dict[str, List[str]]) -> Dict[str, Dict[str, Any]]:
+    """The work's code records whose change the data shows ended (owner 1A, 28.11), ``{record id: by what}``: a merged
+    receipt naming the record (on an episode in ``tasks``, or recorded on the record by another task's merge,
+    ``MERGED_UNDER_KEY``), a commit landed under it (on a private body candidate only once an adoption on those
+    episodes took that commit), or its author's own word (``CONCLUSIONS_KEY``). The author's ``in_work`` stands until
+    a later one of those facts; a record still pending, or whose current author decision on its findings is
+    ``partial`` or ``deferred``, stays in work whatever else is true. An earlier round inherits only from an ended head
+    of its checkout's series (``succeeds``), only while no head still in work reaches it, and not past its own word of
+    work unless the head ended after that word. Supersession alone, a folder, a timer or silence concludes nothing; a
+    receipt concludes only the record it names; an unreadable store proves nothing. No verdict, standing, brief or card
+    changes: the window's emergency cut alone reads this."""
+    from ouroboros.task_results import load_task_result
+
+    receipts, adopted = [], set()
+    for task in tasks if drive_root is not None else ():
+        try:
+            row = load_task_result(drive_root, task) or {}
+        except Exception:  # noqa: BLE001 -- an unreadable store proves no merge or adoption
+            continue
+        receipts += [receipt for receipt in row.get("merge_receipts") or [] if isinstance(receipt, dict)]
+        adopted.update(sha for fact in row.get("body_adoptions") or [] if isinstance(fact, dict)
+                       and fact.get("outcome") == "adopted" for sha in [fact.get("commit_sha"), *(fact.get("commits") or [])])
+
+    def in_work(rid: str) -> bool:
+        decision = records[rid].get("author_decision")
+        return records[rid].get("state") != "settled" or (isinstance(decision, dict) and decision.get(
+            "disposition") in {"partial", "deferred"})
+
+    def reopened(rid: str) -> tuple:  # ``(the author's words in order, the latest word of work or -1, its moment)``
+        words = [word for word in records[rid].get(CONCLUSIONS_KEY) or [] if isinstance(word, dict)
+                 and word.get("state") in CONCLUSION_STATES]  # kept in the order said: the latest stands
+        work = max((n for n, word in enumerate(words) if word["state"] == "in_work"), default=-1)
+        return words, work, _when(words[work].get("recorded_at")) if work >= 0 else None
+
+    def ended(rid: str) -> Optional[tuple]:  # ``(moment, fact)``: the latest fact that ended it, after any word of work
+        record = records[rid]
+        facts = [(outcome.get("merged_at"), {"by": "merge_receipt", "pr": receipt.get("number"), "receipt_id": receipt.get(
+            "receipt_id"), "merged_at": outcome.get("merged_at")}) for receipt in receipts
+            if ((receipt.get("review") or {}).get("record") or {}).get("record_id") == rid
+            and (outcome := receipt.get("outcome") or {}).get("status") == "merged"]
+        facts += [(fact.get("merged_at"), {"by": "merge_receipt", **_without_revision(fact)})
+                  for fact in record.get(MERGED_UNDER_KEY) or [] if isinstance(fact, dict)]
+        facts += [(row.get("recorded_at"), {"by": "commit_landing", "commit_sha": row["commit_sha"], "recorded_at": row.get(
+            "recorded_at")}) for row in record.get(COMMIT_LANDINGS_KEY) or [] if isinstance(row, dict)
+            and _OBJECT_NAME.fullmatch(str(row.get("commit_sha") or "")) and (not row.get("candidate_branch")
+                                                                              or row["commit_sha"] in adopted)]
+        words, work, since = reopened(rid)
+        if work >= 0:  # after the author's latest word of work another fact counts only when shown to be later
+            facts = [(at, fact) for at, fact in facts if since is not None and (_when(at) or since) > since]
+        facts += [(word.get("recorded_at"), {"by": "author", **_without_revision(word)}) for word in words[work + 1:]]
+        dated = sorted(((_when(at), n, fact) for n, (at, fact) in enumerate(facts)),
+                       key=lambda item: (item[0] is not None, item[0] or 0, item[1]))
+        return (dated[-1][0], dated[-1][2]) if dated else None
+
+    moments = {rid: found for rid in records if not in_work(rid) and (found := ended(rid)) is not None}
+    concluded = {rid: fact for rid, (_at, fact) in moments.items()}
+    referenced = {earlier for prior in succeeds.values() for earlier in prior if earlier in records}
+
+    def series(head: str) -> set:  # the head and every earlier round of its checkout's series
+        seen, stack = set(), [head]
+        while stack:
+            rid = stack.pop()
+            if rid not in seen:
+                seen.add(rid)
+                stack.extend(earlier for earlier in succeeds.get(rid) or () if earlier in records)
+        return seen
+    heads = [rid for rid in records if rid not in referenced]
+    needed = set().union(*(series(head) for head in heads if head not in concluded))
+    for head in [head for head in heads if head in concluded]:
+        for earlier in sorted(series(head) - needed - set(concluded)):
+            _words, work, since = reopened(earlier)  # its own word of work stands unless the head ended after it
+            if not in_work(earlier) and (work < 0 or None not in (since, moments[head][0]) and moments[head][0] > since):
+                concluded[earlier] = {"by": "earlier_round_of", "record_id": head}
+    return dict(sorted(concluded.items()))
 
 
 def public_card_decision(decision: Any) -> Optional[Dict[str, Any]]:
