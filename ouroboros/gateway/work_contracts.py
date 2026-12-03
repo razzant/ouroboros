@@ -514,3 +514,7 @@ class WorkStateFields(TypedDict):
     works_gaps: List[Dict[str, Any]]  # typed gaps of the work projection.
     panic_recovery: NotRequired[List[PanicRecoveryMember]]  # global pending members, not Main's attention filter
     panic_recovery_complete: NotRequired[bool]  # complete post-readiness census with custody of the saved queue; false or absent: do not offer to return all work
+    # Why the census is not complete, null when it is: "not_ready" (tasks starting), "read_failed" (a census sub-read, a hold
+    # without a durable identity or the saved queue could not be read) before "queue_unowned" (the saved queue is not in
+    # this process's custody: nothing is known about it). Absent (an older host) or unknown: the flag alone decides.
+    panic_recovery_reason: NotRequired[Optional[Literal["not_ready", "read_failed", "queue_unowned"]]]

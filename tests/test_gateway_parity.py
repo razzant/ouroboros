@@ -14,6 +14,7 @@ carries no JSDoc copy of them. What this file pins:
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 from typing import get_args, get_origin, get_type_hints
@@ -714,3 +715,21 @@ def test_quiz_answer_file_contract_shape():
         ann = get_type_hints(cls, include_extras=True)["attachments"]
         assert "QuizAnswerFile" in str(ann), cls.__name__
     assert "QuizAnswerFile" in str(get_type_hints(ChatOutbound, include_extras=True)["attachments"])
+
+
+def test_the_panic_census_reason_is_an_additive_optional_field_beside_its_flag():
+    """#4378: the host says why the Panic list is not whole. One optional field joins ``WorkStateFields`` beside the
+    flag (inherited by ``StateResponse``), nullable, with a closed enum in the derived schema; the flag keeps its shape
+    and the ABI does not move."""
+    from ouroboros.gateway.schema import GATEWAY_ABI_VERSION, json_schema_for
+    from ouroboros.gateway.work_contracts import WorkStateFields
+
+    assert {"panic_recovery_complete", "panic_recovery_reason"} <= _notrequired_fields(WorkStateFields)
+    hints = get_type_hints(StateResponse, include_extras=True)
+    assert _contains_none(hints["panic_recovery_reason"])
+    schema = json_schema_for(StateResponse)
+    assert "panic_recovery_reason" not in schema["required"] and "panic_recovery_complete" not in schema["required"]
+    reason = json.dumps(schema["properties"]["panic_recovery_reason"])
+    assert all(value in reason for value in ('"not_ready"', '"read_failed"', '"queue_unowned"', '"null"')), reason
+    assert schema["properties"]["panic_recovery_complete"] == {"type": "boolean"}
+    assert GATEWAY_ABI_VERSION == "7.0"
