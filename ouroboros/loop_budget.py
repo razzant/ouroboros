@@ -106,43 +106,35 @@ def _check_budget_limits(
     task_cost = float(raw_task_cost) if raw_task_cost is not None else None
 
     if budget_remaining_usd is not None and budget_remaining_usd <= 0 and _next_round_pays(ctx):
+        from ouroboros.consciousness_hold import own_clock_spending_stop
         from ouroboros.host_notice import STEPS, fields
 
-        phrase = "The total budget is spent, so this task stopped before its next paid call."
+        tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+        own_stop = own_clock_spending_stop(tool_ctx, budget_pause.RAIL_GLOBAL_EXHAUSTED, "global")
+        phrase = ("Background consciousness wake-up stopped when the total budget was spent; unseen observations were kept for the next wake."
+                  if own_stop else "The total budget is spent, so this task stopped before its next paid call.")
         finish_reason = f"{phrase} {STEPS['raise_total_budget']}"
-        accumulated_usage["execution_status"] = "failed"
+        accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
         accumulated_usage["reason_code"] = "budget_exhausted"
         if ctx.round_idx <= 1 and not accumulated_usage.get("rounds"):
-            # Its row says the phrase with the step beside it whenever these words are what it publishes.
             accumulated_usage["host_notice_row"] = {"text": phrase, "record": finish_reason, **fields(
-                "budget_exhausted", step="raise_total_budget", details="setting: TOTAL_BUDGET")}  # the key: a detail
+                "budget_exhausted", step="raise_total_budget", details="setting: TOTAL_BUDGET")}
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
-            tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
-            suffix = (
-                _loop()._plan_gate_disclosure(tool_ctx, trace, forced_reason="budget_exhausted")
-                if tool_ctx is not None else ""
-            )
-            _loop()._record_forced_finalization(
-                ctx,
-                trace,
-                reason_code="budget_exhausted",
-                source="host_budget_rejection_before_work",
-                candidate=None,
-            )
+            suffix = _loop()._plan_gate_disclosure(tool_ctx, trace, forced_reason="budget_exhausted") if tool_ctx is not None else ""
+            _loop()._record_forced_finalization(ctx, trace, reason_code="budget_exhausted",
+                                                source="host_budget_rejection_before_work", candidate=None)
             return _loop()._compose_delivery_suffix(finish_reason, suffix), accumulated_usage, trace
+        if own_stop:
+            trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
+            _loop()._finalize_forced_services(ctx, trace)
+            return _loop()._forced_fallback_result(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback")
         # After real work the exhaustion is an exact PAUSE (#1196), not a wrap-up call.
-        budget_pause.request_pause(ctx, rail=budget_pause.RAIL_GLOBAL_EXHAUSTED, scope="global",
-                                   reason_text=finish_reason)
+        budget_pause.request_pause(ctx, rail=budget_pause.RAIL_GLOBAL_EXHAUSTED, scope="global", reason_text=finish_reason)
         return _loop()._forced_final_answer(
-            ctx,
-            prompt=(
-                "[BUDGET LIMIT] Total budget exhausted. Produce your best final answer NOW "
-                "from the verified work so far; clearly mark anything unverified or "
-                "incomplete. An honest best-effort result is the expected outcome here."
-            ),
-            fallback_text=finish_reason,
-            reason_code="budget_exhausted",
-        )
+            ctx, prompt=("[BUDGET LIMIT] Total budget exhausted. Produce your best final answer NOW "
+                         "from the verified work so far; clearly mark anything unverified or incomplete. "
+                         "An honest best-effort result is the expected outcome here."),
+            fallback_text=finish_reason, reason_code="budget_exhausted")
     if cost_ceiling is None or cost_ceiling.state != task_pacing.COST_CEILING_ACTIVE:
         return None
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
@@ -297,18 +289,16 @@ def _check_budget_limits(
             f"({cost_ceiling.basis or 'resolved at task start'}){cap_text}. Budget exhausted."
         )
         accumulated_usage["cost_stop_spend_basis"] = spend_basis
-        budget_pause.request_pause(ctx, rail=budget_pause.RAIL_GRACEFUL_CEILING,
-                                   scope=pause_scope, reason_text=finish_reason, context_view=continuation_view)
-        if not explicit:
-            # Only an explicit profile authored room for a final answer. The fence checks the
-            # wider tree cap and wallet, never a producer allowance (or an inherited number
-            # whose author is unreadable), so a recap here would be paid past it: an actor
-            # without a continuation ends on the host's notice, services finalized first.
-            accumulated_usage.update(execution_status="failed", reason_code="budget_exhausted")
+        from ouroboros.consciousness_hold import own_clock_spending_stop
+        own_stop = own_clock_spending_stop(tool_ctx, budget_pause.RAIL_GRACEFUL_CEILING, pause_scope)
+        if not own_stop:
+            budget_pause.request_pause(ctx, rail=budget_pause.RAIL_GRACEFUL_CEILING,
+                                       scope=pause_scope, reason_text=finish_reason, context_view=continuation_view)
+        if own_stop or not explicit:
+            accumulated_usage.update(execution_status="cancelled" if own_stop else "failed", reason_code="budget_exhausted")
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             _loop()._finalize_forced_services(ctx, trace)
-            return _loop()._forced_fallback_result(ctx, trace, finish_reason, "budget_exhausted",
-                                                   source="budget_host_fallback")
+            return _loop()._forced_fallback_result(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback")
         return _loop()._forced_final_answer(
             ctx,
             prompt=f"[BUDGET LIMIT] {finish_reason} {_loop()._FORCED_BEST_EFFORT_TAIL}",
@@ -559,19 +549,17 @@ def _handle_budget_exceeded(
             else ("manual_same_generation" if replay_safe else "cancel_or_new_run")
         ),
     }
-    if replay_safe:
+    from ouroboros.consciousness_hold import own_clock_spending_stop
+    own_stop = own_clock_spending_stop(ctx.tools._ctx, budget_pause.RAIL_DISPATCH_REFUSED, scope)
+    if replay_safe and not own_stop:
         raise exc
-    if limit_ctx is not None:
-        # A refused dispatch after real work: exact pause (#1196). Ineligible
-        # actors fall through to the terminal projection below, loudly.
-        limit_ctx.tools = ctx.tools
-        limit_ctx.llm_trace = ctx.llm_trace
+    if limit_ctx is not None and not own_stop:
+        limit_ctx.tools, limit_ctx.llm_trace = ctx.tools, ctx.llm_trace
         budget_pause.request_pause(
             limit_ctx, rail=budget_pause.RAIL_DISPATCH_REFUSED, scope=scope,
             reason_text=str(exc), root_task_id=resource_limit["root_task_id"])
-        resource_limit["exact_pause_unavailable"] = str(
-            ctx.accumulated_usage.get("exact_pause_unavailable") or "")
-    ctx.accumulated_usage["execution_status"] = "failed"
+        resource_limit["exact_pause_unavailable"] = str(ctx.accumulated_usage.get("exact_pause_unavailable") or "")
+    ctx.accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
     ctx.accumulated_usage["reason_code"] = "budget_exhausted"
     ctx.accumulated_usage["resource_limit"] = resource_limit
     ctx.llm_trace["resource_limit"] = resource_limit

@@ -244,3 +244,35 @@ def _start_of(own: dict) -> dict:
         return {"started_at": datetime.fromtimestamp(value, tz=timezone.utc).isoformat()}
     except (OverflowError, OSError, ValueError):
         return {}
+
+
+def own_clock_spending_stop(tool_ctx: Any, rail: str, scope: str = "") -> bool:
+    """Whether an own-clock consciousness wake ends as ``Stopped`` on a spending limit instead of parking.
+
+    Applies ONLY to the wake root itself on Total budget or rolling-24h consciousness allowance.
+    Owner Pause, Restart, Panic, technical/authority pauses, model sleep, delegated children, and
+    standalone per-task cost caps keep parking as before (owner 2026-12-03 Q3=A).
+    """
+    from ouroboros.budget_pause import RAIL_DISPATCH_REFUSED, RAIL_GLOBAL_EXHAUSTED, RAIL_GRACEFUL_CEILING
+    from ouroboros.consciousness_authority import is_own_clock_wake
+
+    if tool_ctx is None:
+        return False
+    metadata = getattr(tool_ctx, "task_metadata", None)
+    if not is_own_clock_wake(metadata):
+        return False
+    task_id = str(getattr(tool_ctx, "task_id", "") or "")
+    root_id = str(getattr(tool_ctx, "root_task_id", "") or (metadata.get("root_task_id") if isinstance(metadata, dict) else "") or "")
+    if root_id and task_id and root_id != task_id:
+        return False
+    if rail == RAIL_GLOBAL_EXHAUSTED or (rail == RAIL_DISPATCH_REFUSED and scope == "global"):
+        return True
+    source = str((metadata.get("root_cost_ceiling_source") if isinstance(metadata, dict) else "") or "")
+    return rail in {RAIL_GRACEFUL_CEILING, RAIL_DISPATCH_REFUSED} and source in {"allowance", "both"}
+
+
+def is_budget_stopped_wake(row: Any) -> bool:
+    """True when an own-clock wake ended cleanly on a spending limit without parking in ``budget_pause``."""
+    return (isinstance(row, dict)
+            and str(row.get("reason_code") or "") == "budget_exhausted"
+            and str(row.get("status") or "") in {"cancelled", "failed"})
