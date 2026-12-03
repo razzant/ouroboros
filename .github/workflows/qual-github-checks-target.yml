@@ -1,0 +1,131 @@
+# One-shot QA branch only. Pins identify the reviewed product, not this workflow commit.
+name: GitHub checks target qualification
+'on':
+  push:
+    branches: ['qual/github-checks-4552-32f9']
+permissions:
+  contents: read
+
+env:
+  PRODUCT_SHA: '179e535808ebe3cec07e5047ae2578a948601e46'
+  PRODUCT_TREE: '1912d65d65554e8c1c4f905aa24d327164dccd56'
+
+jobs:
+  target:
+    if: ${{ github.event.created && !github.event.deleted && github.run_attempt == '1' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          persist-credentials: false
+      - name: Verify the reviewed product checkout before loading repository source
+        shell: bash
+        run: |
+          test "$(git rev-parse --verify HEAD)" = "$PRODUCT_SHA"
+          test "$(git rev-parse --verify 'HEAD^{tree}')" = "$PRODUCT_TREE"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.10'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.12.1'
+          enable-cache: false
+          activate-environment: true
+      - name: Fetch the shipped interpreter
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          PYTHON_STANDALONE_DEST="$RUNNER_TEMP/shipped-python" PYTHON_STANDALONE_INTERPRETER_ONLY=1 bash scripts/download_python_standalone.sh
+          echo "OUROBOROS_CI_INTERPRETER=$RUNNER_TEMP/shipped-python/bin/python3" >> "$GITHUB_ENV"
+      - name: Fetch the shipped interpreter (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          & scripts/download_python_standalone.ps1 -Dest "$env:RUNNER_TEMP\shipped-python" -InterpreterOnly
+          "OUROBOROS_CI_INTERPRETER=$env:RUNNER_TEMP\shipped-python\python.exe" >> $env:GITHUB_ENV
+      - name: Sync locked dependencies without installing the checkout
+        shell: bash
+        run: |
+          uv sync --locked --extra browser --group dev --no-install-project --python "$OUROBOROS_CI_INTERPRETER"
+      - name: Run and verify the two mocked checks cases
+        id: fixtures
+        shell: python
+        run: |
+          import json
+          import os
+          import platform
+          import subprocess
+          import sys
+          import tempfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          module = 'tests/test_github_project_target.py'
+          classname = 'tests.test_github_project_target'
+          test = 'test_required_target_is_an_error_then_a_valid_call_has_no_stale_failure'
+          names = [f'{test}[{suffix}]' for suffix in ('github_read-args8-4', 'github_read-args9-3')]
+          nodeids = [f'{module}::{name}' for name in names]
+          temp = Path(os.environ['RUNNER_TEMP'])
+          raw = Path(tempfile.mkdtemp(prefix='gh-checks-', dir=temp))
+          junit = raw / 'junit.xml'
+          # Drop only the conftest calibration trigger in safe_test's child environment.
+          pytest_shim = "import os, sys; import pytest; os.environ.pop('OUROBOROS_TEST_EVIDENCE_ROOT', None); raise SystemExit(pytest.main(sys.argv[1:]))"
+          command = [sys.executable, '-I', '-S', 'scripts/safe_test.py', '--temp-parent', str(temp),
+                     '--evidence-dir', str(raw / 'evidence'), '--timeout', '300', '--',
+                     sys.executable, '-c', pytest_shim, '-n0', '-p', 'no:cacheprovider',
+                     '-o', 'strict_xfail=true', f'--junitxml={junit}', *nodeids]
+          # Only the projection below is public evidence; keep launcher output and JUnit on the runner.
+          try:
+              rc = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+          except OSError:
+              rc = None
+          try:
+              root = ET.parse(junit).getroot()
+          except (ET.ParseError, OSError):
+              root = ET.Element('unavailable')
+          suites = root.findall('testsuite')
+          cases = list(root.iter('testcase'))
+
+          def outcome(name):
+              matches = [case for case in cases if (case.get('classname'), case.get('name')) == (classname, name)]
+              if len(matches) != 1:
+                  return 'duplicate' if matches else 'missing'
+              for tag in ('error', 'failure', 'skipped'):
+                  if matches[0].find(tag) is not None:
+                      return tag
+              return 'passed'
+
+          outcomes = [outcome(name) for name in names]
+          clean = (rc == 0 and root.tag == 'testsuites' and len(suites) == 1
+                   and len(cases) == len(names) and outcomes == ['passed'] * len(names)
+                   and suites[0].get('tests') == str(len(names))
+                   and all(suites[0].get(key) == '0' for key in ('errors', 'failures', 'skipped')))
+          receipt = {
+              'outcome': 'passed' if clean else 'failed',
+              'launcher_exit_code': rc,
+              'junit_cases': dict(zip(nodeids, outcomes)),
+              'product_sha': os.environ['PRODUCT_SHA'],
+              'product_tree': os.environ['PRODUCT_TREE'],
+              'workflow_sha': os.environ['GITHUB_WORKFLOW_SHA'],
+              'run_attempt': int(os.environ['GITHUB_RUN_ATTEMPT']),
+              'os': os.environ['RUNNER_OS'],
+              'python': platform.python_version(),
+          }
+          report = json.dumps(receipt, separators=(',', ':'))
+          (temp / 'gh-checks-target.json').write_text(report + '\n', encoding='utf-8')
+          print(report)
+          sys.exit(0 if clean else 1)
+      - name: Retain only the sanitized qualification receipt
+        if: ${{ !cancelled() && (steps.fixtures.outcome == 'success' || steps.fixtures.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gh-checks-target-${{ runner.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gh-checks-target.json
+          if-no-files-found: error
+          retention-days: 7
