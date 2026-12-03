@@ -301,19 +301,15 @@ class _GigaChatLaneMixin:
                     if tcid and tcname:
                         call_id_to_name[tcid] = tcname
 
+                from ouroboros.llm_messages import normalize_tool_call_arguments_object
+
                 first = tool_calls[0] if isinstance(tool_calls[0], dict) else {}
                 fn = first.get("function") or {}
                 name = str(fn.get("name") or "")
-                args_raw = fn.get("arguments")
-                arguments: Dict[str, Any] = {}
-                if isinstance(args_raw, dict):
-                    arguments = args_raw
-                elif isinstance(args_raw, str) and args_raw.strip():
-                    try:
-                        arguments = json.loads(args_raw)
-                    except Exception:
-                        arguments = {}
-                gmsg["function_call"] = {"name": name, "arguments": arguments}
+                gmsg["function_call"] = {
+                    "name": name,
+                    "arguments": normalize_tool_call_arguments_object(fn.get("arguments")),
+                }
                 last_function_name = name
 
             out.append(gmsg)

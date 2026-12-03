@@ -506,26 +506,42 @@ def test_a_chosen_read_stays_whole_and_an_unaddressable_range_is_never_the_only_
     assert (unasked["result"] in sent[1]["content"]) is not source_saved
 
 
-@pytest.mark.parametrize("engine", ["openai", "gemini"])
+@pytest.mark.parametrize("engine", ["openai", "gemini", "grok"])
 @pytest.mark.parametrize("status", ["completed", "incomplete"])
 def test_the_beyond_window_fact_claims_only_what_the_host_did_and_the_engine_reported(host_world, engine, status):
     """Past its declared window (EDGEREV1 Opus F-C, Neon F10c, Astra 8): the fact names the receipt that crossed it
-    (a completed answer only when it was one), says what the host did since the connection opened, never that nothing
-    was cut, since Gemini's own compression starts at its trigger and no engine reports what it keeps."""
+    (a completed answer only when it was one), says what the host did since this connection opened, never that nothing
+    was cut, since Gemini's own compression starts at its trigger and no engine reports what it keeps. On Grok, which now
+    serves past its window (03.12.2026), the crossing is the host's own text estimate, which counts no audio."""
     from dataclasses import replace
     from ouroboros.live_context_view import beyond_window_fact, record_response_context
     host = host_world.host
-    window = 290_666 if engine == "openai" else 118_000
-    host.model = replace(host.model, facts=replace(host.model.facts, basis="provider", acceptance_can_raise=True,
-                                                 conversation_window_tokens=window))
-    record_response_context(host, "receipt", {"text_input_tokens": window + 1000}, {"input_tokens": window + 1000}, status)
+    window = {"openai": 290_666, "gemini": 118_000, "grok": 80_000}[engine]
+    if engine == "grok":
+        host.model = replace(host.model, facts=replace(host.model.facts, basis="estimator", acceptance_can_raise=False,
+                                                     conversation_window_tokens=window))
+        host._held_input, host._held_status = window, status
+        assert beyond_window_fact(host) is None, "equality is inside the window"
+        host._held_input = window + 1000
+    else:
+        host.model = replace(host.model, facts=replace(host.model.facts, basis="provider", acceptance_can_raise=True,
+                                                     conversation_window_tokens=window))
+        record_response_context(host, "receipt", {"text_input_tokens": window + 1000}, {"input_tokens": window + 1000},
+                                status)
     fact = beyond_window_fact(host)
     assert fact and f"{window + 1000:,}" in fact and "Nothing was cut" not in fact
     assert "removed nothing" not in fact, fact  # a replaced frame is a real removal the fact must not deny (3.10)
     # Its origin and purpose, in the mind's own voice; nothing about what the person asked (EDGEREV E1 Astra 4, Opus F5).
     assert fact.startswith("A host fact for my own planning: ") and "the person" not in fact, fact
     receipt = "a completed answer's receipt" if status == "completed" else "an answer receipt (incomplete)"
-    assert f"{window + 1000:,} tokens by the engine's own count on {receipt} that first crossed" in fact, fact
+    unit = ("units of the host's own estimate (it counts no audio)" if engine == "grok"
+            else "tokens by the engine's own count")
+    assert f"{window + 1000:,} {unit} on {receipt} that first crossed" in fact, fact
+    # True after an earlier physical cut too, and of a transcript that may lack an unrecognised word (GROKMAX F7, Astra 4).
+    assert ("Since this connection opened, the host has cut none of its history to fit that window; whether the engine "
+            "still keeps the earliest words past its window, or compresses them, it does not report.") in fact, fact
+    assert fact.endswith("This room's record keeps every recorded word and memory_read reads it. Folding my memory into "
+                         "my own shorter tellings can help a fresh connection fit."), fact
 
 
 def test_the_retry_latch_opens_for_what_a_fresh_fit_could_use_and_only_for_that(host_world):

@@ -1301,12 +1301,14 @@ def test_provider_probe_matches_endpoint_display_name_and_seeds_verified_limits(
     resp_ack = saved_response_ceiling(isolate_data, provider="openrouter", model="qwen/qwen3.8-27b")
     assert resp_ack["max_output_tokens"] == 131_072
 
-    # Disjoint cpuset slices lease, reject exhaustion, and return deterministically.
+    # Disjoint cpuset slices lease, pause row-free on exhaustion, and return deterministically.
+    from devtools.benchmarks.cybergym.cybergym_dispatch import WorkspaceCustodyPending
+
     c1 = executor._lease_cpuset("ws-1")
     c2 = executor._lease_cpuset("ws-2")
     c3 = executor._lease_cpuset("ws-3")
     assert (c1, c2, c3) == ("0,1", "2,3", "4,5")
-    with pytest.raises(ExecutorFailure, match="slice pool exhausted"):
+    with pytest.raises(WorkspaceCustodyPending):
         executor._lease_cpuset("ws-4")
     executor._release_cpuset("ws-1")
     assert executor._lease_cpuset("ws-4") == "0,1"

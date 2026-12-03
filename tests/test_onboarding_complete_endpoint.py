@@ -161,7 +161,7 @@ def onboarding(monkeypatch, tmp_path):
     monkeypatch.setattr(gw_settings, "_apply_settings_save_side_effects", _side_effects)
     # The starter installer runs in the background after a completed save (tests below).
     monkeypatch.setattr(gw_onboarding, "after_onboarding",
-                        lambda drive_root, ids: calls.setdefault("starter", []).append((drive_root, ids)))
+                        lambda drive_root, ids, **_k: calls.setdefault("starter", []).append((drive_root, ids)))
 
     app = Starlette(routes=[
         Route("/api/onboarding/subagents/preview",
@@ -480,8 +480,8 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
     _install_apart(onboarding)
     good, real_tokens = onboarding.settings_path.read_bytes(), owner_settings.setting_tokens
 
-    def tokens_then_unreadable(document, keys):
-        answer = real_tokens(document, keys)
+    def tokens_then_unreadable(document, keys, *, raw=None):
+        answer = real_tokens(document, keys, raw=raw)
         onboarding.settings_path.write_bytes(good[:-1])
         return answer
 

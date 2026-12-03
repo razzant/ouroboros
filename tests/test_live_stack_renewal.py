@@ -11,7 +11,9 @@ from tests._cases import chosen_rows
 
 
 @pytest.mark.parametrize('engine,thinking', [('openai', False), ('grok', False), ('gemini', False), ('gemini', True)])
-def test_full_stack_host_window_renews_with_pending_canonical_facts(host_world, monkeypatch, engine, thinking):
+def test_full_stack_host_window_growth_carries_pending_canonical_facts(host_world, monkeypatch, engine, thinking):
+    """Provider routes renew past their window and the fresh fit carries the pending fact; Grok, which serves past its
+    window (03.12.2026), takes the same growth and fact on its one connection."""
     async def scenario():
         async with stack(host_world, monkeypatch, engine, thinking=thinking) as run:
             run.wire.say('Synthetic answer before renewal.', complete=False)
@@ -20,9 +22,8 @@ def test_full_stack_host_window_renews_with_pending_canonical_facts(host_world, 
             await run.wait(lambda: any('started showing the screen' in str(r) for r in run.host.messages))
             before = len(run.provider.connections)
             if engine == 'grok':
-                # The declared Grok window is an estimator window; token receipts
-                # cannot change that basis. Add measured canonical text until the
-                # real host growth calculation requests renewal.
+                # The declared Grok window is an estimator window; token receipts cannot change that basis. Add measured
+                # canonical text that would have requested renewal before Grok declared serves_past_window (03.12.2026).
                 text = 'Synthetic pending room evidence. ' * 4500
                 run.mail.put({'text': text, 'msg_id': 'window-growth'})
                 await run.wait(lambda: any(text in str(r) for r in run.host.messages))
@@ -36,9 +37,17 @@ def test_full_stack_host_window_renews_with_pending_canonical_facts(host_world, 
                               'item_id': f'item-{run.wire.number}-{run.wire.responses}',
                               'transcript': 'Synthetic answer before renewal. Finished.'})
             run.wire.complete()
-            await run.wait(lambda: len(run.provider.connections) > before)
+            if engine == 'grok':
+                # The same growth reaches the one serving connection, its facts once each; nothing renews for size.
+                await run.wait(lambda: any(text in json.dumps(v) for v in run.wire.sent))
+                await run.quiet()
+                assert len(run.provider.connections) == before and run.host.state.get('refit') is None
+                assert [sum(needle in json.dumps(v) for v in run.wire.sent)
+                        for needle in ('started showing the screen', text[:200])] == [1, 1]
+            else:
+                await run.wait(lambda: len(run.provider.connections) > before)
             await run.quiet()
-            assert any('started showing the screen' in str(v) for v in run.wire.sent), 'fresh fit must carry the pending fact'
+            assert any('started showing the screen' in str(v) for v in run.wire.sent), 'the serving connection holds the fact'
             assert sum('started showing the screen' in str(r) for r in run.host.messages) == 1
             run.provider.script.append(('say', 'Synthetic conversation after renewal.'))
             await run.owner_says('Synthetic owner after renewal.')
@@ -522,3 +531,96 @@ def test_ordinary_continuation_survives_later_batches(host_world, monkeypatch, r
         assert live.result[1]['execution_status'] == 'ok', live.result
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('excess', ['after-the-seal', 'before-the-seal'])
+def test_a_grok_fold_successor_takes_a_tail_past_its_line(host_world, monkeypatch, excess):
+    """GROKMAX (both seats' main finding): the mind's applied fold earns one successor. Sealed and opened near Grok's
+    line, it then meets an owner row that would put a combined setup past usable: on a route that serves past its window
+    it is adopted with that tail written natively (two opens, one renewal request, its sealed hash unchanged), never
+    closed for size. The same row present before the seal meets the ordinary fit ladder before any socket (here it
+    refuses, and the incumbent keeps serving)."""
+    import threading
+    from dataclasses import replace
+    from ouroboros.live_connections import PreparedConnection
+    from ouroboros.realtime_setup import measure_session_wire
+
+    size = lambda m: (m['estimated_input_tokens'], m['capacity_deficit_tokens'])
+    tails, measure_tail = [], PreparedConnection._measure_tail
+
+    async def measured_tail(lease, tail):  # each catch-up measurement as returned, before adoption rewrites its evidence
+        measured = await measure_tail(lease, tail)
+        if measured is not None:
+            tails.append((measured[0].candidate_raw_sha256, size(measured[1]['fit']['measurement'])))
+        return measured
+    monkeypatch.setattr(PreparedConnection, '_measure_tail', measured_tail)
+
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'grok') as run:
+            host, call, first = run.host, run.call, run.wire
+            await run.quiet()
+            view = host._connection_view
+            initial = await asyncio.to_thread(lambda: measure_session_wire(
+                host, host.plan, host.messages, host.schemas, view._view_session_factory, view._view_session_options,
+                _room_fact=False)[2]['fit']['measurement']['estimated_input_tokens'])
+            reserve = host.model.facts.working_reserve_tokens
+            host.model = replace(host.model, facts=replace(host.model.facts, conversation_window_tokens=initial + reserve + 400))
+            words = 'Synthetic owner words typed while the successor waits. ' * 400  # ~5,600 units, past the 400 left
+            requests, real, allow = [], call.request_renewal, threading.Event()
+            allow.set()
+
+            def counted(*a, **k):
+                if not call.renewing:  # a new renewal (later calls only re-assert the one in progress)
+                    allow.clear()  # its successor's switch waits until the excess has arrived
+                    requests.append(a or k)
+                return real(*a, **k)
+            quiet = call.quiet
+            monkeypatch.setattr(call, 'request_renewal', counted)
+            monkeypatch.setattr(call, 'quiet', lambda: allow.is_set() and quiet())
+            if excess == 'before-the-seal':
+                run.mail.put({'text': words, 'msg_id': 'grok-excess'})
+                await run.wait(lambda: any(words in str(r.get('content')) for r in host.messages))
+                await run.quiet()
+            first.tool('grok-fold', 'compact_context', {'working_note': 'Folded by the mind.', 'keep_unit_ids': []})
+            if excess == 'before-the-seal':
+                # The excess is in the sealed setup's own input: the ordinary fit ladder meets it before any socket
+                # (here it cannot fit the protected owner row and refuses), and the incumbent keeps serving.
+                await run.wait(lambda: refused(run), 60)
+                allow.set()
+                await run.quiet()
+                assert (len(run.provider.connections), len(requests)) == (1, 1), (len(run.provider.connections), requests)
+                return
+            await run.wait(lambda: call.preparing is not None and call.preparing.done(), 60)
+            lease = call.preparing.result()
+            opened = lease.view._prepared_view[0]  # the sealed opening's evidence, before any catch-up
+            sealed = opened['wire_sha256']
+            assert len(run.provider.connections) == 2, 'the successor opened before the excess arrived'
+            if excess == 'after-the-seal':
+                run.mail.put({'text': words, 'msg_id': 'grok-excess'})
+                await run.wait(lambda: any(words in str(r.get('content')) for r in host.messages))
+            allow.set()
+            await run.wait(lambda: host.connection_number == 2 and call.connected.is_set(), 60)
+            await run.quiet()
+            second = run.provider.connections[1]
+            setup = [e for e in second.sent if e.get('type') == 'session.update']
+            items = [e for e in second.sent if e.get('type') == 'conversation.item.create']
+            assert (len(run.provider.connections), len(requests)) == (2, 1), (len(run.provider.connections), requests)
+            assert not any(words in json.dumps(e) for e in setup) and sum(words in json.dumps(e) for e in items) == 1
+            evidence = host._prepared_view[0]
+            assert evidence['wire_sha256'] == sealed != evidence['catchup_measurement_wire_sha256'], evidence
+            # Two pairs, never crossed (GROKREV1 Astra 1): the fold's receipt names the opened wire by its own
+            # measurement and hash; the adopted view keeps the combined estimate with its own catch-up hash.
+            receipt = host.ctx._context_view_receipt
+            assert receipt['status'] == 'applied' and receipt['sent_fit']['wire_sha256'] == sealed
+            assert size(receipt['sent_fit']) == size(opened['fit']['measurement']) and size(opened['fit']['measurement'])[1] == 0
+            combined = size(evidence['fit']['measurement'])
+            assert combined[0] > size(opened['fit']['measurement'])[0] and combined[1] > 0, combined
+            # The adopted pair is the catch-up's own request and measurement, not merely some other hash (GROKREV2 Astra 3).
+            assert (evidence['catchup_measurement_wire_sha256'], combined) == tails[-1], (tails, evidence)
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())
+
+
+def refused(run):
+    return [json.loads(line['raw']) for line in run.journal() if line.get('direction') == 'host'
+            and json.loads(line['raw']).get('type') == 'call.fit_refused']

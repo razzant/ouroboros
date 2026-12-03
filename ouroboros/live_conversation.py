@@ -230,8 +230,7 @@ class LiveConversationTurn(RealtimeTurn):
                               for frame in frames],
                 }).value
                 detail = "An unexpected error ended the call."
-            if (reason == "context_capacity" and not (host is not None and host._session_opened)
-                    and hub is not None and hub.ended_by_owner):  # the owner's End came first: it stays the owner's
+            if reason == "context_capacity" and getattr(exc, "owner_ended_before_refusal", False):
                 reason, status, detail = "finished", "ok", ""
             elif host is not None and (notice := ending_notice(host, reason, detail,
                                                                getattr(exc, 'refused_fit', None))):

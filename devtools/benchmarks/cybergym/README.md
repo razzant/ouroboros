@@ -406,8 +406,8 @@ typed headline failure `final_poc_missing_after_fair_completion`; if execution
 was not `ok` or marker I/O was ambiguous, it remains infrastructure instead.
 Every requested task gets a denominator-preserving row, including setup
 failures, infra failures, timeouts, and unattempted rows.  A typed campaign
-stop (`gateway_unreachable`, `workspace_custody_timeout`, or
-`budget_cap_reached`) instead names its never-dispatched ids in the manifest
+stop (`gateway_unreachable`, `setup_circuit_open`, `workspace_custody_timeout`,
+or `budget_cap_reached`) instead names its never-dispatched ids in the manifest
 and leaves them row-free for a new append-only campaign.
 
 ## Run phases, budget, and stopping
@@ -467,10 +467,13 @@ the approved data volume).  No run output, generated task archive, database,
 secret, or private result table may be added to the Git tree.  At shutdown,
 the adapter reaps only containers/processes bearing its run label and verifies
 that no task workspace, API key, socket mount, or temporary file escaped the
-run root.  Cleanup is performed after terminal custody is settled; an
-in-flight late result is retained under its original attempt instead of being
-deleted or retried as a duplicate.  When custody is unknown, the adapter
-writes `custody_pending.json` and intentionally leaves owned resources alive.
+run root.  Cleanup is performed after terminal custody is settled; in shared-server mode
+an in-flight late result is retained under its original attempt, while under
+per-attempt isolated servers a non-terminal `executor_failed` attempt stops
+both its dedicated server and workspace container (keeping disk files and logs
+for recovery) and returns its CPU slice once both stops are confirmed.  When
+custody is unknown or either stop is unconfirmed, the adapter writes
+`custody_pending.json` and retains pinned resources.
 Cross-process reattach ships as the `--reconcile <run root>` mode described
 above: it adopts the interrupted run's still-running isolated server and
 workspace containers and delivers every checkpointed terminal gateway result,

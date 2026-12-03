@@ -907,7 +907,7 @@
       "record": {"status": "failed", "reason_code": "context_capacity", "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "context_capacity"}}},
       "phase": "error",
       "headline": "Failed",
-      "acceptance_clause": "This model's window is too small for this work."
+      "acceptance_clause": "The next request did not fit this model's context window; the work saved so far is kept."
     },
     {
       "name": "an unreadable handbook the task itself requires says its own sentence",

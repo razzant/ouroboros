@@ -4,15 +4,20 @@ same append lock as the writer and compactor.
 """
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
 import pathlib
+import threading
 import uuid
+from collections import OrderedDict
+from contextlib import suppress
+from itertools import chain
 from typing import Any, Dict, Optional
 
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
-from ouroboros.utils import iter_jsonl_objects, jsonl_append_lock_path, replace_atomic, utc_now_iso
+from ouroboros.utils import iter_jsonl_objects, jsonl_append_lock_path, replace_atomic, utc_now_iso, write_bytes_atomic
 
 log = logging.getLogger(__name__)
 
@@ -30,25 +35,220 @@ _ANNOTATIONS_NAME = "chat_annotations.jsonl"
 # collide with a client id: the browser mints ``msg-<epoch_ms>-<n>`` and non-web
 # ingress ``host-<uuid5>``.
 AGENT_RECEIPT_ID_PREFIX = "agent-steer:"
-# How many synthetic receipts survive a compaction. ``routing_wait`` polls for at
-# most 15 seconds, so every live waiter's row is far inside this window; without a
-# cap a long-lived install would keep the file permanently above the threshold and
-# rewrite the whole of it on every append.
+# Compaction keeps the 64 newest synthetic receipt IDs. This bounds their
+# share of the journal, but does not guarantee coverage for every live waiter.
 _RETAINED_AGENT_RECEIPTS = 64
 _COMPACT_AT_BYTES = 800_000
+_COMPACTION_NAME = "chat_annotations.compaction.json"
+_UNKNOWN_GENERATION = object()
 
 
-def _annotation_index(path: pathlib.Path, *, by_token=False, message_ids=None) -> dict:
-    """``message_ids``: a question about named messages reads only theirs (none named, nothing read). Each message
-    resolves alone (``dialogue_store.annotation_sources``), so a named message's answer is the whole journal's."""
-    if message_ids is not None and not message_ids:
-        return {}
+class _JournalFile:
+    """What this process remembers about the journal it last read.
+
+    ``rows`` are the records of whole lines the file held up to ``consumed`` bytes,
+    with ``by_message`` naming each client id's indices among them; a torn last
+    record (a writer that died between its bytes and its newline) stays unread,
+    so the next read takes it whole instead of stepping over it. ``tail`` is the
+    record of the bytes after the last newline when they already parse as one —
+    the whole-file parser reads them, so a growing read must too — while those
+    bytes stay unconsumed: the writer may not have finished. Our next append starts
+    its own line after them (``_unterminated``); a foreign append can still join them,
+    and this read then agrees with the whole-file parser about the joined line.
+    ``complete_lines`` counts every consumed LF-terminated line, including skips.
+    """
+
+    __slots__ = ("dev", "ino", "size", "mtime_ns", "generation", "consumed", "rows", "tail", "by_message",
+                 "complete_lines")
+
+    def __init__(self, stat, generation, consumed, rows, tail, by_message, *, complete_lines):
+        self.dev, self.ino, self.size, self.mtime_ns = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        self.generation = generation
+        self.consumed, self.rows, self.tail, self.by_message = consumed, rows, tail, by_message
+        self.complete_lines = complete_lines
+
+    def same_file(self, stat, generation) -> bool:
+        return (generation is not _UNKNOWN_GENERATION and self.generation == generation
+                and (self.dev, self.ino) == (stat.st_dev, stat.st_ino))
+
+
+_JOURNALS: "OrderedDict[str, _JournalFile]" = OrderedDict()
+_JOURNAL_LIMIT = 8
+_CACHE_LOCK = threading.RLock()  # the remembered journals are this process's shared state
+
+
+def _after_fork_in_child() -> None:
+    """A worker must not reuse a parent's cache or a lock held by a vanished thread."""
+    global _CACHE_LOCK, _JOURNALS
+    _CACHE_LOCK = threading.RLock()
+    _JOURNALS = OrderedDict()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
+def _compaction_checkpoint(path):
+    """One small disposable hint, never a source of receipts."""
+    try:
+        with path.with_name(_COMPACTION_NAME).open("rb") as handle:
+            raw = handle.read(256)
+        stamp = json.loads(raw) if len(raw) < 256 else None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return _UNKNOWN_GENERATION
+    if (isinstance(stamp, list) and len(stamp) == 4
+            and all(type(value) is int and value >= 0 for value in stamp[:3])
+            and isinstance(stamp[3], str) and len(stamp[3]) == 32):
+        return stamp
+    return _UNKNOWN_GENERATION
+
+
+def _checkpoint_generation(stamp, stat):
+    if stamp is None:
+        return None  # unstamped legacy file; replacements by this writer always have a checkpoint
+    if stamp is _UNKNOWN_GENERATION or stamp[:2] != [stat.st_dev, stat.st_ino] or stamp[2] > stat.st_size:
+        return _UNKNOWN_GENERATION
+    return stamp[3]
+
+
+def _write_compaction_checkpoint(drive_root, stat, generation) -> bool:
+    try:
+        data = json.dumps([stat.st_dev, stat.st_ino, stat.st_size, generation]).encode("ascii")
+        write_bytes_atomic(pathlib.Path(drive_root) / "logs" / _COMPACTION_NAME, data, fsync=True)
+    except OSError:
+        log.debug("Cannot record routing journal compaction checkpoint", exc_info=True)
+        return False
+    return True
+
+
+class _WholeLines:
+    """The handle's lines: a newline-terminated one counts as consumed bytes; the
+    bytes after the last newline are remembered as the tail, never consumed."""
+
+    def __init__(self, handle):
+        self._handle = handle
+        self.consumed = 0
+        self.count = 0
+        self.tail = b""
+
+    def __iter__(self):
+        for raw in self._handle:
+            if self.tail:  # a chunk-iterating handle: rejoin whatever lacked the newline
+                raw, self.tail = self.tail + raw, b""
+            if raw.endswith(b"\n"):
+                self.consumed += len(raw)
+                self.count += 1
+                yield raw
+            else:
+                self.tail = raw
+
+
+def _open_journal(path):
+    """Open the journal for reading (the seam the read-cost checks watch)."""
+    return open(path, "rb")
+
+
+def _remember_journal(key: str, entry: _JournalFile) -> None:
+    _JOURNALS[key] = entry
+    _JOURNALS.move_to_end(key)
+    while len(_JOURNALS) > _JOURNAL_LIMIT:
+        _JOURNALS.popitem(last=False)
+
+
+def _receipt_message_id(row) -> str:
+    return str(row.get("client_message_id") or "")
+
+
+def _message_index(rows, start=0):
+    """Each client id's row indices from ``start``, in append order."""
+    by_message = {}
+    for index in range(start, len(rows)):
+        message_id = _receipt_message_id(rows[index])
+        if message_id:
+            by_message.setdefault(message_id, []).append(index)
+    return by_message
+
+
+def _tail_record(path, raw: bytes):
+    """The record of the bytes after the last newline, under the whole file's
+    parse rules: a complete record without its newline is read, a torn one
+    waits for the bytes that finish its line."""
+    if not raw.strip():
+        return None
+    return next(iter_jsonl_objects(path, _handle=io.BytesIO(raw)), None)
+
+
+def _journal_rows(path):
+    """The journal's records, its unterminated tail and each client id's row
+    indices: read whole once and then only as the file grows.
+
+    The journal is append-only between compactions. The compactor publishes a
+    generation for its replacement before the rename, so inode reuse alone
+    cannot license an incremental read. An unmatched checkpoint never licenses
+    reuse. A vanished file forgets its rows; a read that failed is never
+    remembered as an empty journal.
+    """
+    key = str(path)
+    with _CACHE_LOCK:
+        try:
+            stat = os.stat(path)
+            remembered = _JOURNALS.get(key)
+            if (remembered is not None and remembered.size == stat.st_size
+                    and remembered.mtime_ns == stat.st_mtime_ns
+                    and remembered.same_file(stat, _checkpoint_generation(_compaction_checkpoint(path), stat))):
+                _JOURNALS.move_to_end(key)
+                return remembered.rows, remembered.tail, remembered.by_message
+            handle = _open_journal(path)
+        except FileNotFoundError:
+            _JOURNALS.pop(key, None)
+            rows = list(iter_jsonl_objects(path))  # the retry may see a newly created file
+            return rows, None, _message_index(rows)
+        with handle:
+            current = os.fstat(handle.fileno())
+            generation = _checkpoint_generation(_compaction_checkpoint(path), current)
+            start, complete_lines, rows, by_message = 0, 0, [], {}
+            if (remembered is not None and remembered.same_file(current, generation)
+                    and current.st_size > remembered.size):
+                start, rows, by_message = remembered.consumed, remembered.rows, remembered.by_message
+                complete_lines = remembered.complete_lines
+                handle.seek(start)
+            lines = _WholeLines(handle)
+            new_rows = list(iter_jsonl_objects(path, _handle=lines))
+            tail = _tail_record(path, lines.tail)
+            base = len(rows)
+            rows.extend(new_rows)  # the remembered list grows in place, so its indices stay stable
+            for message_id, indices in _message_index(rows, base).items():
+                by_message.setdefault(message_id, []).extend(indices)
+            _remember_journal(key, _JournalFile(current, generation, start + lines.consumed,
+                                                 rows, tail, by_message,
+                                                 complete_lines=complete_lines + lines.count))
+            return rows, tail, by_message
+
+
+def _frozen(value):
+    """A caller-safe copy of a record's nested data."""
+    if isinstance(value, dict):
+        return {key: _frozen(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_frozen(item) for item in value]
+    return value
+
+
+def _row_copy(row: dict) -> dict:
+    """A caller's copy: the rows this process remembers stay its own."""
+    return {key: _frozen(value) for key, value in row.items()}
+
+
+def _latest_annotation_rows(rows, tail, *, by_token):
+    """Reduce one ordered selection without copying its journal-owned records."""
     latest = {}
-    for row in iter_jsonl_objects(path):
-        message_id = str(row.get("client_message_id") or "")
+    records = chain(rows, (tail,)) if tail is not None else rows
+    for row in records:
+        message_id = _receipt_message_id(row)
         room = row.get("source_chat_id")
-        if message_id and row.get("type") == "chat_annotation" and (room is None or type(room) is int) and (
-                message_ids is None or message_id in message_ids):
+        if message_id and row.get("type") == "chat_annotation" and (room is None or type(room) is int):
             key = (room, message_id)
             if by_token:
                 key += (str(row.get("routing_token") or ""),)
@@ -61,6 +261,27 @@ def _annotation_index(path: pathlib.Path, *, by_token=False, message_ids=None) -
             latest.pop(key, None)
             latest[key] = row
     return latest
+
+
+def _index_snapshot(rows, tail, by_message, *, by_token=False, message_ids=None) -> dict:
+    """Select, reduce and copy while the caller holds the cache lock."""
+    records = rows
+    if message_ids is not None:
+        wanted = message_ids if isinstance(message_ids, (set, frozenset)) else set(message_ids)
+        positions = sorted(index for message_id in wanted for index in by_message.get(message_id, ()))
+        records = (rows[index] for index in positions)
+        if tail is not None and _receipt_message_id(tail) not in wanted:
+            tail = None
+    return {key: _row_copy(row)
+            for key, row in _latest_annotation_rows(records, tail, by_token=by_token).items()}
+
+
+def _annotation_index(path: pathlib.Path, *, by_token=False, message_ids=None) -> dict:
+    """Reduce only the requested messages, in the same order as a whole-journal read."""
+    if message_ids is not None and not message_ids:
+        return {}
+    with _CACHE_LOCK:
+        return _index_snapshot(*_journal_rows(path), by_token=by_token, message_ids=message_ids)
 
 
 def _resolve_annotation_rooms(drive_root, index):
@@ -146,12 +367,15 @@ def owner_row_receipt(role, client_message_id, annotations, chat_id=None, addres
 
 
 def _placed_annotations(root, *, by_token=False, message_ids=None, weak_readers=()):
-    """Resolve all older id-only receipts and readers in one indexed lookup, preserving append order.
-    A row that states an EMPTY ``source_row_address`` was decided unplaced when written: it is never an older receipt."""
+    index = _annotation_index(pathlib.Path(root) / "logs" / _ANNOTATIONS_NAME, by_token=by_token, message_ids=message_ids)
+    return _place_annotation_index(root, index, weak_readers=weak_readers)
+
+
+def _place_annotation_index(root, index, *, weak_readers=()):
+    """Place a copied index in one lookup, preserving append order and stated unplacement."""
     from ouroboros.dialogue_store import annotation_sources
     from ouroboros.store import StoreError
 
-    index = _annotation_index(pathlib.Path(root) / "logs" / _ANNOTATIONS_NAME, by_token=by_token, message_ids=message_ids)
     weak = {key[1] for key in index if key[-1] == ""}  # omitted keys only: a stated-unplaced key is ``None``
     weak.update(weak_readers)
     try:
@@ -192,6 +416,26 @@ def addressed_chat_annotations(root, *, by_token=False, message_ids=None):
     """Only receipts a physical owner row can wear."""
     placed, _ = _placed_annotations(root, by_token=by_token, message_ids=message_ids)
     return {key: row for key, row in placed.items() if key[2]}
+
+
+def addressed_task_receipts(root, task_ids, *, by_token=False) -> dict:
+    """Latest addressed receipts still naming one of ``task_ids`` as its ``target``.
+
+    Select candidate message IDs from one journal snapshot, then reduce all
+    their records before resolving placement and checking the final target.
+    Chronicle coverage uses the latest receipt per source; the legacy owner
+    words carrier keeps the latest receipt of each act with ``by_token=True``.
+    """
+    wanted = {str(task) for task in task_ids}
+    if not wanted:
+        return {}
+    with _CACHE_LOCK:
+        rows, tail, by_message = _journal_rows(pathlib.Path(root) / "logs" / _ANNOTATIONS_NAME)
+        messages = {_receipt_message_id(row) for row in chain(rows, (tail,) if tail is not None else ())
+                    if str(row.get("target") or "") in wanted} - {""}
+        index = _index_snapshot(rows, tail, by_message, by_token=by_token, message_ids=messages)
+    placed, _ = _place_annotation_index(root, index)
+    return {key: row for key, row in placed.items() if key[2] and str(row.get("target") or "") in wanted}
 
 
 def page_receipts(root, message_ids) -> dict:
@@ -297,8 +541,16 @@ def chat_annotation_receipt(drive_root: Any, client_message_id: str, routing_tok
 
 
 def _compact_annotations_locked(drive_root: Any, path: pathlib.Path) -> None:
-    if not path.is_file() or path.stat().st_size < _COMPACT_AT_BYTES:
+    try:
+        stat = path.stat()
+    except OSError:
         return
+    if stat.st_size < _COMPACT_AT_BYTES:
+        return
+    checkpoint = _compaction_checkpoint(path)
+    generation = _checkpoint_generation(checkpoint, stat)
+    if isinstance(generation, str) and stat.st_size < checkpoint[2] + _COMPACT_AT_BYTES:
+        return  # the last writer already checked this generation at that size
     from ouroboros import dialogue_store as ds
 
     # Incomplete history cannot prove an annotation's source is absent. Leave the
@@ -308,7 +560,13 @@ def _compact_annotations_locked(drive_root: Any, path: pathlib.Path) -> None:
     coverage = ds.range_coverage(drive_root, "chat")
     if not coverage["imported"]:
         return
-    index = _annotation_index(path, by_token=True)
+    with _CACHE_LOCK:
+        source_rows, tail, _ = _journal_rows(path)
+        snapshot = _JOURNALS.get(str(path))
+        if snapshot is None or (tail is None and snapshot.consumed < snapshot.size):
+            return  # an untracked retry or unfinished record does not authorize replacement
+        source_count = snapshot.complete_lines + int(tail is not None)
+        index = _latest_annotation_rows(source_rows, tail, by_token=True)
     latest = {key[1]: row for key, row in index.items()}
     kept_receipts = set(sorted(
         (message_id for message_id in latest if message_id.startswith(AGENT_RECEIPT_ID_PREFIX)),
@@ -322,17 +580,41 @@ def _compact_annotations_locked(drive_root: Any, path: pathlib.Path) -> None:
         row for (_room, message_id, _token, _address), row in index.items()
         if message_id in retained_ids or message_id in kept_receipts
     ]
-    tmp = path.with_name(f".{path.name}.tmp.{uuid.uuid4().hex}")
+    if len(rows) == source_count:
+        # A no-op shares its baseline too, without re-encoding the journal.
+        published = generation if isinstance(generation, str) else uuid.uuid4().hex
+        if _write_compaction_checkpoint(drive_root, stat, published) and generation is None:
+            with _CACHE_LOCK:
+                # Adopt the first stamp only for the same snapshot of the unchanged file.
+                if (_JOURNALS.get(str(path)) is snapshot and snapshot.same_file(stat, generation)
+                        and (snapshot.size, snapshot.mtime_ns) == (stat.st_size, stat.st_mtime_ns)):
+                    snapshot.generation = published
+        return
     data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+    generation = uuid.uuid4().hex
+    tmp = path.with_name(f".{path.name}.tmp.{generation}")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        compacted = tmp.stat()
+        # Publish before the rename: a reader of the old file sees a mismatch,
+        # and a reader of the new one never depends on a second publication.
+        if not _write_compaction_checkpoint(drive_root, compacted, generation):
+            return
+        replace_atomic(tmp, path)
     finally:
-        os.close(fd)
-    replace_atomic(tmp, path)
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    with _CACHE_LOCK:
+        _remember_journal(str(path), _JournalFile(compacted, generation, compacted.st_size,
+                                                  rows, None, _message_index(rows),
+                                                  complete_lines=len(rows)))
 
 
 # One owner-routing receipt's fields (#968): its row below, its live frame (`send_routing_ack`) and its history
@@ -340,6 +622,19 @@ def _compact_annotations_locked(drive_root: Any, path: pathlib.Path) -> None:
 ROUTING_DESTINATION_FIELDS = ("project_id", "project_chat_id", "project_name", "target_task_ids", "target_titles")
 ROUTING_RECEIPT_FIELDS = ("source_row_address", "action", "target", "target_label", "status", "routing_token", "cause", "options",
                           "attachment_manifest", "reasoning_effort", *ROUTING_DESTINATION_FIELDS)
+
+
+def _unterminated(fd) -> bool:
+    """Whether the journal ends without a newline: a writer stopped between a record's bytes and its LF, a tail cut
+    by a power loss, or a foreign append. The next record then starts its own line behind one LF, so it never joins
+    those bytes into a line that parses as neither (both records would vanish for every reader, a picker's first
+    claim #198 included); an empty or newline-terminated journal gets the record alone, byte for byte as before.
+    Read on the append's own descriptor under the append lock, so no writer of ours moves the end in between."""
+    size = os.fstat(fd).st_size
+    if not size:
+        return False
+    os.lseek(fd, size - 1, os.SEEK_SET)
+    return os.read(fd, 1) != b"\n"
 
 
 def append_chat_annotation(
@@ -381,6 +676,9 @@ def append_chat_annotation(
     a compare-and-append under the annotations lock: the row is written only
     while the message's CURRENT latest status is in the set — the first-wins
     claim seam of the routing picker (#198). Absent/None keeps plain append.
+
+    A record its writer left without the final newline gets one LF before this
+    record (``_unterminated``), inside the same lock and fsync.
 
     """
     message_id = str(client_message_id or "").strip()
@@ -443,9 +741,9 @@ def append_chat_annotation(
             if require_latest_token is not None and latest.get("routing_token", "") not in require_latest_token:
                 return False
         data = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
         try:
-            view = memoryview(data)
+            view = memoryview(b"\n" + data if _unterminated(fd) else data)
             while view:
                 view = view[os.write(fd, view):]
             os.fsync(fd)

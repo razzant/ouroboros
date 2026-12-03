@@ -883,6 +883,86 @@ def test_a_chained_continue_reads_its_seeded_corpus_once_and_flags_a_rival(tmp_p
         "owner_message_identity_conflict"]
 
 
+def test_a_retained_later_form_reads_once_but_rival_values_are_a_gap(tmp_path):
+    """Read legacy fixture rows without submitting a form or admitting a continuation."""
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources
+
+    opening = {"source": "origin_message", "content": "Summarize the tea menu."}
+    reply = {"card_id": "legacy-tea-card", "pressed_label": "Order tea", "submitted_values": {"tea": "Green tea"}}
+    form = {"source": "owner_mailbox", "content": "Green tea", "msg_id": "tea-1", "reply_to": reply}
+    rival = {**form, "content": "Black tea", "reply_to": {**reply, "submitted_values": {"tea": "Black tea"}}}
+    [same] = owner_corpus_rows({"later": [form]})
+    [different] = owner_corpus_rows({"later": [rival]})
+    assert same["content"] == different["content"]  # the values are beside the same neutral notice
+
+    for metadata in (
+        {"continuation": {"owner_sources": {"original": opening, "later": [form]}}, "owner_corpus": [opening, same]},
+        {"owner_corpus": [opening, form]},
+    ):
+        retained = {"metadata": metadata, "origin_message_text": opening["content"],
+                    "owner_mailbox": {"read_complete": True, "rows": []}}
+        sources = owner_sources(tmp_path, {**retained, "review_evidence": _corpus(same)}, "reader-1")
+        assert sources["gaps"] == []
+        [kept] = sources["later"]
+        assert (kept["source"], kept["content"], kept["reply_to"]) == ("owner_card_input", same["content"], reply)
+        assert "was typed is not recorded" in kept["content"] and "words" not in kept
+
+        conflicting = owner_sources(tmp_path, {**retained, "review_evidence": _corpus(different)}, "reader-1")
+        assert conflicting["gaps"] == ["owner_message_identity_conflict"]
+
+
+@pytest.mark.parametrize("carrier, shape", [
+    ("start-corpus", "press"), ("chained", "press"), ("terminal-corpus", "press"),
+    ("start-corpus", "same-values"), ("chained", "rival-values"), ("mailbox", "rival-values"),
+])
+def test_legacy_card_carriers_agree_only_for_the_same_input(tmp_path, carrier, shape):
+    """Compare retained tea-menu records only; do not submit a card or admit a successor."""
+    import json
+
+    from ouroboros.answer_facts import unrecorded_entry_input
+    from ouroboros.owner_continue import owner_sources
+    from ouroboros.owner_words import _held_twin
+
+    opening = {"source": "origin_message", "content": "Summarize the tea menu."}
+    label, asker, card_id = "Keep this menu", "tea-desk", "card_1234567890abcdef"
+    values = {} if shape == "press" else {"tea": "Green tea"}
+    reply = {"card_id": card_id, "pressed_label": label}
+    if values:
+        reply["submitted_values"] = values
+    previous = {"msg_id": "tea-1", "source": "owner_mailbox" if values else "owner_press",
+                "content": values.get("tea", label), "source_task_id": asker, "reply_to": reply}
+
+    def mail(submitted):
+        return {"kind": "card_input", "msg_id": "tea-1", "text": "A tea menu selection was received.",
+                "card_press": {"card_id": card_id, "task_id": asker, "request_id": "tea-choice",
+                               "submission": {"label": label, "title": "Tea menu", "values": submitted}}}
+
+    next_values = {"tea": "Black tea"} if shape == "rival-values" else values
+    metadata, evidence, rows = {}, {}, [mail(next_values)]
+    if carrier == "chained":
+        metadata["continuation"] = {"owner_sources": {"original": opening, "later": [previous]}}
+    elif carrier == "start-corpus":
+        metadata["owner_corpus"] = [previous]
+    elif carrier == "terminal-corpus":
+        evidence = _corpus(previous)
+    else:
+        rows.insert(0, mail(values))
+    result = {"metadata": metadata, "origin_message_text": opening["content"], "review_evidence": evidence,
+              "owner_mailbox": {"read_complete": True, "rows": [json.dumps(row) for row in rows]}}
+    sources = owner_sources(tmp_path, result, "tea-reader")
+    assert sources["gaps"] == (["owner_message_identity_conflict"] if shape == "rival-values" else [])
+    [kept] = sources["later"]
+    assert kept["source"] == "owner_card_input" and "words" not in kept
+    assert kept["reply_to"].get("submitted_values", {}) == values
+    assert "entered_fields" not in kept["reply_to"]
+    if shape == "press":
+        physical = {"direction": "in", "chat_id": 1, "client_message_id": "tea-1",
+                    "ts": "2040-01-01T00:00:00Z", "text": label, "card_press": rows[0]["card_press"]}
+        projected = {**unrecorded_entry_input(previous), "client_message_id": "tea-1"}
+        assert _held_twin(projected, {"tea": physical}, root=tmp_path) == physical
+        assert not _held_twin({**projected, "content": "A different selection."}, {"tea": physical}, root=tmp_path)
+
+
 def test_malformed_mailbox_chained_and_original_shapes_are_gaps(tmp_path, monkeypatch):
     """Every owner source branch refuses a shape its writer never produces instead of
     ``str()``-promoting it: a mailbox body that is not text, a chained source row that
@@ -1665,12 +1745,13 @@ def test_continue_labels_a_later_unavailable_answer_and_preserves_the_words_arou
 
 @pytest.mark.parametrize("has_snapshot", [True, False])
 def test_continue_reads_the_retained_form_opening(tmp_path, monkeypatch, has_snapshot):
+    import json
     from types import SimpleNamespace
 
     from ouroboros.card_store import owner_press_text, record_submission, write_card
     from ouroboros.loop_messages import _initialize_owner_directives
     from ouroboros.owner_relay import origin_snapshot, owner_row_source
-    from ouroboros.owner_words import owner_words_contain
+    from ouroboros.owner_words import cited_owner_basis, owner_words_contain
     from ouroboros.projects_registry import bind_task_to_project, create_project, project_binding_for_task
     from supervisor.continuation_admission import admit_continuation
 
@@ -1702,14 +1783,22 @@ def test_continue_reads_the_retained_form_opening(tmp_path, monkeypatch, has_sna
     retained = project_binding_for_task(tmp_path, successor["id"])
     assert retained["source_ref"] == ref and retained["source_text"] == display
     assert retained["source_input"] == bound["source_input"] == snapshot["input"]
-    assert "Owner's original instruction (verbatim):\nline one\nline two\n2" in successor["text"]
-    assert '"notes": "line one\\nline two", "copies": 2' in successor["text"]
+    order = successor["text"]
+    card_id = card["card_id"]
+    assert "was typed is not recorded" in order and "Owner's original instruction (verbatim):" not in order
+    data = f"[Host record: submitted fields (JSON): {json.dumps(values, ensure_ascii=False)}; independently entered fields: not recorded]"
+    assert order.splitlines().count(data) == 1
     ctx = SimpleNamespace(task_metadata=successor["metadata"], drive_root=tmp_path)
     _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
     [row] = ctx._owner_directives
-    assert row["source"] == "owner_mailbox" and row["row_sha256"] == ref["row_sha256"] and row["ts"] == ref["ts"]
-    assert row["reply_to"]["submitted_values"] == values and row["reply_to"]["pressed_label"] == label
-    assert owner_words_contain(ctx, values["notes"]) and not owner_words_contain(ctx, label)
+    assert row["source"] == "owner_card_input" and row["row_sha256"] == ref["row_sha256"] and row["ts"] == ref["ts"]
+    assert (row["chat_id"], row["client_message_id"]) == (str(ref["chat_id"]), ref["client_message_id"])
+    target = row["reply_to"]
+    assert target["address"] == f"card {card_id} of task {asker}" and target["card_id"] == card_id
+    assert target["submitted_values"] == values and target["pressed_label"] == label
+    assert "entered_fields" not in target and "basis" not in row and "cited" not in row
+    for text in (values["notes"], str(values["copies"]), label):
+        assert not owner_words_contain(ctx, text) and cited_owner_basis(ctx, text)[0] is None
 
 
 @pytest.mark.parametrize("conflict", [None, "selection", "quiz_id", "comment"],

@@ -95,28 +95,57 @@ def _content_rows(role, content, image_urls, notice_part=False):
 def native_messages(messages, image_urls=None, *, notice=None):
     """``notice``: the local projection's insertion fact (``llm_messages.project_local_system_prefix``), the one
     witness of a notice the host put in; a message quoting one is the person's text."""
-    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.llm_messages import (
+        _decode_strict_json, _strict_json_value_ok, normalize_tool_call_arguments_object, project_wire_messages,
+    )
 
     result, names = [], {}
     if image_urls is None:
         image_urls = []
     own = notice.get("message") if isinstance(notice, dict) and notice.get("part") == "own" else None
-    for index, message in enumerate(project_wire_messages(messages)):
+    projected = project_wire_messages(messages)
+    n_projected = len(projected)
+    for index, message in enumerate(projected):
         parts = _content_rows(message["role"], message.get("content"), image_urls, notice_part=index == own)
         row = parts[-1]
         if message.get("reasoning"):
             row["thinking"] = message["reasoning"]
         if message.get("tool_calls"):
+            paired_counts = {}
+            cursor = index + 1
+            while cursor < n_projected:
+                later = projected[cursor]
+                if later.get("role") == "assistant":
+                    break
+                if later.get("role") == "tool" and later.get("tool_call_id"):
+                    tid = later["tool_call_id"]
+                    paired_counts[tid] = paired_counts.get(tid, 0) + 1
+                cursor += 1
+            call_id_counts = {}
+            for call in message["tool_calls"]:
+                cid = call.get("id")
+                call_id_counts[cid] = call_id_counts.get(cid, 0) + 1
             row["tool_calls"] = []
             for call in message["tool_calls"]:
                 function = copy.deepcopy(call["function"])
                 args = function.get("arguments", {})
-                try:
-                    function["arguments"] = json.loads(args) if isinstance(args, str) else args
-                except json.JSONDecodeError as error:
-                    raise OllamaUnsupportedRequest("Ollama tool arguments must be valid JSON") from error
-                if not isinstance(function["arguments"], dict):
-                    raise OllamaUnsupportedRequest("Ollama tool arguments must be a JSON object")
+                cid = call.get("id")
+                if cid and paired_counts.get(cid) == 1 and call_id_counts.get(cid) == 1:
+                    function["arguments"] = normalize_tool_call_arguments_object(args)
+                else:
+                    if isinstance(args, str):
+                        ok, parsed = _decode_strict_json(args)
+                        if not ok:
+                            raise OllamaUnsupportedRequest("Ollama tool arguments must be valid JSON")
+                        if not isinstance(parsed, dict):
+                            raise OllamaUnsupportedRequest("Ollama tool arguments must be a JSON object")
+                        function["arguments"] = parsed
+                    elif isinstance(args, dict):
+                        if not _strict_json_value_ok(args):
+                            raise OllamaUnsupportedRequest("Ollama tool arguments must be valid JSON")
+                        function["arguments"] = args
+                    else:
+                        raise OllamaUnsupportedRequest("Ollama tool arguments must be a JSON object")
                 row["tool_calls"].append({"id": call["id"], "function": function})
                 names[call["id"]] = function["name"]
         if message["role"] == "tool":
@@ -321,7 +350,9 @@ class Reply:
             normalized = native_error_body(frame)
             if normalized is frame:
                 normalized = {"error": {"message": str(frame["error"]), "type": "ollama_stream_error"}}
-            raise ProviderStreamError(normalized)
+            error = ProviderStreamError(normalized)
+            error.adapter_typed_body = True  # its code and type are this adapter's reading of the frame's words
+            raise error
         if frame.get("done") is True:
             self.final = frame
             self._terminal_usage(frame)

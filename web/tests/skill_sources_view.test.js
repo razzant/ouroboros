@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createSkillSources, renderSourceRow, sourceHealthHtml, unconfirmedHubRows } from '../modules/skill_sources_view.js';
 import { choiceCardsHtml, trustChoices } from '../modules/skill_dialogs.js';
 import { applyPayload } from '../modules/i18n.js';
+import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/skills_v4/${name}`, import.meta.url), 'utf8'));
@@ -43,6 +44,21 @@ test('Sources keeps a door focused during a pending return read, without taking 
     finish(SOURCES);
     await pending;
     assert.equal(document.activeElement, elsewhere, 'a late read leaves another focused control alone');
+    view.destroy();
+});
+
+// Where each footer door leads (#4373 item 8): Made here and the skills folder's own page stay in Extensions (the
+// chevron), Permissions and checks leaves for Settings (↗).
+test("Sources' footer doors say where each leads: two stay in Extensions, Permissions leaves", async (t) => {
+    const { mount } = setup(t);
+    const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
+        catalog: async () => CATALOG, installedSkills: () => [] } });
+    await view.show({});
+    const kind = (action) => {
+        const sign = mount.querySelector(`[data-source-action="${action}"]`).querySelector('.ui-door-sign');
+        return sign ? (sign.hasAttribute('data-out') ? 'out' : 'in') : 'none';
+    };
+    assert.deepEqual(['made_here', 'auto_grant', 'skill_sources'].map(kind), ['in', 'out', 'in']);
     view.destroy();
 });
 
@@ -129,20 +145,25 @@ test('what a source could not offer is a warning count that opens to the exact r
     assert.doesNotMatch(renderSourceRow(source('ouroboros-community'), { health: health('ouroboros-community') }), /skills-source-problems/);
 });
 
-test('a row a build supplied says so; it keeps its trust value and ⋮ like any other', () => {
+test('a row a build supplied says so; it keeps its trust value and ⋯ like any other', () => {
     const managed = renderSourceRow({ ...source('ouroboros'), managed: true });
     assert.match(managed, /data-tone="neutral">Set by your organization</);
     assert.match(managed, /data-source-action="trust"/);
-    assert.match(managed, /data-source-menu="ouroboros"/);
+    // Its More is the shell's one ⋯, its name also its tooltip (owner decision 27.11.2026), read from the drawn button.
+    const shown = drawn(managed);
+    assert.deepEqual(moreTriggerFaults(shown), []);
+    const more = shown.querySelector('[data-source-menu="ouroboros"]');
+    assert.ok(more.className.includes('skills-card-menu-trigger') && /^More actions for /.test(more.getAttribute('aria-label')));
+    assert.deepEqual([more.getAttribute('aria-haspopup'), more.getAttribute('aria-expanded')], ['menu', 'false'], 'it opens a menu, drawn shut');
     assert.ok(SOURCES.every((row) => !row.managed), 'an owner’s own list has no such row');
     assert.doesNotMatch(renderSourceRow(source('ouroboros')), /Set by your organization/);
 });
 
 test('trust is a setting on the right, marked suggested until the owner confirms the hub rows', () => {
     const suggested = renderSourceRow(source('ouroboros'), {});
-    assert.match(suggested, /class="[^"]*skills-trust-value is-suggested[^"]*" data-source-action="trust" data-source-id="ouroboros"[^>]*>Installs without review \(suggested\) ›</);
+    assert.match(suggested, /class="[^"]*skills-trust-value is-suggested[^"]*" data-source-action="trust" data-source-id="ouroboros"[^>]*>Installs without review \(suggested\)<span class="ui-door-sign" aria-hidden="true"><svg /);
     const confirmed = renderSourceRow(source('clawhub'), {});
-    assert.match(confirmed, /class="[^"]*skills-trust-value[^"]*" data-source-action="trust"[^>]*>Reviews each skill ›</);
+    assert.match(confirmed, /class="[^"]*skills-trust-value[^"]*" data-source-action="trust"[^>]*>Reviews each skill<span class="ui-door-sign" aria-hidden="true"><svg /);
     assert.deepEqual(unconfirmedHubRows(SOURCES).map((row) => row.id), ['ouroboros', 'ouroboros-community']);
     assert.deepEqual(unconfirmedHubRows(SOURCES.map((row) => ({ ...row, confirmed: true }))), []);
 });
@@ -221,7 +242,7 @@ test('Sources counts each row from its own read list and Built in from the whole
         assert.match(facts('ouroboros-community'), /^github\.com\/razzant\/OuroborosHub at main · couldn’t be read: GitHub didn/);
         assert.doesNotMatch(facts('ouroboros-community'), /count not read/);
         // The installed list arrives: Built in counts its built-in rows (a queued install is not one yet), and the footer
-        // its skills made here; only those words change, so every row and its ⋮ (an open menu's anchor) stay mounted.
+        // its skills made here; only those words change, so every row and its ⋯ (an open menu's anchor) stay mounted.
         const mounted = (selector) => [...mount.querySelectorAll(selector)];
         const rows = mounted('[data-source-row]'), triggers = mounted('[data-source-menu]');
         const same = (selector, nodes) => mounted(selector).length === nodes.length && mounted(selector).every((node, i) => node === nodes[i]);
@@ -230,7 +251,7 @@ test('Sources counts each row from its own read list and Built in from the whole
         view.repaintInstalledCounts();
         assert.equal(facts('builtin'), '1 installed');
         assert.equal(mount.querySelector('[data-source-made-copy]').textContent, 'Skills made on this computer (1) don’t come from a source.');
-        assert.ok(rows.length && same('[data-source-row]', rows) && same('[data-source-menu]', triggers), 'no row or ⋮ is drawn again');
+        assert.ok(rows.length && same('[data-source-row]', rows) && same('[data-source-menu]', triggers), 'no row or ⋯ is drawn again');
         // The catalogue answers: each other row counts its own list, an empty one 0; Built in keeps the installed count.
         const answered = { ...CATALOG, items: CATALOG.items.filter((item) => item.source_id !== 'my-folder') };
         catalog = async () => answered;

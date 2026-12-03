@@ -530,14 +530,19 @@ def test_retry_replays_the_stored_route_and_registers_nothing_new(tmp_path, fake
     """
     from ouroboros import subagents
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_session_preparation import review_first_start_window
 
     # Attempt 1: indefinite failure leaves the invocation PENDING.
     state: dict = {}
     fake_route.start_error = ClaudexorUnavailable("daemon_unreachable", "boom", status_code=0)
     with pytest.raises(ClaudexorUnavailable):
-        _run_session_directly(tmp_path, retry_state=state)
+        _run_session_directly(tmp_path, retry_state=state, timeout_sec=901)
     pending = state["pending_invocation_id"]
     assert pending
+    first_gateway = fake_route.instances[-1]
+    [first_request] = first_gateway.start_requests
+    assert first_request["maxSeconds"] == 901
+    assert first_gateway.start_keys == [pending]
 
     # The environment is RECONFIGURED between the attempts.
     monkeypatch.setenv(REVIEW_SESSION_ROUTE_ENV, "other-route=other-model:high")
@@ -550,7 +555,8 @@ def test_retry_replays_the_stored_route_and_registers_nothing_new(tmp_path, fake
 
     monkeypatch.setattr(subagents, "route_health", _health_must_not_run)
 
-    facts = _run_session_directly(tmp_path, retry_state=state)
+    with review_first_start_window(900.0, 100.0, lambda: 105.25):
+        facts = _run_session_directly(tmp_path, retry_state=state, timeout_sec=895)
 
     assert facts["idempotent_recovery"] is True
     # The replay ran the ORIGINAL route, not the reconfigured one.
@@ -567,8 +573,9 @@ def test_retry_replays_the_stored_route_and_registers_nothing_new(tmp_path, fake
     assert retry_gateway.project_lookups == []
     assert retry_gateway.registrations == []
     assert sum(before) == sum(len(i.registrations) for i in fake_route.instances)
-    # Same wire key, byte-identical body.
-    assert retry_gateway.start_keys == [pending]
+    # Same wire key and complete request at the gateway boundary.
+    assert retry_gateway.start_requests == [first_request]
+    assert retry_gateway.start_keys == first_gateway.start_keys == [pending]
 
 
 def test_retry_refuses_typed_when_the_stored_prompt_diverges(tmp_path, fake_route):

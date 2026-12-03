@@ -813,6 +813,88 @@ def _main_ultrafast_tabs(server, browser, extra: tuple = (), *, context_options=
     return path, context.new_page(), context.new_page()
 
 
+# Another interface language, then a later dictionary of it, arriving while the Model sheet is open (i18n.js
+# applyPayload, where the gateway's frames end): the help under its field is said again in place; the words typed into
+# the field, their caret, the row the arrows chose and the focus stay. English brings the English back (owner decision
+# 27.11.2026, #4375 item 1).
+MODEL_ID_HELP = "You can enter a model ID your source supports."
+_APPLY = """async (payload) => (await import('/static/modules/i18n.js')).applyPayload(payload)"""
+_SHEET_HELP = """() => { const sheet = document.querySelector('.ui-popup.model-sheet'), field = sheet.querySelector('.chat-model-query');
+    return {help: document.getElementById(field.getAttribute('aria-describedby'))?.textContent ?? null, value: field.value,
+            caret: [field.selectionStart, field.selectionEnd], active: field.getAttribute('aria-activedescendant'),
+            focused: document.activeElement === field}; }"""
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_the_sheets_help_follows_the_interface_language_while_it_is_open(direct_server_with_data, monkeypatch, engine):  # noqa: F811
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    server = direct_server_with_data
+    _serve(server, monkeypatch)
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport=DESK)
+        try:
+            _legacy_catalog(page)
+            _load(page, server["url"])
+            _open_sheet(page, MAIN_CAPSULE)
+            page.keyboard.type("mock")
+            page.keyboard.press("ArrowDown")
+            before = page.evaluate(_SHEET_HELP)
+            assert before["help"] == MODEL_ID_HELP and before["value"] == "mock" and before["active"] and before["focused"], before
+            for revision, words in ((1, "Ÿöü čåñ ëñţëř å ṁöðëł ÏÐ ÿöüř šöüřčë šüṗṗöřţš."),
+                                    (2, "Ýóú ćáń éńtéŕ á ḿódél ÍD ýóúŕ śóúŕćé śúṕṕóŕtś.")):
+                page.evaluate(_APPLY, {"language": "art-x-test", "english": False, "revision": revision,
+                                       "entries": {MODEL_ID_HELP: {"text": words}}})
+                assert page.evaluate(_SHEET_HELP) == {**before, "help": words}, revision
+            page.evaluate(_APPLY, {"language": "", "english": True, "revision": 3, "entries": {}})
+            assert page.evaluate(_SHEET_HELP) == before
+        finally:
+            browser.close()
+
+
+# A phone held sideways (a finger, 844×390) in a language whose help takes two lines: the sheet is shorter than its
+# field, help, list and tier strip together. The list keeps one row of a finger's height and the sheet scrolls, so the
+# first model, brought into view, shows its whole name on a whole row a finger can press (owner decision 27.11.2026,
+# #4375 item 3.1).
+SIDEWAYS = {"viewport": {"width": 844, "height": 390}, "is_mobile": True, "has_touch": True}
+TWO_LINE_HELP = "Sie können die Kennung eines Modells eingeben, das von Ihrer Quelle unterstützt wird."
+_FIRST_MODEL = """() => { const sheet = document.querySelector('.ui-popup.model-sheet'), help = sheet.querySelector('.ui-field-help');
+    const rows = sheet.querySelector('.chat-model-rows'), name = rows.querySelector('.chat-model-row-id'), row = name.closest('.chat-model-row');
+    row.scrollIntoView({block: 'center'});
+    const text = document.createRange();
+    text.selectNodeContents(help);
+    const frames = [rows, sheet].map((node) => node.getBoundingClientRect());
+    const seen = (box) => Math.max(0, Math.min(box.bottom, innerHeight, ...frames.map((frame) => frame.bottom))
+        - Math.max(box.top, 0, ...frames.map((frame) => frame.top)));
+    const [nameBox, rowBox] = [name, row].map((node) => node.getBoundingClientRect());
+    return {sheet: sheet.dataset.sheet || 'floating', lines: new Set([...text.getClientRects()].map((line) => Math.round(line.top))).size,
+            finger: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')),
+            list: frames[0].height, name: nameBox.height, nameSeen: seen(nameBox), row: rowBox.height, rowSeen: seen(rowBox)}; }"""
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_phone_held_sideways_shows_a_whole_model_under_a_two_line_help(direct_server_with_data, monkeypatch, engine):  # noqa: F811
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    server = direct_server_with_data
+    _serve(server, monkeypatch)
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, **SIDEWAYS)
+        try:
+            _legacy_catalog(page)
+            _load(page, server["url"])
+            _open_sheet(page, MAIN_CAPSULE, finger=True)
+            page.evaluate(_APPLY, {"language": "de", "english": False, "revision": 1, "entries": {MODEL_ID_HELP: {"text": TWO_LINE_HELP}}})
+            first = page.evaluate(_FIRST_MODEL)
+            assert first["lines"] >= 2 and first["name"] > 0 and first["finger"] > 0, first
+            assert first["nameSeen"] >= first["name"] - 0.5, first
+            assert first["rowSeen"] >= min(first["row"], first["finger"]) - 0.5, first
+        finally:
+            browser.close()
+
+
 def test_reopening_model_sheet_reads_a_pin_changed_in_another_tab(direct_server_with_data):  # noqa: F811
     from playwright.sync_api import expect, sync_playwright
     from tests.settings_browser_helpers import open_settings, press_editor_save

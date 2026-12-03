@@ -177,6 +177,46 @@ def test_task_page_takes_task_rows_and_bound_owner_words_and_leaves_an_interleav
     assert "login" not in json.dumps(again).lower()
 
 
+@pytest.mark.parametrize("carrier", ["receipt", "partial-ref"])
+def test_task_page_keeps_legacy_zero_stamp_owner_in_its_room(tmp_path, carrier):
+    from ouroboros.chat_annotations import addressed_chat_annotations, append_chat_annotation
+    from ouroboros.project_dialogue import build_owner_message_ref
+
+    dialogue_test.confirm_first_use(tmp_path)
+    side = project_chat(tmp_path, "foreign")
+    task = "taskA001"
+    owners = [
+        {"chat_id": room, "direction": "in", "ts": 0, "text": "Legacy owner words",
+         "client_message_id": message}
+        for room, message in ((1, "old-main"), (side, "old-side"))
+    ]
+    steps = [{"chat_id": 1, "direction": "out", "ts": ts(i), "task_id": task, "text": f"Step {i}"}
+             for i in (1, 2)]
+    if carrier == "partial-ref":
+        for step, owner in zip(steps, owners):
+            step["origin_message_ref"] = build_owner_message_ref(
+                chat_id=owner["chat_id"], client_message_id=owner["client_message_id"], ts="", text=owner["text"])
+    chat_bulk(tmp_path, [*owners, *steps])
+    assert addr(owners[0]).startswith("row:1@#")
+    assert dialogue_store.facts(owners[0])["ts"] == "0"
+    if carrier == "receipt":
+        for owner in owners:
+            assert append_chat_annotation(tmp_path, owner["client_message_id"], action="promote_chat_to_task",
+                                          target=task, status="scheduled", source_chat_id=owner["chat_id"])
+        assert {key[2] for key in addressed_chat_annotations(tmp_path)} == set(map(addr, owners))
+
+    whole = list(chat_chain.iter_room_rows(tmp_path, "1"))
+    expected = [sha(owners[0]), *map(sha, steps)]
+    assert [a["row_sha256"] for a, _row, _pos in whole] == expected
+    picked = page_covers(tmp_path, "1", task_ids=[task])
+    assert picked["rows"] == [(a, row) for a, row, _pos in whole]
+    assert picked["covers"]["stream_span"] == [whole[0][2], whole[-1][2]]
+    page = write(ctx_for(tmp_path), kind="page", text="The task's original words and steps.",
+                 covers={"task_ids": [task]})
+    assert page["ok"], page
+    assert ChronicleStore(tmp_path).get(page["node_id"])["covers"]["rows"] == expected
+
+
 def test_a_task_page_after_a_sweep_takes_its_rows_still_open_and_a_sealed_task_is_refused_by_its_page(tmp_path):
     """Main's own rows sealed up to an address (``{to}``) before a task wrote its page: the page takes the task's
     rows still open instead of failing whole; a task whose rows are all sealed is refused naming the sealing page."""
@@ -633,18 +673,23 @@ def test_every_read_mode_stays_within_the_limit_names_its_continuation_and_write
     assert [line.split("; ")[2].rstrip("]").split("] ")[0] for line in seen][:2] == [addr(room[0]), addr(room[1])]
     assert seen[-1].endswith(room[-1]["text"])
 
-    gathered, start = "", 0  # one row larger than a page, by character window
+    gathered, start, fingerprint = "", 0, ""  # one row larger than a page, by character window
     while True:
-        text = _memory_read(ctx, rows=True, room_id=str(side), **({"from": addr(giant)}), start=start)
+        text = _memory_read(ctx, rows=True, room_id=str(side), **{"from": addr(giant)},
+                            start=start, fingerprint=fingerprint)
         assert len(text) <= LIMIT
         gathered += text.split("\n")[2].split(") ", 1)[1]
         cont = second_line(text)
-        found = re.match(r"next: from=(\S+) start=(\d+)", cont)
+        found = re.match(r"next: from=(\S+) start=(\d+) fingerprint=([0-9a-f]{64})", cont)
         if not found:  # the giant's rest fits: the page goes on to the next row
             assert cont.startswith("complete") and text.endswith(after_giant["text"])
             gathered = gathered.split("\n", 1)[0]
             break
         start = int(found.group(2))
+        fingerprint = found.group(3)
+    refused = _memory_read(ctx, rows=True, room_id=str(side), **{"from": addr(giant)},
+                           start=start, fingerprint="0" * 64)
+    assert "restart this row from start=0" in refused and giant["text"][:100] not in refused
     assert gathered == giant["text"]
 
     listed, after = [], 0  # room records: Main-sized legacy and a note larger than a page
@@ -882,23 +927,24 @@ def test_host_stamp_prefers_terminal_then_host_facts_then_task_result(tmp_path):
 
 
 def test_tools_module_imports_no_retired_memory_machinery_and_lazy_domains_stay_lazy():
-    tree = ast.parse((REPO / "ouroboros" / "tools" / "chronicle.py").read_text(encoding="utf-8"))
-    top, nested = set(), set()
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module:
-            top.add(node.module)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module and node.module not in top:
-            nested.add(node.module)
     forbidden = {"ouroboros.chronicle_view", "ouroboros.chronicle_sources", "ouroboros.room_consolidation",
                  "ouroboros.consolidator", "ouroboros.llm", "ouroboros.memory_guidance"}
-    assert not (top | nested) & forbidden
-    # Retained source bytes reach D05 through its scoped reader (``recent_tasks.read_scoped_actor_source``),
-    # which admits the reading actor before the artifact loader runs.
-    lazy = {"ouroboros.dialogue_evidence", "ouroboros.project_dialogue", "ouroboros.projects_registry",
-            "ouroboros.terminal_projection", "ouroboros.tools.recent_tasks"}
-    assert lazy <= nested and not lazy & top
-    assert "ouroboros.artifacts" not in top
+    # Retained source bytes reach D05 through its scoped reader (``recent_tasks.read_scoped_actor_source``), which admits
+    # the reading actor before the artifact loader runs. A task page's owner lookups live in chronicle_task_coverage.py:
+    # the D15->D17 boundary they cross stays lazy there.
+    lazy = {"tools/chronicle.py": {"ouroboros.dialogue_evidence", "ouroboros.projects_registry",
+                                   "ouroboros.store_bindings", "ouroboros.terminal_projection", "ouroboros.tools.recent_tasks"},
+            "chronicle_task_coverage.py": {"ouroboros.chat_annotations", "ouroboros.project_dialogue",
+                                           "ouroboros.projects_registry"}}
+    top, nested = {}, {}
+    for path in lazy:
+        tree = ast.parse((REPO / "ouroboros" / path).read_text(encoding="utf-8"))
+        top[path] = {node.module for node in tree.body if isinstance(node, ast.ImportFrom) and node.module}
+        nested[path] = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module} - top[path]
+        assert not (top[path] | nested[path]) & forbidden, path
+        assert lazy[path] <= nested[path] and not lazy[path] & top[path], path
+        assert not top[path] & {"ouroboros.artifacts", "ouroboros.project_dialogue"}, path
+    assert "ouroboros.chronicle_task_coverage" in top["tools/chronicle.py"]  # the facade's page selection is its owner's
 
 
 def test_the_write_and_read_schemas_carry_account_selection_and_revision():
@@ -1275,7 +1321,7 @@ def test_a_late_answer_bubble_offers_only_the_comment_for_a_human_quote(tmp_path
             assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": comment}]) == (True, None)
 
 
-def test_form_quotes_and_marks_stay_inside_one_submitted_field(tmp_path):
+def test_a_legacy_form_preserves_field_boundaries_without_offering_a_quote(tmp_path):
     from ouroboros.dialogue_provenance import quote_words
 
     values = {"from": "  at\nmoonrise", "to": "sunset  "}
@@ -1283,12 +1329,26 @@ def test_form_quotes_and_marks_stay_inside_one_submitted_field(tmp_path):
              "submission": {"label": "Submit", "title": "Reed dates", "values": values}}
     [row] = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1),
                              "text": "Reed dates\nfrom:   at\nmoonrise\nto: sunset  ", "card_press": press}])
-    for words, accepted in (("moonrise\nsunset", False), ("at\nmoonrise", True), ("sunset  ", True), ("Submit", False)):
-        assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": words}]) == (
-            (True, None) if accepted else (False, 0))
-        mark = json.loads(_memory_mark(ctx_for(tmp_path), text="Record the dates", address=addr(row), quote=words))
-        assert mark["ok"] is accepted
-    assert "moonrise\nsunset" not in quote_words(row)
+    from ouroboros.answer_facts import living_card_input
+
+    fact = living_card_input(row, tmp_path)
+    assert fact["reply_to"]["submitted_values"] == values
+    assert "entered_fields" not in fact["reply_to"]
+    for words in ("moonrise\nsunset", "at\nmoonrise", "sunset  ", "Submit"):
+        assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": words}]) == (False, 0)
+    assert quote_words(row, tmp_path) == ""
+
+
+def test_a_form_recorded_without_its_typed_fields_is_never_quoted_as_my_humans_words(tmp_path):
+    """A press saved before the host kept which fields were typed (#3769), or one a page made without saying: its row
+    stays readable, its values data; a quote may not take them as my human's words."""
+    values = {"tea": "Молочный улун", "note": "без льда"}
+    press = {"task_id": "tea-desk", "card_id": "card_3a3b3c3d3e3f4041", "request_id": "tea-form",
+             "submission": {"label": "Order", "title": "Tea", "values": values}}
+    [row] = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1),
+                             "text": "Tea\ntea: Молочный улун\nnote: без льда", "card_press": press}])
+    for words in ("без льда", "Молочный улун", "Order"):
+        assert check_quotes(tmp_path, [{"address": addr(row), "speaker": "human", "text": words}]) == (False, 0)
 
 
 # --- a fold's receipt: the committed record and the store only (memory_fold_receipt) ---------------------------------

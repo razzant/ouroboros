@@ -10,6 +10,7 @@ import { browseCardState } from '../modules/skill_browse.js';
 import { installedSkillModel, installedSkillRowKey, patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { ResizeObserverStub } from './helpers/resize_observer.js';
 import { settle, Stub, world } from './helpers/settings_dom.js';
+import { countedFilterFaults } from './helpers/shared_parts.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 
 import {
@@ -600,6 +601,10 @@ test('Sources Publish one filters the retained Installed cards even while the re
             .getAttribute('aria-pressed'), 'true');
         assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
             .querySelector('.filter-chip-label').textContent, 'Made here', 'a filter\'s words are its label, its count beside them');
+        const filters = document.getElementById('skills-installed-filters');
+        assert.deepEqual(countedFilterFaults(filters), [], 'each filter writes its words and its count in the shared parts');
+        assert.match(filters.querySelector('[data-installed-filter="made"]').querySelector('.filter-count')?.textContent || '', /^\d+$/,
+            'and Made here says its count');
         assert.equal(local.hidden, false);
         assert.equal(downloaded.hidden, true, 'the retained cards already match Made here');
 

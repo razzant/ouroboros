@@ -56,7 +56,7 @@ export const TASK_CAUSE_PHRASES = {
     finalization_grace: "The task hit a time limit and had to wrap up before it could finish cleanly",
     deadline_local: "The task reached its deadline before it could finish cleanly",
     context_overflow: "The task outgrew its context before it could finish cleanly",
-    context_capacity: "This model's window is too small for this work",
+    context_capacity: "The next request did not fit this model's context window; the work saved so far is kept",
     required_reference_unavailable: "The handbook this task requires could not be read",
     output_recovery_exhausted: "Incomplete model replies exhausted recovery; saved work remains available",
     children_unabsorbed: "Some sub-task results were never folded in, so the task had to wrap up",

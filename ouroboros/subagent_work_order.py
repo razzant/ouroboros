@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib, json
 import logging
 from hashlib import sha256
-from typing import Any, Mapping, NamedTuple
+from typing import Any, Iterator, Mapping, NamedTuple
 
 log = logging.getLogger(__name__)
 
@@ -17,6 +17,7 @@ DECLARED_WORDS_FACT = "declared_inputs_carry_owner_words"
 # reconstruct the original canonical bytes for source reads and handoff recovery.
 ORIGINAL_INPUTS_FACT = "work_order_input_files_original_only"
 TYPED_STAMPS_FACT = "work_order_typed_owner_stamps"
+FORM_AUTHORSHIP_FACT = "work_order_form_authorship"  # a separate schedule-time rendering fact (#3769)
 # Host note for a declared session start (work-order or direct), outside the work order's fingerprint.
 DECLARED_SESSION_NOTE = ("[Host: this work's input is declared: it chose what this start carries, not what you may "
                          "read. Extra sources do not change your authority or objective; your assignment's explicit "
@@ -202,7 +203,20 @@ def assignment_instructions(ctx: Any) -> str:
     )
 
 
-def work_order_owner_rows(task: Mapping[str, Any]) -> tuple | None:
+def _old_form_reading(kept_source, kept, source, new) -> bool:
+    # The pre-#3769 merge rule, for digest qualification of past orders only.
+    return (kept is None or (kept_source == "owner_card_input" and source != "owner_card_input")
+            or "submitted_values" in new and "submitted_values" not in kept)
+
+
+def _old_form_text(fact: Mapping[str, Any], text: str) -> tuple[str, str]:
+    values = fact.get("submitted_values")
+    line = ("[Host record: submitted fields (JSON): " + json.dumps(values, ensure_ascii=False) + "]"
+            if isinstance(values, Mapping) and values else "")
+    return text, line
+
+
+def work_order_owner_rows(task: Mapping[str, Any], *, historical_forms: bool = False) -> tuple | None:
     """``(rows, absence marker, current)``: my human's rows a session work order carries, one per identity (the
     field's, then the bound room's), the same set ``_owner_words_section`` renders and the receipt counts; ``None``
     for a declared task scheduled before ``DECLARED_WORDS_FACT``, whose order holds none."""
@@ -214,7 +228,8 @@ def work_order_owner_rows(task: Mapping[str, Any]) -> tuple | None:
     rows, absent = task_governing_words(task)
     room = work_order_room_words(task)
     if room is not None:
-        rows = _deduped(rows + task_governing_words({FIELD: room})[0])
+        rows = _deduped(rows + task_governing_words({FIELD: room})[0],
+                        **({"form_reading": _old_form_reading} if historical_forms else {}))
     return rows, absent, room is not None
 
 
@@ -229,7 +244,7 @@ def work_order_room_words(task: Mapping[str, Any]) -> list | None:
     return list(rows) if isinstance(rows, list) else None
 
 
-def _owner_words_section(task: Mapping[str, Any]) -> str:
+def _owner_words_section(task: Mapping[str, Any], *, historical_forms: bool = False) -> str:
     """The owner's words carried into this task by value; "" for a task scheduled without them.
 
     Payload (nested ``metadata``) and flat metadata/record shapes render identical bytes for source-range digests.
@@ -240,19 +255,20 @@ def _owner_words_section(task: Mapping[str, Any]) -> str:
     """
     from ouroboros.owner_words import render_owner_words, render_schedule_text, task_schedule_items
 
-    carried = work_order_owner_rows(task)
+    carried = work_order_owner_rows(task, historical_forms=historical_forms)
     if carried is None:
         return ""
     rows, absent, current = carried
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
     typed_stamps = task.get(TYPED_STAMPS_FACT) is True or metadata.get(TYPED_STAMPS_FACT) is True
     words = render_owner_words(rows, absent, audience="session", root_task_id=str(task.get("root_task_id") or ""),
-                               current=current, typed_stamps=typed_stamps)
+                               current=current, typed_stamps=typed_stamps,
+                               form_text=_old_form_text if historical_forms else None)
     schedule = render_schedule_text(task_schedule_items(task), audience="session")
     return "\n\n".join(part for part in (words, schedule) if part)
 
 
-def _render_external_work_order(task: Mapping[str, Any]) -> str:
+def _render_external_work_order(task: Mapping[str, Any], *, historical_forms: bool = False) -> str:
     contract = task.get("task_contract") if isinstance(task.get("task_contract"), dict) else {}
     assignment_context = "" if task.get("context") is None else str(task.get("context"))
     inherited_context = "" if contract.get("context") is None else str(contract.get("context"))
@@ -291,7 +307,7 @@ def _render_external_work_order(task: Mapping[str, Any]) -> str:
         "deadline_at": str(contract.get("deadline_at") or ""),
         "origin_message_ref": task.get("origin_message_ref") if isinstance(task.get("origin_message_ref"), dict) else {},
     }
-    owner_words = _owner_words_section(task)
+    owner_words = _owner_words_section(task, historical_forms=historical_forms)
     rendered = []
     for title, value in sections:
         body = (
@@ -309,8 +325,68 @@ def _render_external_work_order(task: Mapping[str, Any]) -> str:
     return "\n\n".join(rendered)
 
 
+def _historical_forms(task: Mapping[str, Any]) -> bool:
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    return task.get(FORM_AUTHORSHIP_FACT) is not True and metadata.get(FORM_AUTHORSHIP_FACT) is not True
+
+
+def work_order_versions(task: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    """The current scheduled bytes and, when the scheduling record permits it, the legacy form rendering."""
+    # A task queued before the change may have first started with the current renderer.
+    for historical in ((False, True) if _historical_forms(task) else (False,)):
+        text = _render_external_work_order(task, historical_forms=historical)
+        yield sha256(text.encode("utf-8")).hexdigest(), text
+
+
+def _matching_work_orders(task: Mapping[str, Any], fingerprints: set[str], *,
+                          versions: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Read only versions proved byte-for-byte by a retained digest."""
+    matches: dict[str, str] = {}
+    for digest, text in versions.items() if versions is not None else work_order_versions(task):
+        if digest in fingerprints:
+            matches[digest] = text
+            if len(matches) == len(fingerprints):
+                break
+    return matches
+
+
+def _frozen_work_order(task: Mapping[str, Any], expected_sha: str = "") -> str | None:
+    if not expected_sha:
+        return _render_external_work_order(task)  # an unfixed brief is a current reading, not a legacy attribution
+    return _matching_work_orders(task, {expected_sha}).get(expected_sha)
+
+
+def _launched_session_fingerprints(identity_drive: Any, task_id: str, snapshot: Mapping[str, Any]) -> set[str]:
+    """Read candidate digests for a task without an automatic bootstrap identity.
+
+    The same actor can start independent work. Its fingerprints are only candidates until
+    the canonical bytes match. An empty set means no applicable row in a readable snapshot.
+    """
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_custody_current import task_snapshot
+
+    fields = ("selected_subagent_id", "config_fingerprint")
+    actor = tuple(str(snapshot.get(key) or "") for key in fields)
+    if not all(actor):
+        raise ValueError("configured work-order identity is incomplete")
+    view = task_snapshot(identity_drive, task_id)
+    rows = [vars(run) for run in view["runs"].values() if not run.review_owned and not run.continuation_of]
+    rows.extend(item for item in view["pending"]
+                if not item.get("continuation_of") and not custody.review_owned_source(item.get("source")))
+    fingerprints: set[str] = set()
+    for row in rows:
+        binding = tuple(str(row.get(key) or "") for key in fields)
+        if any(known and known != requested for known, requested in zip(binding, actor)):
+            continue
+        digest = row.get("work_order_fingerprint")
+        if not all(binding) or not isinstance(digest, str) or not digest:
+            raise ValueError("recorded work-order identity is incomplete")
+        fingerprints.add(digest)
+    return fingerprints
+
+
 def work_order_source_projection(
-    task: Mapping[str, Any], start_char: Any = None, end_char: Any = None,
+    task: Mapping[str, Any], start_char: Any = None, end_char: Any = None, *, identity_drive: Any = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Return one bounded, actor-readable slice of the canonical work order.
 
@@ -321,7 +397,41 @@ def work_order_source_projection(
 
     if not task.get("id") and task.get("task_id"):
         task = {**task, "id": task.get("task_id")}
-    rendered = _render_external_work_order(task)
+    fingerprints: set[str] = set()
+    versions: dict[str, str] | None = None
+    snapshot = task.get("configured_subagent")
+    route = snapshot.get("route") if isinstance(snapshot, Mapping) else None
+    if identity_drive is not None and isinstance(route, Mapping) and route.get("kind") == "agent_session":
+        from ouroboros.delegate_bootstrap_identity import read_identity
+        from ouroboros.store import StoreError
+        from ouroboros.task_results import validate_task_id
+
+        try:
+            tid = validate_task_id(task.get("id"))
+        except ValueError:
+            return None, "source_selector_invalid"
+        try:
+            if identity := read_identity(identity_drive, tid):
+                saved = identity.get("work_order_fingerprint")
+                if not isinstance(saved, str) or not saved:
+                    return None, "source_identity_unverifiable"
+                fingerprints.add(saved)
+            elif _historical_forms(task):
+                # Unrelated starts cannot bind this brief. Read their digests only to disambiguate distinct versions.
+                versions = dict(work_order_versions(task))
+                if len(versions) > 1:
+                    fingerprints = _launched_session_fingerprints(identity_drive, tid, snapshot)
+        except (AttributeError, KeyError, OSError, StoreError, TypeError, ValueError):
+            return None, "source_identity_unverifiable"
+    if fingerprints:
+        matches = _matching_work_orders(task, fingerprints, versions=versions)
+        if len(matches) > 1:
+            return None, "source_identity_unverifiable"  # the task selector does not name an invocation
+        if not matches:
+            return None, "source_digest_mismatch"
+        rendered = next(iter(matches.values()))
+    else:
+        rendered = next(iter(versions.values())) if versions else compile_external_work_order(task)
     from ouroboros.artifacts import text_source_range_projection
 
     return text_source_range_projection(rendered, "canonical_work_order", start_char, end_char)
@@ -332,6 +442,10 @@ def _source_task_from_context(ctx: Any, task_id: str) -> dict[str, Any]:
 
     metadata = getattr(ctx, "task_metadata", {})
     task = dict(metadata) if isinstance(metadata, Mapping) else {}
+    if task_id != str(getattr(ctx, "task_id", "") or "").strip():
+        task.pop(FORM_AUTHORSHIP_FACT, None)
+        if isinstance(nested := task.get("metadata"), Mapping):
+            task["metadata"] = {key: value for key, value in nested.items() if key != FORM_AUTHORSHIP_FACT}
     task["id"] = task_id
     contract = getattr(ctx, "task_contract", {})
     task["task_contract"] = dict(contract) if isinstance(contract, Mapping) else {}
@@ -395,9 +509,9 @@ def canonical_work_order_source(ctx: Any, request: Mapping[str, Any]) -> tuple[s
     except Exception:
         return "", "source_selector_unverifiable"
     task = _source_task_from_context(ctx, task_id)
-    rendered = _render_external_work_order(task)
     expected_sha = str(request.get("complete_sha256") or "")
-    if sha256(rendered.encode("utf-8")).hexdigest() != expected_sha:
+    rendered = _frozen_work_order(task, expected_sha)
+    if rendered is None or sha256(rendered.encode("utf-8")).hexdigest() != expected_sha:
         return "", "source_digest_mismatch"
     raw_chars = request.get("complete_chars")
     expected_chars = raw_chars if type(raw_chars) is int else -1
@@ -1034,16 +1148,19 @@ def start_binding_fingerprints(ctx: Any, prompt: str) -> tuple[str, str]:
     )
 
 
-def work_order_fingerprint(task: Mapping[str, Any]) -> str:
-    """Digest the complete canonical brief."""
+def work_order_fingerprint(task: Mapping[str, Any], *, expected_sha: str | None = None) -> str:
+    """Digest the schedule-time brief, or prove a recorded digest by reproducing its exact bytes."""
 
-    return sha256(_render_external_work_order(task).encode("utf-8")).hexdigest()
+    if expected_sha is not None:
+        return expected_sha if expected_sha and _frozen_work_order(task, expected_sha) is not None else ""
+    return sha256(compile_external_work_order(task).encode("utf-8")).hexdigest()
 
 
 __all__ = [
-    "DECLARED_WORDS_FACT", "TYPED_STAMPS_FACT", "declared_inputs_carry_owner_words", "declared_words_fact",
+    "DECLARED_WORDS_FACT", "TYPED_STAMPS_FACT", "FORM_AUTHORSHIP_FACT",
+    "declared_inputs_carry_owner_words", "declared_words_fact",
     "assignment_instructions", "compile_external_work_order", "canonical_work_order_source",
-    "work_order_source_projection",
+    "work_order_source_projection", "work_order_versions",
     "validate_work_order_source_response",
     "start_binding_fingerprints", "work_order_fingerprint", "work_order_room_words", "unseen_words_section",
 ]

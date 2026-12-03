@@ -62,7 +62,7 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
         toast.wait_for(state="detached")
         assert state in card.inner_text(), "dismissal hides the announcement, not the fact"
         needs = page.locator('[data-installed-filter="needs"]')
-        assert needs.locator('.skills-category-count').inner_text() == "1"
+        assert needs.locator('.filter-count').inner_text() == "1"
         needs.click()
         assert card.is_visible(), "the fault/hold is included in the actual filter"
         if mode == "panic_hold":

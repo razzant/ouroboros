@@ -889,13 +889,15 @@ class TurnPhaseFrames:
     task's own frames, and each phase it newly passes leaves as a ``direct_turn_phase`` frame naming its attempt and
     execution, and the worker slot carrying it, which ``conversation_lane.handle_direct_turn_phase`` lands on the
     RUNNING row that slot holds. A conversation turn's carrier (``CarrierTurn``) and a pooled task's endpoint
-    (``pooled_turn_phases``) both publish through it."""
+    (``pooled_turn_phases``) both publish through it. On macOS its first frame from ``requested`` on (a Main call or a
+    review lease) carries this process's size, measured after that phase (``conversation_lane.loaded_rss``)."""
 
     def __init__(self, task_id: str, attempt: int, execution: Any, out_q: Any, worker_id: Any = None,
                  phase_generation: str = "") -> None:
         self.task_id, self.attempt, self.execution, self._out_q = task_id, attempt, execution, out_q
         self.worker_id = worker_id
         self.phase_generation = str(phase_generation or "")
+        self.sized = False  # whether this execution's loaded size (``publish``) was sent
 
     def observe(self, kind: str, data: Dict[str, Any]) -> None:
         before = self.execution.phase
@@ -911,6 +913,10 @@ class TurnPhaseFrames:
             frame["worker_id"] = self.worker_id
         if self.phase_generation:
             frame["phase_generation"] = self.phase_generation
+        from supervisor.conversation_lane import loaded_rss
+
+        if not self.sized and (sample := loaded_rss(self.execution.phase)):  # once, at its first phase that qualifies
+            self.sized, frame["_carrier_rss"] = True, sample
         try:
             self._out_q.put(frame)
         except Exception:

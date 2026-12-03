@@ -23,7 +23,7 @@ import { createHarnessMaintenanceController, currentMissing, knownProgram, maint
     maintenanceOperationPending, maintenanceProblemText, maintenanceVersionLine, missingProgram, programsUnknownHtml,
     wakeWords } from './harness_maintenance.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { strokeIcon } from './page_icons.js';
+import { doorNameHtml, strokeIcon } from './page_icons.js';
 import { apiConnections } from './route_editor_primitives.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { editorLine, keyHeads, keyPath, keyTitle, mountKeyPage, parseKeyPath, referencesLine, setKeyEnabled } from './settings_connections.js';
@@ -194,15 +194,17 @@ function providerHeadHtml(group, facts) {
     </div>`;
 }
 
+// A key with a switch says where its press leads right after its title, so the switch alone ends the row; a fixed
+// key, which has none, keeps its sign at the end.
 function keyHeadHtml(head, busy) {
     const use = head.fixed ? '' : switchHtml(`data-entry-switch aria-label="${escapeHtml(`Use ${head.title}`)}"${busy ? ' disabled aria-busy="true"' : ''}`, head.enabled);
     return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(head.id)}" data-open-path="${escapeHtml(head.path)}">
         <span class="settings-head-glyph" aria-hidden="true">${providerIconHtml(head.card) || KEY_GLYPH}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
-            <span class="ui-row-title" data-i18n-skip>${escapeHtml(head.title)}${chipHtml(head.chip)}</span>
+            <span class="ui-row-title" data-i18n-skip><span>${use ? doorNameHtml(head.title) : escapeHtml(head.title)}</span>${chipHtml(head.chip)}</span>
             <span class="ui-row-meta">${escapeHtml(head.meta)}</span>
         </button>
-        <div class="ui-row-actions">${use}${CHEVRON}</div>
+        <div class="ui-row-actions">${use || CHEVRON}</div>
     </div>`;
 }
 

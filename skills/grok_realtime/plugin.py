@@ -32,6 +32,7 @@ ROUTE = RealtimeRoute('grok_realtime', ENDPOINT, 'xai::')
 # (characters / 4). Its 70,000 admitted after the reserve is about 87.5k o200k even at 1.25 o200k
 # per estimator token, and the full 80,000 at 1.2 is about 96k, under the last pass.
 # Written facts were recalled from instructions up to 231,828 o200k (19.10): acceptance only.
+# A long call growing past that cliff is not measured.
 CATALOG = ProviderCatalog(
     label='Grok \u00b7 xAI', credential_settings=('XAI_API_KEY',), privacy='Call audio goes to xAI.',
     models=(CatalogModel(
@@ -191,6 +192,11 @@ def item_ack(event):
 
 class GrokSession(JsonSession):
     silent_context_updates = True
+    # Past its declared window this engine keeps serving: measured 27.11.2026 it forgets earlier spoken turns and never
+    # refused or closed (a long call growing past that cliff is not measured). So under the bundled call's serving policy
+    # the host neither renews nor holds anything back for size (the owner's decision of 03.12.2026); admission and every
+    # fresh fit still keep window less reserve.
+    serves_past_window = True
     def __init__(self, selected, options, *, connect, observe):
         super().__init__(selected, options, connect=connect, observe=observe)
         messages = json.loads(selected.messages_json)

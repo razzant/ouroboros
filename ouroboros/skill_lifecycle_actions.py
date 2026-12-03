@@ -208,6 +208,21 @@ def turn_on_blocker(drive_root: Path, skill_name: str) -> str:
     return "owner_choice" if choice is not None and choice.get("actor") not in _REVERSIBLE_DISABLE_ACTORS else ""
 
 
+def off_chosen_since(drive_root: Path, skill_name: str, since: str) -> bool:
+    """An explicit Off (anyone's but a load-error revert) recorded at or after ``since`` (``""``: at any time)."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    choice = read_json_dict(skill_state_dir_path(Path(drive_root), skill_name) / "enabled.json")
+    if not isinstance(choice, dict) or choice.get("enabled") is not False:
+        return False
+    if choice.get("actor") in _REVERSIBLE_DISABLE_ACTORS:
+        return False
+    if not since:
+        return True
+    chosen, consented = parse_deadline_ts(choice.get("updated_at")), parse_deadline_ts(since)
+    return chosen is None or consented is None or chosen >= consented  # an unreadable time keeps the Off
+
+
 def reconcile_turn_on_when_ready(
     drive_root: Path, skill_name: str, *, repo_path: str | None = None, reason: str = "", progress: Any = None,
 ) -> dict[str, Any]:
@@ -556,15 +571,36 @@ def preview_connect_mcp(ctx: Any, skill_name: str, owner_source: Any = None, *, 
     return _refusal(error, 403) if error else preview_connect(canonical_data_root(ctx), skill_name)
 
 
+def _is_installation(drive: Path, loaded: Any, expected: dict[str, str]) -> bool:
+    """Whether ``loaded`` is exactly the chosen installation: its release, its folder and its installation token
+    (``allow_installation``: the folder's identity and its install record's landing)."""
+    from ouroboros.skill_grant_follow import allow_installation
+
+    try:
+        return bool(expected.get("installation")) and loaded.content_hash == expected.get("release") and str(
+            Path(loaded.skill_dir).resolve()) == expected.get("skill_dir") and allow_installation(
+            drive, loaded) == expected["installation"]
+    except (OSError, ValueError):
+        return False
+
+
 def run_skill_action(
     ctx: Any, skill_name: str, action: str, *, expected_content_hash: str = "",
     items: list[str] | None = None, owner_source: Any = None, payload_root: str = "",
     repo_path: str | None = None, _owner_actor: str = "",
     _progress: Any = None, _enable_after_grant: bool = False, _reconcile_grant: Any = None,
-    settings_digest: str = "", confirm_other_servers: bool = False,
+    settings_digest: str = "", confirm_other_servers: bool = False, _keep_off_since: str | None = None,
+    _expected_installation: dict[str, str] | None = None, _while_auto_grant: bool = False,
 ) -> dict[str, Any]:
     """Apply one selected action through the existing lifecycle lane; ``_progress`` is the
     caller's job handle (one job binds one progress target), relayed into the job.
+    ``_keep_off_since`` (host-internal: a consent's time) refuses a grant or enable, inside the job, when an
+    explicit Off was recorded since then (``off_chosen_since``), so a later Off is never overwritten.
+    ``_expected_installation`` (host-internal: a setup card's chosen ``release``, ``installation`` token and
+    ``skill_dir``) refuses the action, inside the job, for any other loaded skill (``installation_changed``); unlike
+    ``expected_content_hash`` it records no explicit grant.
+    ``_while_auto_grant`` (host-internal: a grant or enable the install policy queues on its own) refuses it, inside
+    the job, once automatic grants are off (``auto_grant_off``); an explicit grant never passes it.
     ``connect_mcp`` writes the previewed MCP rows (``skill_mcp.connect``) against ``settings_digest``.
     The legacy keyword only diagnoses a source launcher straddling an update; it runs no callback."""
     if _owner_actor == "owner_launcher":
@@ -598,6 +634,9 @@ def run_skill_action(
         if expected_content_hash and loaded.content_hash != expected_content_hash:
             return None, _refusal("selected skill revision changed; inspect it before repeating the action",
                                   code="revision_changed")
+        if _expected_installation is not None and not _is_installation(drive, loaded, _expected_installation):
+            return None, _refusal("the installation the consent named changed; nothing was done",
+                                  code="installation_changed")
         constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
         if constraint and constraint.has_selected_skill:
             try:
@@ -619,6 +658,14 @@ def run_skill_action(
                     source_at = parse_deadline_ts(source.get("ts"))
                     if disabled_at is None or source_at is None or source_at <= disabled_at:
                         return None, _refusal("the owner disabled this skill after the referenced request; use a newer owner instruction", 403)
+        if (_keep_off_since is not None and action in {"grant", "enable"}
+                and off_chosen_since(drive, skill_name, _keep_off_since)):
+            return None, _refusal("this skill was turned off after the consent; it stays off", code="owner_choice")
+        if _while_auto_grant and action in {"grant", "enable"}:
+            from ouroboros.config import get_auto_grant_enabled
+
+            if not get_auto_grant_enabled():  # read again right before the effect: a newer Off of the policy wins
+                return None, _refusal("automatic grants were turned off; nothing was granted", code="auto_grant_off")
         return loaded, None
 
     def audit(result):

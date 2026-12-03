@@ -177,7 +177,7 @@ def test_publish_one_returns_to_the_pressed_sources_door(subscription_ui, width,
     page.goto(subscription_ui["url"] + "/#skills")
     sources = page.locator(f'{EXTENSIONS} [data-extensions-open="sources"]')
     sources.click()
-    door = page.get_by_role("button", name="Publish one to share it ›", exact=True)
+    door = page.get_by_role("button", name="Publish one to share it", exact=True)
     original = door.element_handle()
     door.click()  # WebKit does not necessarily focus a pointer-pressed button.
     expect(page.locator('#skills-installed-filters [data-installed-filter="made"]')).to_have_attribute("aria-pressed", "true")

@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
+from contextlib import contextmanager
+from contextvars import ContextVar
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from ouroboros.deadline_utils import bounded_seconds
 from ouroboros.delegate_start_instructions import HOST_FACTS_INSTRUCTION, SHARED_ENVIRONMENT_INSTRUCTION
@@ -129,6 +133,34 @@ def sent_review_output_schema(wire_request: Any) -> Optional[dict]:
     return schema if isinstance(schema, dict) else None
 
 
+# The fresh session's wire window, opened on the same clock that selected it.
+# ``prepare_review_session_request`` projects it onto ``maxSeconds``; replays and
+# reconcile-only sends carry no override of their stored bodies (#3819, #4349).
+_FIRST_START_WINDOW: ContextVar[Optional[tuple[float, float, Callable[[], float]]]] = ContextVar(
+    "review_first_start_window", default=None,
+)
+
+
+@contextmanager
+def review_first_start_window(window: Optional[float], opened_at: float, now: Callable[[], float]):
+    """Bind the selected duration and its origin for a fresh session's wire clock only."""
+    token = _FIRST_START_WINDOW.set(None if window is None else (window, opened_at, now))
+    try:
+        yield
+    finally:
+        _FIRST_START_WINDOW.reset(token)
+
+
+def first_start_seconds() -> Optional[int]:
+    reading = _FIRST_START_WINDOW.get()
+    if reading is None:
+        return None
+    window, opened_at, now = reading
+    # Transform directly into whole seconds: the absolute deadline can round
+    # across a second boundary, and even a relative remainder may round to it.
+    return math.ceil(Fraction(window) - (Fraction(now()) - Fraction(opened_at)))
+
+
 def prepare_review_session_request(invocation: Any, route: Any, *,
                                    prompt: str, root: str, thread_id: str,
                                    schema_asked: bool, ephemeral: bool = False, shape: Any = None,
@@ -158,8 +190,6 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         "harnesses": [route.route_id],
         "primaryHarness": route.route_id,
     }
-    if invocation.timeout_sec is not None:  # no logical window: the engine's run clock stays off
-        run_request["maxSeconds"] = bounded_seconds(invocation.timeout_sec, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
     if execution:
         run_request["execution"] = dict(execution)
     if use_thread:
@@ -206,6 +236,12 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
                 raise ReviewRouteUnavailable("Review source pointers exceed the declared transport text limit",
                                              code="input_too_large")
         facts["input_limit"].update(prompt_chars=text_size(), fits=text_size() <= budget)
+    # Charge preparation on the slot's clock before sizing and recording this fresh body.
+    seconds = first_start_seconds()
+    if seconds is None:
+        seconds = invocation.timeout_sec
+    if seconds is not None:  # no logical window: the engine's run clock stays off
+        run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
     serialized = json.dumps(run_request, ensure_ascii=False)
     facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
     return run_request

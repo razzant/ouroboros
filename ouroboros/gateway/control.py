@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, Callable, Dict
+from typing import TYPE_CHECKING, Any, Callable, Dict
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -19,6 +19,9 @@ from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
 from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
+
+if TYPE_CHECKING:
+    from ouroboros.update_letter import CheckedReplacement
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +40,8 @@ def _runtime_branch_defaults(request: Request) -> tuple[str, str]:
     return "ouroboros", "ouroboros-stable"
 
 
-def _managed_update_payload(*, fetch: bool, include_tags: bool) -> dict[str, Any]:
+def _managed_update_payload(*, fetch: bool, include_tags: bool,
+                            on_replacement: Callable[[CheckedReplacement], None] | None = None) -> dict[str, Any]:
     from ouroboros.contracts.schema_versions import read_schema_version
     from supervisor.git_ops import compute_managed_update_status, git_capture
     from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, active_update_tx
@@ -50,7 +54,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool) -> dict[str, Any
 
         status = _letter.runtime_status(status)
         if fetch:
-            _letter.refresh_after_check(status)
+            _letter.refresh_after_check(status, on_replacement=on_replacement)
         letter = _letter.project_letter_for_panel(status)
     except Exception:
         status["letter_unavailable"] = True
@@ -435,9 +439,9 @@ async def api_update_status(_request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
-def _checked_payload() -> dict[str, Any]:
+def _checked_payload(on_replacement: Callable[[CheckedReplacement], None] | None = None) -> dict[str, Any]:
     """One fetching check; a completed one changes availability for every client, never the retained attempt (#1818)."""
-    payload = _managed_update_payload(fetch=True, include_tags=True)
+    payload = _managed_update_payload(fetch=True, include_tags=True, on_replacement=on_replacement)
     if payload.get("check_ok") is True:
         update_progress.notify_changed()
     return payload
@@ -533,7 +537,8 @@ async def api_update_description(request: Request) -> JSONResponse:
                               reason=outcome["reason"])
         if named and outcome["outcome"] == "queued":
             update_progress.notify_changed()
-        answer = {"status": outcome["outcome"], **{name: outcome[name] for name in ("task_id", "key") if name in outcome}}
+        answer = {"status": outcome["outcome"], **{name: outcome[name]
+                  for name in ("task_id", "key", "replaces_revision") if name in outcome}}
         return JSONResponse(answer if named else {**answer, "update": payload, "checked_key": outcome["checked_key"]})
     except Exception as exc:
         return json_exception(exc)
@@ -544,8 +549,10 @@ def _describe_latest() -> tuple[dict[str, Any], dict[str, Any]]:
     One worker thread runs both halves and tells every client, so a page closed meanwhile cancels only its wait."""
     from ouroboros.update_letter import request_latest
 
-    payload = _checked_payload()
-    outcome = request_latest(payload, admit=_admit_description_task)
+    replacements: list[CheckedReplacement] = []
+    payload = _checked_payload(replacements.append)
+    outcome = request_latest(payload, admit=_admit_description_task,
+                             replacement=replacements[0] if replacements else None)
     if outcome["outcome"] == "queued":
         update_progress.notify_changed()
     return payload, outcome

@@ -18,6 +18,7 @@ import { chooseAndSendReview } from './review_command.js';
 import { tr } from './i18n.js';
 import { showToast } from './toast.js';
 import { statusMarkHtml } from './status_mark.js';
+import { doorSignNode } from './page_icons.js';
 import { formatBytes, number, whenLabel } from './storage_format.js';
 import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { CODECS, GUARDED_WRITERS, WRITERS, commitSetting } from './settings_controls.js';
@@ -544,7 +545,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
     main.append(head, note, lines, freshness);
     const side = element('div', 'evo-campaign-side');
     // Consciousness once, as a quiet pointer to its own tab (U071): its detail and allowance are that tab's.
-    // Its name is its visible state and the › that opens the tab (M16: a label over it would hide the state).
+    // Its name is its visible state and the door's sign that opens the tab (M16: a label over it would hide the state).
     const mind = element('button', 'btn btn-ghost btn-sm ui-status evo-consciousness',
         { id: 'evo-consciousness', type: 'button', 'data-tone': 'neutral' });
     mind.hidden = true;
@@ -660,7 +661,8 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
                 lines.append(line);
             }
             mind.hidden = false;
-            mind.textContent = `${facts.consciousness.text} ›`;
+            mind.textContent = facts.consciousness.text;
+            mind.append(doorSignNode(document));
             mind.setAttribute('data-tone', facts.consciousness.tone);
             startBtn.textContent = facts.enabled === true ? 'New objective…' : 'Start campaign…';
         }

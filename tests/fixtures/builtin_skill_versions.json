@@ -16,20 +16,20 @@
   "version": "0.1.26"
  },
  "grok_realtime": {
-  "content_hash": "1567bb54fbb157febbbf6293aa62a85ba3dc65d2a9b52e25032ca8dd9c3ff9b9",
-  "version": "0.1.20"
+  "content_hash": "3d159cfd57d87c1e38adb89c321b1577790b8ff11ccec6d989ad8a60fb5e6786",
+  "version": "0.1.21"
  },
  "live_conversation": {
-  "content_hash": "6ab416f72e659aec84ec0b85a5a4a53dc89f410243560026db5f17cf837966c1",
-  "version": "0.1.51"
+  "content_hash": "e0c1f84f792b5a4c012de67df41c07bc2fdbf74c888469dc276d2d322fbfd92a",
+  "version": "0.1.52"
  },
  "openai_realtime": {
   "content_hash": "860a1e1373845606a813522c0c8974c0d8d0e926fe01b0fda4855c460904134e",
   "version": "0.1.16"
  },
  "telegram": {
-  "content_hash": "a85cd530d81808668f31d666a4b7d766a97a61a31b9173f4607a4f7e35c18494",
-  "version": "1.6.1"
+  "content_hash": "9eb301174d57dcb97588b402df164cb303e20ad1162a3eea0a6ae1e78c853bf6",
+  "version": "1.6.2"
  },
  "templates": {
   "content_hash": "618fdf09134e2700d1a7fd2aefe51dde4d23e0c1ec30db7824852bbcb2016f62",
@@ -44,8 +44,8 @@
   "version": "0.1.0"
  },
  "unix_computer_use": {
-  "content_hash": "3b1150d54ce54d1bf179b8ff2c93b4d68bd95300a61fd0dd52480585004c1fb3",
-  "version": "0.9.2"
+  "content_hash": "bbedb0480e1e5295bc2a12ac3775a1623962ea5a4f29a243deed75441a2eb362",
+  "version": "0.9.3"
  },
  "windows_computer_use": {
   "content_hash": "466993c905fd8d40f2984f2df16c07ea22961746c32b5de7c168a3a02cd16fd0",

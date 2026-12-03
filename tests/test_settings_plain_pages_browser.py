@@ -356,7 +356,7 @@ def test_lowering_a_safety_level_asks_and_raising_does_not(subscription_ui):
     _settled(page, "permissions")
     row = setting_row(page, "OUROBOROS_SAFETY_MODE")
     assert row.locator(".ui-segment").all_inner_texts() == ["Off", "Outgoing", "+ Commands"]
-    assert row.locator("[data-setting-meta]").inner_text() == "Shell commands and scripts are read first too. File edits are not."
+    assert row.locator("[data-setting-meta]").inner_text() == "Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits."
     waiting = []
 
     def hold_safety(route):
