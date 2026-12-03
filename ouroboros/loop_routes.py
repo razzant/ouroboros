@@ -115,6 +115,8 @@ def request_fit_current(plan: Any, model: str, use_local: bool, effort: Optional
         except ConnectionUnavailable:
             pass  # Dispatch owns the typed refusal; there is no executable API to price.
         else:
+            if target["provider"] != provider:  # A different transport cannot use this OpenAI fit.
+                return False
             if OPENAI_API_SURFACES[target["api_surface"]] != OPENAI_API_SURFACES.get(surface or "chat_completions", surface):
                 return False
     return effort is None or not effort_lengthens_request(
