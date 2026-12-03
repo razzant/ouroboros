@@ -133,9 +133,17 @@ def test_mlx_unrecognised_refusal_reaches_the_person():
     assert verdict.kind == 'bad_request' and sr.from_exception(exc) is None
     usage = {'_last_llm_error_kind': verdict.kind}
     stamp_owner_provider_message(usage, exc, verdict)
-    text = provider_terminal_fallback_text(usage, is_context_overflow=False,
-        is_transport_wait=False, waited_sec=0., is_deadline_exhausted=False)
-    assert 'Context size has been exceeded' in text
+    terminal = dict(is_context_overflow=False, is_transport_wait=False, waited_sec=0., is_deadline_exhausted=False)
+    assert 'Context size has been exceeded' in provider_terminal_fallback_text(usage, **terminal)  # standalone
+    row = {'round_id': 'test:round:2', 'round': 2, 'llm_call_id': 'own', 'model': 'mlx',
+           'failure_code': verdict.kind, 'attempt_custody_state': 'settled', 'status_code': 400}
+    # A different call has its own row; it never copies the first call's later, private display stamp.
+    other = {**row, 'llm_call_id': 'other', 'model': 'another-model', 'status_code': 422}
+    usage.update(execution_id='test', llm_call_refs=[row], _last_llm_failure=row)
+    stamp_owner_provider_message(usage, exc, verdict)
+    assert 'Context size has been exceeded' in provider_terminal_fallback_text(usage, round_idx=2, **terminal)
+    usage['llm_call_refs'].append(other)
+    assert 'Context size has been exceeded' not in provider_terminal_fallback_text(usage, round_idx=2, **terminal)
 
 
 def test_a_later_failure_clears_the_stamp():

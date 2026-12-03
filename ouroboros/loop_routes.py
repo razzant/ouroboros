@@ -24,6 +24,35 @@ def _loop():
     return loop
 
 
+def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool, acting_role: str,
+                      waiter: Any) -> List[Tuple[str, str, bool, bool]]:
+    """Configured routes other than the acting binding: ``(model, role, use_local, is_primary)``.
+
+    The task's primary binding comes first whenever another route is acting (a failing
+    adopted fallback may return to it; the owner never duplicates Main in the chain), then
+    the ordered chain. Identity is the complete binding (``model_slots.route_binding``), so
+    a chain entry with Main's model on another account is a real alternative.
+    """
+    from ouroboros.config import fallback_candidate_targets, runtime_setting
+    from ouroboros.model_slots import route_binding
+
+    overrides = waiter.overrides if waiter is not None else None
+    chain_local = runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1")
+    primary = getattr(tool_ctx, "primary_route", None)
+    rows = ([(primary["model"], primary["role"], bool(primary["use_local"]), True)]
+            if isinstance(primary, dict) and primary.get("model") else [])
+    rows += [(target.model_id, f"fallback:{index}", chain_local, False)
+             for index, target in enumerate(fallback_candidate_targets(preserve_slots=True))]
+    role = acting_role or (primary["role"] if rows and rows[0][3] and rows[0][0] == active_model else "main")
+    seen, candidates = {route_binding(active_model, active_use_local, role, overrides=overrides)}, []
+    for model, row_role, use_local, is_primary in rows:
+        binding = route_binding(model, use_local, row_role, overrides=overrides)
+        if binding not in seen:
+            seen.add(binding)
+            candidates.append((model, row_role, use_local, is_primary))
+    return candidates
+
+
 def pending_runtime_route(ctx: Any, model: str, use_local: bool, effort: str) -> tuple:
     """Read the next ordinary call's one-shot choices without consuming them."""
     local = getattr(ctx, "active_use_local_override", None)
