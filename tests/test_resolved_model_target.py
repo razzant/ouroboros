@@ -163,7 +163,7 @@ def test_an_attempt_carries_its_incident_reason_and_pin_and_only_adoption_names_
     assert progress == [
         (f"⚡ Fallback: trying {fallback} (account: account-a; pinned account: siblings were not tried) "
          "after a temporary provider failure on primary.",
-         {"task_incident": "model_lane_attempt", "toast_once": f"task-7:model_lane_attempt:3:{fallback}"}),
+         {"task_incident": "model_lane_attempt", "toast_once": f"task-7:model_lane_attempt:3:{fallback}", "toast_tone": "warning"}),
         (f"⚡ Fallback: {fallback} (account: account-a) is now the active route; it answered.", None),
     ]
 
@@ -221,7 +221,7 @@ def test_each_attempt_names_the_candidate_that_just_failed_in_its_own_words(tmp_
         "Fallback: alt-c is now the active route; it answered.",
     ]
     assert [incident for _text, incident in progress] == [
-        {"task_incident": "model_lane_attempt", "toast_once": f"task-7:model_lane_attempt:3:{name}"}
+        {"task_incident": "model_lane_attempt", "toast_once": f"task-7:model_lane_attempt:3:{name}", "toast_tone": "warning"}
         for name in ("alt-a", "alt-b", "alt-c")] + [None], "an outcome row is ordinary progress: no incident, no toast"
     assert dispatched == [("alt-a", 1), ("alt-b", 2), ("alt-c", 3)], "each attempt is announced before its dispatch"
     assert msg["content"] == "done" and model == ctx.active_model == "alt-c"

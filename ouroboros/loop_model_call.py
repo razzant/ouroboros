@@ -254,14 +254,18 @@ def _run_cross_model_fallback_chain(
         asked = fallback_route_words(tools._ctx, fallback_model, fallback_use_local, fallback_role, waiter, pin_note=True)
         previous = (f" after the request to {skipped[-1]['route']} was not sent." if skip else
                     fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
-        emit_progress(f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}{previous}",
-                      incident={"task_incident": "model_lane_attempt", "toast_once": f"{task_id}:model_lane_attempt:{round_idx}:{fallback_model}"})
-        _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
         defer = recovering_output or task_type == "presence" or own_wait or _asks_owner() or _route_follows(rows[index + 1:])
         candidate_call = prepare(fallback_model, fallback_use_local, fallback_role, is_primary, facts, defer=defer)
         if recovering_output and not output_recovery.fallback_untried(accumulated_usage, output_recovery.binding(candidate_call)):
             restore_acting_view()
-            continue  # preparation may outlive a change to an already-spent account; keep the existing late check
+            continue
+        _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
+        announce = _fcd.fallback_attempt_announcer(
+            emit_progress, f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}{previous}",
+            task_id=task_id, round_idx=round_idx, model=fallback_model)
+        setattr(candidate_call, "_on_presend_admit", announce)
+        if candidate_call.context_fit_plan is None or _loop()._call_round_model is not _call_round_model:
+            announce()
         tried.append(fallback_model)
         failure_before, meta_before = accumulated_usage.get("_last_llm_failure"), accumulated_usage.get("_last_llm_call_meta")
         before_size, first_ref = accumulated_usage.get(SIZE_REFUSAL_KEY), len(accumulated_usage.get("llm_call_refs", ()))
@@ -820,7 +824,8 @@ def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Op
         nonlocal refused, admitted_any
         if (refused := main_context_fit_refusal(request)) is None:
             admitted_any = True
-            if ctx is not None:  # it may leave now, with the round's facts row it carries: that row is history
+            if ctx is not None:
+                (on_admit := getattr(ctx, "_on_presend_admit", None)) and on_admit()
                 ctx.accumulated_usage.pop(FRESH_FACTS_KEY, None)
             if admitted is not None and request.candidate_raw_sha256:
                 admitted[request.candidate_raw_sha256] = int(request.prompt_tokens_bounded_estimate or 0)
@@ -1185,13 +1190,8 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True) ->
 
 
 def _emit_overflow_retry_skipped(ctx: _RoundModelCallContext, reason: str, *, rung: Optional[str] = None) -> None:
-    _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
-        "type": "context_overflow_retry_skipped",
-        "round": ctx.round_idx,
-        "route_fp": str(getattr(ctx.context_fit_plan, "route_fp", "") or ""),
-        "reason": reason,
-        **({"rung": rung} if rung else {}),
-    })
+    from ouroboros.context_view_facts import emit_overflow_retry_skipped
+    emit_overflow_retry_skipped(_loop()._emit_checkpoint_event, ctx, reason, rung=rung)
 
 
 def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False) -> bool:

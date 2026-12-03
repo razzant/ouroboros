@@ -79,3 +79,20 @@ def is_cooling_down(model: str, use_local: bool = False, account: str = "") -> b
 def reset_for_tests() -> None:
     with _lock:
         _cooldown.clear()
+
+
+def fallback_attempt_announcer(emit_progress, text: str, *, task_id: str, round_idx: int, model: str):
+    """One-shot warning-tone progress announcer fired once pre-send context-fit admits a fallback route."""
+    announced = [False]
+    incident = {
+        "task_incident": "model_lane_attempt",
+        "toast_once": f"{task_id}:model_lane_attempt:{round_idx}:{model}",
+        "toast_tone": "warning",
+    }
+
+    def announce() -> None:
+        if not announced[0]:
+            announced[0] = True
+            emit_progress(text, incident=incident)
+
+    return announce
