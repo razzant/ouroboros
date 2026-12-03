@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ouroboros import owner_held_state
-from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address, row_address
+from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address
 from ouroboros.chat_uploads import row_attachments, upload_specs
 from ouroboros.context_budget import OWNER_WORDS_KIND
 from ouroboros.owner_held_state import flush_held_state as flush_held_state
@@ -323,15 +323,18 @@ def _rebuilt_card_frame(card: dict, carried: dict) -> str:
     if card.get("note"):
         frame += f"\n[Host note: {card['note']}]"
     if pressed := card.get("pressed_label"):
-        from ouroboros.answer_facts import press_record, pressed_option_record
-        record = press_record if carried.get("source") == "owner_press" else pressed_option_record
-        frame += "\n" + record(pressed, carried.get("source_task_id"))
+        from ouroboros.answer_facts import entry_unrecorded, press_record, pressed_option_record
+        source = carried.get("source")
+        asker = carried.get("source_task_id")
+        frame += "\n" + (press_record(pressed, asker, card=card) if source == "owner_press" and not entry_unrecorded(source, card)
+                         else pressed_option_record(pressed, asker))
     return frame
 
 
 def owner_quote(root, row: dict, *, address: str = "") -> dict:
     """One retained owner row as a quote: exact words, attachments and where/when."""
-    from ouroboros.answer_facts import card_reference_view, late_quiz_input, living_card_input, press_record, row_source
+    from ouroboros.answer_facts import (OWNER_CARD_INPUT, card_reference_view, carried_form_reading,
+                                        late_quiz_input, living_card_input, press_record, row_source)
     from ouroboros.owner_quiz import late_answer_ref, recorded_answer_frame, resolved_late_quiz
     from ouroboros.owner_words import answered_card_source
     from ouroboros.projects_registry import list_reserved_projects
@@ -360,18 +363,22 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
         return quote
     if carried := row.get("corpus_answer"):
         quote["input_source"] = carried["source"]
-        card = card_reference_view(carried.get("reply_to") or {})
+        card = card_reference_view(row.get("_owner_corpus_card") or carried.get("reply_to") or {})
+        if (reading := carried_form_reading(row)).get("source") == OWNER_CARD_INPUT:
+            quote.update(input_source=OWNER_CARD_INPUT, text=reading["content"])
         if card.get("text"):  # a reference without a body has no frame
             quote["question_frame"] = _rebuilt_card_frame(card, carried)
         # The envelope drops the row and history reads the quote: a form's card, and the fields it retained, ride on it.
-        quote.update({k: copy.deepcopy(card[k]) for k in ("card_id", "submitted_values") if card.get(k)})
+        quote.update({k: copy.deepcopy(card[k]) for k in ("card_id", "submitted_values", "entered_fields", "form") if k in card})
     if living := living_card_input(row, root):
         quote.update(input_source=living["source"], text=living["content"])
+        for key in ("card_id", "submitted_values", "entered_fields", "form", "question_frame"):
+            quote.pop(key, None)
         if target := living.get("reply_to"):
             quote["question_frame"] = f"Card of task {living['source_task_id']}: {target['text']}"
             if living["source"] == "owner_press":
-                quote["question_frame"] += "\n" + press_record(living["content"], living["source_task_id"])
-            quote.update({k: copy.deepcopy(target[k]) for k in ("card_id", "submitted_values") if target.get(k)})
+                quote["question_frame"] += "\n" + press_record(living["content"], living["source_task_id"], card=living)
+            quote.update({k: copy.deepcopy(target[k]) for k in ("card_id", "submitted_values", "entered_fields", "form") if k in target})
     answered, asker = answered_card_source(row, root)
     if isinstance(answered, dict):  # the delivered quiz snapshot, under the asking task's name
         quote["input_source"] = row_source(row, "owner_mailbox", root)
@@ -496,7 +503,8 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None) -> 
     """The quoted row under its line: its words whole (a press without words: the host's record of the act) and the
     fields a form was submitted with, by name; then the message it replies to, the card it answers and the files it
     carries, each as a host frame beside my human's words."""
-    from ouroboros.answer_facts import card_input, card_reference_view, press_record, row_words, submitted_fields_line
+    from ouroboros.answer_facts import (card_input, card_reference_view, press_record, row_words,
+                                        submitted_fields_line, unrecorded_entry_input)
     from ouroboros.dialogue_provenance import excerpt_citation
     from ouroboros.owner_words import OWNER_PRESS, answered_card_source
 
@@ -504,15 +512,17 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None) -> 
     if living is None:
         living = card_input(row, root)
     if living:
-        text = (press_record(living["content"], living["source_task_id"]) if living["source"] == OWNER_PRESS
-                else living["content"])
+        living = unrecorded_entry_input(living)
+        text = (press_record(living["content"], living["source_task_id"], card=living)
+                if living["source"] == OWNER_PRESS else living["content"])
     else:
         text = row_words(row, root)
     # A living submission's own card is the snapshot it was pressed on; a rebuilt answer's is a reference by address
     # (``card_reference_view``). The frame stands only where a body is held, and says which kind it is; a rebuilt card
     # names this submission's retained pressed choice separately from the reference body.
     carried = row.get("corpus_answer") or {}
-    card = living.get("reply_to") if living else card_reference_view(carried.get("reply_to") or {})
+    card = living.get("reply_to") if living else card_reference_view(
+        row.get("_owner_corpus_card") or carried.get("reply_to") or {})
     body = f"{line}\n{text}"
     if fields := submitted_fields_line(card):  # the words alone lose an empty field and where a value ends
         body += "\n" + fields
@@ -633,18 +643,20 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         address = owner_row_address(row)
         if addressed and isinstance(held := held_owner_messages(ctx).get(address), dict):
             held["carried"] = {"went_to": "", "work_reply": True}
-        # An answer replies to its card (a quiz row's own, or a late answer's snapshot), else to its chat target.
-        from ouroboros.answer_facts import card_input
+        # An answer replies to its card (a quiz row's own, or a late answer's snapshot), else to its chat target. A
+        # rebuilt answer reads as the host reads it, its card a reference by address (``card_reference_view``).
+        from ouroboros.answer_facts import card_input, carried_form_reading
         living = card_input(row, source_root)
+        reading = living or carried_form_reading(row)
         answered, asker = answered_card_source(row, source_root)
         carried_answer = row.get("corpus_answer") or {}  # a rebuilt quote's card, rejoined by its address
         target = (living.get("reply_to") or answered_card_reply(answered, asker)
-                  or card_reference_view(carried_answer.get("reply_to") or {}))
+                  or card_reference_view(row.get("_owner_corpus_card") or carried_answer.get("reply_to") or {}))
         replied = target or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to")) or None
-        source = living.get("source") or row_source(row, "owner_mailbox", source_root)
+        source = reading.get("source") or row_source(row, "owner_mailbox", source_root)
         teller = entry.get("source_task_id")
-        author = living.get("source_task_id") or asker or carried_answer.get("source_task_id")
-        words = living.get("content") if living else owner_text(row)
+        author = reading.get("source_task_id") or asker or carried_answer.get("source_task_id")
+        words = reading.get("content") if reading else owner_text(row)
         # File-only quotes still have a corpus row; others keep their files on the held owner row until selected.
         files = origin_files({**row, "_owner_source_root": source_root}, root) if not str(words or "").strip() else None
         loop._record_owner_directive(ctx, source=source, content=words, msg_id=address, carried=not addressed,
@@ -1189,8 +1201,12 @@ def _inherited_selection(field: dict, address: str, row: dict, *, earlier_ref: s
 def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     """``(address, chat row)`` for a row of the set this run holds no chat row for (a direct turn's input): its
     words, time, room and client id as the corpus recorded them, in the shape a quote is built from. These bytes are
-    the quote's address (``row_address``), which earlier work holds the row under: an answer's card rides only where its
-    field kept the body, an empty field is not carried, and a card whose body was not kept is absent here."""
+    the quote's address (``row_address``), which earlier work holds the row under: an answer's card body rides only where
+    its field kept it. A field with the recorded kind (``form``, including unknown) or ``entered_fields`` can carry
+    form facts even without that body, including an empty ``{}`` or ``[]``. An earlier field omits empty facts and does
+    not create a missing reply body: its stored reading keeps the same address. Known submission facts left out by
+    that older representation ride beside the row as a passive card reference, never in its hashed answer."""
+    from ouroboros.answer_facts import card_reference
     from ouroboros.owner_words import _carried_selection, _reply_body_key
 
     ref, client = str(row.get("ref") or ""), ""
@@ -1211,13 +1227,20 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
         address = fact.get("reply_address")
         target = (targets or {}).get(_reply_body_key(address)) or {}
         answer = {"source": row["source"], **{k: fact[k] for k in ("source_task_id", "quiz_id") if fact.get(k)}}
-        if target:
-            answer["reply_to"] = {"address": address, "author": target.get("author"), "text": target["text"],
-                                  **{k: fact[k] for k in ("card_id", "pressed_label", "submitted_values") if fact.get(k)}}
+        typed = "form" in fact or "entered_fields" in fact
+        fields = ("card_id", "pressed_label", "submitted_values", "entered_fields", "form")
+        if target or address and typed:
+            answer["reply_to"] = {"address": address,
+                                  **({"author": target.get("author"), "text": target["text"]} if target else {}),
+                                  **{k: fact[k] for k in fields if k in fact and (typed or fact[k])}}
+        if not typed and (fact.get("card_id") or "submitted_values" in fact) and any(
+                k in fact and k not in answer.get("reply_to", {}) for k in fields):
+            if card := card_reference(fact, target):
+                pristine["_owner_corpus_card"] = card  # known values, no added provenance of entered text
         if row["source"] == "owner_press" and "shown" not in fact:
             answer["rendered"] = True  # an older inherited field holds only the host's account
         pristine.update(text=fact.get("shown", row["text"]), corpus_answer=answer)
-    return format_address(row_address(pristine)), pristine
+    return owner_row_address(pristine), pristine
 
 
 def _rows_to_carry(ctx, root) -> list:

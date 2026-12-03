@@ -32,7 +32,7 @@ import {
     sessionRouteVerdict, reviewPoolRows, reviewPoolCopies, reviewCopiesText,
 } from './subagent_status_primitives.js';
 import { bindRecheckMarks, recheckMarkHtml, syncRecheckState } from './safety_recheck.js';
-import { CODECS, CONFIRMS, bindSettingRows, doorSign, landed, outcomeLine, paintWithRow, setButtonBusy, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from './settings_controls.js';
+import { CODECS, CONFIRMS, bindSettingRows, landed, outcomeLine, paintWithRow, setButtonBusy, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { agentShowsEngine, awayAccountHtml, awayEngine, awayModels, bindComputerField, comparisonRow, computerFieldHtml, draftedComputerSettings, fieldComputers, keepLegacyEngine, legacyPins, patchModelNote, readFieldEngines, sameAgentEngineAs as sameEngineAs, saveAgentSettings, startSeat, withoutLegacyPin } from './agent_computer_field.js';
 import { NEW_SESSIONS_KEY } from './computers.js';
@@ -1098,7 +1098,7 @@ export function createAvailableSubagentsEditor({
             empty: pool.empty, confirm: pool.confirm, allowEmpty: state.allowEmptyReviewPool,
             copies: pool.copies ? said(pool.copies) : '', keepOne: pool.keepOne, validation: errors[0] || '',
         });
-        const renderRowActions = (item) => `${toggleHtml('enabled', `Available: ${item.facts.name}`, item.enabled, true)}${doorSign()}`;
+        const renderRowActions = (item) => toggleHtml('enabled', `Available: ${item.facts.name}`, item.enabled, true);
         const selectFilter = (key) => {
             Object.assign(state, { filter: key, signature: '' });
             paint();

@@ -16,8 +16,8 @@ import {
 } from './mcp_header_fields.js';
 import { endpointChange, openMcpImportDialog } from './mcp_import_dialog.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { controlIcon } from './page_icons.js';
-import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, setButtonBusy, settingsRow, writeEntry } from './settings_controls.js';
+import { controlIcon, doorNameHtml } from './page_icons.js';
+import { CODECS, CONFIRMS, bindSettingRows, commitSetting, outcomeLine, setButtonBusy, settingsRow, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
@@ -1031,8 +1031,8 @@ function drawEditor({ keepFocus = true } = {}) {
 
 const VIA = { streamable_http: 'HTTP', sse: 'SSE', stdio: 'Local program' };
 
-/** A server's head on the list: its name, its state in the status's own words and how it is reached; Sign in when
- *  the status asks for it; its switch. Pressing the head opens the server's page. */
+/** A server's head on the list: its name and the sign of where its press leads, its state in the status's own words and
+ *  how it is reached; Sign in when the status asks for it; its switch alone ends it. Pressing the head opens its page. */
 function headHtml(server) {
     const unavailable = mcpStatusEnvelope === null;
     const need = unavailable ? '' : signInNeed(server);
@@ -1040,11 +1040,11 @@ function headHtml(server) {
     return `<div class="ui-row settings-head" data-entry-id="${escapeHtml(pageId(server))}"${need ? ' data-actions' : ''}>
         <span class="settings-head-glyph" aria-hidden="true">${controlIcon('plug', 16)}</span>
         <button type="button" class="settings-head-open ui-hit-area" data-entry-open>
-            <span class="ui-row-title">${escapeHtml(serverName(server))}</span>
+            <span class="ui-row-title"><span>${doorNameHtml(serverName(server))}</span></span>
             <span class="ui-row-meta">${stateHtml(server, unavailable)}<span> · ${VIA[server.transport] || escapeHtml(String(server.transport))}</span></span>
         </button>
         <div class="ui-row-actions">${need ? `<button type="button" class="btn btn-default btn-sm" data-entry-sign-in>${need}</button>` : ''}
-            ${switchHtml(`data-entry-switch aria-label="Use ${escapeHtml(serverName(server))}"${busy ? ' disabled aria-busy="true"' : ''}`, busy ? wanted.get(server) : Boolean(server.enabled))}${doorSign()}</div>
+            ${switchHtml(`data-entry-switch aria-label="Use ${escapeHtml(serverName(server))}"${busy ? ' disabled aria-busy="true"' : ''}`, busy ? wanted.get(server) : Boolean(server.enabled))}</div>
     </div>`;
 }
 

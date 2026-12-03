@@ -19,13 +19,13 @@ def uncarried(row) -> dict:
 
 
 def owner_source_row(row) -> dict:
-    """The held row before local carriage, Reply annotations, or the corpus reconstruction mark."""
+    """The held row before local carriage, Reply annotations or corpus reconstruction facts."""
     from ouroboros.place_arrivals import SourceProjection
 
     if isinstance(row, SourceProjection):
         row = row.source_body
     return {key: value for key, value in uncarried(row).items()
-            if key not in {"_owner_source_root", "_owner_reply_target", "_owner_corpus_rebuilt"}}
+            if key not in {"_owner_source_root", "_owner_reply_target", "_owner_corpus_rebuilt", "_owner_corpus_card"}}
 
 
 def owner_row_identity(row) -> dict:

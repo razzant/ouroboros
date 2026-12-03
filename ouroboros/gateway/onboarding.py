@@ -32,7 +32,7 @@ import threading
 import concurrent.futures
 import logging
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -434,6 +434,7 @@ async def resolve_install_preset(
     *,
     subscriptions_connected: bool = True,
     owner_draft: Optional[ConfiguredSubagents] = None,
+    select_model_settings: Optional[Callable[[Mapping[str, Any]], Dict[str, Any]]] = None,
 ) -> Tuple[Optional[SubscriptionInstallPreset], Optional[PresetFailure]]:
     """Zero daemon reads for API/local-only, exactly one when subscriptions exist."""
     snapshot: Dict[str, Any] = {}
@@ -470,6 +471,7 @@ async def resolve_install_preset(
         source=SOURCE_CONFIGURED if owner_draft is not None else SOURCE_ONBOARDING_DEFAULT,
         capability=capability,
         model_catalog=snapshot.get("model_catalog") or (),
+        select_model_settings=select_model_settings,
     )
     if not preset.ok:
         refusal = preset.refusal.as_dict() if preset.refusal else {}
@@ -576,6 +578,9 @@ ASSIGNMENTS_CODE = "settings_changed_elsewhere"
 ASSIGNMENTS_CHANGED = ("Saved agents or their engines changed after setup read them, so nothing was saved. "
                        "Reload saved agents, check them, then start again.")
 _PROCESSING_KEY = "OUROBOROS_PROCESSING_PREFERENCE"
+# A preview's own field: the model settings its proposals may fill (absent: any; ``[]``: none, the draft is
+# compiled exactly as sent). The wizard names the slots nobody chose.
+PROPOSE_MODELS_FIELD = "propose_models"
 
 
 def _assignment_keys(body: Mapping[str, Any]) -> Tuple[str, ...]:
@@ -830,10 +835,16 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
             diagnostics=[{"code": "invalid_onboarding_settings", "message": error}],
         )
     subscriptions_connected, skip_presets = parse_subscription_intent(body)
+    fill = body.get(PROPOSE_MODELS_FIELD)
+    if PROPOSE_MODELS_FIELD in body and not (isinstance(fill, list) and all(isinstance(key, str) for key in fill)):
+        return unsaved_error(f"{PROPOSE_MODELS_FIELD} must be a list of model settings.", 400,
+                             code="invalid_onboarding_settings")
     preset, failure = await resolve_install_preset(
         current,
         subscriptions_connected=subscriptions_connected and not skip_presets,
         owner_draft=owner_draft,
+        select_model_settings=None if fill is None else lambda found: {
+            key: value for key, value in found.items() if key in fill},
     )
     if failure is not None:
         return unsaved_error(
@@ -842,6 +853,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
             diagnostics=[{"code": failure.code, "message": failure.detail}],
         )
     assert preset is not None
+    current.update(preset.model_settings)  # the one draft its roster, reviewers and limits are made for
     from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL
     try:
         catalog = shown_catalog(preset, current, owner_draft, kept=kept,

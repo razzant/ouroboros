@@ -5,9 +5,9 @@
 // a status chip is a flat tint, a status sentence is dot + text, and only the
 // three-dot loop moves.
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { strokeIcon } from './page_icons.js';
+import { doorNameHtml, strokeIcon } from './page_icons.js';
 import * as pageIcons from './page_icons.js';
-import { formatCompactNumber, graphemes, safeExternalUrl } from './utils.js';
+import { formatCompactNumber, safeExternalUrl } from './utils.js';
 import { openExternalViaHostBridge } from './ui_helpers.js';
 import { statusMarkHtml } from './status_mark.js';
 
@@ -378,14 +378,10 @@ const placeLabel = (skill) => skill.contributes?.find((row) => row.provides === 
 /** The card's name: its own title, a connector's place label, the title of its entry in the source it came from
  *  (`catalog_title`, an installed row's), else its id, which stays canonical. */
 export const skillTitle = (skill) => skill.title || placeLabel(skill) || skill.catalog_title || skill.name;
-/** A name that opens the skill's sheet: its words, authored, and the door's › joined to their last character in one run
- *  that does not break (style.css `.skills-card-name-end`), so a wrapped name never leaves the › alone on a line and
- *  no line keeps room for it. */
-export function skillDoorNameHtml(skill) {
-    const characters = graphemes(String(skillTitle(skill) ?? '')), last = characters.pop() || '';
-    return `<span data-i18n-authored>${escapeHtml(characters.join(''))}</span><span class="skills-card-name-end">`
-        + `<span data-i18n-authored>${escapeHtml(last)}</span><span class="skills-card-name-more" aria-hidden="true">›</span></span>`;
-}
+/** A name that opens the skill's sheet: its words, authored, and the door's sign (the shared chevron) joined to their
+ *  last character in one run that does not break (page_icons.js doorNameHtml), so a wrapped name never leaves the sign
+ *  alone on a line and no line keeps room for it. */
+export const skillDoorNameHtml = (skill) => doorNameHtml(skillTitle(skill));
 /** Every name a skill is shown by, for search: those, the additional full names its listing already knows it
  *  by (`search_names`), and the title its widget declares. */
 export const skillNames = (skill) => [skill?.title, placeLabel(skill), skill?.catalog_title, skill?.widget_title,

@@ -387,6 +387,8 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
 
     if refusal := body_replacement_refusal():  # the administrator's tree: no fetch, checkout, reset, clean or record
         return UnappliedCheckout(False, refusal)
+    if _go()._update_checkout.colab_checkout_kind(_go().current_repo_dir()) == "foreign":
+        return UnappliedCheckout(False, _go()._update_checkout.FOREIGN_COLAB_CHECKOUT)
     receipt = _bootstrap_receipt()
     if reason == "bootstrap" and receipt and receipt.get("branch") == branch:
         if receipt == _bootstrap_snapshot():
@@ -396,12 +398,10 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
     _forget_bootstrap_receipt()
     rc_head, before_head, _ = _go().git_capture(["git", "rev-parse", "HEAD"])
     managed_meta = _go()._read_managed_repo_meta()
-    fetch_remote = ""
-    target_ref = ""
+    fetch_remote = target_ref = ""
     pin_bundle_sha = _go()._pin_to_bundle_sha_on_bootstrap(reason, managed_meta)
     update_intent = _go()._read_update_intent()
-    update_intent_target = ""
-    intent_keep_branch = ""
+    update_intent_target = intent_keep_branch = ""
     if managed_meta and not pin_bundle_sha and update_intent:
         intent_branch = str(update_intent.get("branch") or _go().BRANCH_DEV)
         intent_sha = str(update_intent.get("target_sha") or "").strip()
@@ -595,7 +595,7 @@ def _installs_nothing() -> str:
 
 
 def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
-    if skipped := _installs_nothing():
+    if skipped := _installs_nothing() or _foreign("Dependency sync"):  # this launch's interpreter and watermark
         log.info("Dependency sync installs nothing (%s; %s).", skipped, reason)
         return True, skipped
 
@@ -661,7 +661,7 @@ def import_test() -> Dict[str, Any]:
 
     before = _bootstrap_snapshot()
     if before and before == _bootstrap_receipt():  # this exact clean snapshot passed an earlier boot's smoke: record it
-        _SMOKED["head"] = before["head"] if before["branch"] == _go().BRANCH_DEV and _go()._is_launcher_managed_repo() else ""
+        _SMOKED["head"] = before["head"] if before["branch"] == _go().BRANCH_DEV and _go()._recovery_point_checkout() else ""
         return {"ok": True, "skipped": "unchanged_bootstrap"}
     _forget_bootstrap_receipt()
     _SMOKED.clear()
@@ -675,7 +675,7 @@ def import_test() -> Dict[str, Any]:
         _SMOKED["head"] = head
     if r.returncode != 0:
         _forget_dependency_fingerprint()  # a broken environment is re-synced next time, never skipped
-    elif before and before == _bootstrap_snapshot():
+    elif before and before == _bootstrap_snapshot() and not _foreign("Bootstrap receipt"):
         from ouroboros.utils import atomic_write_json
         try:
             atomic_write_json(_bootstrap_receipt_path(), before)
@@ -685,23 +685,25 @@ def import_test() -> Dict[str, Any]:
             "returncode": r.returncode}
 
 
-_SMOKED: Dict[str, str] = {}  # this process's passing smoke of a clean, launcher-managed dev checkout
+_SMOKED: Dict[str, str] = {}  # this generation's passing smoke of a clean managed dev checkout
 
 
 def _clean_dev_head() -> str:
-    """HEAD of a clean, launcher-managed dev checkout, else ``""``: what a passing smoke proves for
+    """HEAD of a clean, boot-identified dev checkout, else ``""``: what a passing smoke proves for
     ``advance_recovery_point`` (an update being finalized, its receipt kept off, counts)."""
     out = [_go().git_capture(["git", *args]) for args in (["rev-parse", "--abbrev-ref", "HEAD"], ["status", "--porcelain"],
                                                          ["rev-parse", "HEAD"])]
     clean = not any(rc for rc, _o, _e in out) and out[0][1].strip() == _go().BRANCH_DEV and not out[1][1].strip()
-    return out[2][1].strip() if clean and _go()._is_launcher_managed_repo() else ""
+    return out[2][1].strip() if clean and _go()._recovery_point_checkout() else ""
 
 
-def advance_recovery_point(ready: bool) -> str:
+def advance_recovery_point(ready: bool, *, served_sha: str | None = None) -> str:
     """After a ready boot, ``update-ref`` the local recovery branch (never pushed; Save recovery point moves it at
     once) to the commit this process's smoke proved, never live HEAD; returns it, ``""`` when nothing moved."""
     head, ref = _SMOKED.get("head", ""), f"refs/heads/{_go().BRANCH_STABLE}"
-    if not ready or not head or _go().git_capture(["git", "rev-parse", "--verify", "--quiet", ref])[1].strip() == head:
+    if not ready or not head or (served_sha is not None and served_sha != head):
+        return ""
+    if _go().git_capture(["git", "rev-parse", "--verify", "--quiet", ref])[1].strip() == head:
         return ""
     rc, _out, err = _go().git_capture(["git", "update-ref", ref, head])
     if rc != 0:
@@ -737,7 +739,8 @@ def _recovery_checkout(reason: str, handoff) -> Tuple[bool, str]:
 def _forget_dependency_fingerprint() -> None:
     try:
         from ouroboros.startup_migrations import stamp
-        stamp(_go().DRIVE_ROOT, dependencies=None)
+        if not _foreign("Dependency fingerprint reset"):
+            stamp(_go().DRIVE_ROOT, dependencies=None)
     except Exception:
         log.warning("Dependency fingerprint not cleared after a failed import test", exc_info=True)
 
@@ -788,7 +791,7 @@ def safe_restart(
     unsynced_policy: str = "rescue_and_reset",
 ) -> Tuple[bool, str]:
     """Checkout dev, sync deps, import-test, else fall back to stable. ``git_ops._restart_keeps_checkout`` instead
-    keeps the tree (deployment policy, ``OUROBOROS_DISABLE_MANAGED_UPDATES=1``, a checkout boot sees unmanaged):
+    keeps the tree for source-mode Colab (``git_ops_updates.colab_checkout_kind``), a deployment policy, disabled updates or an unmanaged checkout:
     deps sync (none under a policy), import test, a stale managed stamp cleared; a failure is told, never repaired
     with another tree. EVERY unrequested tree move comes here; Update / Rollback call ``checkout_and_reset``."""
     managed = body_replacement_refusal()
@@ -854,6 +857,8 @@ def _record_checkout_facts(facts: dict, *, invalidate_bootstrap: bool = True, st
     """Field-update the checkout projection (#1307): never a stale whole-state write."""
     from supervisor import state as sup_state
 
+    if _foreign("Checkout facts"):  # decided first: this launch's receipt, state and stamp stay as they are
+        return
     drive = _go().current_drive_root()
     if invalidate_bootstrap:
         # Restore and managed rollback also reach this seam, including a reset
@@ -942,13 +947,25 @@ def _bootstrap_receipt_path() -> pathlib.Path:
 
 
 def _bootstrap_receipt() -> dict:
+    """The receipt both boot shortcuts reuse; ``{}``, never opened, over another checkout's data root (#4696)."""
+    if _foreign("Bootstrap receipt reuse"):
+        return {}
     from ouroboros.utils import read_json_dict
     return read_json_dict(_bootstrap_receipt_path()) or {}
 
 
 def _forget_bootstrap_receipt() -> None:
     # Invalidation must finish before a tree mutation can reuse the same HEAD.
-    _bootstrap_receipt_path().unlink(missing_ok=True)
+    if not _foreign("Bootstrap receipt invalidation"):
+        _bootstrap_receipt_path().unlink(missing_ok=True)
+
+
+def _foreign(what: str) -> str:
+    """``launch_roots.foreign_checkout`` for git_ops' own pair: ``what`` skips another checkout's data root (#4696)."""
+    from ouroboros.launch_roots import foreign_checkout
+    if why := foreign_checkout(_go().current_repo_dir(), _go().current_drive_root()):
+        log.warning("%s skipped: %s", what, why)
+    return why
 
 
 def _bootstrap_snapshot() -> Optional[dict]:

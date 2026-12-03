@@ -6,9 +6,9 @@
  * follows, a client line adds what the same state says now (Resume's estimated room at an allowance; whether the total
  * budget has room), and its controls are exactly what the server's controls for that work allow, on the shared task
  * controls: Resume (`createTaskResumeButton`), Stop now (the shared stop request after its shared confirmation) and
- * Close for a passed deadline (`createTaskCloseButton`). `Costs ›` stands while the next step is a limit edited in
- * Costs and leads while the total budget holds the wake with nothing left (Resume then stays pressable, no longer the
- * primary: the server refuses honestly); a passed deadline says so in the shared word alone, beside Close.
+ * Close for a passed deadline (`createTaskCloseButton`). The `Costs` door stands while the next step is a limit
+ * edited in Costs and leads while the total budget holds the wake with nothing left (Resume then stays pressable, no
+ * longer the primary: the server refuses honestly); a passed deadline says so in the shared word alone, beside Close.
  * The door to its card in Main is the task door (task_reference.js). Nothing here polls: each surface paints it from the
  * facts it already reads; the last confirmed controls stay, disabled, while the newest state read failed or the socket
  * is down, and every press re-checks those facts as they are then.
@@ -16,6 +16,7 @@
 import { tr } from './i18n.js';
 import { allowanceHold, clockText, costsMove, heldWake, heldWakeState, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
+import { doorSignNode } from './page_icons.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { ACTION_STOP_NOW, createTaskCloseButton, createTaskResumeButton, deadlineExpiredWord, openTaskControlMenu,
     requestStopAll, resumeEligible, taskControlBusy, taskControlTriggerLabel } from './task_control_menu.js';
@@ -61,13 +62,14 @@ export function heldWakeView(snapshot, data = null) {
  * Build the block in `doc`. `current()` is the view as the surface's latest facts say it now (what every press
  * re-checks), `connected()` whether the socket is up, `confirmed()` whether the newest state read stands (a failed or
  * retired read leaves the last controls in place, disabled), `refresh()` the reads that reconcile a press (its promise
- * keeps a Resume pending until they settle), `openCosts(row)` opens Costs at that limit's row, `leave()` runs before the
+ * keeps a Resume pending until they settle), `openCosts(row)` opens Costs at that limit's row (its door's sign `costsOut`:
+ * ↗ where Costs is another section, from the Shade; the chevron beside it on Dashboard), `leave()` runs before the
  * task door opens its card (the Shade closes), `confirmStop` is Stop now's confirmation (the shared dialog unless given). `paint(view)` draws `heldWakeView`'s answer; null hides the block. A press
  * of one control disables its siblings until it settles; a press started on another surface is seen at the next state
  * read only (no event says it), so every press re-checks.
  */
 export function createHeldWake(doc, { current = () => null, connected = () => true, confirmed = () => true,
-    refresh = () => {}, openCosts = () => {}, leave = () => {}, confirmStop = undefined } = {}) {
+    refresh = () => {}, openCosts = () => {}, costsOut = false, leave = () => {}, confirmStop = undefined } = {}) {
     const element = (tag, className = '', text = '') => {
         const node = doc.createElement(tag);
         if (className) node.className = className;
@@ -88,8 +90,9 @@ export function createHeldWake(doc, { current = () => null, connected = () => tr
     const note = element('p', 'cx-held-note');
     const advice = element('p', 'cx-held-advice');
     const actions = element('div', 'cx-held-actions');
-    const costs = element('button', 'btn btn-sm btn-default ui-hit-area cx-held-costs', 'Costs ›');
+    const costs = element('button', 'btn btn-sm btn-default ui-hit-area cx-held-costs', 'Costs');
     costs.type = 'button';
+    costs.append(doorSignNode(doc, costsOut));
     const stop = element('button', 'btn btn-sm btn-default ui-hit-area cx-held-stop', taskControlTriggerLabel([ACTION_STOP_NOW]));
     stop.type = 'button';
     stop.dataset.taskControlDirect = '1';  // its one action, after the shared confirmation (openTaskControlMenu)
