@@ -2449,9 +2449,11 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     /* A feed mounted outside a room (the card gallery's stand) keeps the ordinary inset. */
     padding-inline: var(--room-gutter, var(--space-4)) calc(var(--room-gutter, var(--space-4)) - var(--chat-feed-lane, 0px));
     /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js);
-       a control reached by the keyboard is scrolled clear of the same reserve. */
+       a control reached by the keyboard is scrolled clear of the same reserve, and of the one the feed keeps at its end
+       for the composer and what floats over it (--chat-input-reserve, the ::after below). */
     padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
     scroll-padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
+    scroll-padding-bottom: var(--chat-input-reserve, 108px);
     padding-bottom: 0;
     display: flex;
     flex-direction: column;

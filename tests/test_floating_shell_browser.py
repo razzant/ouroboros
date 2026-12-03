@@ -598,6 +598,53 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
         assert facts["wheel"] > 50, ("a wheel over the feed scrolls it", facts)
 
 
+# Where the keyboard's focus lands in Main's feed: whether the focused control is the topmost thing at its own middle
+# (what covers it otherwise: the bar, the composer, the floating Scroll to latest), the feed's scroll and the button.
+LANDED = """() => { const el = document.activeElement, feed = document.getElementById('chat-messages');
+    if (!feed.contains(el)) return null;
+    const r = el.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    const cover = at?.closest('.chat-scroll-bottom-btn') ? 'scroll to latest' : at?.closest('#chat-input-area') ? 'composer'
+        : at?.closest('.chat-page-header') ? 'bar' : at?.outerHTML?.slice(0, 80) || null;
+    return { name: el.className, top: r.top, bottom: r.bottom, own: el.contains(at), cover: el.contains(at) ? null : cover,
+        scroll: feed.scrollTop, latest: Boolean(document.querySelector('#page-chat .chat-scroll-bottom-btn.visible')) }; }"""
+
+
+def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(shell_ui):
+    """In a short room (a small window, or the room magnification leaves) the keyboard walks a message's actions back
+    and forth: the feed scrolls each focused control clear of what floats over both ends of the reading area (its bar
+    above; the composer and the Scroll to latest button below), so the control the keyboard reached is the one at its
+    own middle (DESIGN "A room's edges")."""
+    page = shell_ui["new_page"](viewport={"width": 844, "height": 300}, has_touch=False)
+    Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main")})
+    facts = {"engine": shell_ui["engine"], "landings": []}
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        page.wait_for_timeout(500)
+        # The reader has scrolled back by a wheel, so Scroll to latest stands over the feed's lower end.
+        box = page.locator("#chat-messages").bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.wheel(0, -400)
+        page.wait_for_selector("#page-chat .chat-scroll-bottom-btn.visible")
+        page.locator("#chat-messages .chat-message-reply").nth(14).focus()
+        # WebKit's Tab reaches buttons with Option held, as Safari's does.
+        step = "Alt+Tab" if shell_ui["engine"] == "webkit" else "Tab"
+        for key in [f"Shift+{step}"] * 15 + [step] * 31:
+            page.keyboard.press(key)
+            landing = page.evaluate(LANDED)
+            if landing:
+                facts["landings"].append({**landing, "key": key})
+    finally:
+        record(f"room-focus-short-{shell_ui['engine']}", facts)
+        page.close()
+    landings = facts["landings"]
+    back = [each["scroll"] for each in landings if each["key"].startswith("Shift")]
+    forth = [each["scroll"] for each in landings if not each["key"].startswith("Shift")]
+    assert len(landings) >= 30 and any(each["latest"] for each in landings), ("the case: a walk with the button shown", facts)
+    assert min(back) < back[0] and max(forth) > min(back), ("the case: the walk scrolls to both ends", facts)
+    assert [each for each in landings if not each["own"]] == [], ("every focused control is the one at its middle", facts)
+
+
 def test_toast_focus_timeout_and_disposal(shell_ui):
     page = shell_ui["page"]
     Transport(page)
