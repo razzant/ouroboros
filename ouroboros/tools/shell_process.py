@@ -32,6 +32,7 @@ from typing import Any, Callable, List, Mapping, Optional
 
 from ouroboros.platform_layer import kill_process_tree, request_process_tree_kill, scrub_repo_from_pythonpath, subprocess_new_group_kwargs
 from ouroboros.process_identity import process_kernel_birth
+from ouroboros.process_containment import settled_remains
 from ouroboros.platform_layer import (
     IS_WINDOWS,
     WINDOWS_CREATE_SUSPENDED,
@@ -383,8 +384,8 @@ def _tracked_subprocess_run(cmd, **kwargs):
             _kill_process_group(proc)
             proc.wait(timeout=5)
         raise
-    finally:
-        retire_tracked(proc)
+    finally:  # after this wait's own group kill its members may still be exiting: retirement re-reads briefly
+        retire_tracked(proc, killed=isinstance(ended, (subprocess.TimeoutExpired, CommandStopped)) or None)
         if lease is not None:
             attach_memory_facts(ended, lease.finish(proc.pid), proc)  # after retire_tracked: the kernel's counts
         if proc.poll() is not None:
@@ -586,6 +587,7 @@ def _record_group(proc) -> None:
 
 def _kill_process_group(proc):
     """Kill a subprocess tree through the tree owner (a tracked Windows child: its own Job)."""
+    _held(proc)["_ouroboros_kill_requested"] = True  # this owner's own kill: its retirement may settle (retire_tracked)
     kill_process_tree(proc)
 
 
@@ -607,7 +609,7 @@ def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None) -> Opt
     return job_has_running_member(held["_ouroboros_job"])
 
 
-def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None) -> bool:
+def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, killed: Optional[bool] = None) -> bool:
     """Release only an exited root AND a measured empty tree; otherwise retain it.
 
     A task-group record is discovery, not transfer of this live OS witness.
@@ -621,7 +623,9 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None) -> bo
         held["_ouroboros_retirement_pending"] = True
     if proc.poll() is None:
         return False
-    remains = _tree_remains(proc) if live_groups is None else _tree_remains(proc, live_groups=live_groups)
+    own = held.get("_ouroboros_kill_requested") or proc.poll() == -9  # this registry's kill, or a root dead of SIGKILL
+    remains = (_tree_remains(proc, live_groups=live_groups) if live_groups is not None
+               else settled_remains(lambda: _tree_remains(proc), held, bool(own if killed is None else killed)))
     if remains is not False:
         return False
     if held.get("_ouroboros_group_held") and not retained_child_group(proc, release=True):
@@ -670,9 +674,8 @@ def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
             _end_tree(proc)
         procs += late
     alive = [proc for proc in procs if not _exit_observed(proc, deadline)]
-    for proc in procs:
-        if proc not in alive:
-            retire_tracked(proc)
+    for proc in (proc for proc in procs if proc not in alive):
+        retire_tracked(proc, killed=False)  # the stop's own deadline was its wait: retirement adds none
     with _start_settled:
         unpublished = _spawning_subprocesses
     if alive or unpublished:
@@ -714,7 +717,7 @@ def unsettled_tracked_children() -> Optional[dict]:
             _held(proc)["_ouroboros_retirement_pending"] = True
             retired = retire_tracked(proc, live_groups=census)
         else:
-            retired = retire_tracked(proc)
+            retired = retire_tracked(proc, killed=False)  # this probe adds no wait
         if not retired:
             alive.append(proc.pid)
     alive.sort()
@@ -945,8 +948,6 @@ def _executor_can_run_cwd(ctx: ToolContext, work_dir: pathlib.Path) -> bool:
 def _publish_finished_process_facts(ctx, res, started_ts) -> int:
     """Typed process facts (R5) for a returned child, measured structurally —
     never re-derived from prose. Returns the child's lifetime in ms."""
-    import time
-
     from ouroboros.tools.process_facts import (
         active_resolved_runtime,
         publish_process_facts,

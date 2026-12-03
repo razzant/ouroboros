@@ -210,14 +210,16 @@ def record_candidate(raw_sha256: Optional[str], note: Optional[str]) -> None:
         scope.by_candidate[str(raw_sha256)] = note
 
 
-def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False) -> Dict[str, Any]:
+def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False,
+                     same_line_as: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Return ``payload`` ending with a fresh clock line; no policy, no change.
 
     ``blocks`` is the Anthropic Messages shape: the line joins a trailing user
     turn as a text block, exactly as that provider's builder coalesces the
     canonical line on the next request. A pending line is replaced, never stacked;
     previously consumed lines belong to earlier scopes and remain history. The
-    input payload is not mutated.
+    input payload is not mutated. A bound wire twin can take the very same
+    line from its stamped source without taking a second clock sample.
     """
     scope = _SCOPE.get()
     key = _rows_key(payload)
@@ -225,8 +227,13 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False) -> Dict[s
     if scope is None or scope.policy is None or not isinstance(messages, list):
         return payload
     _found, rest = _tail_note(messages, scope.notes)
-    note = render_clock_note(scope.policy, _now())
-    scope.notes.append(note)
+    if same_line_as is None:
+        note = render_clock_note(scope.policy, _now())
+        scope.notes.append(note)
+    else:
+        note, _ = split_clock_note(same_line_as)
+        if note is None:
+            return payload
     last = rest[-1] if rest else None
     if (blocks and isinstance(last, dict) and str(last.get("role") or "") == "user"
             and isinstance(last.get("content"), list)):

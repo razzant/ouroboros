@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from functools import cache
 from typing import Any
 
+from ouroboros.tool_policy import adopt_route_omissions, route_omitted_names, route_omitted_purposes
+
 
 @dataclass
 class RouteSchemas:
@@ -27,7 +29,8 @@ class RouteSchemas:
 
     schemas: list
     notice: list
-    left_out: tuple = ()
+    left_out: tuple[str, ...] | None = None  # None preserves the state of an unchanged/frozen view.
+    purposes_shown: dict[str, str] | None = None
 
     def price(self):
         return self.schemas, self.notice
@@ -38,27 +41,63 @@ class RouteSchemas:
         if resident != self.schemas:
             resident[:] = self.schemas
             rewrite_view(slot, getattr(slot, "task_id", ""), by, scope="tools")
-        if self.left_out:
-            slot._route_left_out_tool_names = _earlier(slot) | set(self.left_out)
+        if self.left_out is not None:
+            adopt_route_omissions(slot, self.left_out, purposes=self.purposes_shown)
         messages.extend(self.notice)
 
 
-def _earlier(slot):
-    return set(getattr(slot, "_route_left_out_tool_names", ()) or ())
-
-
-def fit_route_schemas(tools, messages, schemas, model, limit, *, loaded, history):
-    from ouroboros.context_fit import extract_plain_text_from_content
-    from ouroboros.tool_policy import fit_tool_schemas_to_limit, route_tool_limit_notice, usable_selectors
+def fit_route_schemas(tools, messages, schemas, model, limit, *, loaded, history, refreshed_full=False, selectors=None):
+    from ouroboros.tool_policy import (fit_tool_schemas_to_limit, route_tool_limit_notice,
+                                       route_tool_omission_purposes, usable_selectors)
 
     fitted, left_out = fit_tool_schemas_to_limit(schemas, limit, keep=loaded, protect=history)
-    if not left_out:
-        return RouteSchemas(fitted, [])
-    text = route_tool_limit_notice(model, limit, len(schemas), left_out,
-                                  selectors=usable_selectors(tools, fitted), schemas=schemas)
-    notice = [] if any(text in extract_plain_text_from_content(row.get("content"))
-                       for row in messages if row.get("role") == "user") else [{"role": "user", "content": text}]
-    return RouteSchemas(fitted, notice, left_out)
+    earlier, omitted = route_omitted_names(tools._ctx), set(left_out)
+    notice, pending = [], set()
+    if earlier:
+        offered = {s["function"]["name"] for s in schemas}
+        if returned := (earlier & offered) - omitted:
+            # Price this fact with its actual send list. A previous return isn't this transition.
+            notice.append({"role": "user", "content": "[SYSTEM NOTICE]\nBack in this request after the route's "
+                           "tool schema limit left them out: " + ", ".join(sorted(returned)) + "."})
+        if not refreshed_full:
+            # An unconsidered tool (e.g. outside Nano) isn't necessarily gone from the catalog.
+            pending = earlier - offered
+    # Compare with the last adopted cut. A fresh catalog can change the shown purpose under a retained name.
+    shown = None
+    if left_out:
+        current = route_tool_omission_purposes(left_out, schemas)
+        remembered = route_omitted_purposes(tools._ctx)
+        if omitted - earlier or any(remembered.get(name) != purpose for name, purpose in current.items()):
+            usable = usable_selectors(tools, fitted) if selectors is None else selectors & {
+                row["function"]["name"] for row in fitted}
+            text = route_tool_limit_notice(model, limit, len(schemas), left_out, selectors=usable,
+                                           schemas=schemas, purposes=current)
+            notice.append({"role": "user", "content": text})
+            shown = current
+    return RouteSchemas(fitted, notice, (*left_out, *sorted(pending)), shown)
+
+
+def fresh_route_tool_frames(tools, rows, schemas, route, *, priced=None):
+    """Preview the fresh text loop's cap over its captured catalogue; never enumerate again per mode."""
+    from ouroboros.continuation_tools import history_tool_names
+    from ouroboros.provider_models import tool_schema_limit
+    from ouroboros.tool_policy import select_tool_schemas, usable_selectors
+
+    model = route["model"]
+    limit = tool_schema_limit(model, use_local=bool(route.get("use_local") or route.get("provider") == "local"))
+    if tools is None or limit is None or len(schemas or ()) <= limit:
+        return None
+    history, selectors = history_tool_names(rows), usable_selectors(tools)
+
+    @cache
+    def select(nano):
+        offered = select_tool_schemas(schemas, context_mode="nano" if nano else "max").schemas
+        fitted, notice = fit_route_schemas(tools, rows, offered, model, limit, loaded=(), history=history, selectors=selectors).price()
+        if priced is not None:
+            priced[nano] = (tuple(row["function"]["name"] for row in fitted), tuple(row["content"] for row in notice))
+        return fitted, notice
+
+    return lambda mode: select(mode == "nano")
 
 
 def route_schema_trials(tools, messages, resident, mode, model, use_local, *, reselect=False):
@@ -66,6 +105,7 @@ def route_schema_trials(tools, messages, resident, mode, model, use_local, *, re
 
     A full return rebuilds what Nano did not carry. Between full views, a route change fits the resident list
     and can restore known ceiling omissions, not replace a selected list with the entire registry.
+    It rechecks an overflowing selection even after a roomy route cleared the last omissions.
     A same-route memory pass keeps its shown list except when trying Nano. An absent envelope stays absent.
     """
     if not resident:
@@ -77,13 +117,16 @@ def route_schema_trials(tools, messages, resident, mode, model, use_local, *, re
     slot = tools._ctx
     history = history_tool_names(messages)
     loaded = set(getattr(slot, "_actor_loaded_tool_names", ()) or ())
-    earlier, limit = _earlier(slot), tool_schema_limit(model, use_local=use_local)
+    earlier, limit = route_omitted_names(slot), tool_schema_limit(model, use_local=use_local)
     resident_names = {s["function"]["name"] for s in resident}
 
     @cache
     def selected(nano):
         schemas = resident
-        if ((reselect and (mode == "nano" or earlier)) or (nano and mode != "nano")) and callable(getattr(tools, "schemas", None)):
+        overflowing = limit is not None and len(resident) > limit
+        rebuild = (callable(getattr(tools, "schemas", None))
+                   and ((reselect and (mode == "nano" or earlier or overflowing)) or (nano and mode != "nano")))
+        if rebuild:
             names = history | loaded | (resident_names if mode == "nano" else set())
             if not nano:
                 names |= resident_names | earlier  # includes the permitted on-demand schemas already resident
@@ -91,7 +134,8 @@ def route_schema_trials(tools, messages, resident, mode, model, use_local, *, re
                                            schema_names=sorted(names), standing=nano_standing(slot))
             if not nano and mode != "nano":
                 schemas = [schema for schema in schemas if schema["function"]["name"] in names]
-        return fit_route_schemas(tools, messages, schemas, model, limit, loaded=loaded, history=history)
+        return fit_route_schemas(tools, messages, schemas, model, limit, loaded=loaded, history=history,
+                                 refreshed_full=rebuild and not nano)
 
     return lambda target: selected(target == "nano")
 
@@ -101,8 +145,13 @@ def fit_route_tool_ceiling(ctx):
     from ouroboros.provider_models import tool_schema_limit
 
     schemas, limit = ctx.tool_schemas, tool_schema_limit(ctx.active_model, use_local=ctx.active_use_local)
-    if limit is None or schemas is None or len(schemas) <= limit:
+    if schemas is None:
         return False
+    if limit is None or len(schemas) <= limit:
+        # An authored Nano view can put a formerly displaced name back without overflowing.
+        omitted = route_omitted_names(ctx.tools._ctx)
+        if not omitted or not any(row["function"]["name"] in omitted for row in schemas):
+            return False
     trial = route_schema_trials(ctx.tools, ctx.messages, schemas, ctx.active_context_mode,
                                 ctx.active_model, ctx.active_use_local)(ctx.active_context_mode)
     trial.adopt(ctx.tools._ctx, schemas, ctx.messages, by="route_tool_ceiling")

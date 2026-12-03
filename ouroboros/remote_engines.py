@@ -1312,7 +1312,9 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
 
 
 def _clock(ts: Any) -> str:
-    return time.strftime("%H:%M", time.localtime(float(ts))) if ts else "?"
+    from ouroboros.consciousness_view import clock_at
+
+    return clock_at(float(ts)) if ts else "?"
 
 
 def stop_remote_sessions(root: Any = None, *, budget_sec: float = STOP_BUDGET_SEC,
