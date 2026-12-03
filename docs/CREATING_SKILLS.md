@@ -1628,7 +1628,7 @@ Delegated children still escalate to their parent.
 For promised work without an event, `start_task` and `schedule_followup`
 retain the Presence carrier and resource/control semantics. Starts and
 independent schedules require `destination`: `place` keeps this path; `owner`
-starts private work, or refuses a schedule so that private root can schedule
+starts private work, or refuses a schedule so private root can schedule
 itself. Scheduled roots deliver via connector tools, never polling the old
 event or their final text; they read the conversation's current previous turn.
 Any turn of the place lists, reads and withdraws its related follow-ups,
@@ -2101,12 +2101,12 @@ an empty model selects the catalog default, an unknown model refuses admission.
 The optional `initial_tools` names ordinary schemas needed by the feature's frame;
 they join discovery and feature tools before the first fit, including Nano. The bundled
 Live calls frame loads `send_user_message`, `schedule_subagent` and `get_task_result`
-this way, so its first named action needs no schema reconnect.
+this way, so its first named action needs no schema-enablement reconnect.
 `call_offer(config)` in `ouroboros.live_conversation` computes availability from enabled,
 loaded provider and its credential grants. Beta defaults off. No connection duration
 or per-call dollar limit exists; responses share the ordinary spending limit.
 
-`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Additive `prepare_session(options)` (None on older hosts) returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` (canonical arrivals delivered on adoption). Additive `ContextUpdate.respond` (default true; false delivers catch-up history without asking an answer). Providers opt in with `LiveSession.silent_context_updates=True` (absent: sequential renewal); `context_updates_carry_model_role=False`: an answer after a successor's seal earns one refit per renewal; `serves_past_window=True`: no size renewal. Additive `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; old hosts: false; returned mailbox rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received (a fresh fit holds them; a native resume writes them before their pointer; old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
+`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Additive `prepare_session(options)` (None on older hosts) returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` (canonical arrivals delivered on adoption). Additive `ContextUpdate.respond` (default true; false delivers catch-up history without asking an answer). Providers opt in with `LiveSession.silent_context_updates=True` (absent: sequential renewal); `context_updates_carry_model_role=False`: an answer after a successor's seal earns one refit per renewal. Additive `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; old hosts: false; returned rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received (a fresh fit holds them; a native resume writes them before their pointer; old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
 The host owns admission, current canonical history, ordinary context fitting, tools,
 mailbox, accounting and Stop. The feature owns call state, media, captions, languages
 and session renewal. It calls `session(consume, LiveOptions(...))`; every reopen
@@ -2114,9 +2114,9 @@ refits current rows and schemas through the ordinary window ladder. Feature then
 instructions are in the fit. Known overflow the ladder cannot fit refuses
 with a typed sentence. Provider windows use the route's ordinary density
 (cold 1.0); split text-input usage calibrates selected text only, never media. Estimator
-windows use raw chars/4 (Grok usage excludes instructions, teaches no density); a `serves_past_window`
-session (Grok) has no size renewal; its reserve is live room.
-The sealed wire, including provider language additions, is budgeted before opening. Fresh candidates use the shared source-view remedies, memory floor, seed and exact oldest-whole-row physical cut; no provider shortens the selected input itself. Pricing is read-only, includes its passive room fact and publishes its exact reader only for the chosen candidate. Usable response exposure is hashed off the media loop from a snapshot of delivered rows, never queued data.
+windows use raw chars/4 (Grok usage omits instructions, teaches no density) and renew before their line, except under
+the bundled call a `serves_past_window` session (Grok), whose reserve is live room, not a renewal point.
+The sealed wire, including provider language additions, is budgeted before opening. Fresh candidates use the shared source-view remedies, memory floor, seed and exact oldest-whole-row physical cut; a provider must never independently shorten the selected input. Pricing is read-only, includes its passive room fact and publishes its exact reader only for the chosen candidate. Usable response exposure is hashed off the media loop from a snapshot of delivered rows, never queued data.
 The final physical guard honours the route reserve. The first full candidate also tries
 to leave one eighth for work through the ordinary ladder; missing room starts with a
 notice if input plus reserve fits. Reconnects measure remaining room without
@@ -2134,8 +2134,8 @@ time. For optional delivery evidence, shared `JsonSession.hold_context` and `hol
 The factory's `observe("usage", raw)` reports JSON
 `{"usage": {...}, "raw_usage": {...}}` for that physical connection; `close()` emits
 its final sample before returning. Samples and responses share one watermark. The call's
-own thread writes connection samples to the ledger, so the call loop never waits on those
-writes; a connection keeps one valid sample waiting, which takes in its next. A connection's close
+own thread writes connection samples to the ledger, so the call loop never waits on
+them; a connection keeps one valid sample waiting, which takes in its next. A connection's close
 waits for its own samples and fails if one could not be written; the money check reads what
 is written. The host
 settles growth after Stop/budget exhaustion without admitting work or inventing responses;
@@ -2157,7 +2157,7 @@ fit holds the unit in setup; if refused, the serving one gets it as one host fac
 records a labelled peer observation without private host access. Final captions are
 durable immediately; whole-turn checkpoints are coalesced. The server's host-attributed
 `call:<call_id>:open` fact answers the owner's admitted action; the feature sends
-`Respond(host.opening)` once per call, including across reconnections.
+`Respond(host.opening)` once per call, across reconnections.
 
 `renewal_due()` uses held input and observed growth against the route reserve/window.
 Provider-specific audio-drop policy stays in the provider. `renewal_ready` carries
@@ -3373,7 +3373,7 @@ scanner output.
 ClawHub is the broader OpenClaw registry. Publishing requires an
 OpenClaw publisher account; once your skill is on the registry, a search in
 Browse finds it and installs it via the `adapt_openclaw_skill`
-translation pipeline. Note that the adapter
+translation pipeline. The adapter
 preserves the original `SKILL.openclaw.md` next to the translated
 `SKILL.md` so reviewers can cross-check both manifests.
 
