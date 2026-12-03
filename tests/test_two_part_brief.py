@@ -225,19 +225,33 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # Since the packet's own room settles what the inline share selected (``governance_context.settled_by_fit``,
 # razzant/ouroboros#4419), a packet too large with that selection gives its units up in the share's order before
 # it is refused: ``SELECTED`` holds the units each such size carries, and the refusal is the irreducible packet's.
+# Re-measured 3 Dec 2026 against the target at e915c1724d: the DESIGN.md text every body packet inlines (its heading
+# map and the design bible section) changed with the DESIGN edits merged since razzant/ouroboros#4557 restored these
+# rows; the irreducible packet is about three fixture lines (~60 tokens) smaller, the design bible section 217
+# characters longer. Each boundary moved one line on (three for the refusal), named beside each row as before.
+# Re-measured again 3 Dec 2026 at d94d2b0788: razzant/ouroboros#4762 shortened chapter 12's opening paragraph (its
+# Safety identity sentence moved into a section of its own), which the books' navigation inlines; the packet is 14
+# characters smaller, the last reviewed size moved one line on (587 -> 588) and the last whole source too (287 -> 288).
+# Re-measured again 3 Dec 2026 at 1e8e05a7d8 (the target at abb481e562 merged in): razzant/ouroboros#4789 lengthened
+# the paragraph after invariant 32 of chapter 10 (``park_task`` and the closed stop/refusal projections), which every
+# body packet inlines whole; reverting that chapter alone gives every earlier row back. Each boundary moved four lines
+# back: the whole design bible through 277 (was 281), the last reviewed size 584 (was 588), the last whole source 284.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
     (150, 220, 100_000, "diff"),
-    (150, 280, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then refused)
-    (150, 281, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
+    (150, 277, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then
+                                     # refused; ca7009c149c1: 280; d94d2b0788: 281)
+    (150, 278, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
     (150, 584, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
-                                     # to 583; the target's shorter DESIGN.md and chapters gave one line back)
+                                     # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
+                                     # ca7009c149c1; 587 at e915c1724d; 588 at d94d2b0788)
     (150, 585, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
-    (286, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311)
+    (284, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
+                                     # e915c1724d: 287; d94d2b0788: 288; 285 gives the diff)
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
@@ -245,13 +259,13 @@ _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
-    (150, 280): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 281): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 277): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 278): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
     (150, 584): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 280): None, (150, 400): None, (150, 584): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 277): None, (150, 400): None, (150, 584): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -501,8 +515,12 @@ def test_a_chapter_opening_naming_a_touched_file_is_sent_once(tmp_path, monkeypa
 
 # Real history replayed by a reviewer (rev-pr2j), frozen as synthetic files of the same names and sizes and the same
 # numbers of changed lines: (paths with (added, deleted, bytes before), window, the target's rung, the governance units
-# it selected, by the address the packet heads each with). The window is the smallest 250-token step at which this
-# packet carries both units (``MEASURED_DELIVERY``'s comment; that target: 100,000 for both).
+# it selected, by the address the packet heads each with). The window is the smallest 50-token step at which this
+# packet carries both units (``MEASURED_DELIVERY``'s comment; that target: 100,000 for both), one step less leaves the
+# directory's rows out and names them as left out. Re-measured 3 Dec 2026 at 1e8e05a7d8: razzant/ouroboros#4789
+# lengthened chapter 10, which every body packet inlines whole (d94d2b0788: 100,250 and 101,350; the same grid with
+# only that chapter reverted gives them back). The first change also leaves the rows out again from 100,500 to 100,600
+# (at d94d2b0788: 100,300 to 100,450), a band the settle step had before this re-measure; it is named as left out.
 UI_CONTRACTS = "docs/architecture/03-web-ui-pages-and-buttons.md#Navigation and shared UI contracts"
 DIRECTORY_ROWS = "docs/architecture/01-module-directory.md#opening block 2 (excerpt: its lines naming a touched file)"
 CI_TOPOLOGY = "docs/architecture/08-git-branching-ci-and-build.md#CI topology"
@@ -517,9 +535,9 @@ CI_CHANGE = {"docs/architecture/06-agent-core.md": (1, 1, 183_469), "ouroboros/c
              "tests/test_context_start_bound.py": (1, 1, 32_393), "tests/test_nano_connections.py": (0, 383, 24_504),
              "tests/test_tool_connections.py": (4, 6, 42_846)}
 HISTORY = [
-    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 100_250, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
+    ({"docs/DESIGN.md": (1, 1, 321_047), "web/ui.css": (0, 2, 120_198)}, 100_400, "diff", (UI_CONTRACTS, DIRECTORY_ROWS)),
     ({"docs/DESIGN.md": (1, 1, 317_362), "tests/test_phone_keyboard_recovery_browser.py": (5, 5, 81_942),
-      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 101_350, "diff",
+      "tests/test_ui_coherence_browser.py": (1, 1, 89_734), "web/ui.css": (1, 1, 113_592)}, 101_450, "diff",
      (UI_CONTRACTS, DIRECTORY_ROWS)),
     # the same change at 100,000, where no rendering holds all the share selected: its units return in its order, each
     # against the packet's measured size, so the directory's rows (108 tokens) ride; a sum of standalone prices had
