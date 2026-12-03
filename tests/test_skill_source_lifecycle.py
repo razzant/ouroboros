@@ -1036,6 +1036,30 @@ def test_copy_refuses_symlinks_and_oversized_trees(tmp_path):
     assert (tmp_path / "stage2" / "SKILL.md").is_file()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits and FIFO")
+def test_git_tree_copy_masks_special_bits_and_refuses_nonregular_files(tmp_path):
+    from stat import S_IMODE
+
+    from ouroboros.marketplace.fetcher import FetchError, copy_tree_checked
+
+    source = write_skill(tmp_path, "modes")
+    script = source / "helper.sh"
+    script.write_bytes(b"#!/bin/sh\n# fixture\n")
+    script.chmod(0o5555)
+    assert S_IMODE(script.stat().st_mode) == 0o5555
+    previous_mask = os.umask(0o027)
+    try:
+        copy_tree_checked(source, tmp_path / "stage")
+    finally:
+        os.umask(previous_mask)
+    assert S_IMODE((tmp_path / "stage" / script.name).stat().st_mode) == 0o750
+
+    os.mkfifo(source / "not-payload")
+    with pytest.raises(FetchError, match="not a regular file"):
+        copy_tree_checked(source, tmp_path / "refused")
+    assert not (tmp_path / "refused").exists()
+
+
 def test_tree_digest_covers_declared_dependencies_and_ignores_install_notes(tmp_path):
     plain = write_skill(tmp_path / "a", "dep")
     declared = write_skill(tmp_path / "b", "dep", extra="dependencies: [ddgs]\n")

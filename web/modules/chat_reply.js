@@ -19,10 +19,8 @@ import { readBand } from './project_read_state.js';
 import { bindExcerptAction, clearExcerptHighlight, excerptRange, highlightExcerpt } from './chat_reply_excerpt.js';
 import { createChatSearch } from './chat_search.js';
 import { foldHides } from './project_answer.js';
+import { SHELL_ICONS } from './page_icons.js';
 
-export const REPLY_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"'
-    + ' stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-    + '<path d="M6 11.5 2.5 8 6 4.5"></path><path d="M13.5 12v-1A3 3 0 0 0 10.5 8h-8"></path></svg>';
 const TARGET_MS = 1600;
 const HEADER_CLEARANCE = 72;
 const ROLE_NAMES = ['user', 'assistant', 'system'];
@@ -399,7 +397,7 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'chat-message-reply ui-hit-area';
-        button.innerHTML = REPLY_ICON;
+        button.innerHTML = SHELL_ICONS.reply;
         button.title = tr('chat.reply.reply', 'Reply');
         button.setAttribute('aria-label', tr('chat.reply.reply', 'Reply'));
         button.dataset.rowReply = '1';

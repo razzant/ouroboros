@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 import ouroboros.llm_fallback as llm_fallback
-from ouroboros._usage_response import UnusableReplyError, reply_usability, usage_reply_usability
+from ouroboros._usage_response import UnusableReplyError, finish_reason_field, reply_usability, usage_reply_usability
 from ouroboros.anthropic_native_custody import (
     context_custody_proxy,
     observability_custody_projection,
@@ -182,6 +182,7 @@ def test_completed_call_reply_keeps_exact_usage_and_unknown_cost_unknown():
     assert usage["output_tokens_details"] == {"reasoning_tokens": 30}  # output already includes reasoning
     assert "cache_write_tokens" not in usage  # the wire's nested zero stays in details
     assert usage["response_finish_reason"] == "tool_calls" and usage["response_status"] == "completed"
+    assert finish_reason_field(usage, message) == {}  # the call is real, a provider finish label was not reported
     assert usage["cost"] is None and usage["cost_final"] is False  # no tariff offline: unknown, never zero
     assert usage_reply_usability(usage, message) == "usable"
 
@@ -234,6 +235,7 @@ def test_completed_commentary_is_healthy_intermediate_progress():
     assert usage_reply_usability(usage, message) == "intermediate"
     final_message, final_usage = _normalize(_body(_message("Answer.", "final_answer")))
     assert final_usage["response_finish_reason"] == "stop"
+    assert finish_reason_field(usage, message) == finish_reason_field(final_usage, final_message) == {}
     assert usage_reply_usability(final_usage, final_message) == "usable"
 
 
@@ -296,7 +298,18 @@ def test_output_limit_incomplete_keeps_the_genuine_cut_semantics():
     message, usage = _normalize(_body(_message("partial", status="incomplete"), status="incomplete",
                                       reason="max_output_tokens"))
     assert usage["response_finish_reason"] == "max_output_tokens"
+    assert finish_reason_field(usage, message) == {"finish_reason": "max_output_tokens"}
     assert usage_reply_usability(usage, message) == "usable"  # the existing cut recovery reads it
+
+
+@pytest.mark.parametrize("details,expected", [({}, {}), ({"reason": None}, {"finish_reason": None}),
+    ({"reason": "other-ending"}, {"finish_reason_unrecognized": True})])
+def test_incomplete_reason_presence_precedes_responses_normalization(details, expected):
+    body = _body(_message("part", status="incomplete"), status="incomplete")
+    body["incomplete_details"] = details
+    message, usage = _normalize(body)
+    assert usage_reply_usability(usage, message) == "unusable"
+    assert finish_reason_field(usage, message) == expected
 
 
 def test_failed_reply_is_a_provider_body_error_with_its_output_retained():

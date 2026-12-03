@@ -7,14 +7,18 @@ from tests.settings_browser_helpers import commit_row, open_settings, press_edit
 pytestmark = [pytest.mark.ui_browser]
 subscription_ui = roles.subscription_ui
 role_ui = roles.role_ui
-# The shared disclosure caret: a drawn chevron, no glyph, pointing right when closed (-45°) and down when open
-# (45°); its turn is a transition, so the angle is awaited.
+# The shared disclosure caret (ui.css): the set's chevron painted through the --ui-caret mask in the summary's ink,
+# pointing to the line's end when closed (no turn, half a turn right to left) and down when open (a quarter turn in
+# both directions); its turn is a transition of `rotate`, so the angle is awaited.
+CLOSED, OPEN = 0, 90
 CARET = """([summary, angle]) => {
     const c = getComputedStyle(summary, '::before');
-    const drawn = !['none', 'normal'].includes(c.content) && parseFloat(c.width) > 0
-        && parseFloat(c.borderRightWidth) > 0 && parseFloat(c.borderBottomWidth) > 0;
-    const m = new DOMMatrixReadOnly(c.transform);
-    return drawn && Math.round(Math.atan2(m.b, m.a) * 180 / Math.PI) === angle;
+    const mask = c.maskImage || c.webkitMaskImage || '';
+    const painted = !['none', 'normal'].includes(c.content) && parseFloat(c.width) > 0 && parseFloat(c.height) > 0
+        && mask.includes('data:image/svg+xml') && !['transparent', 'rgba(0, 0, 0, 0)'].includes(c.backgroundColor);
+    const turn = c.rotate === 'none' ? 0 : parseFloat(c.rotate);
+    const end = getComputedStyle(summary).direction === 'rtl' ? 180 : 0;
+    return painted && Math.round(turn) === (angle === 0 ? end : angle);
 }"""
 
 
@@ -43,9 +47,9 @@ def test_processing_settings_save_reopen_and_actor_reference(role_ui):
     assert not main.locator('details').evaluate('e => e.open')
     # The collapsed fold must be recognizable as a disclosure: the caret is
     # drawn by CSS, so only a real render can prove it is there and flips open.
-    caret(main.locator('summary'), -45)
+    caret(main.locator('summary'), CLOSED)
     main.locator('summary').click()
-    caret(main.locator('summary'), 45)
+    caret(main.locator('summary'), OPEN)
     assert 'Fast (from Models)' in main.locator('summary').text_content()
     main.locator('[data-model-role-processing]').select_option('standard')
     assert 'Standard (override)' in main.locator('summary').text_content()
@@ -105,7 +109,7 @@ def test_agent_processing_save_reopen_and_catalog_refresh(role_ui):
     actor = roles.open_agent(ui, "native")
     page = ui["page"]
     assert 'Fast (from Models)' in actor.locator('[data-processing-summary]').text_content()
-    caret(actor.locator('[data-processing-details] > summary'), -45)
+    caret(actor.locator('[data-processing-details] > summary'), CLOSED)
     actor.locator('[data-processing-details] > summary').click()
     # The first row is a reviewer: its processing is the processing of its reviews.
     assert actor.locator('[data-subagent-field="review_eligible"]').is_checked()

@@ -292,15 +292,15 @@ def test_a_long_provider_sentence_is_shortened_in_words_beside_the_logs_pointer(
 
 
 def test_a_shortened_stream_sentence_promises_logs_no_bytes_they_do_not_hold(tmp_path, monkeypatch):
-    """An SSE error frame's sentence lives only in its body: the exception text never
+    """An ordinary (non-403) SSE error frame's sentence lives only in its body: the exception text never
     carries it and the durable event keeps the bounded excerpt, so the owner's row
     points at the host's record without saying the rest of the sentence is there."""
     from ouroboros.llm_stream import ProviderStreamError
 
-    monkeypatch.setattr("ouroboros.loop_llm_call.time.sleep", lambda _s: pytest.fail("a 403 must not retry"))
+    monkeypatch.setattr("ouroboros.loop_llm_call.time.sleep", lambda _s: pytest.fail("a 401 must not retry"))
     sentence = "The upstream stream was closed for this project by the provider's access guard. " * 12
     usage = {}
-    msg, _cost = _call(tmp_path, _Raising(ProviderStreamError({"error": {"message": sentence, "code": 403}})), usage)
+    msg, _cost = _call(tmp_path, _Raising(ProviderStreamError({"error": {"message": sentence, "code": 401}})), usage)
     assert msg is None and usage["_last_llm_provider_message"] == sentence.strip()
     rows = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
     event, = [row for row in rows if row["type"] == "llm_api_error"]

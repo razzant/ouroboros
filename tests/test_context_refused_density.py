@@ -251,9 +251,9 @@ def test_recovery_offset_uses_the_effective_measurement_basis(basis):
     fit = context_fit.measure_main_fit(plan, plan.messages_for("low"), [], profile="owner_low", rendered_mode="low",
         round_id="basis", anchor=anchor, refused_density=1.5 if basis == "refused" else None).measurement
     if basis == "provider":
-        assert fit.reprojection_input_tokens == math.ceil(fit.estimated_input_tokens / 1.2)
+        assert fit.reprojection_anchor is anchor and fit.reprojection_input_tokens == anchor.view_terms(fit.raw_input_tokens)[1]
     else:
-        assert fit.reprojection_input_tokens is None
+        assert fit.reprojection_anchor is None and fit.reprojection_input_tokens is None
         assert fit.measurement_density == (1.0 if basis == "estimator" else 1.5)
 
 

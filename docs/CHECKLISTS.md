@@ -659,8 +659,8 @@ separate future topic from the browser-sandboxed `.wasm` above.
 
 A skill runs through `skill_exec` only when its exact current bytes are accepted
 (by a fresh executable review verdict or by one of the exact-byte bases below) and
-it is enabled (by the owner, or by an install's turn-on-when-ready request, never
-over an explicit Off). Skill review output is persisted
+it is enabled (by the owner, by an install's turn-on-when-ready request, or once by the
+review job of a self-authored skill, below; never over an explicit Off). Skill review output is persisted
 to `~/Ouroboros/data/state/skills/<name>/review.json` with a content
 hash so an edit to the skill invalidates the previous verdict.
 Skill owner state (grants and the host receipt included) is listed in [PERSISTENCE](PERSISTENCE.md).
@@ -674,7 +674,7 @@ release and is unreviewed again. No synthetic `clean` verdict is written;
 the deterministic preflight still gates the bytes an install or update lands (a
 built-in re-seeded with an app update carries the app's own release); a source's
 trust never rewrites earlier installs. See [Severity rules](#severity-rules-1)
-for strict installs. Enablement is the owner's choice or the install's
+for strict installs. Such an install is enabled by the owner or by its
 turn-on-when-ready request, never over an explicit Off. The Built in row of
 the source list sets built-in trust;
 `OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS=false` only seeds that row while no list is saved.
@@ -693,7 +693,11 @@ Self-authored skills carry payload-local `.self_authored.json` and
 owner-state `data/state/skills/<skill>/self_authored.json` provenance,
 but outside Cyber Pro they do not bypass review on the agent's own initiative. `skill_review` routes them
 through the same review-pool skill review as marketplace and user-managed
-skills; no deterministic PASS or enablement is written automatically.
+skills; no deterministic PASS is written automatically. With `OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS`
+on, the review job turns on (`review_auto_enable`) a self-authored skill nobody has switched on or off when
+the review of its current bytes is executable (warnings, and blockers where enforcement lets them run, included),
+its grants are usable, its dependencies are ready and the task may enable skills without being bound to one
+selected skill.
 EXCEPTION (owner attestation, "Skip review" / "Turn on anyway"): the OWNER may skip the
 LLM review for the exact bytes of a skill from any origin via the owner-only
 `POST /api/owner/skills/<skill>/attest-review`. The DETERMINISTIC preflight floor still runs

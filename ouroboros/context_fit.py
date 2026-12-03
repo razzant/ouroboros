@@ -29,11 +29,14 @@ from ouroboros.context_measurement import (
     effort_lengthens_request as effort_lengthens_request, estimate_context_prompt_tokens as estimate_context_prompt_tokens,
     messages_carry_native_images as messages_carry_native_images, payload_prompt_rows as payload_prompt_rows,
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
-    BOOK_NOTE_KEY, required_book_addition, _physical_context_for_fit as _physical_context_for_fit,
+    _frame_choices as _frame_choices, resolved_api_surface,
+    StartToolPrice, start_schema_observer, counterfactual_start_shape as counterfactual_start_shape,
+    UncapturedStartToolShape as UncapturedStartToolShape,
+    BOOK_NOTE_KEY, rebind_request_sizes, _physical_context_for_fit as _physical_context_for_fit,
 )
 
 from ouroboros.context_layout import reference_doc_sections, whole_development_book
-from ouroboros.section_floor import (HostSection, _governance_blocks as _section_governance, _system_blocks,
+from ouroboros.section_floor import (HostSection, RequiredBookPlacement, _governance_blocks as _section_governance, _system_blocks,
     capture_system_projection, predicted_section, projection_fields, render_governance, rendered_texts, section_views,
     with_program_history)
 from ouroboros.reference_books import ReferenceBook
@@ -80,6 +83,7 @@ class ContextFitProjection:
     # A route rebind may measure the actual shortened transcript, not the initial tail.
     continuation_messages_json: Optional[str] = None
     room_data: str = ""
+    book_placement: Optional[RequiredBookPlacement] = None  # renderer coordinates, not sent
 
     def system_message(self) -> Dict[str, Any]:
         from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
@@ -126,7 +130,8 @@ class ContextFitPlan:
     route_base_url: str = ""
     account_pin: str = ""  # the profile the role pins ("": Auto, where an answer naming no route names no account)
     window_evidence: Tuple[str, str] = ("", "")  # the start's ``capability_evidence.window_evidence``, for its receipt
-    start_tool_schemas_json: Optional[str] = None  # what the start fit priced (``null``: none); None: not captured
+    start_tool_schemas_json: Optional[str] = None  # the captured catalog before selecting a mode; None: not captured
+    start_tool_price: Optional[StartToolPrice] = None
     start_nano_base: Optional[Tuple[str, ...]] = None  # a live call's own Nano tools, priced by its start
     start_reasoning_effort: str = ""  # effort paired with this frame's provider for next-start pricing; ``start`` keeps history
     # The start fit's own mode and cause (physical, or a first-contact preference): every reprojection and
@@ -153,12 +158,16 @@ class ContextFitPlan:
                        initial_mode=initial_mode, start=start, first_contact_normal=None)
 
     requested_load_window: Optional[int] = None  # the selected physical load, including Auto (0)
+    route_api_surface: str = ""
 
     def start_schema_names(self, mode: str) -> Optional[Tuple[str, ...]]:
         """The schema names the start priced, selected for ``mode`` as the start selected them (a live call's own
         Nano base, else the standing work set); None when the start priced none or was not captured."""
         from ouroboros.tool_policy import select_tool_schemas
 
+        if (price := self.start_tool_price) is not None and price.frames:
+            frame = dict(price.frames).get(mode == "nano") if price.matches(self) else None
+            return frame[0] if frame is not None else None
         start, base = json.loads(self.start_tool_schemas_json or "null"), self.start_nano_base
         return None if start is None else select_tool_schemas(
             start, context_mode=mode, schema_names=base, standing=base is None).chosen
@@ -167,7 +176,7 @@ class ContextFitPlan:
                             tool_schemas: Optional[List[Dict[str, Any]]], start_mode: Optional[str] = None,
                             current_messages: Optional[List[Dict[str, Any]]] = None,
                             refused_tokens: int = 0, select_mode: Optional[str] = None,
-                            measured_input_tokens: Optional[int] = None, start_work: bool = False,
+                            measured_input_tokens: Optional[int] = None, start_work: bool = False, input_anchor: Any = None,
                             slack_tokens: int = 0, room_if_narrowed: bool = False,
                             admitted: bool = False, reasoning_effort: str = "",
                             restoring_held: bool = False, telling_floor: bool = False, tellings_only: bool = False,
@@ -231,11 +240,11 @@ class ContextFitPlan:
             sent = select_tool_schemas(schemas, context_mode=start, schema_names=names).schemas
             rows = _request_rows(json.loads(shown.system_content_json), shown.user_content_json or self.user_content_json,
                                  self.core.supplementary_messages_json, current_messages, room_data=shown.room_data)
-            raw = estimate_context_prompt_tokens([*rows, *extra] if extra else rows, list(sent),
-                                                 provider=self.provider, reasoning_effort=reasoning_effort, base_url=self.route_base_url)
-            overhead = int(measured_input_tokens) - raw if measured_input_tokens is not None else 0
-            book = required_book_addition(self, start)  # nothing narrows to pay for this book
-            request = math.ceil((raw + overhead) * ratio) + reserve - math.ceil(book * ratio)
+            ordinary, overhead, legacy_book = rebind_request_sizes(
+                self, shown, start, [*rows, *extra] if extra else rows, list(sent),
+                measured_input_tokens=measured_input_tokens, reasoning_effort=reasoning_effort)
+            price = input_anchor.measure_prepared(ordinary) if input_anchor is not None else math.ceil(ordinary * ratio)
+            request = price + reserve - math.ceil(legacy_book * ratio)
             room = math.ceil((own.boundary if own else window_tokens) / context_budget.RECLAIM_LOW_WATER_DIVISOR
                              ) if known_window and window_tokens else 0
             request += room if start_work else 0
@@ -246,7 +255,7 @@ class ContextFitPlan:
             walk = deficit > 0 or bool(select_mode)
             if (restoring_held or not walk) and any(isinstance(part, HeldNoteSection) for part in self.core.dynamic_sections):
                 held_cost = _held_request_cost(self.core, start, list(sent), current_messages,
-                                               provider=self.provider, reasoning_effort=reasoning_effort, base_url=self.route_base_url)
+                    provider=self.provider, reasoning_effort=reasoning_effort, base_url=self.route_base_url, api_surface=self.route_api_surface)
                 # The cold build priced the saved request. Restore can add rows or adopt current schemas before sending.
                 refit = restoring_held and (held_cost != shown.memory_facts.get("held_note_request_tokens")
                                             or ratio != shown.calibration_ratio)
@@ -259,7 +268,7 @@ class ContextFitPlan:
                     window_tokens=frame, known_window=known_window, output_reserve=output_reserve, ratio=ratio,
                     window_record=own, admitted=admitted,  # each mode's frame is read off the window (its reserve differs)
                     envelope_overhead_tokens=overhead, provider=self.provider, reasoning_effort=reasoning_effort,
-                    start_work=start_work, base_url=self.route_base_url,
+                    start_work=start_work, base_url=self.route_base_url, api_surface=self.route_api_surface,
                     resident=True, current_messages=current_messages,  # actual running tail, enable_tools included
                     kept=None if refit else {mode: memory_floor.kept_level(snapshot, self.projection(mode).memory_facts) if snapshot else None
                           for mode in memory_floor.MODES},
@@ -269,7 +278,7 @@ class ContextFitPlan:
                     slack=0 if refit else math.ceil(deficit / units) - math.ceil(excess / units),
                     books_must_save=books_must_save, books_rung=books_rung or books_must_save,
                     nano_tools=nano_tools, low_tools=low_tools, tool_frames=tool_frames,
-                    running_limit=(raw + overhead - book - math.ceil(deficit / units)
+                    running_limit=(ordinary - legacy_book - math.ceil(deficit / units)
                                    if telling_floor and deficit > 0 and not refit else None), unsent_start=unsent_start,
                     tellings_only=tellings_only)
                 held_cost = contents[start][1].get("held_note_request_tokens") if contents else None
@@ -280,7 +289,7 @@ class ContextFitPlan:
             def stored_price(mode):
                 return _request_tokens(json.loads(self.projection(mode).system_content_json), self.user_content_json,
                     current_messages=current_messages, tools=tool_schemas, provider=self.provider, reasoning_effort=reasoning_effort,
-                    room_data=self.projection(mode).room_data, base_url=self.route_base_url)
+                    room_data=self.projection(mode).room_data, base_url=self.route_base_url, api_surface=self.route_api_surface)
             if stored_price(select_mode) >= stored_price(start):
                 select_mode = None
 
@@ -322,7 +331,6 @@ class ContextFitPlan:
             calibrated = int(int(projection.estimated_tokens or 0) * ratio) if projection is not None else 0
             return projection and replace(projection, calibrated_tokens=calibrated, calibration_ratio=ratio)
 
-        # An unsent hint's ordinary form stays beside it until a send spends it or a route rebind moves the scope.
         return replace(self, initial_mode=start if contents else select_mode or start, window_tokens=window_tokens,
                        window_record=record,
                        output_reserve_tokens=output_reserve,
@@ -364,7 +372,8 @@ class ContextFitPlan:
         """Calibrated physical prompt projection after schemas are available: the estimator's one count of this mode's messages
         and ``tools`` in their longest shape for ``provider`` (unnamed: this plan's own; its own at its address) and ``reasoning_effort``."""
         return int(estimate_context_prompt_tokens(self.messages_for(mode), tools, provider=provider or self.provider, reasoning_effort=reasoning_effort,
-                                                  base_url=self.route_base_url if provider in ("", self.provider) else "") * self.projection(mode).calibration_ratio)
+                    base_url=self.route_base_url if provider in ("", self.provider) else "",
+                    api_surface=self.route_api_surface if provider in ("", self.provider) else "") * self.projection(mode).calibration_ratio)
 
 @dataclass(frozen=True)
 class ContextCore:
@@ -750,11 +759,11 @@ def _request_rows(system_content: List[Dict[str, Any]], user_content_json: str, 
 def _request_tokens(system_content: List[Dict[str, Any]], user_content_json: str, *,
                     supplementary_messages_json: str = "[]", current_messages: Optional[List[Dict[str, Any]]] = None,
                     chars: bool = False, tools: Optional[List[Dict[str, Any]]] = None, provider: str = "",
-                    reasoning_effort: str = "", room_data: str = "", base_url: str = "") -> int:
+                    reasoning_effort: str = "", room_data: str = "", base_url: str = "", api_surface: str = "") -> int:
     """The request estimator's one count of this view: its messages and, given ``tools``, their schemas."""
     return estimate_context_prompt_tokens(_request_rows(system_content, user_content_json, supplementary_messages_json,
                                                         current_messages, room_data=room_data), tools, provider=provider,
-                                          reasoning_effort=reasoning_effort, chars=chars, base_url=base_url)
+                                          reasoning_effort=reasoning_effort, chars=chars, base_url=base_url, api_surface=api_surface)
 
 
 class MinimumViewUnfit(ValueError):
@@ -787,7 +796,7 @@ class MinimumViewUnfit(ValueError):
 
 
 def _wire_measure(core, governance, sections, form, user, current, *, provider, effort, sized, overhead, required, tool_frames,
-                  snapshot, base_url=""):
+                  snapshot, base_url="", api_surface="", schema_reference=None):
     """Price a walk by deltas; a mode decision with a required handbook compares the complete rendered requests.
 
     A walk prices each selected program line with the room beside the one data envelope it reserves; a complete
@@ -799,6 +808,9 @@ def _wire_measure(core, governance, sections, form, user, current, *, provider, 
     full = {m: {part.section_id: part.full_text for part in parts} for m, parts in sections.items()}
     shapes, escaped = {}, cache(json_chars)
     head = floor.program_history_head(snapshot)  # the envelope alone: its lines are already the room's
+    wire = dict(provider=provider, reasoning_effort=effort, base_url=base_url, api_surface=api_surface)
+    if schema_reference is not None:
+        wire["schema_reference"] = schema_reference
 
     def rows_for(mode, system, data):
         rows = _request_rows(system, user, core.supplementary_messages_json, current, room_data=data)
@@ -814,7 +826,7 @@ def _wire_measure(core, governance, sections, form, user, current, *, provider, 
             whole = sized[2] if sized is not None and sized[:2] == (rows, schemas) else None
             if whole is None:
                 counted("request_forms")
-                whole = estimate_context_prompt_tokens(rows, schemas, provider=provider, reasoning_effort=effort, chars=True, base_url=base_url)
+                whole = estimate_context_prompt_tokens(rows, schemas, chars=True, **wire)
             shapes[key] = whole - bool(story) - bool(room)
         forms = sum(escaped(short) - escaped(full[mode][name]) for name, short in addressed.items())
         return max(1, (shapes[key] + forms + story + room + 3) // 4) + overhead
@@ -825,8 +837,7 @@ def _wire_measure(core, governance, sections, form, user, current, *, provider, 
         whole_core, whole_governance = required
         room, data = fit.model_parts(whole_core.opening_program_address) if fit.level is not None else ("", "")
         system = _system_blocks(whole_core, whole_governance[form[mode]], fit.story, room, mode, forms)
-        return overhead + estimate_context_prompt_tokens(rows_for(mode, system, data), list(sent.schemas),
-                                                         provider=provider, reasoning_effort=effort, base_url=base_url)
+        return overhead + estimate_context_prompt_tokens(rows_for(mode, system, data), list(sent.schemas), **wire)
 
     return measure, complete_price
 
@@ -861,7 +872,7 @@ def _final_view(shown, snapshot, core, mode, room_fact, *, fixed, ratio, window,
 
     story, facts = shown.story, shown.facts
     book = core.required_book_tokens()
-    room, room_data, note, unfit = floor.fit_required_book(shown, book=book, fixed=fixed, ratio=ratio, reserve=reserve,
+    room, room_data, note, unfit, book_note_chars = floor.fit_required_book(shown, book=book, fixed=fixed, ratio=ratio, reserve=reserve,
         output_reserve=output_reserve, window=window, window_record=window_record, mode=mode, work=work() if book else 0,
         lowered=bool(room_fact) and mode == "low", note_window=start_room, admit=require_admission,
         optional_map=optional_map, opening_address=core.opening_program_address, cold_return=cold_return)
@@ -874,37 +885,7 @@ def _final_view(shown, snapshot, core, mode, room_fact, *, fixed, ratio, window,
         room_fact = {**room_fact, "book_required": True}
     receipt = floor.view_receipt(snapshot, story, room, floor.with_max_room(
         facts, room_fact, mode, required_book=math.ceil(book * ratio)), room_data=room_data) if snapshot else {}
-    return story, room, room_data, receipt
-
-
-def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, tool_frames,
-                   window_record, window_tokens, admitted, preferred, output_reserve, working_reserve_tokens):
-    """Resolve per-frame tools and admissible window before pricing any memory; alternative tools stay lazy."""
-    from functools import cache
-    from ouroboros.tool_policy import select_tool_schemas
-
-    names = [schema["function"]["name"] for schema in tool_schemas or []] if resident else nano_base
-
-    @cache
-    def tools_for(mode):
-        if tool_frames:
-            return select_tool_schemas(tool_frames(mode)[0], context_mode="low")
-        alternative = nano_tools if mode == "nano" else low_tools if mode == "low" else None
-        if alternative is not None:
-            return select_tool_schemas(alternative() if callable(alternative) else alternative, context_mode="low")
-        return select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=names,
-                                   standing=resident or nano_base is None)
-
-    @cache
-    def limits(mode):
-        target, reserve = context_budget.context_mode_limits(mode, preferred, output_reserve,
-                                                            working_reserve_tokens=working_reserve_tokens)
-        record = replace(window_record, reserve=reserve) if window_record else None
-        window = ((record.admitted_equivalent if admitted else record.total_equivalent)
-                  if record and record.usable is not None else window_tokens)
-        return target, reserve, window, record
-
-    return tools_for, limits
+    return story, room, room_data, receipt, book_note_chars
 
 
 def _wire_room(raw, complete, *, mode, preferred, reserve, window, record, admitted, output_reserve, ratio):
@@ -939,12 +920,12 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                       select: Optional[str] = None, kept_sections: Optional[Mapping[str, Iterable[Mapping]]] = None,
                       working_reserve_tokens: Optional[int] = None, window_record: Optional[WindowRecord] = None, work_room_levels: int = 1,
                       envelope_overhead_tokens: int = 0, start_work: bool = False, slack: int = 0, retain: Any = None,
-                      admitted: bool = False, provider: str = "", reasoning_effort: str = "", base_url: str = "",
+                      admitted: bool = False, provider: str = "", reasoning_effort: str = "", base_url: str = "", api_surface: str = "",
                       sized: Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]] = None,
                       nano_base: Optional[Tuple[str, ...]] = None, start_saving: int = 0,
                       running_limit: Optional[int] = None, books_must_save: bool = False, books_rung: bool = False,
                       nano_tools: _Schemas = None, low_tools: _Schemas = None, tool_frames: _ToolFrames = None,
-                      unsent_start: bool = False, tellings_only: bool = False) -> Tuple[Dict[str, Tuple[List[Dict[str, Any]], Dict, str]], str]:
+                      unsent_start: bool = False, tellings_only: bool = False, schema_reference=None) -> Tuple[Dict[str, Tuple[List[Dict[str, Any]], Dict, str]], str]:
     """Select the frame once, choose memory in one walk. Unsent Map forms share the selected memory, not another budget.
 
     Required DEVELOPMENT joins the ordinary fit last; wire admission still charges it. ``retain`` overrides the
@@ -988,7 +969,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     story_before, room_before = (story_chars(snapshot, held), room_chars(snapshot, held)) if snapshot else (0, 0)
 
     measure, complete_price = _wire_measure(core, governance, sections, shape, user_content_json, current_messages,
-        provider=provider, effort=reasoning_effort, sized=sized, overhead=envelope_overhead_tokens, tool_frames=tool_frames,
+        provider=provider, effort=reasoning_effort, sized=sized, overhead=envelope_overhead_tokens, tool_frames=tool_frames, api_surface=api_surface, schema_reference=schema_reference,
         required=(whole_core, whole_governance) if whole_core.development_required else None, snapshot=snapshot, base_url=base_url)
 
     def request_cost(selected, sent):
@@ -1127,7 +1108,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
             return shown, measure(mode, sent, forms, shown.story_chars, shown.room_chars)
         room_fact = _max_start_room(snapshot, rendered_texts(core, forms), render_governance(governance[shape[mode]], forms),
             fixed=fixed, ratio=ratio, forms=forms, window=window, reserve=reserve, work=work(), allowances=allowances,
-            schemas=tool_schema_tokens(list(sent.schemas), provider=provider, reasoning_effort=reasoning_effort),
+            schemas=tool_schema_tokens(list(sent.schemas), provider=provider, reasoning_effort=reasoning_effort, api_surface=api_surface),
             memory_price=memory_price)
     running_max_lost = (not (running or tellings_only) and mode == "max" and form[mode] == "max" and known_window and snapshot
                         and kept is not None and not start_work and held_heads and not telling_fits(
@@ -1210,12 +1191,12 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                                else "Protected owner words and the minimum view cannot fit the usable input",
                                fixed_tokens=fixed, memory_tokens=floor.tokens_of(shown.story_chars) + floor.tokens_of(shown.room_chars),
                                reserve_tokens=reserve, window_tokens=window, ratio=ratio, memory_measured=held_heads or not core_alone,
-                               work_room_tokens=work() if core_alone else 0, parts=refusal_parts(core, sections[mode], receipts, sent.schemas, shown, user_content_json, mode=mode, provider=provider, reasoning_effort=reasoning_effort))
+                               work_room_tokens=work() if core_alone else 0, parts=refusal_parts(core, sections[mode], receipts, sent.schemas, shown, user_content_json, mode=mode, provider=provider, reasoning_effort=reasoning_effort, api_surface=api_surface))
     def optional_map():  # the required handbook's next yield: optional maps, then an unread Low start's Body Map
         nonlocal receipts
         receipts = floor.yield_for_book(sections[mode], receipts, core, retain=retain, maps=can_yield_maps and mode == "low") or receipts
         return measure(mode, sent, section_views(sections[mode], receipts))
-    story, room, room_data, receipt = _final_view(shown, snapshot, whole_core, mode, room_fact, fixed=fixed, ratio=ratio,
+    story, room, room_data, receipt, book_note_chars = _final_view(shown, snapshot, whole_core, mode, room_fact, fixed=fixed, ratio=ratio,
         window=window, reserve=reserve, output_reserve=output_reserve, work=work, window_record=limits(mode)[3], optional_map=optional_map,
         start_room=known_window and (kept is None or start_work), cold_return=cold_resume,
         require_admission=kept is None and known_window and current_messages is None and provider != "local")
@@ -1227,7 +1208,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         facts = {**receipt, "held_note_request_tokens": request_cost(mode, sent)} if held_heads and m == mode else receipt
         system, observation = capture_system_projection(whole_core, whole_governance[shape[m]], story, room, m,
             section_views(sections[m], rows), rows, whole, shown=shown,
-            facts={**facts, "host_sections_addressed": rows} if rows else facts)
+            facts={**facts, "host_sections_addressed": rows} if rows else facts, book_note_chars=book_note_chars)
         contents[m] = (system, observation, room_data)
     return contents, mode
 
@@ -1248,12 +1229,12 @@ def _whole_request(core, governance, mode, current_messages=None):
     return messages, story + room - bool(story) - bool(room)
 
 
-def _held_request_cost(core, mode, schemas, current_messages, *, provider, reasoning_effort, base_url=""):
+def _held_request_cost(core, mode, schemas, current_messages, *, provider, reasoning_effort, base_url="", api_surface=""):
     """Price the uncut ordinary view even when a fitting rebind keeps the shown system row."""
     if core.development_required:
         core = replace(core, development_required=False)
     rows, memory = _whole_request(core, None, mode, current_messages)
-    size = estimate_context_prompt_tokens(rows, schemas, provider=provider, reasoning_effort=reasoning_effort, chars=True, base_url=base_url)
+    size = estimate_context_prompt_tokens(rows, schemas, provider=provider, reasoning_effort=reasoning_effort, chars=True, base_url=base_url, api_surface=api_surface)
     return (size + memory + 3) // 4
 
 
@@ -1278,7 +1259,7 @@ def restored_start(plan: Any, carried: Any) -> Any:
     return replace(plan, start=carried_start(carried)) if isinstance(plan, ContextFitPlan) else plan
 
 
-def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, limits):
+def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, limits, tool_frames=None):
     """Choose among legal first-send frames, never put a soft hint into WindowRecord or a floor allowance.
 
     The start keeps its own mode (Max, or the Low a known window or the owner chose): ordinary memory folding
@@ -1302,8 +1283,9 @@ def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, 
         rows = _request_rows(system, core.user_content_json, core.supplementary_messages_json, room_data=data)
         if not text_chat_rows(rows):
             return 0
-        schemas = list(select_tool_schemas(tool_schemas or [], context_mode=mode).schemas)
-        return bounded_prompt_tokens_for_payload({"messages": project_route_system(dict(target), rows),
+        schemas, notice = (tool_frames(mode) if tool_frames else
+                           (list(select_tool_schemas(tool_schemas or [], context_mode=mode).schemas), []))
+        return bounded_prompt_tokens_for_payload({"messages": project_route_system(dict(target), [*rows, *notice]),
                                                   "tools": schemas}, 0) if schemas else 0
 
     def noted(contents, mode, maps=False):
@@ -1367,6 +1349,7 @@ def build_context_fit_plan(
     tool_schemas: Optional[List[Dict[str, Any]]] = None,
     reasoning_effort: str = "",
     nano_base: Optional[Tuple[str, ...]] = None,
+    tool_registry: Any = None,
 ) -> ContextFitPlan:
     """Capture route facts, choose the frame and fit one start view, measured in the shape the route's provider and the
     first send's ``reasoning_effort`` give the request (``context_measurement._request_shapes``); ``nano_base``: a live call's own Nano
@@ -1381,7 +1364,8 @@ def build_context_fit_plan(
     from ouroboros.capability_evidence import evidence_model_route, window_evidence
     from ouroboros.memory_view import start_room, view_role
     from ouroboros.tool_policy import select_tool_schemas
-
+    from ouroboros.tools.tool_discovery import restore_text_schema_source
+    from ouroboros.window_learning import fresh_route_tool_frames
     view_task = {**task, "metadata": task.get("metadata") or meta}
     role = view_role(view_task)
     view_kind = DENSITY_VIEW_KINDS.get(role, role)
@@ -1391,13 +1375,15 @@ def build_context_fit_plan(
     fresh_chat = (bool(task.get("_is_direct_chat")) and view_kind == "owner_turn" and preferred in {"max", "low"}
                   and not restored and not getattr(route_resolver, "route_fields", None) and nano_base is None)
     if (saved_schemas := restored.get("tool_schemas")) is not None:
-        tool_schemas = saved_schemas
+        tool_schemas = restore_text_schema_source(tool_schemas, saved_schemas)
         nano_base = tuple(schema["function"]["name"] for schema in tool_schemas)
     rows, memory_chars = _whole_request(core, governance, preferred, current_messages)
     schemas = list(select_tool_schemas(tool_schemas or [], context_mode=preferred, schema_names=nano_base,
                                        standing=nano_base is None).schemas)
     counted("request_forms")
     levels, sized = start_room(view_task, role), {}
+    observer, schema_reads = start_schema_observer(tool_schemas)
+    observe = {"schema_reference": observer} if observer is not None else {}
 
     from ouroboros.llm_ollama import OllamaUpgradeRequired
 
@@ -1416,18 +1402,26 @@ def build_context_fit_plan(
         shape (its provider where it opens the custom ladder, its address where it is a local server's: the estimator)."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
         provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
-        if (provider, base_url) not in sized:  # the whole request measured once per send shape, however many answers are framed
-            sized[provider, base_url] = estimate_context_prompt_tokens(rows, schemas, provider=provider,
-                                                                       reasoning_effort=reasoning_effort, chars=True, base_url=base_url)
-        sendable = min(max(1, (sized[provider, base_url] + memory_chars + 3) // 4), window_record.usable or math.inf)
+        api = resolved_api_surface(route)
+        priced = {}
+        frames = (fresh_route_tool_frames(tool_registry, rows, tool_schemas, route, priced=priced)
+                  if not restored and nano_base is None else None)
+        offered, notice = frames(preferred) if frames else (schemas, [])
+        composed = [*rows, *notice] if notice else rows
+        key = (provider, base_url, api, tuple(s["function"]["name"] for s in offered) if frames else (), tuple(n["content"] for n in notice))
+        if key not in sized:  # one count per actual request shape even when the route answers twice
+            sized[key] = estimate_context_prompt_tokens(composed, offered, provider=provider,
+                                         reasoning_effort=reasoning_effort, chars=True, base_url=base_url, api_surface=api, **observe)
+        sendable = min(max(1, (sized[key] + memory_chars + 3) // 4), window_record.usable or math.inf)
         ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(
             None, str(evidence.route_fp or ""), str(route["model"] or ""), sendable, view_kind=view_kind)
         limits = tuple((limit.tokens, limit.kind) if limit else None for limit in (window_record.input, window_record.total))
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,
                                known_window=window_record.usable is not None,
+                               sized=(composed, offered, sized[key]), tool_frames=frames, api_surface=api, priced=priced,
                                walked=(limits, window_record.admitted_floor, output_reserve, working_reserve, ratio,
-                                       _custom_ladder(provider, reasoning_effort),  # what the copy sent there counts
+                                       _custom_ladder(provider, reasoning_effort, api), key[3:],
                                        sends_local_copy(provider, base_url), provider == "local"))
 
     def project(state, user_content_json, **options):
@@ -1437,8 +1431,8 @@ def build_context_fit_plan(
                 preferred=preferred, tool_schemas=tool_schemas, window_tokens=state.window_record.total_equivalent,
                 known_window=state.known_window, output_reserve=state.output_reserve, window_record=state.window_record,
                 working_reserve_tokens=state.working_reserve, provider=provider, reasoning_effort=reasoning_effort,
-                sized=(rows, schemas, sized[provider, base_url]), base_url=base_url, nano_base=nano_base, current_messages=current_messages,
-                ratio=state.ratio, work_room_levels=levels, **options)
+                sized=state.sized, tool_frames=state.tool_frames, base_url=base_url, api_surface=state.api_surface, nano_base=nano_base, current_messages=current_messages,
+                ratio=state.ratio, work_room_levels=levels, **observe, **options)
         except MinimumViewUnfit as unfit:  # the refusal names its serving program and window in effect
             from ouroboros.context_view_facts import refusal_route
             raise refusal_route(unfit, state.route, replace(state.window_record, reserve=unfit.response_reserve_tokens))
@@ -1479,11 +1473,13 @@ def build_context_fit_plan(
             if guard or late.known_window or getattr(late.evidence, "status", "") != "failed":
                 if refused is not None or late.walked != state.walked:
                     contents, initial_mode, delivered = walk(late)
+                elif late.route["model"] == state.route["model"]:
+                    late.priced.update(state.priced)
                 state = late
     route, evidence, window_record, known_window = state.route, state.evidence, state.window_record, state.known_window
     # Only the ordinary walk can trigger the guard; the soft hint reads the final binding, even when no rewalk was needed.
     normal, first_contact = None, ""
-    if fresh_chat and not delivered and not _custom_ladder(str(route.get("provider") or ""), reasoning_effort):
+    if fresh_chat and not delivered and not _custom_ladder(str(route.get("provider") or ""), reasoning_effort, state.api_surface):
         from ouroboros.context_input_selection import opening_owner_turn
         from ouroboros.context_window import first_contact_limits, first_contact_route_scope
 
@@ -1493,7 +1489,7 @@ def build_context_fit_plan(
                 and (limits := first_contact_limits(target, cap, scope=first_contact))[2] and opening_owner_turn(env, core, task)):
             ordinary = contents, initial_mode
             chosen = _prefer_first_contact(core, preferred, ordinary, lambda **options: project(state, core.user_content_json, **options),
-                                           target, tool_schemas, limits)
+                                           target, tool_schemas, limits, state.tool_frames)
             if chosen is not ordinary:
                 normal = ordinary
                 contents, initial_mode = chosen
@@ -1590,9 +1586,11 @@ def build_context_fit_plan(
         model_route=evidence_model_route(evidence, route["model"]) if route["provider"] == "claudexor" else {},
         evidence_source=window_record.source, window_record=window_record, window_witness_bound=bound,
         route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""),
+        route_api_surface=state.api_surface,
         window_evidence=window_evidence(evidence, window_record),
         requested_load_window=window_record.load,  # the load its record was resolved for, never another scope's
         core=core, start_tool_schemas_json=json.dumps(tool_schemas, ensure_ascii=False, sort_keys=True),
+        start_tool_price=StartToolPrice.observed(route, state.api_surface, state.priced, observer, schema_reads),
         start_nano_base=nano_base,
         start_reasoning_effort=reasoning_effort,
         start=started(contents, initial_mode), first_contact=first_contact,

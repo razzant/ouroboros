@@ -260,7 +260,7 @@ def test_settings_route_rejects_invalid_payload(tmp_path: Path, route_request) -
 def test_settings_route_returns_bounded_conflict_for_busy_store(tmp_path: Path, monkeypatch) -> None:
     plugin = _load_plugin()
 
-    def busy(_state_dir, _payload):
+    def busy(_state_dir, _payload, _api=None):  # merge_settings' signature: the writer's publication rides along
         raise plugin.TelegramSettingsError("Telegram settings are busy.")
 
     monkeypatch.setattr(sys.modules[plugin._make_settings_save.__module__], "merge_settings", busy)

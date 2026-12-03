@@ -15,8 +15,9 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 import pytest
 
 from ouroboros import projects_registry as registry
-from tests._shared import press_native_clear, producer_evidence_dir
+from tests._shared import LINE_END_SCALES, press_native_clear, producer_evidence_dir
 from tests.test_subscription_setup_browser import subscription_ui  # noqa: F401  pytest fixture: the real SPA over a static server
+from tests.test_ui_document_reader_browser import set_glyph
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 from tests.ui_console_errors import record_console_errors, record_failed_loads, unexpected_console_errors
 
@@ -177,6 +178,13 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             fixture = _files_gateway(page)
             page.goto(direct_server_with_data["url"] + "/#files", wait_until="domcontentloaded")
+            # A file's row wears the set's document and a folder's its folder, read as drawn; the folder's chevron
+            # points to the line's end, mirrored right to left (DESIGN §10 "Icons").
+            for name, glyph in (("sample.txt", "document-20-filled"), ("docs", "folder-20-filled")):
+                drawn = page.locator(".files-entry").filter(has_text=name).locator(".files-entry-icon > svg > path")
+                expect(drawn).to_have_attribute("d", set_glyph(glyph))
+            chevron = page.locator(".files-entry").filter(has_text="docs").locator(".files-entry-chevron > svg")
+            assert chevron.evaluate(LINE_END_SCALES) == ["none", "-1 1"], engine
             page.locator(".files-entry").filter(has_text="sample.txt").click()
             editor = page.get_by_role("textbox", name="File contents", exact=True)
             editor.fill("Draft before save\nKeep this text.")

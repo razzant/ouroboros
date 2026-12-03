@@ -1,6 +1,7 @@
 /** Shared frontend utilities. */
 
 import { apiClient } from './api_client.js';
+import { EXTERNAL_LINK_MARK } from './page_icons.js';
 import { currentLanguage, fmt, isEnglish, tr } from './i18n.js';
 export { fetchJson } from './api_client.js';
 
@@ -361,7 +362,7 @@ export function renderSubmissionHistory(submission) {
     const parts = [submission.version ? `Submitted v${escapeHtmlAttr(submission.version)}` : 'Submitted'];
     const pr = submission.pr_number !== null ? `PR #${escapeHtmlAttr(String(submission.pr_number))}` : 'Pull request';
     const href = safeExternalHrefAttr(submission.pr_url);
-    if (href) parts.push(`<a href="${href}" target="_blank" rel="noopener noreferrer" data-skill-external>${pr} ↗</a>`);
+    if (href) parts.push(`<a href="${href}" target="_blank" rel="noopener noreferrer" data-skill-external>${pr} ${EXTERNAL_LINK_MARK}</a>`);
     else if (submission.pr_number !== null) parts.push(pr);
     if (submission.local_differs) parts.push('Local files differ from the submitted copy');
     return parts.join(' · ');

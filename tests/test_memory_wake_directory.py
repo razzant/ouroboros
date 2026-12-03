@@ -23,7 +23,7 @@ def test_a_wake_holds_the_block_a_main_turn_holds_and_running_work_names_its_own
     block = _section(text, "## Other conversations")
     assert block == _section(main_text, "## Other conversations")
     alpha = _section(block, f"### Project Alpha [chat_id={rooms['alpha']}]")
-    assert "running get_task_result(task_id='ta1'): Waiting for a choice then implement (2026-09-05 10:20)" in alpha
+    assert "running get_task_result(task_id='ta1'): Waiting for a choice then implement (2026-09-05 10:20Z)" in alpha
     assert "FOREIGN SIGNATURE" not in block and "Done focus" not in block and "running get_task_result(task_id='tb1')" in block
     assert "alpha words" in alpha and f"memory_read(room_id='{rooms['alpha']}', rows=true)" in alpha
     write_task_result(tmp_path, "ta1", "running", focus={**focus, "text": "Changed after capture"})

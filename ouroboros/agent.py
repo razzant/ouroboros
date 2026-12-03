@@ -1314,9 +1314,10 @@ class OuroborosAgent:
                     direct_chat=conversation_origin(task),
                 ),
             }
-            if resource_limit["scope"] == "root" and not replay_safe and not conversation_origin(task):
-                # One root admission latch is enough. Existing siblings finish
-                # any sent request and meet the same ledger rail before another.
+            from ouroboros.budget_pause import RAIL_DISPATCH_REFUSED
+            from ouroboros.consciousness_hold import own_clock_spending_stop
+            own_stop = own_clock_spending_stop(self.tools._ctx, RAIL_DISPATCH_REFUSED, resource_limit["scope"])
+            if resource_limit["scope"] == "root" and not replay_safe and not conversation_origin(task) and not own_stop:
                 self._pending_events.append({
                     "type": "budget_root_fence",
                     "task_id": task_id,
@@ -1327,10 +1328,7 @@ class OuroborosAgent:
                     "resource_limit": resource_limit,
                     "ts": utc_now_iso(),
                 })
-            if replay_safe:
-                # Supervisor owns the queue transition.  No task_done/result is
-                # emitted: the same task stays pending with a durable pause
-                # marker until an explicit owner resume or cancel.
+            if replay_safe and not own_stop:
                 self._pending_events.append({
                     "type": "budget_pause",
                     "task_id": task_id,
@@ -1345,7 +1343,7 @@ class OuroborosAgent:
             message_fn = _budget_exhausted_message if conversation_origin(task) else _queued_budget_exhausted_message
             text = message_fn()
             usage = {
-                "execution_status": "failed",
+                "execution_status": "cancelled" if own_stop else "failed",
                 "reason_code": "budget_exhausted",
                 "terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE,
                 "resource_limit": resource_limit,
