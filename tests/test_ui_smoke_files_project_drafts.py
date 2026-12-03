@@ -50,6 +50,7 @@ def _files_gateway(page):
         "hold_navigation": False, "pending_navigation": [],
         "hold_operation": "", "pending_operations": [], "transfers": [], "list_paths": [], "upload_paths": [],
         "content": {},  # a file's text as another client saved it meanwhile
+        "breadcrumb": [{"name": "Workspace", "path": "."}],  # the location every folder's reply carries
     }
     root = "/workspace/" + "long-project-name-" * 5
     names = ["sample.txt", "other.txt", "unreadable.txt", "picture.png", "paper.pdf", "archive.bin", "large.txt"]
@@ -67,7 +68,7 @@ def _files_gateway(page):
             data = {
                 "path": path, "parent_path": ".", "root_path": root,
                 "display_path": root if path == "." else f"{root}/{path}",
-                "breadcrumb": [{"name": "Workspace", "path": "."}], "entries": entries,
+                "breadcrumb": fixture["breadcrumb"], "entries": entries,
             }
             if fixture["hold_navigation"] and path == "docs":
                 fixture["pending_navigation"].append((route, data))
@@ -745,9 +746,11 @@ def test_files_opens_on_the_folders_own_entries_with_its_hidden_ones_after_them(
     seen = page.evaluate(FILES_ORDER)
     assert seen["names"] == ["..", ".git", ".env"] and seen["marked"] == [False, True, True] and seen["note"] is None, seen
 
-    # A phone's width: the filter and the switch share their row, nothing wider than the screen.
+    # A phone's width: the switch ends the header's row, which scrolls sideways to it (owner decision 27.11.2026, #4371
+    # item 3); nothing is wider than the screen.
     page.set_viewport_size({"width": 390, "height": 844})
     page.evaluate(FRAMES)
+    page.locator(".ui-switch-field", has=page.locator("#files-hidden")).scroll_into_view_if_needed()
     seen = page.evaluate(FILES_ORDER)
     assert seen["fieldRight"] <= 390 and seen["wide"] <= 0, seen
     _capture(page, f"files-{engine}-hidden-switch-phone")
@@ -812,6 +815,451 @@ def test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filte
     assert not seen["coarse"] and seen["wrapped"] and seen["field"] < seen["minimum"], \
         ("under a mouse the switch takes the next line at its own height rather than cutting the filter's words", seen)
     assert seen["whole"], ("the filter's words stay whole", seen)
+
+
+# Files on a phone: where each control stands (the header's row, the band under it, the list's head, the desk's lead),
+# the rows' boxes, the row's sideways travel and fade, and the filter's node, words and focus.
+PHONE_ROWS = """() => {
+    const page = document.querySelector('#page-files'), header = page.querySelector('.app-page-header');
+    const row = header.querySelector('.app-page-toolbar'), band = page.querySelector('.files-band');
+    const filter = document.querySelector('#files-search'), field = document.querySelector('#files-hidden').closest('label');
+    const location = document.querySelector('#files-breadcrumb'), first = document.querySelector('#files-list .files-entry');
+    const where = (el) => el.closest('.app-page-toolbar') ? 'row' : el.closest('.files-band') ? 'band'
+        : el.closest('.files-toolbar') ? 'list' : el.closest('.app-page-lead') ? 'lead' : null;
+    const box = (el) => el.getBoundingClientRect(), middle = (el) => (box(el).top + box(el).bottom) / 2;
+    const ids = ['files-paste', 'files-new-file', 'files-new-dir', 'files-refresh', 'files-breadcrumb'];
+    return {layout: document.documentElement.dataset.layout,
+        places: {...Object.fromEntries(ids.map((id) => [id, where(document.getElementById(id))])), filter: where(filter), switch: where(field)},
+        title: box(header.querySelector('.app-page-title')).width, bandBottom: box(band).bottom, firstTop: first ? box(first).top : null,
+        inset: parseFloat(getComputedStyle(document.querySelector('#files-list')).paddingTop), line: Math.abs(middle(filter) - middle(location)),
+        scrolls: row.scrollWidth > row.clientWidth + 1, fade: ['data-scroll-start', 'data-scroll-end'].filter((n) => row.hasAttribute(n)),
+        shown: [filter, field].map((el) => el.getClientRects().length > 0), focus: document.activeElement?.id || null,
+        words: filter.value, same: window.__filter === filter, wide: document.scrollingElement.scrollWidth - innerWidth};
+}"""
+# A control a row may hold beyond its fade, brought into the row's view: whole on the screen and the one a press there
+# lands on.
+PRESSABLE = """(el) => { el.scrollIntoView({block: 'nearest', inline: 'nearest'}); const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return r.width > 0 && r.left >= 0 && r.right <= innerWidth && (hit === el || el.contains(hit)); }"""
+# The part of a sideways strip no fade covers, [left, right] on the screen: its box less each live edge's depth (ui.css
+# .scroll-fade-x: the inline edge, at most a third of the box), the start on the right when it reads right to left.
+CLEAR_PART = """(strip) => { const box = strip.getBoundingClientRect(), style = getComputedStyle(strip);
+    const depth = Math.min(parseFloat(style.getPropertyValue('--scroll-fade-inline-edge')) || 0,
+        box.width * (parseFloat(style.getPropertyValue('--scroll-fade-limit')) || 0));
+    const [start, end] = ['data-scroll-start', 'data-scroll-end'].map((name) => (strip.hasAttribute(name) ? depth : 0));
+    return style.direction === 'rtl' ? [box.left + end, box.right - start] : [box.left + start, box.right - end]; }"""
+# A control where its row rests, nothing scrolled first: whole on the screen, inside the part of its row no fade covers,
+# and the one a press at its centre lands on.
+AT_REST = """(el) => { const r = el.getBoundingClientRect(), row = el.closest('.app-page-toolbar');
+    const [left, right] = row ? (""" + CLEAR_PART + """)(row) : [0, innerWidth];
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return r.width > 0 && r.left >= Math.max(0, left - 0.5) && r.right <= Math.min(innerWidth, right + 0.5)
+        && (hit === el || el.contains(hit)); }"""
+# Hidden files' words in the header's row against the part of the row no fade covers, and where the focus is.
+SWITCH_WORDS = """() => { const row = document.querySelector('#page-files .app-page-toolbar');
+    const words = document.querySelector('#files-hidden').closest('label').lastElementChild.getBoundingClientRect();
+    const [left, right] = (""" + CLEAR_PART + """)(row);
+    return {focus: document.activeElement?.id || null, words: [words.left, words.right], clear: [left, right],
+            whole: words.width > 0 && words.left >= left - 0.5 && words.right <= right + 0.5}; }"""
+
+
+def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
+    """Files on a phone (owner decision 27.11.2026, #4371 item 3: two rows above the list instead of three): + File,
+    + Folder and Refresh stand in the header's row beside the name Files with the Hidden files switch after them, the
+    location and the filter share the band under it, and the first folder starts right under those two rows. Where the
+    row's controls do not fit it scrolls sideways (the owner's accepted cost), so Paste (a copy waiting), Refresh and the
+    switch are each reached in it and take a press there; a turned phone keeps the filter's node, words and focus;
+    Telegram's fullscreen row keeps its own placement; a file shown alone has no filter over it."""
+    ui, engine = files_ui, files_ui["engine"]
+    page = ui["new_page"](viewport={"width": 390, "height": 844}, has_touch=True)
+    _files_gateway(page)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.evaluate("() => document.querySelector('[data-nav-page=\"files\"]').click()")
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
+    page.evaluate("() => { window.__filter = document.querySelector('#files-search'); }")
+    page.evaluate(FRAMES)
+    seen = page.evaluate(PHONE_ROWS)
+    print(f"PHONE_ROWS {engine} open {json.dumps(seen)}")
+    phone = {"files-paste": "row", "files-new-file": "row", "files-new-dir": "row", "files-refresh": "row",
+             "files-breadcrumb": "band", "filter": "band", "switch": "row"}
+    assert seen["layout"] == "stack" and seen["places"] == phone, seen
+    assert seen["title"] > 0 and seen["line"] <= 1, ("the name keeps its room; the location and the filter share a line", seen)
+    assert abs(seen["firstTop"] - seen["bandBottom"] - seen["inset"]) <= 1, ("the list starts right under the band", seen)
+    assert seen["scrolls"] and seen["fade"] == ["data-scroll-end"] and seen["wide"] <= 0, seen
+    assert page.locator("#files-new-file").evaluate(AT_REST), "+ File is one press away where the row rests"
+    # The header and the band pass their empty parts to the list under them; the filter's whole capsule (its magnifier
+    # too) takes a press.
+    assert page.locator("#page-files .files-band .ui-search > svg").evaluate(AT_REST), "a press on the magnifier is the filter's"
+    _capture(page, f"files-{engine}-phone-two-rows")
+
+    # The keyboard: Tab from Refresh reaches Hidden files with its words, whole and clear of the row's end fade where
+    # the row rests after the focus (scroll_fade.js brings a focused control's label clear), nothing scrolled first.
+    page.locator("#files-refresh").focus()
+    page.keyboard.press("Tab" if engine == "chromium" else "Alt+Tab")  # WebKit's Tab alone reaches only fields
+    page.evaluate(FRAMES)
+    seen = page.evaluate(SWITCH_WORDS)
+    assert seen["focus"] == "files-hidden" and seen["whole"], seen
+    page.evaluate("() => { document.activeElement.blur(); document.querySelector('#page-files .app-page-toolbar').scrollLeft = 0; }")
+
+    # A sideways swipe on a strip that travels is the strip's own: Files marks its strips for the drawer exactly while
+    # they travel (scroll_fade.js `sideways`, drawer_drag.js SIDEWAYS_SELECTOR), so the row that scrolls is marked and
+    # the location that fits is not (test_a_fitting_location_leaves_the_drawer_its_drag). With a real finger (CDP touch,
+    # Chromium) dragging the row back towards its start scrolls it and never opens the drawer.
+    sideways = page.evaluate("""async () => { const { SIDEWAYS_SELECTOR } = await import('/static/modules/drawer_drag.js');
+        return ['#page-files .app-page-toolbar', '#files-breadcrumb'].map((s) => document.querySelector(s).matches(SIDEWAYS_SELECTOR)); }""")
+    assert sideways == [True, False], sideways
+    if engine == "chromium":
+        bar = page.locator("#page-files .app-page-toolbar")
+        rest = bar.evaluate("el => { el.scrollLeft = el.scrollWidth; return el.scrollLeft; }")
+        box = bar.bounding_box()
+        x, y = box["x"] + box["width"] / 2 - 60, box["y"] + box["height"] / 2
+        finger = page.context.new_cdp_session(page)
+        for kind, dx in [("touchStart", 0), *(("touchMove", 10 * step) for step in range(1, 13)), ("touchEnd", 120)]:
+            finger.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [] if kind == "touchEnd" else [{"x": x + dx, "y": y, "id": 1}]})
+            page.wait_for_timeout(16)
+        finger.detach()
+        page.evaluate(FRAMES)
+        swiped = bar.evaluate("el => ({left: el.scrollLeft, drawer: document.querySelector('#primary-sidebar').classList.contains('open')})")
+        assert swiped["left"] < rest and not swiped["drawer"], (rest, swiped)
+        bar.evaluate("el => { el.scrollLeft = 0; }")
+
+    # A copy waiting: Paste joins the row's start; it, Refresh and the switch's words are each reached in the row.
+    page.locator('#files-list .files-entry[data-path="sample.txt"]').click(button="right")
+    page.locator('#files-context-menu [data-action="copy"]').click()
+    words = page.locator(".ui-switch-field > span:last-child", has_text="Hidden files")
+    for control in (page.locator("#files-paste"), page.locator("#files-refresh"), words):
+        assert control.evaluate(PRESSABLE), control
+    words.tap()
+    assert not page.is_checked("#files-hidden"), "a tap on the switch's words in the row turns it"
+    words.tap()
+    assert page.is_checked("#files-hidden") and page.evaluate(PHONE_ROWS)["wide"] <= 0
+
+    # A turned phone: the same filter keeps its words and focus, at the list's head on the landscape desk and back in
+    # the band.
+    page.locator("#files-search").focus()
+    page.keyboard.type("sam")
+    for width, height, layout, place in ((844, 390, "docked", "list"), (390, 844, "stack", "band")):
+        page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_function(f"() => document.documentElement.dataset.layout === '{layout}'")
+        page.evaluate(FRAMES)
+        seen = page.evaluate(PHONE_ROWS)
+        assert (seen["places"]["filter"], seen["focus"], seen["words"], seen["same"]) == (place, "files-search", "sam", True), seen
+
+    # Telegram's fullscreen row keeps its own placement: the location in the row, the filter and the switch at the
+    # list's head; leaving it gives the two rows back.
+    for mode, places in (("active", {**phone, "files-breadcrumb": "lead", "filter": "list", "switch": "list"}), ("expanded", phone)):
+        page.evaluate("mode => { document.documentElement.dataset.telegramFullscreen = mode; window.dispatchEvent(new Event('ouro:host-chrome')); }", mode)
+        page.evaluate(FRAMES)
+        assert page.evaluate(PHONE_ROWS)["places"] == places, mode
+
+    # A file shown alone has no folder filter over it; its folder again gives the filter and the switch back.
+    page.fill("#files-search", "")
+    page.locator('#files-list .files-entry[data-path="sample.txt"]').click()
+    page.wait_for_function("() => document.querySelector('.files-layout').dataset.filesView === 'file'")
+    assert page.evaluate(PHONE_ROWS)["shown"] == [False, False]
+    page.locator("#page-files [data-shell-back]").click()
+    page.wait_for_function("() => document.querySelector('.files-layout').dataset.filesView === 'list'")
+    assert page.evaluate(PHONE_ROWS)["shown"] == [True, True]
+
+    # Right to left: the name keeps its room, + File stays one press away where the row rests (its start, now on the
+    # right) and Refresh and the switch are reached in the row.
+    page.evaluate("() => { document.documentElement.dir = 'rtl'; }")  # as i18n.js writes it for an RTL language
+    page.evaluate("() => { document.querySelector('#page-files .app-page-toolbar').scrollLeft = 0; }")
+    page.evaluate(FRAMES)
+    seen = page.evaluate(PHONE_ROWS)
+    assert seen["title"] > 0 and seen["wide"] <= 0, seen
+    assert page.locator("#files-new-file").evaluate(AT_REST), "+ File is one press away where the row rests"
+    for control in (page.locator("#files-refresh"), words):
+        assert control.evaluate(PRESSABLE), control
+    _capture(page, f"files-{engine}-phone-two-rows-rtl")
+
+
+def _crumbs(names):
+    """A location as the gateway writes it (ouroboros/gateway/files.py): the root's name, then one crumb per folder."""
+    return [{"name": name, "path": "/".join(names[1:index + 1]) or "."} for index, name in enumerate(names)]
+
+
+def _files_at(ui, width, height, touch, names=None):
+    """Files at a window's size under a finger or a mouse, on the location `names` when given, its band measured."""
+    page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
+    fixture = _files_gateway(page)
+    if names:
+        fixture["breadcrumb"] = _crumbs(names)
+    page.goto(ui["url"] + "/")
+    page.wait_for_selector("#page-chat")
+    page.evaluate("() => document.querySelector('[data-nav-page=\"files\"]').click()")
+    page.wait_for_selector("#page-files.active .files-entry")
+    page.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
+    page.evaluate(FRAMES)
+    return page, fixture
+
+
+def _show_location(page, fixture, names):
+    """The folder's next reply carries the location `names`, shown by Refresh."""
+    fixture["breadcrumb"] = _crumbs(names)
+    page.locator("#files-refresh").click()
+    page.wait_for_function("names => [...document.querySelectorAll('#files-breadcrumb .files-crumb')]"
+                           ".map((el) => el.textContent).join('/') === names.join('/')", arg=names)
+    page.evaluate(FRAMES)
+
+
+# The folder you are in, in the band's location: whether its first and its last letter stand in the part of the strip
+# no fade covers, whether its own box cuts its name, and the strip's travel and offset.
+CURRENT_FOLDER = """() => { const strip = document.querySelector('#files-breadcrumb'), crumb = strip.lastElementChild;
+    const letter = (at) => { const range = document.createRange(); range.setStart(crumb.firstChild, at);
+        range.setEnd(crumb.firstChild, at + 1); return range.getBoundingClientRect(); };
+    const [left, right] = (""" + CLEAR_PART + """)(strip), name = crumb.textContent;
+    const clear = (r) => r.width > 0 && r.left >= left - 0.5 && r.right <= right + 0.5;
+    const [first, last] = [letter(0), letter(name.length - 1)];
+    return {name, first: clear(first), last: clear(last), cut: crumb.scrollWidth > crumb.clientWidth + 0.5,
+            travel: strip.scrollWidth - strip.clientWidth, at: Math.abs(strip.scrollLeft), part: [left, right],
+            letters: [first.left, first.right, last.left, last.right]}; }"""
+# The band's location scrolled to its end, as a swipe would take it.
+LOCATION_END = """() => { const strip = document.querySelector('#files-breadcrumb');
+    strip.scrollLeft = (getComputedStyle(strip).direction === 'rtl' ? -1 : 1) * strip.scrollWidth; }"""
+
+
+def test_the_band_location_keeps_every_folder_name_whole(files_ui):
+    """A phone's band (C-6 review, Neon N3 and Astra A3): each folder keeps its whole name, so a swipe reads any of
+    them, and the location rests on the folder you are in, whole when it fits (the folders above give way first) and,
+    when its name is wider than the strip, with its first letters clear of the start fade and its end fading. A home
+    folder at 320 px (one name, the root's path) and a long folder name at 390 px each read to their last letter at the
+    strip's end; a path of several short folders still rests at the end of the one you are in. The desk's bar keeps its
+    own cap (tests/test_header_question_a_browser.py)."""
+    ui, engine = files_ui, files_ui["engine"]
+    for width, height, names in ((320, 640, ["/Users/jordan-lee"]),
+                                 (390, 844, ["Workspace", "notes", "quarterly-planning-notes-for-the-whole-team"])):
+        page, fixture = _files_at(ui, width, height, True, names)
+        rest = page.evaluate(CURRENT_FOLDER)
+        assert rest["name"] == names[-1] and rest["travel"] > 0 and rest["first"], ("first letters clear at rest", width, rest)
+        _capture(page, f"files-{engine}-band-location-{width}")
+        page.evaluate(LOCATION_END)
+        page.evaluate(FRAMES)
+        end = page.evaluate(CURRENT_FOLDER)
+        assert end["last"] and not end["cut"], ("the last letter whole at the strip's end", width, end)
+    _show_location(page, fixture, ["Workspace", "notes", "drafts", "2026", "plan"])
+    rest = page.evaluate(CURRENT_FOLDER)
+    assert rest["travel"] > 0 and rest["at"] >= rest["travel"] - 1 and rest["first"] and rest["last"], rest
+
+
+def test_the_band_location_rests_on_the_current_folder_when_the_direction_turns(files_ui):
+    """A language that reads the other way (C-6 review, Astra A6): i18n.js writes the document's direction and then says
+    the language changed (`ouro:language-changed`); Files rests the band's location on the folder you are in again, now
+    at the strip's other end, where nothing resized to say so and the strip showed the folders above it."""
+    ui, engine = files_ui, files_ui["engine"]
+    page, _ = _files_at(ui, 390, 844, True, ["Workspace", "notes", "drafts", "2026", "plan"])
+    rest = page.evaluate(CURRENT_FOLDER)
+    assert rest["travel"] > 0 and rest["at"] >= rest["travel"] - 1 and rest["last"], rest
+    page.evaluate("() => { document.documentElement.dir = 'rtl'; window.dispatchEvent(new CustomEvent('ouro:language-changed')); }")
+    page.evaluate(FRAMES)
+    turned = page.evaluate(CURRENT_FOLDER)
+    # At the end of its travel the strip can leave the last fraction of a pixel past its edge (Chromium rounds a
+    # right-to-left scroll range down): the first letter is read within a pixel of the clear part, as in the own-direction
+    # case below.
+    (left, right), first = turned["part"], turned["letters"][:2]
+    assert turned["at"] >= turned["travel"] - 1 and left - 1 <= first[0] and first[1] <= right + 1 and turned["last"], (
+        "the folder you are in shows", turned)
+    _capture(page, f"files-{engine}-band-location-rtl")
+
+
+def test_a_folder_name_wider_than_the_band_rests_by_its_own_reading_direction(files_ui):
+    """A folder's name runs as its letters do (C-6 review, Astra A-R2-2): a Latin name in a right-to-left interface, or a
+    right-to-left name in a left-to-right one, wider than the band's strip rests with its own first letter clear, as a
+    name running the interface's way does (test_the_band_location_keeps_every_folder_name_whole)."""
+    ui, engine = files_ui, files_ui["engine"]
+    for direction, name in (("rtl", "quarterly-planning-notes-for-the-whole-team"),
+                            ("ltr", "תוכניות-רבעוניות-לכל-הצוות-של-המחלקה-הגדולה")):
+        page, fixture = _files_at(ui, 390, 844, True)
+        page.evaluate("(dir) => { document.documentElement.dir = dir;"
+                      " window.dispatchEvent(new CustomEvent('ouro:language-changed')); }", direction)
+        _show_location(page, fixture, ["Workspace", "notes", name])
+        rest = page.evaluate(CURRENT_FOLDER)
+        # Resting at the end of its travel, a strip can leave the last fraction of a pixel of its content past its edge
+        # (Chromium rounds a right-to-left scroll range down): the first letter is read within a pixel of the clear part.
+        (left, right), first = rest["part"], rest["letters"][:2]
+        assert rest["name"] == name and rest["travel"] > 0 and left - 1 <= first[0] and first[1] <= right + 1, (
+            "its first letter clear at rest", direction, rest)
+        _capture(page, f"files-{engine}-band-location-own-direction-{direction}")
+        page.close()
+
+
+# The filter's example against the room its input lays it in: the words measured in the input's own font, and the
+# placeholder's box (an engine keeps its clear's room inside an empty search field unless told not to: there Chromium's
+# box, and that of the WebKit these tests run, is 14 px narrower than the field at a desk's type size).
+FILTER_EXAMPLE = """() => { const filter = document.querySelector('#files-search'), pen = document.createElement('canvas').getContext('2d');
+    pen.font = getComputedStyle(filter).font;
+    const room = Math.min(parseFloat(getComputedStyle(filter, '::placeholder').width) || Infinity, filter.clientWidth);
+    return {where: filter.closest('.files-band') ? 'band' : 'list', words: pen.measureText(filter.placeholder).width, room,
+            field: filter.clientWidth, font: getComputedStyle(filter).fontSize}; }"""
+
+
+def test_the_filter_example_is_whole_at_either_type_size(files_ui):
+    """The filter's example ("Filter current folder...") stands whole in the band at a mouse's 14 px as at a finger's
+    16 px (C-6 review, Neon N4 and Astra's polish): the list's head and the band read one basis that counts the search
+    capsule's own chrome (its magnifier, gap and insets), where a basis in the words' em alone left a narrow window's
+    band 14 px short of the words. A wider face than the Mac's gets the room too (Linux's default sans needs 146.8 px at
+    14 px): an empty field keeps no room for its clear (ui.css), so the placeholder's box is the whole field. The desk's
+    list head keeps the switch on the next line rather than cutting them
+    (test_hidden_files_under_a_finger_is_a_target_of_its_own_and_leaves_the_filter_whole)."""
+    ui = files_ui
+    for width, height, touch in ((600, 838, False), (420, 838, False), (390, 844, True)):
+        page, _ = _files_at(ui, width, height, touch)
+        seen = page.evaluate(FILTER_EXAMPLE)
+        assert seen["where"] == "band" and seen["words"] <= seen["room"], (width, touch, seen)
+        assert seen["room"] >= seen["field"] - 0.5, ("an empty field keeps no room for its clear", width, touch, seen)
+        page.close()
+
+
+# A local file (or, given `words`, those words) dragged to a point and dropped there, dispatched at what lies under the
+# point as a desktop's drag reaches it: where that is, whether the enter, the move and the drop were taken (their
+# defaults prevented), and whether the drop overlay showed meanwhile and left after the drop.
+DROP_AT = """([x, y, words]) => { const target = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    if (words) transfer.setData('text/plain', words);
+    else transfer.items.add(new File(['upload body'], 'upload.txt', {type: 'text/plain'}));
+    const layout = document.querySelector('.files-layout');
+    const fire = (type) => { const event = new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: transfer});
+        target.dispatchEvent(event); return event.defaultPrevented; };
+    const taken = ['dragenter', 'dragover'].map(fire), on = layout.classList.contains('drag-active');
+    taken.push(fire('drop'));
+    return {target: target.id || target.getAttribute('class') || target.tagName, on, taken,
+            off: !layout.classList.contains('drag-active'),
+            where: target.closest('.files-band') ? 'band' : layout.contains(target) ? 'list' : 'elsewhere'}; }"""
+
+
+def test_a_file_dropped_over_the_band_uploads(files_ui):
+    """A file dragged from the desktop onto Files uploads into the folder (C-6 review, Astra A2, a capability the band had
+    lost): in the stack layout the filter and the location stand in the band, outside the list's layout, and the page
+    takes the drag (files.js), so a drop on either uploads as one on the list's head did; docked, the list's head still
+    takes it. Each drop is dispatched at what lies under the point, never at the layout itself."""
+    ui = files_ui
+    for width, height, touch, places in ((600, 838, False, {"#files-search": "band", "#files-breadcrumb .files-crumb": "band"}),
+                                         (390, 844, True, {"#files-search": "band", "#files-breadcrumb .files-crumb": "band"}),
+                                         (1280, 800, False, {"#files-search": "list"})):
+        page, fixture = _files_at(ui, width, height, touch)
+        for selector, where in places.items():
+            box, before = page.locator(selector).last.bounding_box(), fixture["uploads"]
+            seen = page.evaluate(DROP_AT, [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2])
+            assert seen["where"] == where and seen["taken"] == [True, True, True] and seen["on"] and seen["off"], (width, seen)
+            for _ in range(200):
+                if fixture["uploads"] > before:
+                    break
+                page.wait_for_timeout(25)
+            assert fixture["uploads"] == before + 1, ("the drop asks for the upload", width, selector, fixture["uploads"])
+        page.close()
+
+
+def test_words_dragged_onto_the_filter_stay_the_browsers_own_drop(files_ui):
+    """Only a drag that carries files is Files' to take (C-6 review, Astra A-R2-1): the page leaves any other drag to the
+    browser, so words dragged onto the filter edit it as in any field, with no drop overlay and no upload, in the band
+    (a mouse window under 720 px) as at the list's head on a desk. In both engines the drag dispatched at the filter is
+    not taken; Chromium also drives a real drag through its protocol, and the words land in the field."""
+    ui, engine = files_ui, files_ui["engine"]
+    for width, height, where in ((600, 838, "band"), (1280, 800, "list")):
+        page, fixture = _files_at(ui, width, height, False)
+        box, before = page.locator("#files-search").bounding_box(), fixture["uploads"]
+        point = [box["x"] + 12, box["y"] + box["height"] / 2]
+        seen = page.evaluate(DROP_AT, [*point, "notes"])
+        assert seen["target"] == "files-search" and seen["where"] == where, (width, seen)
+        assert seen["taken"] == [False, False, False] and not seen["on"] and seen["off"], ("not taken", width, seen)
+        if engine == "chromium":
+            drag = page.context.new_cdp_session(page)
+            for kind in ("dragEnter", "dragOver", "drop"):
+                drag.send("Input.dispatchDragEvent", {"type": kind, "x": point[0], "y": point[1], "data": {
+                    "items": [{"mimeType": "text/plain", "data": "notes"}], "dragOperationsMask": 1}})
+            drag.detach()
+            for _ in range(200):
+                if page.input_value("#files-search") == "notes":
+                    break
+                page.wait_for_timeout(25)
+            assert page.input_value("#files-search") == "notes", ("the words land in the filter", width)
+        else:
+            page.wait_for_timeout(250)  # an upload the drop asked for would have reached the gateway by now
+        assert fixture["uploads"] == before, ("nothing uploads", width, fixture["uploads"])
+        page.close()
+
+
+# Files' two sideways strips (the header's command row, the band's location): each one's travel, whether the drawer's
+# drag reads it as its own (drawer_drag.js SIDEWAYS_SELECTOR) and its offset; whether the point is on the location and
+# a drag starting there is the strip's; and whether the drawer is open.
+STRIPS = """async ([x, y]) => { const { SIDEWAYS_SELECTOR } = await import('/static/modules/drawer_drag.js');
+    const strip = (el) => ({travel: el.scrollWidth - el.clientWidth, marked: el.matches(SIDEWAYS_SELECTOR), at: Math.abs(el.scrollLeft)});
+    const start = document.elementFromPoint(x, y);
+    return {row: strip(document.querySelector('#page-files .app-page-toolbar')), location: strip(document.querySelector('#files-breadcrumb')),
+            onLocation: Boolean(start?.closest('#files-breadcrumb')), startKept: Boolean(start?.closest(SIDEWAYS_SELECTOR)),
+            drawer: document.querySelector('#primary-sidebar').classList.contains('open')}; }"""
+
+
+def _long_drag(page, x, y):
+    """A finger's long drag to the right from (x, y), the way a person opens the drawer (CDP touch, Chromium)."""
+    finger = page.context.new_cdp_session(page)
+    for kind, dx in [("touchStart", 0), *(("touchMove", 15 * step) for step in range(1, 16)), ("touchEnd", 225)]:
+        finger.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [] if kind == "touchEnd" else [{"x": x + dx, "y": y, "id": 1}]})
+        page.wait_for_timeout(12)
+    finger.detach()
+    page.wait_for_timeout(500)
+
+
+def test_a_fitting_location_leaves_the_drawer_its_drag(files_ui):
+    """A phone's drawer opens with a finger's drag from anywhere on the room, the band's location included, while that
+    strip fits (C-6 review, Astra A4; DESIGN "Shell": only what scrolls sideways keeps its own finger). Files marks each
+    of its strips for the drawer exactly while it travels (scroll_fade.js `sideways`), so at 600 px a location that fits
+    and a command row that fits leave the drag to the drawer, and a location wider than its strip keeps it: the same drag
+    scrolls it back towards its start and the drawer stays shut. A phone's command row that scrolls is the same case
+    (test_files_on_a_phone_stands_two_rows_above_its_list). The marks in both engines, the drags with a real finger in
+    Chromium (CDP touch)."""
+    ui, engine = files_ui, files_ui["engine"]
+    for names in (None, ["Workspace", "notes", "quarterly-planning", "drafts", "2026", "plan"]):
+        page, _ = _files_at(ui, 600, 838, True, names)
+        box = page.locator("#files-breadcrumb").bounding_box()
+        point = [box["x"] + 4, box["y"] + box["height"] / 2]
+        rest, travels = page.evaluate(STRIPS, point), bool(names)
+        assert rest["onLocation"] and (rest["location"]["travel"] > 1) is travels, (names, rest)
+        assert rest["location"]["marked"] is travels and rest["startKept"] is travels, ("marked exactly while it travels", rest)
+        assert rest["row"]["marked"] is (rest["row"]["travel"] > 1), ("the command row too", rest)
+        if engine == "chromium":
+            _long_drag(page, *point)
+            after = page.evaluate(STRIPS, point)
+            if travels:
+                assert after["location"]["at"] < rest["location"]["at"] and not after["drawer"], ("the strip's own", rest, after)
+            else:
+                assert after["drawer"], ("a fitting location leaves the drawer its drag", after)
+        page.close()
+
+
+# The filter: the layout, where it stands (the band, the list's head), whether it is shown, the focus and its value.
+FILTER_STATE = """() => { const filter = document.querySelector('#files-search');
+    return {layout: document.documentElement.dataset.layout, place: filter.closest('.files-band') ? 'band'
+            : filter.closest('.files-toolbar') ? 'list' : null, shown: filter.getClientRects().length > 0,
+            focus: document.activeElement?.id || null, value: filter.value}; }"""
+
+
+@pytest.mark.parametrize("files_ui", ["chromium"], indirect=True)
+def test_a_phone_turned_while_the_filter_composes_keeps_its_letters(files_ui):
+    """A phone turned while the filter composes text (an input method's letters not yet committed; C-6 review, Astra
+    A1): an engine ends the composition of a node it moves and keeps those letters before the committed text ("に日本"),
+    so the header's binder moves nothing while a field it would move composes (page_header.js). Through the turn the
+    filter stays shown and focused in the band with its letters; after the commit it takes the turned layout's place,
+    the list's head, holding the committed text alone. Chromium alone: it composes through CDP, and Playwright's WebKit
+    has no input method driver (the binder's own case is web/tests/page_header.test.js)."""
+    ui = files_ui
+    page, _ = _files_at(ui, 390, 844, True)
+    page.locator("#files-search").focus()
+    ime = page.context.new_cdp_session(page)
+    ime.send("Input.imeSetComposition", {"text": "に", "selectionStart": 1, "selectionEnd": 1})
+    page.set_viewport_size({"width": 844, "height": 390})
+    page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
+    page.evaluate(FRAMES)
+    held = page.evaluate(FILTER_STATE)
+    assert held == {"layout": "docked", "place": "band", "shown": True, "focus": "files-search", "value": "に"}, held
+    ime.send("Input.insertText", {"text": "日本"})
+    ime.detach()
+    page.wait_for_function("() => document.querySelector('#files-search').closest('.files-toolbar') !== null")
+    page.evaluate(FRAMES)
+    seen = page.evaluate(FILTER_STATE)
+    assert seen == {"layout": "docked", "place": "list", "shown": True, "focus": "files-search", "value": "日本"}, seen
+    _capture(page, "files-chromium-turned-while-composing")
 
 
 SHOWN_ROWS = "() => [...document.querySelectorAll('#files-list .files-entry')].filter((row) => row.getClientRects().length).length"
@@ -1057,6 +1505,10 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
     page.fill("#files-search", "plan")
     assert page.evaluate(LIST_STATE)["names"] == ["plan.txt"], "a whole folder's list is filtered at once"
     answer()  # the read asked with `notes` comes back
+    for _ in range(200):  # the page reads the folder again with `plan` once it has read that answer: wait until it asks
+        if asked[-1:] == [(".", "plan")]:
+            break
+        page.wait_for_timeout(25)
     late = page.evaluate(LIST_STATE)
     assert late["names"] == ["plan.txt"] and late["note"] is None, ("the late answer paints nothing", late)
     assert asked[-2:] == [(".", "notes"), (".", "plan")], asked
@@ -1080,6 +1532,10 @@ def test_a_folder_answer_that_comes_back_after_the_filter_changed_never_paints_o
         first.wait_for_timeout(25)
     first.fill("#files-search", ".ass")  # typed before the folder's first answer
     answer()  # the first answer, asked with no filter and cut at the cap: not painted, the folder read again with `.ass`
+    for _ in range(200):  # the page sends that read once it has read the first answer: wait until it is asked
+        if len(asked) > 1:
+            break
+        first.wait_for_timeout(25)
     assert first.evaluate(LIST_STATE)["names"] == [] and asked == [(".", ""), (".", ".ass")], asked
     answer()
     assert first.evaluate(LIST_STATE)["names"] == [".assets"], asked

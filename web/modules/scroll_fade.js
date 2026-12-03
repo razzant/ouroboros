@@ -36,7 +36,7 @@ export function measureEdges(scroller, style, horizontal) {
         : scrollEdges(scroller.clientHeight, scroller.scrollHeight, scroller.scrollTop, style?.overflowY);
 }
 
-function revealDelta(scroller, style, bounds, rect, horizontal) {
+function revealDelta(scroller, style, bounds, rect, horizontal, ownRtl) {
     const { start, end, rtl } = measureEdges(scroller, style, horizontal);
     const [near, far] = rtl ? [end, start] : [start, end];
     const [nearEdge, farEdge] = horizontal ? ['left', 'right'] : ['top', 'bottom'];
@@ -52,17 +52,30 @@ function revealDelta(scroller, style, bounds, rect, horizontal) {
     const nearPadding = px(horizontal ? style?.scrollPaddingLeft : style?.scrollPaddingTop);
     const farPadding = px(horizontal ? style?.scrollPaddingRight : style?.scrollPaddingBottom);
     // Leave the owner's scroll padding inside the clear part. The mask starts at the border box, not the scrollport.
-    const min = bounds[nearEdge] + border + nearPadding + (near ? Math.max(0, inset + depth - border) : 0);
-    const max = bounds[nearEdge] + border + length - farPadding - (far ? Math.max(0, depth - (maskBox - border - length)) : 0);
+    const nearFade = Math.max(0, inset + depth - border), farFade = Math.max(0, depth - (maskBox - border - length));
+    const first = bounds[nearEdge] + border + nearPadding, last = bounds[nearEdge] + border + length - farPadding;
+    const min = first + (near ? nearFade : 0), max = last - (far ? farFade : 0);
+    // Sideways, a row wider than the clear part (a long folder name) rests with the start of its own text clear of the
+    // fade on that side, its end fading; the strip's own scroll reads the rest. Its text can run against the strip (a
+    // Latin name in a right-to-left interface): the row's own direction says which edge starts it.
+    if (horizontal && rect.right - rect.left > max - min) {
+        return ownRtl ? rect.right - (last - farFade) : rect.left - (first + nearFade);
+    }
     return rect[nearEdge] < min ? rect[nearEdge] - min : Math.max(0, rect[farEdge] - max);
 }
 
 /** Reveal in this scroller alone, including a row in the scrollport but under its actual mask. */
 export function revealPastFade(scroller, row, { axis = 'y' } = {}) {
-    const style = scroller.ownerDocument?.defaultView?.getComputedStyle?.(scroller);
+    const view = scroller.ownerDocument?.defaultView;
+    const style = view?.getComputedStyle?.(scroller);
     const bounds = scroller.getBoundingClientRect();
     const rect = row.getBoundingClientRect();
-    const dx = axis === 'x' || axis === 'both' ? revealDelta(scroller, style, bounds, rect, true) : 0;
+    let dx = 0;
+    if (axis === 'x' || axis === 'both') {
+        // A row runs the strip's way unless it states its own (a name with dir="auto" runs as its letters do).
+        const own = view?.getComputedStyle?.(row) ?? style;
+        dx = revealDelta(scroller, style, bounds, rect, true, own?.direction === 'rtl');
+    }
     const dy = axis === 'x' ? 0 : revealDelta(scroller, style, bounds, rect, false);
     if (dx) scroller.scrollLeft += dx;
     if (dy) scroller.scrollTop += dy;
@@ -72,8 +85,10 @@ const edgeAttrs = { x: ['data-scroll-start', 'data-scroll-end', 'data-scroll-rtl
 const regionAttrs = ['tabindex', 'role', 'aria-label'];
 
 /** Follow actual scroll travel on the named axis (x, y or both), never a settled edge. An optional `region` names
- * an otherwise-unlabelled body while it scrolls: WebKit gives no keyboard entry to a short or non-focusable box. */
-export function bindScrollFade(scroller, { axis = 'y', region = '' } = {}) {
+ * an otherwise-unlabelled body while it scrolls: WebKit gives no keyboard entry to a short or non-focusable box.
+ * `sideways` marks a strip [data-scroll-x] exactly while it travels sideways: the drawer's drag leaves it its own
+ * finger then (drawer_drag.js), and passes over it while it fits. */
+export function bindScrollFade(scroller, { axis = 'y', region = '', sideways = false } = {}) {
     if (!scroller) return () => {};
     const existing = activeBindings.get(scroller);
     if (existing) return existing;
@@ -95,6 +110,7 @@ export function bindScrollFade(scroller, { axis = 'y', region = '' } = {}) {
             scroller.toggleAttribute(edgeAttrs.x[0], x.start);
             scroller.toggleAttribute(edgeAttrs.x[1], x.end);
             scroller.toggleAttribute(edgeAttrs.x[2], x.scrolls && x.rtl);
+            if (sideways) scroller.toggleAttribute('data-scroll-x', x.scrolls);
         }
         if (y) {
             scroller.toggleAttribute(edgeAttrs.y[0], y.start);
@@ -136,6 +152,9 @@ export function bindScrollFade(scroller, { axis = 'y', region = '' } = {}) {
         left = null;
         if (row && row !== scroller && !unmoved && !isRestoringFocus(row)
             && row.matches?.(':focus-visible') && scroller.contains?.(row)) {
+            // A labelled control (a switch and its words) comes clear with its label, then the control itself.
+            const label = row.closest?.('label');
+            if (label && label !== scroller && scroller.contains(label)) revealPastFade(scroller, label, { axis });
             revealPastFade(scroller, row, { axis });
         }
         schedule();
@@ -184,6 +203,7 @@ export function bindScrollFade(scroller, { axis = 'y', region = '' } = {}) {
         scroller.removeEventListener('focusin', onFocus);
         scroller.removeEventListener('focusout', onBlur);
         if (horizontal) for (const attr of edgeAttrs.x) scroller.toggleAttribute(attr, false);
+        if (sideways) scroller.toggleAttribute('data-scroll-x', false);
         if (vertical) for (const attr of edgeAttrs.y) scroller.toggleAttribute(attr, false);
         if (ownsRegion) markRegion(scroller, '');
         left = null;
