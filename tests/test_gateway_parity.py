@@ -14,10 +14,9 @@ carries no JSDoc copy of them. What this file pins:
 
 from __future__ import annotations
 
-import json
 import pathlib
 import re
-from typing import get_args, get_origin, get_type_hints
+from typing import Literal, get_args, get_origin, get_type_hints
 
 from ouroboros.gateway.contracts import (
     HTTP_ENDPOINTS,
@@ -729,7 +728,15 @@ def test_the_panic_census_reason_is_an_additive_optional_field_beside_its_flag()
     assert _contains_none(hints["panic_recovery_reason"])
     schema = json_schema_for(StateResponse)
     assert "panic_recovery_reason" not in schema["required"] and "panic_recovery_complete" not in schema["required"]
-    reason = json.dumps(schema["properties"]["panic_recovery_reason"])
-    assert all(value in reason for value in ('"not_ready"', '"read_failed"', '"queue_unowned"', '"null"')), reason
+    # Its domain, compared as members: exactly the three reasons, or null; a further reason is a contract change.
+    def literals(annotation):  # the Literal members under NotRequired / Optional, however nested
+        if get_origin(annotation) is Literal:
+            return set(get_args(annotation))
+        return set().union(*map(literals, get_args(annotation)))
+
+    assert literals(hints["panic_recovery_reason"]) == {"not_ready", "read_failed", "queue_unowned"}
+    alternatives = schema["properties"]["panic_recovery_reason"]["anyOf"]
+    assert sorted((tuple(sorted(alt["enum"])) if "enum" in alt else alt["type"] for alt in alternatives), key=str) == [
+        ("not_ready", "queue_unowned", "read_failed"), "null"], alternatives
     assert schema["properties"]["panic_recovery_complete"] == {"type": "boolean"}
     assert GATEWAY_ABI_VERSION == "7.0"
