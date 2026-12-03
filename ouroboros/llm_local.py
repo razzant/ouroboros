@@ -410,7 +410,8 @@ class _LocalLaneMixin:
         msg = (choices[0] if choices else {}).get("message") or {}
 
         # A Gemma 4 reply is read whole (``local_reply_grammar``): behind a prompt its exact count says ended as Gemma
-        # 4's own templates end one, or, without such a count, by its first marker alone. Any other reply as before.
+        # 4's own templates end one, by that reader alone (no call admitted: text), or, without such a count, by its
+        # first marker. Any other reply as before.
         tail = counted_gemma4_tail(local_target, candidate)
         gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=candidate.get("tool_choice"))
         if gemma4 is not None:

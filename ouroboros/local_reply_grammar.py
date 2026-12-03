@@ -5,8 +5,9 @@ generated as the reply's content: it parses no call and separates no reasoning. 
 ``<think>`` reasoning are read where they always were (``LLMClient._parse_tool_calls_from_content``,
 ``llm_local._split_leading_reasoning``). This module reads only a reply that is Gemma 4's from its first token: its
 rendered prompt ended as Gemma 4's own templates end a generation prompt (``gemma4_tail``, which the built-in server's
-exact count reports), and the reply, continued from the thought that tail may leave open, starts with a Gemma 4 marker,
-``<|channel>`` or ``<|tool_call>``. Where no exact count exists, the marker alone decides. No model name, family or
+exact count reports): then the reply, continued from the thought that tail may leave open, is this reader's alone,
+and what it admits no call in is text, never read again as Qwen's. Where no exact count exists, a first Gemma 4 marker,
+``<|channel>`` or ``<|tool_call>``, outside a Markdown code line decides. No model name, family or
 template chooses (BIBLE P5: a wire protocol is read in code, and the prompt's bytes are that wire); every other reply is
 read as it was before.
 
@@ -17,7 +18,7 @@ it), and a thought never closed is all reasoning: the reply ended inside it.
 The rest is calls only when it is nothing but whole calls ``<|tool_call>call:NAME{…}<tool_call|>`` of tools the
 request declared and did not forbid, each read to its end, every key one the template prints back bare as itself.
 Anything else is the reply's text, verbatim: words before, between or after calls, an undeclared tool, a cut call, a
-quoted example.
+quoted or indented example, a thought or call in a Markdown code block after a real thought.
 
 History keeps the calls function-shaped, under ids that name this reader (``GEMMA4_CALL_ID``): the built-in server
 hands their arguments to the template as objects, so the next prompt carries them in the notation the model wrote
@@ -208,8 +209,9 @@ def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, tail: Optional[str] = 
                       tool_choice: Any = None) -> Optional[Dict[str, Any]]:
     """``msg`` read as a Gemma 4 reply (module docstring), or None when it is not one: it carries calls already, its
     content is not text, its prompt's exact count says another template's prompt (``tail``: ``gemma4_tail``, None where
-    no exact count exists), or its text, continued from the thought that tail leaves open, does not start with a Gemma
-    4 marker. ``tools`` are the request's declared tools; ``tool_choice`` ``none`` forbids every call."""
+    no exact count exists), or, with no exact count, its text does not start with a Gemma 4 marker outside a Markdown
+    code line. Behind a Gemma 4 tail the reply is this reader's alone: what it admits no call in is text, as written.
+    ``tools`` are the request's declared tools; ``tool_choice`` ``none`` forbids every call."""
     content = msg.get("content")
     if msg.get("tool_calls") or not isinstance(content, str) or (tail is not None and tail not in GEMMA4_TAILS):
         return None
@@ -217,10 +219,10 @@ def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, tail: Optional[str] = 
     reply = opened + content
     pos = _SPACE.match(reply).end()
     if not reply.startswith((GEMMA4_OPEN, GEMMA4_CALL), pos) or _code_line(reply, pos, 0):
-        return None
+        return None if tail is None else dict(msg)  # behind a Gemma 4 tail the reply is this reader's: text, as written
     thoughts: List[str] = []
     start = 0  # where the visible text starts: after the last leading thought
-    while True:
+    while not _code_line(reply, pos, start):  # a thought in a Markdown code block is an example: the text's
         label = _BARE_OPENERS.match(reply, pos).end()  # bare openers right before a thought are dropped
         if not reply.startswith(_LABEL, label):
             break
@@ -241,8 +243,7 @@ def read_gemma4_reply(msg: Dict[str, Any], tools: Any, *, tail: Optional[str] = 
         except (ValueError, RecursionError) as exc:
             log.warning("A local Gemma 4 reply stays text: %s (%s)", reply[pos:pos + 200], exc)
     if not calls:  # the reply's own text after its thought, as written (``start`` is past ``opened``)
-        visible = reply[start:] if reply[start:].strip() else ""
-        return {**msg, "content": visible, **({"reasoning_content": reasoning} if reasoning else {})}
+        return {**msg, "content": reply[start:], **({"reasoning_content": reasoning} if reasoning else {})}
     log.info("Parsed %d local Gemma 4 tool call(s) from text output", len(calls))
     # The calls are the reply; its thought is the model's, kept for progress in the portable ``reasoning`` that the
     # outbound scrubber drops (as a Qwen call's).

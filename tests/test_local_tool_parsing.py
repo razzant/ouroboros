@@ -1611,3 +1611,73 @@ def test_a_bare_opener_right_before_a_leading_thought_is_dropped_as_llama_cpp_dr
     (test-chat.cpp 3378), so the thought and the calls after it read as without it. Anywhere else a bare opener keeps
     the reply text."""
     assert _read(reply) == shown
+
+
+_INDENTED_EXAMPLES = [
+    "    <|channel> Gemma\n    </think>\n    " + QCALL,
+    f"    <|tool_call>call:example{{text:{Q}before\n    </think>\n    after{Q}}}<tool_call|>\n",
+    QCALL,
+]
+
+
+@pytest.mark.parametrize("tool_choice", ["auto", "none"])
+@pytest.mark.parametrize("reply", _INDENTED_EXAMPLES, ids=["indented-qwen-call", "indented-unknown-gemma4-call",
+                                                           "a-qwen-call"])
+def test_behind_a_gemma4_tail_only_the_gemma4_reader_reads_the_reply(tmp_path, monkeypatch, reply, tool_choice):
+    """Review gtc-r4, Astra: where the exact count says the prompt ended as Gemma 4's own template ends one, the reply
+    is the Gemma 4 reader's alone. What it admits no call in is the reply's text, verbatim; it is not handed on to the
+    Qwen reader, which would run a Qwen call (even under ``tool_choice`` none) or take a ``</think>`` for a thought's
+    end."""
+    ask = _local_lane(tmp_path, monkeypatch, [reply], template=GEMMA4_TEMPLATE)
+    message, payload = ask([{"role": "user", "content": "Show the notation."}], [_tool("get_time")],
+                           tool_choice=tool_choice)
+    assert payload["tool_choice"] == tool_choice and _shown(message) == (reply, "", [])
+
+
+@pytest.mark.parametrize("reply,shown", [
+    (_INDENTED_EXAMPLES[0], ("", "<|channel> Gemma", [("get_time", {})])),
+    (_INDENTED_EXAMPLES[1], (f"after{Q}}}<tool_call|>", f"<|tool_call>call:example{{text:{Q}before", [])),
+], ids=["indented-qwen-call", "indented-unknown-gemma4-call"])
+def test_without_an_exact_count_a_reply_the_gemma4_reader_refuses_is_read_as_on_the_target(
+        tmp_path, monkeypatch, reply, shown):
+    """The other direction (the disclosed limit): with no exact count there is no tail to say whose prompt it was, and
+    a reply that does not start with a Gemma 4 marker is read by the target's Qwen reader, as on the development
+    branch (notes: the same two replies through origin/ouroboros's own reading give these results)."""
+    ask = _local_lane(tmp_path, monkeypatch, [reply])
+    message, _payload = ask([{"role": "user", "content": "Show the notation."}], [_tool("get_time")])
+    assert _shown(message) == shown
+
+
+_SAMPLE = "<|channel>thought\nsample\n<channel|>"
+
+
+@pytest.mark.parametrize("template", [GEMMA4_TEMPLATE, GOOGLE_GEMMA4_TEMPLATE], ids=["unsloth", "google"])
+@pytest.mark.parametrize("thought,visible", [
+    ("<|channel>thought\nPlan.<channel|>", "\n\n    <|channel>thought\n    sample\n    <channel|>"),
+    ("<|channel>thought\nPlan.<channel|>", "\n\n    <|channel>thought\n    sample\n    <channel|>" + GCALL),
+    ("<|channel>thought\nPlan.<channel|>", "\n\t" + _SAMPLE + GCALL),
+    ("<|channel>thought\nPlan.<channel|>", "\n\n```\n" + _SAMPLE + GCALL + "\n```\n"),
+    ("<|channel>thought\nPlan.<channel|>", "\n```gemma\n" + GCALL + "\n```"),
+    ("", "    " + _SAMPLE + GCALL),
+    ("", "```\n" + _SAMPLE + GCALL + "\n```"),
+    ("", "```\n" + GCALL + "\n```\n"),
+], ids=["indented-thought-after-a-thought", "indented-thought-and-call-after-a-thought",
+        "tab-indented-thought-after-a-thought", "fenced-thought-and-call-after-a-thought", "fenced-call-after-a-thought",
+        "indented-thought-and-call", "fenced-thought-and-call", "fenced-call"])
+def test_a_marker_in_a_markdown_code_block_keeps_the_rest_text_after_a_thought_as_at_the_start(
+        tmp_path, monkeypatch, template, thought, visible):
+    """Review gtc-r4, Astra: a Markdown code block (lines indented four columns or by a tab, or a fence) holds an
+    example, after a real leading thought exactly as at the start of the reply: a thought or a call written in it is
+    the reply's text, and the real thought before it stays the reasoning."""
+    ask = _local_lane(tmp_path, monkeypatch, [thought + visible], template=template)
+    message, _payload = ask([{"role": "user", "content": "Show the notation."}], [_tool("get_time")])
+    assert _shown(message) == (visible if thought else thought + visible, "Plan." if thought else "", [])
+
+
+@pytest.mark.parametrize("visible", ["\n \t", " ", "\n"], ids=["newline-space-tab", "no-break-space", "newline"])
+def test_a_visible_part_of_only_whitespace_keeps_its_bytes(tmp_path, monkeypatch, visible):
+    """Review gtc-r4, Astra: the text after a closed thought is the reply's own substring even when it is only
+    whitespace."""
+    ask = _local_lane(tmp_path, monkeypatch, ["<|channel>thought\nPlan.<channel|>" + visible], template=GEMMA4_TEMPLATE)
+    message, _payload = ask([{"role": "user", "content": "What time is it?"}], [_tool("get_time")])
+    assert message["content"] == visible and message["reasoning_content"] == "Plan." and not _calls(message)
