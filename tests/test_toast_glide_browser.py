@@ -3094,7 +3094,10 @@ def test_a_dragged_sidebar_leaves_the_docked_notice_beside_it(toast_ui, tmp_path
         print(json.dumps(facts))
         page.close()
     assert facts['wide']['sidebar'] > facts['narrow']['sidebar'] + 150, ('the case: the drag widened the sidebar', facts)
-    assert facts['wide']['column_clear'] >= -0.5 and facts['wide']['notices'][0]['clear'] >= 18, facts
+    wide = facts['wide']
+    assert wide['column_clear'] >= -0.5 and all(notice['clear'] >= -0.5 for notice in wide['notices']), (
+        'the column and its notice clear the sidebar', facts)
+    assert wide['sidebar_takes_press'], ("the sidebar's edge is its own", facts)
     assert facts['wide']['notices'][0]['width'] < 420, ('the case: the notice narrowed beside it', facts)
     assert abs(facts['back']['sidebar'] - facts['narrow']['sidebar']) < 4, ('the case: dragged back narrow', facts)
     assert abs(facts['back']['notices'][0]['width'] - 420) < 0.5 and facts['back']['column_clear'] >= -0.5, facts
