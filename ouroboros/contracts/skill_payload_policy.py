@@ -78,6 +78,9 @@ SKILL_OWNER_STATE_FILENAMES = frozenset({
     # release's review, grants and enablement; startup may restore them from it,
     # so a forged copy would carry acceptance past the same gate.
     "update_backup.json",
+    # A post-Reset starter landing's journal: it names the record (and a registry folder's provenance) a retry
+    # writes for the published folder, so a forged one would let a payload grant itself an install record.
+    "starter_landing.json",
 })
 
 SKILL_GRANT_RECEIPTS_FILENAME = "skill_grant_receipts.json"
@@ -118,6 +121,7 @@ SKILL_OWNER_STATE_STEMS = (
     "install",
     "owner_edit",
     "update_backup",
+    "starter_landing",
 )
 
 

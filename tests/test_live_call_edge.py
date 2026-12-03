@@ -87,6 +87,144 @@ def test_a_call_served_past_its_window_delivers_everything_owed_on_one_connectio
     asyncio.run(scenario())
 
 
+class _Recording(dict):
+    """A dict that remembers every key ever set, so a refit armed or a range saved and then cleared is still seen."""
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.set_keys = []
+
+    def __setitem__(self, key, value):
+        self.set_keys.append((key, value))
+        super().__setitem__(key, value)
+
+
+def test_a_grok_call_serves_its_whole_length_on_one_connection(host_world, monkeypatch):
+    """The owner's decision of 03.12.2026, on EM5's shape (paid: 10 renewal requests, 8 opens, 3 refused fits in 311 s),
+    with the opening itself measured near its line (GROKREV1 Astra 2, Opus F4): the call's text grows by real estimator
+    receipts across 70,000, to 80,000 exactly and past it, while an owner row, an offer, a catalogue change with its result
+    and a large exact-reader result arrive. No renewal is requested and one socket serves; each tool call id is written
+    natively exactly once with its complete canonical output; the changed catalogue is declared natively by exact name;
+    no refit is ever armed and no range ever saved; at 80,000 no fact; past it exactly one wire item, written after the
+    owed answer, and no response.create after it before the next owner turn."""
+    from copy import copy
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.contracts.live_conversation import ContextUpdate
+    from ouroboros.memory import Memory
+
+    identity = Memory(host_world.env.drive_root, host_world.env.repo_dir).identity_path()
+    identity.parent.mkdir(parents=True, exist_ok=True)
+    before = identity.read_text(encoding='utf-8') if identity.exists() else ''
+    identity.write_text(before + '\nSynthetic fixture padding.\n' + 'P' * 209000, encoding='utf-8')
+    read_lines = [f'Source line {i:04d}: complete native result in the fixture.' for i in range(700)]
+    (host_world.env.repo_dir / 'em5-whole.txt').write_text('\n'.join(read_lines) + '\n', encoding='utf-8')
+    crossing = "crossed this engine's declared window of 80,000"
+
+    async def exercise():
+        async with stack(host_world, monkeypatch, 'grok') as live:
+            host, wire, call = live.host, live.wire, live.call
+            opening = host._prepared_view[0]['fit']['measurement']
+            assert 67_500 <= opening['estimated_input_tokens'] <= 70_000 and opening['capacity_deficit_tokens'] == 0
+            host.state = _Recording(host.state)
+            host._tool_delivery_fallbacks = _Recording()
+            requests, real = [], call.request_renewal
+
+            def counted(*a, **k):
+                if not call.renewing:
+                    requests.append(a or k)
+                return real(*a, **k)
+            monkeypatch.setattr(call, 'request_renewal', counted)
+            words = 'Typed arrival in the original room. ' + 'W' * max(1000, (70300 - host._held_input) * 4)
+            live.provider.script.append(('say', 'I heard the typed arrival.'))
+            live.mail.put({'text': words, 'msg_id': 'em5-owner'})
+            await live.wait(lambda: 'I heard the typed arrival.' in wire.spoken)
+            await live.quiet()
+            assert 70_000 < host._held_input < 80_000, host._held_input
+            live.page.share(True)
+            await live.wait(lambda: any('started showing the screen' in str(e) for e in wire.sent))
+            await live.quiet()
+            cue = 'Context answered 1-5.'  # the enablement's answer: its caption must be canonical before the pricing
+            live.provider.script.append(('say', cue))
+            enable_at = len(wire.sent)
+            wire.tool('em5-enable', 'enable_tools', {'tools': 'read_file'})
+            await live.wait(lambda: 'em5-enable' in wire.outputs and any(r.get('content') == cue for r in host.messages))
+            await live.quiet()
+
+            async def write_calibrated_fact(target):
+                # Measured canonical text written silently; the receipt still comes from the adapter's real accounting.
+                view = host._connection_view
+                probe_view = copy(view)
+                prefix = f'Synthetic text to price a receipt at {target}. '
+
+                def predicted(n):
+                    row = bound_host_row('call_fact', '[Host fact; not owner words]\n' + prefix + 'X' * n)
+                    probe_view.messages = [*view.messages, row]
+                    return view._selected_raw_estimate + max(0, probe_view._text_estimate() - view._selected_text_estimate)
+                low, high = 0, max(100, (target - predicted(0) + 10) * 5)
+                while low < high:
+                    mid = (low + high) // 2
+                    if predicted(mid) < target:
+                        low = mid + 1
+                    else:
+                        high = mid
+                assert predicted(low) == target, (predicted(0), low, predicted(low), target)
+                await host.record_fact(prefix + 'X' * low)
+                await call.session.send(ContextUpdate((host.messages[-1],), respond=False))
+
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(write_calibrated_fact(80000), call.writer.get_loop()))
+            await live.quiet()
+            wire.begin()
+            marker = wire.active
+            wire.complete()
+            await live.wait(lambda: marker in host.completed)
+            await live.quiet()
+            assert host._held_input == 80_000 and not any(crossing in str(r) for r in host.messages), host._held_input
+            assert not any(crossing in str(e) for e in wire.sent), 'no fact at equality'
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(write_calibrated_fact(80400), call.writer.get_loop()))
+            await live.quiet()
+            owes, answer = [], wire.answer
+
+            def hold_answer():
+                if 'em5-read' in wire.outputs:
+                    owes.append(True)
+                else:
+                    answer()
+            monkeypatch.setattr(wire, 'answer', hold_answer)
+            read_at = len(wire.sent)
+            wire.tool('em5-read', 'read_file', {'root': 'system_repo', 'path': 'em5-whole.txt'})
+            await live.wait(lambda: owes and any(crossing in str(r) for r in host.messages))
+            assert not any(crossing in str(e) for e in wire.sent), 'the fact waits while the answer is owed'
+            monkeypatch.setattr(wire, 'answer', answer)
+            live.provider.script.append(('say', 'I have the complete result now.'))
+            answer()
+            await live.wait(lambda: 'I have the complete result now.' in wire.spoken
+                            and any(crossing in str(e) for e in wire.sent))
+            await live.quiet()
+            [at] = [i for i, event in enumerate(wire.sent) if crossing in str(event)]
+            spoken_at = max(i for i, e in enumerate(wire.sent) if e.get('type') == 'response.create')
+            assert spoken_at < at and wire.sent[at].get('type') == 'conversation.item.create', (spoken_at, at)
+            assert not any(e.get('type') == 'response.create' for e in wire.sent[at + 1:]), 'told silently'
+            await live.owner_says('One later owner receipt.')
+            await live.quiet()
+            outputs = [e['item'] for e in wire.sent if e.get('type') == 'conversation.item.create'
+                       and e['item'].get('type') == 'function_call_output']
+            assert [item['call_id'] for item in outputs] == ['em5-enable', 'em5-read'], 'each call id written once'
+            for item in outputs:
+                [canonical] = [row['content'] for row in host.messages if row.get('tool_call_id') == item['call_id']]
+                assert item['output'] == canonical, item['call_id']
+            assert all(line in outputs[-1]['output'] for line in read_lines), 'the large result went whole'
+            # The reader is declared natively once, after its enablement and before its first use (GROKREV2 Astra 4).
+            with_reader = [i for i, e in enumerate(wire.sent)
+                           if 'read_file' in {t['name'] for t in e.get('session', {}).get('tools', ())}]
+            assert len(with_reader) == 1 and enable_at <= with_reader[0] < read_at, (with_reader, enable_at, read_at)
+            # The owner's typed words and the offer reach the wire whole, once each (GROKREV2 Astra 2).
+            assert [times_written(wire, text) for text in (words, 'started showing the screen')] == [1, 1]
+            assert (len(requests), len(live.provider.connections)) == (0, 1), (requests, len(live.provider.connections))
+            assert ('refit', True) not in host.state.set_keys and not host._tool_delivery_fallbacks.set_keys
+            assert sum(crossing in str(e) for e in wire.sent) == sum(crossing in str(r) for r in host.messages) == 1
+        assert live.result[1]['execution_status'] == 'ok', live.result
+    asyncio.run(exercise())
+
+
 def test_the_engine_rejecting_a_required_write_past_the_window_ends_typed_with_its_reason(host_world, monkeypatch):
     """The negative: the serving engine itself refuses the owed write, so the call ends with the engine's reason,
     never the host's capacity sentence."""
@@ -111,12 +249,13 @@ def test_the_engine_rejecting_a_required_write_past_the_window_ends_typed_with_i
     asyncio.run(scenario())
 
 
-def planning_host(facts, *, record=None, held=0, growth=0, serving=True):
+def planning_host(facts, *, record=None, held=0, growth=0, serving=True, pending=0, session=None):
     from types import SimpleNamespace
     return SimpleNamespace(model=SimpleNamespace(facts=facts), state={'serving_policy': True} if serving else {},
         _renewal_window=record, _renewal_facts=facts if record is not None else None, _held_input=held,
         _selected_raw_estimate=held, _physical_context=SimpleNamespace(measurement_density=1.0), _growth=growth,
-        _history_estimate=lambda: 0, _history_at_receipt=0)
+        _history_estimate=lambda: pending, _history_at_receipt=0,
+        _connection_view=SimpleNamespace(_context_session=session))  # where production reads the serving session
 
 
 def test_a_provider_route_serves_its_window_and_asks_a_fresh_fit_one_past_it():
@@ -139,15 +278,90 @@ def test_a_provider_route_serves_its_window_and_asks_a_fresh_fit_one_past_it():
     assert (due(296_494, record=refused), due(296_495, record=refused)) == (False, True)
 
 
-def test_the_estimator_route_keeps_its_admission_line():
-    """Grok's held input counts no audio: its serving line stays the window less its working reserve, 70,000."""
+def test_an_estimator_route_that_serves_past_its_window_has_no_host_size_line():
+    """The owner's decision of 03.12.2026: a Grok call uses the engine's whole length. Its session declares
+    serves_past_window, so under the bundled call's serving policy it is never due by size and nothing is held back for
+    size, whatever the held input, pending history or growth; its public frame, and an otherwise identical estimator route
+    without the declaration, keep the admission line (due one past 70,000)."""
+    from types import SimpleNamespace
     from ouroboros.contracts.realtime import RouteFacts
-    from ouroboros.live_context_view import renewal_due
-    facts = RouteFacts(conversation_window_tokens=80_000, working_reserve_tokens=10_000, basis='estimator')
-    due = lambda held: renewal_due(planning_host(facts, held=held - 70, growth=70))
-    assert (due(70_000), due(70_001)) == (False, True)
+    from ouroboros.live_context_view import renewal_due, serving_delivery_room, serving_frame
+    from skills.grok_realtime.plugin import CATALOG, GrokSession
+    facts = CATALOG.models[0].facts
+    assert (facts.basis, facts.conversation_window_tokens, facts.working_reserve_tokens) == ('estimator', 80_000, 10_000)
+    grok = GrokSession.__new__(GrokSession)
+    assert grok.serves_past_window is True
+    for held, pending, growth in ((70_000, 0, 0), (69_930, 0, 71), (80_001, 0, 0), (10**9, 10**9, 10**9)):
+        host = planning_host(facts, held=held, pending=pending, growth=growth, session=grok)
+        assert serving_frame(host) == (None, 0) and not renewal_due(host), (held, pending, growth)
+        assert serving_delivery_room(host, [{'role': 'user', 'content': 'x' * 400_000}], []) is None
+    due = lambda held, **kw: renewal_due(planning_host(facts, held=held - 70, growth=70, **kw))
+    assert (due(70_000, session=grok, serving=False), due(70_001, session=grok, serving=False)) == (False, True)
+    plain = SimpleNamespace(serves_past_window=False)  # an estimator route that may refuse past its window
+    assert (due(70_000, session=plain), due(70_001, session=plain)) == (False, True)
+    assert (due(70_000), due(70_001)) == (False, True), 'no serving session declared: the admission line'
     unknown = RouteFacts(conversation_window_tokens=None, working_reserve_tokens=10_000, basis='provider')
     assert not renewal_due(planning_host(unknown, held=10**9)), 'an unknown window keeps its behaviour'
+
+
+@pytest.mark.parametrize('incumbent,candidate,policy', [(False, True, True), (True, False, True), (True, True, False)],
+                         ids=['candidate-declares', 'incumbent-declares', 'no-serving-policy'])
+def test_the_frame_and_the_catch_up_read_the_owning_session_under_the_policy(host_world, monkeypatch, incumbent,
+                                                                             candidate, policy):
+    """GROKREV1 (Astra's binding probe, Opus F3): the frame reads the session that serves, and an opened candidate takes a
+    tail past its line only when its own session declares serves_past_window under the bundled call's serving policy; a
+    declared candidate without that policy (a feature on the public frame) still refuses it, catch_up() False."""
+    from dataclasses import replace
+    from ouroboros.contracts.live_conversation import LiveOptions
+    from ouroboros.live_context_view import serving_frame
+    from skills.grok_realtime.plugin import CATALOG
+    from tests._live_world import FakeSession
+
+    host = host_world.host
+    host.model = replace(host.model, facts=CATALOG.models[0].facts)
+    host.state['serving_policy'] = policy
+    active, leases, caught = [], [], []
+    open_session = FakeSession.open
+
+    async def open_with_declaration(session):
+        await open_session(session)
+        if (incumbent, candidate)[len(active)]:
+            session.serves_past_window = True
+        active.append(session)
+
+    async def send_tail(session, command):
+        caught.append(command)
+    monkeypatch.setattr(FakeSession, 'open', open_with_declaration)
+    monkeypatch.setattr(FakeSession, 'send', send_tail, raising=False)
+
+    async def first(session):
+        assert host._connection_view._context_session is session
+        assert (serving_frame(host) == (None, 0)) is (incumbent and policy)
+        lease = await host.prepare_session(LiveOptions())
+        leases.append(lease)
+        row = {'role': 'user', 'content': 'Oversized ordinary arrival. ' * 14000}
+        host.messages.append(row)
+        host._context_changed()
+        await lease.measure_catch_up()
+        assert lease.catch_up() is (candidate and policy), (candidate, policy)
+        if not lease.catch_up():
+            row['content'] = 'A fitting replacement in this disposable fixture.'
+            host._context_changed()
+            await lease.measure_catch_up()
+            assert lease.catch_up() is True
+
+    async def second(session):
+        assert host._connection_view._context_session is session is active[1]
+        assert (serving_frame(host) == (None, 0)) is (candidate and policy)
+        assert len(caught) == 1 and caught[0].respond is False
+
+    async def run():
+        await host.session(first, LiveOptions())
+        try:
+            await leases[0].run(second)
+        finally:
+            await leases[0].close()
+    asyncio.run(run())
 
 
 def full_serving_window(run):
@@ -170,12 +384,17 @@ def full_serving_window(run):
 @pytest.mark.parametrize('engine', ['openai', 'grok', 'gemini'])
 def test_a_refused_refit_at_the_edge_leaves_everything_owed_to_the_serving_connection(host_world, monkeypatch, engine):
     """Every successor is refused at the line: a native tool result, a room row, the owner's typed words and an offer
-    each reach the one serving connection once, and the call stays up."""
+    each reach the one serving connection once, and the call stays up. Grok's session declares serves_past_window (no
+    size line at all), so its case runs as an estimator adapter without the declaration, the route that still renews."""
     from ouroboros.contracts.realtime import RealtimeSetupError
     async def scenario():
         async with stack(host_world, monkeypatch, engine) as run:
             host, wire = run.host, run.wire
+            if engine == 'grok':
+                monkeypatch.setattr(type(run.call.session), 'serves_past_window', False)
+            refused = []
             async def refuse(options):
+                refused.append(options)
                 error = RealtimeSetupError('context_capacity', 'protected remainder does not fit')
                 error.source_revision = host._history_version
                 raise error
@@ -194,7 +413,7 @@ def test_a_refused_refit_at_the_edge_leaves_everything_owed_to_the_serving_conne
             await run.quiet()
             assert len(run.provider.connections) == 1 and not run.running.done()
             assert [times_written(wire, text) for text in (room, words, 'started showing the screen')] == [1, 1, 1]
-            assert list(wire.outputs) == ['edge-lang']
+            assert list(wire.outputs) == ['edge-lang'] and refused, 'a successor was asked and refused at the line'
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
@@ -555,7 +774,8 @@ def test_an_offer_waiting_for_quiet_is_answered_before_the_fact_is_written(host_
             wire.put({'type': 'response.output_audio.delta', 'response_id': wire.active, 'item_id': item,
                       'delta': base64.b64encode(b'\x01\x00' * 480).decode()})
             await run.wait(lambda: run.call.response_open)
-            await run.call.offer_fact(offer)  # what share_fact queues when the owner starts sharing
+            # What share_fact queues when the owner starts sharing, on the call's own loop (its locks live there).
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(run.call.offer_fact(offer), run.call.writer.get_loop()))
             wire.put({'type': 'response.output_audio_transcript.done', 'item_id': item, 'transcript': 'Answer R.'})
             wire.complete()  # R's receipt, the first past the window
             await run.wait(lambda: _told(wire.sent) == 1 and any(offer in json.dumps(e) for e in wire.sent), 60)

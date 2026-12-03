@@ -177,10 +177,18 @@ _SERVER_NOTICE_CODES = {"server_is_overloaded": "provider_overloaded", "server_e
                         "server_timeout": "provider_server_timeout"}
 
 
-def server_incident_view(cause: str, notice: str) -> tuple[str, dict]:
-    """Only a typed server refusal splits the host explanation from its diagnostics."""
+_BOOK_REFUSALS = {"required_book", "required_book_unsent"}
+
+
+def terminal_incident_view(cause: str, notice: str) -> tuple[str, dict]:
+    """A typed refusal supplies the owner's phrase and the host record behind Details."""
     from ouroboros.host_notice import fields
 
+    if notice and cause in _BOOK_REFUSALS:
+        from ouroboros.context_view_facts import required_book_row
+
+        row = required_book_row(notice, cause)
+        return row["text"], {"notice": row["notice"]}
     if not notice or not (code := _SERVER_NOTICE_CODES.get(cause)):
         return "", {}
     phrase, _, details = notice.partition("\n")
@@ -193,7 +201,7 @@ def provider_incident_line(record: Dict[str, Any]) -> str:
     cause = str(record.get("terminal_provider_cause") or "")
     if cause == "content_filter":
         return "The provider's content filter stopped this request"
-    return server_incident_view(cause, str(record.get("terminal_provider_notice") or ""))[0]
+    return terminal_incident_view(cause, str(record.get("terminal_provider_notice") or ""))[0]
 
 
 def send_provider_death_notice(
@@ -878,6 +886,10 @@ def build_sealed_final_package(result_row: Any, final_text: str) -> Dict[str, An
         package["internal_terminal_text"] = str(row.get("result") or final_text or "")
         if notice := terminal_notice_text(row):
             package["terminal_host_notice"] = notice
+    elif (row.get("terminal_origin") == TERMINAL_ORIGIN_HOST_SALVAGE and row.get("terminal_provider_cause") in _BOOK_REFUSALS
+          and row.get("wake_silent") is not True):
+        package.update(final_result_text="", intermediate_result_text=str(row.get("result") or final_text or ""),
+                       terminal_host_notice=terminal_notice_text(row))
     return package
 
 
@@ -922,6 +934,10 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
         if raw := str(sealed_final.get("internal_terminal_text") or ""):
             internal_text = "Internal run result (retained, never sent to the owner):\n" + truncate_review_artifact(
                 raw, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
+    if partial := sealed_final.get("intermediate_result_text"):
+        introduction = "The work stopped before it submitted a final answer. The host retained its intermediate output.\n"
+        heading, final_text = "Final result text:\n", "(none submitted)"
+        internal_text = "Retained intermediate output:\n" + truncate_review_artifact(partial, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
     if isinstance(presence, dict):
         introduction = (
             "The recorded automatic-reply body was prepared for the Presence adapter;\n"

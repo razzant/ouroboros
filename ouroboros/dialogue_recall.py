@@ -22,8 +22,9 @@ Each hit is resolved for its page only: the rooms that show it now (``room_membe
 project registry, the rule every room reader uses), its acting seals there, its author as
 ``memory_read(rows=true)`` names it (the lineage epoch and the row's stream position), and a reader that
 returns it (one of its showing rooms; a row no room shows is read by its identity, ``source_ref``).
-``voice=owner`` selects the rows ``dialogue_provenance.owner_speech`` calls my human's words; every typed
-field of such a row is matched and each keeps its own speaker. A row stamped by the API door
+``voice=owner`` selects the rows ``dialogue_provenance.owner_speech`` calls my human's words. On a living
+form it matches only recorded independent entry; submitted data still appear under their own labels. Other
+matched rows keep their previous field rules and speakers. A row stamped by the API door
 (``client_surface.channel == "api_command"``) says that its sender is not recorded; any other row claims
 nothing about its route.
 
@@ -206,8 +207,8 @@ def _posted(memory: Any, query: WordQuery) -> Optional[Dict[str, Any]]:
 
 
 def _snapshot(coverage: Mapping[str, Any], query: Mapping[str, Any]) -> str:
-    """One captured generation plus the normalized words query, as the legacy reader's token hashes its own."""
-    payload = {"schema_version": 2, "reader": "words", "query": dict(query),
+    """One generation, the normalized query and its field projection (v3 scopes owner voice to the recorded words)."""
+    payload = {"schema_version": 3, "reader": "words", "query": dict(query),
                "generations": [{"name": pathlib.Path(str(row.get("path") or "")).name,
                                 "first_line_sha256": str(row.get("first_line_sha256") or ""),
                                 "size": int(row.get("size") or 0)}
@@ -483,7 +484,8 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
             return False
         if voice == "owner" and not owner_speech(row, row_author(row, owner_accounts=accounts)):
             return False  # a row selector; each field keeps its speaker
-        matched = match_fields(query, [field for field in fields_of(row) if field.words])
+        fields = fields_of(row, owner_voice=voice == "owner")
+        matched = match_fields(query, [field for field in fields if field.words])
         if matched:
             judged[id(row)] = matched
         return bool(matched)

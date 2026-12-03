@@ -13,19 +13,18 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import usage_store
-from ouroboros.safety_evidence import CARD_FORM_MAIL, OPENING_CARD_FORM, SOURCE_AUTHORS
+from ouroboros.safety_evidence import SOURCE_AUTHORS
 from ouroboros.task_results import STATUS_INTERRUPTED, STATUS_REQUESTED, write_task_result
 from ouroboros.tool_call_log import invocation_scope
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.usage_admission import work_cap
 from tests._safety_fixtures import supervisor as supervisor_fixture
 from tests._shared import write_queue_document
-from tests.test_living_cards_api import decide as decide_fixture
 from tests.test_work_cost_cap import WORDS, _binding, _decision_context, _scope, _spend, _work
 from tests.test_work_cost_cap import data_root as data_root_fixture, listed_rooms as listed_rooms_fixture
 
 # The fixtures these tests take by name.
-supervisor, decide, data_root, listed_rooms = supervisor_fixture, decide_fixture, data_root_fixture, listed_rooms_fixture
+supervisor, data_root, listed_rooms = supervisor_fixture, data_root_fixture, listed_rooms_fixture
 
 
 def _tool(ctx, target="work-a", limit=15, **extra):
@@ -240,59 +239,33 @@ def test_press_has_asking_task_and_one_option_label(data_root, listed_rooms, sup
                              "option_index": 0}
 
 
-@pytest.mark.parametrize("addressed", [False, True], ids=["opening", "addressed-reply"])
-def test_a_form_answer_keeps_its_labeled_fields_for_the_checker(
-        data_root, listed_rooms, supervisor, decide, monkeypatch, addressed):
-    """An ordinary living form keeps the field values distinct from the card author's text."""
-    from ouroboros.card_store import write_card
-    from ouroboros.loop_messages import _initialize_owner_directives
-    from ouroboros.owner_relay import inject_relay, owner_quote, owner_row_address, write_relay
-    from ouroboros.project_dialogue import resolve_owner_message_source
+@pytest.mark.parametrize("carried", [False, True], ids=["opening", "carried-history"])
+def test_the_evidence_reader_keeps_legacy_form_fields_separate_from_the_author(carried):
+    from ouroboros.answer_facts import word_spans
+    from ouroboros.owner_words import _words_rows
+    from ouroboros.safety_evidence import checked_call_evidence, focus_event_source, with_author
 
-    import supervisor.message_bus as mb
-    import supervisor.queue as q
-    from ouroboros.gateway import task_decision as td
-
-    root = data_root
-    monkeypatch.setattr(mb, "DATA_DIR", root)  # the decision app answers in this test's data root
-    monkeypatch.setattr(td, "request_drive_root", lambda request: root)
-    monkeypatch.setattr(q, "_task_drive_for_task", lambda task, task_id: root, raising=False)
-    form = {"type": "form", "title": "Raise a cap", "fields": [{"name": "work"}, {"name": "total"}],
-            "submit": {"id": "raise", "once": True}}
-    card = write_card(root, chat_id=1, task_id="asker", title="Budget", fallback_text="Budget",
-                      kind="components", body={"components": [form], "data": {"rows": []}})
-    decide.state["live"] = False
-    values = {"work": "work-a", "total": "15"}
-    response = decide({"request_id": "r1", "revision": 1, "decision_id": f"card:{card['card_id']}:raise",
-                       "values": values})
-    assert response.json()["delivery"] == "forwarded", response.text
-    queued = decide.bridge._inbox.get_nowait()
-    metadata = {**queued["task_metadata"], "work_kind": "owner", "origin_message_ref": queued["accepted_source_ref"],
-                "origin_message_text": queued["text"]}
-    ctx = ToolContext(repo_dir=root, drive_root=root, task_id="main-a", current_chat_id=1, is_direct_chat=True,
-                      task_metadata=metadata)
-    _work(root, "work-a", chat_id=listed_rooms["work-a"]["chat_id"])
-    _spend(_scope(root, "work-a", "work-a", "work-a"), 2)
-    if addressed:
-        ctx = ToolContext(repo_dir=root, drive_root=root, task_id="work-a",
-                          current_chat_id=listed_rooms["work-a"]["chat_id"])
-        row = resolve_owner_message_source(root, queued["accepted_source_ref"])
-        entry, fresh = write_relay(root, "work-a", relay_id="form-to-work", note="", quotes=[owner_quote(root, row)],
-                                   chat_id=1, teller_task_id="", work_reply=True, canonical_root=root)
-        assert fresh
-        inject_relay(ctx, entry, [])
-        result = _tool(ctx, owner_source=owner_row_address(row))
-    else:
-        _initialize_owner_directives(ctx, [{"role": "user", "content": queued["text"]}])
-        result = _tool(ctx)
-    assert json.loads(result.text)["ok"], result.text
-    [shown] = [row for row in _bundle(supervisor.calls[0]["user_prompt"])["occasion"]["sources"]
-               if row["content"] == "work-a\n15"]
-    assert shown["source"] == "owner_mailbox" and shown["reply_to"]["submitted_values"] == values
-    assert shown["cited_by_this_call"] is True
-    assert shown["author"] == (CARD_FORM_MAIL if addressed else OPENING_CARD_FORM)
-    basis = _stored(root)["basis"]
-    assert basis["decision_kind"] == "owner_words" and basis["card"]["address"] == f"card {card['card_id']} of task asker"
+    # Historical display data, not an accepted request or a claim about who entered the fields.
+    values = {"tea": "Молочный улун", "cups": "1"}
+    card_id = "card_5a5b5c5d5e5f6061"
+    address = f"card {card_id} of task tea-desk"
+    card = {"address": address, "author": "Ouroboros, task tea-desk", "text": "Tea order",
+            "card_id": card_id, "pressed_label": "Order", "submitted_values": values}
+    legacy = {"source": "owner_mailbox", "content": "Молочный улун\n1", "reply_to": card}
+    metadata = {"governing_owner_words": _words_rows(
+        legacy, carrier="binding", task_id="tea-desk", ref="chat 1 / old-tea-order")} if carried else {}
+    ctx = SimpleNamespace(task_metadata=metadata, _owner_directives=[] if carried else [legacy])
+    rows, target = checked_call_evidence(ctx, [], None)
+    [shown] = [with_author(focus_event_source(row, metadata, []), metadata) for row in rows]
+    assert target is None and not shown.get("cited_by_this_call")
+    assert bool(shown.get("carried")) is carried
+    assert shown["source"] == "owner_card_input"
+    assert shown["author"] == SOURCE_AUTHORS["owner_card_input"]
+    assert "not recorded" in shown["content"] and "Молочный улун" not in shown["content"]
+    reply = shown["reply_to"]
+    assert (reply["address"], reply["author"], reply["text"]) == (address, card["author"], card["text"])
+    assert reply["submitted_values"] == values and "entered_fields" not in reply
+    assert word_spans(legacy["content"], reply) == ()
 
 
 def test_an_owner_maximum_rides_only_on_their_own_cited_words(data_root, listed_rooms, supervisor, monkeypatch):

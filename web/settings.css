@@ -1053,29 +1053,12 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
 .settings-row-value[data-tone="warn"] { color: var(--status-warn-fg); }
 a.settings-row-value { color: var(--accent); text-decoration: none; }
 .settings-row-end { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
-/* A door row: the whole tray is the press. Its sign stands at its end (settings_controls.js doorSign), drawn here
-   once as the home's two glyphs, whatever the element holds: › opens a page of Settings, ↗ (`data-out`) leaves it. */
+/* A door row: the whole tray is the press. Its sign stands at its end (settings_controls.js doorSign, the shared door
+   sign): the chevron opens a page of Settings, ↗ leaves it. */
 button.settings-row { width: 100%; color: inherit; font: inherit; text-align: start; cursor: pointer; transition: var(--motion-tone); }
 @media (hover: hover) { :is(button.settings-row, .settings-head):hover { background: var(--tone-quiet-hover); } }
 button.settings-row:active { filter: var(--press); }
 button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
-.settings-row-chevron {
-    flex: none;
-    width: 14px;
-    height: 14px;
-    overflow: hidden;
-    color: var(--text-disabled);
-    background: currentColor;
-    font-size: 0;
-    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E");
-    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E");
-    -webkit-mask-size: contain;
-    mask-size: contain;
-}
-.settings-row-chevron[data-out] {
-    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 17 17 7'/%3E%3Cpath d='M7 7h10v10'/%3E%3C/svg%3E");
-    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 17 17 7'/%3E%3Cpath d='M7 7h10v10'/%3E%3C/svg%3E");
-}
 /* A row that leads with a mark (Costs' kinds of account): the mark stands beside both lines. Its value is a short
    phrase said on one line: at the end of a wide row, under the words in a narrow one (below). The narrow rules of a
    door keep their hands off it (:not([data-lead])), so the mark keeps its own column. */
@@ -1116,8 +1099,8 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
     .settings-row[data-lead] .settings-row-value { grid-column: 2; grid-row: 3; }
     /* The mark and the sign span the lines there are: a third line only when a value says it (a span into an empty
        third row would add a gap under the words). */
-    .settings-row[data-lead] .settings-row-chevron { grid-column: 3; grid-row: 1 / span 2; align-self: center; }
-    .settings-row[data-lead] .settings-row-value + .settings-row-chevron { grid-row: 1 / span 3; }
+    .settings-row[data-lead] .ui-door-sign { grid-column: 3; grid-row: 1 / span 2; align-self: center; }
+    .settings-row[data-lead] .settings-row-value + .ui-door-sign { grid-row: 1 / span 3; }
     .settings-row[data-lead] > .settings-head-glyph { grid-row: 1 / span 2; align-self: start; }
 }
 
@@ -1163,7 +1146,9 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
 @container (max-width: 28rem) {
     .settings-head[data-actions] { grid-template-areas: "mark words" "mark actions"; grid-template-columns: auto minmax(0, 1fr); }
     .settings-head[data-actions] > .ui-row-actions { justify-content: flex-start; }
-    .settings-head[data-actions] .settings-row-chevron { margin-inline-start: auto; }
+    /* What ends the row stands at its end on that line too: a fallback's sign, or a server's switch after its Sign in,
+       in the column its neighbours' switches make. */
+    .settings-head[data-actions] > .ui-row-actions > :is(.ui-door-sign, .ui-switch):last-child { margin-inline-start: auto; }
 }
 /* The chip beside a head's name says what stands in the way (a sign-in, a model that is not offered) or what the
    entry is (Reviewer). */

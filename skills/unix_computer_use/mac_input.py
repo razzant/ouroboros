@@ -35,6 +35,9 @@ KEY_CODES = {
     **{f"num-{n}": code for n, code in enumerate((82, 83, 84, 85, 86, 87, 88, 89, 91, 92))},
     **{f"f{n}": code for n, code in enumerate(_FKEYS, 1)},
 }
+# The keypad keys of KEY_CODES, plus the JIS keypad comma (95) no name covers: input_events.js classifies the same
+# set, and paste_chord.js is told it so an ordinary key wins over a keypad key in a named Command chord.
+KEYPAD_CODES = tuple(code for name, code in KEY_CODES.items() if name.startswith("num-")) + (95,)
 # System keys: NX key types of the NSSystemDefined events (subtype 8) a keyboard's media keys send, the names the
 # former helper (cliclick) took for them.
 SYSTEM_KEYS = {"volume-up": 0, "volume-down": 1, "brightness-up": 2, "brightness-down": 3, "mute": 7, "play-pause": 16,

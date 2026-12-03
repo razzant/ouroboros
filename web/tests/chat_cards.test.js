@@ -236,12 +236,79 @@ test('card_state: recorded presses update the drawn card in place; a newer revis
         cards.reconnect();
         await flush();
         assert.equal(reads(), 4);
-        assert.notEqual(bubble.querySelector('[data-widget-action]'), action, 'a newer body is drawn');
+        assert.equal(bubble.querySelector('[data-widget-action]'), action, 'a newer component body updates the current mount');
         cards.destroy();
     } finally {
         server.restore();
         dom.restore();
     }
+});
+
+test('a reopened tea queue follows its own order receipt across row release and room replacement', async () => {
+    const dom = installCardDom();
+    const card = { card_id: 'card_tea_receipts', kind: 'components', title: 'Tea queue', revision: 1 };
+    const message = { type: 'card', card, fallback_text: 'Tea queue' };
+    const sent = [];
+    let summary = [], reply, finishOldRead;
+    let delayRead = false;
+    const server = serve({
+        'GET /api/cards/card_tea_receipts': () => {
+            const snapshot = json(200, { ...card, fallback_text: 'Tea queue', submissions_summary: summary,
+                components: [{ type: 'action', label: 'Order tea', submit: { id: 'brew' } }] });
+            if (!delayRead) return snapshot;
+            delayRead = false;
+            return new Promise((resolve) => { finishOldRead = () => resolve(snapshot); });
+        },
+        'POST /api/decisions': ({ body }) => {
+            sent.push(JSON.parse(body).request_id);
+            return new Promise((resolve) => { reply = (status, data) => resolve(json(status, data)); });
+        },
+    });
+    let cards = feed();
+    const open = async () => { const row = cards.buildCard(message); await flush(); return row; };
+    const order = async (row) => { row.querySelector('[data-widget-action]').click(); await flush(); return sent.at(-1); };
+    const status = (row) => row.querySelector('[data-widget-feedback]')?.textContent;
+    const frame = () => cards.applyCardState({ type: 'card_state', card, submissions_summary: summary });
+    try {
+        let row = await open();
+        const first = { action_id: 'brew', request_id: await order(row), delivery: 'delivered' };
+        assert.ok(first.request_id);
+        cards.release(row);
+        summary = [first];
+        frame();
+        reply(503, { error: 'Reply unavailable' });
+        await flush();
+        row = await open();
+        assert.equal(status(row), 'Sent ✓', 'the same revision now contains the accepted order');
+        assert.equal(sent.length, 1, 'reopening only reads');
+        const second = { ...first, request_id: await order(row) };
+        assert.notEqual(second.request_id, first.request_id);
+        reply(503, { error: 'Second reply unavailable' });
+        await flush();
+        cards.destroy();
+        cards = feed();
+        row = await open();
+        assert.match(status(row), /Second reply unavailable/, 'the older receipt cannot paint this mount as sent');
+        delayRead = true;
+        cards.reconnect();
+        await flush();
+        summary = [first, { ...second, reason_code: 'awaiting_recipient_read' }];
+        frame();
+        finishOldRead();
+        await flush();
+        assert.equal(status(row), 'Saved · the task reads it when it continues');
+        cards.release(row);
+        row = await open();
+        assert.equal(status(row), 'Saved · the task reads it when it continues');
+        summary = [first, second];
+        frame();
+        assert.equal(status(row), 'Sent ✓');
+        assert.equal(sent.length, 2);
+        assert.notEqual(await order(row), second.request_id, 'the next explicit order starts anew');
+        reply(200, { ok: true, delivery: 'delivered' });
+        await flush();
+        assert.equal(new Set(sent).size, 3);
+    } finally { cards.destroy(); server.restore(); dom.restore(); }
 });
 
 test('overlapping reads: an older answer that settles after a newer one never draws the older card back', async () => {

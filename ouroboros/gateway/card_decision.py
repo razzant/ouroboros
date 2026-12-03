@@ -10,7 +10,8 @@ delivered: into the authoring task's mailbox as a ``card_input`` frame while tha
 lives, else its admitted Continue successor's (a paused, held or queued one keeps it until
 it continues and reads it: ``awaiting_recipient_read``; no hold is released), else as the
 owner's own message in the card's chat (``deliver_as_owner_message``, the late-quiz path)
-— their words only (the pressed label and the form's values), as a reply to the card's
+— the pressed label and the form's values (only those recorded as independently entered,
+``entered``, can supply the owner's words), as a reply to the card's
 row, typed ``card_press`` so it follows its author's thread like a late answer: the head an
 earlier late answer or press of that author started, else a fresh one, never another
 task's reader. A failed delivery stays ``owed``; the same ``request_id`` retries it,
@@ -23,32 +24,36 @@ import json
 import logging
 import math
 import pathlib
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.card_store import owner_press_text
 from ouroboros.gateway._helpers import run_sync_to_completion
 
 log = logging.getLogger(__name__)
 
-_FIELDS = frozenset({"request_id", "decision_id", "values", "revision"})
+_FIELDS = frozenset({"request_id", "decision_id", "values", "revision", "entered", "recover"})
 _MAX_FIELDS = 50
 _MAX_VALUE_CHARS = 4000
 _MAX_VALUES_BYTES = 64 * 1024
 
 
-def card_input_frame(record: Dict[str, Any], label: str, values: Optional[Dict[str, Any]], *, author: str = "") -> str:
+def card_input_frame(record: Dict[str, Any], label: str, values: Optional[Dict[str, Any]], *, author: str = "",
+                     entered: Any = None, known_kind: bool = True) -> str:
     """The host-authored frame its reader reads; the press is the owner's, the words are the host's.
-    ``author`` names the task that showed the card when the reader is another task. A press with no values
-    typed says whose text its label is and that no words of the owner's came with it (``answer_facts``)."""
-    from ouroboros.answer_facts import card_label_fact
+    ``author`` names the task that showed the card when the reader is another task. A button names whose text its
+    label is. A form reports its full values and the fields recorded as independently entered (``entered``,
+    ``None`` when the press does not say; ``answer_facts``)."""
+    from ouroboros.answer_facts import card_label_fact, card_values_fact
 
     card = f"the card «{record.get('title') or ''}» that task {author} showed" if author else \
         f"your card «{record.get('title') or ''}»"
     text = f"[Card input] The owner pressed «{label}» on {card} (card {record['card_id']})."
     if record.get("form_title"):
         text += f" Form: {record['form_title']}."
-    if values:
-        return text + "\nValues:\n" + json.dumps(values, ensure_ascii=False, indent=1)
+    if values is not None:
+        return f"{text} {card_values_fact(values, entered)}\nValues:\n" + json.dumps(values, ensure_ascii=False, indent=1)
+    if not known_kind:
+        return f"{text} The accepted record does not establish the control's kind or the owner's wording."
     return f"{text} {card_label_fact(author)}"
 
 
@@ -64,17 +69,20 @@ def _stored_press(root: Any, ref: Any) -> Tuple[Optional[Dict[str, str]], Dict[s
 
 
 def card_press_model_text(root: Any, ref: Any, owner_words: str) -> str:
-    """What a head reads for a press on a finished author's card: the frame rebuilt from the stored press;
-    an unreadable one keeps the owner's words with that author named."""
+    """What a head reads for a finished author's card: the stored press, or its display text labelled as data."""
+    from ouroboros.card_store import resolve_press_snapshot
+
     press, record, row = _stored_press(root, ref)
     if press is None:
         return owner_words
-    row = press.get("submission") or row
-    if not row:
-        return f"[Card input] On a card of task {press['task_id']} that can no longer be read, the owner pressed:\n{owner_words}"
-    return card_input_frame({**record, "card_id": press["card_id"], "title": row.get("title", record.get("title")),
-                             "form_title": row.get("form_title")},
-                            str(row.get("label") or row.get("action_id") or ""), row.get("values"), author=press["task_id"])
+    snap = resolve_press_snapshot(press.get("submission"), row)
+    if snap is None:
+        return (f"[Card input] The accepted submission on task {press['task_id']}'s card is unavailable. "
+                f"The stored display text does not establish the owner's wording:\n{owner_words}")
+    return card_input_frame({**record, "card_id": press["card_id"], "title": snap["title"],
+                             "form_title": snap.get("form_title")},
+                            snap["label"], snap["values"] if snap.get("form") else None, author=press["task_id"],
+                            entered=snap.get("entered"), known_kind=snap.get("form") is not None)
 
 
 def _checked_values(raw: Any, action: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -100,6 +108,25 @@ def _checked_values(raw: Any, action: Dict[str, Any]) -> Tuple[Optional[Dict[str
     return dict(raw), ""
 
 
+def _checked_entered(raw: Any, values: Optional[Dict[str, Any]], action: Dict[str, Any]) -> Tuple[Optional[List[str]], str]:
+    """``(entered, "")`` or ``(None, reason)``: the submitted fields recorded as independently entered (#3769).
+
+    The caller validates this only when the member is present. An empty list says no field was recorded as independent, not
+    that no editing happened. The accepted revision limits names to its enabled typing fields. The revision's
+    current default cannot establish the origin of a draft the client already held."""
+    if action["kind"] != "form":
+        return None, "entered belongs to a form action"
+    if not isinstance(raw, list) or len(raw) > _MAX_FIELDS or not all(isinstance(name, str) for name in raw):
+        return None, f"entered must be a list of at most {_MAX_FIELDS} field names"
+    submitted = values or {}
+    missing = sorted(set(raw) - submitted.keys())
+    if missing:
+        return None, f"entered names fields with no submitted value: {', '.join(missing)}"
+    typed = set(action.get("typed_fields") or ())
+    return [name for name in dict.fromkeys(raw)
+            if name in typed and isinstance(submitted[name], str) and submitted[name].strip()], ""
+
+
 def _deliver(drive_root: pathlib.Path, record: Dict[str, Any], submission: Dict[str, Any],
              source: str) -> Tuple[str, str]:
     """``(delivery, reason)`` for one recorded press: ``delivered`` into its author's, else its admitted
@@ -119,6 +146,7 @@ def _deliver(drive_root: pathlib.Path, record: Dict[str, Any], submission: Dict[
     # A press goes to the author of the card it was pressed on, also when it is retried after a replace.
     task_id = str(submission.get("task_id", record.get("task_id")) or "")
     press = {"card_id": card_id, "request_id": request_id, "task_id": task_id, "submission": press_snapshot(submission)}
+    snapshot = press["submission"]
     chat_id = record.get("publication_chat_id", record.get("chat_id"))
     client_id = f"card_input:{card_id}:{request_id}"
     # A press the owner's ingress already accepted keeps that one effect: its retry converges there.
@@ -134,7 +162,9 @@ def _deliver(drive_root: pathlib.Path, record: Dict[str, Any], submission: Dict[
             task, reason = _mail_holder(recipient)
             if task is not None:
                 drive = pathlib.Path(drive_root) if agent is not None else q._task_drive_for_task(task, recipient)
-                text = card_input_frame(card, label, submission.get("values"), author="" if recipient == task_id else task_id)
+                text = card_input_frame(card, label, snapshot["values"] if snapshot.get("form") else None,
+                                        author="" if recipient == task_id else task_id, entered=snapshot.get("entered"),
+                                        known_kind=snapshot.get("form") is not None)
                 # Paused, held or queued: the press waits for it like an answer does, and its read settles the wait.
                 waits = reason == "task_not_reading"
                 if write_owner_message(drive, text, recipient, msg_id=client_id, kind=KIND_CARD_INPUT, card_press=press, card_delivery={
@@ -175,15 +205,19 @@ async def answer_card_decision(drive_root: pathlib.Path, body: Dict[str, Any], *
     from ouroboros.extension_ui_validation import validate_card_components
 
     if any(key not in _FIELDS for key in body):
-        return _refused("a card decision accepts only {request_id, decision_id, revision, values?}", 400,
+        return _refused("a card decision accepts only {request_id, decision_id, revision?, values?, entered?, recover?}", 400,
                         reason_code="unexpected_fields")
     request_id, decision_id = str(body["request_id"]).strip(), str(body["decision_id"]).strip()
     parts = decision_id.split(":", 2)
     if len(parts) != 3 or not parts[1] or not parts[2]:
         return _refused("malformed card decision_id (expected card:{card_id}:{action_id})", 400,
                         reason_code="malformed_decision_id")
+    recover = "recover" in body
+    if recover and (body["recover"] is not True or "values" in body or "entered" in body):
+        return _refused("card recovery needs recover=true and takes no new values or entered fields", 400,
+                        reason_code="card_recovery_invalid")
     revision = body.get("revision")
-    if type(revision) is not int or revision < 1:
+    if (not recover or "revision" in body) and (type(revision) is not int or revision < 1):
         return _refused("a card press names the revision of the card it was drawn from (a positive integer)", 400,
                         reason_code="revision_required")
     _family, card_id, action_id = parts
@@ -192,7 +226,11 @@ async def answer_card_decision(drive_root: pathlib.Path, body: Dict[str, Any], *
         return _refused("card not found", 404, reason_code="card_not_found")
     action: Dict[str, Any] = {"label": action_id}
     values: Optional[Dict[str, Any]] = None
-    if find_submission(record, request_id) is None:  # a retry of a recorded press skips to its delivery
+    entered: Optional[List[str]] = None
+    # Both explicit recovery and a legacy retry we found may only rejoin, including if the row is pruned
+    # before record_submission takes the lock. The current card never supplies a replacement body for either.
+    recorded_only = recover or find_submission(record, request_id) is not None
+    if not recorded_only:
         if int(record.get("revision") or 1) != revision:
             return _stale(decision_id, card_id, int(record.get("revision") or 1))
         try:
@@ -205,10 +243,16 @@ async def answer_card_decision(drive_root: pathlib.Path, body: Dict[str, Any], *
         values, problem = _checked_values(body.get("values"), action)
         if problem:
             return _refused(problem, 400, reason_code="values_invalid")
+        if "entered" in body:
+            entered, problem = _checked_entered(body["entered"], values, action)
+            if problem:
+                return _refused(problem, 400, reason_code="values_invalid")
+        if action["kind"] == "form" and values is None:
+            values = {}  # an accepted form with no supplied values is still a form
     try:
         outcome = await asyncio.to_thread(record_submission, drive_root, card_id, request_id=request_id,
                                           action_id=action_id, label=action["label"], values=values,
-                                          once=bool(action.get("once")), revision=revision,
+                                          entered=entered, once=bool(action.get("once")), revision=revision, recover=recorded_only,
                                           form_title=action.get("form_title", ""), bubble_label=action.get("bubble_label", ""))
     except CardStoreError as exc:
         return _refused(str(exc), 404, reason_code=exc.code)

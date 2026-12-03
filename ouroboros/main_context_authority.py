@@ -144,9 +144,11 @@ def _carried_beside_origin(corpus: Any, origin_ref: Any, origin_text: Any, *, ty
     opening). Every other row stays whole under its own source, time and identity: a different message of equal
     words, a row whose relation to the origin the record cannot tell, and a neighbour that carries only files.
     The fold reads what this request renders and decides words alone: which files a work was given stays with
-    ``mark_context_files`` and staging, whose older id fallback is not an identity here."""
+    ``mark_context_files`` and staging, whose older id fallback is not an identity here. A row kept is told by its
+    recorded identity and shown as the host reads it (``answer_facts.unrecorded_entry_input``: a form kept as words
+    without its typed fields is data, its card, values and files whole)."""
     from ouroboros.owner_words import _card_input_row, _opening, _same_corpus_source  # D03->D17 is lazy-only
-    from ouroboros.answer_facts import OWNER_CARD_INPUT
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, unrecorded_entry_input
 
     origin = origin_ref if isinstance(origin_ref, Mapping) else {}
     shown = origin_text if isinstance(origin_text, str) and origin_text else None
@@ -160,17 +162,18 @@ def _carried_beside_origin(corpus: Any, origin_ref: Any, origin_text: Any, *, ty
         named = any(row.get(key) for key in ("row_sha256", "client_message_id", "msg_id"))
         opening = bool(origin) and (_same_corpus_source(row, origin) if named
                                     else _opening(row, origin, first=index == 0))
+        row = unrecorded_entry_input(row)
         if opening and _card_input_row(row):
             if (typed_opening and row.get("row_sha256") and row["row_sha256"] == origin.get("row_sha256")
-                    and row["source"] == OWNER_CARD_INPUT and typed_opening["source"] != OWNER_CARD_INPUT):
+                    and row.get("source") == OWNER_CARD_INPUT and typed_opening["source"] != OWNER_CARD_INPUT):
                 continue
-            kept.append(copy.deepcopy(dict(row)))  # equal words do not cover a card's typed evidence
+            kept.append(copy.deepcopy(row))  # equal words do not cover a card's typed evidence
             continue
         if opening and typed_opening:
             continue  # the shown typed opening supersedes its own display-only corpus copy
         if opening and (not words or (shown is not None and row.get("content") == shown)):
             continue
-        kept.append(copy.deepcopy(dict(row)))
+        kept.append(copy.deepcopy(row))
     return kept
 
 

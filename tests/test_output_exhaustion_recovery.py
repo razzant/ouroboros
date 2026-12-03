@@ -746,15 +746,19 @@ def test_arguments_the_repair_does_not_complete_keep_their_ordinary_path(tmp_pat
 
 def test_a_null_finish_keeps_the_arguments_as_received(tmp_path, monkeypatch, isolated, endpoint):
     """Through the real adapter: a reply that states no finish (``finish_reason`` null) is no stated whole reply, so
-    its literal line break is not repaired; the call takes its ordinary path and fails as before."""
+    its literal line break is not repaired; canonical history keeps the raw arguments as received while the outbound
+    send copy wraps the invalid string as a strict JSON object so strict servers do not 500 on replay."""
     _no_network(monkeypatch)
-    call = {"id": "note-1", "type": "function", "function": {"name": NOTE, "arguments": '{"note": "' + NOTE_VALUE + '"}'}}
+    raw_arguments = '{"note": "' + NOTE_VALUE + '"}'
+    call = {"id": "note-1", "type": "function", "function": {"name": NOTE, "arguments": raw_arguments}}
     client, sent = endpoint([("", None, [call]), "answer"], stream=False)
     kw, saved = _note_loop(tmp_path, monkeypatch, client)
     text, _usage, _trace = loop.run_llm_loop(**kw)
     assert (text, saved, len(sent)) == ("done", [], 2) and not _events(tmp_path, "tool_arguments_repaired")
-    [assistant] = [row for row in sent[1]["messages"] if row.get("tool_calls")]
-    assert assistant["tool_calls"][0]["function"]["arguments"] == '{"note": "' + NOTE_VALUE + '"}'
+    [canonical_assistant] = [row for row in kw["tools"]._ctx.messages if row.get("tool_calls")]
+    assert canonical_assistant["tool_calls"][0]["function"]["arguments"] == raw_arguments
+    [wire_assistant] = [row for row in sent[1]["messages"] if row.get("tool_calls")]
+    assert json.loads(wire_assistant["tool_calls"][0]["function"]["arguments"]) == {"raw": raw_arguments}
     [result] = [row["content"] for row in sent[1]["messages"] if row.get("role") == "tool"]
     assert "TOOL_ARG_ERROR" in result
 

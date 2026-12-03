@@ -59,13 +59,15 @@ export function cardWords(settings, route = null) {
     const [min, max] = [waitWords(settings.OUROBOROS_BG_WAKEUP_MIN), waitWords(settings.OUROBOROS_BG_WAKEUP_MAX)];
     const stored = settings.OUROBOROS_CONSCIOUSNESS_DAILY_USD;
     const allowance = stored === undefined || stored === null || stored === '' ? NaN : Number(stored);
+    const safety = safetyLevelOf(settings.OUROBOROS_CONSCIOUSNESS_SAFETY_MODE);
     return {
         OUROBOROS_CONSCIOUSNESS_AUTONOMY: { caption: autonomyOf(settings.OUROBOROS_CONSCIOUSNESS_AUTONOMY)?.note || '' },
         OUROBOROS_BG_WAKEUP: { caption: !min || !max ? '' : min === max ? `It wakes every ${min}.` : `It picks a moment between ${min} and ${max}.` },
         // The row names the limit as Costs does (a rolling 24 hours, never a calendar day), so its value is the sum alone.
         'consciousness-allowance': { value: !Number.isFinite(allowance) ? '' : Number.isInteger(allowance) ? `$${allowance}` : usdText(allowance) },
         'consciousness-model': { value: modelRouteWords(route) },
-        'consciousness-safety': { value: safetyLevelOf(settings.OUROBOROS_CONSCIOUSNESS_SAFETY_MODE)?.label || '' },
+        'consciousness-safety': { value: safety?.label || '',
+            ...(safety?.value === 'full' ? { caption: 'Checks selected commands without inspecting the files they run or limiting program access.' } : {}) },
         'consciousness-evolution': { value: 'OUROBOROS_POST_TASK_EVOLUTION' in settings ? whenName(CODECS.evolutionWhen.read(settings)) : '' },
     };
 }

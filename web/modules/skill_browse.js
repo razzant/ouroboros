@@ -11,6 +11,7 @@ import { applyMasonry } from './masonry.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { doorSignHtml } from './page_icons.js';
 import { skillSourcesApi } from './api_client.js';
 import { installedSkillModel } from './skill_card_renderer.js';
 import { openSkillDetailSheet } from './skill_detail_sheet.js';
@@ -253,7 +254,7 @@ export function renderBrowseCard(item, { state, categoryLabels = new Map(), show
     return `<article class="ui-card marketplace-card skills-head-card" data-item="${id}" data-source="${escapeHtml(item.source_id)}">
         <div class="skills-head-title">${icon}<button type="button" class="skills-card-name ui-hit-area" data-browse-action="open" data-item="${id}">${skillDoorNameHtml(item)}</button>${marks}</div>
         <p class="skills-card-purpose"${long ? ' data-browse-purpose-preview' : ''} data-i18n-authored>${escapeHtml(item.description || '')}</p>
-        ${long ? `<button type="button" class="skills-read-more ui-hit-area" data-browse-action="open" data-item="${id}">Read more ›</button>` : ''}
+        ${long ? `<button type="button" class="skills-read-more ui-hit-area" data-browse-action="open" data-item="${id}">Read more${doorSignHtml()}</button>` : ''}
         <div class="skills-card-meta-lines">
             <div class="skills-card-who"><span data-i18n-authored>${escapeHtml(item.name)}</span> · ${catalogWhoHtml(item)}</div>
             ${facts ? `<div class="skills-card-facts">${facts}</div>` : ''}
@@ -365,7 +366,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             ...categories.filter((cat) => counts.get(cat.id)).map((cat) => [cat.id, cat.label || cat.id, counts.get(cat.id)])];
         if (!chips.some(([id]) => id === state.category)) state.category = 'all';
         categoriesEl.hidden = chips.length < 2 || Boolean(browsedRegistry());  // the catalogs' categories say nothing about a registry's page
-        categoriesEl.innerHTML = chips.map(([id, label, count]) => `<button type="button" class="filter-chip skills-category${id === state.category ? ' active' : ''}" aria-pressed="${id === state.category ? 'true' : 'false'}" data-browse-category="${escapeHtml(id)}"><span class="filter-chip-label">${escapeHtml(label)}</span><span class="skills-category-count">${count}</span></button>`).join('');
+        categoriesEl.innerHTML = chips.map(([id, label, count]) => `<button type="button" class="filter-chip${id === state.category ? ' active' : ''}" aria-pressed="${id === state.category ? 'true' : 'false'}" data-browse-category="${escapeHtml(id)}"><span class="filter-chip-label">${escapeHtml(label)}</span><span class="filter-count">${count}</span></button>`).join('');
     }
 
     function visibleItems() {

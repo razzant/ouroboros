@@ -17,10 +17,15 @@ const CHOOSE_A_FILE = 'Choose a file to preview it.';
 // A hidden (dot) entry follows the folder's own ones, in the meta ink (style.css), and Hidden files off leaves it out.
 const hiddenEntry = (entry) => entry.name.startsWith('.');
 
-// The preview's own sentences are prose in the reading face; a file's text keeps the code face (style.css). Nothing
-// chosen, the empty pane's one sentence stands in its middle, where no notice covers it.
-const previewNote = (text) => Object.assign(document.createElement('p'), { className: 'files-empty', textContent: text });
-const chooseNote = () => Object.assign(previewNote(CHOOSE_A_FILE), { className: 'files-empty files-choose' });
+// The page's own sentences are the shared empty state (ui.css), the empty pane's one standing in its middle, where no
+// notice covers it; a file read only in part reads as Source does in the chat reader (style.css).
+const previewNote = (text) => Object.assign(document.createElement('p'), { className: 'ui-empty', textContent: text });
+const chooseNote = () => Object.assign(previewNote(CHOOSE_A_FILE), { className: 'ui-empty files-choose' });
+function sourceText(text) {
+    const source = Object.assign(document.createElement('pre'), { className: 'document-reader-source', textContent: text });
+    source.dataset.i18nAuthored = '';  // the file's own words, never interface text
+    return source;
+}
 
 export function filesPageTemplate() {
     return `
@@ -57,7 +62,7 @@ export function filesPageTemplate() {
                     </div>
                 </div>
                 <div id="files-preview-status" class="ui-status files-preview-status" role="status" aria-live="polite" hidden></div>
-                <div id="files-preview-content" class="files-preview-content scroll-fade-y"><p class="files-empty files-choose">${CHOOSE_A_FILE}</p></div>
+                <div id="files-preview-content" class="files-preview-content scroll-fade-y"><p class="ui-empty files-choose">${CHOOSE_A_FILE}</p></div>
             </section>
             <div class="files-drop-overlay" aria-hidden="true">
                 <div class="files-drop-card">Drop files to upload into the current folder</div>
@@ -308,7 +313,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         return wrapper;
     }
 
-    async function showModal({ title, message, input = false, initialValue = '', confirmLabel = 'OK', cancelLabel = 'Cancel', danger = false }) {
+    async function showModal({ title, message, input = false, initialValue = '', confirmLabel, cancelLabel = 'Cancel', danger = false }) {
         const result = await openConfirmDialog({
             title,
             body: message,
@@ -475,7 +480,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (entries.length || !state.listing) return;
         const hidden = !state.showHidden && filteredEntries(true).length > 0;
         const empty = document.createElement('div');
-        empty.className = 'files-empty';
+        empty.className = 'ui-empty';
         empty.textContent = hidden ? (state.filter ? 'Only hidden files match.' : 'Only hidden files here.')
             : state.filter ? 'No matches in this folder.' : 'Folder is empty.';
         listEl.appendChild(empty);
@@ -645,10 +650,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             updateEditorActions();
             setPreview({
                 path: data.display_path || state.rootPath || 'Files',
-                meta: editable
-                    ? metaLine(formatBytes(data.size), 'editable')
-                    : metaLine(formatBytes(data.size), 'preview truncated', 'read-only'),
-                node: editable ? renderEditor(data.content || '', { isNew: false }) : document.createTextNode(data.content || ''),
+                meta: metaLine(formatBytes(data.size), ...(editable ? ['editable'] : ['preview truncated', 'read-only'])),
+                node: editable ? renderEditor(data.content || '', { isNew: false }) : sourceText(data.content || ''),
                 readOnly: !editable,
             });
         }

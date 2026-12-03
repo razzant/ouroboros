@@ -54,14 +54,15 @@ access in its environment (a provider key, a subscription Main or a local route)
 starts working at once and does not open it; the wizard stays reachable at
 `/onboarding`. The check is that access is configured, not that it works: a wrong
 key shows at the first request. That is the usual first run of a container or a
-service unit configured by variables alone, and of a Colab notebook, whose launch
-writes the whole factory settings document with the budget and the Access level it
-was given. No wizard choice is saved then, and what the wizard would have asked
-keeps its factory value:
+service unit configured by variables alone, and of a Colab launch, which saves the
+budget and Access level with the code of the final checkout. With a local update
+pending, the notebook starts the existing checkout after a successful `pip install -e .`,
+using its saved settings and leaving personal origin and Telegram setup alone. An ordinary launch
+does not save wizard choices; what the wizard would have asked keeps its factory value:
 
 | | Factory value | After completing the wizard on fresh data |
 |---|---|---|
-| Safety coverage | `full`: commands are read first too | `light`: outgoing actions are read first (background consciousness keeps `full`) |
+| Safety coverage | `full`: checks outgoing actions plus selected commands as submitted, without opening the files they run | `light`: checks outgoing actions (background consciousness keeps `full`) |
 | Access level | `advanced` | the level chosen |
 | Limits | $200 in total, $50 for one task and its helpers, of known spend | the limits entered |
 | Consciousness | off ($15 over 24 hours once started); on when a copied settings document carries the setup choice | on unless switched off |

@@ -356,7 +356,7 @@ def test_an_authored_catalog_stays_the_owners_through_a_main_and_access_change(i
         starters, scheduled = [], []
         # This settings test never launches background work (including a real hub fetch).
         monkeypatch.setattr(skill_starter, "schedule_starter", lambda *a, **kw: scheduled.append((a, kw)))
-        monkeypatch.setattr(onboarding, "after_onboarding", lambda root, ids: starters.append((root, ids)))
+        monkeypatch.setattr(onboarding, "after_onboarding", lambda root, ids, **_k: starters.append((root, ids)))
         catalog = client.post("/api/onboarding/subagents/preview", json=WIZARD).json()["available_subagents"]
         response = client.post("/api/onboarding/complete", json={**WIZARD, SUBAGENTS: catalog})
         assert len(starters) == 1 and starters[0][1] is None

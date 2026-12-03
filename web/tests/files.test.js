@@ -100,6 +100,7 @@ test('Files lists a folder\'s own entries first and its hidden ones after them; 
     assert.deepEqual(shown(), ['No matches in this folder.']);
     Object.assign(state, { filter: '', entries: [] });
     assert.deepEqual(shown(), ['Folder is empty.']);
+    assert.ok(listEl.children[0].classList.contains('ui-empty'), 'the list\'s sentence is the shared empty state (owner 27.11.2026)');
     // Never listed (the first read failed, as the status says): the list concludes nothing, whatever the switch or filter.
     state.listing = null;
     for (const change of [{}, { showHidden: false }, { filter: 'zsh' }]) {
@@ -129,7 +130,8 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     assert.equal(hidden.getAttribute('role'), 'switch');
     assert.ok(hidden.hasAttribute('checked'), 'on by default: the hidden entries are listed, after the folder\'s own');
     assert.equal(switchField.textContent, 'Hidden files');
-    assert.ok(page.querySelector('#files-preview-content').querySelector('.files-choose'), 'nothing chosen: the centred note');
+    assert.ok(page.querySelector('#files-preview-content').querySelector('.files-choose').classList.contains('ui-empty'),
+        'nothing chosen: the centred note, the shared empty state');
     // The sheet read for what it says, spacing aside (the Files browser case measures the rows, the row and the centre).
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
     const read = (text) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ').replace(/ ?([{}:;,>()]) ?/g, '$1');
@@ -158,6 +160,44 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
     const ui = read(readFileSync(new URL('../ui.css', import.meta.url), 'utf8'));
     assert.match(rule('.ui-switch-field', ui), /(?:^|;)display:inline-flex(?:;|$)/);
     assert.doesNotMatch(css, /skills-official-toggle/);
+});
+
+// Owner decision 27.11.2026 (#4375 item 3): in reading mode Files shows a file's text as Source does in the chat reader
+// (the reader's own part: the same face, measure and spacing); editing and the empty state keep their own roles.
+test('a file read only in part reads as the chat reader\'s Source; a whole text file opens in the editor', async () => {
+    const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
+    const shown = [];
+    let reply = null;
+    const context = vm.createContext({
+        URLSearchParams, strokeIcon: () => '', PAGE_ICONS: {}, viewRequest: 0, draftRevision: 0, previewEl: null,
+        document: { createElement: (tag) => new Stub(tag), createTextNode: (text) => ({ nodeType: 3, textContent: text }) },
+        state: { selectedPath: '', editorPath: '', rootPath: '/home/me' }, fetchJson: async () => reply,
+        canLeaveEditor: async () => true, formatBytes: (size) => `${size} B`, renderEditor: (text) => ({ editor: text }),
+        setPreview: (preview) => shown.push(preview), hideContextMenu() {}, renderList() {}, resetEditorState() {},
+        updateEditorActions() {}, showPane() {},
+    });
+    // The module's own helpers as written, whatever their names, then the one way a file opens.
+    vm.runInContext(source.slice(source.indexOf('\nconst FILE_ICON'), source.indexOf('\nexport function filesPageTemplate')), context);
+    vm.runInContext(source.match(/    async function loadFile\(path\) \{[\s\S]+?\n    \}/)[0], context);
+    const open = async (data) => {
+        Object.assign(context.state, { selectedPath: '', editorPath: '' });
+        reply = { path: 'server.log', display_path: '/home/me/server.log', size: 9, is_text: true, ...data };
+        await context.loadFile('server.log');
+        return shown.at(-1);
+    };
+    for (const text of ['line 001\n  <b>as written</b>\tand a tab\n', '', ' \n\t ']) {
+        const preview = await open({ truncated: true, content: text });
+        assert.equal(preview.node.tagName?.toLowerCase(), 'pre', 'the reader\'s Source, never a bare text in the preview');
+        assert.equal(preview.node.className, 'document-reader-source');
+        assert.equal(preview.node.textContent, text, 'the prefix as it is (markup literal, white space kept), an empty or blank one too');
+        assert.equal(preview.node.dataset.i18nAuthored, '', 'the file\'s words are never interface text');
+        assert.equal(preview.readOnly, true, 'the preview itself stays the keyboard region while the text overflows');
+        assert.equal(preview.meta, '9 B · preview truncated · read-only');
+    }
+    const whole = await open({ truncated: false, content: 'notes' });
+    assert.deepEqual([whole.node, whole.readOnly, whole.meta], [{ editor: 'notes' }, false, '9 B · editable'], 'editing keeps its own role');
+    const binary = await open({ is_text: false });
+    assert.equal(binary.node.className, 'ui-empty', 'a kind with no preview says so in the page\'s own sentence');
 });
 
 test('a file shown alone names its folder in the shell layer; beside the list it owes no level Back', () => {
@@ -245,7 +285,12 @@ test('a Files dialog takes its tone from its caller, never from its words', asyn
         vm.runInContext(source.match(new RegExp(`    async function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
     await context.showModal({ title: 'Delete the note?', message: 'This cannot be undone.', confirmLabel: 'Delete' });
     await context.showModal({ title: 'Remove the note?', message: 'This cannot be undone.', confirmLabel: 'Remove', danger: true });
-    assert.deepEqual(asked.splice(0).map((options) => options.danger), [false, true], 'the word Delete is not red and Remove is when the caller says so');
+    // Without a label of its own a Files dialog passes none (the shared dialog names its button), never an unasked "OK"
+    // (the fallback no caller used went with the owner's decision of 27.11.2026, #4373 item 2; review N3).
+    await context.showModal({ title: 'Proceed?', message: 'Check.' });
+    assert.deepEqual(asked.map((options) => options.confirmLabel), ['Delete', 'Remove', undefined], 'the caller\'s label, or none');
+    assert.deepEqual(asked.splice(0, 2).map((options) => options.danger), [false, true], 'the word Delete is not red and Remove is when the caller says so');
+    asked.splice(0);
     // Each of the page's three dialogs, opened by its own action, says its tone: leaving unsaved edits and deleting are
     // destructive, a new folder is not (whatever their words).
     context.state.editorDirty = true;

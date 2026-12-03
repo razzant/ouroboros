@@ -805,6 +805,104 @@ def test_scheduled_notes_reach_the_first_physical_start_after_unrun_refusal(
     assert invocation["named_notes"] == first["named_notes"]
 
 
+@pytest.mark.parametrize("state, expected_reason", [
+    ("manual", ""), ("unissued", ""), ("identical", ""), ("mismatch", "source_digest_mismatch"),
+    ("unreadable", "source_identity_unverifiable"), ("ambiguous", "source_identity_unverifiable"),
+    ("incomplete", "source_identity_unverifiable"),
+])
+def test_a_manual_start_serves_the_brief_its_saved_fingerprint_proves(tmp_path, monkeypatch, state, expected_reason):
+    """Read an archived tea form and custody facts; no submission or session is executed."""
+    from ouroboros.delegate_custody import RunCustody
+
+    actor = {"selected_subagent_id": "tea-reader", "config_fingerprint": "tea-config"}
+    record = {**SNAPSHOT_TASK, "configured_subagent": {**actor, "route": {"kind": "agent_session"}},
+              ow.FIELD: [{"source": "owner_mailbox", "text": "Green tea",
+                          "answer_input": {"submitted_values": {"tea": "Green tea"}}}]}
+    old_section = (f"{LAUNCHED_HEADING}\n{LAUNCHED_FRAME}\n"
+                   "[owner · owner_mailbox]\nGreen tea\n"
+                   '[Host record: submitted fields (JSON): {"tea": "Green tea"}]')
+    historical = SNAPSHOT_TEXT.replace("\n\nEXPECTED OUTPUT", f"\n\n{old_section}\n\nEXPECTED OUTPUT", 1)
+    if state == "identical":
+        # Keep this a pre-change scheduling record; without form rows both renderers produce the same bytes.
+        del record[ow.FIELD]
+        historical = SNAPSHOT_TEXT
+    current = compile_external_work_order(record)
+    if state == "identical":
+        from ouroboros.subagent_work_order import work_order_versions
+
+        assert list(work_order_versions(record)) == [(SNAPSHOT_SHA, SNAPSHOT_TEXT)] * 2
+        assert current == historical
+    else:
+        assert current != historical and "independently entered fields: not recorded" in current
+    saved, newer = (hashlib.sha256(text.encode("utf-8")).hexdigest() for text in (historical, current))
+    independent = hashlib.sha256(b"List the herbal teas on the menu.").hexdigest()
+
+    def snapshot(_root, task_id):
+        assert task_id == record["id"]
+        if state == "unreadable":
+            raise OSError("custody unavailable")
+        candidates = {"manual": (independent, saved, saved), "unissued": (), "identical": (independent,),
+                      "mismatch": (independent,), "ambiguous": (saved, newer), "incomplete": ("",)}[state]
+        runs = {str(index): RunCustody(run_id=str(index), task_id=task_id,
+                                      work_order_fingerprint=digest, **actor)
+                for index, digest in enumerate(candidates)}
+        pending = [{**actor, "continuation_of": "earlier-tea-run", "work_order_fingerprint": newer}]
+        return {"runs": runs, "pending": pending}
+
+    monkeypatch.setattr("ouroboros.delegate_custody_current.task_snapshot", snapshot)
+    projected, reason = work_order_source_projection(record, 0, max(len(historical), len(current)),
+                                                    identity_drive=tmp_path)
+    assert reason == expected_reason
+    if state in ("manual", "unissued", "identical"):
+        assert projected["text"] == (historical if state == "manual" else current)
+        assert projected["complete_sha256"] == (saved if state == "manual" else newer)
+    else:
+        assert projected is None
+
+
+def test_markerless_initial_receipt_accepts_the_distinct_legacy_form_fingerprint(tmp_path, monkeypatch):
+    """Observe historical invocation metadata without starting or replaying a session."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_bootstrap_identity as identity
+    from ouroboros import delegate_custody_current, delegate_invocation
+    from ouroboros.subagent_work_order import work_order_versions
+
+    actor = {"selected_subagent_id": "tea-reader", "config_fingerprint": "tea-config"}
+    record = {**SNAPSHOT_TASK, "configured_subagent": {**actor, "route": {"kind": "agent_session"}},
+              ow.FIELD: [{"source": "owner_mailbox", "text": "Green tea",
+                          "answer_input": {"submitted_values": {"tea": "Green tea"}}}]}
+    (current, _), (historical, _) = work_order_versions(record)
+    assert current != historical
+    bootstrap = {**actor, "work_order_fingerprint": current, "legacy_work_order_fingerprint": historical,
+                 "exact_start_pending": True}
+    task_id = record["id"]
+    ctx = SimpleNamespace(task_id=task_id, drive_root=tmp_path, budget_drive_root=str(tmp_path))
+    invocation_id = "archived-tea-invocation"
+    pending = {**actor, "invocation_id": invocation_id, "work_order_fingerprint": historical}
+    assert identity.read_identity(tmp_path, task_id) == {}
+    monkeypatch.setattr(identity.custody, "actor_decision_lock", lambda *_a: nullcontext())
+    monkeypatch.setattr(identity.custody, "custody_log_unreadable", lambda _drive: False)
+
+    def task_snapshot(drive, selected_task):
+        assert (drive, selected_task) == (tmp_path, task_id)
+        return {"runs": {}, "pending": [pending]}
+
+    def invocation_snapshot(drive, ids):
+        assert (drive, ids) == (tmp_path, [invocation_id])
+        return {invocation_id: ({"state": "pending"}, {})}
+
+    monkeypatch.setattr(delegate_custody_current, "task_snapshot", task_snapshot)
+    monkeypatch.setattr(delegate_invocation, "snapshot", invocation_snapshot)
+    assert identity.initial_receipt(ctx, bootstrap) == {
+        "status": "initial_invocation_recorded", "invocation_id": invocation_id,
+        "invocation_state": "pending", "run_id": "", "physical_start": "not_repeated",
+        "retry_of": invocation_id,
+    }
+    assert bootstrap["initial_invocation_id"] == invocation_id and not bootstrap["exact_start_pending"]
+    assert identity.read_identity(tmp_path, task_id) == {}
+
 @pytest.mark.parametrize("restored", [False, True], ids=["live", "restored"])
 @pytest.mark.parametrize("continuation", ["no-continuation", "continued", "pending-continuation"])
 def test_independent_run_does_not_consume_scheduled_notes(tmp_path, monkeypatch, named_session, restored, continuation):

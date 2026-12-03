@@ -17,7 +17,12 @@ Readiness parks since the last successful ``worker_ready`` stop growth only when
 outnumber live ready project processes (finiteness); an unknown reading admits what the owner's cap leaves when set
 (``max(floor, room)``, ``room = cap - acting - idle - booting``), else one starting process at a time (beyond the
 floor, both lanes' booting processes must finish), and says why (``memory_unmeasured: ...``); the owner's
-``OUROBOROS_MAX_WORKERS``, when set, caps acting tasks and claims.
+``OUROBOROS_MAX_WORKERS``, when set, caps acting tasks and claims. On macOS (issue #3397, ``loaded_load``) ``T`` is
+the mean loaded size of live workers. Each process qualifies at its first Main call or review lease, after any saved
+state is restored. Later resident growth counts across handoffs; each execution's own loaded reading can replace the
+estimate. A winning lifetime peak is labelled. An acting, unqualified process is charged its growth to ``T``, less
+what a resident beat of its current handoff already holds. Before any load only the floor admits. The worker marks
+each reading under one lock on its monotonic clock (``conversation_lane._reading``).
 
 Reuse of an idle process and a warm return never ask; the conversation lane's starts stay outside (4A: spawn
 success). A crash replacement (after a confirmed death, a reap, a stranded cancel or a failed readiness) is bound to
@@ -36,7 +41,8 @@ Disclosed residuals: growth after a start is not predicted; active file pages in
 part of the upper bound; neighbours on the host share memory without a common
 ledger; Windows Job and commit limits are not read; running out of memory is not prevented, only starting a process
 into a measured shortage; a slot held through critical pressure may be replaced beside a process growth
-started meanwhile, a surplus quiescence retires.
+started meanwhile, a surplus quiescence retires. On macOS growth between two reports is not seen; a task that ends
+before its first Main call leaves its process unsized, and while none is sized only the floor admits.
 """
 
 from __future__ import annotations
@@ -63,6 +69,8 @@ class Reading:
 PROBE = Reading(None, "", "")  # before the pass reads: whether a start could be admitted at all
 _READY: Dict[str, Any] = {"seq": 0, "generation": None, "rss_bytes": None}  # successful openings; the newest size
 _FACTS: Dict[str, Any] = {}  # the last reading's facts, published with the pool's counts (written and read under Q)
+RESIDENT = ("current", "footprint")  # measures of what a process holds now; ``peak`` is its lifetime high-water mark
+LOADED = ("loaded_mean", "loaded_peak_mean")  # a proven macOS ``T``; the second counts a reading only known as a peak
 _VM: Dict[str, Any] = {}  # this process's last macOS VM sample: the base of the next measurement's rates, no more
 
 
@@ -138,14 +146,16 @@ def acting_children(root_task_id: str, running: Iterable[Any]) -> int:
                and root_task_id and acting(workers.WORKERS.get(meta.get("worker_id")), meta, now))
 
 
-def typical_size(slots: Iterable[Any]) -> Tuple[Optional[int], str]:
+def typical_size(slots: Iterable[Any], live: Optional[list] = None) -> Tuple[Optional[int], str]:
     """``T`` and its basis: the mean of the live workers' own reports (both lanes, from their tasks' heartbeats),
-    else this generation's last ``worker_ready`` size, else None (only the floor admits)."""
+    else this generation's last ``worker_ready`` size, else None (only the floor admits). ``live``: the live worker
+    slots a caller already found (``loaded_load``), so no process is asked twice in one pass."""
     from supervisor import workspace_preparation
     from supervisor.worker_pool_lifecycle import is_worker_slot  # an inline executor's report is the server's size
 
-    sizes = [report["rss_bytes"] for slot in slots if isinstance(report := getattr(slot, "rss", None), dict)
-             and type(report.get("rss_bytes")) is int and is_worker_slot(slot) and slot.proc.is_alive()]
+    sizes = [report["rss_bytes"] for slot in (slots if live is None else live)
+             if isinstance(report := getattr(slot, "rss", None), dict) and type(report.get("rss_bytes")) is int
+             and (live is not None or is_worker_slot(slot) and slot.proc.is_alive())]
     if sizes:
         return sum(sizes) // len(sizes), "heartbeat_mean"
     if _READY["rss_bytes"] and _READY["generation"] is workspace_preparation.current_generation():
@@ -153,10 +163,79 @@ def typical_size(slots: Iterable[Any]) -> Tuple[Optional[int], str]:
     return None, "unknown"
 
 
+def _loaded(slot: Any) -> Optional[Dict[str, Any]]:
+    """The report pricing this process. A real loaded reading qualifies it and dates its baseline.
+    Later resident growth counts across handoffs. Only a peak baseline can use a larger lifetime peak."""
+    loaded = getattr(slot, "loaded_rss", None)
+    if not loaded or loaded["pid"] != getattr(slot.proc, "pid", None):
+        return None
+    best = loaded
+    for report in (getattr(slot, "handoff_rss", None), getattr(slot, "resident_rss", None), getattr(slot, "rss", None)):
+        if (report and report.get("pid") == loaded["pid"] and report["at"] > loaded["at"]
+                and (report["rss_measure"] in RESIDENT or report["rss_measure"] == loaded["rss_measure"] == "peak")
+                and report["rss_bytes"] > best["rss_bytes"]):
+            best = report
+    return best
+
+
+def loaded_size(slot: Any) -> Optional[int]:
+    report = _loaded(slot)
+    return report["rss_bytes"] if report else None
+
+
+def note_beat(slot: Any, report: Dict[str, Any]) -> None:
+    """Under Q, for a verified macOS handoff. Vitals keep the latest beat of any kind.
+    Keep the latest resident independently: a peak can arrive before or after that physical reading.
+    On a handoff carry the previous estimate, with its actual timestamp so a later load supersedes it."""
+    prior = getattr(slot, "rss", None)
+    if not prior or prior.get("pid") != report["pid"] or report["at"] > prior["at"]:
+        if prior and (prior.get("task_id"), prior.get("phase_generation")) != (
+                report["task_id"], report["phase_generation"]):
+            slot.handoff_rss = _loaded(slot)
+        slot.rss = report
+    resident = getattr(slot, "resident_rss", None)
+    if (report["rss_measure"] in RESIDENT
+            and (not resident or resident["pid"] != report["pid"] or report["at"] > resident["at"])):
+        slot.resident_rss = report
+
+
+def loaded_load(slots: Iterable[Any], running: Dict[str, Any]) -> Tuple[Optional[int], str, list]:
+    """macOS (#3397), under Q, asking each worker process once whether it lives: ``T`` and its basis, the mean loaded
+    size of the live workers of both lanes (``LOADED``: a peak basis when any winning figure is a peak), else
+    ``typical_size``'s answer marked a lower bound; and, for each live worker acting on a task without a loaded size,
+    the bytes it already holds by a resident beat of that row's own handoff (0 for a lifetime ``peak``,
+    another task's or another handoff's beat, or none, so its whole growth is charged). Booting slots count as
+    starting, reaping ones are ending; idle spares and holders waiting on their process are not acting."""
+    from supervisor.worker_pool_lifecycle import is_worker_slot
+
+    now, live = time.time(), [slot for slot in slots if is_worker_slot(slot) and slot.proc.is_alive()]
+    sizes, residents = [], []
+    for slot in live:
+        if report := _loaded(slot):
+            sizes.append(report)
+            continue
+        tid = getattr(slot, "busy_task_id", None)
+        row = running.get(tid)
+        if (tid is None or getattr(slot, "booting", False) or getattr(slot, "reaping", False)
+                or not acting(slot, row, now)):
+            continue
+        beat = getattr(slot, "rss", None)
+        held = (beat and beat.get("pid") == slot.proc.pid and beat["rss_measure"] in RESIDENT
+                and beat.get("task_id") == tid and isinstance(row, dict)
+                and beat.get("phase_generation") == str(row.get("phase_generation") or ""))
+        residents.append(beat["rss_bytes"] if held else 0)
+    if sizes:
+        peak = any(report["rss_measure"] not in RESIDENT for report in sizes)
+        return sum(report["rss_bytes"] for report in sizes) // len(sizes), LOADED[peak], residents
+    typical, basis = typical_size(slots, live)
+    return typical, f"{basis}_lower_bound" if typical else basis, residents
+
+
 def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[Any], *, parked_now: int) -> int:
     """Under Q: how many new project processes may start, from ``counts`` (``pool_slot_counts``) and the pass's
     ``reading`` (None: not read, nothing starts; ``PROBE``: 1 when a reading could admit one). A real reading
     records its dated facts for publication; finiteness publishes its refusal even without a memory read."""
+    from supervisor import workers
     from supervisor.worker_pool_lifecycle import is_project_slot, is_worker_slot, worker_ready
 
     slots = list(slots)
@@ -174,16 +253,22 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
         return 1
     floor = int(acting == 0 and booting == 0)
     starting = sum(1 for slot in slots if getattr(slot, "booting", False))
-    typical, basis = typical_size(slots)
-    memory = reading.memory
+    memory, residents, charge = reading.memory, None, None  # macOS: acting processes not sized loaded, their growth
+    if memory is not None and memory.vm is not None:
+        typical, basis, residents = loaded_load(slots, workers.RUNNING)
+    else:
+        typical, basis = typical_size(slots)
     if memory is None:
         starts, why = max(floor, room if room is not None else int(starting == 0)), reading.unmeasured
     elif memory.pressure is True:
         starts, why = 0, "memory_pressure_critical"
     elif not typical:
         starts, why = floor, "worker_size_unknown"
+    elif residents is not None and basis not in LOADED:  # a size before any load sizes no burst: the floor only
+        starts, why = floor, "worker_size_unproven"
     else:
-        fits = memory.admission_room_bytes // typical - starting
+        charge = sum(max(0, typical - size) for size in residents or ())
+        fits = max(0, memory.admission_room_bytes - charge) // typical - starting
         starts, why = max(floor, fits), "memory_room" if fits > 0 else "memory_full"
     starts = starts if room is None else min(starts, room)
     _FACTS.clear()
@@ -194,7 +279,9 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
         "reserve_bytes": memory and memory.reserve_bytes,
         "pressure": memory and {True: "critical", False: "not_critical"}.get(memory.pressure, "unknown"),
         "typical_worker_bytes": typical, "typical_basis": basis, "starting_processes": starting,
-        "starts_admitted": starts, "reason": why})
+        "starts_admitted": starts, "reason": why,
+        **({} if residents is None else {"unsized_processes": len(residents),
+                                         **({} if charge is None else {"unsized_charge_bytes": charge})})})
     if reading.measurement is not None:
         _FACTS["vm_measurement"] = reading.measurement  # diagnostic VM rates/compressor counts for operators
     return starts

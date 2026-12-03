@@ -120,7 +120,7 @@ def learn_window_from_refusal(ctx: Any, loop: Any, candidate=None, round_id: str
     if stamped(usage) is None and not (usage.get("_last_llm_provider_answer") or {}).get("size"):
         return False  # legacy words size the ordinary passes, not this attempt's early rebind
     refusal = for_usage(usage)
-    if (refusal is None or not refusal.token_window or plan is None or ctx.active_use_local
+    if (refusal is None or not refusal.token_window or refusal.store_kind == "unknown" or plan is None or ctx.active_use_local
             or getattr(plan, "provider", "") == "claudexor" or not getattr(plan, "window_witness_bound", True)):
         return False
     record = getattr(plan, "window_record", None)

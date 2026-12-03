@@ -93,7 +93,7 @@ function inertDocument() {
 // Import the wizard once under the stand-ins (cache-busting query on the
 // import URL — an ES module is evaluated once per URL) and keep them installed
 // while `body` drives it; the exact prior descriptors are restored afterwards.
-async function withWizard(bootstrap, query, body, { fetch, location, prepare } = {}) {
+async function withWizard(bootstrap, query, body, { fetch, location, prepare, setInterval = () => 0 } = {}) {
     const doc = inertDocument();
     prepare?.(doc);  // stand-ins a step binds at import time (its choice buttons, a held note)
     const listeners = new Map();
@@ -106,7 +106,7 @@ async function withWizard(bootstrap, query, body, { fetch, location, prepare } =
         addEventListener(type, listener) { listeners.set(listener, type); },
         removeEventListener(type, listener) { listeners.delete(listener); },
         dispatchEvent(event) { for (const [listener, type] of [...listeners]) if (type === event.type) listener(event); return true; },
-        setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+        setTimeout: () => 0, clearTimeout() {}, setInterval, clearInterval() {},
         requestAnimationFrame: (fn) => setTimeout(fn, 0), getComputedStyle: () => ({}),
         matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
         fetch: fetch || (async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => '' })),
@@ -153,6 +153,91 @@ async function withWizard(bootstrap, query, body, { fetch, location, prepare } =
         }
     }
 }
+
+test('setup compares endpoint choices on just the connection the role uses', async () => {
+    const { setupCapabilityHold } = await import('../modules/onboarding_catalog.js');
+    const held = (source, draft, saved) => Boolean(setupCapabilityHold({ model: source + '::m' }, draft, saved, ''));
+    for (const [kind, key, field, a, b] of [
+        ['openai-compatible', 'OPENAI_COMPATIBLE_BASE_URL', 'base_url', 'https://a.test', 'https://b.test'],
+        ['cloudru', 'CLOUDRU_FOUNDATION_MODELS_BASE_URL', 'base_url', 'https://a.test', 'https://b.test'],
+        ['gigachat', 'GIGACHAT_BASE_URL', 'base_url', 'https://a.test', 'https://b.test'],
+        ['minimax', 'MINIMAX_REGION', 'region', 'global_en', 'cn_zh'],
+        ['zai', 'ZAI_PLAN', 'plan', 'payg', 'coding'],
+        ['openrouter', 'OPENROUTER_BASE_URL', 'base_url', 'https://a.test', 'https://b.test'],
+    ]) {
+        const settings = (flat, value) => ({ [key]: flat,
+            OUROBOROS_CONNECTIONS: [{ kind, name: 'lab', [field]: value, api_key: '***set***', credentials: '***set***' }] });
+        const saved = settings(a, a);
+        assert.equal(held(kind, settings(b, a), saved), kind !== 'openrouter', kind);
+        assert.equal(held(kind, settings(a, b), saved), false, kind);
+        assert.equal(held(kind + '@lab', settings(b, a), saved), false, kind);
+        assert.equal(held(kind + '@lab', settings(a, b), saved), true, kind);
+        assert.equal(held(kind + '@lab', saved, {}), true, kind);
+    }
+    assert.equal(setupCapabilityHold({ model: 'claudexor::codex=m' }, {}, {}, ''), '');
+    const legacy = { OPENAI_BASE_URL: 'https://legacy.test' };
+    assert.equal(held('openai-compatible', { OPENAI_COMPATIBLE_BASE_URL: legacy.OPENAI_BASE_URL }, legacy), false);
+    assert.equal(held('openai-compatible', { OPENAI_BASE_URL: 'https://other.test' }, legacy), true);
+    const typed = { OPENAI_COMPATIBLE_BASE_URL: 'https://typed.test' };
+    assert.equal(held('openai-compatible', typed, { ...typed, ...legacy }), false);
+    assert.equal(held('openai', {}, legacy), true);
+    assert.equal(held('openai', { OPENAI_API_SURFACE: 'responses' }, {}), false);
+    const named = { OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'lab', api_key: '***set***' }] };
+    assert.equal(held('openai@lab', named, { ...named, ...legacy }), false);
+    for (const kind of ['deepseek', 'anthropic', 'openrouter'])
+        assert.equal(held(kind, {}, legacy), false, kind);
+});
+
+test('setup waits for a named connection whose key first appears in the draft', async () => {
+    const { setupCapabilityHold } = await import('../modules/onboarding_catalog.js');
+    const settings = api_key => ({ OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'lab', api_key }] });
+    const ready = settings('***set***'), empty = settings('');
+    const binding = { model: 'openai@lab::m' };
+    assert.ok(setupCapabilityHold(binding, ready, {}, ''));
+    assert.ok(setupCapabilityHold(binding, ready, empty, ''));
+    assert.ok(setupCapabilityHold(binding, empty, ready, ''));
+    assert.equal(setupCapabilityHold(binding, settings('fixture-replacement'), ready, ''), '');
+});
+
+const stoppedSettingsApplication = status => ({
+    status, pending_keys: [], unknown_keys: [],
+    summary: 'Local model settings are not applied to a ready model. Use the local model controls to start it.',
+});
+
+test('local capability needs a saved artifact and a known runtime identity', async () => {
+    const { setupCapabilityHold, localCapabilityHold } = await import('../modules/onboarding_catalog.js');
+    const saved = { LOCAL_MODEL_SOURCE: 'repo/gguf', LOCAL_MODEL_FILENAME: 'B.gguf', LOCAL_MODEL_PORT: 8000 };
+    const ready = { status: 'ready', pending_keys: [], unknown_keys: [] };
+    const held = (status, app, draft = saved, initial = saved) => setupCapabilityHold({ model: 'local', local: true },
+        draft, initial, localCapabilityHold({ status, settings_application: app }));
+    for (const status of ['offline', 'error']) {
+        const app = stoppedSettingsApplication(status);
+        assert.equal(held(status, app), '');
+        assert.ok(held(status));
+        assert.ok(held(status, ready));
+        assert.ok(held(status, { ...app, status: undefined }));
+        for (const key of ['pending_keys', 'unknown_keys']) {
+            assert.ok(held(status, { ...app, [key]: undefined }));
+            assert.ok(held(status, { ...app, [key]: ['LOCAL_MODEL_PORT'] }));
+        }
+    }
+    for (const status of [undefined, 'loading', 'downloading']) assert.ok(held(status, { ...ready, status }));
+    assert.equal(held('ready', ready), '');
+    for (const key of ['pending_keys', 'unknown_keys']) {
+        assert.ok(held('ready', { ...ready, [key]: undefined }));
+        for (const setting of ['LOCAL_MODEL_SOURCE', 'LOCAL_MODEL_FILENAME', 'LOCAL_MODEL_PORT'])
+            assert.ok(held('ready', { ...ready, [key]: [setting] }));
+        assert.equal(held('ready', { ...ready, [key]: ['LOCAL_MODEL_N_GPU_LAYERS'] }), '');
+    }
+    assert.match(held('ready', { ...ready, pending_keys: ['LOCAL_MODEL_FILENAME'],
+        summary: 'Stop the old file, then start the saved model.' }), /Stop the old file/);
+    for (const patch of [{ LOCAL_MODEL_SOURCE: 'other/gguf' }, { LOCAL_MODEL_FILENAME: 'A.gguf' }, { LOCAL_MODEL_PORT: 8001 }])
+        assert.ok(held('ready', ready, { ...saved, ...patch }));
+    const offline = stoppedSettingsApplication('offline');
+    assert.ok(held('offline', offline, { LOCAL_MODEL_SOURCE: 'repo/gguf' }, { LOCAL_MODEL_SOURCE: 'repo/gguf' }));
+    const path = { LOCAL_MODEL_SOURCE: '/models/B.gguf' };
+    assert.equal(held('offline', offline, { ...path, LOCAL_MODEL_FILENAME: 'unused.gguf' }, path), '');
+});
 
 // One import per step: the wizard renders `stepOrder[0]` at boot, so the
 // bootstrap is rotated to put each step first and every step's renderer
@@ -544,6 +629,100 @@ test('setup says why the built-in model runs on the processor, offers Stop while
         assert.equal(doc.getElementById('wizard-local-stop').disabled, false, 'Stop ends a model that is still loading');
     }, { fetch });
     assert.match(html, /id="local-context"[^>]*step="1"/, 'any whole window, 80,000 included, is a valid step');
+});
+
+test('local Apply waits for a fresh status after Start and Stop on the saved port', async () => {
+    const field = inertElement(), apply = inertElement(), main = inertElement(), group = inertElement();
+    field.validity = { badInput: false };
+    const controls = { '[data-response-limit]': field, '[data-response-apply]': apply };
+    main.querySelector = selector => controls[selector] || inertElement();
+    group.querySelector = selector => selector === '[data-model-role="main"]' ? main : null;
+    const prepare = doc => {
+        const nodes = { '[data-model-role]': main, '[data-model-role="main"]': main, '[data-model-role-group="main"]': group };
+        const root = doc.getElementById('root');
+        main.isConnected = true;
+        doc.getElementById('onboarding-model-roles').querySelector = selector =>
+            root.innerHTML.includes('id="onboarding-model-roles"') ? nodes[selector] || null : null;
+    };
+    const status = [], commands = [], reads = [], acks = [];
+    const offline = { status: 'offline', settings_application: stoppedSettingsApplication('offline') };
+    const route = { provider: 'local', model: 'local' };
+    const cap = { source: 'owner_ack', route_fp: 'saved-A-9000', max_output_tokens: 2048 };
+    const reply = body => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+    const fetch = async (url, init = {}) => {
+        const { pathname, searchParams } = new URL(url, 'http://fixture.test');
+        if (pathname === '/api/local-model/status') return new Promise(resolve => status.push(body => resolve(reply(body))));
+        if (['/api/local-model/start', '/api/local-model/stop'].includes(pathname)) {
+            return new Promise(resolve => commands.push({ pathname, body: JSON.parse(init.body || '{}'), done: () => resolve(reply({})) }));
+        }
+        if (searchParams.has('response_limit_preview')) {
+            reads.push([searchParams.get('role'), searchParams.get('local')]);
+            return reply({ route, response_limit: { ...cap } });
+        }
+        if (pathname === '/api/owner/capability-ack') {
+            const ack = JSON.parse(init.body);
+            acks.push(ack);
+            cap.max_output_tokens = ack.max_output_tokens;
+            return reply({ ok: true, ack: { ...cap } });
+        }
+        return reply({});
+    };
+    let poll;
+    const setInterval = (fn, ms) => { if (ms === 3000) poll = fn; return 1; };
+    const initialState = { ...BOOTSTRAP.initialState, mainModel: 'fixture/main', automaticModels: [],
+        localSource: '/models/A.gguf', localPort: 9000, localRoutingMode: 'all' };
+    await withWizard({ ...BOOTSTRAP, supportsLocalRuntimeControls: true, initialState }, 'local=pending-command', async ({ doc }) => {
+        const click = async id => { doc.getElementById(id).fire('click'); await settle(); };
+        await settle();
+        status.shift()(offline);
+        await settle();
+        await click('next-btn');
+        assert.deepEqual([field.value, field.disabled, apply.disabled], ['2048', false, false]);
+        assert.deepEqual(reads[0], ['main', 'true']);
+        await click('back-btn');
+        const before = reads.length;
+        const held = async (expectedReads = before) => {
+            assert.deepEqual([field.value, field.disabled, apply.disabled], ['', true, true]);
+            apply.fire('click'); await settle();
+            assert.deepEqual([reads.length, acks.length], [expectedReads, 0]);
+        };
+        poll(); await settle(); const beforeStart = status.shift();
+        await click('wizard-local-start');
+        const start = commands.shift();
+        assert.deepEqual([start.pathname, start.body.source, start.body.port], ['/api/local-model/start', '/models/A.gguf', 9000]);
+        await click('next-btn'); await held();
+        beforeStart(offline); await settle(); await held();
+        poll(); await settle(); status.shift()(offline); await settle(); await held();
+
+        await click('back-btn');
+        poll(); await settle(); status.shift()({ status: 'loading' }); await settle();
+        assert.equal(doc.getElementById('wizard-local-stop').disabled, false);
+        await click('wizard-local-stop');
+        const stop = commands.shift();
+        assert.equal(stop.pathname, '/api/local-model/stop');
+        await click('next-btn');
+        start.done(); await settle();
+        poll(); await settle(); const duringStop = status.shift();
+        await held();
+        stop.done(); await settle();
+        duringStop(offline); await settle(); await held();
+        status.shift()(offline); await settle();
+        assert.deepEqual([field.value, field.disabled, apply.disabled], ['2048', false, false]);
+
+        const readsBeforeError = reads.length;
+        const errorStatus = { status: 'error', error: 'Runtime unavailable' };
+        poll(); await settle();
+        status.shift()(errorStatus); await settle();
+        await held(readsBeforeError);
+        poll(); await settle();
+        status.shift()({ ...errorStatus, settings_application: stoppedSettingsApplication('error') }); await settle();
+        assert.deepEqual(reads.slice(readsBeforeError), [['main', 'true']]);
+        assert.deepEqual([field.value, field.disabled, apply.disabled], ['2048', false, false]);
+
+        field.value = '8192'; field.fire('input', { target: field }); apply.fire('click'); await settle();
+        assert.deepEqual(acks.map(({ provider, model, route_fp, max_output_tokens }) => [provider, model, route_fp, max_output_tokens]),
+            [['local', 'local', 'saved-A-9000', 8192]]);
+    }, { fetch, prepare, setInterval });
 });
 
 test('an answer that never arrives is unknown, and a failure recorded for the attempt reads like its reply', async () => {
@@ -968,8 +1147,9 @@ test('Summary says what an exhausted subscription quota does, with and without a
 // catalog and Light moves to Luna; a Main the owner set is sent as set, and nothing is proposed beside it.
 // Review r2 (Carbon R2-MAJOR-1): slots are blanked only beside a Main that is itself asked again or blank (the server
 // proposes nothing beside the owner's Main, so the limits must be computed for the slots as held).
-// Review r3 (Astra R3-1): an adoption reloads the roles editor, so once the owner edits any role nothing is asked
-// again or adopted: the draft goes as held and an edit in progress is never reloaded away.
+// After #3833, ownership is per slot, not a coarse Models-step flag. An untouched
+// slot still takes a later proposal in place while an edited one is kept; the preview blanks only the slots still
+// holding a proposal, beside a Main asked again or blank.
 test('a slot still holding a preview\'s proposal takes the proposal of a changed catalog; a Main the owner set is kept', async () => {
     const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
     const [TEST, LUNA] = ['claudexor::codex=gpt-test', 'claudexor::codex=gpt-6-luna'];
@@ -1012,6 +1192,8 @@ test('a slot still holding a preview\'s proposal takes the proposal of a changed
     const last = proposed.previews.at(-1);
     assert.deepEqual([last.OUROBOROS_MODEL, last.OUROBOROS_MODEL_LIGHT], ['', ''], 'the preview\'s own proposals are asked again');
     assert.deepEqual([proposed.body.OUROBOROS_MODEL, proposed.body.OUROBOROS_MODEL_LIGHT], [TEST, LUNA]);
+    assert.ok(!proposed.previews.some((draft) => draft.OUROBOROS_MODEL === TEST),
+        'when the wizard accepts every proposal, the compiled roster and limits need no held read');
     const automaticModels = BOOTSTRAP.initialState.automaticModels.filter((key) => key !== 'mainModel');
     const kept = await finish('owner-main-kept', { mainModel: TEST, automaticModels });
     assert.ok(kept.previews.length > 0 && kept.previews.every((draft) => draft.OUROBOROS_MODEL === TEST), 'a set Main is sent as set');
@@ -1028,10 +1210,316 @@ test('a slot still holding a preview\'s proposal takes the proposal of a changed
     const visionEdited = await finish('owner-vision-edited', {}, edit('vision-model', OWNER_VISION));
     const held = visionEdited.previews.filter((draft) => draft.OUROBOROS_MODEL_VISION === OWNER_VISION);
     assert.ok(held.length > 0, 'a preview was asked after Vision was edited');
-    assert.ok(held.every((draft) => draft.OUROBOROS_MODEL === TEST && draft.OUROBOROS_MODEL_LIGHT === TEST), 'after an edit the draft is asked as held');
+    assert.ok(held.every((draft) => draft.OUROBOROS_MODEL === '' && draft.OUROBOROS_MODEL_LIGHT === ''),
+        'after an edit of Vision, the untouched Main and Light are asked again blank');
     assert.deepEqual([visionEdited.body.OUROBOROS_MODEL, visionEdited.body.OUROBOROS_MODEL_LIGHT, visionEdited.body.OUROBOROS_MODEL_VISION],
-        [TEST, TEST, OWNER_VISION], 'nothing is adopted over an edited Models step: Light stays as shown, Vision is the owner\'s');
+        [TEST, LUNA, OWNER_VISION], 'an untouched Light takes the updated catalog\'s proposal in place; Vision stays the owner\'s');
 });
+
+test('the first Main proposal lands after a Vision edit without applying the stale preview', async () => {
+    const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
+    const main = subscription.preview.model_settings.OUROBOROS_MODEL;
+    const vision = 'claudexor::codex=vision-owner';
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const reply = (body) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+    const preview = (label, model_settings = {}) => reply({
+        ...subscription.preview, ok: true, model_settings,
+        available_subagents: { ...subscription.preview.available_subagents,
+            items: [{ ...subscription.preview.available_subagents.items[0], recommended_use: `${label} reviewer` }] },
+        known_spend_gaps: [`${label} limit`], partly_counted_spend: [],
+    });
+    const held = [], retried = [], posted = [];
+    let phase = 'baseline';
+    const fetch = async (url, init = {}) => {
+        const path = String(url);
+        if (path === '/api/claudexor/status') return reply(subscription.status);
+        if (path.startsWith('/api/model-catalog') || path.startsWith('/api/onboarding/model-catalog')) return reply(subscription.catalog);
+        if (path === '/api/onboarding/complete') {
+            posted.push(JSON.parse(init.body));
+            return reply({ ok: true, runtime_mode: 'advanced', restart_required: false });
+        }
+        if (path !== '/api/onboarding/subagents/preview') return reply({});
+        const draft = JSON.parse(init.body);
+        if (phase === 'held' || phase === 'retry') {
+            return new Promise((release) => (phase === 'held' ? held : retried).push({ draft, release }));
+        }
+        return phase === 'baseline' ? preview('Baseline') : preview('Current', { OUROBOROS_MODEL: main });
+    };
+    const bootstrap = { ...BOOTSTRAP, freshInstall: true,
+        initialState: { ...BOOTSTRAP.initialState, mainModel: '' },
+        modelDefaults: { ...BOOTSTRAP.modelDefaults, openrouter: { ...BOOTSTRAP.modelDefaults.openrouter, main: '' } } };
+    await withWizard(bootstrap, 'first-main-proposal-after-vision-edit', async ({ doc }) => {
+        const el = (id) => doc.getElementById(id);
+        const click = async () => { el('next-btn').fire('click'); await settle(); };
+        const roster = () => el('onboarding-available-subagents').innerHTML;
+        const limits = () => el('budget-gaps').textContent;
+        await settle();
+        phase = 'held';
+        await click(); // Accounts → Models, without the first Main proposal.
+        assert.match(el('root').innerHTML, /id="onboarding-model-roles"/);
+        assert.ok(held.length > 0);
+        assert.ok(held.every(({ draft }) => draft.OUROBOROS_MODEL === '' && draft.OUROBOROS_MODEL_VISION === ''));
+        assert.equal(el('next-btn').disabled, true);
+        el('vision-model').value = vision;
+        el('vision-model').fire('input');
+        phase = 'retry';
+        for (const { release } of held) release(preview('Stale', { OUROBOROS_MODEL: 'claudexor::codex=stale-main' }));
+        await settle();
+        assert.equal(retried.length, 1, 'settling the invalidated preview asks again without another click');
+        assert.deepEqual([retried[0].draft.OUROBOROS_MODEL, retried[0].draft.OUROBOROS_MODEL_VISION], ['', vision]);
+        assert.doesNotMatch(roster(), /Stale reviewer/);
+        assert.doesNotMatch(limits(), /Stale limit/);
+        assert.equal(el('next-btn').disabled, true, 'the stale Main did not land');
+        phase = 'current';
+        retried[0].release(preview('Current', { OUROBOROS_MODEL: main }));
+        await settle();
+        assert.match(roster(), /Current reviewer/);
+        assert.match(limits(), /Current limit/);
+        assert.equal(el('next-btn').disabled, false, 'the first current proposal unlocks Models');
+        for (const _step of bootstrap.stepOrder.slice(1)) await click();
+    }, { fetch });
+    assert.equal(posted.length, 1);
+    assert.deepEqual([posted[0].OUROBOROS_MODEL, posted[0].OUROBOROS_MODEL_VISION], [main, vision]);
+    assert.deepEqual(posted[0].OUROBOROS_SUBAGENTS.items.map((item) => item.recommended_use), ['Current reviewer']);
+});
+
+// A draft the preview refused (400) while Main awaits its first proposal is asked again by the next model
+// edit, since Continue cannot ask while Main is blank. Here the refusal follows what was posted, a Vision context
+// window of -1, and the override cleared to Auto posts the editor's whole map, empty. An engine that did not answer
+// (503) is asked again by no edit, also when its refusal settles after one: it stands for the edited draft too.
+for (const [status, code] of [[400, 'invalid_onboarding_settings'], [503, 'daemon_unavailable']]) {
+test(`after a ${status} preview, a model edit ${status === 400 ? 'asks again' : 'asks nothing'} while Main awaits its first proposal`, async () => {
+    const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
+    const main = subscription.preview.model_settings.OUROBOROS_MODEL;
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const reply = (body, answer = 200) => ({ ok: answer < 400, status: answer, json: async () => body, text: async () => JSON.stringify(body) });
+    const preview = (model_settings = {}) => reply({ ...subscription.preview, ok: true, model_settings });
+    const refusal = reply({ ok: false, error: 'Not prepared in this test.', code, detail: 'Not prepared in this test.', can_skip: status === 503 }, status);
+    const held = [], sent = [];
+    let phase = 'baseline';
+    const fetch = async (url, init = {}) => {
+        const path = String(url);
+        if (path === '/api/claudexor/status') return reply(subscription.status);
+        if (path.startsWith('/api/model-catalog') || path.startsWith('/api/onboarding/model-catalog')) return reply(subscription.catalog);
+        if (path !== '/api/onboarding/subagents/preview') return reply({});
+        if (phase === 'baseline') return preview();
+        if (phase === 'held') return new Promise((release) => held.push(release));
+        const draft = JSON.parse(init.body);
+        sent.push(draft);
+        if (draft.skipSubscriptionPresets) return preview();  // finishing without agent defaults asks no engine
+        // Refused for what was posted: a negative context window, or any draft while the engine is away (503).
+        return status === 503 || (draft.OUROBOROS_MODEL_CONTEXT_WINDOWS?.vision ?? 0) < 0 ? refusal : preview({ OUROBOROS_MODEL: main });
+    };
+    // The stand-in keeps the Vision row, and its context window field, where the roles editor binds them.
+    const windowField = inertElement(), visionRow = inertElement(), visionGroup = inertElement();
+    visionRow.querySelector = (selector) => (selector === '[data-model-role-context]' ? windowField : inertElement());
+    visionGroup.querySelector = (selector) => (selector === '[data-model-role="vision"]' ? visionRow : inertElement());
+    const prepare = (doc) => {
+        const nodes = { '[data-model-role-group="vision"]': visionGroup, '[data-model-role="vision"]': visionRow };
+        doc.getElementById('onboarding-model-roles').querySelector = (selector) => nodes[selector] || inertElement();
+    };
+    const bootstrap = { ...BOOTSTRAP, freshInstall: true,
+        initialState: { ...BOOTSTRAP.initialState, mainModel: '' },
+        modelDefaults: { ...BOOTSTRAP.modelDefaults, openrouter: { ...BOOTSTRAP.modelDefaults.openrouter, main: '' } } };
+    await withWizard(bootstrap, `refused-preview-then-edit-${status}`, async ({ doc }) => {
+        const el = (id) => doc.getElementById(id);
+        const editVision = (value) => { el('vision-model').value = value; el('vision-model').fire('input'); };
+        const editWindow = (value) => { windowField.value = value; windowField.fire('input', { target: windowField }); };
+        await settle();
+        phase = 'held';
+        el('next-btn').fire('click'); await settle();  // Accounts → Models, the first Main proposal in flight
+        if (status === 400) editWindow('-1'); else editVision('claudexor::codex=vision-first');
+        phase = 'live';
+        for (const release of held) release(status === 400 ? preview({ OUROBOROS_MODEL: 'claudexor::codex=stale-main' }) : refusal);
+        await settle();
+        if (status === 400) {
+            assert.equal(sent.length, 1, 'the invalidated preview asked once more, and that ask was refused');
+            assert.deepEqual(sent[0].OUROBOROS_MODEL_CONTEXT_WINDOWS, { vision: -1 });
+            assert.equal(el('next-btn').disabled, true, 'Main is still blank');
+            editWindow(''); await settle();  // back to Auto
+            assert.equal(sent.length, 2, 'the edit after the refused draft asks again, without a click');
+            assert.deepEqual([sent[1].OUROBOROS_MODEL, sent[1].OUROBOROS_MODEL_CONTEXT_WINDOWS], ['', {}], 'the cleared override left the draft');
+            assert.equal(el('next-btn').disabled, false, 'the first Main proposal landed');
+        } else {
+            assert.equal(sent.length, 0, 'a refusal settling after an edit is not asked again for the edited draft');
+            assert.doesNotMatch(el('root').innerHTML, /skip-presets-btn/, 'Models draws no recovery (the stand-in answers any id)');
+            editVision('claudexor::codex=vision-corrected'); await settle();
+            assert.equal(sent.length, 0, 'a provider\'s failure is not asked again by an edit');
+            assert.equal(el('next-btn').disabled, true);
+            // A Main typed by hand leads on. The recovery stands on Summary, for the engine that still does not answer.
+            el('main-model').value = 'claudexor::codex=owner-main'; el('main-model').fire('input'); await settle();
+            for (const _step of bootstrap.stepOrder.slice(2)) { el('next-btn').fire('click'); await settle(); }
+            assert.match(el('root').innerHTML, /id="skip-presets-btn"[\s\S]*>Start Ouroboros</);
+            assert.equal(el('skip-presets-btn').hidden, false, 'it stands, with the offer to finish without agent defaults');
+            el('skip-presets-btn').fire('click'); await settle();
+            assert.equal(sent.at(-1).skipSubscriptionPresets, true);
+            assert.match(el('root').innerHTML, /data-recovery-note>Automatic subscription presets were skipped\./);
+        }
+    }, { fetch, prepare });
+});
+}
+
+// Setup's reads and a recorded Start. The preview answers as the server: what it offers is limited to the slots the
+// request names (`propose_models`) before the roster and limits are made for the request with it applied.
+const SHIPPED = BOOTSTRAP.modelDefaults.openrouter;
+const [TEST_MODEL, NEWER_MODEL, LUNA_MODEL] = ['gpt-test', 'gpt-newer', 'gpt-6-luna'].map((id) => `claudexor::codex=${id}`);
+// compile_model_settings: over a blank Main or the shipped one without its key, and a blank or shipped Light beside it.
+const offeredFor = (draft, main) => (draft.subscriptionsConnected && ['', SHIPPED.main].includes(draft.OUROBOROS_MODEL)
+    ? { OUROBOROS_MODEL: main, ...(['', SHIPPED.light].includes(draft.OUROBOROS_MODEL_LIGHT) ? { OUROBOROS_MODEL_LIGHT: LUNA_MODEL } : {}) } : {});
+function keptSetup(offer, hold = (_draft, answer) => answer) {
+    const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
+    const reply = (body) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+    const setup = { posted: [], drafts: [], connected: true,
+        location: { origin: 'http://127.0.0.1:8765', href: 'http://127.0.0.1:8765/onboarding', search: '', hash: '', pathname: '/onboarding', replace() {} } };
+    setup.fetch = async (url, init = {}) => {
+        const path = String(url);
+        if (path === '/api/onboarding/complete') {
+            setup.posted.push(JSON.parse(init.body));
+            return reply({ ok: true, runtime_mode: 'advanced', restart_required: false });
+        }
+        if (path === '/api/claudexor/status') return reply(setup.connected ? subscription.status : {
+            ...subscription.status, profiles: { ...subscription.status.profiles, profiles: [] } });
+        if (path.startsWith('/api/model-catalog') || path.startsWith('/api/onboarding/model-catalog')) return reply(subscription.catalog);
+        if (path !== '/api/onboarding/subagents/preview') return reply({});
+        const draft = JSON.parse(init.body);
+        setup.drafts.push(draft);
+        const model_settings = Object.fromEntries(Object.entries(offer(draft)).filter(([key]) => draft.propose_models.includes(key)));
+        const compiled = { ...draft, ...model_settings };
+        const made = `for ${compiled.OUROBOROS_MODEL || 'blank'} on ${compiled.OUROBOROS_MODEL_LIGHT || 'Main'}`;
+        return reply(await hold(draft, { ...subscription.preview, ok: true, model_settings,
+            known_spend_gaps: [`limits ${made}`], partly_counted_spend: [],
+            available_subagents: { ...subscription.preview.available_subagents,
+                items: [{ ...subscription.preview.available_subagents.items[0], recommended_use: `roster ${made}` }] } }));
+    };
+    return setup;
+}
+
+for (const scenario of ['local', 'cloud-again', 'disconnected']) {
+test(`${scenario}: subscription proposals leave local Vision and the held Main alone`, async () => {
+    const visionKey = 'OUROBOROS_MODEL_VISION';
+    const offeredVision = 'claudexor::codex=fixture-image';
+    const ownerVision = 'claudexor::codex=owner-vision';
+    const setup = keptSetup((draft) => {
+        const offered = offeredFor(draft, TEST_MODEL);
+        return offered.OUROBOROS_MODEL ? { ...offered, [visionKey]: offeredVision } : offered;
+    });
+    const bootstrap = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState,
+        localSource: '/models/local-test.gguf', localRoutingMode: 'all' } };
+    await withWizard(bootstrap, `preview-${scenario}`, async ({ doc }) => {
+        const el = (id) => doc.getElementById(id);
+        const click = async (id = 'next-btn') => { el(id).fire('click'); await settle(); };
+        const type = (id, value) => { el(id).value = value; el(id).fire('input'); };
+        await settle();
+        await click();  // Accounts → Models, with a real eligible Main proposal from the stub compiler.
+        const local = setup.drafts.filter((draft) => draft.subscriptionsConnected && draft.LOCAL_ROUTING_MODE === 'all');
+        assert.ok(local.some((draft) => draft.propose_models.includes('OUROBOROS_MODEL')));
+        assert.ok(local.every((draft) => !draft.propose_models.includes(visionKey) && draft[visionKey] === ''));
+        if (scenario === 'cloud-again') {
+            await click('back-btn');
+            type('local-source', '');
+            await click();
+            assert.ok(setup.drafts.some((draft) => draft.subscriptionsConnected
+                && draft.LOCAL_ROUTING_MODE === 'cloud' && draft.propose_models.includes(visionKey)));
+        } else if (scenario === 'disconnected') {
+            type('vision-model', ownerVision);
+        }
+        for (const _step of bootstrap.stepOrder.slice(2, -1)) await click();  // Models → Budget.
+        if (scenario === 'disconnected') {
+            const since = setup.drafts.length;
+            setup.connected = false;
+            await (await import('../modules/claudexor_status_store.js')).claudexorStatus.refresh();
+            await settle();
+            const lost = setup.drafts.slice(since).filter((draft) => !draft.subscriptionsConnected);
+            assert.ok(lost.length > 0, 'the loss of the last account recompiled the roster');
+            assert.ok(lost.every((draft) => draft.OUROBOROS_MODEL === TEST_MODEL
+                && draft.OUROBOROS_MODEL_LIGHT === LUNA_MODEL && draft[visionKey] === ownerVision));
+        }
+        await click();  // Budget → Summary.
+        await click();  // Start.
+    }, { fetch: setup.fetch, location: setup.location });
+    assert.equal(setup.posted.length, 1);
+    assert.equal(setup.posted[0].OUROBOROS_MODEL, TEST_MODEL);
+    assert.equal(setup.posted[0][visionKey], scenario === 'local' ? '' : scenario === 'cloud-again' ? offeredVision : ownerVision);
+});
+}
+
+// A kept Light, cleared or shipped, is compiled as kept in the one read. A slot asked again that the catalog no longer
+// fills keeps its last value, so exactly the held values are asked once more, with nothing proposed over them.
+for (const [query, light] of [['light-cleared', ''], ['light-shipped', SHIPPED.light], ['no-default', null]]) {
+    const noDefault = light === null;
+test(`${query}: roster and limits match the Main and Light saved by Start`, async () => {
+    const held = [];
+    let catalogChanged = false, hold = false;
+    // Both numbered catalog choices stay listed. Only the is_default fact is lost in the no-default phase.
+    const setup = keptSetup((draft) => (noDefault && catalogChanged ? {} : offeredFor(draft, catalogChanged ? NEWER_MODEL : TEST_MODEL)),
+        (draft, answer) => (hold && !draft.propose_models.length
+            ? new Promise((release) => held.push({ draft, release: () => release(answer) })) : answer));
+    const kept = light ? { lightModel: light, automaticModels: BOOTSTRAP.initialState.automaticModels.filter((key) => key !== 'lightModel') } : {};
+    const expected = noDefault ? [TEST_MODEL, LUNA_MODEL] : [NEWER_MODEL, light];
+    const made = `for ${expected[0]} on ${expected[1] || 'Main'}`;
+    const bootstrap = { ...BOOTSTRAP, freshInstall: true, initialState: { ...BOOTSTRAP.initialState, ...kept } };
+    await withWizard(bootstrap, `owner-${query}`, async ({ doc }) => {
+        const el = (id) => doc.getElementById(id);
+        const click = async () => { el('next-btn').fire('click'); await settle(); };
+        const shows = (text) => [el('onboarding-available-subagents').innerHTML.includes(`roster ${text}`),
+            el('budget-gaps').textContent.includes(`limits ${text}`)];
+        await settle();
+        await click();  // Accounts → Models
+        if (light === '') { el('light-model').value = ''; el('light-model').fire('input'); }
+        catalogChanged = hold = true;
+        await click();
+        if (noDefault) {
+            assert.ok(held.length > 0, 'exactly the held values are asked again');
+            assert.ok(held.every(({ draft }) => draft.OUROBOROS_MODEL === TEST_MODEL && draft.OUROBOROS_MODEL_LIGHT === LUNA_MODEL));
+            assert.deepEqual(shows('for blank on Main'), [false, false], 'never show the roster or limits of the blanked draft');
+            hold = false;
+            for (const { release } of held.splice(0)) release();
+            await settle();
+        }
+        assert.deepEqual(shows(made), [true, true]);
+        for (const _step of bootstrap.stepOrder.slice(2)) await click();
+    }, { fetch: setup.fetch, location: setup.location });
+    if (!noDefault) assert.ok(setup.drafts.every((draft) => draft.propose_models.length), 'a kept Light needs no second read');
+    assert.equal(setup.posted.length, 1, 'the walk reached Start');
+    assert.deepEqual([setup.posted[0].OUROBOROS_MODEL, setup.posted[0].OUROBOROS_MODEL_LIGHT], expected);
+    assert.deepEqual(setup.posted[0].OUROBOROS_SUBAGENTS.items.map((item) => item.recommended_use), [`roster ${made}`]);
+});
+}
+
+// A Main the owner keeps without access is asked as kept: Review & start reaches Summary, and only Start judges its
+// access. With every model on the local runtime the same Main is complete, and Start saves the roster made for it.
+for (const [query, kept, refusal] of [
+    ['shipped-main', { mainModel: SHIPPED.main }, 'Main uses OpenRouter, which has no configured access in this setup.'],
+    ['blank-main', { mainModel: '' }, 'Confirm the Main model before starting Ouroboros.'],
+    ['local-main', { mainModel: SHIPPED.main, localSource: '/models/local-test.gguf', localRoutingMode: 'all' }, ''],
+]) {
+test(`${query}: Review & start keeps Main as the owner left it, and only Start judges its access`, async () => {
+    const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
+    const initialState = { ...BOOTSTRAP.initialState, ...kept,
+        automaticModels: BOOTSTRAP.initialState.automaticModels.filter((key) => key !== 'mainModel') };
+    await withWizard({ ...BOOTSTRAP, initialState }, `kept-${query}`, async ({ doc }) => {
+        const el = (id) => doc.getElementById(id);
+        const click = async (id) => { el(id).fire('click'); await settle(); };
+        await settle();
+        await click('quick-start-btn');
+        assert.match(el('root').innerHTML, /data-consciousness-step/, 'Review & start left Accounts');
+        await click('next-btn');
+        await click('next-btn');   // Consciousness → Skills → Summary
+        assert.match(el('root').innerHTML, /id="skip-presets-btn"[\s\S]*>Start Ouroboros</);
+        assert.equal(el('skip-presets-btn').hidden, true, 'the preview answered: there is nothing to recover from');
+        await click('next-btn');
+        assert.equal(el('root').querySelector('.wizard-error').firstElementChild.textContent, refusal);
+    }, { fetch: setup.fetch, location: setup.location });
+    assert.ok(setup.drafts.every((draft) => draft.OUROBOROS_MODEL === kept.mainModel && !draft.propose_models.includes('OUROBOROS_MODEL')),
+        'the kept Main is never proposed over');
+    assert.equal(setup.posted.length, refusal ? 0 : 1);
+    if (!refusal) {
+        assert.deepEqual([setup.posted[0].OUROBOROS_MODEL, setup.posted[0].OUROBOROS_MODEL_LIGHT], [SHIPPED.main, LUNA_MODEL]);
+        assert.deepEqual(setup.posted[0].OUROBOROS_SUBAGENTS.items.map((item) => item.recommended_use),
+            [`roster for ${SHIPPED.main} on ${LUNA_MODEL}`]);
+    }
+});
+}
 
 // A full Retry with the second key is still in flight when Models reopens with the first key. Models reads only
 // that provider once under the restored key. Subsequent opens reuse it. A later account change reads descriptors

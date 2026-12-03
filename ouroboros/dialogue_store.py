@@ -1180,9 +1180,10 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
 
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
-                lower: int = 0, limit: Optional[int] = None, newest_first: bool = False) -> set:
-    """Indexed candidate coordinates, batched per column. No limit means the complete candidate union
-    (message dating orders it by event time); otherwise each column contributes at most ``limit``."""
+                lower: int = 0, limit: Optional[int] = None, newest_first: bool = False,
+                only: Optional[Iterable[int]] = None) -> set:
+    """Indexed candidate coordinates, batched per column, optionally within ``only`` (a page of another index). No limit
+    means the complete candidate union (message dating orders it by event time); else at most ``limit`` per column."""
     values: Dict[str, list] = {}
     for column, value in dict.fromkeys(tuple(keys)):
         if column not in _PROBE_INDEX:
@@ -1190,10 +1191,12 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
         if value is not None or column == "chat_id":  # the partial indexes hold only rows that carry the fact
             values.setdefault(column, []).append(value)
     found = set()
-    order, bounds = ("DESC" if newest_first else "ASC"), (_bound(before), lower)
-    tail = " AND seq<? AND seq>=?"
+    tail, bounds = " AND seq<? AND seq>=?", (_bound(before), lower)
+    if only is not None:
+        tail += " AND seq IN (SELECT value FROM json_each(?))"
+        bounds += (json.dumps(list(only)),)
     if limit is not None:
-        tail += f" ORDER BY seq {order} LIMIT ?"
+        tail += f" ORDER BY seq {'DESC' if newest_first else 'ASC'} LIMIT ?"
         bounds += (limit,)
     tail += ")"
     for column, listed in values.items() if limit is None or limit > 0 else ():
@@ -1210,7 +1213,7 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
         if column == "appearance":  # one seek per key of the derived index; absent before its first row
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'").fetchone():
                 found.update(json.loads(conn.execute(
-                    "SELECT json_group_array(seq) FROM (SELECT seq FROM room_appearances WHERE stream=? AND key IN "
+                    "SELECT json_group_array(seq) FROM (SELECT DISTINCT seq FROM room_appearances WHERE stream=? AND key IN "
                     "(SELECT value FROM json_each(?))" + tail, (stream, json.dumps(listed), *bounds)).fetchone()[0]))
             continue
         if None in listed:  # the chat-less rows, through the full room index
@@ -1358,7 +1361,7 @@ def annotation_sources(root: Any, message_ids: Iterable[str]) -> dict:
 
 
 def rows_by_identity(root: Any, chat_id: Optional[int], ts: str, *, stream: str = "chat") -> List[Row]:
-    """The rows of one chat stamped ``ts`` (a ``chat_chain`` row address's chat and time), in order."""
+    """The rows ``facts`` filed at ``(chat_id, ts)``, in order; a row's own key is ``chat_chain.row_slot``."""
     with transaction(root, write=False) as conn:
         records = conn.execute(f"{_SELECT} INDEXED BY dialogue_room_ts WHERE stream=? AND chat_id IS ? AND ts=? ORDER BY seq",
                                (stream, chat_id, ts)).fetchall()
