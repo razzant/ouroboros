@@ -766,7 +766,8 @@ def test_an_offer_waiting_for_quiet_is_answered_before_the_fact_is_written(host_
             wire.put({'type': 'response.output_audio.delta', 'response_id': wire.active, 'item_id': item,
                       'delta': base64.b64encode(b'\x01\x00' * 480).decode()})
             await run.wait(lambda: run.call.response_open)
-            await run.call.offer_fact(offer)  # what share_fact queues when the owner starts sharing
+            # What share_fact queues when the owner starts sharing, on the call's own loop (its locks live there).
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(run.call.offer_fact(offer), run.call.writer.get_loop()))
             wire.put({'type': 'response.output_audio_transcript.done', 'item_id': item, 'transcript': 'Answer R.'})
             wire.complete()  # R's receipt, the first past the window
             await run.wait(lambda: _told(wire.sent) == 1 and any(offer in json.dumps(e) for e in wire.sent), 60)
