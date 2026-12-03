@@ -140,3 +140,20 @@ def refusal_view(record: Any) -> dict:
     if not isinstance(record, dict) or not record:
         return {}
     return {key: value for key, value in record.items() if key in REFUSAL_VIEW_KEYS}
+
+
+def pause_by_text(fence: Any) -> str:
+    """Format who declared a Pause plus any distinct additional press words on the same fence."""
+    from ouroboros.control_actor import pause_author
+
+    author = pause_author(fence)
+    head = "Ouroboros" if author["actor"] == "ouroboros" else author["actor"]
+    parts = [f"{head}: {author['text']}" if head and author["text"] else head] if head else []
+    for press in (fence.get("other_presses") if isinstance(fence, dict) else None) or ():
+        extra = pause_author(press) if isinstance(press, dict) else {}
+        if extra.get("actor"):
+            ehead = "Ouroboros" if extra["actor"] == "ouroboros" else extra["actor"]
+            label = f"{ehead}: {extra['text']}" if extra.get("text") else ehead
+            if label not in parts:
+                parts.append(label)
+    return "; ".join(parts)

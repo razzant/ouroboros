@@ -889,8 +889,9 @@ def context_fit_event_fields(usage: Dict[str, Any], reply_usage: Optional[Dict[s
 
     est = int(usage.get("_context_prompt_estimate") or 0)
     actual = event_token_counts(reply_usage).get("prompt_tokens") if isinstance(reply_usage, dict) else None
-    delta = ({"actual_prompt_tokens": actual, "prompt_tokens_estimate_delta": actual - est}
-             if isinstance(actual, int) and actual > 0 and est > 0 else {})
+    known_actual = isinstance(actual, int) and not isinstance(actual, bool)
+    delta = ({"actual_prompt_tokens": actual, **({"prompt_tokens_estimate_delta": actual - est} if est > 0 else {})}
+             if known_actual else {})
     return {
         "context_route_fp": str(usage.get("_context_route_fp") or ""),
         "estimated_prompt_tokens": est, **delta,

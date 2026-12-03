@@ -644,45 +644,57 @@ def _sanitize_live_works_dict(live: Any) -> tuple[Any, bool]:
 
 
 def _sanitize_works_lines_block(block: str) -> tuple[str, bool]:
-    """Close any baked ``stop=`` / ``refusal=`` JSON payloads inside a shorter-form ``works_lines`` block."""
+    """Close any baked ``stop=`` / ``refusal=`` JSON payloads inside a shorter-form ``works_lines`` block.
+
+    Parses each ``- <task_id> key=JSON ...`` line left-to-right at real token boundaries so key
+    ordering and ``stop=`` substrings inside titles/focus strings never confuse the parser."""
     from ouroboros.work_stop_view import refusal_view, stop_view
 
     decoder = json.JSONDecoder()
+    projectors = {"stop": stop_view, "refusal": refusal_view}
     changed = False
     out_lines = []
     for line in block.split("\n"):
-        if not line.startswith("- ") or (" stop=" not in line and " refusal=" not in line):
+        if not line.startswith("- ") or ("stop=" not in line and "refusal=" not in line):
             out_lines.append(line)
             continue
-        rebuilt, pos = [], 0
-        for needle, projector in ((" stop=", stop_view), (" refusal=", refusal_view)):
-            while True:
-                idx = line.find(needle, pos)
-                if idx == -1:
-                    break
-                val_start = idx + len(needle)
-                try:
-                    raw_val, val_end = decoder.raw_decode(line, val_start)
-                except ValueError:
-                    break
-                if isinstance(raw_val, dict):
-                    projected = projector(raw_val)
-                    if projected != raw_val:
-                        changed = True
-                        rebuilt.append(line[pos:val_start])
-                        rebuilt.append(json.dumps(projected, ensure_ascii=False, separators=(",", ":")))
-                        pos = val_end
-                        continue
-                rebuilt.append(line[pos:val_end])
-                pos = val_end
-        if pos:
-            rebuilt.append(line[pos:])
-            line = "".join(rebuilt)
-        out_lines.append(line)
+        head_end = line.find(" ", 2)
+        if head_end == -1:
+            out_lines.append(line)
+            continue
+        rebuilt = [line[:head_end]]
+        pos, line_changed = head_end, False
+        n = len(line)
+        while pos < n:
+            if line[pos] != " ":
+                rebuilt.append(line[pos:])
+                break
+            eq = line.find("=", pos + 1)
+            if eq == -1:
+                rebuilt.append(line[pos:])
+                break
+            key = line[pos + 1:eq]
+            try:
+                raw_val, val_end = decoder.raw_decode(line, eq + 1)
+            except ValueError:
+                rebuilt.append(line[pos:])
+                break
+            projector = projectors.get(key)
+            if projector is not None and isinstance(raw_val, dict):
+                projected = projector(raw_val)
+                if projected != raw_val:
+                    rebuilt.append(f" {key}={json.dumps(projected, ensure_ascii=False, separators=(',', ':'))}")
+                    line_changed = changed = True
+                    pos = val_end
+                    continue
+            rebuilt.append(line[pos:val_end])
+            pos = val_end
+        out_lines.append("".join(rebuilt) if line_changed else line)
     return "\n".join(out_lines), changed
 
 
-def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smaller: bool) -> tuple[str, bool]:
+def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smaller: bool,
+                          operative: Optional[bool] = None) -> tuple[str, bool]:
     """Re-render the ``## Runtime context`` payload inside one system block from live or sanitized facts."""
     from ouroboros.live_works import WORKS_LINES_HEADING
 
@@ -699,8 +711,8 @@ def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smal
         return text, False
     tail = text[json_end:]
     lines_marker = f"\n\n{WORKS_LINES_HEADING}"
-    shorter = tail.startswith(lines_marker)
-    if shorter:
+    has_lines = tail.startswith(lines_marker)
+    if has_lines:
         after_heading = tail[len(lines_marker):]
         sep = after_heading.find("\n\n")
         payload_end = json_end + len(lines_marker) + (len(after_heading) if sep == -1 else sep)
@@ -708,10 +720,12 @@ def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smal
         payload_end = json_end
     old_slice = text[start:payload_end]
     baked_live = runtime_data.get("live_works_present")
+    compacted_other = isinstance(baked_live, dict) and isinstance(baked_live.get("other_live_work"), dict) and "counted_root_statuses" in baked_live["other_live_work"]
+    shorter = has_lines or (operative is True) or (operative is None and compacted_other)
     sanitized_live, baked_dirty = _sanitize_live_works_dict(baked_live)
     lines_dirty = False
     sanitized_slice = old_slice
-    if shorter:
+    if has_lines:
         lines_text = text[json_end:payload_end]
         clean_lines, lines_dirty = _sanitize_works_lines_block(lines_text)
         if baked_dirty or lines_dirty:
@@ -730,11 +744,13 @@ def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smal
             rendered = runtime_host_section({**runtime_data, "live_works_present": fresh_live})
             live_slice = rendered.operative_view if shorter and rendered.operative_view else rendered.full_text
     if only_if_smaller:
-        candidates = [c for c in (live_slice, sanitized_slice if (baked_dirty or lines_dirty) else None)
-                      if c is not None and len(c) < len(old_slice)]
-        if not candidates:
+        # Prefer fresh live facts whenever they shrink the overflowing request; fall back to sanitized capture only otherwise.
+        if live_slice is not None and len(live_slice) < len(old_slice):
+            chosen = live_slice
+        elif (baked_dirty or lines_dirty) and len(sanitized_slice) < len(old_slice):
+            chosen = sanitized_slice
+        else:
             return text, False
-        chosen = min(candidates, key=len)
     else:
         chosen = live_slice if live_slice is not None else (sanitized_slice if (baked_dirty or lines_dirty) else None)
         if chosen is None or chosen == old_slice:
@@ -750,57 +766,106 @@ def _live_works_if_readable(root: Any, *, exclude: str = "") -> Optional[dict]:
 
         live = live_works_present(root, exclude=exclude)
         obs = live.get("queue_snapshot") if isinstance(live, dict) else None
-        if isinstance(obs, dict) and obs.get("missing"):
+        if not (isinstance(obs, dict) and obs.get("fresh") is True):
             return None
         return live if isinstance(live, dict) and isinstance(live.get("works"), list) else None
     except Exception:
         return None
 
 
-def refresh_runtime_section_in_messages(messages: list, plan: Any = None, *, root: Any = None,
-                                        exclude: str = "", only_if_smaller: bool = False) -> tuple[Any, bool]:
-    """Re-render stale/bloated ``## Runtime context`` in ``messages[0]`` and ``plan.core`` at declared boundaries
-    (cold Resume and physical overflow recovery; owner 2026-12-03 Q6=A). Ordinary rounds never call this."""
-    if not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system":
-        return plan, False
-    fresh_live = _live_works_if_readable(root, exclude=exclude)
-    changed = False
-    content = messages[0].get("content")
+def _refresh_content(content: Any, *, fresh_live: Optional[dict], only_if_smaller: bool,
+                     operative: Optional[bool] = None) -> tuple[Any, bool]:
     if isinstance(content, str):
-        new_text, hit = _refresh_runtime_text(content, fresh_live=fresh_live, only_if_smaller=only_if_smaller)
-        if hit:
-            messages[0] = {**messages[0], "content": new_text}
-            changed = True
-    elif isinstance(content, list):
-        new_blocks = []
+        return _refresh_runtime_text(content, fresh_live=fresh_live, only_if_smaller=only_if_smaller, operative=operative)
+    if isinstance(content, list):
+        changed, new_blocks = False, []
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                new_text, hit = _refresh_runtime_text(block["text"], fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+                new_text, hit = _refresh_runtime_text(block["text"], fresh_live=fresh_live,
+                                                      only_if_smaller=only_if_smaller, operative=operative)
                 if hit:
                     new_blocks.append({**block, "text": new_text})
                     changed = True
                     continue
             new_blocks.append(block)
-        if changed:
-            messages[0] = {**messages[0], "content": new_blocks}
-    core = getattr(plan, "core", None)
-    if core is not None and getattr(core, "dynamic_sections", None):
+        return (new_blocks, True) if changed else (content, False)
+    return content, False
+
+
+def _refresh_projection(proj: Any, *, fresh_live: Optional[dict], only_if_smaller: bool) -> tuple[Any, bool]:
+    if proj is None or not isinstance(getattr(proj, "system_content_json", None), str):
+        return proj, False
+    from dataclasses import replace as _dc_replace
+
+    try:
+        content = json.loads(proj.system_content_json)
+    except (ValueError, TypeError):
+        return proj, False
+    operative = str(getattr(proj, "mode", "") or "") == "nano"
+    new_content, hit = _refresh_content(content, fresh_live=fresh_live, only_if_smaller=only_if_smaller, operative=operative)
+    if not hit:
+        return proj, False
+    new_json = json.dumps(new_content, ensure_ascii=False, sort_keys=True)
+    delta_tokens = (len(proj.system_content_json) - len(new_json)) // 4
+    est = max(0, int(getattr(proj, "estimated_tokens", 0) or 0) - delta_tokens)
+    cal = int(est * float(getattr(proj, "calibration_ratio", 1.0) or 1.0))
+    return _dc_replace(proj, system_content_json=new_json, estimated_tokens=est, calibrated_tokens=cal), True
+
+
+def refresh_runtime_section_in_messages(messages: list, plan: Any = None, *, root: Any = None,
+                                        exclude: str = "", only_if_smaller: bool = False) -> tuple[Any, bool]:
+    """Re-render stale/bloated ``## Runtime context`` in ``messages[0]`` and ``plan`` (core + projections) at
+    declared boundaries (cold Resume and physical overflow recovery; owner 2026-12-03 Q6=A). Ordinary rounds never call this."""
+    if not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system":
+        return plan, False
+    fresh_live = _live_works_if_readable(root, exclude=exclude)
+    new_content, changed = _refresh_content(messages[0].get("content"), fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+    if changed:
+        messages[0] = {**messages[0], "content": new_content}
+    if plan is not None:
         from dataclasses import replace as _dc_replace
 
-        updated_sections, core_changed = [], False
-        for part in core.dynamic_sections:
-            if getattr(part, "section_id", "") == "runtime":
-                new_full, hit_f = _refresh_runtime_text(part.full_text, fresh_live=fresh_live, only_if_smaller=only_if_smaller)
-                new_op, hit_o = (_refresh_runtime_text(part.operative_view, fresh_live=fresh_live, only_if_smaller=only_if_smaller)
-                                 if isinstance(part.operative_view, str) else (part.operative_view, False))
-                if hit_f or hit_o:
-                    updated_sections.append(_dc_replace(part, full_text=new_full, operative_view=new_op))
-                    core_changed = True
-                    continue
-            updated_sections.append(part)
-        if core_changed:
-            new_core = _dc_replace(core, dynamic_sections=tuple(updated_sections))
-            plan = _dc_replace(plan, core=new_core)
+        plan_updates: dict[str, Any] = {}
+        core = getattr(plan, "core", None)
+        if core is not None:
+            core_updates: dict[str, Any] = {}
+            if getattr(core, "dynamic_sections", None):
+                updated_sections, sec_changed = [], False
+                for part in core.dynamic_sections:
+                    if getattr(part, "section_id", "") == "runtime":
+                        new_full, hit_f = _refresh_runtime_text(part.full_text, fresh_live=fresh_live,
+                                                                only_if_smaller=only_if_smaller, operative=False)
+                        new_op, hit_o = (_refresh_runtime_text(part.operative_view, fresh_live=fresh_live,
+                                                               only_if_smaller=only_if_smaller, operative=True)
+                                         if isinstance(part.operative_view, str) else (part.operative_view, False))
+                        if hit_f or hit_o:
+                            updated_sections.append(_dc_replace(part, full_text=new_full, operative_view=new_op))
+                            sec_changed = True
+                            continue
+                    updated_sections.append(part)
+                if sec_changed:
+                    core_updates["dynamic_sections"] = tuple(updated_sections)
+            if isinstance(getattr(core, "dynamic_text", None), str) and "## Runtime context\n\n" in core.dynamic_text:
+                new_dyn, hit_d = _refresh_runtime_text(core.dynamic_text, fresh_live=fresh_live,
+                                                       only_if_smaller=only_if_smaller, operative=False)
+                if hit_d:
+                    core_updates["dynamic_text"] = new_dyn
+            if core_updates:
+                plan_updates["core"] = _dc_replace(core, **core_updates)
+        for attr in ("max_projection", "low_projection", "nano_projection"):
+            proj = getattr(plan, attr, None)
+            new_proj, hit_p = _refresh_projection(proj, fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+            if hit_p:
+                plan_updates[attr] = new_proj
+        fcn = getattr(plan, "first_contact_normal", None)
+        if isinstance(fcn, tuple) and len(fcn) == 5:
+            p0, h0 = _refresh_projection(fcn[0], fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+            p1, h1 = _refresh_projection(fcn[1], fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+            p2, h2 = _refresh_projection(fcn[2], fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+            if h0 or h1 or h2:
+                plan_updates["first_contact_normal"] = (p0, p1, p2, fcn[3], fcn[4])
+        if plan_updates:
+            plan = _dc_replace(plan, **plan_updates)
             changed = True
     return plan, changed
 
@@ -820,10 +885,13 @@ def refresh_runtime_for_overflow(ctx: Any) -> bool:
         ctx.messages, ctx.context_fit_plan, root=root, exclude=str(getattr(ctx, "task_id", "") or ""),
         only_if_smaller=True)
     if changed:
+        from ouroboros.transcript_prefix import rewrite_view
+
         ctx.context_fit_plan = plan
         if tool_ctx is not None:
             tool_ctx.context_fit_plan = plan
             tool_ctx.messages = ctx.messages
+            rewrite_view(tool_ctx, str(getattr(ctx, "task_id", "") or ""), "runtime_refresh", scope="system")
     return changed
 
 

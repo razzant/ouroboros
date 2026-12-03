@@ -64,6 +64,7 @@ _BULK_METADATA_KEYS = frozenset({
     "workspace_copy",
     "late_answer",
     "image_base64",
+    "input_manifest",
 })
 
 # Operational keys needed by web/modules/activity.js, chat.js, work_status.js, and CLI on queue rows.
@@ -79,6 +80,7 @@ _QUEUE_TASK_KEYS = frozenset({
 
 _QUEUE_METADATA_KEYS = frozenset({
     "root_task_id", "parent_task_id", "original_task_id", "project_id",
+    "timeout_retry_from", "delegation_role",
     "wake_cause", "origin", "source", "execution_transport",
 })
 
@@ -112,6 +114,8 @@ def compact_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
             continue
         if key == "metadata" and isinstance(value, dict):
             out[key] = _compact_metadata(value)
+        elif key == "artifact_bundle" and isinstance(value, dict):
+            out[key] = {"status": value["status"]} if "status" in value else {}
         elif key in ("budget_pause", "owner_pause", "stop") and isinstance(value, dict):
             out[key] = stop_view(value)
         elif key == "refusal" and isinstance(value, dict):
@@ -130,8 +134,10 @@ def _compact_queue_task(task: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(task.get("metadata"), dict):
         meta = {k: task["metadata"][k] for k in task["metadata"] if k in _QUEUE_METADATA_KEYS}
         cont = task["metadata"].get("continuation")
-        if isinstance(cont, dict) and cont.get("predecessor_task_id"):
-            meta["continuation"] = {"predecessor_task_id": cont["predecessor_task_id"]}
+        if isinstance(cont, dict):
+            edges = {k: cont[k] for k in ("predecessor_task_id", "work_id", "work_name") if cont.get(k)}
+            if edges:
+                meta["continuation"] = edges
         if meta:
             out["metadata"] = meta
     return out
@@ -155,6 +161,8 @@ def compact_queue_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
         out[lane] = compact_rows
     if isinstance(out.get("budget_root_fences"), list):
         out["budget_root_fences"] = [
-            stop_view(fence) if isinstance(fence, dict) else fence for fence in out["budget_root_fences"]
+            ({**({"root_task_id": fence["root_task_id"]} if fence.get("root_task_id") else {}), **stop_view(fence)}
+             if isinstance(fence, dict) else fence)
+            for fence in out["budget_root_fences"]
         ]
     return out

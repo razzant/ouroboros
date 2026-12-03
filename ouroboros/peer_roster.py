@@ -40,7 +40,6 @@ import pathlib
 from typing import Any, Dict, List, Optional
 
 from ouroboros.context_budget import bound_host_row
-from ouroboros.control_actor import pause_author
 from ouroboros.dialogue_provenance import is_presence_task, presence_caller_binding
 from ouroboros.focus import compact_focus, focus_fingerprint
 from ouroboros.live_works import HEAD_INTRO, head_base, head_works
@@ -182,12 +181,7 @@ def _owner_wait_fact(wait: Dict[str, Any]) -> Dict[str, Any]:
     return fact
 
 
-def _pause_by(fence: Any) -> str:
-    """Who declared the tree's Pause, in words, read as the owner's card reads it (``control_actor.pause_author``):
-    ``owner`` or ``Ouroboros``, then the words the press recorded, whoever declared it; ``""`` when it declared nobody."""
-    author = pause_author(fence)
-    head = "Ouroboros" if author["actor"] == "ouroboros" else author["actor"]
-    return f"{head}: {author['text']}" if head and author["text"] else head
+from ouroboros.work_stop_view import pause_by_text as _pause_by
 
 
 def _pause_fact(pause: Dict[str, Any], fence: Any) -> Dict[str, Any]:

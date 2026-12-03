@@ -116,6 +116,9 @@ def _check_budget_limits(
         finish_reason = f"{phrase} {STEPS['raise_total_budget']}"
         accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
         accumulated_usage["reason_code"] = "budget_exhausted"
+        if own_stop:
+            from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
+            accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
         if ctx.round_idx <= 1 and not accumulated_usage.get("rounds"):
             accumulated_usage["host_notice_row"] = {"text": phrase, "record": finish_reason, **fields(
                 "budget_exhausted", step="raise_total_budget", details="setting: TOTAL_BUDGET")}
@@ -127,7 +130,8 @@ def _check_budget_limits(
         if own_stop:
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             _loop()._finalize_forced_services(ctx, trace)
-            return _loop()._forced_fallback_result(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback")
+            return _loop()._forced_fallback_result(ctx, trace, finish_reason, "budget_exhausted",
+                                                   source="budget_host_fallback", host_words=True)
         # After real work the exhaustion is an exact PAUSE (#1196), not a wrap-up call.
         budget_pause.request_pause(ctx, rail=budget_pause.RAIL_GLOBAL_EXHAUSTED, scope="global", reason_text=finish_reason)
         return _loop()._forced_final_answer(
@@ -290,7 +294,7 @@ def _check_budget_limits(
         )
         accumulated_usage["cost_stop_spend_basis"] = spend_basis
         from ouroboros.consciousness_hold import own_clock_spending_stop
-        own_stop = own_clock_spending_stop(tool_ctx, budget_pause.RAIL_GRACEFUL_CEILING, pause_scope)
+        own_stop = own_clock_spending_stop(tool_ctx, budget_pause.RAIL_GRACEFUL_CEILING, pause_scope, cost_ceiling=cost_ceiling)
         if not own_stop:
             budget_pause.request_pause(ctx, rail=budget_pause.RAIL_GRACEFUL_CEILING,
                                        scope=pause_scope, reason_text=finish_reason, context_view=continuation_view)
@@ -298,7 +302,8 @@ def _check_budget_limits(
             accumulated_usage.update(execution_status="cancelled" if own_stop else "failed", reason_code="budget_exhausted")
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             _loop()._finalize_forced_services(ctx, trace)
-            return _loop()._forced_fallback_result(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback")
+            return _loop()._forced_fallback_result(ctx, trace, finish_reason, "budget_exhausted",
+                                                   source="budget_host_fallback", **({"host_words": True} if own_stop else {}))
         return _loop()._forced_final_answer(
             ctx,
             prompt=f"[BUDGET LIMIT] {finish_reason} {_loop()._FORCED_BEST_EFFORT_TAIL}",
@@ -561,6 +566,9 @@ def _handle_budget_exceeded(
         resource_limit["exact_pause_unavailable"] = str(ctx.accumulated_usage.get("exact_pause_unavailable") or "")
     ctx.accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
     ctx.accumulated_usage["reason_code"] = "budget_exhausted"
+    if own_stop:
+        from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
+        ctx.accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
     ctx.accumulated_usage["resource_limit"] = resource_limit
     ctx.llm_trace["resource_limit"] = resource_limit
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
@@ -571,6 +579,7 @@ def _handle_budget_exceeded(
         scope == "root"
         and ctx.event_queue is not None
         and not direct_chat
+        and not own_stop
     ):
         try:
             ctx.event_queue.put_nowait({

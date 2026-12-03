@@ -246,12 +246,12 @@ def _start_of(own: dict) -> dict:
         return {}
 
 
-def own_clock_spending_stop(tool_ctx: Any, rail: str, scope: str = "") -> bool:
+def own_clock_spending_stop(tool_ctx: Any, rail: str, scope: str = "", *, cost_ceiling: Any = None) -> bool:
     """Whether an own-clock consciousness wake ends as ``Stopped`` on a spending limit instead of parking.
 
     Applies ONLY to the wake root itself on Total budget or rolling-24h consciousness allowance.
-    Owner Pause, Restart, Panic, technical/authority pauses, model sleep, delegated children, and
-    standalone per-task cost caps keep parking as before (owner 2026-12-03 Q3=A).
+    Owner Pause, Restart, Panic, technical/authority pauses, model sleep, delegated children,
+    lifted producer allowances, and lowered/standalone per-task cost caps keep parking as before (Q3=A).
     """
     from ouroboros.budget_pause import RAIL_DISPATCH_REFUSED, RAIL_GLOBAL_EXHAUSTED, RAIL_GRACEFUL_CEILING
     from ouroboros.consciousness_authority import is_own_clock_wake
@@ -267,8 +267,22 @@ def own_clock_spending_stop(tool_ctx: Any, rail: str, scope: str = "") -> bool:
         return False
     if rail == RAIL_GLOBAL_EXHAUSTED or (rail == RAIL_DISPATCH_REFUSED and scope == "global"):
         return True
-    source = str((metadata.get("root_cost_ceiling_source") if isinstance(metadata, dict) else "") or "")
-    return rail in {RAIL_GRACEFUL_CEILING, RAIL_DISPATCH_REFUSED} and source in {"allowance", "both"}
+    if not isinstance(metadata, dict) or isinstance(metadata.get("producer_allowance_lifted"), dict):
+        return False
+    source = str(metadata.get("root_cost_ceiling_source") or "")
+    if rail not in {RAIL_GRACEFUL_CEILING, RAIL_DISPATCH_REFUSED} or source not in {"allowance", "both"}:
+        return False
+    # A hard per-task cap lowered below the rolling allowance keeps its owner Resume door (Astra B2).
+    ceiling = cost_ceiling if cost_ceiling is not None else getattr(tool_ctx, "_cost_ceiling", None)
+    if ceiling is not None:
+        cap = getattr(ceiling, "root_cap_usd", None)
+        allow = getattr(ceiling, "ceiling_usd", None)
+        if isinstance(cap, (int, float)) and cap > 0 and isinstance(allow, (int, float)) and cap < allow:
+            return False
+    if rail == RAIL_DISPATCH_REFUSED and scope == "root":
+        # A physical root-scope ledger refusal only fires on root_limit_usd (per-task cap), not on producer allowance.
+        return False
+    return True
 
 
 def is_budget_stopped_wake(row: Any) -> bool:

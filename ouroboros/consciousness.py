@@ -480,9 +480,10 @@ class BackgroundConsciousness:
             log.debug("Own wake %s is unreadable; its terminal stays unknown", task_id, exc_info=True)
             self._note_continuity(task_id, None)
             return False
+        from ouroboros.consciousness_hold import is_budget_stopped_wake
         ok = pooled_terminal_ok(row)
-        if ok is None or row.get("status") == "cancelled":
-            self._note_continuity(task_id, row)  # the next start replaces it
+        if ok is None or (row.get("status") == "cancelled" and not is_budget_stopped_wake(row)):
+            self._note_continuity(task_id, row)
             return False
         if task_settlement_liveness(task_id) is not False:
             return True

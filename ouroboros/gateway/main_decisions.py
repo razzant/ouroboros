@@ -30,7 +30,7 @@ _ATTENTION_ACTIVITY_KEYS = frozenset({
     "stop", "refusal", "live", "finishing_reviews", "late_work",
     "can_resume", "close_expired", "deadline_expired", "cancelable",
     "presence_pause", "model_activity", "context_attempt",
-    "model", "reasoning_effort", "use_local", "lead_model", "lead_route",
+    "model", "reasoning_effort", "use_local", "lead", "processing", "last_resume",
 })
 
 

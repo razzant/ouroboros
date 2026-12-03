@@ -645,13 +645,15 @@ def pausing_envelopes(root):
                                 "WHERE budget_pause_state<>'' AND budget_pause_state='pausing' AND control_valid=1")
         saved = {}
         for task_id, facts in rows:
-            pause = json.loads(facts)
-            if not pause.get("source_ref"):
+            try:
+                pause = json.loads(facts)
+            except (ValueError, TypeError):
                 continue
-            task = pause.get("park_task")
-            if not isinstance(task, dict):
-                body = txn.load(task_id) or {}
-                task = body.get("park_task") or {}
+            if not isinstance(pause, dict) or not pause.get("source_ref"):
+                continue
+            body, fault = own_document(task_id, txn.body_text(task_id))
+            sibling = body.get("park_task") if not fault and isinstance(body, dict) else None
+            task = sibling if isinstance(sibling, dict) and sibling else pause.get("park_task")
             if isinstance(task, dict) and task.get("id") == task_id and task.get("_is_direct_chat"):
                 saved[task_id] = task
     return saved

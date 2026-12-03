@@ -826,19 +826,23 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
             text = hold_text()
             record_held_task(agent.env.drive_root, task, text, **origin)
         elif stopped or exhausted:
+            from ouroboros.consciousness_authority import is_own_clock_wake
             from ouroboros.outcomes import infra_failed_axes
+            from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
             from ouroboros.subagents import effort_result_fields
             from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
 
+            own_stop = exhausted and is_own_clock_wake(metadata)
             notice = {} if stopped else _budget_spent_notice()
             text = "⏹ The owner stopped this chat turn before it started; no work was done." if stopped else notice["text"]
             write_task_result(
-                agent.env.drive_root, task_id, STATUS_CANCELLED if stopped else STATUS_FAILED,
+                agent.env.drive_root, task_id, STATUS_CANCELLED if (stopped or own_stop) else STATUS_FAILED,
                 _field_projector=lambda current, incoming: (None if current.get("status") in _TRULY_TERMINAL_STATUSES
                                                             else incoming),
                 _terminal_observed=True, result=notice.get("record") or text, reason_code=control, metadata=metadata,
-                outcome_axes=infra_failed_axes(control, lifecycle="cancelled" if stopped else "failed",
+                outcome_axes=infra_failed_axes(control, lifecycle="cancelled" if (stopped or own_stop) else "failed",
                                                review_trigger="before_task_start"),
+                **({"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE} if own_stop else {}),
                 **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
                 **origin, **effort_result_fields(task))
         else:

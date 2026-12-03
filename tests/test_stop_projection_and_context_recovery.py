@@ -116,6 +116,7 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
 
     row = {
         "task_id": "t1", "status": "completed", "result": "Final answer kept for CLI",
+        "artifact_bundle": {"status": "complete", "records": [{"path": "a.txt", "sha256": "x" * 50000}]},
         "swarm_receipt": {"huge": "a" * 50000}, "promotion_intent": {"huge": "b" * 50000},
         "mutation_evidence": {"huge": "c" * 50000}, "plan_record": {"huge": "d" * 50000},
         "held_owner_messages": [{"text": "e" * 50000}], "work_order_room_words": "f" * 50000,
@@ -123,35 +124,42 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
         "budget_pause": {"state": "paused", "reason": "budget", "park_task": {"text": "h" * 50000}},
         "metadata": {
             "wake_cause": "own_clock", "wake_observation": {"projection_text": "i" * 50000},
-            "task_contract": {"objective": "j" * 50000},
+            "task_contract": {"objective": "j" * 50000}, "input_manifest": {"files": ["z" * 50000]},
             "continuation": {"predecessor_task_id": "p0", "owner_sources": ["k" * 50000]},
         },
     }
     compact = compact_list_row(row)
     assert compact["result"] == "Final answer kept for CLI"
+    assert compact["artifact_bundle"] == {"status": "complete"}
     assert compact["metadata"]["wake_cause"] == "own_clock"
     assert compact["metadata"]["continuation"] == {"predecessor_task_id": "p0"}
-    assert "park_task" not in compact["budget_pause"]
+    assert "park_task" not in compact["budget_pause"] and "input_manifest" not in compact["metadata"]
     for dropped in ("swarm_receipt", "promotion_intent", "mutation_evidence", "plan_record",
                     "held_owner_messages", "work_order_room_words", "park_task"):
         assert dropped not in compact
     assert "wake_observation" not in compact["metadata"] and "task_contract" not in compact["metadata"]
 
     q = compact_queue_snapshot({
-        "ts": "2026-12-03T10:00:00Z", "running": [], "pending": [{
+        "ts": "2026-12-03T10:00:00Z", "running": [], "budget_root_fences": [
+            {"root_task_id": "root-1", "fence_id": "f1", "status": "paused", "cause": "owner_pause", "park_task": "leak"},
+        ], "pending": [{
             "id": "t1", "attempt": 1, "task": {
                 "id": "t1", "suggested_name": "Work 1", "description": "Do thing",
                 "project_admission_hold": {"label": "Waiting", "reason": "project"},
                 "_budget_pause_hold": {"reason": "continuation_writer_unsettled", "blockers": ["b1"], "park_task": "x" * 10000},
                 "task_contract": {"objective": "huge" * 10000}, "work_order_room_words": "huge" * 10000,
-                "metadata": {"wake_observation": "huge" * 10000, "continuation": {"predecessor_task_id": "p0", "owner_sources": ["z" * 10000]}},
+                "metadata": {"wake_observation": "huge" * 10000, "delegation_role": "subagent", "timeout_retry_from": "t0",
+                             "continuation": {"predecessor_task_id": "p0", "work_id": "w0", "work_name": "Ship release",
+                                              "owner_sources": ["z" * 10000]}},
             },
         }],
     })
+    assert q["budget_root_fences"][0]["root_task_id"] == "root-1" and "park_task" not in q["budget_root_fences"][0]
     t = q["pending"][0]["task"]
     assert t["suggested_name"] == "Work 1" and t["project_admission_hold"]["reason"] == "project"
     assert t["_budget_pause_hold"] == {"reason": "continuation_writer_unsettled", "blockers": ["b1"]}
-    assert t["metadata"] == {"continuation": {"predecessor_task_id": "p0"}}
+    assert t["metadata"] == {"delegation_role": "subagent", "timeout_retry_from": "t0",
+                             "continuation": {"predecessor_task_id": "p0", "work_id": "w0", "work_name": "Ship release"}}
     assert "task_contract" not in t and "work_order_room_words" not in t
 
 
@@ -163,6 +171,8 @@ def test_estimate_delta_logging_and_dominant_host_section_disclosure():
     assert fields["estimated_prompt_tokens"] == 991711
     assert fields["actual_prompt_tokens"] == 992376
     assert fields["prompt_tokens_estimate_delta"] == 665
+    zero_reply = context_fit_event_fields({"_context_prompt_estimate": 3000}, {"prompt_tokens": 0})
+    assert zero_reply["actual_prompt_tokens"] == 0 and zero_reply["prompt_tokens_estimate_delta"] == -3000
     no_reply = context_fit_event_fields({"_context_prompt_estimate": 5000})
     assert "actual_prompt_tokens" not in no_reply and "prompt_tokens_estimate_delta" not in no_reply
 
@@ -189,7 +199,14 @@ def test_own_clock_spending_stop_policy_and_observation_cursor_preservation(tmp_
     assert own_clock_spending_stop(own_ctx, bp.RAIL_GLOBAL_EXHAUSTED, "global") is True
     assert own_clock_spending_stop(own_ctx, bp.RAIL_GRACEFUL_CEILING, "root") is True
     assert own_clock_spending_stop(own_ctx, bp.RAIL_DISPATCH_REFUSED, "global") is True
-    assert own_clock_spending_stop(own_ctx, bp.RAIL_DISPATCH_REFUSED, "root") is True
+    # Physical root-scope refusal fires on root_limit_usd (per-task cap), so it keeps parking.
+    assert own_clock_spending_stop(own_ctx, bp.RAIL_DISPATCH_REFUSED, "root") is False
+    # Lowered per-task cap below rolling allowance or lifted producer allowance keeps parking.
+    lowered = SimpleNamespace(root_cap_usd=2.0, ceiling_usd=10.0)
+    assert own_clock_spending_stop(own_ctx, bp.RAIL_GRACEFUL_CEILING, "root", cost_ceiling=lowered) is False
+    lifted_ctx = SimpleNamespace(task_id="w3", root_task_id="w3",
+                                 task_metadata={**own_meta, "producer_allowance_lifted": {"at": "2026-12-03"}})
+    assert own_clock_spending_stop(lifted_ctx, bp.RAIL_GRACEFUL_CEILING, "root") is False
     # Negative direction: owner pause, sleep, authority, children, per-task-cap-only, and ordinary tasks keep parking.
     assert own_clock_spending_stop(own_ctx, bp.RAIL_OWNER_PAUSE, "root") is False
     assert own_clock_spending_stop(own_ctx, bp.RAIL_MODEL_SLEEP, "task") is False
@@ -199,15 +216,33 @@ def test_own_clock_spending_stop_policy_and_observation_cursor_preservation(tmp_
     assert own_clock_spending_stop(cap_only_ctx, bp.RAIL_GLOBAL_EXHAUSTED, "global") is True
     assert own_clock_spending_stop(user_ctx, bp.RAIL_GLOBAL_EXHAUSTED, "global") is False
 
-    # _settle_wake on a budget-stopped wake keeps OBSERVATION_STATE_KEY unadvanced and resets backoff.
+    # End-to-end production pipeline: derive_loop_outcome -> _durable_terminal_status -> _store_task_result -> _settle_wake.
+    from ouroboros.agent_task_pipeline import _durable_terminal_status
+    from ouroboros.consciousness_wake import wake_authorship
+    from ouroboros.outcomes import derive_loop_outcome
+    from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
+    from ouroboros.project_dialogue import outcome_phase
+
+    env = SimpleNamespace(drive_root=tmp_path)
+    usage = {"execution_status": "cancelled", "reason_code": "budget_exhausted", "terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE}
+    derived = derive_loop_outcome("Background consciousness wake-up stopped at spending limit.", usage, {})
+    exec_status = derived["outcome_axes"]["execution"]["status"]
+    assert exec_status == "cancelled" and derived["reason_code"] == "budget_exhausted"
+    durable_status = _durable_terminal_status(env, {"id": "w1"}, exec_status, existing={},
+                                              usage=usage, reason_code=derived["reason_code"])
+    assert durable_status == "cancelled"
+
     store_state = {"bg_consciousness_enabled": True}
     from supervisor import state as sup_state
     monkeypatch.setattr(sup_state, "load_state", lambda: dict(store_state))
     monkeypatch.setattr(sup_state, "update_state", lambda fn: fn(store_state))
     boundary = {"task_id": "w1", "captured_at": "2026-12-03T06:00:00+00:00"}
-    write_task_result(tmp_path, "w1", "cancelled", reason_code="budget_exhausted",
-                      metadata={**own_meta, clock_mod.WAKE_OBSERVATION_KEY: {"accepted_boundary": boundary}})
-    assert is_budget_stopped_wake({"status": "cancelled", "reason_code": "budget_exhausted"}) is True
+    stored_row = write_task_result(tmp_path, "w1", durable_status, reason_code=derived["reason_code"],
+                                   terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE,
+                                   outcome_axes=derived["outcome_axes"],
+                                   metadata={**own_meta, clock_mod.WAKE_OBSERVATION_KEY: {"accepted_boundary": boundary}})
+    assert outcome_phase(stored_row, {}) == "cancelled" and wake_authorship(stored_row) == "host_notice"
+    assert is_budget_stopped_wake(stored_row) is True
     assert is_budget_stopped_wake({"status": "completed", "reason_code": "final_message"}) is False
 
     clock = clock_mod.BackgroundConsciousness(tmp_path, tmp_path / "repo", lambda: 1, now=1000.0)
@@ -217,6 +252,16 @@ def test_own_clock_spending_stop_policy_and_observation_cursor_preservation(tmp_
     assert clock_mod.OBSERVATION_STATE_KEY not in store_state
     assert clock._backoff == 1 and clock._last_wake_outcome == "stopped:budget" and clock.live_wake() == ""
 
+    # _settle_unreported_terminal also settles a budget-stopped cancelled wake after a missed callback.
+    clock2 = clock_mod.BackgroundConsciousness(tmp_path, tmp_path / "repo", lambda: 1, now=1000.0)
+    clock2._own_wake = {"task_id": "w1", "wake_cause": "own_clock", "initiator": "consciousness", "finished": False}
+    clock2._backoff = 4
+    from supervisor import queue as sup_queue
+    monkeypatch.setattr(sup_queue, "task_settlement_liveness", lambda _tid: False)
+    assert clock2._settle_unreported_terminal() is False
+    assert clock2._own_wake["finished"] is True and clock2._last_wake_outcome == "stopped:budget" and clock2._backoff == 1
+    assert clock_mod.OBSERVATION_STATE_KEY not in store_state
+
     desc = describe_consciousness_state({"last_wake_outcome": "stopped:budget",
                                          "next_wake_at": "2099-12-03T10:00:00+00:00"}, True)
     assert desc["status"] == "sleeping" and "spending limit" in desc["detail"]
@@ -224,7 +269,8 @@ def test_own_clock_spending_stop_policy_and_observation_cursor_preservation(tmp_
 
 
 def test_runtime_context_refresh_heals_bloated_resume_and_preserves_clean_prefix(tmp_path):
-    from ouroboros.context_sections import refresh_runtime_section_in_messages, runtime_host_section
+    from ouroboros.context_fit import ContextCore, ContextFitPlan, ContextFitProjection
+    from ouroboros.context_sections import _sanitize_works_lines_block, refresh_runtime_section_in_messages, runtime_host_section
     from ouroboros.live_works import work_line
 
     bloated_stop = {"scope": "member", "cause": "money", "release": "resume", "ui_code": "budget_paused",
@@ -237,18 +283,47 @@ def test_runtime_context_refresh_heals_bloated_resume_and_preserves_clean_prefix
         },
     }
     section = runtime_host_section(runtime_data, "\n\n## Task-tree coordination ledger\nkeep me")
-    # 1. Shorter (Nano) form with baked park_task inside works_lines gets healed while keeping coordination ledger.
     assert "park_task" in section.operative_view
-    msgs_nano = [{"role": "system", "content": [{"type": "text", "text": "## Prefix\nkeep\n\n" + section.operative_view}]}]
-    _, changed = refresh_runtime_section_in_messages(msgs_nano, only_if_smaller=True)
+
+    # Build a real ContextFitPlan whose core and projections all hold the bloated Runtime context.
+    sys_full = json.dumps([{"type": "text", "text": "## Prefix\nkeep\n\n" + section.full_text}])
+    sys_nano = json.dumps([{"type": "text", "text": "## Prefix\nkeep\n\n" + section.operative_view}])
+    proj_max = ContextFitProjection(mode="max", system_content_json=sys_full, user_content_json='"hi"',
+                                    estimated_tokens=30000, calibrated_tokens=30000, calibration_ratio=1.0)
+    proj_low = ContextFitProjection(mode="low", system_content_json=sys_full, user_content_json='"hi"',
+                                    estimated_tokens=30000, calibrated_tokens=30000, calibration_ratio=1.0)
+    proj_nano = ContextFitProjection(mode="nano", system_content_json=sys_nano, user_content_json='"hi"',
+                                     estimated_tokens=30000, calibrated_tokens=30000, calibration_ratio=1.0)
+    core = ContextCore(base_prompt="", bible_md="", body_map="", development_md="",
+                       semi_stable_text="", dynamic_text=section.full_text, user_content_json='"hi"',
+                       dynamic_sections=(section,))
+    plan = ContextFitPlan(core_sha256="sha", preferred_mode="max", initial_mode="nano", model="m", provider="p",
+                          route_fp="fp", status="ok", stale=False, window_tokens=200000, output_reserve_tokens=8192,
+                          user_content_json='"hi"', max_projection=proj_max, low_projection=proj_low,
+                          nano_projection=proj_nano, core=core)
+
+    msgs_nano = [proj_nano.system_message(), {"role": "user", "content": "hi"}]
+    refreshed_plan, changed = refresh_runtime_section_in_messages(msgs_nano, plan, only_if_smaller=True)
     assert changed is True
     text_after = msgs_nano[0]["content"][0]["text"]
     assert "park_task" not in text_after and "## Task-tree coordination ledger\nkeep me" in text_after
     assert len(text_after) < 5000
+    # Reprojecting from the refreshed ContextFitPlan NEVER resurrects park_task in any mode or core field.
+    for mode in ("max", "low", "nano"):
+        reprojected = refreshed_plan.reproject_transcript(msgs_nano, mode)
+        assert "park_task" not in json.dumps(reprojected[0])
+    assert "park_task" not in refreshed_plan.core.dynamic_text
 
-    # 2. Already-clean Runtime context is a strict no-op (preserves prompt cache).
-    _, changed_again = refresh_runtime_section_in_messages(msgs_nano, only_if_smaller=True)
+    # Already-clean Runtime context is a strict no-op (preserves prompt cache).
+    _, changed_again = refresh_runtime_section_in_messages(msgs_nano, refreshed_plan, only_if_smaller=True)
     assert changed_again is False
+
+    # Parser handles refusal= before stop= and 'stop=' substrings inside task titles without corrupting titles.
+    tricky = ('- t1 title="fix stop=bad bug" refusal={"reason":"restore_failed","park_task":"leak1"} '
+              'stop={"scope":"member","cause":"money","park_task":"leak2"}')
+    cleaned, tricky_changed = _sanitize_works_lines_block(tricky)
+    assert tricky_changed is True
+    assert 'title="fix stop=bad bug"' in cleaned and "leak1" not in cleaned and "leak2" not in cleaned
     assert "park_task" not in work_line({"task_id": "ef5e", "state": "pending", "title": "Own time",
                                          "room": {"chat_id": 1, "project_id": "", "project_name": ""},
                                          "open_questions": [], "waiting": []})

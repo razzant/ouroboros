@@ -254,12 +254,12 @@ def _run_cross_model_fallback_chain(
         asked = fallback_route_words(tools._ctx, fallback_model, fallback_use_local, fallback_role, waiter, pin_note=True)
         previous = (f" after the request to {skipped[-1]['route']} was not sent." if skip else
                     fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
+        _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
         defer = recovering_output or task_type == "presence" or own_wait or _asks_owner() or _route_follows(rows[index + 1:])
         candidate_call = prepare(fallback_model, fallback_use_local, fallback_role, is_primary, facts, defer=defer)
         if recovering_output and not output_recovery.fallback_untried(accumulated_usage, output_recovery.binding(candidate_call)):
             restore_acting_view()
             continue
-        _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
         announce = _fcd.fallback_attempt_announcer(
             emit_progress, f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}{previous}",
             task_id=task_id, round_idx=round_idx, model=fallback_model)
@@ -1461,19 +1461,19 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     if hold_round_change(ctx) and (told := _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)):
         target, fit = None if target is None else target + told.measurement.estimated_input_tokens - fit.measurement.estimated_input_tokens, told
     provider_started = getattr(failed_capture, "predicted_free_tokens", None) is None
-    if not prepared:
-        from ouroboros.context_sections import refresh_runtime_for_overflow
-        prepared = "runtime_refresh" if refresh_runtime_for_overflow(ctx) else ""
-    for steps in ((prepared,),) * bool(prepared) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
-        if steps != (prepared,):
+    for steps in ((prepared,),) * bool(prepared) + (("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
+        if steps == ("runtime_refresh",):
+            from ouroboros.context_sections import refresh_runtime_for_overflow
+            if not refresh_runtime_for_overflow(ctx):
+                continue
+        elif steps != (prepared,):
             key = (fit.measurement.round_id, "+".join(steps))
             if key in done or steps in BOOK_YIELD_PASSES and not book_yield_due(ctx):
                 continue
             done.add(key)
             numberless = (steps == REFUSAL_PASSES[0] and not getattr(failed_capture, "refused_before_dispatch", False)
                           and _refusal_window(ctx, fit, failed_capture, own=True)[0] is None)
-            if not _apply_refusal_pass(ctx, steps, fit, target, slack, provider_started,
-                                       earlier_change=fit.measurement.round_id in changed, numberless=numberless):
+            if not _apply_refusal_pass(ctx, steps, fit, target, slack, provider_started, earlier_change=fit.measurement.round_id in changed, numberless=numberless):
                 continue
             changed.add(fit.measurement.round_id)
         density, ctx.refused_density = ctx.refused_density, None
@@ -1481,9 +1481,8 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             return None, cost, ctx.active_context_mode
         try:
             retry_msg, retry_cost = _loop()._dispatch_round_model(
-                ctx, fit, attempt_cap=1, candidate_predicate=_strict_context_shrink_predicate(failed_capture),
-                tell_changes=False, max_tokens=min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0)
-                                                   or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS))
+                ctx, fit, attempt_cap=1, candidate_predicate=_strict_context_shrink_predicate(failed_capture), tell_changes=False,
+                max_tokens=min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS))
         except PhysicalAttemptPreconditionFailed:
             _emit_overflow_retry_skipped(ctx, "context_candidate_not_strictly_smaller", rung="+".join(steps))
             target, slack = measured_units(density, fit.measurement, target, slack)
