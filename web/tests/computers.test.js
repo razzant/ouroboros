@@ -14,6 +14,7 @@ import {
     pressWords, sessionLine, sessionRows, sizeWords, stillToComeWords,
 } from '../modules/remote_sessions.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 
 const STATE = { computers: { this_computer: 'MacBook Pro', new_sessions: '', agents: { reviewer: 'vps' }, order: ORDER_SENTENCE,
     engines: [{ name: 'vps', label: 'build-box', enabled: true, trusted: true }, { name: 'lab', label: 'lab-gpu', enabled: true, trusted: false }] } };
@@ -723,3 +724,90 @@ test('only a state body carrying the list says a computer is saved: a room witho
     assert.equal(armed.size, 0, 'the last room closed takes the read with it');
 });
 
+
+function fakeTimers(t) {
+    const armed = new Map();
+    let serial = 0;
+    const realSet = globalThis.setInterval, realClear = globalThis.clearInterval;
+    globalThis.setInterval = (fn, ms) => { const id = ++serial; if (ms === 30_000) armed.set(id, fn); return id; };
+    globalThis.clearInterval = (id) => { armed.delete(id); };
+    t.after(() => { globalThis.setInterval = realSet; globalThis.clearInterval = realClear; });
+    return { armed, tick: async () => { for (const fn of [...armed.values()]) fn(); await settle(); } };
+}
+
+for (const order of ['empty before listing', 'empty after listing']) {
+    test(`a stop Emergency Stop owes on the last removed computer keeps the read until it is settled (${order})`, async (t) => {
+        const env = setup(t);
+        const { armed, tick } = fakeTimers(t);
+        let state = STATE, owed = 1, reads = 0, answer = null;
+        // The ledger lists the removed computer with its run-id-less start still owed (remote_engines.status `removed`).
+        const listing = () => ({ sessions: [], places: [], panic: [],
+            connections: [{ name: 'vps', removed: true, observation: { state: 'removed' }, owed_stops: { runs: 0, starts: owed } }] });
+        const api = { engineConnections: () => { reads += 1; return reads === 1
+            ? new Promise((resolve) => { answer = () => resolve(listing()); }) : Promise.resolve(listing()); } };
+        const { page, note } = roomPage(env);
+        const main = createRemoteSessions({ page, records: new Map(), latest: () => state, api, win: null });
+        const empty = () => { state = { computers: { ...STATE.computers, engines: [] } }; main.update(); };
+        try {
+            main.update();  // the saved computer: the first listing is asked
+            if (order === 'empty before listing') empty();  // removed while that listing is still on its way
+            answer();
+            await settle();
+            if (order === 'empty after listing') empty();
+            assert.match(note.textContent, /1 stop on vps asked by Emergency Stop, not confirmed/);
+            assert.equal(armed.size, 1, 'no computer saved, yet a stop still owed keeps the half-minute read');
+            await tick();
+            assert.ok(reads >= 2, 'it is read again');
+            owed = 0;  // the next answer settles it
+            await tick();
+            assert.doesNotMatch(note.textContent, /asked by Emergency Stop/, 'the settled stop is no longer said');
+            assert.equal(armed.size, 0, 'settled, with nothing saved or owed, the read stands down');
+        } finally { main.destroy(); }
+        assert.equal(armed.size, 0);
+    });
+}
+
+test('a removal made in Settings reaches the poll of a room that is away, with no return to the chat', async (t) => {
+    const env = setup(t);
+    const { armed } = fakeTimers(t);
+    const snapshots = createStateSnapshotSequencer(() => {});
+    snapshots.apply(snapshots.begin(), STATE);
+    const api = { engineConnections: async () => ({ sessions: [], places: [], panic: [], connections: [] }) };
+    const { page } = roomPage(env);
+    const main = createRemoteSessions({ page, records: new Map(), latest: snapshots.latest, watch: snapshots.watch, api, win: null });
+    try {
+        main.update();
+        await settle();
+        assert.equal(armed.size, 1, 'a saved computer arms the read');
+        // Main is away (Settings open): it is never updated; the page's next state body says no computer is saved.
+        snapshots.apply(snapshots.begin(), { computers: { ...STATE.computers, engines: [] } });
+        assert.equal(armed.size, 0, 'the read stands down without the room being shown again');
+        snapshots.apply(snapshots.begin(), STATE);
+        assert.equal(armed.size, 1, 'and comes back with a saved computer');
+    } finally { main.destroy(); }
+    snapshots.apply(snapshots.begin(), { computers: { ...STATE.computers, engines: [] } });
+    assert.equal(armed.size, 0, 'a closed room hears no more bodies');
+});
+
+test('a computers object without an engines array says nothing about saved computers', async (t) => {
+    const env = setup(t);
+    const { armed } = fakeTimers(t);
+    let state = STATE;
+    const api = { engineConnections: async () => ({ sessions: [], places: [], panic: [], connections: [] }) };
+    const { page } = roomPage(env);
+    const main = createRemoteSessions({ page, records: new Map(), latest: () => state, api, win: null });
+    try {
+        main.update();
+        assert.equal(armed.size, 1);
+        for (const engines of [undefined, null, 'vps', {}]) {
+            const computers = { ...STATE.computers };
+            if (engines === undefined) delete computers.engines; else computers.engines = engines;
+            state = { computers };
+            main.update();
+            assert.equal(armed.size, 1, `engines ${JSON.stringify(engines)}: unknown, the saved computer stands`);
+        }
+        state = { computers: { ...STATE.computers, engines: [] } };
+        main.update();
+        assert.equal(armed.size, 0, 'only an explicit empty list says none is saved');
+    } finally { main.destroy(); }
+});

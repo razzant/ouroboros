@@ -431,9 +431,11 @@ function readSessions(store, api, { after = 0 } = {}) {
     return reading;
 }
 
-// Whether the half-minute read has work: a computer is saved (its outage line and runs move with the clock), or a card
-// names a run still owed an answer. Pure: the read itself orders what it asks (runsToAsk).
-const pollDue = (store) => store.listeners.size > 0 && (store.saved || [...store.wanted.values()]
+// Whether the half-minute read has work: a computer is saved (its outage line and runs move with the clock), a card
+// names a run still owed an answer, or Emergency Stop still owes a stop the page says (the ledger lists a removed
+// computer's runs and run-id-less starts too: only a later answer settles it). Pure: the read orders what it asks.
+const owesStop = (store) => Boolean(store.panicPending) || owedPanicLines(store.owed, store.panic, String).length > 0;
+const pollDue = (store) => store.listeners.size > 0 && (store.saved || owesStop(store) || [...store.wanted.values()]
     .some((runs) => [...runs].some((id) => (store.saved ? !settledRun(store, id) : !store.places.has(id)))));
 // One timer for every room of the page, and only while it has work: one per room once kept an idle 30-second callback
 // for each room ever visited, with no computer saved and nothing to ask.
@@ -459,7 +461,7 @@ const ownChild = (root, className) => ownChildren(root, className)[0] || null;
  * One room's remote sessions: `update()` after the room's cards change (cheap without sessions), `destroy()`.
  * `latest()` is the room's newest state body (its `computers`); `page` holds the bar's note (Main) or status bar.
  */
-export function createRemoteSessions({ page, records = new Map(), latest = () => null, api = apiClient,
+export function createRemoteSessions({ page, records = new Map(), latest = () => null, watch = null, api = apiClient,
     win = globalThis.window, ask = openConfirmDialog } = {}) {
     const doc = page?.ownerDocument;
     if (!doc) return { update() {}, destroy() {} };
@@ -661,14 +663,23 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
     if (store.listeners.size === 1) win?.addEventListener?.('ouro:panic', store.onPanic);
     // While a computer is saved, the runs still changing are read again every half minute and the words move with the
     // clock; the page's one timer (armPoll) reads by id, never the cards' history.
+    // Only a state body whose computers list is an array says whether a computer is saved: a room with none yet (a
+    // retired snapshot, a page still reading) or a body that omits the list knows nothing and changes nothing the
+    // page's other rooms learnt.
+    function learn(state) {
+        const seen = computersOf(state);
+        if (seen) computers = seen;
+        if (!seen || !Array.isArray(state?.computers?.engines)) return false;
+        store.saved = seen.engines.length > 0;
+        return true;
+    }
+    // The page's state bodies reach this room while it is away too (a removal from Settings): the poll follows them.
+    const unwatch = typeof watch === 'function' ? watch(() => { if (!destroyed && learn(latest?.())) armPoll(store, api); }) : null;
 
     return {
         update() {
             if (destroyed) return;
-            // Only a state body that carries the list says whether a computer is saved: a room with none yet (a retired
-            // snapshot, a page still reading) knows nothing and changes nothing the page's other rooms learnt.
-            const seen = computersOf(latest?.());
-            if (seen) { computers = seen; store.saved = Boolean(seen.engines.length); }
+            learn(latest?.());
             cards.clear();
             const wanted = new Set();
             for (const record of records.values()) {
@@ -686,6 +697,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
         },
         destroy() {
             destroyed = true;
+            if (typeof unwatch === 'function') unwatch();
             store.listeners.delete(paint);
             store.wanted.delete(room);
             armPoll(store, api);
