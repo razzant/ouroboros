@@ -57,9 +57,9 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from ouroboros import platform_layer as _pl
 
 SCOPE_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*_SCOPE_[0-9a-f]{32}$")
-# An environment key as it may read back: the minted spelling, or the whole name upper-cased, as Windows keeps
-# environment names (``os.environ`` there upper-cases every key a process sets or inherits). Mixed-case hex is neither.
-_ENV_SCOPE_KEY_RE = re.compile(r"^([A-Z][A-Z0-9_]*_SCOPE_)([0-9a-f]{32}|[0-9A-F]{32})$")
+# A minted marker as a Windows environment reads it back: ``os.environ`` there upper-cases every name a process sets or
+# inherits, so the whole name comes back upper-cased, there and only there. Mixed-case hex is never a marker.
+_WINDOWS_ENV_SCOPE_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*_SCOPE_[0-9A-F]{32}")
 SCOPE_VALUE = "1"
 INSTALL_SCOPE_PREFIX = "OURO_INSTALL_SCOPE_"
 TASK_SCOPE_PREFIX = "OURO_TASK_SCOPE_"
@@ -101,10 +101,15 @@ def launch_id(marker: str) -> str:
 
 
 def env_scope_name(key: str) -> str:
-    """The minted marker an environment key names, in either spelling it reads back as (``_ENV_SCOPE_KEY_RE``:
-    as minted, or upper-cased by Windows); ``""`` for any other key."""
-    found = _ENV_SCOPE_KEY_RE.match(str(key or ""))
-    return f"{found.group(1)}{found.group(2).lower()}" if found else ""
+    """The minted marker an environment key names; ``""`` for any other key. Everywhere that is the minted spelling,
+    whole (no trailing byte); on Windows, whose environment keeps names upper-cased, also the whole name upper-cased.
+    POSIX keeps names as set, so an upper-cased look-alike there is an ordinary variable, as it always was."""
+    key = str(key or "")
+    if SCOPE_NAME_RE.fullmatch(key):
+        return key
+    if _pl.IS_WINDOWS and _WINDOWS_ENV_SCOPE_KEY_RE.fullmatch(key):
+        return key[:-32] + key[-32:].lower()
+    return ""
 
 
 def scope_entries(env: Mapping[str, str], *, prefix: str = "") -> Dict[str, str]:
@@ -118,8 +123,9 @@ def shed_scopes(env: Mapping[str, str], *, keep_prefixes: Iterable[str] = (INSTA
 
     The managed daemon and a keep/session service keep the installation marker and
     drop task and engine-run markers: inheriting one would end them with the first
-    task or run that happened to start them. A marker is recognised in either spelling
-    (``env_scope_name``) and a kept one goes on under its minted name.
+    task or run that happened to start them. A marker is recognised as ``env_scope_name``
+    reads it and a kept one goes on under its minted name; where a mapping holds both
+    spellings of one marker, the minted key's value is the one kept, whatever their order.
     """
     kept = tuple(keep_prefixes)
     out: Dict[str, str] = {}
@@ -128,7 +134,8 @@ def shed_scopes(env: Mapping[str, str], *, keep_prefixes: Iterable[str] = (INSTA
         if not name:
             out[key] = value
         elif kept and name.startswith(kept):
-            out[name] = value
+            if key == name or name not in out:
+                out[name] = value
     return out
 
 
