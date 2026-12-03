@@ -215,3 +215,27 @@ def test_sign_in_state_path_classification_table(tmp_path, rel_path, expected):
     assert is_skill_control_plane_path(target, data_root) is expected
     assert core_secret_paths._is_runtime_secret_data_path(rel_path) is expected
     assert core_secret_paths._is_runtime_secret_data_path(rel_path, include_owner_state=False) is expected
+
+
+def test_starter_landing_journal_is_owner_state_across_wrappers(tmp_path, monkeypatch):
+    """A post-Reset starter landing's journal names the install record a retry writes: filename, stem,
+    case-variant paths and every wrapper treat it as owner state."""
+    from ouroboros import config as cfg
+    from ouroboros.contracts.skill_payload_policy import SKILL_OWNER_STATE_FILENAMES, SKILL_OWNER_STATE_STEMS
+    from ouroboros.gateway import files as gateway_files
+    from ouroboros.skill_install_record import install_record_path
+    from ouroboros.skill_install_record import starter_landing_paths
+    from ouroboros.tools import core
+
+    assert "starter_landing.json" in SKILL_OWNER_STATE_FILENAMES
+    assert "starter_landing" in SKILL_OWNER_STATE_STEMS
+    data_root = tmp_path / "data"
+    monkeypatch.setattr(cfg, "DATA_DIR", data_root, raising=True)
+    journal, _pin = starter_landing_paths(data_root, data_root / "skills" / "native" / "weather")
+    assert journal.parent == install_record_path(data_root, "weather").parent
+    for parts in (("state", "skills"), ("State", "Skills")):
+        target = data_root.joinpath(*parts) / "weather" / journal.name
+        assert is_skill_owner_state_target(target, data_root) is True
+        assert core._is_skill_owner_state_target(target, data_root) is True
+        assert gateway_files._is_skill_owner_state_target(target) is True
+        assert gateway_files._is_owner_only_file(target) is True

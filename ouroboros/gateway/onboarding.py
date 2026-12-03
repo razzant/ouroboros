@@ -31,6 +31,7 @@ import json
 import threading
 import concurrent.futures
 import logging
+import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -69,7 +70,10 @@ from ouroboros.gateway.claudexor_passive import ACCOUNT_MODEL_UNSUPPORTED
 from ouroboros.gateway.onboarding_host import recorded_attempt
 from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider
 from ouroboros.settings_integrity import skill_settings
-from ouroboros.skill_starter import after_onboarding, onboarding_skill_choices
+from ouroboros.skill_starter import (
+    RESET_SELECTION_SETTING, after_onboarding, onboarding_skill_choices, reset_claim_refusal,
+    reset_selection_for_completion,
+)
 from ouroboros.settings_setup_contract import (
     ONBOARDING_COMPLETED_KEY, completion_facts,
     parse_completion_attempt, parse_subscription_intent,
@@ -529,7 +533,9 @@ def _fresh_settings_file() -> bool:
     return wizard_authors_safety_light()
 
 
-def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fingerprint: str):
+def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fingerprint: str,
+                        prepare_cards: Optional[Callable[[], None]] = None,
+                        reset_claim: Optional[Callable[[], str]] = None):
     """Re-prove eligibility INSIDE the settings lock, against the state this
     write is about to overwrite.
 
@@ -563,6 +569,10 @@ def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fin
         if expect_preset and not preset_eligible(skill_settings(load_settings_lock_held)):
             return ("This install is no longer in first-run onboarding; refusing "
                     "to apply install-time agent defaults over it.")
+        if reset_claim and (refusal := reset_claim()):
+            return refusal  # a headless default claimed this Reset's offer after this request read it
+        if prepare_cards:
+            prepare_cards()
         return ""
 
     return _check
@@ -573,6 +583,10 @@ def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fin
 # ---------------------------------------------------------------------------
 
 
+_CLAIMED_CARD = ("Ouroboros already started this Reset's default skills while setup was open, so the skills and the "
+                 "connection chosen here cannot be applied and nothing was written. Reload this page to finish setup "
+                 "without the Skills step; reloading clears what you entered in setup, including the connection's "
+                 "token, so enter it again there. Set up skills and the connection later in Extensions › Skills.")
 ASSIGNMENTS_FIELD = "assignments_if_unchanged"
 ASSIGNMENTS_CODE = "settings_changed_elsewhere"
 ASSIGNMENTS_CHANGED = ("Saved agents or their engines changed after setup read them, so nothing was saved. "
@@ -905,7 +919,8 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
 
 def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, Any],
              pending_mode: str, safety_light: bool, install_preset_applied: bool,
-             boundary: CommitBoundary, read_fingerprint: str, condition: Optional[Dict[str, str]] = None) -> None:
+             boundary: CommitBoundary, read_fingerprint: str, condition: Optional[Dict[str, str]] = None,
+             *, reset_cards: Optional[Tuple[dict, dict]] = None, explicit_choice: bool = False) -> None:
     """The ONE write, plus the established post-save seams.
 
     ``boundary`` is committed the instant the bytes land, so the endpoint can
@@ -927,17 +942,37 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
     # orders the two: either the save finishes first and the precondition
     # refuses honestly, or this write finishes first and the save's read sees
     # the onboarded document.
+    prepare_cards = None
+    if reset_cards:
+        from ouroboros.onboarding_connections import committed_reset_cards, record_consent
+        from ouroboros.skill_starter import update_marker
+
+        selection, cards = reset_cards
+        drive = request_drive_root(request)
+
+        def prepare_cards() -> None:
+            record_consent(drive, cards, selection=selection)
+
     with settings_document_mutation():
-        _owner_write_settings(
-            to_save,
-            authored_keys=authored,
-            allow_safety_lowering=True,
-            precondition=_write_precondition(
-                install_preset_applied, safety_light, read_fingerprint,
-            ),
-            boundary=boundary,
-            if_unchanged=condition,
-        )
+        try:
+            _owner_write_settings(
+                to_save,
+                authored_keys=authored,
+                allow_safety_lowering=True,
+                precondition=_write_precondition(
+                    install_preset_applied, safety_light, read_fingerprint, prepare_cards,
+                    lambda: reset_claim_refusal(request_drive_root(request),
+                                                str(current.get(RESET_SELECTION_SETTING) or ""), old_settings,
+                                                explicit=explicit_choice),
+                ),
+                boundary=boundary,
+                if_unchanged=condition,
+            )
+        finally:
+            if reset_cards and not boundary.committed:
+                update_marker(drive, lambda marker: {"pending_connections": None} if
+                              (marker.get("pending_connections") or {}).get("receipt") == selection["connection_receipt"]
+                              else {})
         # STILL under the lock, symmetric with the generic save's locked body:
         # released after the write alone, a concurrent writer could persist AND
         # project a newer document before this transaction projects its
@@ -945,6 +980,9 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
         # environment the newer write just projected.
         # The RUNNING process keeps its boot runtime mode; the owner's next-boot
         # choice lives on disk only (identical to the endpoint this replaces).
+        if reset_cards:
+            boundary.at("connection card consent")
+            update_marker(drive, lambda marker: committed_reset_cards(marker, selection), fsync=True)
         boundary.at("environment projection")
         env_view = dict(current)
         env_view["OUROBOROS_RUNTIME_MODE"] = get_runtime_mode()
@@ -1052,7 +1090,36 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
 
     # The completion facts ride in the SAME write, whatever the preset did (a completion that connected nothing still
     # closes the window); whether a first state is to come is read before this write and the supervisor it starts.
-    current.update(completion_facts(body, attempt_id, first_state_pending=first_state_due(request_drive_root(request))))
+    drive = request_drive_root(request)
+    ids = body.get("starter_skills")
+    current.update(completion_facts(body, attempt_id, first_state_pending=first_state_due(drive)))
+    # If this process exits after the save, the successor must see the first committed Reset choice, even [].
+    reset_cards = None
+    selection = reset_selection_for_completion(drive, old_settings, ids, settings=current)
+    if cards := body.get("connections"):
+        from ouroboros.onboarding_connections import selected_reset_cards
+        from ouroboros.skill_starter import read_marker, reset_governs
+
+        reset_id = read_marker(drive).get("reset_id")
+        if not reset_id and reset_governs(drive, old_settings):
+            # The Reset's offer marker is gone but its receipt or committed choice is not: never an ordinary card.
+            return unsaved_error("This Reset is no longer accepting connection cards.",
+                                 409, code="onboarding_state_changed")
+        if reset_id:
+            chosen = json.loads(selection) if selection and selection != old_settings.get(RESET_SELECTION_SETTING) else {}
+            if chosen.get("reset_id") != reset_id:
+                # A headless default that claimed this offer: the card is refused, never applied or dropped (a
+                # read-only check; nothing is written outside the settings lock), like the ticks' own refusal.
+                claimed = bool(reset_claim_refusal(drive, "", old_settings, explicit=True))
+                refusal = _CLAIMED_CARD if claimed else "This Reset is no longer accepting connection cards."
+                return unsaved_error(refusal, 409, code="onboarding_state_changed")
+            if not selected_reset_cards(drive, cards, ids, current):
+                return unsaved_error("A Reset connection card requires its selected built-in skill.", 400)
+            chosen["connection_receipt"] = uuid.uuid4().hex  # minted here, even for identical drafts
+            selection = json.dumps(chosen, ensure_ascii=False, separators=(",", ":"))
+            reset_cards = (chosen, cards)
+    if selection:
+        current[RESET_SELECTION_SETTING] = selection
     pending_mode = normalize_runtime_mode(current.get("OUROBOROS_RUNTIME_MODE"))
     active_mode = get_runtime_mode()
     boundary = CommitBoundary()
@@ -1071,8 +1138,18 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         try:
             _persist(
                 request, old_settings, current, pending_mode, safety_light,
-                install_preset_applied, boundary, read_fingerprint, condition,
+                install_preset_applied, boundary, read_fingerprint, condition, reset_cards=reset_cards,
+                explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
             )
+            # The committed completion is audited before any post-commit effect that could still fail.
+            _owner_audit(request, "onboarding_complete", {
+                "runtime_mode": pending_mode,
+                "preset": preset_reason,
+                "preset_harnesses": list(preset.connected) if preset else [],
+                "subscriptions_connected": subscriptions_connected,
+            })
+            boundary.at("starter skills scheduling")
+            after_onboarding(drive, ids, reset_settings=current)
         except SettingsDocumentBusy:
             raise
         except Exception as exc:
@@ -1104,13 +1181,6 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             log.exception("onboarding completion failed")
             return unsaved_error(f"{type(exc).__name__}: {exc}", 500)
 
-        _owner_audit(request, "onboarding_complete", {
-            "runtime_mode": pending_mode,
-            "preset": preset_reason,
-            "preset_harnesses": list(preset.connected) if preset else [],
-            "subscriptions_connected": subscriptions_connected,
-        })
-        after_onboarding(request_drive_root(request), body.get("starter_skills"))  # once, in the background
         payload: Dict[str, Any] = {
             "ok": True,
             "status": "saved",
