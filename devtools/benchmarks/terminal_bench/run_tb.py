@@ -1288,9 +1288,11 @@ def main(argv: list[str] | None = None) -> int:
             force_build=args.force_build,
             job_config_path=run_root / f"agent_job_config.{invocation}.json",
             job_name=invocation,
-            reasoning_effort=("max" if fh and not os.environ.get("OUROBOROS_EFFORT_TASK", "").strip()
-                              and not any(str(e).startswith("OUROBOROS_EFFORT_TASK=") for e in (args.agent_env or ()))
-                              else ""),
+            reasoning_effort=(
+                next((str(e).split("=", 1)[1].strip() for e in reversed(args.agent_env or ()) if str(e).startswith("OUROBOROS_EFFORT_TASK=")), "")
+                or os.environ.get("OUROBOROS_EFFORT_TASK", "").strip()
+                or ("max" if fh else "")
+            ),
         )
         augment_manifest(manifest, harbor_config)
         try:

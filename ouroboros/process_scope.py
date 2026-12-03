@@ -65,8 +65,7 @@ from ouroboros.process_census import (
     census,
     installation_scope_entries,
     is_scope_name,
-    leader_facts,
-    lstart_text,
+    leader_facts, lstart_text, prune_kept_task_scope,
     measure_birth,
     mint_marker,
     parse_proc_stat,
@@ -1294,9 +1293,10 @@ def settle_task_scopes(drive_root: Any, live_task_ids: Any = None) -> List[Dict[
     live = live_task_ids() if callable(live_task_ids) else live_task_ids
     settled = []
     for record in records:
-        if (record.get("cleanup") or {}).get("state") == "kept":
-            continue
         task_id = str(record["task_id"])
+        if (record.get("cleanup") or {}).get("state") == "kept":
+            prune_kept_task_scope(task_scope_path(drive_root, task_id), record)
+            continue
         if live is not None and task_id in live:
             continue
         try:

@@ -455,12 +455,12 @@ def live_task_scope_pids(drive_root: Any, task_id: str) -> List[int]:
     from ouroboros.utils import read_json_dict
 
     record = read_json_dict(task_scope_path(drive_root, task_id))
-    groups = [g for g in (record.get("groups") or []) if isinstance(g, dict)] if record else []
-    if not groups:
+    if not record or (record.get("cleanup") or {}).get("state") == "kept":
         return []
-    if (record.get("cleanup") or {}).get("state") == "kept":
-        return []
+    groups = [g for g in (record.get("groups") or []) if isinstance(g, dict)]
     markers = set(_record_markers(record))
+    if not groups and not markers:
+        return []
     table = census(markers, timeout=3.0)
     if not table:
         return []
@@ -504,24 +504,77 @@ def kept_by_service_teardown_outcome(row: Any) -> Optional[Dict[str, Any]]:
 
 def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, claimed: Mapping[str, Any],
                         reason: str, previous_cleanup: Mapping[str, Any], record_fn: Any) -> Optional[Dict[str, Any]]:
-    """If a completed POSIX task explicitly requested service_teardown='keep', persist kept state for Panic."""
+    """If a completed POSIX task explicitly requested service_teardown='keep', pin live (pid, birth) for Panic and drop group reuse."""
     outcome = kept_by_service_teardown_outcome(row)
     if outcome is None:
         return None
-    from ouroboros.process_scope import outcome_digest
+    from ouroboros.process_scope import _record_markers, _retire_record, _saved_members, outcome_digest, scope_members
     from ouroboros.utils import update_json_locked, utc_now_iso
 
+    marker = str(claimed.get("marker") or "")
+    markers = set(_record_markers(claimed))
+    groups = [g for g in (claimed.get("groups") or []) if isinstance(g, dict)]
+    captured = _saved_members(claimed)
+    table = census(markers, timeout=3.0)
+    live_known: List[Dict[str, Any]] = []
+    has_unverified = False
+    if table is not None:
+        found = scope_members(table, markers=markers, groups=groups, captured=captured,
+                              scope_start_epoch=float(claimed.get("minted_epoch") or 0.0),
+                              exclude={os.getpid(), 1})
+        live_known = [{"pid": int(pid), "birth": r.birth} for pid, r in (found.get("members") or {}).items()
+                      if r.state == IDENTITY_ALIVE and r.birth]
+        has_unverified = bool(found.get("unverified")) or any(
+            r.state == IDENTITY_ALIVE and not r.birth for r in (found.get("members") or {}).values()
+        )
     facts = {**outcome, "marker_role": "task", "reason": reason, "settled_at": utc_now_iso()}
     digest = outcome_digest(outcome)
     recorded = digest == str(previous_cleanup.get("last_digest") or "") or bool(record_fn(drive_root, task_id, facts))
     if recorded:
-        kept_state = {"state": "kept", "reason": "service_teardown_keep", "settled_at": facts["settled_at"], "last_digest": digest}
-        try:
-            update_json_locked(path, lambda cur: {**cur, "cleanup": kept_state}
-                               if str((cur or {}).get("marker") or "") == str(claimed.get("marker") or "") else None)
-        except (OSError, TimeoutError, ValueError):
-            pass
+        if table is not None and not live_known and not has_unverified:
+            _retire_record(path, marker)
+        else:
+            drop_groups = table is not None and not has_unverified
+            kept_state = {"state": "kept", "reason": "service_teardown_keep", "settled_at": facts["settled_at"], "last_digest": digest}
+            try:
+                update_json_locked(
+                    path,
+                    lambda cur: {**cur, "cleanup": kept_state,
+                                 "groups": ([] if drop_groups else cur.get("groups") or []),
+                                 "known_members": live_known or cur.get("known_members") or []}
+                    if str((cur or {}).get("marker") or "") == marker else None,
+                )
+            except (OSError, TimeoutError, ValueError):
+                pass
     return facts
+
+
+def prune_kept_task_scope(path: Any, record: Mapping[str, Any]) -> None:
+    """Retire a kept task-scope record once every pinned (pid, birth) and marker descendant has exited (no signals sent)."""
+    from ouroboros.process_scope import _record_markers, _retire_record, scope_members
+
+    if record.get("groups"):
+        return  # fallback record kept when census was unreadable/unverified: leave for Panic
+    members = [m for m in (record.get("known_members") or []) if isinstance(m, dict) and int(m.get("pid") or 0) > 1]
+    if members:
+        ids = read_identities([int(m["pid"]) for m in members])
+        if not all(
+            (ident := ids.get(int(m["pid"]))) is not None
+            and (ident.state == IDENTITY_ABSENT or (ident.state in (IDENTITY_ALIVE, IDENTITY_ZOMBIE) and canonical_birth(ident.birth) != canonical_birth(m.get("birth"))))
+            for m in members
+        ):
+            return
+    markers = set(_record_markers(record))
+    if markers:
+        table = census(markers, timeout=2.0)
+        if table is None:
+            return
+        found = scope_members(table, markers=markers, groups=(), captured=(),
+                              scope_start_epoch=float(record.get("minted_epoch") or 0.0),
+                              exclude={os.getpid(), 1})
+        if found.get("members") or found.get("unverified"):
+            return
+    _retire_record(path, str(record.get("marker") or ""))
 
 
 def live_task_scope_notice(ctx: Any, drive_root: Any, task_id: str) -> str:
@@ -530,7 +583,8 @@ def live_task_scope_notice(ctx: Any, drive_root: Any, task_id: str) -> str:
     if isinstance(meta, dict) and str(meta.get("service_teardown") or "").strip().lower() == "keep":
         return ""
     try:
-        pids = live_task_scope_pids(getattr(ctx, "budget_drive_root", None) or drive_root, task_id)
+        scope_drive = (meta.get("budget_drive_root") if isinstance(meta, dict) else None) or getattr(ctx, "budget_drive_root", None) or drive_root
+        pids = live_task_scope_pids(scope_drive, task_id)
     except Exception:
         return ""
     if not pids:
@@ -546,6 +600,6 @@ __all__ = [
     "birth_text",
     "canonical_birth", "census", "installation_scope_entries", "is_launch_marker", "is_scope_name",
     "launch_id", "kept_by_service_teardown_outcome", "leader_facts", "live_task_scope_notice", "live_task_scope_pids",
-    "lstart_text", "try_keep_task_scope",
+    "lstart_text", "prune_kept_task_scope", "try_keep_task_scope",
     "measure_birth", "mint_marker", "parse_proc_stat", "read_identities", "scope_entries", "shed_scopes",
 ]

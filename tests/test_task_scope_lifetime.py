@@ -500,10 +500,12 @@ def test_service_teardown_keep_preserves_command_child_on_completed_but_reaps_on
     from ouroboros.process_census import live_task_scope_notice
 
     ps.installation_marker(tmp_path)
-    pid_keep = pid_fail = None
+    tracked: list[tuple[int, str]] = []
     try:
         pid_keep = _leftover(tmp_path, "t-keep-ok")
+        tracked.append((pid_keep, ps.measure_birth(pid_keep)))
         pid_fail = _leftover(tmp_path, "t-keep-fail")
+        tracked.append((pid_fail, ps.measure_birth(pid_fail)))
         assert str(pid_keep) in live_task_scope_notice(SimpleNamespace(task_metadata={}), tmp_path, "t-keep-ok")
         assert live_task_scope_notice(SimpleNamespace(task_metadata={"service_teardown": "keep"}), tmp_path, "t-keep-ok") == ""
         write_task_result(tmp_path, "t-keep-ok", "completed", result="done",
@@ -513,16 +515,27 @@ def test_service_teardown_keep_preserves_command_child_on_completed_but_reaps_on
         ps.wait_for_cleanups()
         assert _alive(pid_keep), "completed task with service_teardown=keep must spare background command children"
         assert _gone(pid_fail), "failed task even with service_teardown=keep still ends its command children"
-        pid_fail = None  # confirmed gone; never signal a recycled PID
         kept_row = load_task_result(tmp_path, "t-keep-ok")
         assert (kept_row.get("process_scope") or {}).get("kept_by_service_teardown") is True
         kept_rec = ps.task_scope_record(tmp_path, "t-keep-ok")
         assert kept_rec is not None and (kept_rec.get("cleanup") or {}).get("state") == "kept"
-        assert ps.settle_task_scopes(tmp_path, set()) == [] and _alive(pid_keep), "ordinary sweep must spare kept record"
-        # Installation Panic still reaches the kept group even when env markers are hidden (macOS SIP).
+        assert kept_rec.get("groups") == [], "group authority dropped once live (pid, birth) is pinned"
+        assert any(m["pid"] == pid_keep for m in (kept_rec.get("known_members") or []))
+        assert ps.settle_task_scopes(tmp_path, set()) == [] and _alive(pid_keep), "ordinary sweep must spare live kept child"
+        # Installation Panic still reaches the kept child by pinned (pid, birth) even when env markers are hidden (macOS SIP).
         _hide_marker(monkeypatch, pid_keep)
         panic = ps.panic_scope_census(tmp_path, exclude={os.getpid(), 1})
         assert pid_keep in panic["ended"] and _gone(pid_keep), "Panic must still kill kept command children"
-        pid_keep = None
+        # Once the kept child has exited, the next sweep retires the empty kept record.
+        ps.settle_task_scopes(tmp_path, set())
+        assert ps.task_scope_record(tmp_path, "t-keep-ok") is None
+        # A completed keep-task whose commands already exited retires immediately (no stale PGID left on disk).
+        _run(tmp_path, "t-keep-empty", "true")
+        assert ps.task_scope_record(tmp_path, "t-keep-empty") is not None
+        write_task_result(tmp_path, "t-keep-empty", "completed", result="done", metadata={"service_teardown": "keep"})
+        ps.wait_for_cleanups()
+        assert ps.task_scope_record(tmp_path, "t-keep-empty") is None
     finally:
-        _end_pids(*(p for p in (pid_keep, pid_fail) if p is not None))
+        for pid, birth in tracked:
+            if birth and ps.canonical_birth(ps.measure_birth(pid)) == ps.canonical_birth(birth):
+                _end_pids(pid)
