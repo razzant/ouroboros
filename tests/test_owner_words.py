@@ -604,6 +604,30 @@ def test_manual_target_annotation_is_not_a_carrier(tmp_path):
     assert _texts(ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})[0]) == ["Steer this"]
 
 
+def test_annotation_carrier_places_only_candidate_messages_and_keeps_distinct_acts(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store as ds
+
+    _chat(tmp_path, _in_row("Keep these words", "msg-keep"), _in_row("Moved", "msg-moved"),
+          _in_row("Foreign", "msg-foreign"))
+    _annotate(tmp_path, "msg-keep", action="steer_task", status="delivered", token="keep")
+    _annotate(tmp_path, "msg-keep", target="other", token="later")
+    _annotate(tmp_path, "msg-moved", token="move")
+    _annotate(tmp_path, "msg-moved", target="other", token="move")
+    _annotate(tmp_path, "msg-foreign", target="other")
+    asked, real = [], ds.annotation_sources
+
+    def resolving(root, ids):
+        asked.append(set(ids))
+        return real(root, ids)
+
+    monkeypatch.setattr(ds, "annotation_sources", resolving)
+    rows, absent = ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})
+    assert absent == ""
+    assert [(row["text"], row["carrier"], row["source"]) for row in rows] == [
+        ("Keep these words", "annotation", "steer_task")]
+    assert asked == [{"msg-keep", "msg-moved"}]
+
+
 def test_annotation_counts_only_through_an_inbound_row(tmp_path):
     agent_id = "agent-steer:tok-1"
     _annotate(tmp_path, agent_id, action="steer_task", status="delivered")

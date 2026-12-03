@@ -497,6 +497,25 @@ def _room_entries(root: Any, store: ChronicleStore, room: str,
             chat_chain.iter_room_rows(root, room, lower=lower, upper=upper, gaps=gaps)]
 
 
+def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry]) -> List[Entry]:
+    """The rows of ``entries`` (already read from the room: a task page's selection), in their order, whose identity
+    ``open_room_rows`` holds, reading no other room row: outside the sealed set, with a copy in the room at or after the
+    frontier's coordinate (``_room_entries``' bound). The answer is by identity, so a copy stored before the frontier of
+    an open row stays open. A row with a coordinate hint at or past the bound answers itself; the others are read at
+    their rows' stored keys in one read bounded by coordinate (``chat_chain.held_from``). Empty before activation."""
+    store, room = ChronicleStore(root), str(room_id)
+    frontier = _active_frontier(store)
+    if frontier is None or not entries or not room.lstrip("-").isdigit():
+        return []
+    sealed, lower = store.sealed_row_refs(room), chat_chain.position_boundary(root, int(frontier["pos"]))
+    unsealed = [entry for entry in entries if entry[0]["row_sha256"] not in sealed]
+    held = {entry[0]["row_sha256"] for entry in unsealed
+            if type(seq := (entry[0].get("hint") or {}).get("seq")) is int and seq >= lower}
+    rest = {entry[0]["row_sha256"]: entry for entry in unsealed if entry[0]["row_sha256"] not in held}
+    held |= chat_chain.held_from(root, room, rest.values(), lower) if rest else set()
+    return [entry for entry in unsealed if entry[0]["row_sha256"] in held]
+
+
 def open_room_rows(root: Any, room_id: Any, gaps: Optional[set] = None, *,
                    runs: Optional[List[List[Entry]]] = None, every: Optional[List[Entry]] = None) -> List[Entry]:
     """``(address, row_meta, pos)`` of one room's open rows in reading order: append order, or in a room
