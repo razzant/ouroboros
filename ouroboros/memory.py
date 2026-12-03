@@ -118,6 +118,24 @@ def _history_timestamp(value: Any, *, field: str = "ts") -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def chat_history_period(filters: Mapping[str, str]) -> Optional[Callable[[Any], bool]]:
+    """The date bounds of ``filters`` as one inclusive check of a ``ts`` value (None without one); a time that does not
+    read is outside. Any other failure of the read (a zone that takes a time past year 1 or 9999) is the caller's."""
+    date_from, date_to = (_history_timestamp(filters.get(key), field=key) if filters.get(key) else None
+                          for key in ("date_from", "date_to"))
+    if date_from is None and date_to is None:
+        return None
+
+    def in_period(value: Any) -> bool:
+        try:
+            moment = _history_timestamp(value)
+        except ValueError:
+            return False
+        return (date_from is None or moment >= date_from) and (date_to is None or moment <= date_to)
+
+    return in_period
+
+
 def chat_history_filter(
     filters: Mapping[str, str], search: str, *, root: pathlib.Path | None = None,
     matched_card_text: dict[int, str] | None = None,
@@ -127,15 +145,20 @@ def chat_history_filter(
         for key in ("provider", "account_id", "conversation_id", "thread_id")
     }
     actor_id = str(filters.get("actor_id") or "").strip()
-    date_from = (
-        _history_timestamp(filters.get("date_from"), field="date_from")
-        if filters.get("date_from") else None
-    )
-    date_to = (
-        _history_timestamp(filters.get("date_to"), field="date_to")
-        if filters.get("date_to") else None
-    )
+    in_period = chat_history_period(filters)
     search_lower = str(search or "").lower()
+
+    def text_matches(entry: Mapping[str, Any]) -> bool:
+        if not search_lower:
+            return True
+        from ouroboros.dialogue_provenance import dialogue_text
+
+        text = dialogue_text(entry) if root is None else dialogue_text(entry, root=root)
+        if search_lower not in text.lower():
+            return False
+        if matched_card_text is not None and entry.get("card_press"):
+            matched_card_text[id(entry)] = text  # the matching row itself survives sorting and paging
+        return True
 
     def matches(entry: Mapping[str, Any]) -> bool:
         if is_a2a_chat_id(entry.get("chat_id")):
@@ -151,24 +174,15 @@ def chat_history_filter(
         }
         if actor_id and actor_id not in actor_values:
             return False
-        if date_from is not None or date_to is not None:
-            try:
-                row_ts = _history_timestamp(entry.get("ts"))
-            except ValueError:
+        try:
+            if in_period is not None and not in_period(entry.get("ts")):
                 return False
-            if date_from is not None and row_ts < date_from:
-                return False
-            if date_to is not None and row_ts > date_to:
-                return False
-        if search_lower:
-            from ouroboros.dialogue_provenance import dialogue_text
-
-            text = dialogue_text(entry, root=root)
-            if search_lower not in text.lower():
-                return False
-            if matched_card_text is not None and entry.get("card_press"):
-                matched_card_text[id(entry)] = text  # the matching row itself survives sorting and paging
-        return True
+        except OverflowError:
+            # Legacy search skipped an unrelated row before converting its time to UTC.
+            if text_matches(entry):
+                raise
+            return False
+        return text_matches(entry)
 
     return matches
 
@@ -585,22 +599,27 @@ class Memory:
                 return "(chat history is empty)"
 
         try:
-            # Full project awareness (v6.32.0): active recall spans the one
-            # identity's WHOLE conversation — main + ALL project threads (BIBLE P1,
-            # one awareness across direct chat, project rooms, and consciousness);
-            # only A2A virtual transport is excluded. The project-task FOCUS lives
-            # in the passive default context (build_recent_sections), NOT in this
-            # explicit recall tool — the one mind can deliberately recall anything.
+            # Active recall (the ``chat_history`` tool) spans the one identity's whole conversation, Main and every Project
+            # (v6.32.0, BIBLE P1), A2A aside; a room's focus is the passive context's alone (``memory_view.render_room``).
             matched_card_text: dict[int, str] = {}
-            matches = chat_history_filter(filters, search, root=self.drive_root, matched_card_text=matched_card_text)
+            matches = chat_history_filter(
+                filters, search, root=self.drive_root, matched_card_text=matched_card_text,
+            )
+            plain = not search and not any(filters.values()) and type(count) is int and type(offset) is int
+            newest = count + max(0, offset) if plain and count > 0 else 0  # a count below one slices the whole list
             entries, coverage = self.read_chat_generations(
                 exclude_a2a=True,
-                predicate=matches,
+                predicate=None if newest else matches,
+                newest=newest, skip=max(0, offset) if newest else 0,
+                stamp_matches=chat_history_period(filters),  # a date bound fetches only the bodies it can keep
             )
             # "From latest" is by time: an imported earlier message, stored after newer rows, pages at its send time,
             # and its room's live rows read as the room does whichever of them the filters kept.
-            from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time
-            entries = in_reading_order(entries, rooms_read_by_time(self.drive_root, entries))
+            # An unfiltered page is already that order's page below the offset, with the whole order's count.
+            tail = coverage.get("reading_tail")
+            if tail is None:
+                from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time
+                entries = in_reading_order(entries, rooms_read_by_time(self.drive_root, entries))
 
             from ouroboros.chat_chain import source_row_id
 
@@ -616,8 +635,8 @@ class Memory:
                     "changed; no mixed page was returned; restart with offset=0 and no snapshot."
                 )
 
-            total = len(entries)
-            if offset > 0:
+            total = tail["total"] if tail is not None else len(entries)
+            if offset > 0 and tail is None:
                 entries = entries[:-offset] if offset < len(entries) else []
 
             entries = entries[-count:] if count < len(entries) else entries
@@ -675,26 +694,45 @@ class Memory:
     def read_chat_generations(
         self, *, exclude_a2a: bool = False,
         predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
-        room_id: Optional[int] = None,
+        room_id: Optional[int] = None, newest: int = 0, skip: int = 0,
+        stamp_matches: Optional[Callable[[str], bool]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """A frozen SQL horizon with honest import/invalid-interval coverage.
 
         Explicit recall requests the whole biography. Room consumers supply their
         room address so filtering never reads another room's history first.
+        ``newest`` (a whole-stream read without A2A and without a predicate): only that many rows, the newest in
+        reading order (``chat_chain.reading_tail``) less the newest ``skip``, with the whole order's count in
+        ``matched_rows`` and ``coverage["reading_tail"]["total"]``; a timed room without its reading index reads
+        every row instead (and ``skip`` is the caller's to apply). ``stamp_matches``, ``predicate``'s own date check
+        (``chat_history_period``), scans indexed stamps on a complete import (``chat_chain.dated_rows``).
+        A pending import reads rows in coordinate order. The predicate decides each candidate in that order.
         """
         from ouroboros import chat_chain, dialogue_store as ds
 
         upper = ds.stream_end(self.drive_root, "chat")
         imported = ds.range_coverage(self.drive_root, "chat", upper=upper)
         shown: set = set()  # what a Project read through the appearance index may lack (``room_appearances.read_gaps``)
-        source = (ds.iter_rows(self.drive_root, "chat", upper=upper) if room_id is None else
-                  chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown))
-        entries = [entry.row for entry in source
-                   if not (exclude_a2a and is_a2a_chat_id(entry.row.get("chat_id")))
-                   and (predicate is None or predicate(entry.row))]
+        tail = (chat_chain.reading_tail(self.drive_root, upper=upper, want=newest, skip=skip)
+                if newest > 0 and exclude_a2a and predicate is None and room_id is None else None)
+        if tail is None:
+            # An unfinished import can still insert below the frozen end while index pages are being read.
+            dated = room_id is None and exclude_a2a and stamp_matches is not None and imported["imported"]
+            source = (chat_chain.dated_rows(self.drive_root, upper=upper, matches=stamp_matches) if dated else
+                      ds.iter_rows(self.drive_root, "chat", upper=upper) if room_id is None else
+                      chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown))
+            entries = [entry.row for entry in source
+                       if not (exclude_a2a and is_a2a_chat_id(entry.row.get("chat_id")))
+                       and (predicate is None or predicate(entry.row))]
+        else:
+            entries = tail[0]
         from ouroboros.dialogue_recall import capture_coverage  # the words reader's postings path shares it
 
-        return entries, capture_coverage(self, upper=upper, imported=imported, matched=len(entries), shown=shown)
+        coverage = capture_coverage(self, upper=upper, imported=imported,
+                                    matched=len(entries) if tail is None else tail[1], shown=shown)
+        if tail is not None:
+            coverage["reading_tail"] = {"total": tail[1]}
+        return entries, coverage
 
     def read_task_recent(
         self, log_name: str, task_id: str, want: int, *, iter_objects=None, list_archives=None, stat=None,

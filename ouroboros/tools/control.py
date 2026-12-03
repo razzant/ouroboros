@@ -140,10 +140,8 @@ _MESSAGE_DESTINATION_DESCRIPTION = (
     "'current' (default): this work's room; a wake or scheduled root already in Main omits destination or "
     "uses 'current', which reaches the owner there. 'main': also the "
     "owner's main chat while this work lives in an owner-visible Project "
-    "room, for an expected result, a decision or a substantial change to "
-    "what the owner relies on (such as lost promised verification or "
-    "unique data, risk to shared work, a correction of a reported "
-    "result), even when a workaround means they need not act. One "
+    "room. Correct a statement where you made it. If the owner relies on it beyond that room "
+    "and would miss the correction there, reach them promptly in Main. One "
     "message: the Project shows it too, and it is read once; it is not "
     "this task's answer. A Presence root reports privately, with host-bound "
     "source attribution, including from Silent places: Main keeps its "
@@ -455,14 +453,13 @@ def get_tools() -> List[ToolEntry]:
         }, _update_scratchpad),
         ToolEntry("send_user_message", {
             "name": "send_user_message",
-            "description": "Reach the owner while work continues: an opening that says what I will check and why, "
-                           "a substantial interim result they need now, a non-blocking question or an invitation to "
-                           "collaborate. Send the final answer here only if work goes on after it; the finish may then "
-                           "be silent. A needed owner decision uses escalate: its card shows options, stays listed "
-                           "as waiting and brings the answer here. This tool sends a normal reply in this work's room, "
-                           "calls the owner back and leaves work running; routine news goes on update_focus, later "
-                           "progress stays in the card. For Presence work that room is local, not the place conversation: "
-                           "a connector reaches that, and the final answer only where context names that route.",
+            "description": "Reach the owner for an expected opening, a welcome idea, a non-blocking question or invitation to collaborate, "
+                           "or news they need before your next contact. Progress goes on update_focus. For decisions use escalate: "
+                           "its card lists options, stays pending and brings the answer here. Default: this work's room. Use one final "
+                           "if it reaches the requested audience. Direct dialogue begun in a Project stays there. Main's completion card "
+                           "can carry eligible pooled or transferred roots' answers; its status text cannot. After a live message answers "
+                           "your human, the finish may be silent. For Presence the room is local. A connector reaches the place conversation; "
+                           "a final goes there only when context says so.",
             "parameters": {"type": "object", "properties": {
                 "text": {"type": "string", "description": "Message text"},
                 "reason": {"type": "string", "description": "Why you're reaching out (logged, not sent)"},

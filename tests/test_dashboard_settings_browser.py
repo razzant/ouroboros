@@ -429,7 +429,7 @@ def test_the_doors_of_consciousness_lead_where_they_say_and_settings_leads_back(
     around = page.locator('#page-dashboard [data-cx-settings] > section[aria-label="Around it"] [data-setting-door]')
     assert [" ".join(text.split()) for text in around.evaluate_all(
         "(doors) => doors.map((door) => [door.querySelector('.ui-row-title').textContent, door.querySelector('[data-row-value]')?.textContent ?? ''].join(' | '))")] == [
-        "Model | gpt-6-astra (Main model)", f"Its actions are checked | {_scale_word(page, 'light')}", "Where it lives |", "Improving itself | Never"]
+        "Model | gpt-6-astra (Main model)", f"Safety checks | {_scale_word(page, 'light')}", "Where it lives |", "Improving itself | Never"]
     # The Safety door opens its row's page in Settings, whose Back names this tab and returns to it.
     page.click(row("consciousness-safety"))
     page.locator('#page-settings [data-settings-page="permissions"]').wait_for(state="visible")

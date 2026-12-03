@@ -2061,7 +2061,7 @@ A confirmed answer/closure locks the card at once: the field, its notes and a st
 
 Unavailable canonical refresh retains text, references and drafts but disables affected controls. Missing, failed or wrong-Project reads say `Status unavailable`; absent form text says `Open the original question for its text.` The chip opens the original; owned refresh retries.
 
-**One message in two rooms.** Main is the owner's own conversation, where a work's expected results, decisions and substantial changes arrive promptly, even with no action needed; the rest stays in its room, routine progress on its card and focus line, in Main too. A Project room is its work's whole conversation. What its work says in Main, or answers in the room a note came from, also stands there at its time: the same words, address, Reply and Copy, never a copy or a link, and one notification (owner 28.10, A). Presence's private contact stands there too, never in its place; work a place started answers in its Project too, with its Done row, while the place hears only its own reply (owner 31.10). Host refusals and move receipts stay where issued.
+**One message in two rooms.** Main is the owner's own conversation. Routine progress stays on the card and focus line, even in Main. A Project room holds its work's whole conversation. What its work says in Main, or answers in the room a note came from, also stands there at its time: the same words, address, Reply and Copy, never a copy or a link, and one notification (owner 28.10, A). Presence's private contact stands there too, never in its place; work a place started answers in its Project too, with its Done row, while the place hears only its own reply (owner 31.10). Host refusals and move receipts stay where issued.
 
 **Work portal.** Work keeps its Main card at the request’s place after a Project move
 (Turn into project, the mind's move, a binding); start/transfer rows name the destination, no second entry. Its portal: status chip and quiet fact, title,
@@ -2458,8 +2458,8 @@ dash, never $0. A wake's own money keeps the task card's scope and its cents: co
 unavailable amount is “spend unknown”; known parts retain “Tracked:” and “up to”.
 Open accounting keeps “so far”; it is no final total.
 The allowance's “Some calls have no price” and “next check at” promise no admission.
-Visible and accessible words agree. The allowance is edited only in Costs › Budget, behind a door row; its other
-settings are rows of this page.
+Visible and accessible words agree. Edit the allowance only in Costs › Budget; its row opens that page.
+The Safety row opens Permissions and checks; at + Commands its caption distinguishes checking commands from reading files or restricting access.
 
 A held own wake is its own block, apart from the switch: a tray directly under the headline card's head, which keeps
 the position, money and Turn off and leaves the held wake's state to the block (`consciousness_held_wake.js`; the chip's
@@ -2572,10 +2572,9 @@ where it was confirmed.
 
 Empty notes ask: “Who am I here? What may I do? What calls me at once? What matters
 here? What must I never do? What do you want to see afterwards?” Hints are never saved.
-Below notes, + Commands adds “Ouroboros reads your words every time; the Safety Supervisor reads them before
-actions.” Outgoing: “before some actions”; Off: “the Safety Supervisor is off.”
-All add “Silent and Paused are locks; words are not.” Absent Safety keeps the old
-explanation. Notes retain authorship.
+Below notes, say Ouroboros reads the words every time. The Supervisor reads them during outgoing checks (Outgoing)
+or outgoing and selected command checks (+ Commands); Off says it is off. All add “Silent and Paused are locks;
+words are not.” With no known level, explain what Ouroboros reads without naming a Supervisor state. Notes retain authorship.
 
 “What calls it here” lists supported kinds, connector suggestions at Connect and each saved kind with its author:
 “A checked kind calls it here at once, when <Service> reports it.” A saved kind can be unchecked; one no longer

@@ -16,6 +16,7 @@ from ouroboros.anthropic_native_custody import is_replayed_native_content
 from ouroboros.request_wire_contract import (
     ANTHROPIC_REASONING_FIELDS,
     CACHE_HINT_FIELDS,
+    MESSAGE_REASONING_CONTENT_FIELD,
     NESTED_REASONING_FIELD,
     TOOL_DIALECTS,
     WIRE_REASON_CODES,
@@ -430,9 +431,29 @@ def _drop_cache_hint(payload: Dict[str, Any], field: str) -> None:
             message["content"] = content[0]["text"]
 
 
+def message_reasoning_content_holders(payload: Mapping[str, Any]) -> list:
+    """Assistant rows physically carrying ``reasoning_content`` (key presence, including explicit ``""``)."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return []
+    return [msg for msg in messages if isinstance(msg, dict) and msg.get("role") == "assistant"
+            and "reasoning_content" in msg]
+
+
+def _drop_message_reasoning_content(payload: Dict[str, Any]) -> None:
+    holders = message_reasoning_content_holders(payload)
+    if not holders:
+        raise ValueError("drop action source field is absent")
+    for holder in holders:
+        holder.pop("reasoning_content", None)
+
+
 def _drop_path(payload: Dict[str, Any], path: str) -> None:
     if path in CACHE_HINT_FIELDS:
         _drop_cache_hint(payload, path)
+        return
+    if path == MESSAGE_REASONING_CONTENT_FIELD:
+        _drop_message_reasoning_content(payload)
         return
     current: Any = payload
     parts = path.split(".")
@@ -588,6 +609,12 @@ def _derive_physical_payload(
             )
         elif infer_tool_dialect(physical_payload) != "openai_chat_custom":
             raise ValueError("requested custom projection source is not function tools")
+    if (str(target.get("provider") or "").strip().lower() == "openai"
+            and infer_tool_dialect(physical_payload) != "openai_chat_custom"
+            and isinstance(physical_payload.get("messages"), list)):
+        from ouroboros.llm_messages import normalize_replayed_tool_call_arguments
+
+        physical_payload["messages"] = normalize_replayed_tool_call_arguments(physical_payload["messages"])
     return physical_payload, derived_catalog
 
 

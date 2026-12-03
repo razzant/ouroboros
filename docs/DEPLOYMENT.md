@@ -62,7 +62,7 @@ does not save wizard choices; what the wizard would have asked keeps its factory
 
 | | Factory value | After completing the wizard on fresh data |
 |---|---|---|
-| Safety coverage | `full`: commands are read first too | `light`: outgoing actions are read first (background consciousness keeps `full`) |
+| Safety coverage | `full`: checks outgoing actions plus selected commands as submitted, without opening the files they run | `light`: checks outgoing actions (background consciousness keeps `full`) |
 | Access level | `advanced` | the level chosen |
 | Limits | $200 in total, $50 for one task and its helpers, of known spend | the limits entered |
 | Consciousness | off ($15 over 24 hours once started); on when a copied settings document carries the setup choice | on unless switched off |

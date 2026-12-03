@@ -303,8 +303,8 @@ test('notes invite a letter without saving the placeholder and disclose each kno
     const { document } = sheetDom(t); const host = document.createElement('div');
     const questions = 'Who am I here? What may I do? What calls me at once? What matters here? What must I never do? What do you want to see afterwards?';
     for (const [safety_mode, sentence] of [
-        ['full', 'Ouroboros reads your words every time; the Safety Supervisor reads them before actions.'],
-        ['light', 'Ouroboros reads your words every time; the Safety Supervisor reads them before some actions.'],
+        ['full', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions or selected commands.'],
+        ['light', 'Ouroboros reads your words every time; the Safety Supervisor reads them when it checks outgoing actions.'],
         ['off', 'Ouroboros reads your words every time; the Safety Supervisor is off.'],
     ]) {
         host.innerHTML = placeSheetBodyHtml(identityPlace({ safety_mode, notes: [] }));
@@ -314,16 +314,20 @@ test('notes invite a letter without saving the placeholder and disclose each kno
         assert.equal(field.getAttribute('rows'), '6', 'the empty letter has room to show its questions');
         assert.equal(field.textContent, '');
         assert.ok(field.hasAttribute('data-i18n-authored'));
-        assert.ok(notes.textContent.includes(`${sentence} Silent and Paused are locks; words are not.`));
+        assert.equal(notes.querySelector('.place-sheet-note').textContent, `${sentence} Silent and Paused are locks; words are not.`);
         assert.ok(notes.textContent.indexOf(sentence) > notes.textContent.indexOf('Add note'));
-        assert.doesNotMatch(notes.textContent, /treats yours as your instructions/);
     }
     host.innerHTML = placeSheetBodyHtml(slack, { drafts: { note: 'My own words' } });
     assert.equal(host.querySelector('textarea').textContent, 'My own words');
     assert.equal(host.querySelector('textarea').getAttribute('rows'), '2', 'existing notes keep the compact editor');
     assert.equal(placeChangeFor('add-note', slack, { drafts: {} }), null);
-    assert.match(host.textContent, /the Safety Supervisor treats yours as your instructions/);
-    assert.doesNotMatch(host.textContent, /Silent and Paused are locks/);
+    for (const safety_mode of [undefined, 'unrecognized', 'constructor']) {
+        host.innerHTML = placeSheetBodyHtml(identityPlace({ safety_mode, notes: [] }));
+        const notes = host.querySelector('[data-place-section="notes"]');
+        assert.equal(notes.querySelector('.place-sheet-note').textContent,
+            'Ouroboros reads these notes at every wake here. Your notes are instructions for it.');
+        assert.doesNotMatch(notes.textContent, /Safety Supervisor|Silent and Paused are locks/);
+    }
 });
 
 test('declared core labels keep their checkbox spelling; a core fact without one reads its core word', () => {
@@ -366,6 +370,8 @@ test('identity and notes host strings use catalog entries while account labels a
         'code:places.account.confirm_identity': { text: 'Это мой аккаунт' },
         'code:places.notes.questions': { text: 'Кто я здесь? Что мне можно?' },
         'code:places.notes.safety.off': { text: 'Уроборос читает; проверка выключена.' },
+        'code:places.notes.safety.full': { text: 'Старый текст о всех действиях.' },
+        'code:places.notes.safety.full_coverage': { text: 'Читает при проверке исходящих действий или выбранных команд.' },
         'code:places.notes.locks': { text: 'Слова не являются замками.' },
     } });
     t.after(() => applyPayload({ language: '', english: true, entries: {} }));
@@ -376,6 +382,9 @@ test('identity and notes host strings use catalog entries while account labels a
     assert.match(html, /placeholder="Кто я здесь\? Что мне можно\?"/);
     assert.match(html, /Уроборос читает; проверка выключена\. Слова не являются замками\./);
     assert.match(html, /data-i18n-authored>Отвечай коротко и по делу\./);
+    const full = placeSheetBodyHtml(identityPlace({ safety_mode: 'full' }), normalizePlaceStatus(identityPayload()));
+    assert.match(full, /Читает при проверке исходящих действий или выбранных команд\. Слова не являются замками\./);
+    assert.doesNotMatch(full, /Старый текст/);
 });
 
 for (const removed of [false, true]) test(`a 409 ${removed ? 'disconnect' : 'changed record'} repaints and retains every owner draft`, async (t) => {
@@ -1012,7 +1021,7 @@ test('notes keep their authors: the owner\'s in the owner\'s voice, Ouroboros\'s
     assert.match(html, /<li class="place-note">\s*<p data-i18n-authored>Лена ведёт релизы\.<\/p>/);
     assert.match(strip(html), /Лена ведёт релизы\. added by Ouroboros Remove/);
     assert.match(placeSheetBodyHtml(mail), /<li class="place-note is-owner">/, 'a carried-over note was the owner\'s');
-    assert.match(html, /the Safety Supervisor treats yours as your instructions/);
+    assert.match(html, /Your notes are instructions for it\./);
 });
 
 test('working folder is an address; the model lives under More; Disconnect is the foot\'s own command, with no tray', () => {

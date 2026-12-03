@@ -432,3 +432,219 @@ def test_alibaba_size_refusal_does_not_strip_reasoning(monkeypatch, declared, pu
     assert reads == ([{'provider': 'openrouter', 'model': named}] if public else [])
     if retry is not None:
         assert not client._has_replayed_reasoning_metadata(retry['messages'])
+
+
+def test_openai_compatible_preserves_string_reasoning_content_including_empty_and_drops_non_str():
+    """Generic openai-compatible preserves string reasoning_content (including explicit '') on receive and send,
+    drops None/non-string values, leaves other direct lanes stripping it, and keeps cross-family switch scrub."""
+    from ouroboros.llm import LLMClient
+
+    client = LLMClient(api_key="x")
+    compat_target = {
+        "provider": "openai-compatible",
+        "resolved_model": "bonsai-2.5",
+        "supports_openrouter_extensions": False,
+        "supports_generation_cost": False,
+        "usage_model": "openai-compatible/bonsai-2.5",
+    }
+
+    for raw_val, keep in (("chain of thought", True), ("", True), (None, False), (123, False), (["x"], False)):
+        resp_dict = {
+            "id": "chatcmpl-c1",
+            "choices": [{"message": {"role": "assistant", "content": "ok", "reasoning_content": raw_val}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+        msg, _usage = client._normalize_remote_response(resp_dict, compat_target, skip_cost_fetch=True)
+        assert ("reasoning_content" in msg) is keep, f"raw_val={raw_val!r}"
+        if keep:
+            assert msg["reasoning_content"] == raw_val
+
+    # Other direct lanes keep dropping reasoning_content on receive.
+    for other_provider in ("cloudru", "zai", "openai"):
+        resp_dict = {
+            "id": "chatcmpl-c2",
+            "choices": [{"message": {"role": "assistant", "content": "ok", "reasoning_content": "thought"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+        msg, _usage = client._normalize_remote_response(
+            resp_dict,
+            {**compat_target, "provider": other_provider, "usage_model": f"{other_provider}/m"},
+            skip_cost_fetch=True,
+        )
+        assert "reasoning_content" not in msg
+
+    # Explicit empty reasoning_content="" must NOT trigger </think> display splitting of visible text (B2).
+    resp_empty_rc = {
+        "id": "chatcmpl-c3",
+        "choices": [{"message": {
+            "role": "assistant",
+            "content": "first visible paragraph\n</think>\nsecond paragraph",
+            "reasoning_content": "",
+        }}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    msg_empty, _ = client._normalize_remote_response(resp_empty_rc, compat_target, skip_cost_fetch=True)
+    assert msg_empty["reasoning_content"] == ""
+    assert msg_empty["content"] == "first visible paragraph\n</think>\nsecond paragraph"
+    assert "reasoning" not in msg_empty
+
+    # Outbound send preserves string (incl. "") and strips None/non-str + OpenRouter-only metadata.
+    history = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a1", "reasoning_content": "thought 1", "reasoning_details": [{"x": 1}], "response_id": "r1"},
+        {"role": "assistant", "content": "a2", "reasoning_content": ""},
+        {"role": "assistant", "content": "a3", "reasoning_content": None},
+        {"role": "assistant", "content": "a4", "reasoning_content": ["not-a-str"]},
+        {"role": "user", "content": "next"},
+    ]
+    compat_kwargs = client._build_remote_kwargs(
+        compat_target, history, "low", 64, "auto", None, None, skip_capability_fetch=True,
+    )
+    sent = compat_kwargs["messages"]
+    assert sent[1]["reasoning_content"] == "thought 1"
+    assert "reasoning_details" not in sent[1] and "response_id" not in sent[1]
+    assert sent[2]["reasoning_content"] == ""
+    assert "reasoning_content" not in sent[3]
+    assert "reasoning_content" not in sent[4]
+
+    # Cloudru / zai / openai still strip reasoning_content on send.
+    for other_provider in ("cloudru", "zai", "openai"):
+        other_kwargs = client._build_remote_kwargs(
+            {**compat_target, "provider": other_provider}, history, "low", 64, "auto", None, None,
+            skip_capability_fetch=True,
+        )
+        assert all("reasoning_content" not in m for m in other_kwargs["messages"])
+
+    # Cross-family switch AND same-gateway different-model switch both strip reasoning_content (B6);
+    # same compatible connection + same model preserves it.
+    cross = LLMClient.sanitize_reasoning_on_model_switch(
+        history, "openai-compatible::model-a", "anthropic/claude-opus-5.5",
+    )
+    assert all("reasoning_content" not in m for m in cross)
+    same_gw_other_model = LLMClient.sanitize_reasoning_on_model_switch(
+        history, "openai-compatible::model-a", "openai-compatible::model-b",
+    )
+    assert all("reasoning_content" not in m for m in same_gw_other_model)
+    same_gw_same_model = LLMClient.sanitize_reasoning_on_model_switch(
+        history, "openai-compatible::model-a", "openai-compatible::model-a",
+    )
+    assert same_gw_same_model[1]["reasoning_content"] == "thought 1"
+
+
+def test_normalize_replayed_tool_call_arguments_matrix():
+    """Shared outbound historical function-argument sanitizer keeps valid JSON objects byte-identical,
+    maps empty/None to {}, wraps non-dict JSON in {'value': ...} and malformed/NaN/Infinity/too-deep in {'raw': ...},
+    leaves custom tool calls untouched, and never mutates the caller's list."""
+    import copy
+    import json
+    from ouroboros.llm_messages import (
+        normalize_replayed_tool_call_arguments,
+        normalize_tool_call_arguments_json,
+        normalize_tool_call_arguments_object,
+    )
+
+    valid_raw = '{"b": 1,  "a": [true, null]}'
+    assert normalize_tool_call_arguments_json(valid_raw) is valid_raw
+    assert normalize_tool_call_arguments_object(valid_raw) == {"b": 1, "a": [True, None]}
+
+    for empty in ("", "   \n\t ", None):
+        assert normalize_tool_call_arguments_json(empty) == "{}"
+        assert normalize_tool_call_arguments_object(empty) == {}
+
+    for non_dict, expected in (
+        ("[1, 2]", {"value": [1, 2]}),
+        ('"hello"', {"value": "hello"}),
+        ("42", {"value": 42}),
+        ("true", {"value": True}),
+        ("null", {"value": None}),
+    ):
+        assert normalize_tool_call_arguments_object(non_dict) == expected
+        assert json.loads(normalize_tool_call_arguments_json(non_dict)) == expected
+
+    deep_truncated = '{"x": ' + "[" * 200_000
+    lone_surrogate = r'"\ud800"'
+    for bad in ('{"cmd": "python -c', '{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}', '{"x": 1e400}', deep_truncated, lone_surrogate):
+        obj = normalize_tool_call_arguments_object(bad)
+        assert obj == {"raw": bad}
+        encoded = normalize_tool_call_arguments_json(bad)
+        encoded.encode("utf-8")  # must be strictly UTF-8 encodable for physical_candidate_bytes (B7)
+        parsed = json.loads(encoded, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        assert parsed == {"raw": bad}
+
+    # Deeply nested Python dict (~600 levels) must not crash with RecursionError (WARN-3).
+    deep_dict: dict = {"leaf": 1}
+    for _ in range(650):
+        deep_dict = {"a": deep_dict}
+    norm_deep = normalize_tool_call_arguments_object(deep_dict)
+    assert isinstance(norm_deep, dict) and json.dumps(norm_deep, allow_nan=False).encode("utf-8")
+
+    canonical = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": valid_raw}},
+            {"id": "c2", "type": "function", "function": {"name": "f", "arguments": '{"cut": 1'}},
+            {"id": "c3", "type": "function", "function": {"name": "f", "arguments": "[1, 2]"}},
+            {"id": "c4", "type": "function", "function": {"name": "f", "arguments": '{"n": NaN}'}},
+            {"id": "c5", "type": "custom", "custom": {"name": "apply_patch", "input": "*** Begin Patch\nraw"}},
+        ]},
+    ]
+    before = copy.deepcopy(canonical)
+    out = normalize_replayed_tool_call_arguments(canonical)
+    assert canonical == before
+    calls = out[0]["tool_calls"]
+    assert calls[0]["function"]["arguments"] == valid_raw
+    assert json.loads(calls[1]["function"]["arguments"]) == {"raw": '{"cut": 1'}
+    assert json.loads(calls[2]["function"]["arguments"]) == {"value": [1, 2]}
+    assert json.loads(calls[3]["function"]["arguments"]) == {"raw": '{"n": NaN}'}
+    assert calls[4] == canonical[0]["tool_calls"][4]
+
+
+def test_openai_compatible_openrouter_and_anthropic_normalize_malformed_historical_arguments():
+    """Outbound wire payloads across openai-compatible, openrouter, and anthropic normalize malformed/NaN/non-dict
+    historical function arguments to strict JSON objects without mutating canonical history."""
+    import copy
+    import json
+    from ouroboros.llm import LLMClient
+
+    valid_raw = '{"b": 1,  "a": 2}'
+    history = [
+        {"role": "user", "content": "run"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "t", "arguments": valid_raw}},
+            {"id": "c2", "type": "function", "function": {"name": "t", "arguments": '{"broken": '}},
+            {"id": "c3", "type": "function", "function": {"name": "t", "arguments": '{"x": NaN}'}},
+            {"id": "c4", "type": "function", "function": {"name": "t", "arguments": "[1, 2]"}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "tool", "tool_call_id": "c2", "content": "TOOL_ARG_ERROR"},
+        {"role": "tool", "tool_call_id": "c3", "content": "TOOL_ARG_ERROR"},
+        {"role": "tool", "tool_call_id": "c4", "content": "TOOL_ARG_ERROR"},
+    ]
+    before = copy.deepcopy(history)
+    client = LLMClient(api_key="x")
+
+    for target in (
+        {"provider": "openai-compatible", "resolved_model": "bonsai", "supports_openrouter_extensions": False},
+        {"provider": "openrouter", "resolved_model": "qwen/qwen3", "supports_openrouter_extensions": True},
+    ):
+        kwargs = client._build_remote_kwargs(
+            target, history, "low", 64, "auto", None, None, skip_capability_fetch=True,
+        )
+        wire_calls = kwargs["messages"][1]["tool_calls"]
+        assert wire_calls[0]["function"]["arguments"] == valid_raw
+        assert json.loads(wire_calls[1]["function"]["arguments"]) == {"raw": '{"broken": '}
+        assert json.loads(wire_calls[2]["function"]["arguments"]) == {"raw": '{"x": NaN}'}
+        assert json.loads(wire_calls[3]["function"]["arguments"]) == {"value": [1, 2]}
+
+    _sys_blocks, anth_messages = client._build_anthropic_messages(
+        history, {"provider": "anthropic", "resolved_model": "claude-opus-5-5"},
+    )
+    tool_uses = [b for b in anth_messages[1]["content"] if b.get("type") == "tool_use"]
+    assert [b["input"] for b in tool_uses] == [
+        {"b": 1, "a": 2},
+        {"raw": '{"broken": '},
+        {"raw": '{"x": NaN}'},
+        {"value": [1, 2]},
+    ]
+    # Strict JSON dump succeeds (no NaN float leaked).
+    json.dumps(anth_messages, allow_nan=False)
+    assert history == before
