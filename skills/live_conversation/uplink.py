@@ -28,9 +28,10 @@ HORIZON_S = 8.0           # speech is back on time within this long after a pict
 PROBE_BYTES = 8 * 1024    # the blind retry of a paused line: 0.16 s at 50 kB/s
 SLOTS_S = (1.0, 2.0, 4.0, 8.0)   # spacing of retries while the line holds the allowance; it stays at the last
 GROWTH = 2                # the allowance at most doubles per measurement
+RISE = 1.5                # less than this is what a round trip's jitter does to a steady line, not a recovery
 MIC_WINDOW_S = 2.0        # the microphone's rate is read over this much audio
-SMALLEST_SIDE = 0.125     # below an eighth of the side a screen is no longer a picture of it
-QUALITIES = (70, 55, 40)  # the page's own ladder
+SMALLEST_SIDE = 0.125     # below an eighth of the side a screen is no longer a picture of it, only a measurement
+QUALITIES = (55, 40)      # the page's own ladder below the 0.7 it captures at
 ENVELOPE_BYTES = 256      # JSON around a picture and websocket framing; small beside any picture
 
 
@@ -108,7 +109,7 @@ def fit(data: bytes, mime: str, allowance: float, *, deflate: bool, above: int =
 
     best = None
     # Re-encoding at the page's own quality and size returns the page's picture: start one step below it.
-    for quality in QUALITIES[1:]:
+    for quality in QUALITIES:
         best = encoded(1.0, quality)
         if best.price <= allowance:
             break
@@ -117,11 +118,17 @@ def fit(data: bytes, mime: str, allowance: float, *, deflate: bool, above: int =
         # with little detail cannot cross (its rungs can lie a factor of thirty apart).
         best, low, high = None, SMALLEST_SIDE, 1.0
         candidate = encoded(low, QUALITIES[-1])
+        while candidate.price > allowance and min(candidate.size) > 8:
+            # A dense picture can cost more than the allowance even at an eighth of its side. What goes then is
+            # a measurement of the line more than a view, and the voice is told its size: without it a paused
+            # line could never show that it is back.
+            low, high = low / 2, low
+            candidate = encoded(low, QUALITIES[-1])
         if candidate.price <= allowance:
             best = candidate
             for _ in range(5):
                 middle = math.sqrt(low * high)
-                candidate = encoded(middle, QUALITIES[1])
+                candidate = encoded(middle, QUALITIES[0])
                 if candidate.price <= allowance:
                     best, low = candidate, middle
                 else:
@@ -141,9 +148,10 @@ class Uplink:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.allowance = math.inf   # wire bytes one picture may cost
+        self.rate = 0.0             # what the line last showed it carries, bytes per second
         self.flying = 0             # fenced pictures not acknowledged yet
         self.launches = 0           # pictures ever written: lets a look tell whether its own has gone yet
-        self.bound = False          # the last measurement did not raise the allowance: the line holds it
+        self.bound = False          # the last measurement did not really raise the allowance: the line holds it
         self.free_at = 0.0          # when the speech that queued behind the last picture has caught up
         self.retry_at = 0.0         # the next slot, while the line holds the allowance
         self.slot = 0
@@ -175,6 +183,7 @@ class Uplink:
         if before == math.inf or not explained(wire, hold, rtt):
             self.measure(wire, hold, rtt)
             self.allowance = min(before, self.allowance)
+            self.bound = True  # an opening never raises: whatever stood, the line holds it
 
     def launched(self) -> None:
         """A picture is being written between its two pings."""
@@ -184,22 +193,30 @@ class Uplink:
     def sampled(self, wire: int, hold: float, rtt: float) -> None:
         """A picture's fence returned."""
         self.flying = max(0, self.flying - 1)
-        microphone = self.microphone()
-        if hold > SHORTEST_S and microphone:
+        microphone, wait = self.microphone(), 0.0
+        if hold > SHORTEST_S:
             # Every picture that held the line owes speech its time, whatever it says about the allowance.
             # The wait divides by the line's spare, which a round trip's jitter can swamp on a line the
             # microphone nearly fills: the hold is read long by that jitter, and the wait never exceeds the
             # horizon the allowance itself is sized for.
             padded = hold + SPREAD_S
             spare = wire / padded - microphone
-            self.free_at = self.clock() + min(padded * microphone / spare if spare > 0 else HORIZON_S, HORIZON_S)
+            wait = padded * microphone / spare if spare > 0 else HORIZON_S
+        elif self.allowance < math.inf and self.rate:
+            # Too short to time, on a line already known to be slow: its bytes still took their time there.
+            spare = self.rate - microphone
+            wait = wire / self.rate * microphone / spare if spare > 0 else HORIZON_S
+        if microphone:
+            self.free_at = max(self.free_at, self.clock() + min(wait, HORIZON_S))
         self.measure(wire, hold, rtt)
 
     def measure(self, wire: int, hold: float, rtt: float) -> None:
         hold = max(hold, 0.001)
         start = explained(wire, hold, rtt)  # a cold TCP start alone accounts for this hold
-        before, plain = self.allowance, wire / hold
-        payback = (plain - self.microphone()) * HORIZON_S
+        before, plain, microphone = self.allowance, wire / hold, self.microphone()
+        payback = (plain - microphone) * HORIZON_S
+        # What the line showed it carries: a timed write says it outright, one too short to time only from below.
+        self.rate = plain if hold > SHORTEST_S else max(self.rate, wire / SHORTEST_S)
         if before == math.inf:
             if start:
                 return
@@ -216,7 +233,12 @@ class Uplink:
             # is worth at least the probe, so a paused line leaves its pause on it.
             self.allowance = (max(before, min(formula, max(wire * BUDGET_S / SHORTEST_S, PROBE_BYTES)))
                               if start else formula)
-        self.bound = self.allowance <= before
+            if start and hold > SHORTEST_S and hold * microphone > max(payback, 0):
+                # However TCP explains the hold, speech cannot catch up behind a picture this size within the
+                # horizon: on a line already known to be slow, that sizes the next one.
+                self.allowance = min(self.allowance, payback)
+        self.allowance = max(self.allowance, 0.0)
+        self.bound = self.allowance < before * RISE
 
     def lost(self) -> None:
         """The socket ended under a fence: no measurement."""
@@ -233,8 +255,11 @@ class Uplink:
 
     def clear(self) -> bool:
         """No fence is outstanding and the last picture's cost to speech is repaid. A paused line's probe
-        waits for its slot instead: its 8 KiB are the price of learning that the line is back."""
-        return not self.flying and (self.paused or self.clock() >= self.free_at)
+        waits for its slot instead: its 8 KiB are the price of learning that the line is back. A line that has
+        reported and shown no limit holds nothing behind a fence: the pictures of one moment (two sharing peers)
+        go together as they always did."""
+        unlimited = self.allowance == math.inf and self.launches > self.flying
+        return (not self.flying or unlimited) and (self.paused or self.clock() >= self.free_at)
 
     def slot_due(self) -> bool:
         return self.clock() >= self.retry_at

@@ -17,8 +17,8 @@ from .uplink import Rendition, Uplink, fit
 
 FRAME_UNAVAILABLE = 'The shared frame could not be saved; ask what is on the screen.'
 FRAME_NOT_SAVED = 'The shared frame could not be saved as a file.'
-SLOW_LOOK = ('No pixels were attached: a slow upload is still carrying an earlier picture, or pictures are paused. '
-             'What you last received of this source stays in view.')
+SLOW_LOOK = ('No pixels were attached this time: an earlier picture is still on its way, or a slow upload has paused '
+             'pictures. What you last received of this source stays in view.')
 
 
 class Owed:
@@ -28,9 +28,9 @@ class Owed:
         self.frame, self.digest = frame, digest
         self.price = 0             # wire bytes of the best rendition delivered
         self.size = self.full = None
-        self.last = None           # that rendition, to send again as a measurement without encoding it again
+        self.last = None           # the rendition last made for it, and the allowance it was made for: sent again
+        self.made = None           # as a measurement without encoding it again, while that allowance stands
         self.tried = None          # the allowance under which nothing more detailed fitted
-        self.awaited = None        # the line's count of pictures written when a look chose its own, not yet gone
 
 
 class Attention:
@@ -46,12 +46,17 @@ class Attention:
         # each goes only as large as the line showed it can carry. The allowance belongs to the call, not a socket.
         self.uplink = Uplink()
         self.owed = {}   # source -> Owed
+        self.small = {}  # source -> (its pixels, the page's): the voice's latest picture of it has pixels missing
         self.told = {}   # source -> 'reduced' | 'paused': what the voice and the call window last heard
         self.notes = []  # host facts the driver has yet to tell
         self.session = None
         self.sending = False
+        self.awaited = None  # the line's count of pictures written when a look chose its own, until that one goes
 
     def frame(self, event):
+        owed = self.owed.get(event.peer_id)
+        if owed is not None and self.mode != 'stream' and owed.frame.data != event.data:
+            del self.owed[event.peer_id]  # the turn's or look's picture is out of date: the next one takes the new
         self.frames[event.peer_id] = Video(event.data, event.mime, event.peer_id)
 
     async def framed(self, event, session):
@@ -64,6 +69,7 @@ class Attention:
         self.frames.pop(peer, None)
         self.seen.pop(peer, None)
         self.owed.pop(peer, None)
+        self.small.pop(peer, None)
         if self.told.pop(peer, None):  # a share that ends takes its notice with it: nothing recovered
             self.window('ok', peer)
         self.kinds.pop(peer, None)
@@ -72,12 +78,18 @@ class Attention:
         """A fresh conversation: pixels are transport state, so every picture is owed in full again."""
         self.seen.clear()  # blind frame facts are already in the fit
         self.owed.clear()
+        self.small.clear()
+        self.awaited = None
         self.include_images(rows)
 
     def window(self, status, source):
+        """The call window's one line: this source's news, or what another shared source is still told."""
         send = getattr(getattr(self.host, 'hub', None), 'send_video', None)
-        if send is not None:
-            send(status, self.kinds.get(source, ''))
+        if send is None:
+            return
+        if status == 'ok' and self.told:
+            source, status = next(reversed(self.told.items()))
+        send(status, self.kinds.get(source, ''))
 
     # -- pictures for a seeing engine, within what the line allows ---------------------------------------
     async def show(self, session, source, frame, digest):
@@ -102,17 +114,27 @@ class Attention:
     async def rendition(self, owed, budget, session, *, above=0):
         if budget == math.inf:  # the line has shown no limit: the page's own bytes, nothing decoded or priced
             return Rendition(owed.frame.data, owed.frame.mime, None, None, 0, 0, True)
-        return await asyncio.to_thread(fit, owed.frame.data, owed.frame.mime, budget,
-                                       deflate=bool(getattr(session, 'compresses', False)), above=above)
+        try:
+            return await asyncio.to_thread(fit, owed.frame.data, owed.frame.mime, budget,
+                                           deflate=bool(getattr(session, 'compresses', False)), above=above)
+        except Exception:  # noqa: BLE001 - whatever a decoder says of bytes it cannot read
+            # A frame that cannot be decoded cannot be made smaller, and the line cannot carry it whole: this
+            # one is dropped, and the next capture, speech and every other source go on.
+            for source, other in tuple(self.owed.items()):
+                if other is owed:
+                    del self.owed[source]
+            return None
 
     async def attempt(self, session, source, *, timer=False):
         """Send the best rendition the line allows of a picture still owed. `timer` marks the driver's own
-        revisit, as opposed to a turn, a look or a new frame: only a stream is re-sent on the clock."""
+        revisit, as opposed to a turn, a look or a new frame."""
         line, owed = self.uplink, self.owed.get(source)
-        if owed is None or self.sending or not line.clear() or owed.awaited == line.launches:
-            return False  # also while a look's own picture of it is still on its way with the tool's result
+        if owed is None or self.sending or not line.clear() or self.awaited == line.launches:
+            return False  # also while a look's own picture is still on its way with its tool's result
         held = line.paused or line.bound  # the line itself, not the doubling, keeps the allowance where it is
-        if held and timer and owed.price and self.mode != 'stream':
+        if timer and self.mode != 'stream' and (held and owed.price or self.mode == 'asked' and not owed.price):
+            # On the clock, only a stream re-sends what the line holds back; a turn's picture that could not go at
+            # its turn still goes, and what a look could not attach waits for the mind to look again.
             return False
         budget = line.budget()
         self.sending = True
@@ -121,35 +143,53 @@ class Attention:
             if not line.paused and owed.tried != budget:  # ask once per allowance whether more detail fits
                 shown = await self.rendition(owed, budget, session, above=owed.price)
                 owed.tried = None if shown is not None else budget
-            if shown is not None:
-                line.grew()
-            else:  # nothing better fits: the same picture again is the measurement, on its slots while held
-                if held and not line.slot_due():
+            fresh = shown is not None
+            if not fresh:  # nothing better fits: a picture again is the measurement, on its slots while held
+                if (held or owed.last is None) and not line.slot_due():
                     return False
-                shown = owed.last if owed.last is not None and owed.last.price <= budget else (
-                    await self.rendition(owed, budget, session))
+                if owed.made != budget:
+                    # Made for the allowance as it is now, not the last one sent: after a pause the measurements
+                    # must grow with the allowance, or a probe's own evidence would cap it under the original.
+                    owed.last, owed.made = await self.rendition(owed, budget, session), budget
+                shown = owed.last
                 if shown is None:
+                    line.took_slot()  # nothing of it fits at all: ask again a slot later, not on every pass
                     return False
-                if held:
-                    line.took_slot()
-            if self.owed.get(source) is not owed:
-                return False  # a newer picture or the end of the share took its place meanwhile
+            if self.owed.get(source) is not owed or not line.clear():
+                return False  # a newer picture, the end of the share or another write took its place meanwhile
             await session.send(Video(shown.data, shown.mime, source))
+            if fresh:
+                owed.last, owed.made = shown, budget
+                line.grew()
+            elif held:
+                line.took_slot()
         finally:
             self.sending = False
-        self.delivered(source, owed, shown)
+        if self.owed.get(source) is owed:  # a share that stopped or restarted under the write keeps its own record
+            self.owed[source] = self.owed.pop(source)  # to the back: every owed source gets its turn at a slot
+            self.delivered(source, owed, shown)
         return True
 
     def delivered(self, source, owed, shown):
-        """What the voice now has of this picture: its original ends the debt and any notice about it."""
-        if not shown.original:
-            owed.last, owed.price, owed.size, owed.full = shown, max(owed.price, shown.price), shown.size, shown.full
+        """What the voice now has of this picture. Its original ends the debt and any notice about it; a pause
+        also ends with the first full-size picture of a line that carries pictures again."""
+        if shown.original:
+            self.seen[source] = owed.digest
+            if self.owed.get(source) is owed:
+                del self.owed[source]
+        elif shown.price >= owed.price:  # what the voice holds is the most detailed it received, not a later probe
+            owed.price, owed.size, owed.full = shown.price, shown.size, shown.full
+        # The notice follows what the voice sees of the source, whichever capture it was: a changing screen
+        # replaces the debt every second, and the news must not depend on catching one before the next.
+        if shown.size != shown.full:
+            self.small[source] = (shown.size, shown.full)
             return
-        self.seen[source] = owed.digest
-        if self.owed.get(source) is owed:
-            del self.owed[source]
-        if self.told.pop(source, None) and not self.told:
-            self.notes.append('The upload carries shared pictures at full size again.')
+        self.small.pop(source, None)
+        if not shown.original and (self.told.get(source) != 'paused' or self.uplink.paused):
+            return  # lower detail at full size is silent; a reduction ends with the exact picture it promised
+        if self.told.pop(source, None):
+            if not self.told:
+                self.notes.append('The upload carries shared pictures at full size again.')
             self.window('ok', source)
 
     async def looked(self, source, frame, digest, spent):
@@ -159,21 +199,20 @@ class Attention:
         if not getattr(session, 'fences', False):
             self.seen[source] = digest
             return Rendition(frame.data, frame.mime, None, None, 0, 0, True)
+        if (self.sending or not line.clear() or self.awaited == line.launches
+                or line.paused and not line.slot_due()):
+            return None  # also behind an earlier look's picture that has not gone yet; no debt is touched
         owed = self.owed.get(source)
         if owed is None or owed.digest != digest:
-            owed = self.owed[source] = Owed(frame, digest)
-        if self.sending or not line.clear() or line.paused and not line.slot_due():
-            return None
+            owed = Owed(frame, digest)
         self.sending = True  # no other delivery of it while this one is being chosen
         try:
             shown = await self.rendition(owed, line.budget() - spent, session)
         finally:
             self.sending = False
-        if shown is None or self.owed.get(source) is not owed:
+        if shown is None:
             return None
-        if line.paused or line.bound:
-            line.took_slot()
-        owed.awaited = line.launches
+        self.owed[source] = owed
         self.delivered(source, owed, shown)
         return shown
 
@@ -183,23 +222,24 @@ class Attention:
             for source in tuple(self.owed):
                 if await self.attempt(session, source, timer=True):
                     break
-            line = self.uplink
-            for source, owed in self.owed.items():
-                # Only pixels the line itself keeps back are news: not a climb that is still doubling, and not
-                # a full-size picture at lower detail (the page's own ladder does that silently to fit its cap).
-                status = ('paused' if line.paused else
-                          'reduced' if owed.price and line.bound and owed.size != owed.full else '')
-                if status and not line.flying and self.told.get(source) != status:
-                    self.told[source] = status
-                    kind = self.kinds.get(source) or 'shared picture'
-                    if status == 'paused':
-                        self.notes.append(f'Slow upload: {kind} pictures are paused; the line carries little '
-                                          'beyond the voice. They return when it allows.')
-                    else:
-                        (w, h), (fw, fh) = owed.size, owed.full
-                        self.notes.append(f'Slow upload: the {kind} ({fw}×{fh}) now reaches you reduced to {w}×{h}. '
-                                          'Its exact picture is kept and follows when the line allows.')
-                    self.window(status, source)
+        line = self.uplink
+        if not line.flying and (line.paused or line.bound):
+            # Only pixels the line itself keeps back are news: not a climb that is still doubling, and not a
+            # full-size picture at lower detail (the page's own ladder does that silently to fit its cap).
+            for source in tuple(self.owed if line.paused else self.small):
+                status = 'paused' if line.paused else 'reduced'
+                if self.told.get(source) == status:
+                    continue
+                self.told[source] = status
+                kind = self.kinds.get(source) or 'shared picture'
+                if status == 'paused':
+                    self.notes.append(f'Slow upload: {kind} pictures are paused; the line carries little '
+                                      'beyond the voice. They return when it allows.')
+                else:
+                    (w, h), (fw, fh) = self.small[source]
+                    self.notes.append(f'Slow upload: the {kind} ({fw}×{fh}) now reaches you reduced to {w}×{h}. '
+                                      'Its exact picture is kept and follows when the line allows.')
+                self.window(status, source)
         notes, self.notes = self.notes, []
         return notes
 
@@ -273,8 +313,9 @@ class Attention:
                         frames[-1]['pixels'] = SLOW_LOOK
                         continue
                     spent += shown.price
-                    cut = '' if shown.original else (f'; reduced to {shown.size[0]}×{shown.size[1]} of '
-                                                     f'{shown.full[0]}×{shown.full[1]} by a slow upload')
+                    cut = ('' if shown.original else '; at lower detail by a slow upload' if shown.size == shown.full
+                           else f'; reduced to {shown.size[0]}×{shown.size[1]} of {shown.full[0]}×{shown.full[1]} '
+                                'by a slow upload')
                     images.append({'role': 'user', '_call_frame_source': source, '_call_frame_digest': digest,
                         '_call_frame_original': shown.original, 'content': [
                         {'type': 'text', 'text': f'[attend result; peer {source}{cut}; exact frame: {path or "not saved"}]'},
@@ -285,6 +326,10 @@ class Attention:
                         frames[-1]['pixels'] = cut[2:] + '; the file is the exact frame'
                 elif self.host.model.vision:
                     frames[-1]['already_visible'] = True
+            if images and getattr(self.session, 'fences', False):
+                self.awaited = self.uplink.launches  # until this look's own pictures are written with its result
+                if self.uplink.paused or self.uplink.bound:
+                    self.uplink.took_slot()  # one look is one attempt, however many sources it shows
             result['frames'] = frames
             result['reader'] = 'vlm_query(file_path=...)' if not self.host.model.vision else 'images follow; unchanged frames are already visible'
             # Tool text keeps exact source paths in canonical history. The ordinary
@@ -302,6 +347,8 @@ class Attention:
                     and isinstance(row.get("content"), list)
                     and any(part.get("type") == "image_url" for part in row["content"])):
                 self.seen[row["_call_frame_source"]] = row["_call_frame_digest"]
+                if self.told.pop(row["_call_frame_source"], None):  # the exact picture rides the fit itself
+                    self.window('ok', row["_call_frame_source"])
 
     def tool_outputs(self, calls, changes):
         """Attach requested images once; a deliberate look continues even on a blind route."""

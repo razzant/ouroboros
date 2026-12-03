@@ -359,3 +359,137 @@ def test_price_follows_the_sockets_own_compression(screen):
 def test_fit_returns_nothing_when_even_the_smallest_rendition_does_not_fit(screen, checkerboard):
     assert fit(screen, 'image/jpeg', 200, deflate=False) is None
     assert fit(checkerboard, 'image/jpeg', 200, deflate=True) is None
+
+
+# -- review fixes (2026-12-03) ----------------------------------------------------------------------------
+
+def test_the_ladder_starts_below_the_quality_the_page_captures_at(screen):
+    # The page captures at 0.7, so re-encoding at 70 never fitted where the original did not: the ladder is 55, 40.
+    assert module.QUALITIES == (55, 40)
+    rendition = fit(screen, 'image/jpeg', price(screen, deflate=False) - 1, deflate=False)
+    with Image.open(io.BytesIO(screen)) as image:
+        out = io.BytesIO()
+        image.convert('RGB').save(out, 'JPEG', quality=55)
+    assert rendition.data == out.getvalue(), 'the first rung below the original is the page\'s 55'
+
+
+def test_a_dense_picture_still_has_a_probe_below_an_eighth_of_its_side():
+    # High entropy at every scale down to an eighth: 2×2-pixel noise blocks at that size.
+    rng = random.Random(2466)
+    image = Image.frombytes('RGB', (80, 60), bytes(rng.randrange(256) for _ in range(80 * 60 * 3)))
+    dense = jpeg(image.resize((1280, 960), Image.NEAREST))
+    eighth = io.BytesIO()
+    image.resize((1280, 960), Image.NEAREST).resize((160, 120), Image.LANCZOS).save(eighth, 'JPEG', quality=40)
+    assert price(eighth.getvalue(), deflate=False) > PROBE_BYTES, 'the picture this test needs'
+    rendition = fit(dense, 'image/jpeg', PROBE_BYTES, deflate=False)
+    assert rendition is not None and rendition.price <= PROBE_BYTES and not rendition.original
+    assert rendition.size[0] < 160 and rendition.size[1] < 120 and rendition.full == (1280, 960)
+
+
+def test_the_rate_is_what_a_timed_write_showed_and_a_short_write_can_only_raise_it():
+    uplink, _ = link(GEMINI_MIC)
+    assert uplink.rate == 0
+    uplink.measure(20_000, 0.5, 0.16)
+    assert uplink.rate == pytest.approx(40_000)
+    uplink.measure(1_000, 0.01, 0.16)          # 1,000 B in under 50 ms says only "at least 20 kB/s"
+    assert uplink.rate == pytest.approx(40_000)
+    uplink.measure(5_000, 0.01, 0.16)          # "at least 100 kB/s": wire / 0.05, never the 500 kB/s it seems
+    assert uplink.rate == pytest.approx(100_000)
+    uplink.measure(20_000, 1.0, 0.16)          # a timed write says it outright, also downwards
+    assert uplink.rate == pytest.approx(20_000)
+
+
+def test_a_write_too_short_to_time_still_pays_speech_back_on_a_limited_line():
+    uplink, clock = link(GEMINI_MIC)
+    uplink.allowance, uplink.rate = 19_200, 48_000
+    uplink.launched()
+    uplink.sampled(2_380, 0.0496, 0.16)
+    expected = 2_380 / 48_000 * GEMINI_MIC / (48_000 - GEMINI_MIC)
+    assert expected == pytest.approx(2.0, abs=0.05)
+    assert uplink.free_at - clock.now == pytest.approx(expected, rel=0.01)
+    assert not uplink.clear()
+
+    unlimited, clock = link(GEMINI_MIC)
+    unlimited.rate = 48_000
+    unlimited.launched()
+    unlimited.sampled(2_380, 0.0496, 0.16)
+    assert unlimited.free_at <= clock.now and unlimited.clear(), 'an unlimited call waits nothing for it'
+
+    starved, clock = link(GEMINI_MIC)
+    starved.allowance, starved.rate = 19_200, 40_000   # the line carries less than the microphone needs
+    starved.launched()
+    starved.sampled(2_380, 0.0496, 0.16)
+    assert starved.free_at - clock.now == pytest.approx(8.0)
+
+
+def test_payback_never_moves_earlier():
+    uplink, clock = link(GEMINI_MIC)
+    uplink.launched()
+    uplink.sampled(20_000, 0.4, 0.16)
+    later = uplink.free_at
+    assert later - clock.now == pytest.approx(8.0)
+    uplink.launched()
+    uplink.sampled(400_000, 0.4, 0.16)   # a fast picture that alone would owe a fraction of a second
+    assert uplink.free_at == later
+
+
+def test_an_explained_sample_whose_debt_speech_cannot_repay_lowers_a_limit():
+    uplink, _ = limited_at(19_200, GEMINI_MIC)
+    assert module.explained(15_000, 0.3125, 0.30)
+    uplink.sampled(15_000, 0.3125, 0.30)   # 48 kB/s: 1.15 kB/s spare repays 9.2 kB of speech in the horizon
+    assert uplink.allowance == pytest.approx((48_000 - GEMINI_MIC) * 8.0)
+    assert uplink.allowance == pytest.approx(9_200) and uplink.bound
+
+    fast, _ = limited_at(2_000_000, GEMINI_MIC)
+    assert module.explained(16_000, 0.19, 0.19)
+    fast.sampled(16_000, 0.19, 0.19)       # 84 kB/s: its debt is repaid well within the horizon
+    assert fast.allowance >= 2_000_000
+
+
+def test_an_opening_that_keeps_a_limit_says_the_line_holds_it():
+    uplink, _ = limited_at(20_000)
+    uplink.bound = True
+    assert not module.explained(100_000, 0.75, 0.1)
+    uplink.opened(100_000, 0.75, 0.1)      # as a sample it would raise the allowance; an opening keeps it
+    assert uplink.allowance == 20_000 and uplink.bound
+
+
+def test_an_unlimited_line_that_has_reported_lets_pictures_of_one_moment_go_together():
+    uplink, _ = link(GEMINI_MIC)
+    uplink.launched()
+    assert not uplink.clear(), 'before any report the first fence still holds the next picture'
+    uplink.sampled(20_000, 0.01, 0.16)
+    assert uplink.allowance == math.inf and uplink.clear()
+    uplink.launched()
+    assert uplink.flying == 1 and uplink.clear(), 'two sharing peers\' pictures of one moment go together'
+    uplink.launched()
+    assert uplink.clear()
+
+    limited, _ = limited_at(50_000)
+    limited.launched()
+    limited.sampled(20_000, 0.01, 0.16)
+    limited.launched()
+    assert not limited.clear(), 'a limited line holds every picture behind an outstanding fence'
+
+
+def test_bound_needs_a_real_rise_not_the_wobble_of_a_steady_line():
+    uplink, _ = limited_at(19_905, microphone=0)
+    hold = 20_000 * 0.4 / 20_014          # not explained by TCP's start: the sample sets the allowance outright
+    assert not module.explained(20_000, hold, 0.16)
+    uplink.sampled(20_000, hold, 0.16)
+    assert uplink.allowance == pytest.approx(20_014, abs=1) and uplink.bound, 'a 0.5% rise is jitter'
+    uplink.sampled(20_014, 0.002, 0.16)   # a fast write: the allowance doubles
+    assert uplink.allowance == pytest.approx(2 * 20_014, abs=2) and not uplink.bound
+
+
+def test_an_opening_that_measured_always_leaves_the_line_held():
+    uplink, _ = link(GEMINI_MIC)
+    uplink.opened(300_000, 6.0, 0.16)
+    assert uplink.allowance < 300_000 and uplink.bound
+
+
+@pytest.mark.parametrize('allowance', [math.inf, 19_200])
+def test_a_line_with_no_spare_reads_zero_never_a_negative_allowance(allowance):
+    uplink, _ = limited_at(allowance, GEMINI_MIC)
+    uplink.sampled(20_000, 1.0, 0.16)     # 20 kB/s under a 46.85 kB/s microphone
+    assert uplink.allowance == 0 and uplink.paused and uplink.budget() == PROBE_BYTES

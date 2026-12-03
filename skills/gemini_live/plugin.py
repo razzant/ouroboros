@@ -316,8 +316,10 @@ class GeminiSession(JsonSession):
     async def open(self):
         await self.connect_wire()
         self._claim_resumption()
-        # The setup carries the whole fitted context uncompressed: the first thing this socket shows about its line.
-        await self.write_opening(self.events[0])
+        # The largest message of the opening is the first thing this socket shows about its line: the setup with
+        # the whole fitted context, or the pictures a fresh fit carries after it.
+        largest = max(self.events, key=lambda event: len(canonical_json(event)))
+        await (self.write_opening if self.events[0] is largest else self.write)(self.events[0])
         handshake = []
         while True:
             event = await self.read()
@@ -325,7 +327,7 @@ class GeminiSession(JsonSession):
             if 'setupComplete' in event:
                 break
         for event in self.events[1:]:
-            await self.write(event)
+            await (self.write_opening if event is largest else self.write)(event)
         self.resume_requested = False
         self.queue_events(LiveEvent('ready', {'input_rate': 16000, 'output_rate': 24000, 'vision': True}), *handshake)
 

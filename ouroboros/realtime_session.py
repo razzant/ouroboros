@@ -180,22 +180,22 @@ class JsonSession:
         if not self.fences:
             return await self.write(payload, snapshot=snapshot)
         line = self.line
-        line.launched()  # `fenced` reports exactly once, whatever becomes of the write
         return await self.fenced(payload, lambda wire, hold, trip: line.lost() if wire is None
-                                 else line.sampled(wire, hold, trip), snapshot=snapshot)
+                                 else line.sampled(wire, hold, trip), launch=line.launched, snapshot=snapshot)
 
     def heard(self, seconds):
         """The audio message just written carried this much sound: what the microphone costs this line."""
         if self.line is not None:
             self.line.heard(self.wrote, seconds)
 
-    async def fenced(self, payload, report, *, snapshot=None):
+    async def fenced(self, payload, report, *, launch=None, snapshot=None):
         """Write between two pings and report how long the line was held: `report(wire, hold, round_trip)`.
 
         A websocket answers pings in order, so the second pong returns only after every byte of this message has
         reached the far end, through any queue on the way; the first returns as soon as what was already queued
         has. The time between them is this message's own. Nothing here waits for a pong: the report comes later,
-        exactly once, as `report(None, None, None)` when the write or the socket failed.
+        exactly once, as `report(None, None, None)` when the write or the socket failed. `launch` is called under the
+        lock just before the first ping: every write it counted is reported.
         """
         if self._counter is None:
             return await self.write(payload, snapshot=snapshot)
@@ -224,33 +224,39 @@ class JsonSession:
                 hold = max(answered["second"] - began - self.round_trip, 0.0)
             report(wire, hold, self.round_trip)
 
-        async with self._send_lock:
-            state = snapshot() if snapshot is not None else None
-            self.observe("send", raw)
-            began = loop.time()
-            try:
+        launched = armed = False
+        try:
+            async with self._send_lock:
+                state = snapshot() if snapshot is not None else None
+                self.observe("send", raw)
+                if launch is not None:
+                    launch()  # counted here, under the lock: a writer cancelled while waiting for it launched nothing
+                launched = True
+                began = loop.time()
                 first = await self.ws.ping()
-            except BaseException:
-                report(None, None, None)
-                raise
-            first.add_done_callback(lambda pong: receipt("first", began, pong))
-            try:
-                before = self._counter.sent
-                await self.ws.send(raw)
-                self.wrote = wire = self._counter.sent - before
-            except BaseException:
-                failed = True
-                raise
-            finally:  # whatever became of the write, exactly one report follows: a second receipt settles it
-                closing = loop.time()
+                first.add_done_callback(lambda pong: receipt("first", began, pong))
+                armed = True  # from here a second receipt settles the report, whatever becomes of the write
                 try:
-                    second = await self.ws.ping()
-                except BaseException:  # the socket is gone; the write's own error already tells the caller
-                    receipt("second", closing, None)
-                    if not failed:
-                        raise
-                else:
-                    second.add_done_callback(lambda pong: receipt("second", closing, pong))
+                    before = self._counter.sent
+                    await self.ws.send(raw)
+                    self.wrote = wire = self._counter.sent - before
+                except BaseException:
+                    failed = True
+                    raise
+                finally:
+                    closing = loop.time()
+                    try:
+                        second = await self.ws.ping()
+                    except BaseException:  # the socket is gone; the write's own error already tells the caller
+                        receipt("second", closing, None)
+                        if not failed:
+                            raise
+                    else:
+                        second.add_done_callback(lambda pong: receipt("second", closing, pong))
+        except BaseException:
+            if launched and not armed:
+                report(None, None, None)
+            raise
         return state
 
     async def read(self):

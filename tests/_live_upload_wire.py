@@ -36,6 +36,18 @@ class LimitedTransport:
         self.reading = None
         if delay:
             self._delay_reading()
+        # This line runs on the call's own event loop: when that loop is blocked, the line stands still too, and
+        # so does speech. The heartbeat says how long it stood, so such a stall is not read as the line's.
+        self.beat, self.stalls = self.loop.time(), []
+        self.heart = self.loop.create_task(self._heartbeat())
+
+    async def _heartbeat(self):
+        while True:
+            await asyncio.sleep(0.05)
+            now = self.loop.time()
+            if now - self.beat > 0.25:
+                self.stalls.append((self.beat, round(now - self.beat, 3)))
+            self.beat = now
 
     def __getattr__(self, name):
         return getattr(self.native, name)
@@ -144,6 +156,7 @@ class LimitedTransport:
 
     async def finish(self):
         # Reading is left to run out: the close handshake and the socket's loss still arrive through it.
+        self.heart.cancel()
         if self.worker:
             self.worker.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)

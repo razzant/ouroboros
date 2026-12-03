@@ -445,7 +445,7 @@ test('an image-incapable engine explains its hidden Show action; capable engines
     }
 });
 
-test('a slow upload\'s reduced or paused picture is one quiet line in every view, and nothing once it is whole', () => {
+test('a slow upload\'s reduced or paused picture is one quiet line in every view that shows the call\'s words, and nothing once it is whole', () => {
     const lines = {
         'reduced screen': 'Screen reduced · slow upload', 'paused screen': 'Screen paused · slow upload',
         'reduced camera': 'Camera reduced · slow upload', 'paused camera': 'Camera paused · slow upload',
@@ -457,7 +457,8 @@ test('a slow upload\'s reduced or paused picture is one quiet line in every view
         assert.equal(slowUploadLine({ status, kind }), words, key);
     }
     assert.equal(slowUploadLine(null), '');
-    // A phone's chip, its keyboard view and the big view all carry the line; no step to take, no error tone.
+    // A phone's chip and the big view show the line; no step to take, no error tone. The keyboard view hides the
+    // call's words altogether (call.css), so there the line is only kept, unchanged, for the next view to show.
     const h = harness({ width: 390 });
     try {
         h.set({ ...reset, state: 'live', liveSince: 1, sharing: 'camera', video: { status: 'paused', kind: 'camera' } });
@@ -467,7 +468,8 @@ test('a slow upload\'s reduced or paused picture is one quiet line in every view
         assert.equal(h.wrap.dataset.callTone, '');
         assert.ok([...h.page.querySelectorAll('.call-action')].every(button => button.hidden));
         h.$('.call-keyboard').click();
-        assert.deepEqual([h.wrap.dataset.callView, ...small()], ['keyboard', 'Camera paused · slow upload', false]);
+        assert.deepEqual([h.wrap.dataset.callView, ...small()], ['keyboard', 'Camera paused · slow upload', false],
+            'kept through the keyboard view, which hides it');
         h.$('.call-keyboard').click();
         h.capsule.expand();
         assert.deepEqual([h.wrap.dataset.callView, ...small()], ['big', 'Camera paused · slow upload', false]);

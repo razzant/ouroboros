@@ -470,7 +470,7 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
      # Docked call mark bounds and sidebar clearance ship in 0.1.38: a 0.1.37 install is reseeded too.
      ('live_conversation', '7c9cc17a497514f1180174461bab61519b05e884', '0.1.37'),
      ('live_conversation', 'dc9de859a7b72dad6c9ca720e11e9b62a50f12eb', '0.1.38'),
-     # 0.1.51 and 0.1.52 are not released yet: their payload reaches an install of the merged 0.1.50 itself, not a stand-in for it.
+     # 0.1.51 to 0.1.53 are not released yet: their payload reaches an install of the merged 0.1.50 itself, not a stand-in for it.
      ('live_conversation', '0ac78bdd823e8fe0b8addf2aa136db259fe9a49b', '0.1.50'),
      ('unix_computer_use', 'e471e380e6de1e7f728e0fffbb4457667422ebf4', '0.6.0'),
      # v7.13.1 shipped the exact 0.9.2 payload, including the named Command helper.
@@ -520,7 +520,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             if previous_version != '0.1.38' or path == 'ui/call.css':
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
-        version = {'live_conversation': '0.1.52', 'grok_realtime': '0.1.21', 'gemini_live': '0.1.26', 'openai_realtime': '0.1.16',
+        version = {'live_conversation': '0.1.53', 'grok_realtime': '0.1.21', 'gemini_live': '0.1.27', 'openai_realtime': '0.1.17',
                    'unix_computer_use': '0.9.3'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)

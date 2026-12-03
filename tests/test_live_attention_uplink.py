@@ -347,6 +347,62 @@ def test_a_full_size_picture_at_lower_quality_is_not_news():
     asyncio.run(scenario())
 
 
+def test_a_changing_screen_is_told_reduced_by_what_the_voice_holds_not_by_the_newest_capture():
+    """A stream replaces the debt with every capture: when the report of the picture that went comes back, the
+    debt can already be a capture nothing of which has gone. The news is what the voice holds of the source."""
+    now = [0.0]
+
+    async def scenario():
+        attention, session, told = call(now, mode='stream')
+        attention.uplink.allowance, attention.uplink.bound = WHOLE / 3, True
+        await attention.deliver(session)
+        reduced = pixels(shown(session)[0].data)
+        await attention.framed(SimpleNamespace(peer_id='owner', data=picture(2), mime='image/jpeg'), session)
+        assert len(shown(session)) == 1 and attention.owed['owner'].price == 0, 'the newer capture waits its turn'
+        answered(attention)
+        attention.uplink.free_at = now[0] + 5  # speech is still catching up: the newer capture does not go yet
+        (fact,) = await attention.tend(session)
+        assert len(shown(session)) == 1
+        assert f'reduced to {reduced[0]}×{reduced[1]}' in fact and told == [('reduced', 'screen')]
+        assert await attention.tend(session) == [] and told == [('reduced', 'screen')]
+    asyncio.run(scenario())
+
+
+def test_a_pause_ends_with_the_first_full_size_picture_but_not_with_a_full_size_probe():
+    now = [0.0]
+    small = picture(3, size=(128, 96))  # full size at lower quality fits the probe; its own bytes do not
+
+    async def paused(frame, mode='turns'):
+        attention, session, told = call(now, mode=mode)
+        attention.frame(SimpleNamespace(peer_id='owner', data=frame, mime='image/jpeg'))
+        attention.uplink.allowance, attention.uplink.bound = 4000.0, True
+        await attention.deliver(session)
+        answered(attention)
+        (fact,) = await attention.tend(session)
+        assert 'paused' in fact and told == [('paused', 'screen')]
+        return attention, session, told
+
+    async def scenario():
+        # The line carries pictures again, short of the exact one: full size at lower quality ends the pause.
+        attention, session, told = await paused(SCREEN)
+        attention.uplink.allowance, attention.uplink.bound = WHOLE - 1, False
+        notes = await attention.tend(session)
+        sent = shown(session)[-1]
+        assert sent.data != SCREEN and pixels(sent.data) == pixels(SCREEN) and 'owner' in attention.owed
+        assert notes == ['The upload carries shared pictures at full size again.']
+        assert told == [('paused', 'screen'), ('ok', 'screen')]
+        # A line still paused: its probe of a small picture is full size too, and the pause stands.
+        assert price(small, deflate=False) > PROBE_BYTES
+        attention, session, told = await paused(small, 'stream')
+        (probe,) = shown(session)
+        assert probe.data != small and pixels(probe.data) == pixels(small)
+        now[0] += 1.0
+        assert await attention.tend(session) == [] and len(shown(session)) == 2, 'the next probe, on its slot'
+        answered(attention)
+        assert await attention.tend(session) == [] and told == [('paused', 'screen')]
+    asyncio.run(scenario())
+
+
 def test_a_share_that_ends_takes_its_notice_with_it_and_tells_the_voice_nothing():
     async def scenario():
         attention, session, told = call([0.0])
@@ -537,4 +593,360 @@ def test_openai_writes_reduced_pictures_and_look_rows_as_fenced_pictures_and_rep
             assert [call for call in line.calls if call[0] == 'heard'] == [('heard', wire.lengths[-1], pytest.approx(0.1))]
         finally:
             await adapter.close()
+    asyncio.run(scenario())
+
+
+# -- review fixes (2026-12-03) ------------------------------------------------------------------------
+def second_source(attention, peer='camera', seed=3, kind='camera'):
+    attention.frame(SimpleNamespace(peer_id=peer, data=picture(seed), mime='image/jpeg'))
+    attention.kinds[peer] = kind
+
+
+def test_in_turns_a_different_capture_drops_the_owed_picture():
+    async def scenario():
+        attention, session, _ = call([0.0])
+        attention.uplink.allowance = WHOLE / 3
+        await attention.deliver(session)
+        answered(attention)
+        attention.frame(SimpleNamespace(peer_id='owner', data=SCREEN, mime='image/jpeg'))
+        assert 'owner' in attention.owed, 'the same capture again keeps its debt'
+        attention.frame(SimpleNamespace(peer_id='owner', data=picture(2), mime='image/jpeg'))
+        assert 'owner' not in attention.owed, 'the next turn or look takes the new capture'
+    asyncio.run(scenario())
+
+
+async def two_told(now):
+    attention, session, told = call(now)
+    second_source(attention)
+    attention.uplink.allowance, attention.uplink.bound = WHOLE / 3, True
+    await attention.deliver(session)   # the screen goes; the camera waits behind its fence
+    answered(attention)
+    await attention.deliver(session)   # the camera goes; the screen's re-send waits for its slot
+    answered(attention)
+    assert len(shown(session)) == 2
+    assert len(await attention.tend(session)) == 2 and set(attention.told) == {'owner', 'camera'}
+    return attention, session, told
+
+
+def test_the_call_window_keeps_another_sources_notice_when_one_share_ends():
+    async def scenario():
+        attention, _, told = await two_told([0.0])
+        attention.forget('owner')
+        assert told[-1] == ('reduced', 'camera'), 'the camera is still reduced'
+        attention.forget('camera')
+        assert told[-1] == ('ok', 'camera')
+    asyncio.run(scenario())
+
+
+def test_one_original_of_two_keeps_the_others_notice_and_tells_the_voice_nothing_yet():
+    async def scenario():
+        attention, session, told = await two_told([0.0])
+        attention.uplink.allowance, attention.uplink.bound = WHOLE * 4, False
+        assert await attention.tend(session) == []
+        (gone,) = [source for source in ('owner', 'camera') if source in attention.seen]
+        (left,) = attention.told
+        assert gone != left and told[-1] == ('reduced', attention.kinds[left])
+    asyncio.run(scenario())
+
+
+def test_a_frame_that_cannot_be_decoded_on_a_limited_line_is_dropped_quietly():
+    async def scenario():
+        attention, session, _ = call([0.0])
+        attention.frame(SimpleNamespace(peer_id='owner', data=b'not an image', mime='image/jpeg'))
+        attention.uplink.allowance = 10_000.0
+        await attention.deliver(session)
+        assert session.sent == [] and attention.owed == {}
+        assert await attention.tend(session) == []
+    asyncio.run(scenario())
+
+
+def test_in_asked_the_clock_sends_only_the_climb_of_a_picture_a_look_delivered():
+    now = [0.0]
+
+    async def scenario():
+        attention, session, _ = call(now)
+        attention.uplink.allowance, attention.uplink.bound = WHOLE / 3, True
+        attention.uplink.launched()                    # another picture's fence is out at the turn
+        await attention.deliver(session)
+        assert session.sent == [] and attention.owed['owner'].price == 0
+        attention.mode = 'asked'
+        attention.uplink.lost()
+        now[0] = 100.0
+        await attention.tend(session)
+        assert session.sent == [], 'a picture nothing of which went waits for the mind to look'
+        attention.owed.clear()
+        await attention.attend(LOOK)                   # the look delivers a reduction
+        look_rows(attention)
+        attention.uplink.launched()                    # its write, with the tool's result
+        answered(attention)
+        now[0] += 100
+        await attention.tend(session)
+        assert session.sent == [], 'held: the clock does not re-send it'
+        attention.uplink.allowance, attention.uplink.bound = WHOLE * 0.8, False
+        await attention.tend(session)
+        (climb,) = shown(session)
+        assert price(climb.data, deflate=False) > attention.uplink.allowance / 2 and climb.data != SCREEN
+    asyncio.run(scenario())
+
+
+def test_two_still_sources_on_a_paused_stream_take_turns_at_the_probe():
+    now = [0.0]
+
+    async def scenario():
+        attention, session, _ = call(now, mode='stream')
+        second_source(attention)
+        attention.uplink.allowance, attention.uplink.bound = 4000.0, True
+        await attention.deliver(session)
+        answered(attention)
+        for _ in range(12):
+            now[0] += 8
+            count = len(shown(session))
+            await attention.tend(session)
+            if len(shown(session)) > count:
+                answered(attention)
+        # The camera's debt began behind the screen's first probe; from there on the slots alternate.
+        order = [command.source for command in shown(session)]
+        assert len(order) >= 7 and order[1:7] == ['owner', 'camera'] * 3, order
+    asyncio.run(scenario())
+
+
+def test_a_fence_that_opened_during_the_encode_keeps_the_picture_back(monkeypatch):
+    async def scenario():
+        attention, session, _ = call([0.0])
+        attention.uplink.allowance = WHOLE / 3
+        real = module.fit
+
+        def fit_while_another_write_starts(*args, **kwargs):
+            attention.uplink.launched()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, 'fit', fit_while_another_write_starts)
+        await attention.deliver(session)
+        assert session.sent == [] and attention.owed['owner'].price == 0
+        assert attention.uplink.retry_at == 0 and attention.uplink.slot == 0, 'no slot was taken'
+    asyncio.run(scenario())
+
+
+def test_a_debt_replaced_during_the_encode_consumes_no_slot(monkeypatch):
+    async def scenario():
+        attention, session, _ = call([0.0])
+        attention.uplink.allowance = WHOLE / 3
+        real = module.fit
+
+        def fit_while_a_new_capture_arrives(*args, **kwargs):
+            attention.owed['owner'] = module.Owed(Video(picture(2), 'image/jpeg', 'owner'), 'newer')
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, 'fit', fit_while_a_new_capture_arrives)
+        await attention.deliver(session)
+        assert session.sent == [] and attention.owed['owner'].digest == 'newer'
+        assert attention.uplink.retry_at == 0 and attention.uplink.slot == 0
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('held', [False, True], ids=['fresh', 'held-resend'])
+def test_a_send_that_raises_consumes_no_slot(held):
+    now = [0.0]
+
+    async def scenario():
+        attention, session, _ = call(now, mode='stream')
+        if held:
+            attention, session = await held_line(now, 'stream')()
+            now[0] = 10.0
+        else:
+            attention.uplink.allowance = WHOLE / 3
+        slot, retry = attention.uplink.slot, attention.uplink.retry_at
+
+        async def refused(_command):
+            raise ConnectionError('the socket closed')
+
+        session.send = refused
+        with pytest.raises(ConnectionError):
+            await (attention.tend(session) if held else attention.deliver(session))
+        assert (attention.uplink.slot, attention.uplink.retry_at) == (slot, retry)
+        assert not attention.sending and 'owner' in attention.owed
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('change', ['stopped', 'restarted'])
+def test_a_share_that_stopped_or_restarted_under_the_write_is_not_marked(change):
+    async def scenario():
+        attention, session, _ = call([0.0])
+        newer = module.Owed(Video(picture(2), 'image/jpeg', 'owner'), 'newer')
+        send = session.send
+
+        async def meanwhile(command):
+            await send(command)
+            if change == 'stopped':
+                attention.forget('owner')
+            else:
+                attention.owed['owner'] = newer
+
+        session.send = meanwhile
+        await attention.deliver(session)                # the original goes on an unlimited line
+        assert 'owner' not in attention.seen
+        assert attention.owed == ({} if change == 'stopped' else {'owner': newer}) and newer.price == 0
+    asyncio.run(scenario())
+
+
+def test_a_looks_claim_belongs_to_the_call_until_its_own_write_goes():
+    async def scenario():
+        attention, session, _ = call([0.0])
+        await attention.attend(LOOK)
+        assert len(look_rows(attention)) == 1 and attention.awaited == attention.uplink.launches
+        attention.frame(SimpleNamespace(peer_id='owner', data=picture(2), mime='image/jpeg'))
+        second = json.loads(await attention.attend(LOOK))   # a second look in the same tool batch
+        assert look_rows(attention) == [] and second['frames'][0]['pixels'] == SLOW_LOOK
+        second_source(attention, 'third', 5, 'screen')
+        await attention.deliver(session)
+        assert session.sent == [], 'nothing goes before the look\'s own write'
+        attention.uplink.launched()                         # the look's pictures go with its tool result
+        answered(attention)
+        await attention.deliver(session)
+        assert {command.source for command in shown(session)} == {'owner', 'third'}
+        await attention.attend(LOOK)
+        attention.refit([])
+        assert attention.awaited is None
+    asyncio.run(scenario())
+
+
+def test_a_still_picture_climbs_back_to_its_original_after_a_pause():
+    """The fourth review's scenario: before the fix the measurements stuck at the probe's evidence, below the
+    original, forever."""
+    now = [0.0]
+    large = picture(4, size=(1024, 768))
+    whole = price(large, deflate=False)
+
+    async def scenario():
+        attention, session, _ = call(now, mode='stream')
+        attention.frame(SimpleNamespace(peer_id='owner', data=large, mime='image/jpeg'))
+        attention.uplink.allowance = whole * 0.6
+        await attention.deliver(session)
+        held = price(shown(session)[0].data, deflate=False)
+        answered(attention, allowance=4000.0, bound=True)    # the line pauses
+        prices = []
+        for _ in range(16):
+            now[0] += 10
+            count = len(shown(session))
+            await attention.tend(session)
+            if len(shown(session)) == count:
+                continue
+            sent = shown(session)[-1]
+            prices.append(price(sent.data, deflate=False))
+            if sent.data == large:
+                break
+            assert attention.owed['owner'].price >= held, 'what the voice holds is not lowered by a probe'
+            held = attention.owed['owner'].price
+            attention.uplink.sampled(prices[-1], 0.002, 0.16)  # the line is fast again: holds of 2 ms
+        assert shown(session)[-1].data == large and 'owner' in attention.seen, prices
+        assert prices[0] <= PROBE_BYTES and len(prices) <= 10, prices
+        assert all(later > earlier for earlier, later in zip(prices, prices[1:])), prices
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('refusal', ['fence-outstanding', 'paused-before-its-slot', 'earlier-look-unwritten'])
+def test_a_refused_look_leaves_every_debt_as_it_was(refusal):
+    now = [10.0]
+
+    async def scenario():
+        attention, session, _ = call(now)
+        attention.uplink.allowance = WHOLE / 3
+        await attention.deliver(session)
+        answered(attention)
+        debt = attention.owed['owner']
+        second_source(attention)
+        if refusal == 'fence-outstanding':
+            attention.uplink.launched()
+        elif refusal == 'paused-before-its-slot':
+            attention.uplink.allowance, attention.uplink.retry_at = 4000.0, now[0] + 5
+        else:
+            attention.awaited = attention.uplink.launches
+        result = json.loads(await attention.attend(LOOK))
+        assert all(frame['pixels'] == SLOW_LOOK for frame in result['frames'])
+        assert attention.owed == {'owner': debt} and debt.price and debt.frame.data == SCREEN
+    asyncio.run(scenario())
+
+
+def test_in_asked_a_refused_look_puts_nothing_on_the_clock():
+    now = [0.0]
+
+    async def scenario():
+        attention, session, _ = call(now, mode='asked')
+        attention.uplink.allowance, attention.uplink.bound = WHOLE / 3, True
+        await attention.attend(LOOK)                     # look 1: a reduced f0
+        assert look_rows(attention)[0]['_call_frame_original'] is False
+        attention.uplink.launched()
+        answered(attention)
+        attention.uplink.free_at = now[0] + 5            # its payback
+        attention.frame(SimpleNamespace(peer_id='owner', data=picture(2), mime='image/jpeg'))  # f1
+        result = json.loads(await attention.attend(LOOK))  # look 2, refused
+        assert result['frames'][0]['pixels'] == SLOW_LOOK
+        now[0] += 60
+        await attention.tend(session)
+        assert session.sent == [], 'what a look could not attach waits for the mind to look again'
+    asyncio.run(scenario())
+
+
+def test_two_small_sources_on_a_paused_line_both_attach_in_one_look():
+    now = [10.0]
+
+    async def scenario():
+        attention, _, _ = call(now)
+        attention.frames.clear()
+        for peer, seed in (('owner', 1), ('camera', 3)):
+            attention.frame(SimpleNamespace(peer_id=peer, data=picture(seed, size=(64, 48)), mime='image/jpeg'))
+        attention.uplink.allowance, attention.uplink.bound = 4000.0, True
+        await attention.attend(LOOK)
+        rows = look_rows(attention)
+        assert len(rows) == 2 and sum(price(image_of(row), deflate=False) for row in rows) <= PROBE_BYTES
+        assert attention.uplink.retry_at == now[0] + 1.0 and attention.uplink.slot == 1, 'one look, one slot'
+    asyncio.run(scenario())
+
+
+def test_a_refit_that_carries_a_sources_exact_picture_ends_its_notice():
+    async def scenario():
+        attention, session, told = call([0.0])
+        attention.uplink.allowance, attention.uplink.bound = WHOLE / 3, True
+        await attention.deliver(session)
+        answered(attention)
+        await attention.tend(session)
+        assert attention.told == {'owner': 'reduced'}
+        image = [{'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,AA=='}}]
+        attention.refit([{'role': 'user', '_call_frame_source': 'owner', '_call_frame_digest': 'o', 'content': image}])
+        assert attention.told == {} and told[-1] == ('ok', 'screen')
+    asyncio.run(scenario())
+
+
+def test_a_look_at_full_size_and_lower_quality_says_lower_detail_not_reduced():
+    async def scenario():
+        attention, _, _ = call([0.0])
+        attention.uplink.allowance = WHOLE - 1
+        result = json.loads(await attention.attend(LOOK))
+        (row,) = look_rows(attention)
+        assert pixels(image_of(row)) == pixels(SCREEN) and row['_call_frame_original'] is False
+        assert 'at lower detail by a slow upload' in row['content'][0]['text']
+        assert 'reduced to' not in row['content'][0]['text'] and 'reduced to' not in result['frames'][0]['pixels']
+    asyncio.run(scenario())
+
+
+def test_gemini_fences_the_largest_message_of_its_opening_not_always_the_setup(gemini):
+    async def scenario():
+        wire, line = fencing(GeminiWire)(), Line()
+        session = gemini.GeminiSession(gemini_selected(), LiveOptions(), connect=wire.connect,
+                                       observe=lambda *_: None)
+        # A fresh fit's pictures ride a clientContent after the setup, and here outweigh it.
+        pictures = {'clientContent': {'turns': [{'role': 'user', 'parts': [
+            {'inlineData': {'mimeType': 'image/jpeg', 'data': base64.b64encode(SCREEN).decode()}}]}],
+            'turnComplete': False}}
+        session.events.append(pictures)
+        session.line = line
+        try:
+            await session.open()
+            await settle()
+            (opened,) = [call for call in line.calls if call[0] == 'opened']
+            index = next(i for i, event in enumerate(wire.sent) if 'clientContent' in event)
+            assert opened[1] == wire.lengths[index] > wire.lengths[0], 'the pictures, not the setup'
+            assert 'launched' not in [call[0] for call in line.calls], 'an opening is never a picture'
+        finally:
+            await session.close()
     asyncio.run(scenario())

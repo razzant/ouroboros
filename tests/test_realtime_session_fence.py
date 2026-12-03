@@ -404,6 +404,43 @@ def test_a_send_that_fails_propagates_frees_the_lock_and_is_settled_but_never_me
     run(scenario, now)
 
 
+def test_a_picture_cancelled_while_waiting_for_the_send_lock_launches_and_reports_nothing():
+    """The review's blocker: a writer cancelled before it held the lock had been counted in flight forever,
+    and every later picture of the call waited behind a fence that would never report."""
+    async def scenario():
+        socket = Socket()
+        line = Line()
+        session = await connected(socket, line=line)
+        await session._send_lock.acquire()
+        waiting = asyncio.create_task(session.write_picture(PICTURE))
+        await settle()
+        waiting.cancel()
+        await settle()
+        session._send_lock.release()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert line.flying == 0 and line.calls == [] and socket.log == ["ping"]
+        await asyncio.wait_for(session.write_picture(PICTURE), 1)
+        assert line.calls == [("launched",)] and socket.log == ["ping", "ping", PICTURE, "ping"]
+    run(scenario)
+
+
+def test_a_snapshot_that_raises_launches_nothing_and_frees_the_lock():
+    async def scenario():
+        socket = Socket()
+        line = Line()
+        session = await connected(socket, line=line)
+
+        def broken():
+            raise RuntimeError("no snapshot")
+
+        with pytest.raises(RuntimeError, match="no snapshot"):
+            await session.write_picture(PICTURE, snapshot=broken)
+        assert line.calls == [] and line.flying == 0 and socket.log == ["ping"]
+        assert not session._send_lock.locked()
+    run(scenario)
+
+
 # -- 7. what the line hears ----------------------------------------------------------------------------
 def test_a_picture_is_launched_before_its_write_and_sampled_on_its_report():
     now = [100.0]

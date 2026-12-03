@@ -12,7 +12,7 @@
   "version": "1.0.0"
  },
  "gemini_live": {
-  "content_hash": "87dae0a9bd2e87740bac7516f6a2b9e5064839140aeb0da48f200604d0f8ed54",
+  "content_hash": "52fc263fdcf6fb36cd9d01bd35002d86fb1a5aad66a153a8f4fb7f641aa917bd",
   "version": "0.1.27"
  },
  "grok_realtime": {
@@ -20,7 +20,7 @@
   "version": "0.1.21"
  },
  "live_conversation": {
-  "content_hash": "789bcf387c5c5716057f8b9374959ca0a76f1d0190ec9bfd5b7ecd5bd893393a",
+  "content_hash": "af0974e346fd9f2ce4faaff7fb98c106d06f81ee0ce25df28ec611d39968a7f3",
   "version": "0.1.53"
  },
  "openai_realtime": {

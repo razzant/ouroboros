@@ -622,7 +622,7 @@ test('a screen frame queued in the call socket is not a slow audio uplink', asyn
     } finally { f.session.stop(); }
 });
 
-test('a slow upload\'s reduced or paused picture is kept until the picture is whole, the share stops or the call ends', async () => {
+test('a slow upload\'s reduced or paused picture is kept until the server says it is whole or the call ends, not when the page stops sharing', async () => {
     const f = fixture();
     const video = (status, kind) => f.session.receive(JSON.stringify({ type: 'video', status, kind }));
     try {
@@ -640,8 +640,11 @@ test('a slow upload\'s reduced or paused picture is kept until the picture is wh
         video('blurred', 'camera');
         assert.equal(f.views.length, seen);
         assert.deepEqual(f.session.view().video, { status: 'paused', kind: 'camera' });
-        // The share stopped: what the slow upload left of it is no longer news.
+        // The share stopped: the server owns the notice (another peer's share may still be reduced), so the page
+        // keeps it until the server's own word.
         f.session.vision.stop();
+        assert.deepEqual(f.session.view().video, { status: 'paused', kind: 'camera' });
+        video('ok', 'camera');
         assert.equal(f.views.at(-1).video, null);
         video('reduced', 'camera');
         f.state({ state: 'closed', reason: 'finished' });

@@ -393,8 +393,10 @@ class PreparedConnection:
                 view._connection_accounting = True
                 self.credentials = credentials
                 # What the call keeps about its line (pictures and speech share this socket) rides every connection
-                # of the call, its opening included.
-                self.session.line = getattr(host.state.get('attention'), 'uplink', None)
+                # of a seeing engine, its opening included. A blind engine and an adapter that knows no fenced
+                # write keep their socket exactly as it was.
+                if host.model.vision and hasattr(self.session, 'write_picture'):
+                    self.session.line = getattr(host.state.get('attention'), 'uplink', None)
                 with credentials.activate():
                     try:
                         await self.session.open()

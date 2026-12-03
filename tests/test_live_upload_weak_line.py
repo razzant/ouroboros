@@ -4,11 +4,17 @@ Only the page and the provider are simulated (`tests._live_stack`); the line bet
 is `tests._live_upload_wire.LimitedTransport`, under the session's own byte counter. Pictures are a dense
 text-like 1280x800 screen of about 300 KB; the microphone runs at the page's cadence throughout and carries noise,
 so a compressing socket prices it as it prices speech. Each arm prints one `WEAK_LINE` line with its numbers.
+
+Speech lateness is read twice: from the session's audio write to the provider's receipt (per socket, in order),
+and from the moment the page hands a microphone chunk to the call to the provider's receipt of its last sample
+(matched by sample count), which also counts time queued in the driver's loop or behind an encode.
 """
 import asyncio
 import base64
+import bisect
 import io
 import json
+import math
 import random
 import statistics
 from functools import lru_cache
@@ -29,6 +35,9 @@ FAST = 10_000_000     # a good link: nothing on it is slow
 SLOW_FACT = 'Slow upload:'
 RECOVERED_FACT = 'at full size again'
 ENGINES = {'gemini': None, 'openai': 'deflate'}  # what each real service negotiates (measured 2026-12-03)
+ENGINE_RATES = {'gemini': 16000, 'openai': 24000}  # the PCM each adapter sends; the page captures at 48 kHz
+PROBE_BYTES = 8 * 1024
+CONSTITUTION_CHARS = 12_000
 
 
 @lru_cache
@@ -44,6 +53,17 @@ def screen():
             word = ''.join(chance.choice(letters) for _ in range(chance.randint(2, 10)))
             draw.text((x, row), word, fill=(chance.randrange(90),) * 3 if chance.random() < .8 else (30, 60, 170))
             x += 6 * len(word) + 6
+    out = io.BytesIO()
+    image.save(out, 'JPEG', quality=70)
+    return out.getvalue()
+
+
+@lru_cache
+def dense():
+    """1280x960 of saturated 8-pixel colour noise: its eighth-side rendition is pure noise, dearer than the probe."""
+    chance = random.Random(8)
+    pixels = bytes(255 if byte & 1 else 0 for byte in chance.randbytes(160 * 120 * 3))
+    image = Image.frombytes('RGB', (160, 120), pixels).resize((1280, 960), Image.NEAREST)
     out = io.BytesIO()
     image.save(out, 'JPEG', quality=70)
     return out.getvalue()
@@ -65,27 +85,64 @@ def picture_of(event):
     return None
 
 
+def pcm_of(event):
+    audio = event.get('audio') if event.get('type') == 'input_audio_buffer.append' else (
+        event.get('realtimeInput', {}).get('audio', {}).get('data'))
+    return base64.b64decode(audio) if audio else None
+
+
+def amount(value):
+    return value if value == math.inf else round(value)
+
+
 class Bench:
     """What the provider receives, when, and how late the microphone reached it."""
 
-    def __init__(self, monkeypatch, links):
+    def __init__(self, monkeypatch, links, engine):
         self.links, self.audio, self.pictures = links, [], []
         self.images, self.most_images = set(), 0   # OpenAI's picture items present in its conversation
         self.outputs = {}    # tool call id -> when its result reached the provider
         self.samples = []    # what each fenced write reported: (what, wire bytes, hold, round trip, allowance after)
+        self.captured, self.captured_at = [], []   # page samples handed to the call so far, and when
+        self.carried, self.page_lateness = 0, []   # engine samples the provider received; (capture, seconds late)
+        scale = 48000 / ENGINE_RATES[engine]
         noise = random.Random(25)
         # Speech, not a constant: a deflating socket would shrink silence to nothing.
         monkeypatch.setattr(Page, 'microphone', lambda page: noise.randbytes(page.chunk * 2))
-        native, bench = NativeWire.send, self
+        tick, bench = Page.tick, self
+        self.due = 0.0  # when the microphone's next 20 ms chunk exists
+
+        def ticked(page, *, capture=True):
+            # A microphone is real time: one 20 ms chunk per 20 ms of the clock at most. The shared pump sleeps
+            # 20 ms per chunk, and where timers fire early (asyncio on Windows runs one up to a 15.6 ms clock tick
+            # ahead) it would speak faster than real time, more than a line sized to the microphone can carry.
+            if capture:
+                now = asyncio.get_running_loop().time()
+                capture = now >= bench.due
+                if capture:
+                    bench.due = max(bench.due, now - 0.02) + 0.02
+            tick(page, capture=capture)
+            if capture:  # the chunk is in the call's hands now: what the owner said, as of this moment
+                bench.captured.append((bench.captured[-1] if bench.captured else 0) + page.chunk)
+                bench.captured_at.append(asyncio.get_running_loop().time())
+
+        monkeypatch.setattr(Page, 'tick', ticked)
+        native = NativeWire.send
 
         async def observed(wire, raw):
             at = asyncio.get_running_loop().time()
             event = json.loads(raw)
-            if event.get('type') == 'input_audio_buffer.append' or 'audio' in event.get('realtimeInput', {}):
+            pcm = pcm_of(event)
+            if pcm is not None:
                 bench.audio.append(at)
                 link = link_of(bench.links, wire.websocket)
                 if link is not None:
                     link.audio_arrived(at)
+                bench.carried += len(pcm) // 2
+                index = bisect.bisect_left(bench.captured, bench.carried * scale - 1)
+                if index < len(bench.captured):
+                    captured = bench.captured_at[index]
+                    bench.page_lateness.append((captured, at - captured))
             picture = picture_of(event)
             if picture is not None:
                 bench.pictures.append((at, picture))
@@ -109,14 +166,18 @@ class Bench:
 
             def told(wire, hold, trip):
                 report(wire, hold, trip)
-                bench.samples.append((what, wire, hold and round(hold, 3), trip and round(trip, 3),
-                                      round(getattr(session.line, 'allowance', 0))))
+                try:  # the instrument must never raise inside the product's pong callback
+                    bench.samples.append((what, wire, hold and round(hold, 3), trip and round(trip, 3),
+                                          amount(getattr(session.line, 'allowance', 0))))
+                except Exception as exc:  # noqa: BLE001 - kept as evidence instead
+                    bench.samples.append((what, 'instrument failed', repr(exc)))
             return await fenced(session, payload, told, **kwargs)
 
         monkeypatch.setattr(realtime_session.JsonSession, 'fenced', reported)
 
-    def lateness(self, start, end):
-        return sorted((at, late) for link in self.links for at, late in link.lateness if start <= at < end)
+    def lateness(self, start, end, *, page=False):
+        rows = self.page_lateness if page else [row for link in self.links for row in link.lateness]
+        return sorted((at, late) for at, late in rows if start <= at < end)
 
     def gaps(self, start, end):
         times = [at for at in self.audio if start <= at <= end]
@@ -139,11 +200,33 @@ def thirds(rows, start, end):
     return ([late for at, late in rows if at < start + third], [late for at, late in rows if at >= end - third])
 
 
+def stalls(links, start):
+    """Where the call's own event loop stood still (host I/O, a loaded machine): speech and the line stop with it.
+    A stall still under way is listed too, its length so far marked open."""
+    rows = [(round(at - start, 2), held) for link in links for at, held in link.stalls if at >= start]
+    for link in links:
+        if link.loop.time() - link.beat > 0.25:
+            rows.append((round(link.beat - start, 2), 'open', round(link.loop.time() - link.beat, 3)))
+    return rows
+
+
+def spread(values):
+    return [round(min(values, default=0), 3), round(statistics.median(values or [0]), 3),
+            round(max(values, default=0), 3)]
+
+
 async def live(run, bench, *, mode):
+    """Speech's own lateness on this line before any picture: the median of its last second, after the opening's
+    own backlog (the page captures from the moment the call is live, while the setup may still be crossing)."""
     run.call.attention.mode = mode
-    await run.wait(lambda: len(bench.audio) >= 50)  # a second of microphone over the line, before any picture
+    await run.wait(lambda: len(bench.audio) >= 50)
     loop = asyncio.get_running_loop()
-    return statistics.median(late for _, late in bench.lateness(0, loop.time()))
+    await asyncio.sleep(1)
+    now = loop.time()
+    rows, page_rows = bench.lateness(now - 1, now), bench.lateness(now - 1, now, page=True)
+    assert rows and page_rows, ('no speech reached the provider in the last second before any picture',
+                                stalls(bench.links, now - 5))
+    return statistics.median(late for _, late in rows), statistics.median(late for _, late in page_rows)
 
 
 async def capturing(run, start, seconds, *, every=1.0, first=0):
@@ -154,17 +237,19 @@ async def capturing(run, start, seconds, *, every=1.0, first=0):
     return first + int(seconds / every) - 1
 
 
-async def weak_then_fast(host_world, monkeypatch, engine, rate, seconds, *, first_share_apart=False):
+async def weak_then_fast(host_world, monkeypatch, engine, rate, seconds, *, first_share='bounded'):
     """Share a changing screen on a slow line, then free the line and keep the screen still.
 
-    `first_share_apart`: the decided residual (CONSENSUS_v4, Residuals) lets OpenAI's first share hold speech once
-    when its compressed opening could not show the line. That stall is measured and printed; speech is judged after.
+    `first_share` says what the opening let the first picture be (CONSENSUS_v4 §5 and Residuals):
+    'bounded' when the opening showed the line, so every picture is judged; 'whole' when OpenAI's compressed opening
+    could not tell the line from TCP's start, so the first share is the page's original and holds speech once. That
+    stall is measured and printed; speech is judged after it. 'apart' only measures the first share.
     """
     links = limit_connector(monkeypatch, rate, compression=ENGINES[engine], delay=DELAY_S)
-    bench = Bench(monkeypatch, links)
+    bench = Bench(monkeypatch, links, engine)
     loop = asyncio.get_running_loop()
     async with stack(host_world, monkeypatch, engine) as run:
-        baseline = await live(run, bench, mode='stream')
+        baseline, page_baseline = await live(run, bench, mode='stream')
         uplink = run.call.attention.uplink
         opened = uplink.allowance
         run.page.share(True, 'screen')
@@ -177,28 +262,42 @@ async def weak_then_fast(host_world, monkeypatch, engine, rate, seconds, *, firs
         first_at = next(at for at, _ in bench.pictures if at >= start)
         first_original = pictures[0] in {capture(number) for number in range(last + 1)}
         stall = max(bench.gaps(start, first_at + 1.0), default=0.0)
-        settled = first_at if first_share_apart else start
+        settled = start if first_share == 'bounded' else first_at
         gaps = bench.gaps(settled, end)
-        rows = bench.lateness(settled, end)
+        rows, page_rows = bench.lateness(settled, end), bench.lateness(settled, end, page=True)
         early, late = thirds(rows, settled, end)
-        summary = dict(rate=rate, deflate=bool(ENGINES[engine]), source=len(screen()), opened_allowance=opened,
-                       allowance=uplink.allowance, round_trip=round(run.call.session.round_trip, 3),
+        page_early, page_late = thirds(page_rows, settled, end)
+        summary = dict(rate=rate, deflate=bool(ENGINES[engine]), source=len(screen()), opened_allowance=amount(opened),
+                       allowance=amount(uplink.allowance), round_trip=round(run.call.session.round_trip, 3),
                        first_original=first_original, first_stall=round(stall, 3),
                        sizes=[len(p) for p in pictures], max_gap=round(max(gaps, default=0), 3),
-                       baseline=round(baseline, 3),
-                       late_first_third=[round(min(early, default=0), 3), round(statistics.median(early or [0]), 3),
-                                         round(max(early, default=0), 3)],
-                       late_last_third=[round(min(late, default=0), 3), round(statistics.median(late or [0]), 3),
-                                        round(max(late, default=0), 3)],
+                       baseline=round(baseline, 3), late_first_third=spread(early), late_last_third=spread(late),
+                       page_baseline=round(page_baseline, 3), page_first_third=spread(page_early),
+                       page_last_third=spread(page_late),
                        slow_facts=facts(run, SLOW_FACT), window=windows(run), most_images=bench.most_images,
-                       samples=list(bench.samples))
+                       samples=list(bench.samples),
+                       speech=dict(captured=sum(start <= at < end for at in bench.captured_at),
+                                   received=sum(start <= at < end for at in bench.audio),
+                                   last_received=round(max(bench.audio) - start, 2),
+                                   written=sum(start <= at < end for link in links for at in
+                                               [row[0] for row in link.lateness] + list(link.audio_written)),
+                                   last_written=round(max(at for link in links for at in
+                                       [row[0] for row in link.lateness] + list(link.audio_written)) - start, 2),
+                                   queued=[link.queued for link in links],
+                                   loop_stalls=stalls(links, start),
+                                   states=[v['state'] for v in run.page.controls if 'state' in v][-3:]))
         print('WEAK_LINE', engine, 'weak', summary)
+        if first_share == 'whole':
+            assert first_original, summary
         assert gaps and max(gaps) < 1.0, summary
-        assert all(len(p) < len(screen()) for p in pictures[1 if first_share_apart else 0:]), summary
+        assert all(len(p) < len(screen()) for p in pictures[0 if first_share == 'bounded' else 1:]), summary
         # Speech is late only behind a picture: between pictures it is back at its own baseline, and over the run
-        # it does not drift later (CONSENSUS_v4 §6, payback).
-        assert early and late and min(late) <= baseline + 0.1, summary
-        assert statistics.median(late) <= max(statistics.median(early), baseline) + 0.15, summary
+        # it does not drift later (CONSENSUS_v4 §6, payback). Both measures: the socket's and the page's.
+        for base, first, final in ((baseline, early, late), (page_baseline, page_early, page_late)):
+            assert first and final and min(final) <= base + 0.1, summary
+            assert statistics.median(final) <= max(statistics.median(first), base) + 0.15, summary
+        # Told once, whichever capture the report found and however a steady line's samples wobble (they rise
+        # 31913 -> 32007 -> 32013 -> 32058 in one run: a fraction of a percent is not a line that grew).
         assert facts(run, SLOW_FACT) == 1, summary
         assert {'reduced', 'paused'} & set(windows(run)), summary
 
@@ -213,11 +312,13 @@ async def weak_then_fast(host_world, monkeypatch, engine, rate, seconds, *, firs
         after = bench.received(freed)
         print('WEAK_LINE', engine, 'freed', dict(seconds_to_original=round(returned, 2), sizes=[len(p) for p in after],
               slow_facts=facts(run, SLOW_FACT), recovered_facts=facts(run, RECOVERED_FACT), window=windows(run),
-              allowance=uplink.allowance, most_images=bench.most_images, samples=bench.samples[len(summary['samples']):]))
-        assert facts(run, SLOW_FACT) == 1
+              allowance=amount(uplink.allowance), most_images=bench.most_images,
+              samples=bench.samples[len(summary['samples']):]))
+        assert facts(run, SLOW_FACT) == 1 and facts(run, RECOVERED_FACT) == 1
         if engine == 'openai':
             # The same source's picture replaces the one before it (delete, then create).
             assert bench.most_images == 1, bench.most_images
+        assert not any('instrument failed' in sample for sample in bench.samples), bench.samples
     assert run.result[1]['execution_status'] == 'ok', run.result
 
 
@@ -225,15 +326,28 @@ def test_gemini_at_fifty_kilobytes_keeps_speech_reduces_pictures_and_restores_a_
     asyncio.run(weak_then_fast(host_world, monkeypatch, 'gemini', 50_000, 24))
 
 
-def test_openai_at_eighty_kilobytes_stalls_once_then_keeps_speech_and_restores_a_still_screen(host_world, monkeypatch):
-    asyncio.run(weak_then_fast(host_world, monkeypatch, 'openai', 80_000, 24, first_share_apart=True))
+def test_openai_at_eighty_kilobytes_whose_opening_shows_the_line_keeps_speech_and_restores(host_world, monkeypatch):
+    # This harness's compressed opening (about 13.7 KB) is under TCP's initial window: it resolves the line.
+    asyncio.run(weak_then_fast(host_world, monkeypatch, 'openai', 80_000, 24, first_share='apart'))
+
+
+def test_openai_at_eighty_kilobytes_whose_opening_is_ambiguous_sends_one_original_then_keeps_speech(
+        host_world, monkeypatch):
+    # This test's own installation copy gets a constitution of nearly incompressible synthetic text: it lifts the
+    # largest opening message (the first system block) from about 13.7 KB to about 23 KB on the wire. At 80 kB/s
+    # and a 0.16 s round trip that hold is within what TCP's start explains, so the opening cannot show the line.
+    chance = random.Random(4466)
+    text = ''.join(chance.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,;:-')
+                   for _ in range(CONSTITUTION_CHARS))
+    (host_world.env.repo_dir / 'BIBLE.md').write_text('# Synthetic constitution\n\n' + text + '\n', encoding='utf-8')
+    asyncio.run(weak_then_fast(host_world, monkeypatch, 'openai', 80_000, 16, first_share='whole'))
 
 
 @pytest.mark.parametrize('engine', ['gemini', 'openai'])
 def test_a_good_link_delivers_every_picture_exactly_and_says_nothing(host_world, monkeypatch, engine):
     async def scenario():
         links = limit_connector(monkeypatch, FAST, compression=ENGINES[engine], delay=DELAY_S)
-        bench = Bench(monkeypatch, links)
+        bench = Bench(monkeypatch, links, engine)
         loop = asyncio.get_running_loop()
         async with stack(host_world, monkeypatch, engine) as run:
             await live(run, bench, mode='stream')
@@ -245,12 +359,15 @@ def test_a_good_link_delivers_every_picture_exactly_and_says_nothing(host_world,
             pictures = bench.received(start)
             gaps = bench.gaps(start, loop.time())
             print('WEAK_LINE', engine, 'good', dict(sizes=[len(p) for p in pictures], max_gap=round(max(gaps), 3),
-                  allowance=run.call.attention.uplink.allowance, round_trip=round(run.call.session.round_trip, 3),
-                  slow_facts=facts(run, SLOW_FACT), window=windows(run)))
-            captures = {capture(number) for number in range(last + 1)}
-            assert all(p in captures for p in pictures), [len(p) for p in pictures]
+                  loop_stalls=stalls(links, start),
+                  allowance=amount(run.call.attention.uplink.allowance),
+                  round_trip=round(run.call.session.round_trip, 3), slow_facts=facts(run, SLOW_FACT),
+                  window=windows(run), samples=bench.samples))
+            # Every capture, exact and in order: a good line drops none and reduces none.
+            assert pictures == [capture(number) for number in range(last + 1)], [len(p) for p in pictures]
             assert facts(run, SLOW_FACT) == 0 and facts(run, RECOVERED_FACT) == 0
             assert set(windows(run)) <= {'ok'}
+            assert not any('instrument failed' in sample for sample in bench.samples), bench.samples
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
 
@@ -259,7 +376,7 @@ def test_a_look_on_a_weak_line_is_answered_with_at_most_one_picture_within_the_a
     async def scenario():
         from skills.live_conversation.attention import SLOW_LOOK
         links = limit_connector(monkeypatch, 50_000, compression=None, delay=DELAY_S)
-        bench = Bench(monkeypatch, links)
+        bench = Bench(monkeypatch, links, 'gemini')
         loop = asyncio.get_running_loop()
         async with stack(host_world, monkeypatch, 'gemini') as run:
             await live(run, bench, mode='asked')
@@ -293,12 +410,15 @@ def test_a_look_on_a_weak_line_is_answered_with_at_most_one_picture_within_the_a
                 await run.quiet()
                 answered = bench.outputs[cid]
                 # The look's own pixels go before its result (Gemini writes them ahead of the tool response).
-                looks.append(dict(allowance=round(allowance), pictures=bench.received(start, answered + 1e-6),
+                looks.append(dict(allowance=allowance, pictures=bench.received(start, answered + 1e-6),
                                   answered=answered, pixels=[f.get('pixels') for f in result['frames']]))
             await asyncio.sleep(2)
-            summary = dict(source=len(screen()), looks=[dict(look, pictures=[len(p) for p in look['pictures']],
-                after=[len(p) for p in bench.received(look['answered'] + 1e-6)], answered=None) for look in looks],
-                attempts=attempts, samples=bench.samples, max_gap=round(max(bench.gaps(shared, loop.time())), 3))
+            for look in looks:
+                look['after'] = [len(p) for p in bench.received(look['answered'] + 1e-6)]
+            summary = dict(source=len(screen()), looks=[dict(look, allowance=amount(look['allowance']),
+                pictures=[len(p) for p in look['pictures']], answered=None) for look in looks],
+                attempts=attempts, samples=bench.samples, max_gap=round(max(bench.gaps(shared, loop.time())), 3),
+                loop_stalls=stalls(links, shared))
             print('WEAK_LINE', 'gemini', 'look', summary)
             for look in looks:
                 assert len(look['pictures']) <= 1, summary
@@ -307,6 +427,51 @@ def test_a_look_on_a_weak_line_is_answered_with_at_most_one_picture_within_the_a
                     assert len(base64.b64encode(picture)) <= look['allowance'], summary
                 if not look['pictures']:
                     assert SLOW_LOOK in look['pixels'], summary
+                # Nothing follows a look's result on its own: no timer re-send in `asked`.
+                assert look['after'] == [], summary
+            assert sum(len(look['pictures']) for look in looks) == 1, summary
+            assert not run.running.done()
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())
+
+
+def test_a_dense_still_screen_on_a_line_that_pauses_keeps_probing_and_returns_whole(host_world, monkeypatch):
+    async def scenario():
+        from PIL import Image as Pillow
+        with Pillow.open(io.BytesIO(dense())) as opened:
+            eighth = io.BytesIO()
+            opened.convert('RGB').resize((160, 120), Pillow.LANCZOS).save(eighth, 'JPEG', quality=40)
+        # The review's case: even an eighth of the side costs more than the probe.
+        assert len(base64.b64encode(eighth.getvalue())) > PROBE_BYTES
+        # Below the microphone's own need (Gemini's is about 46,850 B/s): the line stays paused by any measure. At
+        # 47,500 B/s a probe timed 9 ms short reads the line as able to carry 3 kB/s more and lifts the pause once
+        # (the disclosed residual of a line within about 2% of the microphone), and the slots are no longer tested.
+        links = limit_connector(monkeypatch, 46_000, compression=None, delay=DELAY_S)
+        bench = Bench(monkeypatch, links, 'gemini')
+        loop = asyncio.get_running_loop()
+        async with stack(host_world, monkeypatch, 'gemini') as run:
+            await live(run, bench, mode='stream')
+            uplink = run.call.attention.uplink
+            run.page.share(True, 'screen')
+            start = loop.time()
+            run.page.video(dense())  # one capture: the screen stays still from here on
+            await run.wait(lambda: uplink.paused, timeout=60)
+            paused = loop.time()
+            await asyncio.sleep(5)
+            probes = bench.received(paused, paused + 5)
+            for link in links:
+                link.rate = FAST
+            freed = loop.time()
+            await run.wait(lambda: dense() in bench.received(freed), timeout=60)
+            summary = dict(source=len(dense()), eighth=len(eighth.getvalue()), paused_after=round(paused - start, 2),
+                           before_pause=[len(p) for p in bench.received(start, paused)],
+                           probes=[len(p) for p in probes], seconds_to_original=round(loop.time() - freed, 2),
+                           after=[len(p) for p in bench.received(freed)], window=windows(run),
+                           slow_facts=facts(run, SLOW_FACT), samples=bench.samples, loop_stalls=stalls(links, start))
+            print('WEAK_LINE', 'gemini', 'still-paused', summary)
+            assert len(probes) >= 2, summary
+            assert all(len(base64.b64encode(p)) <= PROBE_BYTES for p in probes), summary
+            assert 'paused' in windows(run), summary
             assert not run.running.done()
         assert run.result[1]['execution_status'] == 'ok', run.result
     asyncio.run(scenario())
@@ -324,7 +489,7 @@ def test_a_provider_that_never_answers_pings_keeps_speech_and_gets_no_second_pic
 
         monkeypatch.setattr(ProviderServer, 'accept', deaf)
         links = limit_connector(monkeypatch, FAST, compression=None, delay=DELAY_S)
-        bench = Bench(monkeypatch, links)
+        bench = Bench(monkeypatch, links, 'gemini')
         loop = asyncio.get_running_loop()
         async with stack(host_world, monkeypatch, 'gemini') as run:
             await live(run, bench, mode='stream')
@@ -334,7 +499,8 @@ def test_a_provider_that_never_answers_pings_keeps_speech_and_gets_no_second_pic
             await asyncio.sleep(1)
             pictures, gaps = bench.received(start), bench.gaps(start, loop.time())
             print('WEAK_LINE', 'gemini', 'deaf', dict(sizes=[len(p) for p in pictures], max_gap=round(max(gaps), 3),
-                  flying=run.call.attention.uplink.flying, allowance=run.call.attention.uplink.allowance))
+                  loop_stalls=stalls(links, start),
+                  flying=run.call.attention.uplink.flying, allowance=amount(run.call.attention.uplink.allowance)))
             assert max(gaps) < 1.0
             assert len(pictures) == 1, [len(p) for p in pictures]
             assert not run.running.done()
