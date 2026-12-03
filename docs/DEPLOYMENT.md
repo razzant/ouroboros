@@ -57,7 +57,12 @@ key shows at the first request. That is the usual first run of a container or a
 service unit configured by variables alone, and of a Colab launch, which saves the
 budget and Access level with the code of the final checkout. With a local update
 pending, the notebook starts the existing checkout after a successful `pip install -e .`,
-using its saved settings and leaving personal origin and Telegram setup alone. An ordinary launch
+using its saved settings and leaving personal origin and Telegram setup alone. Every launch
+reads that file anew after the secrets prompt, so rerunning the cell keeps what Settings saved
+since, beside any launch variable set explicitly. A file it cannot read, an update channel saved
+after the checkout was chosen, or a change to the file after that final read (proved under the
+lock Settings' own Save takes, immediately before the write) stops the launch and leaves the file
+as it is. An ordinary launch
 does not save wizard choices; what the wizard would have asked keeps its factory value:
 
 | | Factory value | After completing the wizard on fresh data |

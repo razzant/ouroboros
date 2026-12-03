@@ -1270,6 +1270,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     update_progress: Required[UpdateProgress]
     letter: Optional[UpdateLetter]
     letter_unavailable: bool  # projection failed; a null letter alone is an observed absence; the other update facts stay usable
+    boot_deferred: bool  # only true: this serving generation's boot left Update undecided (e.g. store unpublished, smoke unable to run); its transaction stays
     after_update: Optional[Dict[str, Any]]  # Retained before/after process samples; missing observations stay null.
     managed: bool
     remote: str
