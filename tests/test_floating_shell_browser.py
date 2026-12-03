@@ -445,8 +445,8 @@ def _addressed(chat_id, room):
     return rows
 
 
-# The room's bar and its feed; `lift` lifts the bar's strip (the case without it). The capsule row ends where the bar's
-# tint ends (A room's edges: the edge ends at the capsules' lower side).
+# The room's bar and its feed; `lift` lifts the bar's strip (the case without it). The capsule row ends at the lower
+# side of the bar's visible capsules, read from their own boxes (page_header.js names the same set).
 ROOM_BAR = """([room, lift]) => {
     const scope = room === 'project' ? document.querySelector('#project-panel') : document.querySelector('#page-chat');
     const bar = scope.querySelector(room === 'project' ? '.project-panel-bar' : '.chat-page-header');
@@ -455,7 +455,8 @@ ROOM_BAR = """([room, lift]) => {
     style.textContent = lift ? ':is(.chat-page-header, .project-panel-bar)::after { content: none !important; }' : '';
     const strip = getComputedStyle(bar, '::after');
     return { top: bar.getBoundingClientRect().top, bottom: bar.getBoundingClientRect().bottom,
-        capsules: bar.querySelector(':scope > .room-edge[data-edge="tint"]').getBoundingClientRect().bottom,
+        capsules: Math.max(...[...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill')]
+            .filter((c) => c.getClientRects().length && !c.closest('.rw-surface, .cx-shade')).map((c) => c.getBoundingClientRect().bottom)),
         strip: strip.content, strip_height: parseFloat(strip.height) };
 }"""
 # Scrolls the feed until a message's action (Reply, Copy and the like) has its middle `dy` px below the capsule row's
@@ -575,9 +576,6 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
             press(below["x"], below["y"])
             page.wait_for_timeout(250)
             facts["below_taken"] = page.evaluate(TAKEN)
-        # A capsule still takes its own press.
-        bar = '#project-panel .project-panel-bar' if room == 'project' else '#page-chat .chat-page-header'
-        page.locator(f"{bar} .rw-trigger").click(trial=True)
         # The keyboard: back through the feed's controls from the newest, then forward again.
         page.evaluate(f"() => {{ const f = document.querySelector('{feed}'); f.scrollTop = f.scrollHeight; }}")
         page.locator(f"{feed} .chat-message-reply").last.focus()
@@ -597,6 +595,15 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
             page.mouse.wheel(0, -300)
             page.wait_for_timeout(300)
             facts["wheel"] = top - page.evaluate(f"() => document.querySelector('{feed}').scrollTop")
+        # A capsule still takes its own press: the status capsule opens the room's list, and Escape closes it.
+        scope = "#project-panel" if room == "project" else "#page-chat"
+        trigger = page.locator(f"{scope} .rw-trigger").bounding_box()
+        press(trigger["x"] + trigger["width"] / 2, trigger["y"] + trigger["height"] / 2)
+        page.wait_for_selector(f"{scope} .rw-shade:not(.cx-shade):not([hidden])")
+        facts["capsule_opened"] = True
+        page.keyboard.press("Escape")
+        page.wait_for_selector(f"{scope} .rw-shade:not(.cx-shade)", state="hidden")
+        facts["capsule_closed"] = True
     finally:
         record(f"room-bar-row-{room}-{host or 'plain'}-{width}-{shell_ui['engine']}", facts)
         page.close()
@@ -611,6 +618,7 @@ def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room
     assert all(landing["below"] >= -0.5 for landing in facts["focus"]), ("no focus behind the bar", facts)
     if width >= 720:
         assert facts["wheel"] > 50, ("a wheel over the feed scrolls it", facts)
+    assert facts["capsule_opened"] and facts["capsule_closed"], ("a capsule opens its list and it closes", facts)
 
 
 # Where the keyboard's focus lands in Main's feed: whether the focused control is the topmost thing at its own middle
