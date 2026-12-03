@@ -299,6 +299,7 @@ def admitted_chat(value: Any) -> str:
 
 def task_columns(document: dict) -> dict:
     from ouroboros.dialogue_store import origin_key
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
     from ouroboros.task_status import stored_list_order_is_final
 
     fence = document.get("owner_pause") or {}
@@ -306,6 +307,10 @@ def task_columns(document: dict) -> dict:
     pause = pause if isinstance(pause, dict) else {}
     checkpoint = document.get("root_phase_checkpoint")
     wait = document.get("owner_wait")
+    terminal = str(document.get("status") or "") in _TRULY_TERMINAL_STATUSES
+    ext_state = (pause.get("external_custody") or {}).get("state") if isinstance(pause.get("external_custody"), dict) else ""
+    pause_state = "" if terminal and ext_state not in COLD_CUSTODY_STATES else str(pause.get("state") or "")
+    pause_facts = {k: v for k, v in pause.items() if k != "park_task"} if terminal and "park_task" in pause else pause
     try:
         attempt = int(pause.get("task_attempt") or 0)
     except (TypeError, ValueError, OverflowError):
@@ -315,8 +320,8 @@ def task_columns(document: dict) -> dict:
         "owner_pause_state": str(fence.get("state") or "") if isinstance(fence, dict) else "",
         "owner_pause_fence_id": str(fence.get("fence_id") or "") if isinstance(fence, dict) else "",
         "owner_pause_facts": machine_json(fence),
-        "budget_pause_state": str(pause.get("state") or ""), "budget_pause_attempt": attempt,
-        "budget_pause_facts": machine_json(pause),
+        "budget_pause_state": pause_state, "budget_pause_attempt": attempt,
+        "budget_pause_facts": machine_json(pause_facts),
         "post_task_synthesis": str(checkpoint.get("post_task_synthesis") or "") if isinstance(checkpoint, dict) else "",
         "owner_wait_state": str(wait.get("state") or "") if isinstance(wait, dict) else "",
         "owner_wait_reason": str(wait.get("reason") or "") if isinstance(wait, dict) else "",
@@ -640,9 +645,16 @@ def pausing_envelopes(root):
                                 "WHERE budget_pause_state<>'' AND budget_pause_state='pausing' AND control_valid=1")
         saved = {}
         for task_id, facts in rows:
-            pause = json.loads(facts)
-            task = pause.get("park_task") or {}
-            if pause.get("source_ref") and task.get("id") == task_id and task.get("_is_direct_chat"):
+            try:
+                pause = json.loads(facts)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(pause, dict) or not pause.get("source_ref"):
+                continue
+            body, fault = own_document(task_id, txn.body_text(task_id))
+            sibling = body.get("park_task") if not fault and isinstance(body, dict) else None
+            task = sibling if isinstance(sibling, dict) and sibling else pause.get("park_task")
+            if isinstance(task, dict) and task.get("id") == task_id and task.get("_is_direct_chat"):
                 saved[task_id] = task
     return saved
 

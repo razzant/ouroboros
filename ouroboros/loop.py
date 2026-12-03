@@ -60,7 +60,7 @@ from ouroboros.loop_tool_execution import (
 from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, call_llm_with_retry, emit_llm_usage_event, forced_response_is_incomplete, forced_response_parts, provider_no_call_source  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.loop_llm_call import TRANSPORT_WAIT_REDIAL_KEY
 from ouroboros.transport_custody import legacy_resume_held, legacy_transport_round, prepare_legacy_round, round_provider_outcome_unknown
-from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words
+from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
 from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send
 from ouroboros.transcript_prefix import retire_main_reasoning as _retire_main_reasoning  # noqa: F401 -- shared send boundary
@@ -223,7 +223,7 @@ def _provider_unavailable_result(
                            and not ctx.accumulated_usage.get("resource_refusal") and TIMEOUT_REPEAT_KEY not in ctx.accumulated_usage)
     is_deadline_exhausted = "deadline_exhausted" in (kind, ctx.accumulated_usage.get("_last_llm_error_kind"),
                                                    ctx.accumulated_usage.get("reason_code"))
-    from ouroboros.loop_transport import deciding_failure, received_server_refusal
+    from ouroboros.loop_transport import received_server_refusal
     walk = ctx.accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
     received_fault = not (unknown_outcome or is_deadline_exhausted or control_reason) and (
         received_server_refusal(ctx.accumulated_usage) or (walk.get("trailing_skip")
@@ -241,16 +241,17 @@ def _provider_unavailable_result(
                 waited_sec=waited_sec, interactive=interactive,
                 is_deadline_exhausted=is_deadline_exhausted, control_reason=control_reason, wait_cause=wait_cause,
             )
-            local = "local_capacity" if capacity_refusal(usage) else "local_engine" if engine_unanswered(usage) else ""
-            if is_transport_wait and not unknown_outcome and local:  # the install's own limit, no provider: the incident's words
-                usage["terminal_provider_cause"] = local
-            elif not (unknown_outcome or show_overflow or is_deadline_exhausted or control_reason or usage.get("resource_refusal")):
-                if server := received_server_refusal(usage):
-                    usage["terminal_provider_cause"] = server
-                elif deciding_failure(usage).get("failure_code") == "content_filter":
-                    usage["terminal_provider_cause"] = "content_filter"
+            usage.pop("terminal_provider_cause", None)
+            cause = terminal_display_cause(usage, ctx.round_idx)
+            if cause in {"provider_outcome_unknown", "unattributed_403"}:
+                usage["terminal_provider_cause"] = cause
+            elif is_transport_wait and (capacity_refusal(usage) or engine_unanswered(usage)):
+                usage["terminal_provider_cause"] = "local_capacity" if capacity_refusal(usage) else "local_engine"
+            elif (cause and not (show_overflow or is_deadline_exhausted or control_reason)
+                  and (cause == "request_not_sent" or not usage.get("resource_refusal"))):
+                usage["terminal_provider_cause"] = cause
             if (not salvaged and text == fallback != notice and usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE
-                    and round_failure_words(usage, ctx.round_idx)):  # any other round keeps the words of its own failure
+                    and (usage.get("terminal_provider_cause") or round_failure_words(usage, ctx.round_idx))):
                 text = notice  # a refusal round's host words, composed before a forced call that itself failed: now its facts too
                 if (published := _publish_model_forced_candidate(ctx, trace, text, str(usage["reason_code"]))) is not None:
                     trace.get("forced_finalization", {}).update(candidate_sha256=published.content_sha256, candidate_revision=published.revision)
@@ -304,7 +305,10 @@ def _provider_unavailable_result(
         if usage.get("reason_code") == "provider_unavailable":
             usage["execution_status"] = RESULT_INFRA_FAILED
         return with_terminal_notice(text, usage, llm_trace)
-    no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted)
+    from ouroboros.llm_substitution import UnrepairedRequestParameter
+
+    no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
+                                           compare_output_limit=not is_deadline_exhausted)
     if no_call:
         terminal_reason = ("resource_refusal_no_resend" if no_call == "resource_refusal_no_resend"
                            else "provider_unavailable")
@@ -332,12 +336,20 @@ def _provider_unavailable_result(
         f"[PROVIDER_UNAVAILABLE] No route returned a usable response.{met} The task is being INTERRUPTED, not "
         "completed. Summarize the verified work so far and state plainly what remains undone."
     )
-    text, usage, llm_trace = _forced_final_answer(
-        ctx, prompt=prompt, fallback_text=fallback,
-        reason_code="deadline_local" if is_deadline_exhausted else "provider_unavailable",
-        provider_terminal=not is_deadline_exhausted,
-        fallback_host_words=None if is_deadline_exhausted else not salvaged,
-    )
+    try:
+        text, usage, llm_trace = _forced_final_answer(
+            ctx, prompt=prompt, fallback_text=fallback,
+            reason_code="deadline_local" if is_deadline_exhausted else "provider_unavailable",
+            provider_terminal=not is_deadline_exhausted,
+            fallback_host_words=None if is_deadline_exhausted else not salvaged,
+        )
+    except UnrepairedRequestParameter as refusal:
+        ctx.accumulated_usage.update(execution_status=RESULT_INFRA_FAILED, reason_code="provider_unavailable",
+                                     _acting_route_failure=refusal.failure)
+        text, usage, llm_trace = _forced_fallback_result(
+            ctx, llm_trace, fallback, reason_code="provider_unavailable", source="same_route_refusal_no_resend",
+            host_words=not salvaged,
+        )
     if not is_deadline_exhausted and usage.get("reason_code") == "provider_unavailable":
         usage["execution_status"] = RESULT_INFRA_FAILED
     return with_terminal_notice(text, usage, llm_trace)
@@ -714,7 +726,8 @@ def run_llm_loop(
                     return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
                 if (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
                         and not _continue_unknown_transport(transport_wait, llm=llm, tools=tools, messages=messages,
-                            accumulated_usage=accumulated_usage, drive_logs=drive_logs, task_id=task_id, model=active_model, emit_progress=emit_progress)):
+                            accumulated_usage=accumulated_usage, drive_logs=drive_logs, task_id=task_id,
+                            model=active_model, use_local=active_use_local, emit_progress=emit_progress)):
                     msg, cost = None, 0.0
                 else:
                     deliver_owed_task_wait(limit_ctx)  # a woken native task wait answers in this very request
