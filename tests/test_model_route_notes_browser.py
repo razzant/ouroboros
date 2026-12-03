@@ -30,6 +30,13 @@ NOTES = {
                  "A tool call and its result were refused in every form Ouroboros can send (seen 3 Dec). Usually the chat "
                  "template has no tool support, so here the model can only converse. For tools, use a model or build "
                  "whose chat template supports them."),
+    "stated without tools": ([{"fact": "tools", "path": "server", "seen": SEEN, "source": "server"}],
+                             "The server reports that this chat template does not include tool definitions (seen 3 Dec). "
+                             "Expect conversation only with this setup. For tools, use a model or build whose chat "
+                             "template supports them."),
+    "Ollama without tools": ([{"fact": "tools", "path": "ollama", "seen": SEEN, "source": "ollama"}],
+                             "Ollama reports that this model supports chat without tools (seen 3 Dec). For tools on this "
+                             "route, choose an Ollama model or tag that lists tool support."),
 }
 
 

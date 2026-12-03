@@ -308,6 +308,7 @@ class LLMClient(
         processing_connection: tuple[str, str] | None = None,
         schema_reader: Optional[SchemaReader] = None,
         work_role: str = "",
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
 
@@ -335,7 +336,9 @@ class LLMClient(
         no identity is inherited by other calls. A service call's ``SERVICE_EFFORT`` is chosen here, on the route
         this attempt finally takes (``llm_openai_compatible.resolve_service_effort``). ``work_role`` names the role
         whose work a fallback row's send serves (``model_slots.send_processing_options``); the built-in lane's template
-        switch reads it in place of ``model_role``."""
+        switch reads it in place of ``model_role``. ``tools_optional``: the caller takes an answer without its tools on
+        this call (off by default); native Ollama then withholds a catalogue its own ``/api/show`` says the model takes
+        no tools for (``llm_ollama_wire.payload_for``), a request Ollama itself refuses with the catalogue."""
         from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
@@ -376,7 +379,7 @@ class LLMClient(
                     model_operation_observer=model_operation_observer,
                     model_account_override=model_account_override,
                     model_turn_state=turn_state_for_route(model_turn_state, target.get("provider")),
-                    **({"stream": True} if stream else {}),
+                    **({"stream": True} if stream else {}), **({"tools_optional": True} if tools_optional else {}),
                 )
             usage["ledger_attempt_ids"] = list(attempt_ids)
             return _one_shot_result((message, usage), tools)
@@ -414,6 +417,7 @@ class LLMClient(
         processing_connection: tuple[str, str] | None = None,
         response_format: Optional[Dict[str, Any]] = None,
         work_role: str = "",
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
 
@@ -503,7 +507,8 @@ class LLMClient(
                     result = await chat_ollama_async(
                         target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                         no_proxy=no_proxy, timeout=timeout, stream=stream, model_role=model_role,
-                        window=configured_window(target), response_format=response_format)
+                        window=configured_window(target), response_format=response_format,
+                        **({"tools_optional": True} if tools_optional else {}))
                 result[1]["ledger_attempt_ids"] = list(attempt_ids)
                 return _one_shot_result(result, tools)
             except OllamaProgramChanged:  # retired: this call continues on /v1 below
@@ -533,7 +538,7 @@ class LLMClient(
                     prompt_cache_ttl=prompt_cache_ttl,
                     wire_completion=resp,
                 )
-                result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target))
+                result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target, tools))
                 return _one_shot_result(result, tools)
             finally:
                 try:
@@ -566,7 +571,7 @@ class LLMClient(
             prompt_cache_ttl=prompt_cache_ttl,
             wire_completion=resp,
         )
-        result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target))
+        result[1].update(ledger_attempt_ids=[*retired_attempt_ids, *attempt_ids], **route_notices(target, tools))
         return _one_shot_result(result, tools)
 
     @staticmethod

@@ -3157,7 +3157,7 @@ published price per 1M tokens where it states a whole one the role pays (not on 
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
 figure, except under Vision, whose calls send images; there, as under any API role without a price it pays, the
 line says `Price unknown`. The line also says the model's window in the list's words (`$4 in / $20 out per 1M
-tokens · 1M window`): the one its route is sized with, else the catalog's, else none. Under a local route a line of its own says, dated, what its server showed of its chat template (the ordinary request refused and rebuilt, or a tool call and its result refused: conversation only) and the one step that removes it on that kind of server (`route_notes`; no model names). In setup the catalog is the draft's own (a key typed
+tokens · 1M window`): the one its route is sized with, else the catalog's, else none. Under a local route a line of its own says, dated, what its server showed of its chat template (the ordinary request refused and rebuilt; a template without tools, as its server states it, as Ouroboros measured it or by a tool call and its result refused: conversation only) and the one step that removes it on that kind of server (`route_notes`; no model names). In setup the catalog is the draft's own (a key typed
 there lists and prices its models before any save); its limits step says Dashboard › Costs' one line:
 `Not counted: …`, then `Partly counted: …` with each group's condition. Nothing forecasts a call's tokens or cost. The account is a property of that role: Auto
 rotates compatible accounts and an explicit pin stays pinned. A model inherited

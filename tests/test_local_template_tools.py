@@ -1,0 +1,514 @@
+"""What a local server states of its chat template and tools, and the one send that changes by it (S5, part A).
+
+llama.cpp's own ``/props`` (read by a send's admission anyway), native Ollama's ``/api/show`` and the built-in model's
+prompt rendered with and without the catalogue each say whether a template takes the tools; unknown stays as today
+everywhere. Only native Ollama may change a request: an ``auto`` catalogue is withheld when the caller allows a
+conversation without it (one per-call boolean, off by default) and this send's own fresh ``/api/show`` says the model
+runs here and takes no tools; llama.cpp and the built-in model keep the catalogue on the wire. A tool call answering a
+withheld catalogue is not run. Settings › Models shows each statement, and the chat is told once per route and served
+model. Nothing here decides by a model's name or an error's prose (an explicit ``:cloud`` tag is Ollama's own routing
+syntax); servers are transport fakes (no sockets, no models)."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from ouroboros import capability_evidence as ce, local_model, local_role_order, send_clock as sc, usage_accounting as ua
+from ouroboros.llm import LLMClient
+from ouroboros.local_model_server import input_fingerprint
+from ouroboros.server_window import wanted_ids
+from tests._ollama import TOOLS, OllamaHTTP, _chat_completion, _compatible_target, chat, completed
+from tests._ollama import install_http as install_http  # noqa: F401 - fixture
+from tests.test_llm_local_role_order import EXCHANGE, OLLAMA, POLICY, SETTINGS, V1, _saved_route, _seen
+from tests.test_llm_local_role_order import _offline_and_unlearned  # noqa: F401 - autouse: no pricing, no verdicts
+from tests.test_nano_local_exact import _nano
+from tests.test_physical_candidate_capture import _Response, _scope, data_root as _data_root
+
+data_root = _data_root
+ROWS = [{"role": "system", "content": "You are Ouroboros."}, {"role": "user", "content": "Сколько будет 17 × 23?"}]
+WANTED = wanted_ids("openai-compatible::mock-model")
+CAPS = {"supports_object_arguments": True, "supports_parallel_tool_calls": False, "supports_preserve_reasoning": False,
+        "supports_string_content": True, "supports_system_role": True, "supports_typed_content": False}
+
+
+def _props(tools=False, calls=None, **changes):
+    """A llama.cpp ``/props`` document of this route's model (the recorded b12421 shape), ``tools``/``calls`` its
+    template's pair; ``changes`` replace or drop (None) any top-level key or caps key named ``caps.<key>``."""
+    caps = {**CAPS, "supports_tools": tools, "supports_tool_calls": tools if calls is None else calls}
+    doc = {"default_generation_settings": {"n_ctx": 8192}, "total_slots": 1, "model_alias": "mock-model",
+           "model_path": "/models/fixture-q8.gguf", "build_info": "b12421-75fd7f9ec", "chat_template": "{{ x }}",
+           "chat_template_caps": caps}
+    for key, value in changes.items():
+        holder, name = (caps, key[5:]) if key.startswith("caps.") else (doc, key)
+        if value is None:
+            holder.pop(name, None)
+        else:
+            holder[name] = value
+    return doc
+
+
+# llama.cpp: a statement only under the structural marks, and only about this model.
+
+@pytest.mark.parametrize("doc,expected", [
+    (_props(), False),
+    (_props(tools=True), True),
+    (_props(tools=True, calls=False), True),  # any verified pair that is no longer false/false clears a statement
+    (_props(tools=False, calls=True), True),
+    (_props(**{"caps.supports_object_arguments": None}), None),  # b7813–b8226: the generic fallback put tools in itself
+    (_props(chat_template_tool_use="{{ tools }}"), None),  # b8388–b9784 read the default template, a request the variant
+    (_props(**{"caps.supports_tools": None}), None),
+    (_props(**{"caps.supports_tools": "false"}), None),
+    (_props(**{"caps.supports_tool_calls": 0}), None),
+    (_props(chat_template_caps=None), None),  # b7812 and older publish no map
+], ids=["b9785+ false/false", "both true", "one true", "the other true", "b8226 shape", "two variants",
+        "a missing flag", "a string", "a number", "no map"])
+def test_props_state_a_template_without_tools_only_under_the_structural_marks(doc, expected):
+    from ouroboros.server_window import props_tools
+
+    tools, identity = props_tools(doc, WANTED)
+    assert tools is expected and identity
+
+
+@pytest.mark.parametrize("alias", ["", None, "router", "another-model", "openai-compatible::another"])
+def test_props_about_another_or_no_model_state_nothing(alias):
+    """A router's root, a reused port or an empty alias: no statement and no identity to clear one by."""
+    from ouroboros.server_window import props_tools
+
+    assert props_tools(_props(model_alias=alias), WANTED) == (None, "")
+    assert props_tools(_props(model_alias="mock-model:latest"), WANTED)[0] is False  # the route's own name, tagged
+    assert props_tools(_props(), WANTED)[1] != props_tools(_props(model_path="/models/other.gguf"), WANTED)[1]
+
+
+def _llama_cpp(install_http, monkeypatch, props):  # noqa: F811
+    """A llama.cpp server for the saved /v1 route answering ``props()``: its listing says ``["completion"]`` of every
+    model, as llama.cpp's does. ``(posts, paths)``."""
+    posts, paths = [], []
+
+    def server(request):
+        paths.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            posts.append(json.loads(request.content))
+            return _chat_completion("ok")
+        if request.method == "GET" and request.url.path == "/props":
+            return httpx.Response(200, json=props())
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json={"object": "list", "data": [
+                {"id": "mock-model", "object": "model", "capabilities": ["completion"], "meta": {"n_ctx": 8192}}]})
+        return httpx.Response(404, json={"error": {"code": 404, "message": "File Not Found", "type": "not_found_error"}})
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    return posts, paths
+
+
+def _told(usages):
+    """What one chat says of these answers' route facts, in order (``loop_transport``)."""
+    from ouroboros.loop_transport import emit_route_notice, take_route_facts
+
+    said, accumulated = [], {}
+    for usage in usages:
+        take_route_facts(usage, accumulated)
+        emit_route_notice(accumulated, lambda words: said.append(words) or True)
+    return said
+
+
+def _send(rows=ROWS, **options):
+    with sc.main_send_scope(POLICY, []):
+        return LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", reasoning_effort="high",
+                                max_tokens=64, no_proxy=True, **{"tools": TOOLS, **options})[1]
+
+
+def test_a_llama_cpp_statement_comes_from_the_admission_read_and_is_told_once(install_http, monkeypatch,
+                                                                              data_root):  # noqa: F811
+    """The admission read of a real send already fetches ``/props``: a template stated without tools is kept for the
+    route (one GET per send, no other read) while the catalogue stays on the wire, and the chat is told once, after an
+    answered send that offered tools; another file under the alias is told again. A listing's ``["completion"]`` is
+    never read, a send without tools says nothing, a Settings Test keeps nothing, and any verified pair that is no
+    longer false/false clears the statement."""
+    from ouroboros import llm_ollama, llm_routing
+
+    current = {"doc": _props(tools=True)}
+    posts, paths = _llama_cpp(install_http, monkeypatch, lambda: current["doc"])
+    route = _saved_route()
+    _send()
+    assert local_role_order.route_notes(route) == [] and posts[-1]["tools"]  # stated tools; the listing says nothing
+    current["doc"] = _props()
+    first, second = _send(), _send()
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")]
+    assert all(post["tools"] for post in posts) and len(posts) == 3
+    assert paths.count(("GET", "/props")) == 3, "the send's own admission read, nothing else"
+    assert first["route_caution_key"].startswith("template:") and first["route_caution_key"] == second["route_caution_key"]
+    assert "reports that the chat template of mock-model does not include tool definitions" in first["route_caution"]
+    assert _told([first, second]) == ["🌐 " + first["route_caution"]] and _told([second]) == []
+    assert "route_caution" not in _send(tools=None)
+    current["doc"] = _props(model_path="/models/another-q4.gguf")
+    assert _told([_send()]) and _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")]
+
+    probe = {**llm_routing.resolve_target(SETTINGS["OUROBOROS_MODEL"], settings=SETTINGS), "settings_test": True}
+    current["doc"] = _props(tools=True, calls=False)
+    assert llm_ollama.is_ollama(probe, no_proxy=True, before_send=True) is False
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")], "a Test keeps nothing"
+    _send()
+    assert local_role_order.route_notes(route) == []
+
+
+def test_a_statement_is_never_overwritten_by_a_refusal_and_upgrades_one(data_root):  # noqa: F811
+    """A refusal fact is replaced by a server's statement; a later refusal leaves a statement or a measurement held."""
+    from tests.test_llm_local_role_order import LOCAL_ROUTE, TOOLLESS, _answered
+
+    refused = _answered(500, TOOLLESS)
+    sent = {"messages": [{"role": "user", "content": "task"}, *EXCHANGE]}
+    local_role_order.exchange_refused(LOCAL_ROUTE, refused, sent)
+    route = LOCAL_ROUTE["capability_route"]
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", "refusal")]
+    local_role_order.note_props({**LOCAL_ROUTE, "resolved_model": "fixture"}, _props(model_alias="fixture"))
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")]
+    local_role_order.exchange_refused(LOCAL_ROUTE, _answered(500, TOOLLESS), sent)
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")]
+
+
+# Native Ollama: its own statement, read fresh by the send that withholds.
+
+ARCH = {"general.architecture": "fixture", "fixture.context_length": 131072}
+
+
+class _Ollama(OllamaHTTP):
+    """Native Ollama whose ``/api/show`` states ``capabilities`` for a local file (``model_info`` its architecture)
+    and the manifest it selected; ``show_status`` answers a failing read."""
+
+    def __init__(self, capabilities, reply=None, **shown):
+        super().__init__(reply=reply)
+        self.shown = {"model_info": dict(ARCH), "capabilities": list(capabilities),
+                      "manifests": [{"digest": "sha256:selected", "selected": True}], **shown}
+        self.show_status = 200
+
+    def __call__(self, request):
+        if request.method == "POST" and request.url.path == "/api/show":
+            self.shows.append(json.loads(request.content))
+            if self.show_status != 200:
+                return httpx.Response(self.show_status, json={"error": "busy"})
+            return httpx.Response(200, json=copy.deepcopy(self.shown))
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize("shown,model,expected", [
+    ({"model_info": ARCH, "capabilities": ["completion", "tools"]}, "m", True),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m", False),
+    ({"model_info": ARCH, "capabilities": ["completion", "vision", "thinking"]}, "m:4b", False),
+    ({"capabilities": ["completion"]}, "m", None),  # no file of its own stated
+    ({"model_info": ARCH, "capabilities": []}, "m", None),
+    ({"model_info": ARCH}, "m", None),
+    ({"model_info": ARCH, "capabilities": "completion"}, "m", None),
+    ({"model_info": ARCH, "capabilities": ["completion", ""]}, "m", None),
+    ({"model_info": ARCH, "capabilities": ["completion", 1]}, "m", None),
+    ({"model_info": ARCH, "capabilities": ["embedding"]}, "m", None),
+    ({"model_info": ARCH, "capabilities": ["completion"], "remote_host": "https://ollama.com:443"}, "m", None),
+    ({"model_info": ARCH, "capabilities": ["completion"], "remote_model": "m"}, "m", None),
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m:cloud", None),  # Ollama forwards it to its cloud
+    ({"model_info": ARCH, "capabilities": ["completion"]}, "m:120b-cloud", None),
+], ids=["tools", "chat only", "chat, vision, thinking", "no file", "empty", "no list", "not a list", "an empty name",
+        "a number", "embeddings", "cloud proxy host", "cloud proxy model", "explicit cloud", "explicit cloud tag"])
+def test_ollama_states_no_tools_only_for_a_chat_model_that_runs_here(shown, model, expected):
+    from ouroboros.llm_ollama_policy import tools_from_show
+
+    assert tools_from_show(shown, model) is expected
+
+
+def test_the_statement_names_the_manifest_show_selected_never_the_loaded_runner():
+    from ouroboros.llm_ollama_policy import shown_manifest
+
+    assert shown_manifest({"manifests": [{"digest": "sha256:a"}, {"digest": "sha256:b", "selected": True}]}) == "sha256:b"
+    assert shown_manifest({"manifests": [{"digest": "sha256:a", "selected": True},
+                                         {"digest": "sha256:b", "selected": True}]}) == ""
+    assert shown_manifest({"manifests": "sha256:a"}) == shown_manifest({}) == ""
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_catalogue_is_withheld_only_with_the_callers_leave_and_a_statement_of_now(install_http, stream):  # noqa: F811
+    """Off by default (today's request), on with the caller's leave and this tag's own statement: the request goes
+    without ``tools`` and is otherwise the same bytes, messages with earlier calls and results included; the call
+    record and the words name it. Tools a model states it takes, or an unknown statement, go as today."""
+    history = [*ROWS, *EXCHANGE, {"role": "user", "content": "And now?"}]
+    server = install_http(_Ollama(["completion"]))
+    _, today = chat(messages=copy.deepcopy(history), tools=TOOLS, stream=stream)
+    message, usage = chat(messages=copy.deepcopy(history), tools=TOOLS, stream=stream, tools_optional=True)
+    plain, withheld = server.posts
+    assert plain["tools"] and "tools" not in withheld and message["content"] == "391"
+    assert {**withheld, "tools": plain["tools"]} == plain, "the messages, the effort and the options as they were"
+    assert "tools_withheld" not in today.get("wire_layout", {}) and "route_caution" not in today
+    assert usage["wire_layout"]["tools_withheld"] == {"source": "ollama", "model": "mock-model",
+                                                      "digest": "sha256:selected", "tool_history": True}
+    assert usage["route_caution"].startswith("Ollama at http://127.0.0.1:11434 reports that mock-model supports chat "
+                                             "without tools, so Ouroboros sent this turn without tools.")
+    assert usage["route_caution"].endswith(" This template may skip earlier tool calls and their results.")
+    assert "skip earlier" not in chat(tools=TOOLS, tools_optional=True)[1]["route_caution"]
+    for capabilities in (["completion", "tools"], ["embedding"], []):
+        server.shown["capabilities"] = capabilities
+        chat(tools=TOOLS, tools_optional=True)
+        assert server.posts[-1]["tools"], capabilities
+
+
+def test_a_required_choice_still_refuses_and_none_sends_no_catalogue_as_before(install_http):  # noqa: F811
+    from ouroboros.llm_ollama_wire import OllamaUnsupportedRequest
+
+    server = install_http(_Ollama(["completion"]))
+    for choice in ("required", {"type": "function", "function": {"name": "get_value"}}):
+        with pytest.raises(OllamaUnsupportedRequest, match="forced tool_choice"):
+            chat(tools=TOOLS, tool_choice=choice, tools_optional=True)
+    _, usage = chat(tools=TOOLS, tool_choice="none", tools_optional=True)
+    assert len(server.posts) == 1 and "tools" not in server.posts[0]
+    assert "tools_withheld" not in usage.get("wire_layout", {}) and "route_caution" not in usage
+
+
+def test_a_tag_pulled_again_is_read_before_anything_is_withheld(install_http, monkeypatch, data_root):  # noqa: F811
+    """A record saying no tools never spares a send this tag's ``/api/show``: pulled again with tools while
+    ``/api/ps`` still names the old runner, the catalogue goes. The record learns it at once, and a record kept
+    before tools were read is read once more too. A tool-capable record keeps today's reads (the reverse race is
+    today's refusal until the record refreshes)."""
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    assert "tools" not in server.posts[-1]
+    reads = len(server.shows)
+    server.shown["capabilities"] = ["completion", "tools"]  # ollama pull: the tag selects another manifest now
+    _send(tools_optional=True)
+    assert server.posts[-1]["tools"] and len(server.shows) == reads + 1
+    _send(tools_optional=True)
+    assert len(server.shows) == reads + 1, "a fresh tool-capable record is read as today"
+    root = ce.canonical_evidence_root()
+    with ce._store_transaction(root):
+        data = ce._load(root)
+        [identity] = data["native_protocols"]
+        data["native_protocols"][identity].pop("tools")  # a record from before this change
+        ce._save(root, data)
+    _send(tools_optional=True)
+    assert len(server.shows) == reads + 2 and ce._read(root)["native_protocols"][identity]["tools"] is True
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_a_failed_extra_read_sends_the_catalogue_and_a_required_read_still_holds_the_send(
+        install_http, monkeypatch, data_root, status):  # noqa: F811
+    """The read made only because a fresh record says no tools is best effort: failed, the record's window and
+    thinking mode stand and the catalogue goes. A read the record itself needs fails closed as today."""
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    server.show_status = status
+    _send(tools_optional=True)
+    assert server.posts[-1]["tools"] and len(server.posts) == 2
+    root = ce.canonical_evidence_root()
+    with ce._store_transaction(root):
+        data = ce._load(root)
+        for record in data["native_protocols"].values():
+            record["shown_at"] = "2000-01-01T00:00:00+00:00"  # past its term: today's contract reads it again
+        ce._save(root, data)
+    with pytest.raises(OllamaRouteUnsettledError, match="metadata"):
+        _send(tools_optional=True)
+    assert len(server.posts) == 2, "nothing sent"
+
+
+def test_a_statement_that_changes_during_the_queue_wait_holds_the_prepared_request(install_http,
+                                                                                   monkeypatch):  # noqa: F811
+    from ouroboros import model_concurrency
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+
+    server = install_http(_Ollama(["completion"]))
+
+    def after_a_wait(route, send, *, after_wait=None):
+        def dispatch():
+            server.shown["capabilities"] = ["completion", "tools"]  # pulled again while the request waited
+            after_wait()
+            return send()
+        return dispatch
+
+    monkeypatch.setattr(model_concurrency, "limit_physical_send", after_a_wait)
+    with pytest.raises(OllamaRouteUnsettledError, match="changed while waiting"):
+        chat(tools=TOOLS, tools_optional=True)
+    assert server.posts == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_tool_call_to_a_withheld_catalogue_is_not_run_and_its_usage_is_kept(install_http, tmp_path,
+                                                                             stream):  # noqa: F811
+    """Only a request this rule withheld from: its answer's tool call is an unusable reply (not a refusal before
+    generation), with the counters the server sent kept for the attempt. A request that carried the catalogue, or
+    one its caller sent without (``none``), gets the call as today."""
+    from ouroboros.llm_stream import RejectedProviderStream
+    from ouroboros.loop_llm_call import classify_llm_exception
+    from tests._usage_store_testing import attempt_rows_in_start_order
+
+    call = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "get_value",
+                                                                            "arguments": {"name": "x"}}}]}
+    install_http(_Ollama(["completion"], reply=completed(message=call, prompt_eval_count=31, eval_count=7)))
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="withheld", root_task_id="withheld")), \
+            pytest.raises(RejectedProviderStream) as caught:
+        chat(tools=TOOLS, stream=stream, tools_optional=True)
+    said = classify_llm_exception(caught.value)
+    assert (said.kind, said.retry_same_request) == ("provider_error", False)
+    assert caught.value.stream_receipt["complete"] and caught.value.stream_usage["prompt_tokens"] == 31
+    [row] = attempt_rows_in_start_order(tmp_path)
+    assert (row["state"], row["prompt_tokens"], row["completion_tokens"]) == ("settled", 31, 7)
+    for options in ({}, {"tool_choice": "none", "tools_optional": True}):
+        message, _ = chat(tools=TOOLS, stream=stream, **options)
+        assert message["tool_calls"][0]["function"]["name"] == "get_value", options
+
+
+def test_an_explicit_cloud_route_keeps_its_catalogue(install_http):  # noqa: F811
+    server = install_http(_Ollama(["completion"]))
+    _, usage = chat(target={**_ollama_target(), "resolved_model": "mock-model:cloud"}, tools=TOOLS, tools_optional=True)
+    assert server.posts[-1]["tools"] and "tools_withheld" not in usage.get("wire_layout", {})
+
+
+def _ollama_target():
+    from tests._ollama import TARGET
+
+    return dict(TARGET)
+
+
+def test_models_shows_ollamas_statement_from_the_record_the_send_reads(install_http, monkeypatch,
+                                                                       data_root):  # noqa: F811
+    """The line is a projection of the native record (no copy, no network): Ollama's statement, dated by its record,
+    in place of a refusal the route also holds; nothing once the record says tools. A display fact seeded false never
+    withholds a catalogue the model's own statement keeps."""
+    from ouroboros.response_limits import response_limit_preview
+
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    settings = {**SETTINGS, "OPENAI_COMPATIBLE_BASE_URL": OLLAMA}
+    route = {**_saved_route(), "base_url": OLLAMA}
+    local_role_order._keep_fact({"provider": "openai-compatible", "base_url": OLLAMA, "ollama_record": {"protocol": "ollama"},
+                            "capability_route": {"provider": "openai-compatible", "base_url": OLLAMA,
+                                                 "model": "openai-compatible::mock-model"}}, "tools", {"source": "refusal"})
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "ollama", "refusal")]
+    _send(tools_optional=True)
+    assert "tools" not in server.posts[-1]
+    reads = len(server.shows) + len(server.gets)
+    notes = response_limit_preview(ce.canonical_evidence_root(), route, settings=settings)["route_notes"]
+    assert [(note["fact"], note["path"], note["source"]) for note in notes] == [("tools", "ollama", "ollama")]
+    assert len(server.shows) + len(server.gets) == reads, "the preview reads no network"
+    server.shown["capabilities"] = ["completion", "tools"]
+    _send(tools_optional=True)
+    assert server.posts[-1]["tools"]
+    notes = response_limit_preview(ce.canonical_evidence_root(), route, settings=settings)["route_notes"]
+    assert [(note["fact"], note["source"]) for note in notes] == [("tools", "refusal")]  # the refusal stands, as it was
+
+
+# The built-in model: one control render, the catalogue always sent.
+
+def _rendering(data_root, monkeypatch, render):  # noqa: F811
+    """The built-in model whose formatter renders ``render(messages, tools)`` (its exact count states that text's
+    SHA-256 and its length as tokens) serving one file; ``(client, sent, counted, process)``."""
+    sent, counted, process = [], [], {"id": 123}
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "1")
+    evidence = lambda **_kw: {"context_window": 65_536, "confirmed": True, "process_id": process["id"],  # noqa: E731
+                              "source": "published_server_arguments", "port": 1}
+
+    def measure(payload, **_kw):
+        counted.append(copy.deepcopy(payload))
+        text = render(payload["messages"], payload.get("tools"))
+        return {"supported": True, "input_is_exact": True, "input_tokens": len(text), "context_window": 65_536,
+                "process_id": process["id"], "native_input_sha256": input_fingerprint(payload),
+                "output_limit_enforced": True, "reasoning_included_in_limit": True,
+                "tokenizer_template_provenance": {"rendered_prompt_sha256": hashlib.sha256(text.encode()).hexdigest()}}
+
+    def create(**candidate):
+        sent.append(copy.deepcopy(candidate))
+        return _Response(text="local")
+
+    manager = SimpleNamespace(serving_context_evidence=evidence, measure_prepared_input=measure,
+                              serving_artifact=lambda: {"model_path": "/models/fixture.gguf", "port": 1})
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create))))
+    return client, sent, counted, process
+
+
+def _local(client, data_root, rows=ROWS, tools=TOOLS):  # noqa: F811
+    with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)), \
+            sc.main_send_scope(POLICY, []):
+        return client._chat_local(copy.deepcopy(rows), tools, max_tokens=4096, tool_choice="auto")[1]
+
+
+def _texts(messages):
+    return "".join(str(row.get("content") or "") for row in messages)
+
+
+def _no_tools(messages, tools):
+    return _texts(messages)
+
+
+def _same_length(messages, tools):
+    return _texts(messages) + ("T" * 16 if tools else "U" * 16)  # the catalogue changes bytes, never the length
+
+
+def _after_a_user_turn(messages, tools):
+    return _texts(messages) + (json.dumps(tools) if tools and messages[-1]["role"] == "user" else "")
+
+
+@pytest.fixture
+def renders_forgotten():
+    """No control render from another test: each file and process is measured here."""
+    from ouroboros import llm_local
+
+    llm_local._RENDERS.clear()
+    yield
+    llm_local._RENDERS.clear()
+
+
+def test_a_built_in_template_that_leaves_the_tools_out_is_measured_once_and_told_once(monkeypatch, data_root,
+                                                                                      renders_forgotten):  # noqa: F811
+    """One control render of an ordinary request without every tool key the request carried, once per file and
+    process: the same rendered prompt keeps ``count`` for the file and tells the chat once, with words that name the
+    request it checked; the catalogue goes on the wire every time. A new serving process checks again."""
+    client, sent, counted, process = _rendering(data_root, monkeypatch, _no_tools)
+    first = _local(client, data_root)
+    assert len(counted) == 2 and not {"tools", "tool_choice", "functions", "function_call"} & set(counted[1])
+    assert counted[1]["messages"] == counted[0]["messages"] and all(candidate["tools"] for candidate in sent)
+    assert _seen(local_role_order.route_notes({"provider": "local", "use_local": True})) == [("tools", "built_in", "count")]
+    assert first["route_caution"] == ("Adding tools did not change the prompt for the request Ouroboros checked with this "
+                                      "model file. For tasks that need tools, choose a file with a tool-capable chat "
+                                      "template.")
+    second = _local(client, data_root)
+    assert len(counted) == 3 and second["route_caution_key"] == first["route_caution_key"]
+    assert _told([first, second]) == ["🌐 " + first["route_caution"]] and _told([second]) == []
+    process["id"] = 456
+    _local(client, data_root)
+    assert len(counted) == 5, "another serving process measures again"
+
+
+@pytest.mark.parametrize("render", [_same_length, _after_a_user_turn], ids=["equal length, other bytes", "by role"])
+def test_a_built_in_template_that_shows_the_tools_keeps_no_fact(monkeypatch, data_root, render,
+                                                               renders_forgotten):  # noqa: F811
+    """Equal lengths with other bytes, or tools printed only after the person's turn: the request it checks (the
+    person's turn last) renders differently, so the file keeps no fact and the chat hears nothing; a ``count`` held
+    from before goes. The catalogue is on the wire either way."""
+    client, sent, counted, _ = _rendering(data_root, monkeypatch, render)
+    local_role_order._keep_fact({"provider": "local", "use_local": True}, "tools", {"source": "count"})
+    usage = _local(client, data_root)
+    assert len(counted) == 2 and "route_caution" not in usage and sent[-1]["tools"]
+    assert local_role_order.route_notes({"provider": "local", "use_local": True}) == []
+
+
+def test_the_built_in_check_waits_for_an_ordinary_request_and_never_runs_from_the_lookahead(
+        monkeypatch, data_root, renders_forgotten):  # noqa: F811
+    """A round after tool results (or the price of the next one) is not the request the check measures: it waits for
+    the person's turn with no earlier call; a failed control count says nothing."""
+    client, _, counted, _ = _rendering(data_root, monkeypatch, _no_tools)
+    _local(client, data_root, rows=[*ROWS, *EXCHANGE])
+    assert len(counted) == 1
+    with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)):
+        client._prepared_local_candidate(copy.deepcopy(ROWS), TOOLS, 4096, "auto", None, "high")
+    assert len(counted) == 2, "the lookahead counts once, never a control"
+    measure = local_model.get_manager().measure_prepared_input
+    monkeypatch.setattr(local_model.get_manager(), "measure_prepared_input",
+                        lambda payload, **kw: measure(payload, **kw) if payload.get("tools") else {"supported": False})
+    usage = _local(client, data_root)
+    assert "route_caution" not in usage and local_role_order.route_notes({"provider": "local", "use_local": True}) == []

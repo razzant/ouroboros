@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import deque
+from collections import OrderedDict, deque
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros._usage_response import preserve_round_finish, sdk_choice_has_finish_reason
@@ -25,7 +26,8 @@ from ouroboros.llm_messages import (
     project_local_system_prefix,
 )
 from ouroboros.local_role_order import (
-    alternating_route, exchange_refused, note_accepted, ordinary_accepted, remember_alternating,
+    COUNT, alternating_route, exchange_refused, fact_key, note_accepted, note_render, ordinary_accepted,
+    remember_alternating, template_caution, tool_rows,
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.local_reply_grammar import read_gemma4_reply
@@ -102,6 +104,63 @@ def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
         return urlparse(str(base_url or "")).port
     except Exception:
         return None
+
+
+#: Per served file and serving process: whether adding a request's tools left the built-in model's rendered prompt
+#: as it was (``_rendered_without_tools``); ``None`` unknown, or claimed by the first send still counting.
+_RENDERS: "OrderedDict[Tuple[str, str], Optional[bool]]" = OrderedDict()
+_RENDERS_LOCK = Lock()
+_TOOL_KEYS = ("tools", "tool_choice", "functions", "function_call")
+
+
+def _rendered_sha(evidence: Any) -> str:
+    """The rendered prompt's SHA-256 an exact count of the built-in server states, else ``""``."""
+    sha = ((evidence.get("tokenizer_template_provenance") or {}).get("rendered_prompt_sha256")
+           if isinstance(evidence, dict) and evidence.get("input_is_exact") else None)
+    return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha) else ""
+
+
+def _rendered_without_tools(target: Dict[str, Any], candidate: Dict[str, Any]) -> None:
+    """Whether the built-in model's chat template takes the catalogue: once per served file and process, at the first
+    queued measured send of an ordinary text request that offers one (the person's turn last, ``tool_choice`` auto, no
+    earlier tool call or result: a template may print the tools only after some roles), the request is counted again
+    without its tool keys (all of ``_TOOL_KEYS``, never ``tools=[]``). Two exact counts of one instance with one
+    rendered prompt (``rendered_prompt_sha256``) mean adding the tools left that request's prompt as it was
+    (``local_role_order.note_render``); a failed half, another instance or an opaque handler say nothing. The catalogue
+    is sent either way. Each later send of that file and process that offers tools carries what the chat is told once
+    (``template_caution``, the words naming the request it checked)."""
+    from ouroboros.local_model import get_manager
+
+    measured = target.get("local_input_measurement") or {}
+    first, messages = _rendered_sha(measured), candidate.get("messages") or []
+    key = (fact_key(target), str(measured.get("process_id") or ""))
+    if not (candidate.get("tools") and first and all(key)):
+        return
+    with _RENDERS_LOCK:
+        claimed = (key not in _RENDERS and candidate.get("tool_choice") == "auto" and bool(messages)
+                   and isinstance(messages[-1], dict) and messages[-1].get("role") == "user" and not tool_rows(messages))
+        if claimed:
+            _RENDERS[key] = None  # a concurrent first send does not count it twice
+            while len(_RENDERS) > 16:
+                _RENDERS.popitem(last=False)
+    if claimed:
+        control = {name: value for name, value in candidate.items() if name not in _TOOL_KEYS}
+        base_url = target.get("local_dispatch_base_url")
+        port = _endpoint_port(base_url) if base_url else None
+        measure_input = getattr(get_manager(), "measure_prepared_input", None)
+        try:
+            evidence = (measure_input(control, **({"expected_port": port} if port is not None else {}))
+                        if callable(measure_input) and (port is not None or not base_url) else None)
+        except Exception:
+            evidence = None
+        second = _rendered_sha(evidence)
+        same = (second == first and evidence.get("input_tokens") == measured.get("input_tokens")
+                if second and str(evidence.get("process_id") or "") == key[1] else None)
+        with _RENDERS_LOCK:
+            _RENDERS[key] = same
+        note_render(target, same)
+    if _RENDERS.get(key):
+        target["template_caution"] = template_caution(COUNT, target)
 
 
 def _split_leading_reasoning(text: str) -> Tuple[str, str]:
@@ -388,9 +447,12 @@ class _LocalLaneMixin:
                         return target, candidate
                 if strict_target.get("local_input_measurement"):
                     remember_alternating(strict_target, "local")
-                    return strict_target, strict
-                target["local_counts_refused"] = str(strict_target.get("local_input_unmeasured") or "").startswith(
-                    "formatter_measurement_failed")  # both copies: its send's refusal may be typed (``_chat_local``)
+                    target, candidate = strict_target, strict
+                else:
+                    target["local_counts_refused"] = str(strict_target.get("local_input_unmeasured") or "").startswith(
+                        "formatter_measurement_failed")  # both copies: its send's refusal may be typed (``_chat_local``)
+            if queued and admitted:  # the sender's own count, never the lookahead's
+                _rendered_without_tools(target, candidate)
             return target, candidate
 
     def _chat_local(
@@ -492,6 +554,8 @@ class _LocalLaneMixin:
         usage["resolved_model"] = "local-model"
         if isinstance(local_target.get("wire_layout"), dict):  # the shape this candidate took (``_build_local_candidate``)
             usage["wire_layout"] = dict(local_target["wire_layout"])
+        if clean_tools and local_target.get("template_caution"):  # said once per file (``_rendered_without_tools``)
+            usage["route_caution"], usage["route_caution_key"] = local_target["template_caution"]
         # The provider's own cut marker: consolidation refuses a truncated
         # summary by usage.response_finish_reason on every lane, this one too.
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}

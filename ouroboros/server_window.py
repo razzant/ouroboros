@@ -95,6 +95,32 @@ def _llama_props(payload: Any, wanted: set) -> int:
     return _positive(_dig(payload, ("default_generation_settings", "n_ctx")))
 
 
+def props_tools(payload: Any, wanted: set) -> Tuple[Optional[bool], str]:
+    """``(tools, identity)``: what llama.cpp's own ``GET /props`` states of this model's chat template and tools.
+    ``tools``: ``False`` when ``chat_template_caps`` holds ``supports_tools`` and ``supports_tool_calls`` both a real
+    ``false``, ``True`` for any other pair of real booleans, ``None`` (unknown) else; ``identity``: a digest of the
+    alias, the served file and the build, so another file or build under one name is another statement; ``""`` for a
+    document about another model (another or an empty alias: a router's root, a reused port).
+
+    Structural marks, never a build number: the map carries ``supports_object_arguments`` (builds after the generic
+    tool fallback, which put the catalogue in the prompt itself, was removed), and the document names no separate
+    ``chat_template_tool_use`` (an older getter reported the default template while a request with tools could take
+    that variant). Never a ``/v1/models`` listing: llama.cpp lists every model as ``["completion"]``."""
+    import hashlib
+    import json
+
+    if not isinstance(payload, dict) or not _same_model(payload.get("model_alias"), wanted):
+        return None, ""
+    identity = hashlib.sha256(json.dumps([payload.get(key) for key in ("model_alias", "model_path", "build_info")],
+                                         default=str).encode()).hexdigest()[:16]
+    caps = payload.get("chat_template_caps") if isinstance(payload.get("chat_template_caps"), dict) else {}
+    pair = caps.get("supports_tools"), caps.get("supports_tool_calls")
+    if (not isinstance(caps.get("supports_object_arguments"), bool) or "chat_template_tool_use" in payload
+            or not all(isinstance(value, bool) for value in pair)):
+        return None, identity
+    return any(pair), identity
+
+
 def _lmstudio_v0(payload: Any, wanted: set) -> int:
     """LM Studio ``GET /api/v0/models``: ``loaded_context_length`` of the loaded instance of this model."""
     items = payload.get("data") if isinstance(payload, dict) else None
@@ -443,7 +469,12 @@ def ollama_server_ready(target: dict, client: Any, *, unnamed_on_absence: bool =
     except OllamaRouteUnsettledError:
         return False
     response = read("POST", "/api/show", {"model": target["resolved_model"]})
-    shown = response.json() if response.status_code == 200 else None
+    return ollama_chat_model(response.json() if response.status_code == 200 else None)
+
+
+def ollama_chat_model(shown: Any) -> bool:
+    """Whether Ollama's own ``/api/show`` answer is about a chat model of this server: no cloud proxy
+    (``remote_host``/``remote_model``), the architecture its own file states (``model_info``) and ``completion``."""
     if not isinstance(shown, dict) or shown.get("remote_model") or shown.get("remote_host"):
         return False
     architecture = _dig(shown, ("model_info", "general.architecture"))

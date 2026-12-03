@@ -99,10 +99,17 @@ const REBUILT_STEPS = {
     built_in: 'Another file of this model with a newer chat template, where one exists, removes the rebuild.',
 };
 const TOOL_STEPS = { server: 'For tools, use a model or build whose chat template supports them.',
-    ollama: 'For tools, use a model or tag whose capabilities in Ollama include tools.',
-    built_in: 'For tools, use a model file whose chat template supports them.' };
-const TOOL_SOURCES = { refusal: 'A tool call and its result were refused in every form Ouroboros can send (seen {seen}). '
-    + 'Usually the chat template has no tool support, so here the model can only converse.' };
+    ollama: 'For tools on this route, choose an Ollama model or tag that lists tool support.',
+    built_in: 'For tasks that need tools, choose a file with a tool-capable chat template.' };
+// By evidence: what the server stated or Ouroboros measured, as it is; "usually" only for a lone refusal.
+const TOOL_SOURCES = {
+    refusal: 'A tool call and its result were refused in every form Ouroboros can send (seen {seen}). '
+        + 'Usually the chat template has no tool support, so here the model can only converse.',
+    server: 'The server reports that this chat template does not include tool definitions (seen {seen}). '
+        + 'Expect conversation only with this setup.',
+    ollama: 'Ollama reports that this model supports chat without tools (seen {seen}).',
+    count: 'Adding tools did not change the prompt for the request Ouroboros checked with this model file (seen {seen}).',
+};
 
 /** The line under a model in Settings › Models about its route's chat template, written into `element` (the overlay
  *  leaves the composed words alone): each fact dated, then its step; empty without one. */

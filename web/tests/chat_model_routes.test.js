@@ -296,8 +296,19 @@ test('the line about a route\'s chat template says the fact, its date and only t
     assert.ok(!rebuilt('ollama').includes('official chat template') && !rebuilt('built_in').includes('official chat template'));
     const tools = said([{ fact: 'tools', path: 'ollama', seen, source: 'refusal' }]);
     // The observation first, then what it usually means, then the step (council S5, round 1).
-    assert.match(tools.textContent, /^A tool call and its result were refused in every form Ouroboros can send \(seen 3 Dec\)\. Usually the chat template has no tool support, so here the model can only converse\. For tools, use a model or tag whose capabilities in Ollama include tools\.$/);
+    assert.match(tools.textContent, /^A tool call and its result were refused in every form Ouroboros can send \(seen 3 Dec\)\. Usually the chat template has no tool support, so here the model can only converse\. For tools on this route, choose an Ollama model or tag that lists tool support\.$/);
     assert.equal(tools.dataset.i18nFmt, 'route note');  // composed through fmt: the overlay leaves it alone
+    // A statement or a measurement says what was stated or measured, never "usually" and never what was sent (S5 A).
+    const stated = (path, source) => said([{ fact: 'tools', path, seen, source }]).textContent;
+    assert.equal(stated('server', 'server'), 'The server reports that this chat template does not include tool definitions '
+        + '(seen 3 Dec). Expect conversation only with this setup. For tools, use a model or build whose chat template supports them.');
+    assert.equal(stated('ollama', 'ollama'), 'Ollama reports that this model supports chat without tools (seen 3 Dec). '
+        + 'For tools on this route, choose an Ollama model or tag that lists tool support.');
+    assert.equal(stated('built_in', 'count'), 'Adding tools did not change the prompt for the request Ouroboros checked with '
+        + 'this model file (seen 3 Dec). For tasks that need tools, choose a file with a tool-capable chat template.');
+    for (const source of ['server', 'ollama', 'count']) {
+        assert.ok(!/usually|sends|sent|\/props|supports_|capabilities/.test(stated('server', source)), source);
+    }
     // Evidence the words do not know, an unreadable date and no facts say nothing at all.
     assert.equal(said([{ fact: 'tools', path: 'server', seen, source: 'something new' }]).textContent, '');
     assert.equal(said([{ fact: 'turns', path: 'server', seen: 'not a date' }]).textContent, '');

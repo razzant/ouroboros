@@ -23,10 +23,15 @@ ordinary send whose turns the alternation would change deletes it (``ordinary_ac
 two rounds, 5 of 5 (04.12.2026).
 
 What the person needs to know about such a route is kept apart, for Settings › Models alone (``route_notes``): that its
-server refuses the ordinary copy and Ouroboros rebuilds it (``turns``, written where the record is confirmed), and that
-it refused a tool call and its result in both copies, which usually means its chat template has no tool support
-(``tools``; that refusal also reaches the loop typed, ``exchange_refused``). No send reads these facts and they never
-read the record: the decision stays the record above.
+server refuses the ordinary copy and Ouroboros rebuilds it (``turns``, written where the record is
+confirmed), and that its chat template takes no tools
+(``tools``), by the evidence its kind of server gives: a tool call and its result refused in both copies (``refusal``;
+it also reaches the loop typed, ``exchange_refused``), llama.cpp's own ``/props`` (``server``, ``note_props``), the
+built-in model's prompt rendered alike with and without them (``count``, ``llm_local``); native Ollama's statement is
+its own record's (``native_protocols``), shown from there. No send reads these facts and they never read the record: the
+decision stays the record above, and on native Ollama the send's own ``/api/show`` (``llm_ollama_wire.payload_for``). A statement or a
+measurement is said in the chat once per route and served model (``template_caution``); a lone refusal has its words
+in the turn's reply.
 """
 
 from __future__ import annotations
@@ -59,8 +64,20 @@ _OTHER_CAUSE_TYPES = frozenset({"rate_limit_error", "rate_limit_exceeded", "insu
 #: or a measurement is another writer's, changed only by its own kind of evidence or another served identity. A row
 #: goes when its route disproves it, past the GC retention and past the row cap, at this namespace's own write.
 ROUTE_FACTS = "template_routes"
-REFUSAL = "refusal"
+REFUSAL, SERVER, OLLAMA, COUNT = "refusal", "server", "ollama", "count"
 _FACT_ROWS = 64
+#: What the chat is told once per route and served model of a template that takes no tools, by its evidence: the words
+#: name what the server stated or what Ouroboros measured, then the step that exists on that kind of server.
+_CAUTIONS = {
+    SERVER: ("The server at {address} reports that the chat template of {model} does not include tool definitions. "
+             "Expect conversation only on this route. For tools, use a model or build whose chat template supports them."),
+    OLLAMA: ("Ollama at {address} reports that {model} supports chat without tools, so Ouroboros sent this turn without "
+             "tools. For tools on this route, choose an Ollama model or tag that lists tool support."),
+    COUNT: ("Adding tools did not change the prompt for the request Ouroboros checked with this model file. For tasks "
+            "that need tools, choose a file with a tool-capable chat template."),
+}
+#: Added once to the words of a catalogue withheld from a send that carries earlier tool calls or results.
+_HISTORY = " This template may skip earlier tool calls and their results."
 #: The turn's words after the server's own sentence when that refusal was typed (``loop_transport``).
 TOOL_EXCHANGE_WORDS = (" The server refused this conversation once it carried a tool call and its result, in both forms "
                        "Ouroboros can send; usually that means the model's chat template has no tool support. Ouroboros "
@@ -350,7 +367,8 @@ async def alternating_sent_async(target: Dict[str, Any], refusal: BaseException,
     return response
 
 
-def _tool_rows(messages: List[Any]) -> bool:
+def tool_rows(messages: List[Any]) -> bool:
+    """Whether a copy carries an earlier tool call or its result."""
     return any(isinstance(row, dict) and (row.get("role") == "tool" or row.get("tool_calls")) for row in messages)
 
 
@@ -368,10 +386,11 @@ def exchange_refused(target: Dict[str, Any], error: BaseException, sent: Any, se
     (``tool_exchange_refused``: its words, no repeat of the same request) and the route keeps the fact ``tools``. Any
     other refusal (an image in the copy, a size, a timeout, a copy without a tool exchange) stays as it is."""
     messages = sent.get("messages") if isinstance(sent, dict) else None
-    if (isinstance(messages, list) and _tool_rows(messages) and _text_only(messages)
+    if (isinstance(messages, list) and tool_rows(messages) and _text_only(messages)
             and refused_before_generation(error if second is None else second)):
         error.tool_exchange_refused = True
-        _keep_fact(target, "tools", {"source": REFUSAL})
+        if (_facts(fact_key(_route_of(target))).get("tools") or {}).get("source", REFUSAL) == REFUSAL:
+            _keep_fact(target, "tools", {"source": REFUSAL})  # a statement or a measurement held is the better evidence
 
 
 def _path(target: Dict[str, Any]) -> str:
@@ -460,24 +479,73 @@ def _keep_fact(target: Dict[str, Any], fact: str, value: Optional[Dict[str, Any]
         log.debug("route fact %s not kept", fact, exc_info=True)
 
 
-def route_notes(route: Dict[str, Any], *, drive_root: Any = None,
-                settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+def route_notes(route: Dict[str, Any], *, drive_root: Any = None, settings: Optional[Dict[str, Any]] = None,
+                native: Any = None) -> List[Dict[str, Any]]:
     """Settings › Models' facts of a resolved route in the store at ``drive_root`` under ``settings`` (the preview's
     own, ``ResponseLimitPreview.route_notes``): ``fact`` (``turns`` or ``tools``) with its ``path``, ``seen`` and, for
-    ``tools``, ``source``; none past the GC retention. A read never moves a date."""
+    ``tools``, ``source``; none past the GC retention. ``native``: the route's native Ollama record, the one its send
+    reads (``native_protocols``), whose statement that the model takes no tools is shown, dated by its ``shown_at``, in
+    place of a refusal. A read never moves a date and reads no network."""
     from ouroboros import capability_evidence as ce
     from ouroboros.retention import get_gc_retention_days
 
     row, kept = _facts(fact_key(route, settings), drive_root), get_gc_retention_days() * 86400.0
+    if isinstance(native, dict) and native.get("protocol") == "ollama" and native.get("tools") is False:
+        row = {**row, "tools": {"path": "ollama", "source": OLLAMA, "seen": native.get("shown_at")}}
     return [{"fact": name, **row[name]} for name in ("turns", "tools")
             if isinstance(row.get(name), dict) and ce._age_seconds(str(row[name].get("seen") or "")) <= kept]
 
 
+def template_caution(source: str, target: Dict[str, Any], identity: str = "", *,
+                     history: bool = False) -> Tuple[str, str]:
+    """``(words, route)`` the chat is told once of a template that takes no tools (``loop_transport.note_route_caution``,
+    ``llm_ollama_guard.caution_told``): the route is a digest of the evidence, the route as Models names it and the
+    served model's ``identity`` (the manifest Ollama's ``show`` selected, else the tag; llama.cpp's file and build),
+    so another model is told again. ``history``: the send carried earlier tool calls or results (``_HISTORY``)."""
+    import hashlib
+    import json
+
+    from ouroboros.llm_ollama_guard import shown_address
+
+    route = hashlib.sha256(json.dumps([source, fact_key(_route_of(target)), identity]).encode()).hexdigest()[:24]
+    address = shown_address(str(target["base_url"])) if target.get("base_url") else ""
+    words = _CAUTIONS[source].format(address=address, model=target.get("resolved_model") or "")
+    return words + (_HISTORY if history else ""), "template:" + route
+
+
+def note_props(target: Dict[str, Any], doc: Any) -> None:
+    """llama.cpp's own ``/props``, read by a send's admission (``llm_ollama._other_program``; no read of its own): a
+    template it states takes no tools is kept for the route (``server``, which a refusal never overwrites) with what
+    the chat is told once (``template_caution``, carried by an answered send that offered tools,
+    ``llm_ollama.route_notices``); any other verified pair, or another served file or build under the alias, clears
+    that statement. A document that states nothing changes nothing (``server_window.props_tools``)."""
+    from ouroboros.server_window import props_tools, wanted_ids
+
+    served = {**target, "ollama_record": None}  # llama.cpp, also where it replaced a native Ollama just now
+    route = _route_of(served)
+    tools, identity = props_tools(doc, wanted_ids(str(route.get("model") or target.get("resolved_model") or "")))
+    if tools is False:
+        _keep_fact(served, "tools", {"source": SERVER, "identity": identity})
+        target["template_caution"] = template_caution(SERVER, served, identity)
+    elif identity and (held := _facts(fact_key(route)).get("tools") or {}).get("source") == SERVER and (
+            tools or held.get("identity") != identity):
+        _keep_fact(served, "tools")
+
+
+def note_render(target: Dict[str, Any], same: Optional[bool]) -> None:
+    """The built-in model's control render (``llm_local``): adding the request's tools left its rendered prompt as it
+    was (``True``: the file keeps ``count``) or changed it (``False``: a held ``count`` goes); ``None`` says nothing."""
+    if same:
+        _keep_fact(target, "tools", {"source": COUNT})
+    elif same is False and (_facts(fact_key(_route_of(target))).get("tools") or {}).get("source") == COUNT:
+        _keep_fact(target, "tools")
+
+
 def note_accepted(target: Dict[str, Any], sent: Any) -> None:
     """A copy this local route answered disproves its facts: an ordinary copy whose turns the alternating copy would
-    change, ``turns``; one carrying a tool call or result, a ``tools`` fact a refusal made (one a statement or a
-    measurement made stays: a template that drops the catalogue answers such a copy too). A route that holds none reads
-    the snapshot only."""
+    change, ``turns``; one carrying the catalogue and a tool call or result, a ``tools`` fact a refusal made (one a
+    statement or a measurement made stays: a template that drops the catalogue answers such a copy too). A route that
+    holds none reads the snapshot only."""
     from ouroboros.llm_openai_compatible import local_server_route
 
     messages = sent.get("messages") if isinstance(sent, dict) else None
@@ -486,7 +554,7 @@ def note_accepted(target: Dict[str, Any], sent: Any) -> None:
     held = _facts(fact_key(_route_of(target)))
     if "turns" in held and not alternating_layout(target) and alternating_turns(messages)[0] is not messages:
         _keep_fact(target, "turns")
-    if (held.get("tools") or {}).get("source") == REFUSAL and _tool_rows(messages):
+    if (held.get("tools") or {}).get("source") == REFUSAL and sent.get("tools") and tool_rows(messages):
         _keep_fact(target, "tools")
 
 

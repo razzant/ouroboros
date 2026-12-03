@@ -2339,14 +2339,17 @@ LOCAL_ROUTE = {"provider": "openai-compatible", "base_url": V1, "capability_rout
 
 @pytest.mark.parametrize("source", ["refusal", "server", "count"])
 def test_an_answered_tool_exchange_clears_only_a_fact_a_refusal_made(data_root, source):  # noqa: F811
-    """A `tools` fact a refusal made is disproved by the route answering a copy that carries a tool exchange; one a
-    server statement or a measurement made is not (a template that drops the catalogue answers such a copy too): only
-    its own kind of evidence or another served identity changes it."""
+    """A `tools` fact a refusal made is disproved by the route answering a copy that carries the catalogue and a tool
+    exchange; one a server statement or a measurement made is not (a template that drops the catalogue answers such a
+    copy too): only its own kind of evidence or another served identity changes it. A copy whose catalogue was
+    withheld proves nothing of the template either way."""
     local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": source})
     route = LOCAL_ROUTE["capability_route"]
     assert _seen(local_role_order.route_notes(route)) == [("tools", "server", source)]
-    sent = {"messages": [{"role": "user", "content": "task"}, *EXCHANGE, {"role": "user", "content": "clock"}]}
-    local_role_order.note_accepted(LOCAL_ROUTE, sent)
+    rows = [{"role": "user", "content": "task"}, *EXCHANGE, {"role": "user", "content": "clock"}]
+    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows})
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", source)]
+    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows, "tools": TOOLS})
     assert _seen(local_role_order.route_notes(route)) == ([] if source == "refusal" else [("tools", "server", source)])
 
 

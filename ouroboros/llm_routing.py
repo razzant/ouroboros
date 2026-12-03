@@ -494,6 +494,7 @@ class _ProviderRoutingMixin:
         model_account_override: str | None = None,
         model_turn_state: Any = None,
         stream: bool = False,
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Send remote chat; no_proxy uses a one-shot client and skips OS proxy lookup.
 
@@ -532,8 +533,9 @@ class _ProviderRoutingMixin:
         if is_ollama(target, no_proxy=no_proxy, before_send=True):
             try:
                 return chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                                   no_proxy=no_proxy, timeout=timeout, stream=stream,
-                                   response_format=response_format, model_role=model_role, window=configured_window(target))
+                                   no_proxy=no_proxy, timeout=timeout, stream=stream, response_format=response_format,
+                                   model_role=model_role, window=configured_window(target),
+                                   **({"tools_optional": True} if tools_optional else {}))
             except OllamaProgramChanged:
                 pass  # the confirmed replacement serves this request on /v1 below
 
@@ -565,7 +567,7 @@ class _ProviderRoutingMixin:
                     prompt_cache_ttl=prompt_cache_ttl,
                     wire_completion=resp,
                 )
-                result[1].update(route_notices(target))  # as the send's own last check left them
+                result[1].update(route_notices(target, tools))  # as the send's own last check left them
                 return result
             finally:
                 try:
@@ -601,7 +603,7 @@ class _ProviderRoutingMixin:
             prompt_cache_ttl=prompt_cache_ttl,
             wire_completion=resp,
         )
-        result[1].update(route_notices(target))
+        result[1].update(route_notices(target, tools))
         return result
 
     @staticmethod

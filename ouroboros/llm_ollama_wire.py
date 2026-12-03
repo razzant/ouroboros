@@ -222,17 +222,32 @@ def native_copy(target, messages, image_urls=None, alternating=None):
 
 
 def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                *, stream, response_format, window, image_urls=None, alternating=None):
+                *, stream, response_format, window, image_urls=None, alternating=None, tools_optional=False):
     """``alternating``: send the copy a strict template accepts (a Jinja template Ollama took from a GGUF refused the
-    ordinary one, ``local_role_order``); None asks the route's record. Go templates join turns themselves."""
+    ordinary one, ``local_role_order``); None asks the route's record. Go templates join turns themselves.
+
+    ``tools_optional``: the caller takes a conversation without its catalogue on this call (one boolean, the caller's
+    own reading of its round; off unless it says so). Then an ``auto`` catalogue goes out of the request when this
+    send's own ``/api/show`` states the model runs here and takes no tools (``ollama_tools``,
+    ``llm_ollama._load_window``), never by a stored display fact: ``wire_layout.tools_withheld`` names the tag, the
+    manifest that ``show`` selected (``""`` unknown) and whether the messages carry earlier tool calls or results,
+    which the template may print or skip without the catalogue; a tool call in the answer is not run (``Reply``).
+    The messages, the effort and the reply format are as they were; a required or named choice is refused before as
+    always, and ``none`` sends no catalogue as before."""
     from ouroboros.llm_attempt import bound_reply_allowance
+    from ouroboros.local_role_order import OLLAMA, tool_rows
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
     messages, rows = native_copy(target, messages, image_urls, alternating)
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}
     if tools and tool_choice != "none":
         if tool_choice != "auto":
             raise OllamaUnsupportedRequest("Ollama native chat does not support forced tool_choice")
-        logical["tools"] = sanitize_function_tools(tools, description_normalizer=lambda value: str(value or ""))
+        if tools_optional and target.get("ollama_tools") is False:
+            target["wire_layout"] = {**(target.get("wire_layout") or {}), "tools_withheld": {
+                "source": OLLAMA, "model": target["resolved_model"], "digest": target.get("ollama_selected") or "",
+                "tool_history": tool_rows(messages)}}
+        else:
+            logical["tools"] = sanitize_function_tools(tools, description_normalizer=lambda value: str(value or ""))
     logical = bound_reply_allowance(target, logical)
     payload = {"model": logical["model"], "messages": rows, "stream": bool(stream),
                "truncate": False, "shift": False, "options": {"num_predict": logical["max_tokens"]}}
@@ -270,12 +285,15 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
 
 
 class Reply:
-    """Accumulate native frames; a missing terminal receipt is never a success."""
-    def __init__(self):
+    """Accumulate native frames; a missing terminal receipt is never a success. ``withheld``: the request's catalogue
+    was withheld (``payload_for``), so a tool call in its answer is a reply no handler may run: the complete answer
+    and its usage are kept, and it goes out as an unusable reply (``RejectedProviderStream``)."""
+    def __init__(self, *, withheld=False):
         self.text, self.thinking, self.calls = [], [], []
         self.final = self.usage = None
         self.counted = False  # a positive eval_count in any frame of this request
         self.assembled = None  # the settled reply; set only with its retained receipt
+        self.withheld = withheld
 
     @contextmanager
     def stream(self, *, ndjson=True):
@@ -442,6 +460,8 @@ class Reply:
         message = {"role": "assistant", "content": "".join(self.text)}
         if any(self.thinking):
             message["reasoning"] = "".join(self.thinking)
+        if self.calls and self.withheld:
+            raise OllamaIntegrityError("Ollama answered with a tool call a request without its tools could not offer")
         if self.calls:
             message["tool_calls"] = []
             for call in self.calls:
