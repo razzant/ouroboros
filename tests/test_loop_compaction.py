@@ -69,7 +69,7 @@ def _plan(*, preferred="max"):
         model="same-model", route_fp="route-a", preferred_mode=preferred, core_sha256="a" * 64,
         status="confirmed", stale=False,  # evidence-shaped, as ``is_known`` reads the real plan
         window_tokens=500_000, output_reserve_tokens=65_536,
-        projection=lambda _mode: SimpleNamespace(calibration_ratio=1.0),
+        projection=lambda _mode: SimpleNamespace(calibration_ratio=1.0, memory_facts={}),
         reproject_transcript=reproject, reproject_for_route=Mock(),
     )
     # The rebound plan names the selected mode, as the real projection does.
