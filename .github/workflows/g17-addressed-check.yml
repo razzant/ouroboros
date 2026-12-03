@@ -1,0 +1,42 @@
+name: Window recovery regression checks
+on:
+  push:
+    branches: [qa/g17-postmerge-five-cases]
+permissions:
+  contents: read
+jobs:
+  regression-cases:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the exact product commit
+        shell: bash
+        run: |
+          set -eu
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/g17-addressed-check.yml'
+          git checkout --detach HEAD^
+          git rev-parse HEAD
+      - uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+      - name: Five regressions and their neighbouring controls
+        shell: bash
+        run: |
+          python -I -S scripts/safe_test.py --timeout 600 -- python -B -m pytest -q -p no:cacheprovider -o addopts= --tb=short -rA \
+            tests/test_cache_optimization.py::test_numberless_retry_oracle_preserves_visible_short_records \
+            tests/test_cache_optimization.py::test_numberless_retry_oracle_protects_only_already_visible_room_readers \
+            tests/test_cache_optimization.py::test_numberless_retry_oracle_requires_the_same_complete_map \
+            'tests/test_cache_optimization.py::test_a_works_life_writes_its_start_only_at_its_entries[a_total_refused_as_a_size_with_no_number]' \
+            tests/test_context_retry_facts.py \
+            tests/test_loop_compaction.py::test_the_measured_first_floor_retries_with_whole_books_or_maps \
+            tests/test_contributor_review_probe_accounting.py::test_isolated_key_probes_are_attempts_of_the_runs_own_ledger \
+            tests/test_provider_key_test.py::test_openai_class_probe_is_one_minimal_attempt \
+            tests/test_context_refusal_passes.py::test_first_contact_preference_reaches_the_next_real_chat_request
