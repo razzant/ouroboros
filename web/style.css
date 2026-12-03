@@ -167,6 +167,7 @@ html[data-layout="docked"] .shell-back[data-named] {
     gap: var(--space-1);
     flex: 0 1 auto;
     font-size: var(--type-meta);
+    line-height: normal;
     font-weight: 600;
 }
 html[data-layout="docked"] .shell-back[data-named] > svg { flex: none; translate: var(--return-nudge, var(--back-nudge)); }
@@ -1438,6 +1439,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-crumb-sep {
     color: var(--text-muted);
     font-size: 12px;
+    line-height: normal;
 }
 
 .files-list {
@@ -1502,6 +1504,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-entry-meta {
     color: var(--text-muted);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 
 /* The list's own sentence (an empty folder, no match, what Hidden files leaves out) is the shared empty state: quiet
@@ -1548,6 +1551,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-preview-meta {
     margin-top: 4px;
     font-size: 12px;
+    line-height: var(--line-meta);
     color: var(--text-secondary);
 }
 
@@ -2251,6 +2255,7 @@ html[data-layout="stack"] .chat-find {
 .status-badge {
     padding: 4px 10px;
     font-size: var(--type-meta);
+    line-height: normal;
     font-weight: 500;
     background: rgba(var(--composer-rgb), 0.78);
     backdrop-filter: var(--glass);
@@ -2297,6 +2302,7 @@ html[data-layout="stack"] .chat-find {
     color: var(--text-primary);
     box-shadow: var(--elev-rest);
     font-size: var(--type-meta);
+    line-height: normal;
     padding: 5px 14px;
     cursor: pointer;
     transition: var(--motion-tone);
@@ -2611,6 +2617,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-empty-welcome-label {
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-weight: 600;
 }
 .chat-empty-welcome p {
@@ -2645,6 +2652,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .chat-bubble .sender {
     font-size: var(--type-meta);
+    line-height: normal;
     font-weight: 600;
     margin-bottom: 4px;
 }
@@ -2769,6 +2777,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     gap: 10px;
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 
 .skill-review-meta {
@@ -2887,6 +2896,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 /* Air is spacing, never paleness: a timestamp keeps its meta ink. */
 .msg-time {
     font-size: var(--type-meta);
+    line-height: normal;
     color: var(--text-secondary);
     opacity: 1;
     margin-top: 6px;
@@ -2927,6 +2937,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .chat-bubble.progress .sender {
     font-size: var(--type-meta);
+    line-height: normal;
 }
 
 .chat-bubble.progress .message {
@@ -3212,6 +3223,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     background: var(--status-neutral-bg);
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-weight: 600;
     text-transform: none;
 }
@@ -3507,6 +3519,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     padding-block: var(--space-2);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
 .chat-episode-history > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
@@ -3571,6 +3584,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     align-items: center;
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 
 .chat-live-meta-part {
@@ -3763,6 +3777,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     align-self: center;
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    line-height: normal;
 }
 
 .review-seat-name {
@@ -3839,6 +3854,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     margin-inline-end: var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-weight: 600;
 }
 
@@ -4308,6 +4324,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-live-line-repeat {
     color: var(--text-muted);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 
 .chat-live-line-time {
@@ -4430,6 +4447,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-live-line-loading {
     margin-top: 6px;
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-style: italic;
     color: var(--text-meta);
 }
@@ -5264,6 +5282,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     padding: var(--space-2) var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-weight: 500;
 }
 /* An engine named where it matters (computers.js): the monitor for This Mac, the one server glyph for an engine on a
@@ -5293,7 +5312,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .remote-session-note { display: block; color: var(--text-meta); }
 .remote-session-files { margin: 0; padding: 0; list-style: none; }
 /* Each delegated row's own computer, once one of the card's sessions runs on another computer. */
-.remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); }
+.remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 /* Under the room's bar, in flow (Main's note reserves its height; a Project's status bar is in the column): the
    product's floating surface, the computer's glyph, the line, Check at its end. */
 .remote-outage { display: flex; flex-direction: column; gap: var(--space-1); }
@@ -5376,7 +5395,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     -webkit-backdrop-filter: var(--glass);
     backdrop-filter: var(--glass);
 }
-.voice-offer-note { margin: 0 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); }
+.voice-offer-note { margin: 0 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .voice-offer-text { margin: 0; max-height: 6.5em; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
 .voice-offer-actions { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
 .voice-offer-close {
@@ -5400,9 +5419,9 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .ui-popup .voice-menu-item[aria-checked="true"] { background: var(--accent-12); }
 .voice-menu-item[aria-checked="true"] .voice-menu-name { color: var(--accent-light); }
 .voice-menu-name { font-weight: 500; }
-.voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); }
-.voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); font-weight: 600; }
-.voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); font-weight: 500; }
+.voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
+.voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 500; }
 .chat-composer-chips {
     display: flex;
     flex: 1 1 0;
@@ -6297,6 +6316,7 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
     padding: var(--space-2) var(--space-3) 2px;
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 .chat-model-section { font-weight: 500; }
 /* The tier strip at the sheet's foot (processing_choice.js): the shared strip, Default beside it while there is a
@@ -6318,7 +6338,7 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 .model-tier :is(.model-tier-seg, .model-tier-default)[aria-disabled="true"] { cursor: default; opacity: var(--control-disabled-opacity); }
 .model-tier[aria-busy="true"] [data-tier] { cursor: progress; }
 .model-tier-scope, .model-tier-means, .model-tier-sizer { margin: 0; overflow-wrap: anywhere; }
-.model-tier-scope { margin-top: var(--space-2); color: var(--text-secondary); font-size: var(--type-meta); }
+.model-tier-scope { margin-top: var(--space-2); color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
 .model-tier-meansbox { display: grid; margin-top: 2px; }
 .model-tier-meansbox > *, .model-tier-sizer > * { grid-area: 1 / 1; }
 .model-tier-means, .model-tier-sizer {
@@ -6397,6 +6417,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
     padding: var(--space-2) var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
 .card-model-pop-line { margin: 0; }
@@ -6405,6 +6426,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
     padding: 0 var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
 .card-model-served:empty::before { content: "\00a0"; }  /* a held line keeps its height until its receipt arrives */
@@ -6426,6 +6448,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
     padding: var(--space-1) var(--space-3) var(--space-2);
     color: var(--status-error-fg);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 .card-model-refusal-words { flex: 1 1 16ch; min-width: 0; overflow-wrap: anywhere; }
 .card-model-acts { display: flex; flex: 0 0 auto; flex-direction: column; }
@@ -6455,7 +6478,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
 .card-model-act:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 .card-model-act-label { flex: 0 0 auto; font-weight: 500; }
 /* What the act does goes under its name where the line cannot hold both. */
-.card-model-act-sub { flex: 1 1 14ch; min-width: 0; color: var(--text-meta); font-size: var(--type-meta); overflow-wrap: anywhere; }
+.card-model-act-sub { flex: 1 1 14ch; min-width: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 
 
 /* Trays (DESIGN.md design bible; an object is ui.css .ui-card, which every card takes in its markup). Inside an object
@@ -6505,6 +6528,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
 
 .form-field label {
     font-size: 12px;
+    line-height: var(--line-meta);
     color: var(--text-secondary);
 }
 
@@ -6662,6 +6686,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     font-weight: 500;
     color: var(--text-muted);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     padding: 4px 8px;
     border-bottom: 1px solid var(--divider);
 }
@@ -6695,7 +6720,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-campaign-main, .evo-campaign-lines, .evo-campaign-side { display: grid; gap: 3px; min-width: 0; }
 .evo-campaign-main { flex: 2 1 24rem; min-width: min(100%, 24rem); }
 .evo-campaign-line { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
-.evo-campaign-chip { height: 20px; padding: 0 8px; font-size: var(--type-meta); font-weight: 500; }
+.evo-campaign-chip { height: 20px; padding: 0 8px; font-size: var(--type-meta); line-height: normal; font-weight: 500; }
 .evo-campaign-side { flex: 1 1 17rem; }
 .evo-campaign-side .ui-status { margin: 0; }
 /* The pointer to the Consciousness tab is a quiet link with its state's dot (U071). Its state wraps on a narrow card
@@ -6776,7 +6801,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 
 .evo-chart { position: relative; margin: 2px 0 0; }
 .evo-chart svg { display: block; width: 100%; overflow: visible; }
-.evo-chart text { font-family: var(--font-sans); font-size: var(--type-meta); fill: var(--text-meta); }
+.evo-chart text { font-family: var(--font-sans); font-size: var(--type-meta); line-height: normal; fill: var(--text-meta); }
 .evo-chart .evo-ch-strong { fill: var(--text-primary); font-weight: 600; }
 .evo-chart .evo-ch-label { fill: var(--text-primary); font-weight: 600; paint-order: stroke; stroke: var(--evo-ring); stroke-width: 4px; stroke-linejoin: round; }
 .evo-chart .evo-ch-mlabel { fill: var(--text-meta); font-weight: 500; paint-order: stroke; stroke: var(--evo-ring); stroke-width: 4px; stroke-linejoin: round; }
@@ -6804,7 +6829,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px 16px 16px; border-radius: var(--radius-inner); background: var(--surface-tray); }
 .evo-detail-top { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 .evo-detail-top .evo-meta { flex: 1 1 auto; min-width: 0; }
-.evo-detail-version { color: var(--text-primary); font-size: var(--type-meta); font-weight: 600; font-variant-numeric: tabular-nums; }
+.evo-detail-version { color: var(--text-primary); font-size: var(--type-meta); line-height: normal; font-weight: 600; font-variant-numeric: tabular-nums; }
 .evo-detail-nav { display: flex; gap: 2px; margin-left: auto; }
 /* Under a finger the two arrows part by their sideways reaches. */
 @media (pointer: coarse) {
@@ -6999,7 +7024,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-room-day:last-child { border-bottom: 0; }
 .costs-room-date { color: var(--text-secondary); white-space: nowrap; }
 .costs-room-day[data-counting] .costs-room-date { color: var(--text-primary); font-weight: 600; }
-.costs-room-sofar { color: var(--text-meta); font-size: var(--type-meta); font-weight: 400; }
+.costs-room-sofar { color: var(--text-meta); font-size: var(--type-meta); line-height: normal; font-weight: 400; }
 .costs-room-none { grid-column: 2 / -1; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .costs-room-bar { display: flex; height: 8px; border-radius: var(--pill-radius); background: rgba(var(--neutral-rgb), 0.06); overflow: hidden; }
 .costs-room-bar > i { flex: 0 0 var(--share); min-width: 2px; background: var(--tone-crimson); }
@@ -7631,6 +7656,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 
 .activity-tag {
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     color: var(--text-meta);
 }
 
@@ -7745,6 +7771,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     user-select: none;
     color: var(--text-meta);
     font-size: 12px;
+    line-height: normal;
     list-style: none;
     display: inline-flex;
     align-items: center;
@@ -7773,6 +7800,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 .skills-load-error {
     color: var(--status-error-fg);
     font-size: 12px;
+    line-height: var(--line-meta);
     margin-bottom: 8px;
 }
 
@@ -8036,6 +8064,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-weight: 600;
     cursor: pointer;
 }
@@ -8065,6 +8094,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-weight: 600;
 }
 .ui-chip.skills-chip { padding: 3px 10px; font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 500; }
@@ -8111,17 +8141,17 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
-.skills-detail-label { min-width: 72px; color: var(--text-meta); font-size: var(--type-meta); font-weight: 500; }
+.skills-detail-label { min-width: 72px; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 500; }
 .skills-detail-value { min-width: 0; flex: 1 1 240px; overflow-wrap: anywhere; color: var(--text-primary); }
 .skills-detail-row[data-contribution-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-2); }
-.skills-detail-row code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); }
+.skills-detail-row code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-block { display: grid; gap: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-block:empty { display: none; }
-.skills-review-current { color: var(--text-meta); font-size: var(--type-meta); }
+.skills-review-current { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-history ol,
 .skills-review-findings ul,
 .skills-card-warnings ul { margin: var(--space-1) 0 0; padding-left: 18px; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
-.skills-review-reason { color: var(--text-meta); font-size: var(--type-meta); overflow-wrap: anywhere; white-space: pre-wrap; }
+.skills-review-reason { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; white-space: pre-wrap; }
 
 /* Page chrome: the Installed search and quiet filters; Browse search, Source, Sort and Official only. */
 .skills-search-chrome .skills-search { flex: 1 1 260px; min-width: min(200px, 100%); }
@@ -8151,7 +8181,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-category-strip[hidden] { display: none; }
 .skills-browse-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
-.skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); }
+.skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-browse-filter > select.ui-control { width: auto; min-width: 0; }
 .skills-list-status:empty { display: none; }
 .skills-list-status { margin-bottom: var(--space-2); }
@@ -8170,7 +8200,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 
 /* Browse: groups and the masonry board (masonry.js writes only custom properties; these rules apply them). */
 .skills-browse { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
-.skills-browse-status { margin-bottom: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); }
+.skills-browse-status { margin-bottom: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-browse-more { display: flex; justify-content: center; margin-top: var(--space-2); }
 .skills-browse-more[hidden] { display: none; }
 .skills-group-head {
@@ -8254,7 +8284,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-dialog-lead { margin: var(--space-2) 0 0; color: var(--text-primary); font-size: var(--type-body); font-weight: 600; }
 .skills-dialog-error { margin: 0; }
 .skills-add-field { display: grid; gap: var(--space-1); }
-.skills-add-field > span { color: var(--text-meta); font-size: var(--type-meta); font-weight: 600; }
+.skills-add-field > span { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
 /* Add source: the optional revision and folder open under their own summary; a build's suggestions are offered cards. */
 .skills-add-more > summary { width: fit-content; cursor: pointer; color: var(--text-primary); font-size: var(--type-body); font-weight: 600; }
 .skills-add-more-fields { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
@@ -8307,8 +8337,8 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-sheet-details { max-width: 720px; margin: 0 auto; }
 .skills-sheet-facts { display: grid; gap: var(--space-1); margin: var(--space-2) 0 0; }
 .skills-sheet-facts div { display: grid; grid-template-columns: minmax(110px, 0.35fr) minmax(0, 1fr); gap: var(--space-2); }
-.skills-sheet-facts dt { color: var(--text-primary); font-size: var(--type-meta); font-weight: 600; }
-.skills-sheet-facts dd { margin: 0; color: var(--text-meta); font-size: var(--type-meta); overflow-wrap: anywhere; }
+.skills-sheet-facts dt { color: var(--text-primary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; }
+.skills-sheet-facts dd { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 
 
 /* The confirm dialog (confirm_dialog.js), composed on the shared dialog (ui.css .ui-modal).
@@ -8835,6 +8865,7 @@ dialog .confirm-dialog.is-simple {
 .widgets-card-source {
     color: var(--text-meta);
     font-size: 12px;
+    line-height: normal;
 }
 
 .widgets-card-body > :first-child {
@@ -9014,7 +9045,7 @@ dialog .confirm-dialog.is-simple {
 
 .widget-group > h4,
 .widget-group > p { margin: 0 0 8px; }
-.widget-group > p { color: var(--text-secondary); font-size: 12px; }
+.widget-group > p { color: var(--text-secondary); font-size: 12px; line-height: var(--line-meta); }
 .widget-group-components { min-width: 0; }
 .widget-group-components > * { margin-top: 0; }
 .widget-group-stack > .widget-group-components { display: flex; flex-direction: column; gap: 10px; }
@@ -9049,9 +9080,9 @@ dialog .confirm-dialog.is-simple {
 }
 
 .widget-metric { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
-.widget-metric > span { color: var(--text-secondary); font-size: 12px; }
+.widget-metric > span { color: var(--text-secondary); font-size: 12px; line-height: var(--line-meta); }
 .widget-metric > strong { font-size: 18px; }
-.widget-metric small { color: var(--text-secondary); font-size: var(--type-meta); font-weight: 500; }
+.widget-metric small { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 500; }
 .widget-callout { font-size: var(--type-body); line-height: 1.45; background: var(--surface-tray); }
 .widget-metric[data-tone="ok"], .widget-callout[data-tone="ok"] { border-left-color: var(--status-ok-fg); }
 .widget-metric[data-tone="warn"], .widget-callout[data-tone="warn"] { border-left-color: var(--status-warn-fg); }
@@ -9153,8 +9184,8 @@ figure.widget-media {
     min-height: 120px;
 }
 .widget-kanban-col.is-empty { min-height: 72px; }
-.widget-kanban-col-head { margin-bottom: 8px; font-size: 12px; color: var(--text-secondary); }
-.widget-kanban-empty { color: var(--text-muted); font-size: var(--type-meta); }
+.widget-kanban-col-head { margin-bottom: 8px; font-size: 12px; line-height: var(--line-meta); color: var(--text-secondary); }
+.widget-kanban-empty { color: var(--text-muted); font-size: var(--type-meta); line-height: var(--line-meta); }
 .widget-kanban-card {
     display: flex;
     flex-direction: column;
@@ -9166,6 +9197,7 @@ figure.widget-media {
     margin: 4px 0;
     cursor: grab;
     font-size: 12px;
+    line-height: var(--line-meta);
 }
 .widget-kanban-card:active { cursor: grabbing; }
 
@@ -9176,6 +9208,7 @@ figure.widget-media {
     gap: 6px;
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 
 .widget-kanban-move select { min-width: 0; max-width: 112px; }
@@ -9202,6 +9235,7 @@ figure.widget-media {
 .widget-code-label {
     color: var(--text-meta);
     font-size: 12px;
+    line-height: var(--line-meta);
     margin-bottom: 6px;
 }
 
@@ -9216,7 +9250,7 @@ figure.widget-media {
 .widget-chart-canvas canvas { display: block; width: 100%; }
 .widget-chart-fallback { min-height: 0; }
 .widget-chart-data { margin-top: 8px; }
-.widget-chart-data > summary { color: var(--text-secondary); cursor: pointer; font-size: 12px; }
+.widget-chart-data > summary { color: var(--text-secondary); cursor: pointer; font-size: 12px; line-height: normal; }
 
 /* SWR refresh (v6.71.0): content stays; a thin pulsing indicator marks the
    background refetch instead of a loading swap. */
@@ -9312,6 +9346,7 @@ figure.widget-media {
         content: attr(data-label);
         color: var(--text-secondary);
         font-size: var(--type-meta);
+        line-height: var(--line-meta);
     }
     .widget-table th[scope="row"] { display: block; padding: 6px 0; }
 
@@ -9722,6 +9757,7 @@ html .nav-projects-list[data-finding] .nav-project-row[data-solo] { padding-bloc
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-weight: 600;
     text-align: left;
     cursor: pointer;
@@ -10261,6 +10297,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     padding: 6px 10px;
     border-bottom: 1px solid var(--divider);
     font-size: 12px;
+    line-height: var(--line-meta);
 }
 .new-project-browser-path > strong { min-width: 0; overflow-wrap: anywhere; }
 .new-project-browser-path > button { flex: 0 0 auto; white-space: nowrap; }
@@ -10293,6 +10330,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     padding: 8px 10px;
     color: var(--text-muted);
     font-size: 12px;
+    line-height: var(--line-meta);
 }
 
 /* A warning on a row whose body cannot show it (DESIGN principle 3): the warning's tint in light, a neutral body with
@@ -10955,6 +10993,7 @@ html[data-layout="stack"] .project-panel {
 }
 .updates-branch {
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     color: var(--text-meta);
     margin: 0 0 var(--space-2);
 }
@@ -11014,6 +11053,7 @@ html[data-layout="stack"] .project-panel {
 }
 .updates-empty {
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     color: var(--text-meta);
     padding: var(--space-2);
 }
@@ -11138,6 +11178,7 @@ html[data-layout="stack"] .project-panel {
    the shared meta token like the rest of the migrated chat surface. */
 .chat-live-executor-chip {
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     padding: 0 6px;
     /* No trailing margin: the meta line now carries a real ' \00b7 ' text part
        between the chip and the next fact, so this boundary is spaced by the
@@ -11177,6 +11218,7 @@ html[data-layout="stack"] .project-panel {
     margin-bottom: 8px;
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-weight: 600;
 }
 
@@ -11392,6 +11434,7 @@ html[data-layout="stack"] .project-panel {
     margin-top: 2px;
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 
 .chat-file-more { display: inline-flex; align-items: center; color: var(--text-meta); }
@@ -11458,6 +11501,7 @@ html[data-layout="stack"] .project-panel {
 .chat-file-more.is-read {
     color: var(--accent-light);
     font-size: var(--type-meta);
+    line-height: normal;
     font-weight: 600;
 }
 
@@ -11806,7 +11850,7 @@ html[data-layout="stack"] .project-panel {
 .room-archive-speaker { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .room-archive-text { color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-body); white-space: pre-wrap; overflow-wrap: anywhere; }
 .room-archive-row.is-system .room-archive-text { color: var(--text-secondary); font-size: var(--type-body); }
-.room-archive-files { margin-top: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); overflow-wrap: anywhere; }
+.room-archive-files { margin-top: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .room-archive-status { display: grid; justify-items: start; gap: var(--space-2); margin-block: var(--space-3); color: var(--text-meta); }
 .room-archive-status p { margin: 0; }
 .room-archive-status [hidden] { display: none; }
@@ -12293,6 +12337,7 @@ html[data-layout="stack"] .project-panel {
 .chat-quiz-option-chosen-cue {
     margin-inline-start: var(--space-2, 8px);
     font-size: var(--type-meta);
+    line-height: normal;
     font-weight: 600;
 }
 .chat-quiz-option-recommended { color: var(--tone-recommended); }
@@ -12397,6 +12442,7 @@ html[data-layout="stack"] .project-panel {
     background: none;
     color: var(--accent-light);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     cursor: pointer;
 }
 .chat-quiz-assumption {

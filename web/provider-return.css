@@ -31,6 +31,7 @@
 .provider-return-brand {
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-body);
 }
 .provider-return-account {
     color: var(--text-primary);

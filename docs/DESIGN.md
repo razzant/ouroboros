@@ -312,7 +312,8 @@ Four sizes. There is no fifth.
 | `--type-page` | 24px | Page / wizard step title, and display text (a login code) |
 
 Line heights: `--line-meta` (1.35) for short meta lines, `--line-body` (1.5) for
-prose, `--line-title` (1.3) for headings.
+prose, `--line-title` (1.3) for headings. Wrapping small text takes `--line-meta` where its rule sets the size; a rule
+that sets the small size states its leading.
 
 Rules:
 
