@@ -37,7 +37,8 @@ mid-production makes the next probe differ: one more production, never a stale b
              and whether every held one could be read (a released unreadable one makes the census whole again),
              and the cancel intents (``state/cancel_intents.json``): a recorded Stop a live turn has not taken yet
              is its work's ``stop_requested``, which no queue or store revision announces.
-``panic_recovery_ready`` whether task startup and saved queue custody were established before the census.
+``panic_recovery_ready`` whether task startup and saved queue custody were established before the census, and if not why
+             (``_panic_queue_state``): an unreadable saved queue is a different publication from an unowned one.
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. A store that
@@ -85,6 +86,7 @@ class Publication:
     settings_revision: int = 0  # acknowledged app writes preceding this production
     member_run_activity: dict = field(default_factory=dict)  # addressed observer facts used by nested cards
     panic_recovery_complete: bool = False  # complete census, measured after task and queue readiness
+    panic_recovery_reason: Optional[str] = "not_ready"  # why not complete (None when complete): see _panic_queue_state
     park_clock_range: tuple[float | None, float | None] = (None, None)
     builtin_revision: Optional[str] = None  # ``served_ui.revision`` as this production read it; None: no ServedUI
 
@@ -325,17 +327,35 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
 
 # ---- the single-flight publisher -------------------------------------------------------------
 
-def _panic_queue_ready(drive_root: str, tasks_ready: bool) -> bool:
+def _panic_queue_state(drive_root: str, tasks_ready: bool) -> str:
+    """Whether the Panic census may speak for the saved queue: ``ready``, or why not: ``not_ready`` (tasks are
+    starting), ``queue_unowned`` (the saved queue is not in this process's custody, so its census says nothing about
+    it either way) or ``read_failed`` (the saved queue could not be read, or this process failed to read or restore
+    it: a known failure, never reported as unowned)."""
     from supervisor import queue
-    from supervisor.queue_snapshot import saved_queue_unowned
+    from supervisor.queue_snapshot import saved_queue_unowned, saved_queue_unread
 
+    if not tasks_ready:
+        return "not_ready"
     # A providerless boot may finish its file recovery without adopting the supervisor queue.
-    if not tasks_ready or not queue.owns_live_queue(drive_root):
-        return False
+    if not queue.owns_live_queue(drive_root):
+        return "queue_unowned"
     try:
-        return not saved_queue_unowned(require_readable=True)
+        if not saved_queue_unowned(require_readable=True):
+            return "ready"
+        return "read_failed" if saved_queue_unread() else "queue_unowned"
     except (OSError, ValueError):
-        return False
+        return "read_failed"
+
+
+def panic_recovery_reason(queue_state: str, census_complete: bool) -> Optional[str]:
+    """Why the list is not whole, None when it is. A known failure (the queue's read, a census sub-read or a hold
+    without a durable identity, which the census reports as incomplete) is never hidden behind an unowned queue."""
+    if queue_state == "ready" and census_complete:
+        return None
+    if queue_state == "not_ready":
+        return "not_ready"
+    return "read_failed" if queue_state == "read_failed" or not census_complete else "queue_unowned"
 
 
 class Publisher:
@@ -361,11 +381,11 @@ class Publisher:
         once: the key and the production (``produce(direct, checkout)``) carry the same observation."""
         with self._lock:
             held, settings_revision = self.held, self._settings_revision
-        panic_ready = _panic_queue_ready(self.drive_root, tasks_ready)
+        panic_queue = _panic_queue_state(self.drive_root, tasks_ready)
         direct = _direct_turns_source()
         checkout = checkout_identities(builtin_dir)
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout),
-               ("panic_recovery_ready", panic_ready))
+               ("panic_recovery_ready", panic_queue))
         if (held is not None and held.key == key and held.settings_revision == settings_revision
                 and held.covers_clock(time.time())):
             if not held.member_run_activity:
@@ -385,7 +405,8 @@ class Publisher:
                 roots=frozenset(map(str, produced.get("roots") or ())) - {self.drive_root},
                 jobs=dict(produced.get("jobs") or {}), member_run_activity=produced.get("member_run_activity") or {},
                 settings_revision=settings_revision,
-                panic_recovery_complete=panic_ready and produced.get("panic_recovery_complete") is True,
+                panic_recovery_complete=panic_queue == "ready" and produced.get("panic_recovery_complete") is True,
+                panic_recovery_reason=panic_recovery_reason(panic_queue, produced.get("panic_recovery_complete") is True),
                 park_clock_range=produced.get("park_clock_range", (None, None)),
                 builtin_revision=produced.get("builtin_revision"))
             self.held = publication
@@ -483,6 +504,8 @@ def live_fields(request: Any, publication: Publication) -> Dict[str, Any]:
         "supervisor_error": get_supervisor_error() if callable(get_supervisor_error) else None,
         "boot": boot,
         "panic_recovery_complete": publication.panic_recovery_complete and boot["tasks_ready"],
+        # Startup now speaks over whatever the held census found, whole or failed.
+        "panic_recovery_reason": publication.panic_recovery_reason if boot["tasks_ready"] else "not_ready",
         "runtime_mode": get_runtime_mode(),
         "context_mode": get_context_mode(),
         # Frozen one-window compatibility field. Persistent auto-Low is retired.

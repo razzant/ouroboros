@@ -6,6 +6,7 @@ again; the health answer takes no executor hop and no store read; the client sha
 """
 import asyncio
 import json
+import pathlib
 import threading
 import types
 
@@ -31,7 +32,7 @@ STATE_FIELDS = {
     "active_chat_activities_complete", "current_questions", "current_questions_complete", "current_questions_gaps",
     "main_attention", "main_attention_complete", "main_attention_gaps", "works", "rooms", "work_summary",
     "works_complete", "works_gaps", "served_ui",
-} | {"main_route", "processing_tiers", "main_chat", "panic_recovery", "panic_recovery_complete"}
+} | {"main_route", "processing_tiers", "main_chat", "panic_recovery", "panic_recovery_complete", "panic_recovery_reason"}
 
 
 @pytest.fixture
@@ -130,17 +131,17 @@ def test_panic_recovery_completeness_matches_census_and_response_readiness(servi
     assert payload["boot"]["tasks_ready"] is not starts_ready
     assert payload["active_chat_activities_complete"] is True
     assert payload["panic_recovery"] == [] and payload["panic_recovery_complete"] is False
+    assert payload["panic_recovery_reason"] == "not_ready", "startup speaks over a held whole or failed census"
     if starts_ready:
         return
     after = _get(serving.app)
     assert after.headers[publication.GENERATION_HEADER] != first.headers[publication.GENERATION_HEADER]
     assert _payload(after)["panic_recovery_complete"] is True
+    assert _payload(after)["panic_recovery_reason"] is None
     assert _get(serving.app).headers[publication.GENERATION_HEADER] == after.headers[publication.GENERATION_HEADER]
 
 
-@pytest.mark.parametrize("unowned", ["not-initialized", "saved-queue"],
-                         ids=["providerless-boot", "saved-queue-not-restored"])
-def test_ready_boot_does_not_claim_an_unowned_queue_is_empty(serving, monkeypatch, unowned):
+def _ready_boot(serving, monkeypatch):
     from ouroboros import server_liveness
 
     boot = server_liveness.BootDocument()
@@ -150,6 +151,12 @@ def test_ready_boot_does_not_claim_an_unowned_queue_is_empty(serving, monkeypatc
     ready = threading.Event()
     ready.set()
     serving.app.state.supervisor_ready_event = serving.app.state.supervisor_init_done_event = ready
+
+
+@pytest.mark.parametrize("unowned", ["not-initialized", "saved-queue"],
+                         ids=["providerless-boot", "saved-queue-not-restored"])
+def test_ready_boot_does_not_claim_an_unowned_queue_is_empty(serving, monkeypatch, unowned):
+    _ready_boot(serving, monkeypatch)
     if unowned == "not-initialized":
         monkeypatch.setattr(serving.queue, "INITIALIZED", False)
     else:
@@ -160,6 +167,64 @@ def test_ready_boot_does_not_claim_an_unowned_queue_is_empty(serving, monkeypatc
     assert payload["boot"]["phase"] == "ready" and payload["boot"]["tasks_ready"] is True
     assert payload["active_chat_activities_complete"] is True
     assert payload["panic_recovery"] == [] and payload["panic_recovery_complete"] is False
+    assert payload["panic_recovery_reason"] == "queue_unowned"
+
+
+def _subread_fails(monkeypatch):
+    real = gateway_state._chat_activities_snapshot_safe
+
+    def gap(*args, availability, **kwargs):
+        rows = real(*args, availability=availability, **kwargs)
+        availability["complete"] = False
+        return rows
+
+    monkeypatch.setattr(gateway_state, "_chat_activities_snapshot_safe", gap)
+
+
+@pytest.mark.parametrize("failure", ["unreadable-saved-queue", "hold-without-identity", "census-sub-read",
+                                     "sub-read-of-an-unowned-queue"])
+def test_a_ready_hosts_failed_census_read_is_named_and_never_hidden_behind_custody(serving, monkeypatch, failure):
+    """#4378: the reason the list is not whole. A failed read (the saved queue's strict read, a hold without a durable
+    identity, a census sub-read) is "read_failed", which the page speaks for; it outranks an unowned queue."""
+    _ready_boot(serving, monkeypatch)
+    if failure == "unreadable-saved-queue":
+        serving.queue.QUEUE_SNAPSHOT_PATH.write_text("{not json", encoding="utf-8")
+    elif failure == "hold-without-identity":
+        monkeypatch.setattr(gateway_state, "_panic_recovery", lambda *_args: ([], False))
+    else:
+        _subread_fails(monkeypatch)
+        if failure == "sub-read-of-an-unowned-queue":
+            monkeypatch.setattr(serving.queue, "INITIALIZED", False)
+    payload = _payload(_get(serving.app))
+    assert payload["boot"]["tasks_ready"] is True and payload["panic_recovery_complete"] is False
+    assert payload["panic_recovery_reason"] == "read_failed", payload["panic_recovery_reason"]
+
+
+def test_a_whole_census_on_a_ready_host_names_no_reason(serving, monkeypatch):
+    _ready_boot(serving, monkeypatch)
+    payload = _payload(_get(serving.app))
+    assert payload["panic_recovery_complete"] is True and payload["panic_recovery_reason"] is None
+
+
+def test_a_reason_that_changes_alone_is_a_new_publication(serving, monkeypatch):
+    """Unowned and unreadable both publish false: the reason is part of what the publication holds and compares."""
+    _ready_boot(serving, monkeypatch)
+    snapshot = serving.queue.QUEUE_SNAPSHOT_PATH
+    snapshot.write_text(json.dumps({"pending": [{"id": "saved", "task": {"id": "saved", "chat_id": 1}}],
+                                    "running": []}), encoding="utf-8")
+    first = _get(serving.app)
+    assert _payload(first)["panic_recovery_reason"] == "queue_unowned"
+    assert _get(serving.app).headers[publication.GENERATION_HEADER] == first.headers[publication.GENERATION_HEADER]
+    from supervisor import queue_snapshot
+
+    def unreadable(*, require_readable=False):  # the same file and revisions; only its strict read now fails
+        raise ValueError("saved queue unreadable")
+
+    monkeypatch.setattr(queue_snapshot, "saved_queue_unowned", unreadable)
+    second = _get(serving.app)
+    assert second.headers[publication.GENERATION_HEADER] != first.headers[publication.GENERATION_HEADER]
+    assert _payload(second)["panic_recovery_complete"] is False
+    assert _payload(second)["panic_recovery_reason"] == "read_failed"
 
 
 def test_state_keeps_the_sidebar_feed_capped_and_reports_the_full_listable_count(serving, monkeypatch):
@@ -593,3 +658,43 @@ def test_health_answers_without_an_executor_hop_or_a_store_read(serving, monkeyp
 def test_health_before_any_publication_reports_no_jobs(serving):
     payload = json.loads(asyncio.run(gateway_state.api_health(_request(serving.app))).body)
     assert payload["boot"]["jobs"] == {}
+
+
+SAVED = {"pending": [{"id": "saved", "task": {"id": "saved", "chat_id": 1}}], "running": []}
+
+
+def test_a_saved_queue_this_process_failed_to_read_at_boot_is_a_failed_read(serving, monkeypatch):
+    """The saved pause envelopes could not be read at boot: the saved queue stays undecided until their retry, by a
+    known failure. A ready host that owns the live queue says read_failed, never unowned; once the retry has read
+    them, the reason follows the queue again."""
+    _ready_boot(serving, monkeypatch)
+    monkeypatch.setitem(serving.queue.PRIOR_DIRECT_ROOTS, "retry_pausing_envelopes", {"door": "app_stop", "fences": (set(), False, False)})
+    payload = _payload(_get(serving.app))
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (False, "read_failed")
+    serving.queue.PRIOR_DIRECT_ROOTS.pop("retry_pausing_envelopes")
+    payload = _payload(_get(serving.app))
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (True, None)
+
+
+def test_a_saved_queue_whose_restore_raised_is_a_failed_read(serving, monkeypatch):
+    """A restore of a valid saved queue that raised (logged and swallowed at boot) leaves its rows undecided by a
+    known failure: read_failed on a ready host that owns the live queue, never unowned; once a restore of it
+    succeeds, or its custody is otherwise settled, the reason follows the queue again."""
+    from supervisor import queue_snapshot
+
+    _ready_boot(serving, monkeypatch)
+    serving.queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps(SAVED), encoding="utf-8")
+    key = str(pathlib.Path(serving.queue.QUEUE_SNAPSHOT_PATH).absolute())
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("restore broke")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue_snapshot, "normalize_for_restore", broken)
+        assert queue_snapshot._restore_pending(key, 3600, None) == 0
+    payload = _payload(_get(serving.app))
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (False, "read_failed")
+    queue_snapshot._restore_pending(key, 3600, None)  # the same restore, now without the fault: it decides the queue
+    payload = _payload(_get(serving.app))
+    assert payload["panic_recovery_reason"] != "read_failed" and key not in queue_snapshot._RESTORE_FAILED, payload
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (True, None), "restored: in custody"

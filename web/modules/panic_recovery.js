@@ -95,13 +95,15 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
     // A ready host's own word that its list is not whole, with no row read: Main's notice, one per episode. It stands
     // while Main is the room shown (`isVisible`; chat.js's room seam, room_notice.js), is withdrawn when Main is left or
     // covered and stands again on return while the list still is not whole, until the person closes it with its ×. Only
-    // that close is remembered, for the host run (`boot.since`, the lifespan's start), in this tab's storage: telling
-    // writes nothing, so a reload (the setup wizard's own included) is a return to Main. `unread`: the episode is open;
-    // `owed`: it waits to be told; `shut`: the person closed it; `notice`: its toast while it stands.
-    let unread = false, owed = false, stale = false, shut = false, run = '', notice = null;
+    // that close is remembered, for the host run (`boot.since`, the lifespan's start), in this tab's storage and in
+    // memory (a tab whose storage refuses writes keeps it until a reload): telling writes nothing, so a reload (the
+    // setup wizard's own included) is a return to Main. A host that names no run has none to remember a close for.
+    // `unread`: the episode is open; `owed`: it waits to be told; `shut`: the person closed it; `notice`: its toast.
+    let unread = false, owed = false, stale = false, shut = false, run = '', shutRun = null, notice = null;
     const withdraw = () => { notice?.dispose?.(); notice = null; };
-    const closed = { get: () => { try { return storage?.getItem(PANIC_CLOSED) || ''; } catch { return ''; } },
-        set: (run) => { try { if (run) storage?.setItem(PANIC_CLOSED, run); else storage?.removeItem(PANIC_CLOSED); } catch { /* no storage */ } } };
+    // Storage is read only until this page has set or cleared a close itself; from then on its memory is the authority.
+    const closed = { get: () => { if (shutRun !== null) return shutRun; try { return storage?.getItem(PANIC_CLOSED) || ''; } catch { return ''; } },
+        set: (run) => { shutRun = run; try { if (run) storage?.setItem(PANIC_CLOSED, run); else storage?.removeItem(PANIC_CLOSED); } catch { /* no storage */ } } };
     function tell() {
         withdraw();
         owed = false;
@@ -529,12 +531,19 @@ export function createPanicRecovery({ insertMessageNode, stampNodeTimestamp, mut
             const ready = data.supervisor_ready === true && data.boot?.tasks_ready !== false;
             if (ready && data.panic_recovery_complete === false) stale = false;  // only this word may tell an owed notice
             if (census === 'complete' || records.size) { withdraw(); owed = false; }
-            if (census === 'complete') { unread = false; closed.set(''); }
+            const seen = typeof data.boot?.since === 'string' ? data.boot.since : '';
+            // A whole read ends the episode; a close stays for its host run (only an older run's record is dropped).
+            if (census === 'complete') { unread = false; if (closed.get() !== seen) closed.set(''); }
             if (!records.size) {
-                const seen = typeof data.boot?.since === 'string' ? data.boot.since : '';
+                // The host's reason, where it gives one this page knows: startup and a saved queue not in its custody
+                // (of which nothing is known either way) are quiet, and withdraw a notice told or owed, so a return to
+                // Main cannot bring it back; only a failed read speaks. An older host's silence, or a reason this page
+                // does not know, leaves the flag alone to decide.
+                const quiet = ['not_ready', 'queue_unowned'].includes(data.panic_recovery_reason);
+                if (quiet) { unread = false; owed = false; withdraw(); }
                 // A host that restarted inside this tab is a new run: its own episode, told once.
                 if (unread && seen && run && seen !== run) { unread = false; owed = false; withdraw(); }
-                if (listSaid === 'partial' && ready && !unread) {
+                if (listSaid === 'partial' && ready && !unread && !quiet) {
                     unread = true;
                     run = seen;
                     shut = Boolean(run) && closed.get() === run;  // closed in this run before a reload: it stays closed

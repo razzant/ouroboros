@@ -637,6 +637,95 @@ test('a reload is a return to Main: the notice stands again unless the person cl
     after.panic.destroy();
 });
 
+test('the host\'s reason decides the notice: only a failed read speaks; startup and an unowned queue are quiet', async (t) => {
+    const READY = (since = 'run-1') => ({ supervisor_ready: true, boot: { tasks_ready: true, since } });
+    const said = (reason, since) => ({ ...census([], false, READY(since)), panic_recovery_reason: reason });
+    // A failed read on a ready host: the notice with its Retry, a read that resumes nothing.
+    const n = noticeTrack();
+    let shown = true;
+    const r = rig(t, { notify: n.notify, extra: { storage: n.storage, isVisible: () => shown } });
+    r.panic.snapshot(said('read_failed'), 1);
+    assert.deepEqual(n.told.map(x => x.text), ['Saved work could not be checked for anything waiting to resume.']);
+    r.state.onRefresh = () => r.panic.snapshot(said('read_failed'), 2);
+    await n.told[0].options.action.run();
+    assert.deepEqual([r.state.refreshes, n.told.length, r.state.posts], [1, 2, []], 'Retry reads again and resumes nothing');
+    // The same host now says its queue is not in its custody: the standing notice is withdrawn, and neither a return
+    // to Main nor a re-read brings it back while that stays its word.
+    r.panic.snapshot(said('queue_unowned'), 3);
+    assert.equal(n.told[1].disposed, true, 'a quiet reason withdraws the notice standing');
+    shown = false;
+    r.panic.notice.hide();
+    shown = true;
+    r.panic.notice.announce();
+    r.panic.snapshot(said('queue_unowned'), 4);
+    r.panic.snapshot(said('not_ready'), 5);
+    assert.deepEqual([n.told.length, r.panic.notice.owed, r.message()], [2, false, null], 'quiet: no notice, nothing owed');
+    // A failed read again is a new episode, told; a close stays a close for that host run.
+    r.panic.snapshot(said('read_failed'), 6);
+    assert.equal(n.told.length, 3);
+    n.close(n.told[2]);
+    r.panic.snapshot(said('queue_unowned'), 7);
+    r.panic.snapshot(said('read_failed'), 8);
+    assert.equal(n.told.length, 3, 'closed in this host run: not told again');
+    r.panic.snapshot(said('read_failed', 'run-2'), 9);
+    assert.equal(n.told.length, 4, 'a new host run owes it again');
+    // A first-time install whose host never owns the saved queue (no provider): never a notice, on any visit.
+    const q = noticeTrack();
+    const quiet = rig(t, { notify: q.notify, extra: { storage: q.storage, isVisible: () => true } });
+    for (const [at, body] of [said('not_ready'), said('queue_unowned'), said('queue_unowned')].entries()) quiet.panic.snapshot(body, at + 1);
+    assert.deepEqual([q.told.length, quiet.message()], [0, null]);
+    // No reason (an older host) or one this page does not know: the flag alone decides, as before.
+    for (const reason of [undefined, 'a_reason_from_a_newer_host', null]) {
+        const u = noticeTrack();
+        const page = rig(t, { notify: u.notify, extra: { storage: u.storage, isVisible: () => true } });
+        const body = said(reason);
+        if (reason === undefined) delete body.panic_recovery_reason;
+        page.panic.snapshot(body, 1);
+        assert.equal(u.told.length, 1, `the flag alone: ${String(reason)}`);
+    }
+});
+
+test('a closed notice stays closed for that host run, through a whole read or a quiet reason, with or without tab storage', (t) => {
+    const READY = (since) => ({ supervisor_ready: true, boot: { tasks_ready: true, since } });
+    const said = (reason, since, complete = false) => ({ ...census([], complete, READY(since)), panic_recovery_reason: complete ? null : reason });
+    const refusing = { getItem: () => null, setItem: () => { throw new Error('QuotaExceededError'); }, removeItem: () => {} };
+    for (const [name, storage] of [['writable', null], ['refusing writes', refusing]]) {
+        const n = noticeTrack();
+        const r = rig(t, { notify: n.notify, extra: { storage: storage || n.storage, isVisible: () => true } });
+        r.panic.snapshot(said('read_failed', 'run-1'), 1);
+        assert.equal(n.told.length, 1, name);
+        n.close(n.told[0]);
+        // Failures that come and go in the same run: a whole read and a quiet reason each end the episode, the close holds.
+        r.panic.snapshot(said(null, 'run-1', true), 2);
+        r.panic.snapshot(said('read_failed', 'run-1'), 3);
+        r.panic.snapshot(said('queue_unowned', 'run-1'), 4);
+        r.panic.snapshot(said('read_failed', 'run-1'), 5);
+        assert.equal(n.told.length, 1, `closed in this run: not told again (${name})`);
+        // A new run of the host is told again.
+        r.panic.snapshot(said('read_failed', 'run-2'), 6);
+        assert.equal(n.told.length, 2, `a new host run is told (${name})`);
+        r.panic.destroy();
+    }
+});
+
+test('a close made on this page outranks an older run\'s record its tab storage still holds', (t) => {
+    const READY = (since) => ({ supervisor_ready: true, boot: { tasks_ready: true, since } });
+    const said = (reason, since, complete = false) => ({ ...census([], complete, READY(since)), panic_recovery_reason: complete ? null : reason });
+    // A record an earlier page wrote for run A, in a store that now refuses every write.
+    const stale = { getItem: () => 'run-A', setItem: () => { throw new Error('QuotaExceededError'); }, removeItem: () => { throw new Error('SecurityError'); } };
+    for (const [ending, body] of [['quiet reason', said('queue_unowned', 'run-B')], ['whole read', said(null, 'run-B', true)]]) {
+        const n = noticeTrack();
+        const r = rig(t, { notify: n.notify, extra: { storage: stale, isVisible: () => true } });
+        r.panic.snapshot(said('read_failed', 'run-B'), 1);
+        assert.equal(n.told.length, 1, 'run B is a new run: told');
+        n.close(n.told[0]);
+        r.panic.snapshot(body, 2);
+        r.panic.snapshot(said('read_failed', 'run-B'), 3);
+        assert.equal(n.told.length, 1, `closed in run B, then a ${ending}: not told again`);
+        r.panic.destroy();
+    }
+});
+
 test('an older host that names no completeness is taken as neither whole, incomplete nor stopped', async (t) => {
     const r = rig(t);
     const old = rows => ({ panic_recovery: rows, projects: census([]).projects });
