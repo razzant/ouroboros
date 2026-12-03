@@ -499,6 +499,7 @@ def test_living_card_chart_series_follow_the_theme_and_a_new_revision(subscripti
     # A revision that changes the chart's shape (bar -> line): the same mount builds a new chart on the canvas and
     # destroys the old one (widget_render.js syncWidgetCharts), still one theme listener.
     shown['revision'] = 3
+    page.evaluate(f"window.cardCanvas = document.querySelector('{CARD_CANVAS}')")
     sockets[-1].send(json.dumps({'type': 'card_state', 'card': {**card, 'revision': 3}, 'submissions_summary': [],
                                  'submissions_dropped': 0, 'ts': '2026-10-27T10:01:30Z'}))
     page.wait_for_function(f"() => {{ const c = globalThis.Chart.getChart(document.querySelector('{CARD_CANVAS}')); "
@@ -506,6 +507,10 @@ def test_living_card_chart_series_follow_the_theme_and_a_new_revision(subscripti
     assert page.evaluate('window.cardChart.canvas === null'), 'the chart a new shape replaced must be destroyed'
     assert page.evaluate(f"globalThis.Chart.getChart(document.querySelector('{CARD_CANVAS}')).data.datasets.length") == 3
     assert page.evaluate(f"document.querySelectorAll('{CARD_CANVAS}').length") == 1
+    assert page.evaluate(f"""() => {{ const c = globalThis.Chart.getChart(window.cardCanvas);
+        return Boolean(c) && c.canvas === window.cardCanvas && window.cardCanvas.isConnected
+            && document.querySelector('{CARD_CANVAS}') === window.cardCanvas; }}"""), \
+        'the new chart owns the same canvas element, attached, the only one'
     assert page.evaluate('widgetThemeListeners()') == 1
     page.evaluate(f"window.cardChart = globalThis.Chart.getChart(document.querySelector('{CARD_CANVAS}'))")
     # The card gone: its mount is disposed, its chart destroyed and its theme listener released.
