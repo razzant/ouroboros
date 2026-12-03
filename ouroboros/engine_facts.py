@@ -250,6 +250,10 @@ def _memory_clause(reading: Any) -> str:
     typical = reading.get("typical_worker_bytes")
     worker = (f"typical worker {typical // 2 ** 20} MiB ({reading.get('typical_basis')})"
               if isinstance(typical, int) and not isinstance(typical, bool) else "typical worker size unknown")
+    if type(unsized := reading.get("unsized_processes")) is int and unsized:  # macOS: their growth to that size
+        charged = type(reading.get("unsized_charge_bytes")) is int  # only a decision by size computes it
+        worker += f", {unsized} acting unsized " + (f"charged {size('unsized_charge_bytes')}" if charged
+                                                    else "(no charge computed)")
     admission = (f" (admission {size('admission_available_bytes')})"
                  if isinstance(reading.get("admission_available_bytes"), int)
                  and not isinstance(reading.get("admission_available_bytes"), bool)

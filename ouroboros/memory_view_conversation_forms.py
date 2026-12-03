@@ -186,9 +186,10 @@ def source_index(snapshot):
 
 
 def _kind(word):
-    """A word's source kind. The cases are disjoint: repeats and place facts have no word form, then owner
-    authority, consideration, and a work's recorded telling."""
-    return ("fixed" if word.get("again") or word.get("kind") == "place_fact" else
+    """A word's source kind. The cases are disjoint: standalone host notices, repeats and place facts have no word
+    form, then owner authority, consideration, and a work's recorded telling."""
+    return ("host" if word.get("kind") == "host" and not word.get("again") else
+            "fixed" if word.get("again") or word.get("kind") == "place_fact" else
             "owner" if word["owner_side"] else
             "unread" if word.get("rank") == 2 and word.get("kind") == "human" else
             "told" if word.get("gist") else "untold")
@@ -201,7 +202,7 @@ def _sources(group):
     untold = 0
     overheard_rooms, overheard_words = 0, []
     for room in group["rooms"]:
-        parts = rooms[room["room_id"]] = {k: [] for k in ("owner", "unread", "told", "untold", "fixed")}
+        parts = rooms[room["room_id"]] = {k: [] for k in ("owner", "unread", "told", "untold", "fixed", "host")}
         for word in room["words"]:
             kind = _kind(word)
             ident = word["id"]
@@ -246,7 +247,7 @@ def floor_steps(groups: Iterable[Mapping[str, Any]], *, index=None) -> Dict[str,
     groups = sorted(groups, key=lambda group: (group["latest"], group["key"]))
     index = index if index is not None else {g["key"]: _sources(g) for g in groups}
     words = [(w, index[g["key"]]["kinds"][w["id"]]) for g in groups for w in index[g["key"]]["words"]]
-    others = sorted((pair for pair in words if pair[1] not in ("owner", "fixed")), key=lambda p: (p[0]["rank"], p[0]["pos"]))
+    others = sorted((pair for pair in words if pair[1] not in ("owner", "fixed", "host")), key=lambda p: (p[0]["rank"], p[0]["pos"]))
     owner = sorted((pair for pair in words if pair[1] == "owner"), key=lambda p: p[0]["pos"])
     lines, counts = [], []
     for group in groups:
@@ -259,7 +260,7 @@ def floor_steps(groups: Iterable[Mapping[str, Any]], *, index=None) -> Dict[str,
                           render_group(group, theirs, set(), 0, data=data, event_count=True)))
         if ordinary:
             lines.append((group["key"], whole, render_group(group, theirs, set(), 1, data=data)))
-        hidden = data["untold"] or any(r["notes"] for r in group["rooms"])
+        hidden = data["untold"] or any(r["notes"] or data["rooms"][r["room_id"]]["host"] for r in group["rooms"])
         for prefix, form in (("all:", 2), ("last:", 3)):
             if hidden or form == 3 and len(data["gists"]) > 1:
                 lines.append((prefix + group["key"], whole, render_group(group, theirs, set(), form, data=data)))
@@ -336,6 +337,10 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
                 for note in room["notes"]:
                     lines += emit([_note_pointer(note)], "conversation_note", [note],
                                   "lead" if "lead_rule" in note else "opening", room["room_id"])
+            elif host_words := data["rooms"][room["room_id"]]["host"]:
+                host_n = sum(int(w.get("occurrences", 1)) for w in host_words)
+                lines += emit([f"{host_n} host notice{'' if host_n == 1 else 's'}; memory_read(room_id='{room['room_id']}', rows=true)"],
+                              "conversation_host", host_words, "count", room["room_id"])
             if (unread := data["rooms"][room["room_id"]]["unread"]) and not room.get("overheard"):
                 lines += emit([_unread_line(unread)], "conversation_unread", unread, "host_fact", room["room_id"])
             if fold := _fold_lines(room):
@@ -345,6 +350,17 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
             if no_gist := sum(not task.get("gist") for task in room["tasks"]):
                 lines += emit([f"{no_gist} tasks without a gist; memory_read(room_id='{room['room_id']}', rows=true)"],
                               "conversation_tasks", (t for t in room["tasks"] if not t.get("gist")), "count", room["room_id"])
+        if as_line == 1:
+            chron = []
+            for room in group["rooms"]:
+                for word in room["words"]:
+                    wk = data["kinds"].get(word["id"])
+                    if wk == "owner":
+                        chron += emit([owner_pointer(word) if word["id"] in owners_gone else word["line"]],
+                                      "conversation_row", [word], "address" if word["id"] in owners_gone else "whole", room["room_id"])
+                    elif wk == "host":
+                        chron += emit([word["line"]], "conversation_row", [word], "whole", room["room_id"])
+            return "\n".join([*lines, *chron])
         return "\n".join([*lines, *held()])
     running = "".join(f"; running {work}" for work in group["running"])
     lines = emit([f"### {group['label']}{running}"], "conversation_identity", [group], "facts")
@@ -380,7 +396,7 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
                 render = _row_pointer if word["id"] in bare else _row_opening
                 lines += emit([render(word, "my reply" if word["kind"] == "ouroboros" else "words")],
                               "conversation_row", [word], "address" if word["id"] in bare else "opening", room["room_id"])
-            elif word["kind"] == "place_fact":
+            elif word["kind"] in ("place_fact", "host"):
                 lines += emit([word["line"]], "conversation_row", [word], "whole", room["room_id"])
         for item in tasks[room["room_id"]]:
             lines += emit([item[0]], "conversation_task", [item[1]], item[2], room["room_id"]) if part else [item]
@@ -529,14 +545,19 @@ def folded_rooms(groups: Iterable[Mapping[str, Any]], gone: Mapping[str, Iterabl
     words = {ident.removeprefix("bare:") for ident in gone.get("F6w", ())}
     lined = {g["key"] for g in groups if group_form(g, gone) or g["key"] in gone.get("F6a", ())}
     def needs_telling(group, room):
-        counted = group["key"] in gone.get("F6a", ()) and "unread" in gone.get("F6a", ())
+        in_f6a = group["key"] in gone.get("F6a", ())
+        if in_f6a and any(_fold_owing(f) for f in folds(room)):
+            return True
+        if not any(_kind(word) in ("owner", "told", "untold") for word in room["words"]):
+            return False
+        counted = in_f6a and "unread" in gone.get("F6a", ())
         if group["key"] in lined and not counted:
             return True
         return any(_kind(word) in ("owner", "told", "untold") and (group["key"] in lined or word["id"] in words)
                    for word in room["words"])
     return [room for _first, room in sorted(
         (item["first"], item["room_id"]) for group in groups for item in group["rooms"]
-        if item["engaged"] and not item.get("overheard") and item["words"] and needs_telling(group, item))]
+        if item["engaged"] and not item.get("overheard") and (item["words"] or folds(item)) and needs_telling(group, item))]
 
 
 def owner_items(groups: Iterable[Mapping[str, Any]]) -> Dict[str, Mapping[str, Any]]:

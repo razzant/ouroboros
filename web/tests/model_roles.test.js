@@ -115,6 +115,660 @@ test('role pins and context survive a no-edit save, including identical model na
     editor.destroy();
 });
 
+// #3833: a proposal is taken per slot, in place. Only the named slots change; every other row keeps the draft it
+// holds (an owner's Vision, a fallback list being built), so an edit in progress is never reloaded away.
+test('a proposal lands only in the named slots and keeps every other row as drafted', () => {
+    const editor = createModelRolesEditor({ hostId: 'test', doc: () => null });
+    editor.load({
+        OUROBOROS_MODEL: 'claudexor::codex=old-main',
+        OUROBOROS_MODEL_LIGHT: 'claudexor::codex=old-light',
+        OUROBOROS_MODEL_VISION: 'claudexor::codex=owner-vision',
+        OUROBOROS_MODEL_FALLBACKS: 'claudexor::codex=keep-one, openai::keep-two',
+    }, contract);
+    const before = editor.collect();
+    assert.equal(editor.adoptProposal({ OUROBOROS_MODEL: 'claudexor::codex=new-main', OUROBOROS_MODEL_LIGHT: 'claudexor::codex=new-light' }), true);
+    const after = editor.collect();
+    assert.equal(after.OUROBOROS_MODEL, 'claudexor::codex=new-main');
+    assert.equal(after.OUROBOROS_MODEL_LIGHT, 'claudexor::codex=new-light');
+    assert.equal(after.OUROBOROS_MODEL_VISION, before.OUROBOROS_MODEL_VISION, 'an edited role is never named, never overwritten');
+    assert.equal(after.OUROBOROS_MODEL_FALLBACKS, before.OUROBOROS_MODEL_FALLBACKS, 'the fallback list being built stays');
+    assert.equal(editor.adoptProposal({}), false, 'nothing named changes nothing');
+    editor.destroy();
+});
+
+// The consumer half of #3833: on the mounted whole-list editor, a proposal for Main and Light repaints only those
+// rows. An added (still empty) fallback row, a Vision source chosen and not yet filled, and the caret in that
+// Vision field all survive the adoption — the exact draft the reverted per-slot attempt (#3832) reloaded away.
+// A role still proposed takes the new value in its own controls, so the field the caret is in, or the Source face a
+// keyboard-opened list belongs to (source_picker.js), stays where it is.
+test('an in-place proposal keeps an added fallback row, an unfinished source and the focused field', async (t) => {
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const host = new Stub(); host.id = 'roles'; env.document.body.append(host);
+    const editor = createModelRolesEditor({ hostId: 'roles', doc: env.document, showContext: false,
+        store: { snapshot: {}, accountsKnown: true } });
+    try {
+        // Vision starts on Uses Main: the real picker sends a change only for another source (source_picker.js choose).
+        editor.load({ OUROBOROS_MODEL: 'owner/proposed-main', OUROBOROS_MODEL_LIGHT: 'owner/proposed-light',
+            OPENROUTER_API_KEY: 'key' }, contract);
+        await settle();
+        const byLabel = (selector, label) => host.querySelectorAll(selector).find((node) => node.getAttribute('aria-label') === label);
+        const selectedSource = (label) => byLabel('[data-model-role-source]', label).querySelectorAll('option')
+            .find((node) => node.hasAttribute('selected'))?.getAttribute('value');
+        host.querySelector('[data-model-add]').fire('click');            // a fallback row being added, still empty
+        const fallbackGroup = () => host.querySelector('[data-model-role-group="fallback"]');
+        const fallbackHint = () => fallbackGroup().querySelector('[data-model-role-model]').getAttribute('placeholder');
+        assert.equal(fallbackHint(), 'Choose a model');
+        assert.ok(editor.validateAll().some(message => /choose a model or remove this fallback/.test(message)));
+        assert.equal(selectedSource('Vision Model source'), 'inherit');
+        const visionSource = byLabel('[data-model-role-source]', 'Vision Model source');
+        visionSource.value = 'api:openrouter';
+        await visionSource.fire('change', { target: visionSource });     // a source chosen, model not yet filled
+        const visionModel = byLabel('[data-model-role-model]', 'Vision Model');
+        visionModel.focus();
+        assert.equal(editor.adoptProposal({ OUROBOROS_MODEL: 'owner/new-main', OUROBOROS_MODEL_LIGHT: 'owner/new-light' }), true);
+        await settle();
+        assert.equal(host.querySelectorAll('[data-model-role]').filter((node) => node.getAttribute('data-model-role').startsWith('fallback')).length, 1,
+            'the added, still-empty fallback row is not reloaded away');
+        assert.equal(fallbackHint(), 'Choose a model', 'a proposal must not suggest that this empty fallback uses Main');
+        assert.match(fallbackGroup().querySelector('[data-model-role-status]').textContent, /Choose a model or remove this fallback/);
+        assert.equal(selectedSource('Vision Model source'), 'api:openrouter',
+            'the unfinished Vision source stays chosen');
+        // A field written since it was drawn holds its value as a property; one only drawn, as its attribute.
+        const shown = (label) => { const node = byLabel('[data-model-role-model]', label); return node.value ?? node.getAttribute('value'); };
+        assert.equal(shown('Vision Model'), '', 'the unfilled Vision model stays empty');
+        assert.equal(shown('Main Model'), 'owner/new-main');
+        assert.equal(shown('Light Model'), 'owner/new-light');
+        assert.equal(env.document.activeElement, byLabel('[data-model-role-model]', 'Vision Model'),
+            'the caret stays in the field the owner was in');
+        // Main entered but not edited is still the proposal's: a later proposal lands in the very field the caret is in.
+        const enteredMain = byLabel('[data-model-role-model]', 'Main Model');
+        enteredMain.focus();
+        assert.equal(editor.adoptProposal({ OUROBOROS_MODEL: 'owner/newer-main' }), true);
+        assert.equal(byLabel('[data-model-role-model]', 'Main Model'), enteredMain, 'the role keeps its field');
+        assert.equal(shown('Main Model'), 'owner/newer-main');
+        assert.equal(env.document.activeElement, enteredMain);
+        // So does Light's Source control, which a keyboard-opened list belongs to.
+        const lightSource = byLabel('[data-model-role-source]', 'Light Model source');
+        lightSource.focus();
+        assert.equal(editor.adoptProposal({ OUROBOROS_MODEL_LIGHT: 'owner/newer-light' }), true);
+        assert.equal(byLabel('[data-model-role-source]', 'Light Model source'), lightSource, 'the role keeps its Source control');
+        assert.equal(env.document.activeElement, lightSource);
+        assert.equal(shown('Light Model'), 'owner/newer-light');
+    } finally { editor.destroy(); }
+});
+
+// A typed Max output tokens is a draft of its route, never a write. In the whole list (setup) typing it is an
+// edit of its role, so the wizard's next proposal names only untouched roles and the number, the open Details and the
+// caret stay; a role's page in Settings reports nothing for it. Only Apply writes a maximum.
+test('a typed maximum makes its role the owner\'s in the whole list only, and typing never applies it', async (t) => {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck];
+    const acked = [];
+    apiClient.responseLimitPreview = async ({ model }) => ({ route: { provider: 'openrouter', model },
+        response_limit: { route_fp: `fp-${model}`, max_output_tokens: 0, source: 'none' } });
+    apiClient.ownerCapabilityAck = async (payload) => { acked.push(payload); return { ok: true, ack: payload }; };
+    t.after(() => { [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; });
+    const settings = { OUROBOROS_MODEL: 'owner/proposed-main', OUROBOROS_MODEL_LIGHT: 'owner/proposed-light', OPENROUTER_API_KEY: 'key' };
+    for (const only of [null, { slot: 'light', index: 0 }]) {
+        const host = new Stub(); host.id = only ? 'light-page' : 'roles'; env.document.body.append(host);
+        const edits = [];
+        const editor = createModelRolesEditor({ hostId: host.id, doc: env.document, only, store: { snapshot: {}, accountsKnown: true },
+            onChange: (_settings, { slot }) => { edits.push(slot); } });
+        try {
+            editor.load(settings, contract);
+            await settle();
+            const light = () => host.querySelector('[data-model-role="light"]');
+            const details = light().querySelector('.model-role-details');
+            details.open = true;
+            const limit = light().querySelector('[data-response-limit]');
+            limit.focus();
+            limit.value = '8192';
+            await limit.fire('input', { target: limit });
+            assert.deepEqual(edits, only ? [] : ['light'], only ? 'a role\'s page reports nothing' : 'the whole list reports the role');
+            if (!only) {
+                assert.equal(editor.adoptProposal({ OUROBOROS_MODEL: 'owner/new-main' }), true);
+                await settle();
+                const main = host.querySelectorAll('[data-model-role-model]').find((node) => node.getAttribute('aria-label') === 'Main Model');
+                assert.equal(main.value, 'owner/new-main', 'an untouched role still takes the proposal, in its own field');
+                assert.equal(light().querySelector('[data-response-limit]'), limit, 'the drafted maximum stays mounted');
+                assert.deepEqual([limit.value, details.open, env.document.activeElement === limit], ['8192', true, true]);
+                // A role that took a proposal keeps its bound controls, and a Fallback list drawn anew binds its own:
+                // the owner's next edit there is recorded.
+                const edit = async (slot, value) => {
+                    const node = host.querySelector(`[data-model-role-group="${slot}"]`).querySelector('[data-model-role-context]');
+                    node.value = value;
+                    await node.fire('input', { target: node });
+                };
+                await edit('main', '200000');
+                assert.equal(editor.adoptProposal({ OUROBOROS_MODEL_FALLBACKS: 'owner/new-fallback' }), true);
+                await settle();
+                await edit('fallback', '100000');
+                assert.deepEqual(edits, ['light', 'main', 'fallback']);
+            }
+        } finally { editor.destroy(); host.remove(); }
+    }
+    assert.deepEqual(acked, [], 'typing never applies a maximum');
+});
+
+// A number typed and not applied belongs to the route it was typed for. When a proposal moves the route under
+// it (Light under a Safety that follows it, or a blank Main taking its first proposal), it stays in its field, still
+// that route's: Apply sends nothing for the new route until an edit made there. A number under a blank Main claims
+// nothing, so Main still takes its first proposal.
+test('a typed maximum stays with the route it was typed for until an edit names the new one', async (t) => {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck];
+    const acked = [];
+    apiClient.responseLimitPreview = async ({ model }) => ({ route: { provider: 'openrouter', model },
+        response_limit: { route_fp: `fp-${model}`, max_output_tokens: 0, source: 'none' } });
+    apiClient.ownerCapabilityAck = async ({ model, max_output_tokens }) => {
+        acked.push([model, max_output_tokens]);
+        return { ok: true, ack: { route_fp: `fp-${model}`, max_output_tokens, source: 'owner_ack' } };
+    };
+    t.after(() => { [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; });
+    for (const [slot, main, patch, moved] of [
+        ['safety', 'owner/proposed-main', { OUROBOROS_MODEL_LIGHT: 'owner/new-light' }, 'owner/new-light'],
+        ['main', '', { OUROBOROS_MODEL: 'owner/first-main' }, 'owner/first-main'],
+    ]) {
+        const host = new Stub(); host.id = `roles-${slot}`; env.document.body.append(host);
+        const edits = [];
+        const editor = createModelRolesEditor({ hostId: host.id, doc: env.document, store: { snapshot: {}, accountsKnown: true },
+            onChange: (_settings, change) => { edits.push(change.slot); } });
+        try {
+            editor.load({ OUROBOROS_MODEL: main, OUROBOROS_MODEL_LIGHT: 'owner/proposed-light', OPENROUTER_API_KEY: 'key' }, contract);
+            await settle();
+            const part = (selector) => host.querySelector(`[data-model-role-group="${slot}"]`).querySelector(selector);
+            const type = async (value) => {
+                const field = Object.assign(part('[data-response-limit]'), { value, validity: { badInput: false } });
+                await field.fire('input', { target: field });
+                return field;
+            };
+            const apply = async () => { await part('[data-response-apply]').fire('click'); await settle(); };
+            const typed = await type('8192');
+            assert.deepEqual(edits, main ? [slot] : [], main ? 'Safety has a route, Light\'s' : 'under a blank Main a number claims nothing');
+            assert.equal(editor.adoptProposal(patch), true);
+            await settle();
+            assert.deepEqual([part('[data-response-limit]'), typed.value], [typed, '8192'], 'the typed number stays, mounted');
+            assert.match(part('[data-response-note]').textContent, /typed for the previous route/);
+            await apply();
+            assert.deepEqual(acked, [], 'Apply sends nothing for the new route unedited');
+            await type('4096');
+            await apply();
+            assert.deepEqual(acked, [[moved, 4096]], 'an edit made for the new route is what Apply sends');
+            acked.length = 0;
+        } finally { editor.destroy(); host.remove(); }
+    }
+});
+
+async function maximumProposalScene(t, only = null, responseHold = only ? null : () => '', extraSettings = {}) {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const host = new Stub(); host.id = 'maximum-proposal-roles'; env.document.body.append(host);
+    const a = 'fixture/route-a', b = 'fixture/route-b';
+    const caps = new Map([[a, 2048], [b, 4096]]);
+    const scene = { a, b, caps, fingerprints: new Map(), reads: [], writes: [], readGate: null, writeGate: null, writeError: '' };
+    const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck];
+    apiClient.responseLimitPreview = async ({ model, role }) => {
+        const held = caps.get(model) || 0;  // what the server holds when the read arrives, though it may answer later
+        if (role === 'safety') {
+            scene.reads.push(model);
+            if (model === a && scene.readGate) await scene.readGate;
+        } else if (role === 'light' && scene.lightGate) await scene.lightGate;
+        const cap = { route_fp: scene.fingerprints.has(model) ? scene.fingerprints.get(model) : `fp-${model}`,
+            max_output_tokens: held, source: 'owner_ack' };
+        return { route: { provider: 'openrouter', model }, response_limit: cap, response_ceiling: cap,
+            window_ack: true, window_route: { model }, window: { tokens: 65000 } };
+    };
+    apiClient.ownerCapabilityAck = async ({ model, route_fp, max_output_tokens }) => {
+        scene.writes.push([model, route_fp, max_output_tokens]);
+        if (scene.writeGate) await scene.writeGate;
+        if (scene.writeError) return { ok: false, error: scene.writeError };
+        caps.set(model, max_output_tokens);
+        return { ok: true, ack: { route_fp, max_output_tokens, source: 'owner_ack' } };
+    };
+    const editor = createModelRolesEditor({ hostId: host.id, doc: env.document, only, responseHold,
+        store: { snapshot: {}, accountsKnown: true } });
+    t.after(() => { editor.destroy(); host.remove(); [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; });
+    const settings = { OUROBOROS_MODEL: 'fixture/main', OUROBOROS_MODEL_LIGHT: a, OPENROUTER_API_KEY: 'key', ...extraSettings };
+    editor.load(settings, contract);
+    await settle();
+    const row = host.querySelector('[data-model-role="safety"]');
+    const field = row.querySelector('[data-response-limit]');
+    field.validity = { badInput: false };
+    assert.equal(field.value, responseHold?.({ model: a }, settings) ? '' : '2048');
+    return Object.assign(scene, {
+        field, row, refresh: editor.refreshResponseBindings, settle, note: () => row.querySelector('[data-response-note]').textContent,
+        async type(value) { field.value = value; await field.fire('input', { target: field }); },
+        async apply() { await row.querySelector('[data-response-apply]').fire('click'); await settle(); },
+        async remountFallbacks() {
+            for (const node of host.querySelectorAll('[data-model-role]'))
+                Object.defineProperty(node, 'isConnected', { value: false });
+            editor.load({ ...settings, OUROBOROS_MODEL_FALLBACKS: [b, a].join(', ') }, contract);
+            await settle();
+            const group = host.querySelector('[data-model-role-group="fallback"]');
+            return Array.from(group.querySelectorAll('[data-model-role]'), node => this.role(node.getAttribute('data-model-role')));
+        },
+        role(slot) {  // another role's maximum, on a route it may share with Safety's
+            const part = (selector) => host.querySelector(`[data-model-role="${slot}"]`).querySelector(selector);
+            const other = Object.assign(part('[data-response-limit]'), { validity: { badInput: false } });
+            return { part, field: other, note: () => part('[data-response-note]').textContent,
+                async type(value) { other.value = value; await other.fire('input', { target: other }); },
+                async apply() { await part('[data-response-apply]').fire('click'); await settle(); } };
+        },
+        move(model = b) {
+            const patch = { OUROBOROS_MODEL_LIGHT: model };
+            if (only) editor.load({ ...settings, ...patch }, contract, { keep: true });
+            else assert.equal(editor.adoptProposal(patch), true);
+            assert.equal(host.querySelector('[data-model-role="safety"]').querySelector('[data-response-limit]'), field);
+        },
+    });
+}
+
+test('setup waits for the selected source before reading, applying or clearing a capability', async t => {
+    let hold = 'The selected file is still loading.';
+    const s = await maximumProposalScene(t, null, () => hold);
+    const part = key => s.row.querySelector(key);
+    const details = () => part('.model-role-details').fire('toggle', { target: { open: true } });
+    const clear = part('[data-window-clear]'), apply = part('[data-response-apply]');
+    assert.deepEqual([s.field.disabled, apply.disabled, clear.hidden], [true, true, true]);
+    assert.notEqual(part('[data-model-role-context]').disabled, true);
+    assert.match(s.note(), /After Start.*Settings/);
+    await details(); await s.apply(); await clear.fire('click');
+    assert.deepEqual([s.reads, s.writes], [[], []]);
+
+    hold = ''; s.refresh(); await s.settle();
+    assert.deepEqual([s.field.value, apply.disabled, clear.hidden], ['2048', false, false]);
+    assert.match(part('[data-model-context-note]').textContent, /^Window /);
+    let release;
+    s.readGate = new Promise(resolve => { release = resolve; });
+    await details();
+    hold = 'Waiting for the local file.'; s.refresh(); release(); await s.settle();
+    assert.deepEqual([s.field.value, clear.hidden], ['', true]);
+    assert.match(s.note(), /Waiting for the local file/);
+    assert.doesNotMatch(part('[data-model-context-note]').textContent, /^Window /);
+
+    hold = ''; s.refresh(); await s.settle();
+    await s.type('8192');
+    hold = 'The selected connection is new.'; s.move(); await s.settle();
+    assert.equal(s.field.value, '8192');
+    assert.match(s.note(), /Your entry is kept here/);
+    assert.ok(!s.reads.includes(s.b));
+    hold = ''; s.refresh(); await s.settle();
+    await s.apply();
+    assert.deepEqual(s.writes, []);
+    assert.match(s.note(), /previous route/);
+    await s.type('12288'); await s.apply();
+    assert.deepEqual(s.writes, [[s.b, `fp-${s.b}`, 12288]]);
+});
+
+test('a newly selected connection holds the typed maximum while the model name is empty', async t => {
+    const { setupCapabilityHold } = await import('../modules/onboarding_catalog.js');
+    const draft = { OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'lab', api_key: '***set***' }] };
+    const s = await maximumProposalScene(t, null, (binding, settings) => setupCapabilityHold(binding, settings, {}, ''), draft);
+    const main = s.role('main');
+    await main.type('8192');
+    const select = main.part('[data-model-role-source]');
+    select.value = sourceChoice('openai@lab');
+    await select.fire('change', { target: select }); await s.settle();
+    const blank = s.role('main');
+    assert.deepEqual([blank.field.value, blank.field.disabled, blank.part('[data-response-apply]').disabled], ['8192', true, true]);
+    assert.match(blank.note(), /Your entry is kept here.*After Start/);
+    await blank.apply();
+    assert.deepEqual(s.writes, []);
+});
+
+test('a late Apply cannot clear the held edit or paint its earlier route', async t => {
+    let hold = '';
+    const s = await maximumProposalScene(t, null, () => hold);
+    let release;
+    s.writeGate = new Promise(resolve => { release = resolve; });
+    await s.type('8192'); await s.apply();
+    hold = 'Checking the selected file.'; s.refresh();
+    release(); await s.settle();
+    assert.deepEqual(s.writes, [[s.a, `fp-${s.a}`, 8192]]);
+    assert.deepEqual([s.field.value, s.field.disabled], ['8192', true]);
+    assert.match(s.note(), /Your entry is kept here\..*Checking the selected file/);
+});
+
+for (const [name, retype] of [
+    ['a late Apply retires the submitted fallback edit after Models reopens', false],
+    ['a late Apply keeps the same number retyped after Models reopens', true],
+]) {
+    test(name, async t => {
+        const s = await maximumProposalScene(t);
+        const [first, second] = await s.remountFallbacks();
+        await first.type('8192');
+        await second.type('8192');
+        let confirm;
+        s.writeGate = new Promise(resolve => { confirm = resolve; });
+        await second.apply();
+        assert.deepEqual(s.writes, [[s.a, `fp-${s.a}`, 8192]]);
+
+        const [firstBack, secondBack] = await s.remountFallbacks();
+        assert.notEqual(secondBack.field, second.field);
+        assert.deepEqual([firstBack.field.value, secondBack.field.value], ['8192', '8192']);
+        if (retype) {
+            await secondBack.type('819');
+            await secondBack.type('8192');
+        }
+        confirm(); await s.settle();
+
+        const light = s.role('light');
+        await light.type('12288'); await light.apply();
+        assert.deepEqual(s.writes, [[s.a, `fp-${s.a}`, 8192], [s.a, `fp-${s.a}`, 12288]]);
+        assert.deepEqual([firstBack.field.value, secondBack.field.value], ['8192', retype ? '8192' : '12288']);
+        const reopened = await s.remountFallbacks();
+        assert.deepEqual(reopened.map(role => role.field.value), ['8192', retype ? '8192' : '12288']);
+    });
+}
+
+test('a confirmed wizard maximum is not carried to a new inherited model', async (t) => {
+    const scene = await maximumProposalScene(t);
+    await scene.type('8192');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 8192]]);
+    assert.match(scene.note(), /8,192 tokens · your maximum/);
+    scene.move();
+    await scene.settle();
+    assert.equal(scene.field.value, '4096', 'show the saved B ceiling, not the number applied to A');
+    assert.match(scene.note(), /^4,096 tokens · your maximum/);
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 8192]], 'the proposal only reads');
+});
+
+test('retyping the same wizard maximum during Apply still leaves a new edit', async (t) => {
+    const scene = await maximumProposalScene(t);
+    await scene.type('8192');
+    let release;
+    scene.writeGate = new Promise(resolve => { release = resolve; });
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 8192]], 'the POST is pending');
+    await scene.type('819');
+    await scene.type('8192');
+    release();
+    await scene.settle();
+    scene.move();
+    await scene.settle();
+    assert.equal(scene.field.value, '8192', 'equal text does not identify the edit that was saved');
+    assert.match(scene.note(), /typed for the previous route.*4,096 tokens/);
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 8192]], 'the newer edit still belongs to A');
+});
+
+test('a pending wizard Apply preview cannot block a read or acknowledge after an inherited model change', async (t) => {
+    const scene = await maximumProposalScene(t);
+    await scene.type('8192');
+    let release;
+    scene.readGate = new Promise(resolve => { release = resolve; });
+    const before = scene.reads.length;
+    await scene.apply();
+    assert.deepEqual(scene.reads.slice(before), [scene.a], 'Apply is waiting for its A preview');
+    scene.move();
+    await scene.settle();
+    const readsWhileAHeld = scene.reads.slice(before);
+    const noteWhileAHeld = scene.note();
+    release();
+    await scene.settle();
+    assert.deepEqual(readsWhileAHeld, [scene.a, scene.b], 'B reads without waiting for the retired Apply');
+    assert.match(noteWhileAHeld, /typed for the previous route.*4,096 tokens/);
+    assert.equal(scene.note(), noteWhileAHeld, 'the stale A response does not repaint B');
+    assert.equal(scene.field.value, '8192');
+    assert.deepEqual(scene.writes, [], 'neither A nor B was acknowledged by the retired Apply');
+    await scene.type('12288');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.b, `fp-${scene.b}`, 12288]]);
+    assert.match(scene.note(), /12,288 tokens · your maximum/);
+});
+
+test('Settings reads the new maximum instead of carrying an edit to a different inherited model', async (t) => {
+    const scene = await maximumProposalScene(t, { slot: 'safety', index: 0 });
+    await scene.type('8192');
+    scene.move();
+    await scene.settle();
+    assert.equal(scene.field.value, '4096');
+    assert.match(scene.note(), /^4,096 tokens · your maximum/);
+    assert.deepEqual(scene.writes, []);
+});
+
+test('the wizard cannot apply a draft from a prior server after returning to the same inherited model name', async (t) => {
+    const scene = await maximumProposalScene(t);
+    await scene.type('8192');
+    scene.move();
+    await scene.settle();
+    scene.fingerprints.set(scene.a, '');
+    scene.caps.set(scene.a, 3072);
+    scene.move(scene.a);
+    await scene.settle();
+    assert.equal(scene.field.value, '8192', 'an unread identity is no authority to adopt the draft');
+    await scene.apply();
+    assert.deepEqual(scene.writes, []);
+    scene.fingerprints.set(scene.a, 'server-a2');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [], 'the read of a new physical server does not rebind the draft');
+    assert.match(scene.note(), /typed for the previous route.*3,072 tokens/);
+    await scene.type('8192');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, 'server-a2', 8192]]);
+});
+
+for (const outcome of ['saved', 'refused', 'new edit']) {
+    test(`a late A acknowledgement on the wizard's B view: ${outcome}`, async (t) => {
+        const scene = await maximumProposalScene(t);
+        await scene.type('8192');
+        let release;
+        scene.writeGate = new Promise(resolve => { release = resolve; });
+        await scene.apply();
+        assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 8192]]);
+        scene.move();
+        await scene.settle();
+        assert.match(scene.note(), /typed for the previous route.*4,096 tokens/);
+        if (outcome === 'new edit') await scene.type('8192');
+        if (outcome === 'refused') scene.writeError = 'Not saved';
+        const reads = scene.reads.slice();
+        release();
+        await scene.settle();
+        assert.deepEqual(scene.reads, reads, 'B was already read');
+        assert.equal(scene.field.value, outcome === 'saved' ? '4096' : '8192');
+        assert.equal(scene.caps.get(scene.a), outcome === 'refused' ? 2048 : 8192);
+        if (outcome === 'saved') assert.match(scene.note(), /^4,096 tokens · your maximum/);
+        assert.equal(scene.caps.get(scene.b), 4096);
+        if (outcome === 'new edit') {
+            await scene.apply();
+            assert.deepEqual(scene.writes.at(-1), [scene.b, `fp-${scene.b}`, 8192], 'B owns its new edit even with identical text');
+        } else {
+            assert.equal(scene.writes.length, 1, 'settlement never writes to B');
+        }
+    });
+}
+
+// A read of A sent before A's write landed answers with the number before it. Back on A while that write is
+// pending, its acknowledgement can land first: the read is read again, never shown as the saved maximum, and the
+// settlement reads nothing of B. On a role's page in Settings as in setup.
+for (const only of [null, { slot: 'safety', index: 0 }]) {
+    test(`a read begun before its route's write landed is read again, not shown (${only ? 'Settings' : 'setup'})`, async (t) => {
+        const scene = await maximumProposalScene(t, only);
+        await scene.type('8192');
+        let write, read;
+        scene.writeGate = new Promise((resolve) => { write = resolve; });
+        await scene.apply();
+        scene.move();
+        await scene.settle();
+        scene.readGate = new Promise((resolve) => { read = resolve; });
+        scene.move(scene.a);
+        await scene.settle();
+        scene.readGate = null;
+        const before = scene.reads.length;
+        write();
+        await scene.settle();
+        read();
+        await scene.settle();
+        assert.equal(scene.caps.get(scene.a), 8192);
+        assert.equal(scene.field.value, '8192', 'the read that found 2,048 is not shown as saved');
+        assert.match(scene.note(), /^8,192 tokens · your maximum/);
+        assert.deepEqual(scene.reads.slice(before), [scene.a], 'A is read once more, B not at all');
+        assert.equal(scene.writes.length, 1);
+    });
+}
+
+// Max output tokens are one record per route, so a second Apply of it, by the same role or another showing it
+// (Light and the Safety that follows it), is held until the first lands instead of racing it; each typed number stays.
+test('one Apply per route at a time, whichever role presses it, so the writes land in the order pressed', async (t) => {
+    const scene = await maximumProposalScene(t);
+    const light = scene.role('light');
+    await scene.type('8192');
+    let write;
+    scene.writeGate = new Promise((resolve) => { write = resolve; });
+    await scene.apply();
+    await light.type('4096');
+    await light.apply();
+    await scene.type('16384');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 8192]], 'no second write while the first is pending');
+    assert.match(light.note(), /^An earlier Apply of this route is still saving/);
+    assert.match(scene.note(), /^An earlier Apply of this route is still saving/);
+    scene.writeGate = null;
+    write();
+    await scene.settle();
+    assert.deepEqual([light.field.value, scene.field.value], ['4096', '16384'], 'each typed number stays');
+    assert.match(light.note(), /^8,192 tokens · your maximum/, 'both read the landed write again');
+    assert.match(scene.note(), /^8,192 tokens · your maximum/);
+    await light.apply();
+    await scene.apply();
+    assert.deepEqual(scene.writes.map((entry) => entry[2]), [8192, 4096, 16384]);
+    assert.equal(scene.caps.get(scene.a), 16384, 'the last press is the saved maximum');
+});
+
+// An Apply holds its route from the press, so a later Apply of that route (here Safety's, while Light's preview
+// is still out) waits instead of landing first and being overwritten by the earlier press.
+test('a press whose preview is still out holds its route against a later press', async (t) => {
+    const scene = await maximumProposalScene(t);
+    const light = scene.role('light');
+    let release;
+    scene.lightGate = new Promise((resolve) => { release = resolve; });
+    await light.type('4096');
+    await light.apply();
+    await light.apply();  // a second click on the same row, input untouched, while its preview is still out
+    assert.match(light.note(), /^An earlier Apply of this route is still saving/);
+    await scene.type('16384');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [], 'the later press does not write first');
+    assert.match(scene.note(), /^An earlier Apply of this route is still saving/);
+    scene.lightGate = null;
+    release();
+    await scene.settle();
+    assert.deepEqual([scene.writes.map((entry) => entry[2]), scene.field.value], [[4096], '16384']);
+    assert.match(scene.note(), /^4,096 tokens · your maximum/);
+    await scene.apply();
+    assert.deepEqual(scene.writes.map((entry) => entry[2]), [4096, 16384]);
+    assert.equal(scene.caps.get(scene.a), 16384, 'the later press is the saved maximum');
+});
+
+test('Safety following a local Light or a local-labelled model reads and applies on the local lane', async (t) => {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck], reads = [], writes = [];
+    apiClient.responseLimitPreview = async ({ model, local, account, role }) => {
+        if (role === 'safety') reads.push([model, local, account]);
+        return { route: { provider: local ? 'local' : 'claudexor', model },
+            response_limit: { route_fp: local ? 'fixture-local-fp' : 'fixture-cloud-fp', max_output_tokens: 0, source: 'none' } };
+    };
+    apiClient.ownerCapabilityAck = async (payload) => {
+        writes.push(payload);
+        return { ok: true, ack: { ...payload, source: 'owner_ack' } };
+    };
+    t.after(() => { [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; });
+    const light = 'claudexor::codex=fixture-light';
+    for (const safety of ['', 'fixture.gguf (local)']) {
+        const host = new Stub(); host.id = 'safety-local-roles'; env.document.body.append(host);
+        const editor = createModelRolesEditor({ hostId: host.id, doc: env.document,
+            localSlot: slot => !safety && ['main', 'light', 'consciousness', 'fallback'].includes(slot),
+            store: { snapshot: {}, accountsKnown: true } });
+        try {
+            editor.load({ OUROBOROS_MODEL: 'fixture/main', OUROBOROS_MODEL_LIGHT: light, OUROBOROS_MODEL_SAFETY: safety,
+                OUROBOROS_MODEL_ACCOUNTS: { light: 'fixture-account' } }, contract);
+            await settle();
+            const row = host.querySelector('[data-model-role="safety"]');
+            assert.deepEqual(reads.at(-1), [safety || light, true, '']);
+            assert.match(row.querySelector('[data-model-role-status]').textContent, /Uses the local runtime/);
+            const field = Object.assign(row.querySelector('[data-response-limit]'), { value: '8192', validity: { badInput: false } });
+            await field.fire('input', { target: field });
+            await row.querySelector('[data-response-apply]').fire('click');
+            await settle();
+            const { provider, route_fp, max_output_tokens } = writes.at(-1);
+            assert.deepEqual([provider, route_fp, max_output_tokens], ['local', 'fixture-local-fp', 8192]);
+        } finally { editor.destroy(); host.remove(); }
+    }
+    assert.equal(writes.length, 2);
+});
+
+test('an inherited Safety cap and pending Apply belong to the effective account, even when the model is unchanged', async (t) => {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const host = new Stub(); host.id = 'safety-account'; env.document.body.append(host);
+    const model = 'claudexor::codex=gpt-test';
+    const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck];
+    const caps = new Map([['personal', 2048], ['work', 4096]]), reads = [], writes = [];
+    let personalGate;
+    apiClient.responseLimitPreview = async ({ model, role, account }) => {
+        if (role === 'safety') {
+            reads.push([model, account]);
+            if (account === 'personal' && personalGate) await personalGate;
+        }
+        const cap = { route_fp: `fp-${account}`, max_output_tokens: caps.get(account) || 0, source: 'owner_ack' };
+        return { route: { provider: 'claudexor', model,
+            options: { source_id: 'codex', credential_profile_id: account, account_fingerprint: `identity-${account}` } },
+        response_limit: cap, response_ceiling: cap };
+    };
+    apiClient.ownerCapabilityAck = async ({ options, route_fp, max_output_tokens }) => {
+        writes.push([options.credential_profile_id, options.account_fingerprint, route_fp, max_output_tokens]);
+        caps.set(options.credential_profile_id, max_output_tokens);
+        return { ok: true, ack: { route_fp, max_output_tokens, source: 'owner_ack' } };
+    };
+    const editor = createModelRolesEditor({ hostId: host.id, doc: env.document, store: { snapshot: {}, accountsKnown: true } });
+    t.after(() => { editor.destroy(); host.remove(); [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; });
+    editor.load({ OUROBOROS_MODEL: model, OUROBOROS_MODEL_LIGHT: model, OUROBOROS_MODEL_ACCOUNTS: { light: 'personal' } }, contract);
+    await settle();
+    const safety = host.querySelector('[data-model-role="safety"]'), field = safety.querySelector('[data-response-limit]');
+    const note = () => safety.querySelector('[data-response-note]').textContent;
+    field.validity = { badInput: false };
+    const type = async (value) => { field.value = value; await field.fire('input', { target: field }); };
+    const apply = async () => { await safety.querySelector('[data-response-apply]').fire('click'); await settle(); };
+    assert.equal(field.value, '2048');
+    assert.deepEqual(reads.at(-1), [model, 'personal']);
+    await type('8192');
+    let release;
+    personalGate = new Promise(resolve => { release = resolve; });
+    const before = reads.length;
+    await apply();
+    assert.deepEqual(reads.slice(before), [[model, 'personal']], 'the pending Apply reads the account the route then had');
+    assert.deepEqual(writes, [], 'a gated read acknowledges nothing');
+    const account = host.querySelector('[data-model-role="light"]').querySelector('[data-model-role-account]');
+    account.value = 'work';
+    await account.fire('change', { target: account });
+    await settle();
+    try {
+        assert.deepEqual(reads.slice(before), [[model, 'personal'], [model, 'work']], 'the new read uses the inherited account');
+        assert.match(note(), /typed for the previous route.*4,096 tokens/);
+        assert.equal(field.value, '8192');
+    } finally { release(); }
+    const seen = note();
+    await settle();
+    assert.equal(note(), seen, 'the old preview cannot repaint the new pin');
+    await apply();
+    assert.deepEqual(writes, [], 'neither the retired Apply nor the still-foreign edit can acknowledge a cap');
+    await type('12288');
+    await apply();
+    assert.deepEqual(writes, [['work', 'identity-work', 'fp-work', 12288]]);
+    assert.match(note(), /12,288 tokens · your maximum/);
+    assert.deepEqual(editor.collect().OUROBOROS_MODEL_ACCOUNTS, { light: 'work' }, 'an inherited read never authors Safety\'s own pin');
+});
+
 test('image generation has no settings default or chat model role', () => {
     const editor = createModelRolesEditor({ hostId: 'test', doc: () => null });
     editor.load({ OUROBOROS_MODEL: 'openai::model', OUROBOROS_MODEL_IMAGE: 'legacy' }, contract);
@@ -733,6 +1387,20 @@ async function readsPage(t, settings, { slot = 'main', only = true, answer, slot
         status: () => host.querySelector('[data-model-role-status]').textContent,
         press: async () => { reads.length = 0; await retry().fire('click'); await settle(); } };
 }
+
+// A role held on the local runtime by setup's routing, the role it follows or a local label, not only
+// one ticked Local, reads the local list, and that list's late answer redraws its line with the local model's window.
+test('a late local list redraws a role held on the local runtime that is not ticked Local', async (t) => {
+    const local = deferredAnswer();
+    const page = await readsPage(t, { OUROBOROS_MODEL: 'fixture/cloud-main', OPENROUTER_API_KEY: 'fixture-key' }, {
+        only: false, slots: ['main'], localSlot: (slot) => slot === 'main',
+        answer: (url) => (url.includes('provider_id=local') ? local.promise : { items: [], model_sources: [], read_state: 'ok' }) });
+    assert.ok(page.reads.some((url) => url.includes('provider_id=local')), 'the held role reads the local list');
+    assert.equal(page.status(), 'Uses the local runtime.');
+    local.done({ items: [{ use_local: true, value: 'fixture.gguf', max_context_window: 32768 }], read_state: 'ok' });
+    await page.settle();
+    assert.equal(page.status(), 'Uses the local runtime. 33K window.');
+});
 
 test('a role alone on its page says why its catalogue could not be read, and its Read again reads that again with the typed model kept', async (t) => {
     const answers = { fail: true };

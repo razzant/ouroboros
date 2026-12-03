@@ -25,6 +25,10 @@ const REVIEW_CAPABLE_AGENT_HARNESSES = new Set(['claude', 'codex', 'cursor']);
 const LOGIN_RELEASE_RETRIES = 2;
 const LOGIN_RELEASE_RETRY_MS = 600;
 
+// A preview the engine did not answer (`ouroboros/gateway/onboarding.py` resolve_install_preset) judged no model draft:
+// it stands for a draft edited while it was out, and only a status change or Retry asks again.
+const ENGINE_UNANSWERED = new Set(['daemon_unavailable', 'daemon_timeout']);
+
 // The three rungs, in the owner's own logic. `tone` is the one-word verdict the
 // eye lands on first; `title` is the action; `body` is the honest consequence.
 export const VALUE_LADDER = [
@@ -615,6 +619,7 @@ export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
  * @param {Function} [options.onChange]   called with the connected harness list
  * @param {Function} [options.previewPayload] current open provider/local draft
  * @param {Function} [options.previewTransport] injectable preview request
+ * @param {Function} [options.heldPreview] (request, answer) → the request to ask instead for roster and limits, or null
  * @param {Function} [options.onSubagentsChange] receives the editable canonical list
  * @param {object}   [options.providerProfiles] setup-contract provider names
  * @returns {object} controller
@@ -627,6 +632,7 @@ export function createAgentsStep({
     onChange = () => {},
     previewPayload = () => ({}),
     previewTransport = (payload) => apiClient.previewOnboardingSubagents(payload),
+    heldPreview = () => null,
     onSubagentsChange = () => {}, readApiCatalog, apiCatalogAllowed, supportsScopes,
     providerProfiles = {},
     onSetupPreview = () => {},
@@ -647,6 +653,7 @@ export function createAgentsStep({
         accountChoice: {},
         previewAppliedSignature: '',
         previewPending: false,
+        previewRetryAfter: null,
         previewFailure: null,
         previewStatusSignature: '',
     };
@@ -729,12 +736,24 @@ export function createAgentsStep({
         const signature = JSON.stringify(payload);
         if (!force && signature === state.previewAppliedSignature && subagents.loaded) return true;
         state.previewPending = true;
+        state.previewRetryAfter = null;
         state.previewFailure = null;
         const generation = ++state.previewGeneration;
         onPreviewStatus();
         try {
-            const response = await previewTransport(payload);
+            let response = await previewTransport(payload);
             if (state.disposed || generation !== state.previewGeneration) return false;
+            // A different compiled draft supplies proposals only. Ask once for the held draft, keeping the same
+            // generation, and adopt the original proposals only together with a roster and limits for that draft.
+            const held = heldPreview(payload, response);
+            if (held) {
+                const final = await previewTransport(held);
+                if (state.disposed || generation !== state.previewGeneration) return false;
+                if (Object.entries(final.model_settings || {}).some(([key, value]) => key in held && held[key] !== value)) {
+                    throw new Error('Setup suggestions no longer match the models shown. Try again.');
+                }
+                response = { ...final, model_settings: response.model_settings };
+            }
             const result = replaceReviewers ? subagents.applyOwnerPreview(response)
                 : subagents.dirty ? { applied: true } : subagents.applyGeneratedPreview(response);
             if (!result.applied) {
@@ -747,20 +766,34 @@ export function createAgentsStep({
             state.previewAppliedSignature = currentPreviewSignature();
             return true;
         } catch (error) {
-            if (state.disposed || generation !== state.previewGeneration) return false;
-            state.previewFailure = { code: error?.body?.code || '', canSkip: Boolean(error?.body?.can_skip),
+            if (state.disposed) return false;
+            const failure = { code: error?.body?.code || '', canSkip: Boolean(error?.body?.can_skip),
                 detail: String(error?.body?.detail || error?.message || error) };
+            // A refusal that settles after a model edit is dropped and the edited draft asked again, unless the engine did
+            // not answer: that one stands for the edited draft too (ENGINE_UNANSWERED), and nothing is asked on its account.
+            const standing = generation !== state.previewGeneration;
+            if (standing && (state.previewRetryAfter !== generation || !ENGINE_UNANSWERED.has(failure.code))) return false;
+            if (standing) state.previewRetryAfter = null;
+            state.previewFailure = failure;
             subagents.setPreviewFailure(error);
+            if (standing) onPreviewStatus();
             return false;
         } finally {
             if (generation === state.previewGeneration) {
                 state.previewPending = false;
                 if (!state.disposed) onPreviewStatus();
+            } else if (!state.disposed && state.previewRetryAfter === generation) {
+                state.previewRetryAfter = null;
+                if (isVisible()) void refreshSubagentsPreview();
             }
         }
     }
 
-    function invalidateGeneratedPreview() {
+    function invalidateGeneratedPreview({ refresh = false } = {}) {
+        // Never adopt roster/limits calculated from the old draft. An edit while a preview was in flight asks once more
+        // when it settles, unless a newer preview, another kind of draft edit or an engine that did not answer stands.
+        if (!refresh) state.previewRetryAfter = null;
+        else if (state.previewPending) state.previewRetryAfter = state.previewGeneration;
         state.previewGeneration += 1;
         state.previewAppliedSignature = '';
         state.previewPending = false;

@@ -27,7 +27,7 @@ def test_settings_minimum_spans_the_content_tracks_without_the_result():
     assert 'grid-area: 1 / 1 / 3 / -1;' in minimum
     assert 'min-height: calc(52px - 2 * (var(--space-3) + 1px));' in minimum
     assert 'min-height: 52px;' in rule('.ui-card > .settings-row:only-child::before')
-    assert 'grid-row: 1 / 4;' in rule('.settings-row[data-wide]::before')
+    assert 'grid-row: 1 / 4;' in rule('.settings-row[data-wide]:not([data-no-actions])::before')
     assert 'grid-row: 1 / 4;' in rule('.settings-row[data-kind="choices"]::before')
     assert 'content: none;' in rule('.dashboard-settings[data-solo] > .settings-row::before')
     assert 'grid-column: 1 / -1;' in rule('.settings-row > .settings-row-result')
@@ -75,7 +75,6 @@ MAX_WIDTH_DEBT = {
     'web/room_work.css': {'900px': 1},  # existing Shade height recipe (L1)
     'web/settings.css': {'980px': 2, '760px': 1, '640px': 1, '600px': 1},  # existing form/MCP layout debt
     'web/style.css': {'980px': 1, '640px': 2, '620px': 2},
-    'web/ui.css': {'640px': 1},  # native field font-size/zoom recipe
 }
 
 
@@ -107,6 +106,39 @@ def test_width_inventory_sees_multiline_compound_queries_and_repeated_debt():
         @media (max-width: 900px) and (pointer: coarse) { .card { display: grid; } }
         @container card (max-width: 22rem) { .field { display: block; } }
     ''') == {'900px': 2}
+
+
+def media_blocks(css):
+    """Each `@media` query of a sheet, its condition without whitespace and in lower case, with its whole body."""
+    css = without_comments(css)
+    for match in re.finditer(r'@media\b([^{}]+)\{', css):
+        depth, pos = 1, match.end()
+        while depth and pos < len(css):
+            depth += {'{': 1, '}': -1}.get(css[pos], 0)
+            pos += 1
+        yield re.sub(r'\s+', '', match.group(1)).lower(), css[match.end():pos - 1]
+
+
+def field_enlargements(css):
+    """The conditions under which a sheet raises the shared field's words to the section size: a rule of the query
+    whose selector names `.ui-control` (alone, compound or in a list) and sets that font size."""
+    return [head for head, body in media_blocks(css)
+            for selectors, declarations in re.findall(r'([^{}]+)\{([^{}]*)\}', body)
+            if re.search(r'\.ui-control(?![\w-])', selectors)
+            and re.search(r'font-size\s*:\s*var\(\s*--type-section\s*\)', declarations)]
+
+
+def test_a_fields_words_follow_the_pointer_not_the_window_width():
+    """Under a mouse a field keeps the body size in a window of any width, and under a finger it reads at the 16px a
+    phone does not zoom into (#4371 item 2, owner 27.11.2026): ui.css raises `.ui-control` in one query keyed on the
+    pointer alone (portable: setup and author pages read it too). The computed size, which a later rule could still
+    override, is measured in tests/test_onboarding_starter_skills_browser.py."""
+    assert field_enlargements((WEB / 'ui.css').read_text(encoding='utf-8')) == ['(pointer:coarse)']
+    assert field_enlargements('@media (max-width: 640px),\n (pointer: coarse) {\n .ui-control { font-size: var(--type-section); }\n}'
+                              ) == ['(max-width:640px),(pointer:coarse)']
+    assert field_enlargements('@media (POINTER:coarse){input.ui-control, .x{font-size:var( --type-section )}}') == ['(pointer:coarse)']
+    assert field_enlargements('@media (pointer: coarse) { .ui-control { min-height: 44px; } .x-control { font-size: var(--type-section); } }'
+                              ) == []
 
 
 # DEVELOPMENT "Design System": `:has()` stays in its rule's subject compound, and no `:is()`/`:where()`/`:not()` in its
@@ -542,3 +574,45 @@ def test_the_terminal_command_tray_is_defined_once():
     assert len(tray_drawing_rules({"a": one + "\n.harness-login-card .harness-attach-command { padding: 0; }"})) == 2
     assert len(tray_drawing_rules({"a": one, "b": ".harness-attach-command { padding: 4px; }"})) == 2
     assert not attach_command_tray_rules({"a": ".harness-external-terminal > .harness-attach-command-note { margin: 0; }"})
+
+
+# An agent's form and the harness identity it shows (#4374 item 2.1, owner 27.11.2026) are drawn once, in ui.css, which
+# the app and setup both load first. Outside it a rule that names one of their parts, at the selector's start or under
+# a host (setup's, Settings' .agent-page, a list head, a chat card), or compounded with another class (the renderer's
+# `.ui-field.available-subagent-field-model`), may only place it (a margin, a grid track); the
+# hosts' layout that the form already had is listed, each property it may set.
+AGENT_FORM_PART = re.compile(r"\.(?:available-subagents?-[\w-]+|harness-identity(?:-[\w-]+)?)(?![\w-])")
+AGENT_FORM_HOST_LAYOUT = {
+    ("web/settings.css", ".agent-page .available-subagent-purpose textarea"): {"min-height", "max-height"},  # a taller description
+    ("web/settings.css", ".settings-head-glyph .harness-identity-label"): {"display"},  # a list head's glyph keeps the mark
+    ("web/style.css", ".review-seat-head > .harness-identity"): {"color", "font-size"},  # a review seat's head ink and size
+    ("web/style.css", ".chat-live-executor-chip .harness-identity-label"): {"overflow-wrap"},  # a chip's long name wraps
+}
+
+
+def agent_form_recipes(sheets):
+    """(sheet, selector, property) of each declaration drawing a part of the agent form beyond its placement."""
+    return [(name, selector, prop) for name, css in sheets.items()
+            for selectors, body in re.findall(r"([^{}@]+)\{([^{}]*)\}", without_comments(css))
+            for selector in (" ".join(part.split()) for part in selectors.split(",")) if AGENT_FORM_PART.search(selector)
+            for prop in (prop.strip().lower() for prop in re.findall(r"([\w-]+)\s*:", body))
+            if not PLACEMENT.match(prop) and prop not in AGENT_FORM_HOST_LAYOUT.get((name, selector), ())]
+
+
+def test_the_agent_form_is_drawn_once_in_the_shared_sheet():
+    sheets = {path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8") for path in first_party_sheets()}
+    drawn = agent_form_recipes(sheets)
+    assert drawn and {name for name, *_ in drawn} == {"web/ui.css"}, [entry for entry in drawn if entry[0] != "web/ui.css"]
+    assert agent_form_recipes({"a": ".available-subagent-row { gap: 8px; }\n.harness-identity-label { min-width: 0; }"}) == [
+        ("a", ".available-subagent-row", "gap"), ("a", ".harness-identity-label", "min-width")]
+    # Under a host: a second look of a part fails, placing it and the listed host layout pass.
+    assert agent_form_recipes({"web/settings.css": ".agent-page .available-subagent-purpose { padding: 24px; }\n"
+                                                   ".agent-page .available-subagent-purpose textarea { min-height: 84px; color: red; }\n"
+                                                   ".agent-page .ui-field.available-subagent-field-model { padding: 24px; }"}) == [
+        ("web/settings.css", ".agent-page .available-subagent-purpose", "padding"),
+        ("web/settings.css", ".agent-page .available-subagent-purpose textarea", "color"),
+        ("web/settings.css", ".agent-page .ui-field.available-subagent-field-model", "padding")]
+    assert agent_form_recipes({"web/settings.css": "@media (max-width: 760px) { .available-subagents-toolbar > .ui-hint-host { margin-inline-start: 0; } }\n"
+                                                   ".agent-page .available-subagent-route { grid-template-columns: 1fr; }\n"
+                                                   ".agent-page .available-subagent-purpose textarea { min-height: 84px; max-height: none; }\n"
+                                                   ".settings-head-glyph .harness-identity-label { display: none; }"}) == []

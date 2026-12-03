@@ -317,7 +317,7 @@ def test_main_says_the_start_without_a_hover(subscription_ui, theme, width):
     ui["errors"].watch(page)
     page.goto(ui["url"])
     page.wait_for_function("() => document.querySelector('#chat-status')?.textContent === 'Online'")
-    assert trigger.is_disabled() or width < 600, "a ready, idle desk Main has nothing to list (a phone's keeps its commands)"
+    assert not trigger.is_disabled(), "a ready, idle Main still opens its list for its commands (Search this chat)"
     assert not ui["errors"].unexpected(), ui["errors"].report()
 
 

@@ -188,6 +188,12 @@ export function apiProviderLabel(id, providerProfiles = {}, connections = []) {
     return name ? `${base} · ${name}` : base;
 }
 
+export function namedConnectionConfigured(row) {
+    if (row.kind === 'openai-compatible') return Boolean(row.base_url?.trim());
+    if (row.kind === 'gigachat') return Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()));
+    return Boolean(row.api_key?.trim());
+}
+
 /**
  * Every API connection the settings document names, in owner-facing order: each provider's
  * built-in key, then the keys added under Accounts (`_meta.connections`; `id` is the source the
@@ -221,9 +227,7 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
         configured: API_PROVIDER_CREDENTIALS[id].some((group) => group.every(present)), source: '',
         label: apiProviderLabel(id, providerProfiles) }, ...rows.filter((row) => row?.kind === id && row.name && row.name !== 'default')
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
-            enabled: row.enabled !== false, configured: id === 'openai-compatible' ? Boolean(row.base_url?.trim())
-                : id === 'gigachat' ? Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()))
-                    : Boolean(row.api_key?.trim()), source: '',
+            enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
             label: `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}` }))]);
 }
 

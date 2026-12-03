@@ -1392,8 +1392,7 @@ class LogTailResponse(TypedDict, total=False):
 
 
 class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
-    """Open setup-settings payload plus subscription declarations, actor draft and starter choices. None is
-    authority: subscriptionsConnected requests a live account read; the server re-proves fresh install."""
+    """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
 
     subscriptionsConnected: bool
     skipSubscriptionPresets: bool
@@ -1403,6 +1402,7 @@ class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding
     skill_source_trust: Dict[str, str]  # {hub row id: trusted|review}; marks those rows confirmed
     attempt_id: str  # client-made per save (16-128 of A-Z a-z 0-9 _ -); read back by GET with ?attempt=
     assignments_if_unchanged: Dict[str, str]  # a preview's read of saved agents and engines; moved: 409, nothing saved
+    propose_models: List[str]  # preview only: allowed model setting keys; omitted: any, []: none, null: invalid
     consciousness: bool  # setup's Consciousness switch: true turns it on (owner's start); false and absent change nothing
     recipient_confirmation: RecipientConfirmation  # Start: the owner's answer about a server engine, not a setting
 

@@ -114,7 +114,7 @@ from ouroboros.server_restart import (  # noqa: F401
 )
 
 REPO_DIR = pathlib.Path(os.environ["OUROBOROS_REPO_DIR"])
-capture_server_source_baseline(REPO_DIR)
+_COLAB_BOOT_SOURCE = server_boot.colab_boot_source(__file__, REPO_DIR, capture_server_source_baseline)
 DEFAULT_HOST = os.environ.get("OUROBOROS_SERVER_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("OUROBOROS_SERVER_PORT", "8765"))
 PORT_FILE = resolve_port_file(DATA_DIR, hosting_data_dir=DATA_DIR)
@@ -495,12 +495,12 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
 
 
 def _runtime_branch_defaults() -> tuple[str, str]:
-    if _LAUNCHER_MANAGED:
-        try:
-            from supervisor import git_ops as git_ops_module
+    try:
+        from supervisor import git_ops as git_ops_module, git_ops_updates
+        if _LAUNCHER_MANAGED or git_ops_updates.colab_checkout_kind(REPO_DIR) not in {"", "foreign"}:
             return git_ops_module.managed_branch_defaults(REPO_DIR)
-        except Exception:
-            pass
+    except Exception:
+        pass
     return "ouroboros", "ouroboros-stable"
 
 
@@ -518,7 +518,10 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
         branch_stable=branch_stable,
     )
     git_ops_module.ensure_repo_present()
-    setup_remote_if_configured(settings, log)
+    from supervisor import git_ops_updates
+    colab = git_ops_updates.colab_checkout_kind(REPO_DIR)
+    if colab != "foreign" and not (colab and git_ops_updates.colab_update_pending(REPO_DIR)):
+        setup_remote_if_configured(settings, log)
 
     # This tree is inside an adoption transition (landed, returned or still open): never reset it.
     adoption_boot = body_adoption.holds_checkout(DATA_DIR, REPO_DIR)
@@ -897,11 +900,8 @@ def _run_supervisor(settings: dict) -> None:
     _supervisor_thread = None
 
 
-# Deferred restart-drain state (multi-project, v6.32.0). The drain MUST NOT
-# sleep on the supervisor loop thread (it is the only thread that processes
-# heartbeats / task_done and shrinks RUNNING). Instead a restart with live
-# tasks is recorded here and re-checked every loop tick, so events keep
-# flowing and the drain actually observes tasks finishing.
+# Deferred restart drain (v6.32.0): never sleep on the supervisor loop thread, the only consumer of heartbeats and
+# task_done; a restart with live tasks is recorded here and re-checked every tick until they finish.
 _pending_restart: Dict[str, Any] = {}
 
 
@@ -928,22 +928,28 @@ def _boot_managed_update_tasks() -> None:
     """Finalize a pending update, restart after rollback, then refresh its feed."""
     try:
         from ouroboros.gateway.update_progress import observe_boot
-        from supervisor.git_ops import advance_recovery_point, compute_managed_update_status
+        from supervisor import git_ops, git_ops_updates as checkout
         from supervisor.update_merge import active_update_tx, boot_outcome_notice, finalize_managed_update_on_boot
 
-        ready = _wait_for_supervisor_update_finalize()
+        colab = checkout.colab_checkout_kind(REPO_DIR)
+        if colab:
+            if (gate := server_boot.colab_boot_gate(sys.modules[__name__], finalize_managed_update_on_boot)) is None:
+                return
+            ready, bootstrap_ok, finalize, supervisor_ready = gate
+        else:
+            ready = supervisor_ready = _wait_for_supervisor_update_finalize()
+            bootstrap_ok, finalize = _bootstrap_ok is True, finalize_managed_update_on_boot
         # Keep any exact store transfer with this boot's restart decision.
         with store_switch.capture_history_handoff() as handoff:
-            result = observe_boot(finalize_managed_update_on_boot, ready=ready, bootstrap_ok=_bootstrap_ok is True)
-        # A failed bootstrap (dependency sync or the import test of this tree) is not a
-        # ready generation even when the supervisor thread survived it: the adoption
-        # of a tree that does not import is returned, not finalized.
-        body_adoption.settle_on_boot(DATA_DIR, REPO_DIR, supervisor_ready=ready and _bootstrap_ok is True)
+            result = observe_boot(finalize, ready=ready, bootstrap_ok=bootstrap_ok)
+        # A failed bootstrap (dependency sync or the import test of this tree) is not a ready generation even when
+        # the supervisor thread survived it: the adoption of a tree that does not import is returned, not finalized.
+        # An unproven Colab source settles nothing; its status still releases the Updates panel below.
+        if result.get("reason") != "colab_boot_source_mismatch":
+            body_adoption.settle_on_boot(DATA_DIR, REPO_DIR, supervisor_ready=supervisor_ready and _bootstrap_ok is True)
         stash_note = str(result.get("stash_note") or "")
         if stash_note:
-            # Q1=C disclosure contract: a stash restore that conflicted keeps the
-            # entry and the OWNER must see the exact recovery command, not only
-            # the supervisor log.
+            # Q1=C disclosure contract: a conflicted stash restore keeps the entry; the OWNER sees its recovery command.
             try:
                 from supervisor.message_bus import send_with_budget
                 from supervisor.state import load_state as _load_state
@@ -963,8 +969,9 @@ def _boot_managed_update_tasks() -> None:
             return
         if result.get("rolled_back") is True and not result.get("rollback_deferred"):
             handoff.resume_inline()  # completed restore, no restart follows
-        advance_recovery_point(ready and _bootstrap_ok is True and result.get("rolled_back") is not True)
-        update_status = compute_managed_update_status(fetch=True)
+        if not colab:
+            git_ops.advance_recovery_point(ready and bootstrap_ok and result.get("rolled_back") is not True)
+        update_status = git_ops.compute_managed_update_status(fetch=not (colab and checkout.colab_update_pending(REPO_DIR)))
         try:
             from ouroboros.update_letter import refresh_after_check, runtime_status
 

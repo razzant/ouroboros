@@ -470,7 +470,9 @@ def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, o
      # Docked call mark bounds and sidebar clearance ship in 0.1.38: a 0.1.37 install is reseeded too.
      ('live_conversation', '7c9cc17a497514f1180174461bab61519b05e884', '0.1.37'),
      ('live_conversation', 'dc9de859a7b72dad6c9ca720e11e9b62a50f12eb', '0.1.38'),
-     ('unix_computer_use', 'e471e380e6de1e7f728e0fffbb4457667422ebf4', '0.6.0')])
+     ('unix_computer_use', 'e471e380e6de1e7f728e0fffbb4457667422ebf4', '0.6.0'),
+     # v7.13.1 shipped the exact 0.9.2 payload, including the named Command helper.
+     ('unix_computer_use', 'fc53674d3ba5564afe5eb4effd308151bebe0b5c', '0.9.2')])
 @pytest.mark.parametrize("edited", [False, True])
 def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(env, monkeypatch, name, previous_release,
                                                                                previous_version, edited):
@@ -515,7 +517,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
         version = {'live_conversation': '0.1.50', 'grok_realtime': '0.1.19', 'gemini_live': '0.1.25', 'openai_realtime': '0.1.15',
-                   'unix_computer_use': '0.9.2'}.get(name, '0.1.1')
+                   'unix_computer_use': '0.9.3'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
         assert compute_content_hash(installed) != previous_hash
@@ -526,8 +528,8 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
         elif name == "openai_realtime":
             paths += ["live.py"]
         elif name == "unix_computer_use":
-            # The window capture's own helper and target mixin, and the native resolver it loads by path.
-            paths += ["capture.py", "macos_capture.py", "macos_native.py"]
+            # The input program, capture mixin, and the native helpers loaded by path.
+            paths += ["input_events.js", "paste_chord.js", "remote.py", "capture.py", "macos_capture.py", "macos_native.py"]
         for path in paths:
             assert (installed / path).read_bytes() == (repo / "skills" / name / path).read_bytes()
     assert all((state / path).read_bytes() == value for path, value in retained.items())

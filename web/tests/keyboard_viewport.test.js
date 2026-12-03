@@ -338,8 +338,15 @@ test('keyboard-open is never set on a fine pointer and resets on width change, T
         w.win.emit('pageshow', { persisted: true });
         assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 844, open: false });
 
-        // Docked layout uses 100dvh and clears keyboard-open.
+        // Docked under a finger the room still follows the visual viewport and its keyboard; docked with a mouse or a
+        // trackpad it is 100dvh and keyboard-open clears.
         w.doc.documentElement.dataset.layout = 'docked';
+        w.win.emit('ouro:layout-changed');
+        assert.deepEqual(read(w), { css: ':root{--vvh:844px;--chat-viewport-input-cap:140px}', vvh: 844, cap: 140, open: false });
+        w.vv.height = 500;
+        w.vv.emit('resize');
+        assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 500, open: true });
+        w.doc.documentElement.dataset.pointer = 'fine';
         w.win.emit('ouro:layout-changed');
         assert.deepEqual(read(w), { css: ':root{--vvh:100dvh}', vvh: Number.NaN, cap: Number.NaN, open: false });
 
@@ -582,15 +589,20 @@ test('after a rotation a keyboard-short visual viewport with nothing focused is 
             w.win.emit('orientationchange');
             w.win.emit('resize');
             w.win.emit('ouro:layout-changed');
-            w.focus(false); // Done in the docked landscape: its path ends every post-blur check
+            // Done in the docked landscape: a finger's docked room closes its keyboard as the phone's does, its close in
+            // flight (settle, post-blur watch) until the turn back to the stack ends it.
+            w.focus(false);
             w.run(300);
-            assert.deepEqual({ css: read(w).css, open: read(w).open }, { css: ':root{--vvh:100dvh}', open: false });
+            assert.deepEqual({ css: read(w).css, open: read(w).open },
+                { css: ':root{--vvh:292px;--chat-viewport-input-cap:73px}', open: false });
+            assert.equal(postBlurReads(w.doc), 3, 'the docked close watches for its silent restore');
             w.win.emit('orientationchange');
             size(402, 714, 'stack');
             w.vv.emit('resize');
             w.win.emit('resize');
             w.win.emit('ouro:layout-changed');
             assert.equal(read(w).vvh, 714);
+            assert.equal(postBlurReads(w.doc) + w.frames.size + w.timers.size, 0, 'the turn ended the docked close');
 
             if (holder === 'field') {
                 // The field taken again: its keyboard rises and the room follows it.
@@ -635,6 +647,160 @@ test('after a rotation a keyboard-short visual viewport with nothing focused is 
             release.dispose();
         } finally { w.restore(); }
     }
+});
+
+// A phone held sideways (874x402: iOS 26.5 Safari, iPhone 17) or a tablet (about 1180x820) under a finger is docked: its
+// content column is the room a soft keyboard shortens, as the phone's is; a mouse or a trackpad never meets one there.
+const docked = (w, width, height, pointer) => {
+    w.win.innerWidth = w.vv.width = w.doc.documentElement.clientWidth = width;
+    w.win.innerHeight = w.vv.height = height;
+    Object.assign(w.doc.documentElement.dataset, { layout: 'docked', pointer });
+};
+// A custom property's value in the runtime rule, however the rule spaces its declarations (null where it leaves it out).
+const declared = (css, name) => css.match(new RegExp(`${name}\\s*:\\s*([^;}]*)`))?.[1]?.trim() ?? null;
+// The room's two custom properties and the keyboard state.
+const room = (w) => {
+    const css = w.head.children[0]?.textContent || '';
+    return { vvh: declared(css, '--vvh'), cap: declared(css, '--chat-viewport-input-cap'),
+        open: w.doc.body.classList.contains('keyboard-open') };
+};
+
+test('the room\'s properties are read however the runtime rule spaces or orders them; a wrong value stays wrong', () => {
+    const spaced = ':root{--vvh: 150px ;--chat-viewport-input-cap :37px}';
+    const reordered = ':root{--chat-viewport-input-cap:37px;--vvh:150px}';
+    for (const [css, label] of [[spaced, 'spaced'], [reordered, 'reordered']]) {
+        assert.deepEqual([declared(css, '--vvh'), declared(css, '--chat-viewport-input-cap')], ['150px', '37px'], label);
+    }
+    assert.equal(declared(':root{--vvh:151px;--chat-viewport-input-cap:37px}', '--vvh'), '151px', 'a wrong value as written');
+    assert.equal(declared(':root{--vvh:100dvh}', '--chat-viewport-input-cap'), null, 'a property left out');
+});
+
+test('docked under a finger the room takes the visible height while a field is focused; with a mouse it stays 100dvh', () => {
+    // 110 of 402 px is less than a keyboard's shrink: the room follows it as a phone's does, without the typing form.
+    for (const [width, height, visible, keyboard] of [[874, 402, 150, true], [874, 402, 292, false], [1180, 820, 420, true]]) {
+        for (const pointer of ['coarse', 'fine']) {
+            const w = world();
+            const label = `${width}x${height}, ${visible}px visible, ${pointer}`;
+            try {
+                docked(w, width, height, pointer);
+                const release = bindKeyboardViewport({ shownRoom: () => null });
+                assert.equal(room(w).vvh, pointer === 'coarse' ? `${height}px` : '100dvh', `${label}: at rest`);
+                w.focus(true);
+                w.vv.height = visible;
+                w.vv.emit('resize');
+                w.run(300);
+                const cap = Math.max(28, Math.min(140, Math.floor(visible / 4)));
+                assert.deepEqual(room(w), pointer === 'coarse' ? { vvh: `${visible}px`, cap: `${cap}px`, open: keyboard }
+                    : { vvh: '100dvh', cap: null, open: false }, label);
+                w.focus(false);
+                w.vv.height = height;
+                w.run(300);
+                assert.deepEqual({ vvh: room(w).vvh, open: room(w).open },
+                    { vvh: pointer === 'coarse' ? `${height}px` : '100dvh', open: false }, `${label}: the keyboard down`);
+                release.dispose();
+            } finally { w.restore(); }
+        }
+    }
+});
+
+test('docked under a finger a late keyboard-short viewport with nothing focused leaves the room the window\'s height', () => {
+    const w = world();
+    try {
+        docked(w, 874, 402, 'coarse');
+        const release = bindKeyboardViewport({ shownRoom: () => null });
+        w.vv.height = 150;
+        w.vv.emit('resize');
+        assert.deepEqual(room(w), { vvh: '402px', cap: '100px', open: false }, 'nothing focused and nothing closing: no keyboard');
+        w.focus(true);
+        assert.deepEqual({ vvh: room(w).vvh, open: room(w).open }, { vvh: '150px', open: true }, 'a field taken: its keyboard');
+        release.dispose();
+    } finally { w.restore(); }
+});
+
+// A room on screen: its bar and its message field, which the world's field is (a textarea of 23.2px lines and 5px padding).
+const roomOnScreen = (w, bar = 64) => {
+    Object.assign(w.field, { matches: (selector) => selector.split(',').map((part) => part.trim()).includes('textarea'),
+        style: { lineHeight: '23.2px', paddingTop: '5px', paddingBottom: '5px', borderTopWidth: '0px', borderBottomWidth: '0px' } });
+    const header = { getBoundingClientRect: () => ({ height: bar }) };
+    const page = { getClientRects: () => [1], closest: () => null,
+        querySelector: (selector) => (selector.includes('textarea') ? w.field : selector.includes('header') ? header : null) };
+    return { page, composer: { remeasureInput: (fn) => fn() }, reflowViewport() {} };
+};
+
+// Safari with several tabs leaves 16px over a sideways phone's keyboard (the chair's device check): no room fits there.
+test('docked under a finger a visible height short of the room\'s bar and a field line leaves the page to the browser; 150px is a room', () => {
+    for (const layout of ['docked', 'stack']) {
+        const w = world();
+        try {
+            docked(w, layout === 'docked' ? 874 : 390, layout === 'docked' ? 402 : 844, 'coarse');
+            w.doc.documentElement.dataset.layout = layout;
+            const shown = roomOnScreen(w);
+            const release = bindKeyboardViewport({ shownRoom: () => shown });
+            w.focus(true);
+            w.vv.height = 16;
+            w.vv.emit('resize');
+            w.run(300);
+            // 16px cannot hold a 64px bar and a 33.2px line (23.2 and its padding): docked, the page stays the window's.
+            assert.deepEqual(room(w), layout === 'docked' ? { vvh: '100dvh', cap: null, open: false }
+                : { vvh: '16px', cap: '28px', open: true }, `${layout}: 16px visible`);
+            w.vv.height = 150;
+            w.vv.emit('resize');
+            w.run(300);
+            assert.deepEqual(room(w), { vvh: '150px', cap: '37px', open: true }, `${layout}: 150px visible holds the room`);
+            release.dispose();
+        } finally { w.restore(); }
+    }
+});
+
+// The composer around the room's field as a short keyboard room lays it out: the air over the field, the text row's padding.
+const composerAround = (w, { air = 4, row = 4 } = {}) => {
+    const area = { style: { paddingTop: `${air}px` } };
+    const textRow = { style: { paddingTop: `${row}px` }, closest: (selector) => (selector.includes('input-area') ? area : null) };
+    const own = w.field.closest;
+    w.field.closest = (selector) => (selector.includes('chat-text-row') ? textRow : own.call(w.field, selector));
+};
+
+// Between the bar's bottom and the field's first line lie the composer's air, the text row's padding and the field's own:
+// 64px of bar, 4 + 4 + 5px over a 23.2px line make 100.2px (review D3: 98px clipped the line's last 1.6px).
+test('docked under a finger the room takes over only where the field\'s first line fits whole under its bar', () => {
+    const w = world();
+    try {
+        docked(w, 874, 402, 'coarse');
+        const shown = roomOnScreen(w);
+        composerAround(w);
+        const release = bindKeyboardViewport({ shownRoom: () => shown });
+        w.focus(true);
+        const at = (visible) => { w.vv.height = visible; w.vv.emit('resize'); w.run(300); return room(w); };
+        for (const visible of [98, 100]) {
+            assert.deepEqual(at(visible), { vvh: '100dvh', cap: null, open: false }, `${visible}px: the line would be cut`);
+        }
+        assert.deepEqual(at(101), { vvh: '101px', cap: '28px', open: true }, '101px: the whole line fits');
+        assert.deepEqual(at(100), { vvh: '100dvh', cap: null, open: false }, 'and back at 100px');
+        release.dispose();
+    } finally { w.restore(); }
+});
+
+// A tablet with a hardware keyboard: its window made shorter as a whole, visual and layout viewports together.
+test('docked under a finger a window that shrinks as a whole is no keyboard; a visual viewport short of the layout one is', () => {
+    const w = world();
+    try {
+        docked(w, 1180, 820, 'coarse');
+        const release = bindKeyboardViewport({ shownRoom: () => null });
+        w.focus(true);
+        w.win.innerHeight = w.vv.height = 420;
+        w.win.emit('resize');
+        w.vv.emit('resize');
+        w.run(300);
+        assert.deepEqual(room(w), { vvh: '420px', cap: '105px', open: false }, 'the whole window shorter: no keyboard');
+        w.win.innerHeight = w.vv.height = 820;
+        w.win.emit('resize');
+        w.run(300);
+        w.vv.height = 420;
+        w.vv.emit('resize');
+        w.run(300);
+        assert.deepEqual(room(w), { vvh: '420px', cap: '105px', open: true }, 'the visual viewport alone shorter: a keyboard');
+        release.dispose();
+    } finally { w.restore(); }
 });
 
 test('a sideways drag over a row that scrolls sideways scrolls it; the boundary lock keeps every other one-finger move', () => {

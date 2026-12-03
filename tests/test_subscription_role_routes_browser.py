@@ -342,7 +342,8 @@ def test_subscription_accounts_roundtrip_existing_editors(role_ui, width):
     page = open_agents(ui)
     level = settings_page(page, "agents")
     assert [row.get_attribute("data-entry-id") for row in level.locator("[data-entry-id]").all()] == ["native", "direct", "agent"]
-    assert [chip.inner_text().strip() for chip in level.locator("[data-agents-filter]").all()][:2] == ["All 3", "Reviewers 2"]
+    # A chip's words and count as read (flex items: innerText breaks the line between them).
+    assert [" ".join(chip.inner_text().split()) for chip in level.locator("[data-agents-filter]").all()][:2] == ["All 3", "Reviewers 2"]
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     capture(page, f"role-reviewers-{width}")
 
