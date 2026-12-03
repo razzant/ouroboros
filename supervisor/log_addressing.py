@@ -270,8 +270,9 @@ class TurnEventQueue:
                  lineage: Optional[Dict[str, Any]] = None, direct_chat: bool = True,
                  telemetry_only: bool = False,
                  on_frame: Optional[Callable[[str, Dict[str, Any]], None]] = None,
-                 attempt: Optional[int] = None) -> None:
+                 attempt: Optional[int] = None, phase_generation: Any = "") -> None:
         self._inner = inner
+        self._phase_generation = str(phase_generation or "")  # the dispatcher's token of this physical handoff
         self._attempt = attempt if type(attempt) is int and attempt >= 0 else None
         self._task_id = str(task_id or "")
         # None is absence (a task admitted without an address stamps none);
@@ -322,9 +323,9 @@ class TurnEventQueue:
         if not isinstance(data, dict) or str(data.get("task_id") or "") != self._task_id:
             return item
         if kind == "task_heartbeat":  # this worker's own size rides every task's beat, both lanes (memory admission)
-            from supervisor.conversation_lane import carrier_rss
+            from supervisor.conversation_lane import beat_rss
 
-            data["_carrier_rss"] = carrier_rss()
+            data["_carrier_rss"] = beat_rss(self._phase_generation)
         if self._on_frame is not None:
             try:
                 self._on_frame(kind, data)
@@ -417,7 +418,8 @@ def task_event_queue(inner: Any, task: Dict[str, Any], *, initiator: Any = "",
     endpoint = TurnEventQueue(inner, str(task.get("id") or ""), chat_id, initiator if conversation else "",
                               on_first_work if conversation else None, lineage=task,
                               direct_chat=bool(task.get("_is_direct_chat")), telemetry_only=not conversation,
-                              on_frame=on_frame, attempt=source_task_attempt(task))
+                              on_frame=on_frame, attempt=source_task_attempt(task),
+                              phase_generation=task.get("_phase_generation"))
     if endpoint.task_id:
         _TASK_ENDPOINTS[endpoint.task_id] = endpoint
     return endpoint

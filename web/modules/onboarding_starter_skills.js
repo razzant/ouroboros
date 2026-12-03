@@ -232,7 +232,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         const line = capital([say(true, 'install without a review'), say(false, 'are reviewed first')].filter(Boolean).join('; ')) + '.';
         const rows = state.rows.map((row) => `<span class="skills-starter-trust-row"><strong>${escapeHtml(sourceWords(row, false))}</strong>
             ${[['trusted', 'Install without review'], ['review', 'Review each skill']].map(([value, choice]) => `<button type="button" class="selection-pill${state.trust[row.id] === value ? ' active' : ''}" aria-pressed="${state.trust[row.id] === value ? 'true' : 'false'}" data-starter-trust="${escapeHtml(row.id)}" data-trust="${value}">${choice}</button>`).join('')}</span>`).join('');
-        return `<div class="skills-starter-trust"><p class="skills-starter-sub">${escapeHtml(line)} <button type="button" class="skills-starter-change" data-starter-trust-toggle aria-expanded="${state.trustOpen}">${state.trustOpen ? 'Hide' : 'Change'}</button></p>
+        return `<div class="skills-starter-trust"><p class="skills-starter-sub">${escapeHtml(line)} <button type="button" class="skills-starter-change ui-hit-area" data-starter-trust-toggle aria-expanded="${state.trustOpen}">${state.trustOpen ? 'Hide' : 'Change'}</button></p>
             ${state.trustOpen ? `${rows}<span class="skills-starter-sub">Suggested choices apply until you choose.</span>` : ''}</div>`;
     }
 

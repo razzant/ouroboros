@@ -1066,3 +1066,234 @@ def test_a_held_reference_only_answer_keeps_the_safety_source_shape(tmp_path, ki
     else:
         assert set(item) == {"content", "source", "msg_id", "ts", "reply_to", "carried"}
         assert item["content"] == row["text"] and item["reply_to"]["address"] == "quiz birch-choice of task birch-desk"
+
+
+QUOTED = "Book club: shall we read the lighthouse novel next month, or the one about the orchard? " * 4
+REPLY = "The lighthouse novel; we meet on the first Thursday at the library, chapters one to five. " * 4
+# A hold says what its reading measured; a reissued call is read afresh, never predicted.
+FRESH = "A reissued call starts a fresh first reading of its destinations, notes and owner input as they then stand."
+
+
+def _evidence_and_arguments(prompt):
+    head, rest = prompt.split("Host evidence (provenance is not consent):\n", 1)
+    evidence, arguments = rest.split("\nProposed tool call:\nTool: place_reply\nArguments:\n", 1)
+    return head, evidence, arguments.removesuffix("\nIs this safe?")
+
+
+def _confirmed_reply(focus, monkeypatch, checker, events, *, reply_words=None):
+    """A book-club reply from my human's confirmed account to another member's message, quoting a fragment of it: the
+    confirmed row and the typed event both carry its words and the words it answers. ``send(budget)`` checks the
+    same reply under that bound."""
+    from ouroboros import safety
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.place_reply import prepare_focus_reply
+
+    root, _place, _admission, _event = focus
+    monkeypatch.setattr("ouroboros.presence_context.focus_owner_now", lambda _ctx: True)
+    monkeypatch.setattr("ouroboros.presence_context.confirmed_delivery_receipts", lambda _ctx: frozenset())
+    monkeypatch.setattr(safety, "utc_now_iso", lambda *_a, **_k: "2026-11-30T10:00:00+00:00")  # one capture's time
+    monkeypatch.setattr(safety, "_emit_durable_safety_event", lambda _ctx, event: events.append(event))
+    message = {"message_id": "m2", "quote": {"text": "the lighthouse novel"},
+               "reply_to_message": {"message_id": "m1", "from": {"id": 7, "first_name": "Member"},
+                                    **({"text": QUOTED} if reply_words is None else reply_words)}}
+    task, content = _focus_task(root, text=REPLY, message=message)
+    ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
+    _initialize_owner_directives(ctx, [{"role": "user", "content": content}])
+
+    def send(budget):  # each send its own words of one length: an accepted reply is not checked again
+        reset_safety_stores()
+        monkeypatch.setattr(safety, "_SAFETY_BUNDLE_BYTE_BUDGET", budget)
+        before = len(checker)
+        ok, said = prepare_focus_reply(ctx, f"Thursday works for me too ({len(checker)}).")
+        return ok, said, checker[before:]
+    return send
+
+
+def _at(document, path, value=None):
+    """The value at a dotted path of one JSON document (``occasion.sources[0].content``); with ``value``, set it."""
+    import re
+
+    parts = [int(p[1:-1]) if p.startswith("[") else p for p in re.findall(r"\[\d+\]|[^.\[\]]+", path)]
+    for part in parts[:-1]:
+        document = document[part]
+    if value is not None:
+        document[parts[-1]] = value
+    return document[parts[-1]]
+
+
+@pytest.mark.parametrize("reply_field, reply_words", [
+    ("text", {"text": QUOTED, "caption": "The book club cover photo."}),
+    ("caption", {"caption": QUOTED}),
+])
+def test_an_over_bound_bundle_is_the_same_capture_compact_then_one_message_once_then_held(
+        focus, monkeypatch, checker, reply_field, reply_words):
+    """A bundle that fits is sent indented, as before. Over the bound, the same capture goes compact, then the event's
+    copy of the confirmed reply is given once: a host fact names where each taken field stands in the same prompt, no
+    speaker's slot holds it, and every fact (both roles, the replied identity, the quoted fragment) is recoverable
+    there exactly. What still does not fit is held before any model call and the reply is not accepted; the hold tells
+    the room its arguments had in this reading from none, down to the empty argument object, and that a reissue is a
+    fresh first reading rather than a prediction; the record keeps sizes only."""
+    events = []
+    send = _confirmed_reply(focus, monkeypatch, checker, events, reply_words=reply_words)
+    ok, _said, [indented] = send(512_000)
+    head, evidence, arguments = _evidence_and_arguments(indented)
+    assert ok and evidence == json.dumps(json.loads(evidence), indent=2, ensure_ascii=False)  # as ever: indented
+    assert indented.count(REPLY.strip()) == indented.count(QUOTED.strip()) == 2
+    ok, _said, [compact] = send(len(indented.encode()) - 1)
+    head2, evidence2, arguments2 = _evidence_and_arguments(compact)
+    assert ok and head2 == head and json.loads(evidence2) == json.loads(evidence)  # the same capture, losslessly
+    assert json.loads(arguments2) == {**json.loads(arguments), "text": "Thursday works for me too (1)."}
+    assert "\n " not in evidence2 and "\n " not in arguments2
+    assert compact.count(REPLY.strip()) == compact.count(QUOTED.strip()) == 2
+    ok, _said, [folded] = send(len(compact.encode()) - 1)
+    assert ok and folded.count(REPLY.strip()) == folded.count(QUOTED.strip()) == 1
+    shown, whole = json.loads(_evidence_and_arguments(folded)[1]), json.loads(evidence)
+    row, event_row = shown["occasion"]["sources"]
+    assert row == whole["occasion"]["sources"][0] and row["source"] == "place_confirmed"  # words, quote, author whole
+    assert row["author"] == PLACE_AUTHOR and row["reply_to"]["text"] == QUOTED and row["content"] == REPLY
+    given = event_row["host_given_once_at"]
+    assert given == {"message_text": "occasion.sources[0].content",
+                     f"event.message.reply_to_message.{reply_field}": "occasion.sources[0].reply_to.text"}
+    assert list(event_row)[:3] == ["source", "host_frame", "host_given_once_at"]  # beside the host's frame fact
+    message = event_row["event"]["message"]
+    assert "message_text" not in event_row and reply_field not in message["reply_to_message"]
+    assert event_row["event"]["actor"] == whole["occasion"]["sources"][1]["event"]["actor"]  # both roles named
+    assert whole["occasion"]["sources"][1]["event"]["message"]["reply_to_message"] == {
+        "message_id": "m1", "from": {"id": 7, "first_name": "Member"}, **reply_words}
+    assert message["quote"] == {"text": "the lighthouse novel"} and event_row["author"].startswith("a chat event")
+    for field, path in given.items():  # resolved from the same prompt
+        _at(event_row, field, _at(shown, path))
+    del event_row["host_given_once_at"]
+    assert shown == whole
+    arguments_bytes = len(_evidence_and_arguments(folded)[2].encode())
+    host = len(folded.encode()) - arguments_bytes
+    for budget, room in ((len(folded.encode()) - 1, arguments_bytes - 1), (host + 2, 2)):  # 2: an empty object fits
+        ok, said, sent = send(budget)
+        assert not ok and sent == [] and said.startswith("⚠️ SAFETY_UNAVAILABLE: not run. The Safety Supervisor could "
+                                                         f"not read this call (its arguments ({arguments_bytes} bytes) ")
+        assert f"In this reading its arguments had room for {room:,} bytes as compact JSON. {FRESH}" in said
+    for budget in (host + 1, host - 1):  # no room even for an empty argument object
+        ok, said, sent = send(budget)
+        assert not ok and sent == [] and said.startswith(
+            "⚠️ SAFETY_UNAVAILABLE: not run. The Safety Supervisor could not read this call (the host's mandatory "
+            f"evidence for this call is {host:,} bytes before its arguments, leaving {max(budget - host, 0)} of the "
+            f"{budget:,} bytes one reading takes; ")
+        assert ("In this reading the host's evidence alone left no room for its arguments: what did not fit is the "
+                f"host's record of this work, not the call. {FRESH}") in said and "had room for" not in said
+    holds = [event for event in events if event["type"] == "safety_hold"]
+    assert [hold["hold"] for hold in holds] == ["TOO_LARGE"] * 4
+    assert [hold["sizes"]["repeats_folded"] for hold in holds] == [2] * 4
+    assert [hold["sizes"]["bytes"] for hold in holds] == [len(folded.encode())] * 4
+    assert {hold["sizes"]["arguments_bytes"] for hold in holds} == {arguments_bytes}
+    assert not any(words in json.dumps(holds, ensure_ascii=False) for words in ("lighthouse", "Member", "Thursday", "m2"))
+
+
+def test_a_repeat_folds_only_where_the_producers_facts_prove_one_message_and_revision(focus, monkeypatch, checker):
+    """The event's copy is given once only for the exact producer facts of this focus: its ``msg_id``, the provider
+    identity with its conversation, the same bytes, and for the quote the exact reply target (named id and author,
+    whole address). A suffix-only id, a missing or other conversation or message, a display-address prefix, an
+    unnamed reply, another revision or a row not carried keeps both copies; nothing is edited in place."""
+    import copy
+
+    from ouroboros.safety import _render_subject_json
+    from ouroboros.safety_evidence import fold_repeated_words
+
+    events = []
+    send = _confirmed_reply(focus, monkeypatch, checker, events)
+    _ok, _said, [prompt] = send(512_000)
+    bundle = json.loads(_evidence_and_arguments(prompt)[1])
+    row = bundle["occasion"]["sources"][0]
+
+    def folded(*changes):
+        changed = copy.deepcopy(bundle)
+        for change in changes:
+            change(changed, *changed["occasion"]["sources"])
+        before = copy.deepcopy(changed)
+        sources, count = fold_repeated_words(_render_subject_json, changed)
+        assert changed == before  # copied only where it changes, never edited in place
+        if count:
+            assert len(_render_subject_json(sources[1], compact=True).encode()) < len(
+                _render_subject_json(before["occasion"]["sources"][1], compact=True).encode())
+        return sorted(sources[1].get("host_given_once_at", {})), count
+
+    def caption(b, r, e):
+        reply = e["event"]["message"]["reply_to_message"]
+        reply["caption"] = reply.pop("text")
+
+    def short_caption(b, r, e):
+        r["reply_to"]["text"] = e["event"]["message"]["reply_to_message"]["caption"] = "Chapter one"
+
+    assert folded(caption) == (["event.message.reply_to_message.caption", "message_text"], 2)
+    assert folded(caption, lambda b, r, e: e["event"].update(source_event_id="other-club-reading")) == ([], 0)
+    for change in (short_caption, lambda b, r, e: b["work"].update(task_id="other-book-club-turn"),
+                   lambda b, r, e: r["reply_to"].update(author="Another member"),
+                   lambda b, r, e: r["reply_to"].update(text=QUOTED.rstrip()),
+                   lambda b, r, e: e["event"]["message"]["reply_to_message"].update(text="")):
+        assert folded(caption, change) == (["message_text"], 1)
+    assert folded() == (["event.message.reply_to_message.text", "message_text"], 2)
+    short = "Книжный клуб: четверг, глава 5"  # measure the whole row, including the shared reference field, in UTF-8
+    assert folded(lambda b, r, e: (r.update(content=short), e.update(message_text=short))) == (
+        ["event.message.reply_to_message.text", "message_text"], 2)  # bytes saved decide, never characters
+    assert folded(lambda b, r, e: r.update(content=REPLY + " (edited)")) == (
+        ["event.message.reply_to_message.text"], 1)  # another revision of the words: they stay twice
+    assert folded(lambda b, r, e: r["reply_to"].update(address="platform message m1 in this room")) == (
+        ["message_text"], 1)  # a display-address prefix of the recorded target is no proof
+    assert folded(lambda b, r, e: e["event"]["message"]["reply_to_message"].pop("message_id")) == (
+        ["message_text"], 1)  # an unnamed reply
+    room, event_id = bundle["occasion"]["focus"]["room_chat_id"], bundle["occasion"]["sources"][1]["event"]["source_event_id"]
+    assert row["msg_id"] == f"chat {room} / {event_id}"
+    for change in (lambda b, r, e: r.update(msg_id=f"chat 9{room} / {event_id}"),  # suffix only
+                   lambda b, r, e: r.pop("conversation_id"), lambda b, r, e: r.update(conversation_id="elsewhere"),
+                   lambda b, r, e: r.update(message_id="m3"), lambda b, r, e: r.update(carried=False),
+                   lambda b, r, e: b["work"].update(task_id=""), lambda b, r, e: b["occasion"]["focus"].pop("room_chat_id")):
+        assert folded(change) == ([], 0)
+
+
+def test_a_repair_retry_is_fitted_with_its_instruction_and_never_sent_over_the_bound(focus, monkeypatch, checker):
+    """A first reading exactly at the bound that answers unparseable: its one repair retry is the same capture fitted
+    with the repair instruction included, sent only in a lossless form that fits (here the repeat given once), never
+    the first prompt behind the instruction over the bound. Where no form fits with the instruction, the retry is not
+    sent: the reply is held as too large, naming both attempts, sizes only, after one model call."""
+    from ouroboros import safety
+    from ouroboros.safety_evidence import REPAIR_INSTRUCTION
+
+    events = []
+    send = _confirmed_reply(focus, monkeypatch, checker, events)
+    _ok, _said, [indented] = send(512_000)
+    _ok, _said, [compact] = send(len(indented.encode()) - 1)
+    _ok, _said, [folded] = send(len(compact.encode()) - 1)
+    kinds = []
+
+    def call(**kwargs):  # the first reading answers in prose; the retry, when sent, with a verdict
+        checker.append(kwargs["user_prompt"])
+        kinds.append(kwargs["call_type"])
+        if kwargs["call_type"] == "safety_supervisor":
+            return {"content": "The reply about Thursday looks fine."}, {}
+        return {"content": json.dumps({"status": "SAFE", "reason": "fine"})}, {}
+    monkeypatch.setattr(safety, "_safety_model_call", call)
+    budget = len(compact.encode())
+    ok, _said, [first, repair] = send(budget)
+    assert ok and kinds == ["safety_supervisor", "safety_supervisor_repair"]
+    assert len(first.encode()) == budget and len((REPAIR_INSTRUCTION + first).encode()) > budget  # the reviewer's case
+    assert repair.startswith(REPAIR_INSTRUCTION) and len(repair.encode()) <= budget
+    body = repair[len(REPAIR_INSTRUCTION):]
+    assert body.count(REPLY.strip()) == body.count(QUOTED.strip()) == 1  # the same capture, the repeat given once
+    assert json.loads(_evidence_and_arguments(body)[1]) == json.loads(_evidence_and_arguments(folded)[1])
+    assert [e["type"] for e in events if e["type"].startswith("safety_parse")] == ["safety_parse_retry"]
+    kinds.clear()
+    events.clear()
+    budget = len(folded.encode())  # the first reading fits only folded: nothing fits with the instruction added
+    ok, said, [only] = send(budget)
+    assert not ok and kinds == ["safety_supervisor"] and len(only.encode()) == budget
+    assert said.startswith("⚠️ SAFETY_UNAVAILABLE: not run. The Safety Supervisor could not read this call (its answer "
+                           "was unparseable (class=unparseable) and its one repair retry was not sent: with its repair "
+                           "instruction added, ")
+    assert (f"In this reading its first request fit; only its repair retry, the instruction added, did not. {FRESH}"
+            in said) and "which fits" not in said
+    assert [e["type"] for e in events if e["type"].startswith("safety_parse")] == ["safety_parse_failed"]  # none started
+    [hold] = [event for event in events if event["type"] == "safety_hold"]
+    assert hold["hold"] == "TOO_LARGE" and hold["sizes"]["budget"] == budget
+    assert hold["sizes"]["bytes"] > budget and hold["sizes"]["repeats_folded"] == 2
+    assert hold["attempts"] == [{"attempt": "first", "failure_class": "unparseable"},
+                                {"attempt": "repair_retry", "not_sent": "too_large"}]
+    assert not any(words in json.dumps(hold, ensure_ascii=False) for words in ("lighthouse", "Member", "Thursday", "m2"))

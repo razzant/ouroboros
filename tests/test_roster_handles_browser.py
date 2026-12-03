@@ -88,7 +88,8 @@ def test_every_agent_is_named_by_its_route_at_any_roster_size(role_ui, count, wi
     text = level.inner_text()
     assert "fast-scout" not in text and "_copy_" not in text and "Subagent " not in text
     assert level.locator(".agents-card-title").nth(0).inner_text().strip() == f"{count} agent{'' if count == 1 else 's'}"
-    assert level.locator('[data-agents-filter="reviewers"]').inner_text().strip() == f"Reviewers {len(marked)}"
+    # A chip's words and count as read (flex items: innerText breaks the line between them).
+    assert " ".join(level.locator('[data-agents-filter="reviewers"]').inner_text().split()) == f"Reviewers {len(marked)}"
     assert level.locator("[data-entry-id] .agent-chip", has_text="Reviewer").count() == len(marked)
     assert heads.locator("[data-entry-switch]").evaluate_all("els => els.every(e => e.checked)")
     add = level.locator("[data-subagent-add]")
@@ -172,7 +173,8 @@ def test_full_hints_dismiss_after_an_outside_touch_and_page_return(role_ui, them
     ui["page"] = page
     page.add_init_script(f"localStorage.setItem('ouroboros.theme', '{theme}')")
     roles.open_agents(ui)
-    assert _level(page).locator('[data-agents-filter="off"]').inner_text().strip() == f"Off {len(OFF)}"
+    # A chip's words and count as read (flex items: innerText breaks the line between them).
+    assert " ".join(_level(page).locator('[data-agents-filter="off"]').inner_text().split()) == f"Off {len(OFF)}"
     scope = roles.open_agent(ui, 'fast-scout', fresh=False) if action == 'duplicate' else _level(page)
     control = scope.locator(f'[data-subagent-{action}]')
     control.scroll_into_view_if_needed()
@@ -362,7 +364,8 @@ def test_two_marked_twins_are_a_repeated_review_and_say_so(role_ui):
     _level(page).locator("[data-entry-id]").nth(1).wait_for(state="visible")
     saved = _saved(ui)
     assert [(row["route"]["target_id"], row.get("review_eligible")) for row in saved] == [("codex=gpt-test-0", True)] * 2
-    assert _level(page).locator('[data-agents-filter="reviewers"]').inner_text().strip() == "Reviewers 2"
+    # A chip's words and count as read (flex items: innerText breaks the line between them).
+    assert " ".join(_level(page).locator('[data-agents-filter="reviewers"]').inner_text().split()) == "Reviewers 2"
 
 
 def test_twins_saved_earlier_are_hinted_and_a_switch_elsewhere_is_still_sent(role_ui):
@@ -398,7 +401,8 @@ def test_a_switched_off_reviewer_keeps_its_mark_and_leaves_the_pool(role_ui):
     head = level.locator('[data-entry-id="fast-scout"]')
     assert not head.locator("[data-entry-switch]").is_checked()
     assert head.locator(".agent-chip", has_text="Reviewer").count() == 1
-    assert [chip.inner_text().strip() for chip in level.locator("[data-agents-filter]").all()][:3] == [
+    # A chip's words and count as read (flex items: innerText breaks the line between them).
+    assert [" ".join(chip.inner_text().split()) for chip in level.locator("[data-agents-filter]").all()][:3] == [
         "All 3", "Reviewers 2", "Off 1"]
     # The roster's own switch off: one write, and the page says what still reviews.
     level.locator('[data-setting-row="OUROBOROS_SUBAGENTS"] .ui-switch').click()

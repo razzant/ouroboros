@@ -9,7 +9,7 @@
    WHEN a card mounts or stops; this module only renders and reads the controls.
    Declarative cards are host-drawn and get only the menu's arrangement. */
 
-import { PAGE_ICONS } from './page_icons.js';
+import { PAGE_ICONS, SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { widgetKey } from './widget_list.js';
 import { frameHeight, setFrameHeight } from './widget_module.js';
@@ -142,7 +142,7 @@ export function renderWidgetCardParts(tab, { contributionVisibility = [] } = {})
         <button type="button" class="btn btn-primary btn-sm" data-widget-power>Start</button>` : '';
     const stop = framed ? item('data-widget-stop hidden', 'Stop', 'menuitem') : '';
     const menu = `<div class="skills-card-menu">
-            <button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="Widget options" aria-haspopup="menu" aria-expanded="false" data-widget-menu-trigger>⋮</button>
+            <button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="Widget options" title="Widget options" aria-haspopup="menu" aria-expanded="false" data-widget-menu-trigger>${SHELL_ICONS.more}</button>
             <dialog class="skills-card-menu-dialog ui-popup" role="menu" aria-label="Widget options">${moves}${policy}${composer}${sizes}${heights}${framed ? `<div role="group" aria-label="Run">${stop}<p class="widgets-menu-note" data-widget-fault-details hidden></p></div>` : ''}${remove}</dialog>
         </div>`;
     return { run: power, menu };

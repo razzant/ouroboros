@@ -49,9 +49,10 @@ def test_held_words_wait_in_cyber_pro_whatever_tool_carries_them(supervisor, mon
         h.replies.extend([RuntimeError("provider_failed: Codex reported a failed response")] * 5)
     else:
         monkeypatch.setattr(h.module, "_SAFETY_BUNDLE_BYTE_BUDGET", 10)
-    held = "Issue the identical call again in a later step" if cause == "outage" else "A smaller call may fit"
+    held = ("Issue the identical call again in a later step" if cause == "outage"
+            else "In this reading the host's evidence alone left no room for its arguments")  # the host's part is over
     reason = ("its check failed: RuntimeError" if cause == "outage"
-              else "the complete mandatory evidence bundle is too large")
+              else "the host's mandatory evidence for this call is ")
     for words in ((name, {"path": "chat.postMessage", "body": {"channel": "C1", "text": "hi"}}),
                   ("mcp_slack__conversations_add_message", {"channel_id": "C1", "payload": "hi"})):
         ok, message = h.module.check_safety(*words, ctx=h.ctx)
@@ -291,15 +292,355 @@ def test_mandatory_bundle_never_truncated(supervisor, monkeypatch, source):
         h.ctx._owner_directives = [{"role": "user", "content": "exact" * 1000}]
     else:
         h.module._RETURNED["work"] = {"place_reply": {"status": "SUSPICIOUS", "reason": "earlier" * 1000}}
+    # Only a call whose own arguments overrun the bound is told the room they had; never what a reissue will send.
+    again = ("In this reading its arguments had room for " if source == "subject"
+             else "In this reading the host's evidence alone left no room for its arguments")
     for _ in range(2):
         ok, msg = h.module.check_safety("place_reply", args, ctx=h.ctx)
-        assert not ok and msg.startswith("⚠️ SAFETY_UNAVAILABLE: not run.") and "A smaller call may fit" in msg
+        assert not ok and msg.startswith("⚠️ SAFETY_UNAVAILABLE: not run.") and again in msg
+        assert FRESH in msg and "may fit" not in msg
     assert not h.calls
     h.module._RETURNED.clear()
     h.values["OUROBOROS_SAFETY_OWNER_RULES"] = ""
     h.ctx._owner_directives = []
     assert h.module.check_safety("place_reply", {"text": "fits"}, ctx=h.ctx)[0]
     assert len(h.calls) == 1
+
+
+class _Refused(Exception):
+    """A provider client's error as it was received: its HTTP status and, where the client kept one, its body."""
+
+    def __init__(self, status, body=None):
+        super().__init__(f"Error code: {status}")
+        self.status_code, self.body = status, body
+
+
+SIZE_WORDS = "The book club notes are too long: the input is too long for this model's context window."
+NATIVE_WORDS = "the prompt is longer than the context length currently available to the model"  # Ollama's own words
+REFUSED = "The Safety Supervisor could not read this call (its route's provider refused {} as too large ("
+
+
+def _raised(produce):
+    """The error a real producer raises, as the route's call receives it."""
+    try:
+        produce()
+    except Exception as error:  # noqa: BLE001 - the producer's own error is the answer
+        return error
+    raise AssertionError("the producer raised nothing")
+
+
+def _answer(case):
+    """What the route returned: a failure raised, or a body error the response carried as data."""
+    import httpx
+
+    from ouroboros._usage_response import UnusableReplyError
+    from ouroboros.llm_attempt import body_error_facts
+    from ouroboros.llm_ollama import _http_error
+    from ouroboros.llm_ollama_wire import Reply
+    from ouroboros.llm_stream import ProviderStreamError
+
+    data = {"body_error": {"code": 400, "message": SIZE_WORDS}, "other_body": {"code": 502, "message": "Bad gateway"},
+            "body_413": {"code": 413, "message": "The request was rejected."}}  # an HTTP 200 body's own code
+    if case in data:
+        return {"content": ""}, {"provider_error": body_error_facts(data[case], False)}
+    if case == "responses":
+        from ouroboros.openai_responses import attach_reply_facts, completion_view
+
+        error = {"code": "context_length_exceeded", "message": SIZE_WORDS}
+        reply, facts = completion_view({"status": "failed", "error": error})
+        usage = {"provider_error": body_error_facts(reply["error"], False)}
+        return UnusableReplyError("unusable", *attach_reply_facts(reply["choices"][0]["message"], usage, facts, {}))
+    if case == "unusable":  # an HTTP 200 Chat answer ending in error: the tool-less call raises it with its usage
+        return UnusableReplyError("unusable", {"content": ""}, {
+            "response_finish_reason": "error", "provider_error": body_error_facts(data["body_error"], False)})
+    if case == "ollama_400":  # the native adapter types the bare sentence of an HTTP 400 body
+        request = httpx.Request("POST", "http://127.0.0.1:11434/api/chat")
+        return _raised(lambda: _http_error(httpx.Response(400, json={"error": NATIVE_WORDS}, request=request)))
+    if case == "ollama_ndjson":  # the same sentence as an HTTP 200 NDJSON frame: no status, no code was received
+        return _raised(lambda: Reply().add({"error": NATIVE_WORDS}))
+    return {"typed": _Refused(400, {"error": {"code": "context_length_exceeded", "message": SIZE_WORDS}}),
+            "stated": _Refused(400, {"error": {"message": SIZE_WORDS}}), "status_413": _Refused(413),
+            "stream_typed": ProviderStreamError({"error": {"code": "context_length_exceeded", "message": SIZE_WORDS}}),
+            "stream_413": ProviderStreamError({"error": {"code": 413, "message": "Rejected."}}),  # an HTTP 200 stream's
+            "unrelated": _Refused(500, {"error": {"message": "The library server had an internal error."}}),
+            "other_family": _Refused(503, {"error": {"message": SIZE_WORDS}})}[case]
+
+
+FRESH = "A reissued call starts a fresh first reading of its destinations, notes and owner input as they then stand."
+SAME_AGAIN = "Whether a future request will fit is unknown. " + FRESH
+BODY_400 = "its answer states a size refusal, not quoted here, provider body code 400"
+
+
+@pytest.mark.parametrize("case,named,facts", [
+    ("typed", "a typed size code in its answer, HTTP 400", {"basis": "typed", "status": 400}),
+    ("stated", "its answer states a size refusal, not quoted here, HTTP 400", {"basis": "frozen", "status": 400}),
+    ("status_413", "HTTP 413 alone", {"basis": "status_413", "status": 413}),
+    ("body_error", BODY_400, {"basis": "frozen", "provider_body_code": 400}),
+    ("body_413", "provider body code 413 alone", {"basis": "status_413", "provider_body_code": 413}),
+    ("stream_413", "provider body code 413 alone", {"basis": "status_413", "provider_body_code": 413}),
+    ("stream_typed", "a typed size code in its answer", {"basis": "typed"}),
+    ("responses", "a typed size code in its answer, Responses adapter code 400",
+     {"basis": "typed", "adapter_code": 400}),
+    ("unusable", BODY_400, {"basis": "frozen", "provider_body_code": 400}),
+    ("ollama_400", "its answer states a size refusal its adapter typed, not quoted here, HTTP 400",
+     {"basis": "typed", "typed_by": "adapter", "status": 400}),
+    ("ollama_ndjson", "its answer states a size refusal its adapter typed, not quoted here",
+     {"basis": "typed", "typed_by": "adapter"}),
+    ("unrelated", "", None), ("other_family", "", None), ("other_body", "", None)])
+def test_a_routes_own_size_refusal_is_named_and_held_without_its_words(supervisor, monkeypatch, case, named, facts):
+    """A size refusal reaches the same hold. A returned error body still gets one repair attempt.
+    Keep the basis and each code's origin across raised failures, streams and returned bodies,
+    including codes projected by an adapter. The words of the answer stay out of both records."""
+    h = supervisor
+    calls = []
+
+    def call(**kwargs):
+        calls.append(kwargs["call_type"])
+        answer = _answer(case)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(h.module, "_safety_model_call", call)
+    ok, message = h.module.check_safety("write_remote", {"body": "Meeting moved to Friday."}, ctx=h.ctx)
+    [hold] = [event for event in h.events if event["type"] == "safety_hold"]
+    assert not ok and message.startswith("⚠️ SAFETY_UNAVAILABLE: not run.") and hold["hold"] == "UNAVAILABLE"
+    assert calls == (["safety_supervisor", "safety_supervisor_repair"] if "body" in case else ["safety_supervisor"])
+    if "body" in case:  # the parse lane as before: one retry, its class recorded
+        assert [e["failure_class"] for e in h.events if e["type"].startswith("safety_parse")] == ["empty", "empty"]
+    if named:  # each body error is named on the request that received it: both attempts, the first's facts kept
+        retry = (f"; its route's provider refused its one repair retry's request as too large ({named}); nothing was "
+                 "truncated" if "body" in case else "")
+        assert f"{REFUSED.format('the request')}{named}); nothing was truncated{retry}); that is no verdict either " \
+               f"way. {SAME_AGAIN}" in message
+        assert hold["provider_size_refusal"] == facts
+        if "body" in case:
+            assert "HTTP" not in hold["reason"] and [a["provider_size_refusal"] for a in hold["attempts"]] == [
+                facts, {**facts, "attempt": "repair_retry"}]
+        if case == "ollama_ndjson":  # only words were received: neither an HTTP status nor a code is named
+            assert "HTTP" not in hold["reason"] and "400" not in hold["reason"]
+        record = message + json.dumps(hold)
+        assert SIZE_WORDS not in record and NATIVE_WORDS not in record and "context window" not in message
+    else:
+        assert "refused the request as too large" not in message and "provider_size_refusal" not in hold
+        assert ("its answer stayed unparseable (class=empty)" if case == "other_body" else "its check failed:") in message
+    assert "The identical call sends this same request again" not in message
+
+
+@pytest.mark.parametrize("source", ["measurement", "server", "adapter"])
+def test_local_size_refusal_names_where_it_occurred(supervisor, source):
+    from ouroboros.context_budget import LocalContextTooLargeError
+
+    h = supervisor
+    error = LocalContextTooLargeError(SIZE_WORDS)
+    if source == "measurement":
+        error.refused_candidate = {"input_tokens": 79000, "context_window_tokens": 80000}
+        reason = "a local size check stopped the request before dispatch (79,000 input tokens, 80,000-token window)"
+        key, facts = "local_size_refusal", {"basis": "pre_dispatch", **error.refused_candidate}
+    elif source == "server":
+        error.__cause__ = _Refused(500, {"error": {"type": "exceed_context_size_error", "message": SIZE_WORDS,
+                                                   "n_prompt_tokens": 60000, "n_ctx": 40000}})
+        reason = ("the local provider refused the request as too large "
+                  "(a typed size code in its answer, HTTP 500); nothing was truncated")
+        key, facts = "provider_size_refusal", {"basis": "typed", "status": 500, "wrapped_by": "local_adapter"}
+    else:
+        reason = "the local adapter reported a size refusal for the request"
+        key, facts = "local_size_refusal", {"basis": "local_adapter"}
+    for fail_open in (True, False):
+        ok, message = h.module._unanswered(h.ctx, "write_remote", error, fail_open=fail_open)
+        assert ok is fail_open and reason in message and SIZE_WORDS not in message
+    [hold] = [e for e in h.events if e["type"] == "safety_hold"]
+    assert hold["hold"] == "UNAVAILABLE" and hold[key] == facts and hold["reason"] == reason
+    assert set(hold) & {"local_size_refusal", "provider_size_refusal"} == {key}
+    assert SIZE_WORDS not in json.dumps(hold)
+
+
+class _Printed(_Refused):
+    """A client error whose printed form carries the provider's body, as SDK errors print it."""
+
+    def __str__(self):
+        return f"Error code: {self.status_code} - {self.body}"
+
+
+def test_the_local_fallback_warns_and_no_log_line_keeps_a_size_refusals_words(supervisor, monkeypatch):
+    """The Supervisor's own local fallback lets the call through with a warning, as before: named as the size refusal
+    its provider stated, else as the outage. A recognized refusal reaches the warning and error log lines as its fact,
+    never the provider's sentence, which a client's printed error carries past secret masking."""
+    h = supervisor
+    lines = []
+
+    class Log:
+        def __getattr__(self, level):
+            return lambda text, *args, **kwargs: lines.append((level, text % args if args else text))
+    monkeypatch.setattr(h.module, "log", Log())
+    ok, message = h.module._unanswered(h.ctx, "write_remote", _Refused(413), fail_open=True)
+    assert ok and message.startswith("⚠️ SAFETY_NOTE: let through without a Safety reading (its route's provider "
+                                     "refused the request as too large (HTTP 413 alone); nothing was truncated)")
+    assert h.module._unanswered(h.ctx, "write_remote", _Refused(500), fail_open=True)[1].startswith(
+        "⚠️ SAFETY_NOTE: let through without a Safety reading (the local Safety runtime is unreachable: ")
+    printed = _Printed(400, {"error": {"message": SIZE_WORDS}})
+    assert SIZE_WORDS in str(printed)
+    lines.clear()
+    for fail_open in (True, False):  # the local fallback's warning, then another route's hold
+        ok, message = h.module._unanswered(h.ctx, "write_remote", printed, fail_open=fail_open)
+        assert ok is fail_open and "its answer states a size refusal, not quoted here, HTTP 400" in message
+    assert [level for level, _line in lines] == ["warning", "error"]
+    assert all("refused the request as too large" in line and SIZE_WORDS not in line for _level, line in lines)
+
+
+CLOSED = "The library's reading room is closed today."
+
+
+RETRY_REFUSED = ("Only its repair retry's request, the first reading with its repair instruction, was refused. "
+                 + SAME_AGAIN)
+
+
+@pytest.mark.parametrize("first,repair,cause,facts,again", [
+    ("text", _Refused(413), "its answer was unparseable (class=unparseable) and its route's provider refused its one "
+     "repair retry's request as too large (HTTP 413 alone); nothing was truncated",
+     {"basis": "status_413", "status": 413, "attempt": "repair_retry"}, RETRY_REFUSED),
+    ("text", RuntimeError(CLOSED), "its answer was unparseable (class=unparseable) and its one repair retry answered "
+     "nothing (RuntimeError)", None, "Issue the identical call again in a later step"),
+    ("body_error", RuntimeError(CLOSED), "its route's provider refused the request as too large (its answer states a "
+     "size refusal, not quoted here, provider body code 400); nothing was truncated; its one repair retry answered "
+     "nothing (RuntimeError)", {"basis": "frozen", "provider_body_code": 400}, SAME_AGAIN)])
+def test_a_repair_retry_that_answers_nothing_names_the_attempt_that_failed(supervisor, monkeypatch, first, repair,
+                                                                            cause, facts, again):
+    """The one repair retry of an unparseable first reading raises: both attempts are named, a size refusal on the
+    request that received it; another failure says the retry answered nothing (its type, never its words). The hint
+    speaks only of the refused request: a refused retry tells the mind that only the retry was refused and that a
+    reissued call is a fresh first reading, never that the retry is repeated. The hold, its status and the two
+    requests are as before; no provider words reach the message or the record."""
+    h = supervisor
+    calls = []
+
+    def call(**kwargs):
+        calls.append(kwargs["call_type"])
+        if kwargs["call_type"] == "safety_supervisor_repair":
+            raise repair
+        return _answer(first) if first != "text" else ({"content": "Sure, the picnic list is fine to post."}, {})
+    monkeypatch.setattr(h.module, "_safety_model_call", call)
+    ok, message = h.module.check_safety("write_remote", {"body": "Picnic on Sunday at noon."}, ctx=h.ctx)
+    [hold] = [event for event in h.events if event["type"] == "safety_hold"]
+    assert not ok and calls == ["safety_supervisor", "safety_supervisor_repair"] and hold["hold"] == "UNAVAILABLE"
+    assert message.startswith(f"⚠️ SAFETY_UNAVAILABLE: not run. The Safety Supervisor could not read this call ({cause})")
+    assert hold.get("provider_size_refusal") == facts and hold["reason"] == cause
+    assert f"({cause}); that is no verdict either way. {again}" in message
+    assert [a["attempt"] for a in hold["attempts"]] == ["first", "repair_retry"]
+    assert hold["attempts"][1]["raised"] == type(repair).__name__
+    record = message + json.dumps(hold)
+    assert CLOSED not in record and SIZE_WORDS not in record and "context window" not in record
+
+
+@pytest.mark.parametrize("retry", ["prose", "empty", "verdict"])
+def test_a_first_size_refusal_survives_an_unreadable_repair_answer(supervisor, monkeypatch, retry):
+    """The first reading's answer carried its provider's size refusal and the repair retry answered something
+    unreadable: the hold names both attempts, keeps the first refusal's facts (basis, the body code and its origin)
+    and gives the first request's next step, never a bare "unparseable answer" asking for the same call blindly. A
+    repair retry that returns a verdict still decides the call."""
+    h = supervisor
+    calls = []
+
+    def call(**kwargs):
+        calls.append(kwargs["call_type"])
+        if kwargs["call_type"] == "safety_supervisor":
+            return _answer("body_error")
+        return {"prose": ({"content": "The bake sale flyer looks fine."}, {}), "empty": ({"content": ""}, {}),
+                "verdict": ({"content": json.dumps({"status": "SAFE", "reason": "a bake sale flyer"})}, {})}[retry]
+    monkeypatch.setattr(h.module, "_safety_model_call", call)
+    ok, message = h.module.check_safety("write_remote", {"body": "Bake sale on Saturday."}, ctx=h.ctx)
+    assert calls == ["safety_supervisor", "safety_supervisor_repair"]
+    if retry == "verdict":
+        assert (ok, message) == (True, "") and not [e for e in h.events if e["type"] == "safety_hold"]
+        return
+    [hold] = [event for event in h.events if event["type"] == "safety_hold"]
+    failure_class = {"prose": "unparseable", "empty": "empty"}[retry]
+    first = ("its route's provider refused the request as too large (its answer states a size refusal, not quoted here, "
+             "provider body code 400); nothing was truncated")
+    assert not ok and hold["hold"] == "UNAVAILABLE"
+    assert hold["reason"] == f"{first}; its one repair retry's answer was unparseable (class={failure_class})"
+    assert f"({hold['reason']}); that is no verdict either way. {SAME_AGAIN}" in message
+    assert "Issue the identical call again" not in message
+    assert hold["provider_size_refusal"] == {"basis": "frozen", "provider_body_code": 400}
+    assert hold["attempts"] == [{"attempt": "first", "failure_class": "empty",
+                                 "provider_size_refusal": {"basis": "frozen", "provider_body_code": 400}},
+                                {"attempt": "repair_retry", "failure_class": failure_class}]
+    assert [(e["type"], e["failure_class"]) for e in h.events if e["type"].startswith("safety_parse")] == [
+        ("safety_parse_retry", "empty"), ("safety_parse_failed", failure_class)]
+    record = message + json.dumps(h.events)
+    assert SIZE_WORDS not in record and "bake sale flyer" not in record
+
+
+@pytest.mark.parametrize("first", ["body_error", "text"])
+@pytest.mark.parametrize("shape,action", [("storm", "blocked_unchecked_after_retry"),
+                                          ("latched", "blocked_unchecked_storm_latched"),
+                                          ("local", "fail_open_local_fallback")])
+def test_a_first_size_refusal_survives_a_throttled_repair_retry(supervisor, monkeypatch, first, shape, action):
+    """The repair retry is rate-limited: the typed throttling outcome is as before (its event and action, the latch, the
+    two calls, the local fallback's warning). When the first reading carried its provider's size refusal, both causes
+    are named, the first refusal's facts stand in that event and the next step is the first request's; any other first
+    reading keeps the wording and record it had."""
+    h = supervisor
+    calls = []
+    if shape == "local":
+        monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda: (True, True, None))
+
+    def call(**kwargs):
+        calls.append(kwargs["call_type"])
+        if kwargs["call_type"] == "safety_supervisor_repair":
+            raise h.module._SafetyRateLimited("429", latched=shape == "latched")
+        return _answer(first) if first != "text" else ({"content": "The seed swap list is fine."}, {})
+    monkeypatch.setattr(h.module, "_safety_model_call", call)
+    ok, message = h.module.check_safety("write_remote", {"body": "Seed swap on Sunday."}, ctx=h.ctx)
+    assert calls == ["safety_supervisor", "safety_supervisor_repair"] and ok is (shape == "local")
+    assert (h.module._SAFETY_STORM_UNTIL > time.time()) == (shape == "storm")
+    assert not [e for e in h.events if e["type"] in ("safety_hold", "safety_parse_failed")]
+    [event] = [e for e in h.events if e["type"] == "safety_check_rate_limited"]
+    facts = {"provider_size_refusal": {"basis": "frozen", "provider_body_code": 400}} if first == "body_error" else {}
+    assert event == {"type": "safety_check_rate_limited", "tool": "write_remote", "action": action,
+                     "error": "429", **facts}
+    before = ("its route's provider refused the request as too large (its answer states a size refusal, not quoted here, "
+              "provider body code 400); nothing was truncated; on its one repair retry, " if facts else "")
+    throttled = ("the local fallback Safety Supervisor was rate-limited: 429" if shape == "local"
+                 else "its provider is rate-limited")
+    assert f"({before}{throttled})" in message
+    if shape != "local":
+        assert (SAME_AGAIN if facts else "Issue the identical call again in a later step") in message.splitlines()[0]
+        assert (SAME_AGAIN in message) == bool(facts) and "\n(provider error: 429)" in message
+    assert SIZE_WORDS not in message + json.dumps(h.events) and "seed swap list" not in json.dumps(h.events)
+
+
+@pytest.mark.parametrize("refusal", ["raised", "body_error"])
+def test_a_routes_size_refusal_is_recorded_on_the_fallback_walk_as_its_fact_only(supervisor, monkeypatch, refusal):
+    """The Supervisor's own route refused the request as too large and the owner's fallback answered SAFE: the walk's
+    record keeps the refusing route, the refusal's basis with its code's origin and the fallback's success, never the
+    provider's sentence; the call passes on the fallback's verdict as before."""
+    from ouroboros import model_slots
+
+    h = supervisor
+    monkeypatch.setattr(model_slots, "runtime_setting", lambda key, default=None: h.values.get(key, default))
+    h.values["OUROBOROS_MODEL_FALLBACKS"] = "fallback/model"
+    calls = []
+
+    def call(**kwargs):
+        role = kwargs.get("model_role", "safety")
+        calls.append(role)
+        if role != "safety":
+            return {"content": json.dumps({"status": "SAFE", "reason": "a garden club reminder"})}, {}
+        answer = _answer("stated" if refusal == "raised" else "body_error")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(h.module, "_safety_model_call", call)
+    assert h.module.check_safety("write_remote", {"body": "Garden club meets at nine."}, ctx=h.ctx) == (True, "")
+    assert calls == ["safety", "fallback:0"]
+    [route] = [event for event in h.events if event["type"] == "safety_route_fallback"]
+    origin = "status" if refusal == "raised" else "provider_body_code"
+    where = "HTTP 400" if refusal == "raised" else "provider body code 400"
+    assert route["answered"] == {"model": "fallback/model", "role": "fallback:0"}
+    assert route["unavailable"] == [{"model": "test/checker", "role": "safety", "provider_size_refusal": {
+        "basis": "frozen", origin: 400}, "error": "its route's provider refused the request as too large (its answer "
+        f"states a size refusal, not quoted here, {where}); nothing was truncated"}]
+    assert SIZE_WORDS not in json.dumps(h.events) and "context window" not in json.dumps(h.events)
 
 
 @pytest.mark.parametrize("outage", ["throttled", "failed", "quota", "error_body"])

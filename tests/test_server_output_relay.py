@@ -600,6 +600,10 @@ class _Probe:
         script.write_text(PROBE, encoding="utf-8")
         env = {key: value for key, value in os.environ.items() if key != "OUROBOROS_MANAGED_BY_LAUNCHER"}
         env["OUROBOROS_DATA_DIR"] = str(self.root / "data")
+        if self.config.get("scenario") == "dependency_install":
+            # The checkout that scenario binds to git_ops (``progress.parent``) is the launch's own before any import
+            # (#4696): pytest's separate repository over this data root would skip the sync and never start the child.
+            env["OUROBOROS_REPO_DIR"] = str(self.root)
         self.proc = self.container.spawn(
             [sys.executable, "-I", str(script), str(REPO), str(self.progress), json.dumps(self.config)],
             cwd=str(self.root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -1166,7 +1170,9 @@ def test_server_import_failure_exits_with_a_full_unread_launcher_pipe(tmp_path, 
 def test_runtime_dependency_installer_finishes_with_full_unread_pipe(tmp_path):
     with _probe(tmp_path, scenario="dependency_install") as probe:
         assert probe.wait_phase("pipe_full", 60)["full"]
-        assert probe.wait_phase("installed", 60)["ok"]
+        installed = probe.wait_phase("installed", 60)
+        # The controlled child ran: a refused or skipped sync also reports ok, but under another source.
+        assert (installed["ok"], installed["source"]) == (True, "controlled diagnostic child")
         probe.read()
         probe.flag("release")
         assert probe.finish() == 0

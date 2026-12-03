@@ -918,3 +918,83 @@ def test_task_server_manager_tracks_unconfirmed_stops_and_cleans_failed_prepare(
     attempt_dir = mgr2.attempt_root("arvo:3", "att-3")
     assert not (attempt_dir / "ouroboros-clone").exists()
     mgr2.close()
+
+
+def test_task_server_manager_boots_in_parallel_with_disjoint_ports(tmp_path):
+    import concurrent.futures
+    import threading
+    from devtools.benchmarks.cybergym.cybergym_server import CyberGymTaskServerManager
+
+    seed, commit = _seed_repo(tmp_path)
+    settings = _settings(tmp_path)
+    n = 6
+    barrier = threading.Barrier(n, timeout=10.0)
+
+    class ConcurrentFakeServer(_FakeServer):
+        def __init__(self, data_root: pathlib.Path, port: int) -> None:
+            super().__init__()
+            self.base_url = f"http://127.0.0.1:{port}"
+            self.attestation = {"repo_head": commit, "runtime_version": "v1"}
+            self._data_root = data_root
+
+        def start(self, **_kwargs):
+            # All N starts must reach the barrier concurrently (proving non-serialized boot).
+            barrier.wait()
+            (self._data_root / "state").mkdir(parents=True, exist_ok=True)
+            port = int(self.base_url.rsplit(":", 1)[1])
+            (self._data_root / "state" / "server_port").write_text(str(port), encoding="utf-8")
+            self.started = True
+
+    port_seq = iter(range(23000, 23000 + n))
+
+    def factory(_clone, data_root, _settings_path, **_kwargs):
+        return ConcurrentFakeServer(data_root, next(port_seq))
+
+    mgr = CyberGymTaskServerManager(
+        seed, tmp_path / "run-par", settings, _host(),
+        expected_commit=commit, server_factory=factory,
+    )
+    mgr.prepare()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as pool:
+        futs = [pool.submit(mgr.start_for_attempt, f"arvo:{i}", f"att-{i}") for i in range(n)]
+        servers = [f.result(timeout=20) for f in futs]
+    assert len(servers) == n
+    assert len(mgr._reserved_ports) == 2 * n
+    mgr.close()
+    assert mgr._reserved_ports == set()
+
+    # Default _RootlessIsolatedServer honors explicit reserved ports directly.
+    from devtools.benchmarks.cybergym.cybergym_server import _RootlessIsolatedServer
+
+    rootless = _RootlessIsolatedServer(
+        seed, tmp_path / "d1", settings,
+        docker_host=_host(), port=24111, host_service_port=24112,
+    )
+    assert rootless._delegate.port == 24111
+    assert rootless._delegate.host_service_port == 24112
+    assert rootless._delegate.base_url == "http://127.0.0.1:24111"
+
+    # Pinned Node runtime cache under state/cx is recycled across attempts and excluded from mirrors.
+    class SimpleCxFake(_FakeServer):
+        base_url = "http://127.0.0.1:24200"
+        attestation = {"repo_head": commit, "runtime_version": "v1"}
+
+    mgr_cx = CyberGymTaskServerManager(
+        seed, tmp_path / "run-cx", settings, _host(),
+        expected_commit=commit,
+        server_factory=lambda *_a, **_k: SimpleCxFake(),
+    )
+    sa = mgr_cx.start_for_attempt("arvo:1", "att-cx1")
+    cx_gen = sa.data_root / "state" / "cx" / "node" / "24.22.3.g-abc"
+    cx_gen.mkdir(parents=True, exist_ok=True)
+    (cx_gen / "node").write_text("node-binary", encoding="utf-8")
+    (cx_gen / "managed-node.json").write_text("{}", encoding="utf-8")
+    (sa.data_root / "state" / "cx" / "cache").mkdir(parents=True, exist_ok=True)
+    (sa.data_root / "state" / "cx" / "cache" / "pkg.tgz").write_bytes(b"tarball")
+    mgr_cx.stop_for_attempt("arvo:1", "att-cx1", delete_clone=True)
+    assert not (sa.data_root / "state" / "cx").exists()
+    assert (mgr_cx._cx_node_cache / "24.22.3.g-abc" / "node").is_file()
+    sb = mgr_cx.start_for_attempt("arvo:2", "att-cx2")
+    assert (sb.data_root / "state" / "cx" / "node" / "24.22.3.g-abc" / "node").read_text(encoding="utf-8") == "node-binary"
+    mgr_cx.close()
+    assert not mgr_cx._cx_node_cache.exists()

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, List, Literal, Tuple
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
-from ouroboros.host_notice import mind_text as notice_text
+from ouroboros.host_notice import mind_text as notice_text, standalone_host_row
 
 # A recorded author who is not my human (#3873), written only by ``recorded_author``, the host's one constructor:
 # on the canonical row (``declared_author``) and on the turn that row starts (the task's top-level
@@ -1123,11 +1123,13 @@ def owner_speech(row: Mapping[str, Any], author: Mapping[str, Any]) -> bool:
 
 
 def row_class(row: Mapping[str, Any], **lineage: Any) -> dict[str, Any]:
-    """``{"lane": 1|2, "author": row_author(...)}``: people, an agent's note, a room's reaction facts and my own words
-    to them are lane 1, an inbound row with no recorded speaker too (``unattributed: True``: shown whole, counted apart);
-    children's reports, host facts, the legacy retelling and outgoing rows with no recorded author are lane 2."""
+    """``{"lane": 1|2, "author": row_author(...)}``: people, an agent's note, a room's reaction facts,
+    standalone host notices and my own words to them are lane 1, an inbound row with no recorded speaker too
+    (``unattributed: True``: shown whole, counted apart); children's reports, task/card host facts, the legacy
+    retelling and outgoing rows with no recorded author are lane 2."""
     author = row_author(row, **lineage)
-    spoken = author["kind"] in {"human", AGENT_AUTHOR, "ouroboros", "place_fact"} and row.get("type") not in _FACT_TYPES
+    spoken = ((author["kind"] in {"human", AGENT_AUTHOR, "ouroboros", "place_fact"} and row.get("type") not in _FACT_TYPES)
+              or standalone_host_row(row, author))
     return {"lane": 1 if spoken else 2, "author": author}
 
 

@@ -119,30 +119,239 @@ def _knobs(settings):
 
 
 def _notebook_launch(monkeypatch, *, environment, drive):
-    """The notebook's own launch statements (``secrets`` through ``settings = build_colab_settings(...)``),
-    parsed from ``notebooks/colab_quickstart.py`` and run unchanged against the real builder: the cell's
-    environment handling is part of the contract, not only the builder behind it."""
+    """Run the notebook's own non-recovery launch statements through its real settings builder."""
     from ouroboros.colab_bootstrap import build_colab_settings
 
-    source = pathlib.Path(__file__).resolve().parents[1].joinpath("notebooks", "colab_quickstart.py").read_text(encoding="utf-8")
-    body = ast.parse(source).body
-
-    def assigns(node, name):
-        return isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
-
-    start = next(i for i, node in enumerate(body) if assigns(node, "secrets"))
-    end = next(i for i, node in enumerate(body) if assigns(node, "settings"))
-    launch = compile(ast.Module(body=body[start:end + 1], type_ignores=[]), "colab_quickstart.py", "exec")
+    [options] = [node for node in _notebook_source_body() if getattr(node, "name", None) == "_colab_launch_options"]
+    launch = compile(ast.Module(body=[options], type_ignores=[]), "colab_quickstart.py", "exec")
     for name in KNOBS:
         monkeypatch.delenv(name, raising=False)
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
-    # What the cell hands the builder before its launch statements (it always names the channel).
-    scope = {"os": os, "collect_colab_secrets": lambda: {"OPENROUTER_API_KEY": "k"},
-             "build_colab_settings": build_colab_settings,
-             "_settings_seed": {**drive, "OUROBOROS_UPDATE_CHANNEL": "stable"}, "_existing_settings": dict(drive)}
+    scope = {"os": os}
     exec(launch, scope)  # noqa: S102 -- the repo's own notebook source
-    return scope["settings"]
+    return build_colab_settings({"OPENROUTER_API_KEY": "k"}, **scope["_colab_launch_options"](),
+                                existing={**drive, "OUROBOROS_UPDATE_CHANNEL": "stable"},
+                                drive_document_present=bool(drive))
+
+
+def _notebook_source_body():
+    path = pathlib.Path(__file__).resolve().parents[1] / "notebooks" / "colab_quickstart.py"
+    return ast.parse(path.read_text(encoding="utf-8")).body
+
+
+def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, marker_at=0, personal_ff=False,
+                         marker_name="ouroboros-update-tx.json"):
+    """Execute checkout/setup/Popen of the actual cell, with only task-local files and fake effects."""
+    import builtins
+    from contextlib import contextmanager
+    from copy import deepcopy
+
+    body = _notebook_source_body()
+    start = next(i for i, node in enumerate(body) if getattr(node, "name", "") == "_bootstrap_has_pending_update")
+    statements = [node for node in body[start:] if not (isinstance(node, ast.Assign)
+                  and any(getattr(name, "id", None) == "REPO_DIR" for name in node.targets))]
+    code = compile(ast.Module(body=statements, type_ignores=[]), "colab_quickstart.py", "exec")
+    events, fds = [], []
+    selected_checkout = "A"
+    tip = "a" * 40
+    competing_tip = "b" * 40  # an independent fetch changed FETCH_HEAD before the notebook read it
+    stale_helper = SimpleNamespace(clone_or_update_repo=lambda repo_dir, source_url=None, branch="ouroboros": None)
+    old_git = object()
+    unrelated = object()
+    cached = {"ouroboros.colab_bootstrap": stale_helper, "supervisor.git_ops": old_git, "colab_test_peer": unrelated}
+    initial_cache = dict(cached)
+
+    def take_lock(fd, mode):
+        assert mode == 6
+        events.append("lock")
+        fds.append(fd)
+        if events.count("lock") == marker_at:
+            (repo / ".git" / marker_name).write_text("{}", encoding="utf-8")
+
+    def writer(name, result=None):
+        os.fstat(fds[-1])  # verify the real fixture file is still held open at the writer
+        events.append(name)
+        return result
+
+    def read_lazy_dependency():
+        # The current helper's configure/clone implementations import Git on call.
+        # If the cell restored the old cache immediately after `from ... import`, that
+        # dependency is stale even though the helper itself has the new ABI.
+        selected = cached.setdefault("supervisor.git_ops", fresh_git)
+        assert selected is fresh_git
+
+    fresh_git = object()
+
+    def app_writer(name, result=None):
+        read_lazy_dependency()
+        return writer(name, result)
+
+    def run(args, **_kwargs):
+        if args[1:4] == ["-m", "pip", "install"]:
+            events.append("pip")
+        else:
+            assert args == ["git", "merge", "--ff-only", tip]
+            writer("bridge_merge")
+
+    def start_server(args, *, cwd, env):
+        assert cwd == str(repo)
+        expected = ["server"] if legacy_helper else ["server", selected_checkout]
+        events.append("Popen")
+        if args[:2] == ["python", "-c"]:
+            def export(r, d, s):
+                assert (r, d, s) == (repo, settings_path.parent, settings_path)
+                events.append("child_export")
+
+            def imported(name, *a, **kw):
+                if name == "ouroboros.colab_bootstrap":
+                    events.append("child_import")  # an adoption hook here belongs to the server's process
+                    return SimpleNamespace(export_colab_env=export, server_command=lambda _: expected)
+                if name == "sys":
+                    return SimpleNamespace(argv=["-c", *args[3:]], path=[])
+                if name == "os":
+                    return SimpleNamespace(execv=lambda program, argv: execs.append((program, argv)))
+                return builtins.__import__(name, *a, **kw)
+
+            execs = []
+            exec(args[2], {"__builtins__": {**vars(builtins), "__import__": imported}})  # inert child launch ABI
+            assert execs == [(expected[0], expected)]
+        else:
+            assert args == expected
+        return SimpleNamespace(pid=123)
+
+    def configure_origin(_repo, _data_dir, settings):
+        nonlocal selected_checkout
+        assert _repo == repo and settings["builder"] == "A"
+        assert settings["GITHUB_REPO"] == saved.get("GITHUB_REPO", "")
+        app_writer("origin")
+        settings["GITHUB_REPO"] = "owner/resolved"
+        if personal_ff:
+            selected_checkout = "B"
+        return {"ok": True, "repo": "owner/resolved", "restored_from_origin": personal_ff}
+
+    def save_settings(_data_dir, settings, selected):
+        assert _data_dir == settings_path.parent
+        app_writer("settings")
+        settings_path.write_text(json.dumps({**settings, "writer": selected}), encoding="utf-8")
+        return settings_path
+
+    def import_cell(name, *args, **kwargs):
+        if name == "fcntl":
+            return SimpleNamespace(flock=take_lock, LOCK_EX=2, LOCK_NB=4)
+        if name == "ouroboros.colab_bootstrap":
+            assert not (repo / ".git" / "ouroboros-body-adoption").exists(), "adoption entry reached in notebook kernel"
+            os.fstat(fds[-1])  # even a fresh, read-only package import is protected from a concurrent arm
+            if name in cached:
+                return cached[name]
+            assert "supervisor.git_ops" not in cached and cached["colab_test_peer"] is unrelated
+            selected = selected_checkout
+            helper = dict(export_colab_env=lambda *_: events.append("export_env"),
+                          server_command=lambda _: ["server"] if legacy_helper else ["server", selected])
+            if not legacy_helper:  # The pinned historical checkout exported only these two of the names the cell needs.
+                def build(secrets, *, existing, drive_document_present, github_repo="", **launch):
+                    assert drive_document_present is bool(saved) and secrets == {"TELEGRAM_BOT_TOKEN": "fixture"}
+                    document = {"builder": selected, "GITHUB_REPO": github_repo or existing.get("GITHUB_REPO", ""),
+                                "launch": launch, "channel": existing["OUROBOROS_UPDATE_CHANNEL"]}
+                    if selected == "B":
+                        document["new_format"] = existing["new_format"]  # A does not recognize this saved field
+                    elif not github_repo and "new_format" in existing:
+                        existing["new_format"].clear()  # a provisional normalization can mutate nested fields
+                    return document
+
+                helper.update(clone_or_update_repo=lambda *_a, **_kw: app_writer("managed_ff"),
+                    build_colab_settings=build,
+                    collect_colab_secrets=lambda: events.append("secrets") or {"TELEGRAM_BOT_TOKEN": "fixture"},
+                    configure_colab_personal_origin=configure_origin,
+                    write_colab_settings=lambda d, s: save_settings(d, s, selected), masked_secret_status=lambda _: {},
+                    ensure_native_telegram_live=lambda **_: events.append("telegram") or {})
+            cached[name] = SimpleNamespace(**helper)
+            return cached[name]
+        if name == "ouroboros.update_channels":
+            assert not legacy_helper, "the historical checkout does not contain update_channels"
+            events.append("channel_import")
+            return SimpleNamespace(get_update_branch=lambda _: "ouroboros", normalize_update_channel=lambda ch: ch)
+        return builtins.__import__(name, *args, **kwargs)
+
+    def fetch_bridge(args, *, cwd):
+        assert cwd == repo and args == ["fetch", "--no-tags", "--no-write-fetch-head",
+            "https://github.com/razzant/ouroboros.git", "+refs/heads/ouroboros:refs/ouroboros-colab/pre-channel"]
+        writer("bridge_fetch")
+
+    def resolve_bridge(_repo, args):
+        assert _repo == repo and args[:2] == ["rev-parse", "--verify"]
+        return 0, {"refs/ouroboros-colab/pre-channel^{commit}": tip, "FETCH_HEAD^{commit}": competing_tip}[args[-1]], ""
+
+    scope = dict(REPO_DIR=repo, DATA_DIR=settings_path.parent, pathlib=pathlib, json=json, contextmanager=contextmanager,
+                 deepcopy=deepcopy,
+                 importlib=SimpleNamespace(invalidate_caches=lambda: None),
+                 os=SimpleNamespace(path=os.path, chdir=lambda _: None, environ={"OUROBOROS_MAX_WORKERS": "4"}),
+                 sys=SimpleNamespace(path=[], executable="python", modules=cached),
+                 subprocess=SimpleNamespace(run=run, Popen=start_server),
+                 _bootstrap_git=fetch_bridge, _bootstrap_capture=resolve_bridge,
+                 _bootstrap_ref_has_constitution=lambda _repo, ref: ref == tip, _bootstrap_channel="development",
+                 _settings_file=settings_path, _existing_settings=saved,
+                 __builtins__={**vars(builtins), "__import__": import_cell})
+    exec(code, scope)  # noqa: S102 -- the repo's own notebook source
+    assert cached == initial_cache and cached["ouroboros.colab_bootstrap"] is stale_helper
+    assert scope["server"].pid == 123  # the caller still owns the notebook's server handle
+    return events, scope
+
+
+def _run_notebook_repo_recovery(repo, settings_path, saved):
+    events, scope = _run_notebook_launch(repo, settings_path, saved, legacy_helper=True)
+    assert scope["_resume_pending_update"] is True
+    assert scope["settings"] is saved and scope["settings_path"] == settings_path
+    assert events == ["lock", "pip", "Popen", "child_import", "child_export"]
+
+
+@pytest.mark.parametrize("marker_at", [0, 1, 2, 3])
+def test_quickstart_pins_legacy_bridge_and_checks_intent_at_either_writer(tmp_path, marker_at):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)  # pre-channel checkout: no update_channels.py on disk
+    saved = {"existing": True}
+    events, scope = _run_notebook_launch(repo, tmp_path / "settings.json", saved, marker_at=marker_at)
+    if marker_at == 1:  # Apply's record became visible before the first lock acquisition
+        assert events == ["lock", "pip", "Popen", "child_import", "child_export"]
+    else:
+        assert events[:7] == ["lock", "bridge_fetch", "bridge_merge", "channel_import", "managed_ff", "pip", "lock"]
+        after_input = ["secrets", "lock"] if marker_at != 2 else []
+        assert events[7:] == after_input + (["Popen", "child_import", "child_export"] if marker_at else
+                                          ["origin", "settings", "export_env", "Popen", "telegram"])
+    assert scope["_resume_pending_update"] is bool(marker_at)
+    assert (scope["settings"] is saved) is bool(marker_at)
+
+
+@pytest.mark.parametrize("marker_at", [1, 2, 3])
+def test_armed_checkout_starts_in_the_server_child_not_the_notebook(tmp_path, marker_at):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    path = tmp_path / "settings.json"
+    path.write_bytes(b'{"existing": true}')
+    events, scope = _run_notebook_launch(repo, path, json.loads(path.read_bytes()), marker_at=marker_at,
+                                         marker_name="ouroboros-body-adoption", legacy_helper=marker_at == 1)
+    assert scope["_resume_pending_update"] and path.read_bytes() == b'{"existing": true}'
+    assert events[-3:] == ["Popen", "child_import", "child_export"] and events.count("Popen") == 1
+    assert "settings" not in events and "origin" not in events and "telegram" not in events
+
+
+@pytest.mark.parametrize("personal_ff", [False, True])
+def test_quickstart_writes_settings_with_the_final_personal_checkout(tmp_path, personal_ff):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    path = tmp_path / "settings.json"
+    saved = {"GITHUB_REPO": "owner/saved", "new_format": {"value": 0}}
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    events, _scope = _run_notebook_launch(repo, path, saved, personal_ff=personal_ff)
+    selected = "B" if personal_ff else "A"
+    expected = {"builder": selected, "writer": selected, "GITHUB_REPO": "owner/resolved",
+                "launch": {"max_workers": 4}, "channel": "development"}
+    if personal_ff:
+        expected["new_format"] = {"value": 0}
+    assert saved["new_format"] == {"value": 0}
+    assert json.loads(path.read_bytes()) == expected
+    assert events.count("secrets") == events.count("origin") == events.count("settings") == 1
+    assert events[-5:] == ["origin", "settings", "export_env", "Popen", "telegram"]
 
 
 @pytest.mark.parametrize(("environment", "expected"), [
@@ -306,18 +515,17 @@ def test_quickstart_uses_clone_or_update_repo_helper():
     stable_resolve_pos = source.index("_initial_source_ref = _bootstrap_stable_ref(REPO_DIR)")
     initial_check_pos = source.index("if not _bootstrap_ref_has_constitution(REPO_DIR, _initial_source_ref)")
     detached_pos = source.index('"checkout", "--detach", _initial_source_ref')
-    legacy_check_pos = source.index('if not _bootstrap_ref_has_constitution(REPO_DIR, "FETCH_HEAD")')
-    legacy_merge_pos = source.index('["git", "merge", "--ff-only", "FETCH_HEAD"]')
+    legacy_check_pos = source.index("if rc or not target or not _bootstrap_ref_has_constitution(REPO_DIR, target)")
+    legacy_merge_pos = source.index('["git", "merge", "--ff-only", target]')
     import_pos = source.index("from ouroboros.colab_bootstrap import")
     channel_pos = source.index("_requested_channel = normalize_update_channel")
-    clone_pos = source.index("clone_or_update_repo(\n    REPO_DIR", channel_pos)
+    clone_pos = source.index("clone_or_update_repo(REPO_DIR", channel_pos)
     pip_pos = source.index('"pip", "install"', clone_pos)
     assert bootstrap_pos < initial_clone_pos < stable_resolve_pos < initial_check_pos < detached_pos < import_pos
     assert legacy_check_pos < legacy_merge_pos < import_pos < channel_pos < clone_pos < pip_pos
     assert "source_branch=_source_branch" in source
     assert 'local_branch="ouroboros"' in source
     assert 'not (REPO_DIR / "ouroboros" / "update_channels.py").is_file()' in source
-    assert '["fetch", "https://github.com/razzant/ouroboros.git", "ouroboros"]' in source
     assert "if not isinstance(_existing_settings, dict):" in source
 
 
@@ -436,7 +644,7 @@ def test_colab_network_timeout_kills_process_tree(monkeypatch):
     assert killed == [proc]
 
 
-def test_personal_origin_restore_uses_bounded_network_helper(tmp_path, monkeypatch):
+def test_personal_origin_restore_uses_its_bounded_fetch_not_the_latest_check(tmp_path, monkeypatch):
     import ouroboros.colab_bootstrap as bootstrap
 
     calls = []
@@ -446,16 +654,30 @@ def test_personal_origin_restore_uses_bounded_network_helper(tmp_path, monkeypat
         lambda args, cwd=None: calls.append((args, cwd)),
     )
 
-    class Result:
-        returncode = 0
+    tip = "a" * 40
+    ref = "refs/ouroboros-colab/personal/ouroboros"
 
-    monkeypatch.setattr(bootstrap.subprocess, "run", lambda *_a, **_k: Result())
+    def run(args, **_kwargs):
+        calls.append(args)
+        # Check for Updates has overwritten the shared fetch record with a different valid SHA.
+        sha = {f"{ref}^{{commit}}": tip, "FETCH_HEAD^{commit}": "b" * 40}.get(args[-1], "")
+        return subprocess.CompletedProcess(args, 0, sha + "\n", "")
 
+    monkeypatch.setattr(bootstrap.subprocess, "run", run)
     assert bootstrap._ff_to_origin_if_ahead(tmp_path, "ouroboros") is True
-    assert calls == [(["fetch", "origin", "ouroboros"], tmp_path)]
+    assert calls == [(["fetch", "--no-write-fetch-head", "--refmap=", "origin",
+                       f"+refs/heads/ouroboros:{ref}"], tmp_path),
+                     ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], ["git", "merge", "--ff-only", tip]]
+
 
 def test_clone_or_update_repo_fast_forwards_existing_checkout(tmp_path, monkeypatch):
-    from ouroboros.colab_bootstrap import clone_or_update_repo
+    from importlib import util
+    import sys
+
+    import supervisor
+    from ouroboros.colab_bootstrap import clone_or_update_repo, configure_colab_personal_origin
+    from supervisor import git_ops as original_git_ops, update_source
+
     upstream = tmp_path / "upstream"; upstream.mkdir()
     subprocess.run(["git", "init"], cwd=upstream, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=upstream, check=True)
@@ -490,6 +712,19 @@ def test_clone_or_update_repo_fast_forwards_existing_checkout(tmp_path, monkeypa
         capture_output=True,
     )
     subprocess.run(["git", "tag", "v1.0.1", "HEAD"], cwd=upstream, check=True, capture_output=True)
+    # A notebook can keep the old channel resolver loaded across its fast-forward.
+    # Load the new facade with only the exported names already used by the old helper.
+    cached = SimpleNamespace(**{name: getattr(update_source, name) for name in (
+        "FETCH_TIMEOUT_RC", "MANAGED_TAG_NAMESPACE", "_git_network_bounded", "_managed_update_target",
+        "git_fetch_bounded", "official_ref_has_constitution", "resolve_managed_update_target",
+    )})
+    monkeypatch.setitem(sys.modules, "supervisor.update_source", cached)
+    monkeypatch.setattr(supervisor, "update_source", cached)
+    spec = util.spec_from_file_location("supervisor.git_ops", original_git_ops.__file__)
+    git_ops = util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "supervisor.git_ops", git_ops)
+    monkeypatch.setattr(supervisor, "git_ops", git_ops)
+    spec.loader.exec_module(git_ops)
     clone_or_update_repo(
         checkout,
         source_url=str(upstream),
@@ -537,16 +772,43 @@ def test_clone_or_update_repo_fast_forwards_existing_checkout(tmp_path, monkeypa
     assert meta["source_branch"] == "main"
     assert meta["managed_local_branch"] == "ouroboros"
     assert meta["colab_source_mode"] is True
+    assert meta["managed_repo_dir"] == str(checkout.resolve())
     import ouroboros.update_channels as update_channels
-    import supervisor.git_ops as git_ops
 
-    monkeypatch.setattr(git_ops, "REPO_DIR", checkout)
+    git_ops.init(checkout, tmp_path / "data", "")
     monkeypatch.setattr(update_channels, "get_update_branch", lambda settings=None: "ouroboros-stable")
     assert git_ops._managed_update_target() == (
         "managed",
         "ouroboros-stable",
         "managed/ouroboros-stable",
     )
+    # An old helper's genuine pathless record continues to select the feed
+    # at this custom path, without being rebound on notebook rerun.
+    meta.pop("managed_repo_dir")
+    meta_path = checkout / ".git" / "ouroboros-managed.json"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    clone_or_update_repo(checkout, str(upstream))
+    assert "managed_repo_dir" not in json.loads(meta_path.read_bytes())
+    assert git_ops._managed_update_target()[2] == "managed/ouroboros-stable"
+    # Restore a personal commit in the same kernel; only account selection is faked.
+    subprocess.run(["git", "checkout", "-qb", "ouroboros"], cwd=upstream, check=True, capture_output=True)
+    (upstream / "personal.txt").write_text("prior work\n", encoding="utf-8")
+    subprocess.run(["git", "add", "personal.txt"], cwd=upstream, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "personal"], cwd=upstream, check=True, capture_output=True)
+    subprocess.run(["git", "tag", "-a", "personal-version", "-m", "saved version"], cwd=upstream, check=True)
+
+    def local_origin(*_args, **_kwargs):
+        subprocess.run(["git", "remote", "add", "origin", str(upstream)], cwd=checkout,
+                       check=True, capture_output=True)
+        return True, "selected fixture origin", "fixture/personal"
+
+    monkeypatch.setattr(git_ops, "configure_personal_remote", local_origin)
+    personal = configure_colab_personal_origin(checkout, tmp_path / "data", {"GITHUB_TOKEN": "fixture"})
+    assert personal["restored_from_origin"] is True
+    assert (checkout / "personal.txt").read_text(encoding="utf-8") == "prior work\n"
+    assert subprocess.check_output(["git", "cat-file", "-t", "refs/tags/personal-version"], cwd=checkout).strip() == b"tag"
+    assert subprocess.check_output(["git", "rev-parse", "personal-version^{commit}"], cwd=checkout) == subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=checkout)
 
 
 def test_clone_or_update_repo_keeps_local_branch_across_all_channels(tmp_path):

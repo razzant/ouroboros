@@ -609,11 +609,11 @@ def _safe_restart_serialized(safe_restart_fn, *, reason: str, unsynced_policy: s
         # No checkout or teardown ran. Errors from safe_restart_fn remain unknown effects.
         return False, f"Managed update lock could not be acquired; restart was deferred ({exc})."
     try:
-        status, tx = read_update_tx_strict()
-        if status == "corrupt":
-            return False, "Managed update state is unreadable; restart was deferred."
-        if status == "future":
-            return False, "Managed update state was recorded by a newer version; restart was deferred."
+        foreign = git_ops._update_checkout.colab_checkout_kind(git_ops.current_repo_dir()) == "foreign"
+        status, tx = ("foreign", {}) if foreign else read_update_tx_strict()  # never clear the foreign marker
+        if status in ("corrupt", "future"):
+            detail = "is unreadable" if status == "corrupt" else "was recorded by a newer version"
+            return False, f"Managed update state {detail}; restart was deferred."
         if status == "valid" and tx.get("stash_restore"):
             return False, (
                 "Local changes are still being recovered. Quit and reopen the desktop app, "

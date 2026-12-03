@@ -50,7 +50,7 @@ class OnboardingSubagentsPreviewResponse(TypedDict):
     """Read-only canonical actor draft returned to Settings/onboarding."""
 
     ok: bool
-    model_settings: Dict[str, Any]  # the model setting keys the draft would save
+    model_settings: Dict[str, Any]  # its proposals; the roster and the limits are made with them applied
     available_subagents: Dict[str, Any]
     computers: NotRequired[Dict[str, Any]]  # comparison only: {new_sessions: str, agents: {subagent_id: str}}
     processing_preference: NotRequired[str]  # the roster's inherited preference
@@ -167,6 +167,7 @@ class SetupInitialState(TypedDict):
     localPreset: str
     localSource: str
     localFilename: str
+    localPort: int
     localContextLength: int
     localGpuLayers: int
     localChatFormat: str
@@ -848,7 +849,7 @@ class ProjectFromTaskResponse(TypedDict):
 
 
 class FileBrowserEntry(TypedDict):
-    """One ``GET /api/files/list`` row; directories come first."""
+    """One ``GET /api/files/list`` row; the folder's own before its hidden dot entries, directories first in each."""
 
     name: str
     path: str  # relative to the file-browser root, as every other files route takes it
@@ -859,8 +860,9 @@ class FileBrowserEntry(TypedDict):
 
 class FileBrowserListResponse(TypedDict):
     """``GET /api/files/list``: one directory of the file-browser root, at most 500 entries
-    (``truncated``). The root is the configured file-browser folder; a loopback request without
-    one browses the home folder, a remote one is refused (400)."""
+    (``truncated``); ``?filter=`` keeps the names that contain it, ignoring case, before that cap
+    (``filter`` says what was matched, ``""`` for none). The root is the configured file-browser
+    folder; a loopback request without one browses the home folder, a remote one is refused (400)."""
 
     root_path: str
     path: str
@@ -869,6 +871,7 @@ class FileBrowserListResponse(TypedDict):
     breadcrumb: List[Dict[str, str]]  # {name, path}
     entries: List[FileBrowserEntry]
     truncated: bool
+    filter: str
     default_path: str
     default_display_path: str
 
