@@ -2371,7 +2371,7 @@ html[data-layout="stack"] { --search-h: 44px; }
     width: 100%;
     field-sizing: content;
     line-height: var(--line-body);
-    min-height: calc(var(--type-body) * var(--line-body) + 22px);
+    min-height: max(var(--touch-target-min), calc(var(--type-body) * var(--line-body) + 22px));  /* never under a control's reach */
     max-height: calc(4 * var(--type-body) * var(--line-body) + 22px);
     overflow-y: auto;
     resize: vertical;

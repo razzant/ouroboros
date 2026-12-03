@@ -48,6 +48,7 @@ export const MAX_AVAILABLE_SUBAGENTS = 50;  // = ouroboros/configured_subagents.
 const KEY = 'OUROBOROS_SUBAGENTS';
 export const SUBAGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 export const ALLOW_EMPTY_REVIEW_POOL = 'allow_empty_review_pool';
+const ASK_PURPOSE = 'When should Ouroboros choose this subagent?';  // setup asks it under the field, Settings inside it
 const MINTED_FROM = { review_lane: 'From a former review lane', factory_default: 'Factory reviewer' };
 
 const SETTING_KEYS = new Set(['enabled', 'items']);
@@ -527,9 +528,9 @@ function reviewLinesHtml(row, state, index) {
 }
 
 /**
- * A card's form, in parts: how the agent runs, what it is for, its one meta line, then Processing
- * and Details. Setup stacks them under the head; an agent's page in Settings lays the same parts
- * out in its cards.
+ * A card's form, in parts: how the agent runs, what it is for (asked under the field where no lead
+ * asks it: setup), its one meta line, then Processing and Details. Setup stacks them under the head;
+ * an agent's page in Settings lays the same parts out in its cards.
  */
 function subagentFormParts(row, state, index) {
     const ordinal = index + 1;
@@ -569,9 +570,9 @@ function subagentFormParts(row, state, index) {
                 ${session ? field('Access', selectHtml(`id="actor-${escapeHtml(rowKey)}-access" data-subagent-field="access" aria-label="Access for Subagent ${ordinal}"`, [{ label: '', options: ACCESS_CHOICES }], row.access || 'full')) : ''}
                 ${reviewDeliveryHtml(row, state, index)}
             </div>`,
-        purpose: (label) => `<label class="available-subagent-purpose ui-field">${label}
-                <textarea class="ui-control" data-subagent-field="recommended_use" rows="1" aria-label="Description for Subagent ${ordinal}" placeholder="When should Ouroboros choose this subagent?">${escapeHtml(row.recommended_use)}</textarea>
-            </label>`,
+        purpose: (label, asked = false) => `<label class="available-subagent-purpose ui-field">${label}
+                <textarea class="ui-control" data-subagent-field="recommended_use" rows="1" aria-label="Description for Subagent ${ordinal}"${asked ? '' : ` placeholder="${ASK_PURPOSE}"`}>${escapeHtml(row.recommended_use)}</textarea>
+                ${asked ? `<span class="ui-field-help" id="actor-${escapeHtml(rowKey)}-recommended_use-help">${ASK_PURPOSE}</span>` : ''}</label>`,
         meta: `<div id="actor-${escapeHtml(rowKey)}-meta" class="available-subagent-meta ui-field-help" data-subagent-meta${meta.qualifier ? ' data-availability-qualifier' : ''}${meta.tone ? ` data-tone="${escapeHtml(meta.tone)}"` : ''}${meta.text ? '' : ' hidden'}>${escapeHtml(meta.text)}</div>`,
         more: `${processingDetailsHtml(`data-subagent-field="processing_preference" aria-label="Processing for Subagent ${ordinal}"`, row.processing_preference, state.processingPreference, { helper: true })}
             ${rowDetailsHtml(row, state, rowKey)}`,
@@ -587,7 +588,7 @@ export function availableSubagentRowMarkup(row, state, index = 0) {
         <article class="available-subagent-row" data-subagent-row="${escapeHtml(rowKey)}" aria-labelledby="available-subagent-${escapeHtml(rowKey)}-heading"${invalid ? ' data-invalid' : ''}>
             ${subagentHeadHtml(row, state, index)}
             ${form.route}
-            ${form.purpose('Description')}
+            ${form.purpose('Description', true)}
             ${form.meta}
             ${form.more}
         </article>`;

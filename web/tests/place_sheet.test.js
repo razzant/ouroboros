@@ -310,8 +310,12 @@ test('notes invite a letter without saving the placeholder and disclose each kno
         host.innerHTML = placeSheetBodyHtml(identityPlace({ safety_mode, notes: [] }));
         const notes = host.querySelector('[data-place-section="notes"]');
         const field = notes.querySelector('textarea');
-        assert.equal(field.getAttribute('placeholder'), questions);
-        assert.equal(field.getAttribute('rows'), '6', 'the empty letter has room to show its questions');
+        // The questions are the field's description, readable while the person writes; no example stands in the field.
+        assert.equal(field.hasAttribute('placeholder'), false);
+        assert.equal(field.getAttribute('aria-describedby'), 'place-note-help');
+        assert.equal(notes.querySelector('#place-note-help').textContent, questions);
+        assert.ok(notes.querySelector('#place-note-help').classList.contains('ui-field-help'));
+        assert.equal(field.getAttribute('rows'), '6', 'the empty letter keeps its room');
         assert.equal(field.textContent, '');
         assert.ok(field.hasAttribute('data-i18n-authored'));
         assert.equal(notes.querySelector('.place-sheet-note').textContent, `${sentence} Silent and Paused are locks; words are not.`);
@@ -379,7 +383,8 @@ test('identity and notes host strings use catalog entries while account labels a
     assert.match(html, /Пишет как <span data-i18n-authored>mail@example.test<\/span>/);
     assert.match(html, /читает как <span data-i18n-authored>Reader account<\/span>/);
     assert.match(html, /Это мой аккаунт/);
-    assert.match(html, /placeholder="Кто я здесь\? Что мне можно\?"/);
+    assert.match(html, /<div class="ui-field-help" id="place-note-help">Кто я здесь\? Что мне можно\?<\/div>/);
+    assert.doesNotMatch(html, /placeholder="Кто я здесь/);
     assert.match(html, /Уроборос читает; проверка выключена\. Слова не являются замками\./);
     assert.match(html, /data-i18n-authored>Отвечай коротко и по делу\./);
     const full = placeSheetBodyHtml(identityPlace({ safety_mode: 'full' }), normalizePlaceStatus(identityPayload()));
