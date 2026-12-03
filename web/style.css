@@ -1480,13 +1480,9 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     font-size: var(--type-meta);
 }
 
-/* The page's own sentences in the list and the preview (an empty folder, what Hidden files leaves out, nothing chosen)
-   read in the meta ink: quiet beside the names, still reading contrast (DESIGN principle 5). */
-.files-empty {
-    padding: 18px 12px;
-    color: var(--text-meta);
-    font-size: var(--type-body);
-}
+/* The list's own sentence (an empty folder, no match, what Hidden files leaves out) is the shared empty state: quiet
+   beside the names, still reading contrast (DESIGN principle 5), at the rows' inset. */
+.files-list > .ui-empty { padding: 18px 12px; }
 
 .files-preview {
     grid-area: preview;
@@ -1531,24 +1527,17 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     color: var(--text-secondary);
 }
 
+/* The preview holds its own sentence (the shared empty state), the editor, an image, a PDF, or a file read only in
+   part, which reads as Source does in the chat reader (.document-reader-source: its measure, size, spacing and code
+   face). Nothing chosen, the empty pane's one sentence stands in its middle, where no notice covers it. */
 .files-preview-content {
     flex: 1;
     min-height: 0;
     overflow: auto;
-    overflow-wrap: anywhere;
     overscroll-behavior: contain;
     margin: 0;
     padding: 20px;
-    color: #d9dee8;
-    font-size: 12px;
-    line-height: 1.55;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-    white-space: pre-wrap;
-    word-break: break-word;
 }
-/* The preview's own sentence (nothing chosen, no preview for this kind of file) reads in the system face. Nothing
-   chosen, it is the empty pane's one sentence and stands in its middle, where no notice covers it. */
-.files-preview-content > .files-empty { padding: 0; font-family: var(--font-sans); white-space: normal; }
 .files-preview-content:has(> .files-choose) { display: grid; place-items: center; }
 .files-preview-content > .files-choose { text-align: center; }
 
@@ -4461,7 +4450,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .ui-rich-content .inline-code,
 .md-code-block code,
 .chat-bubble .message code {
-    font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+    font-family: var(--font-mono);
     font-size: var(--type-body);
 }
 /* Code keeps the ink of the text around it: in the accent-tinted assistant
@@ -4707,7 +4696,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     padding: 9px 76px 0 var(--space-4);
     border-bottom: 1px solid var(--divider);
     color: var(--text-meta);
-    font: var(--type-meta)/var(--line-meta) 'SF Mono', 'Fira Code', Consolas, monospace;
+    font: var(--type-meta)/var(--line-meta) var(--font-mono);
 }
 /* Copy is the shared quiet capsule (.btn.btn-ghost.btn-sm), centred in the language line. A code block is the room's
    material inside any voice, so a hovering pointer gives Copy the room's fill, not the voice's. */
@@ -4803,7 +4792,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .md-chart-error {
     border-color: var(--status-error-fg);
     color: var(--text-meta);
-    font-family: 'SF Mono', 'Fira Code', Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: var(--type-meta);
     line-height: var(--line-body);
     text-align: left;
@@ -6615,7 +6604,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     overflow-x: auto;
     white-space: pre-wrap;
     word-break: break-word;
-    font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+    font-family: var(--font-mono);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
     /* One Raw page (64 KiB, logs_raw.js) scrolls in its own box. */
@@ -11645,7 +11634,7 @@ html[data-layout="stack"] .project-panel {
 .document-reader-source {
     margin-block: 0;
     color: var(--text-primary);
-    font-family: 'SF Mono', 'Fira Code', Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: var(--type-body);
     line-height: var(--line-body);
     overflow-wrap: anywhere;
@@ -13046,7 +13035,6 @@ html[data-layout="stack"] .project-panel {
 }
 
 /* Light surfaces keep geometry and domain state semantics unchanged. */
-:root[data-theme="light"] .files-preview-content { color: var(--text-primary); }
 :root[data-theme="light"] .files-preview-frame { background: var(--bg-secondary); }
 :root[data-theme="light"] .skill-review-summary-main { color: var(--system-text); }
 :root[data-theme="light"] .skill-review-summary-side { color: var(--text-meta); }
