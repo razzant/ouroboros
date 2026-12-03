@@ -1482,11 +1482,10 @@ def rebind_restored_route(tools: Any, state: dict, messages: list) -> tuple:
         **({"load_window_binding": selected["load_window_binding"]} if "load_window_binding" in selected else {}),
         route_is_preference=True,
     )
-    basis, frozen = ctx.context_fit_plan, state["tool_schemas"]
-    shown = messages[0] if messages else None
-    source = [*messages, *restore_omissions(tools)]
-    start = restore_mode or owner
-    held = RouteSchemas(frozen, [])
+    from ouroboros.context_sections import refresh_runtime_for_resume
+    basis, _ = refresh_runtime_for_resume(ctx, messages, ctx.context_fit_plan)
+    frozen, shown = state["tool_schemas"], messages[0] if messages else None
+    source, start, held = [*messages, *restore_omissions(tools)], restore_mode or owner, RouteSchemas(state["tool_schemas"], [])
     limit = tool_schema_limit(route["model"], use_local=route["use_local"])
 
     @cache

@@ -606,6 +606,227 @@ def runtime_host_section(data: dict, coordination: str = "") -> HostSection:
                        heading + json.dumps(projected, ensure_ascii=False, separators=(",", ":")) + lines + coordination)
 
 
+def _sanitize_live_works_dict(live: Any) -> tuple[Any, bool]:
+    """Close any unprojected stop/refusal dicts inside a baked ``live_works_present`` structure."""
+    from ouroboros.work_stop_view import refusal_view, stop_view
+
+    if not isinstance(live, dict):
+        return live, False
+    changed = False
+    out = dict(live)
+    for list_key in ("works", "other_live_work"):
+        items = out.get(list_key)
+        if isinstance(items, list):
+            cleaned = []
+            for row in items:
+                if not isinstance(row, dict):
+                    cleaned.append(row)
+                    continue
+                new_row = dict(row)
+                if isinstance(new_row.get("stop"), dict):
+                    sv = stop_view(new_row["stop"])
+                    if sv != new_row["stop"]:
+                        new_row["stop"] = sv
+                        changed = True
+                if isinstance(new_row.get("refusal"), dict):
+                    rv = refusal_view(new_row["refusal"])
+                    if rv != new_row["refusal"]:
+                        new_row["refusal"] = rv
+                        changed = True
+                cleaned.append(new_row)
+            out[list_key] = cleaned
+        elif list_key == "other_live_work" and isinstance(items, dict) and isinstance(items.get("unabridged"), list):
+            sub_cleaned, sub_changed = _sanitize_live_works_dict({"other_live_work": items["unabridged"]})
+            if sub_changed:
+                out[list_key] = {**items, "unabridged": sub_cleaned["other_live_work"]}
+                changed = True
+    return out, changed
+
+
+def _sanitize_works_lines_block(block: str) -> tuple[str, bool]:
+    """Close any baked ``stop=`` / ``refusal=`` JSON payloads inside a shorter-form ``works_lines`` block."""
+    from ouroboros.work_stop_view import refusal_view, stop_view
+
+    decoder = json.JSONDecoder()
+    changed = False
+    out_lines = []
+    for line in block.split("\n"):
+        if not line.startswith("- ") or (" stop=" not in line and " refusal=" not in line):
+            out_lines.append(line)
+            continue
+        rebuilt, pos = [], 0
+        for needle, projector in ((" stop=", stop_view), (" refusal=", refusal_view)):
+            while True:
+                idx = line.find(needle, pos)
+                if idx == -1:
+                    break
+                val_start = idx + len(needle)
+                try:
+                    raw_val, val_end = decoder.raw_decode(line, val_start)
+                except ValueError:
+                    break
+                if isinstance(raw_val, dict):
+                    projected = projector(raw_val)
+                    if projected != raw_val:
+                        changed = True
+                        rebuilt.append(line[pos:val_start])
+                        rebuilt.append(json.dumps(projected, ensure_ascii=False, separators=(",", ":")))
+                        pos = val_end
+                        continue
+                rebuilt.append(line[pos:val_end])
+                pos = val_end
+        if pos:
+            rebuilt.append(line[pos:])
+            line = "".join(rebuilt)
+        out_lines.append(line)
+    return "\n".join(out_lines), changed
+
+
+def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smaller: bool) -> tuple[str, bool]:
+    """Re-render the ``## Runtime context`` payload inside one system block from live or sanitized facts."""
+    from ouroboros.live_works import WORKS_LINES_HEADING
+
+    marker = "## Runtime context\n\n"
+    if marker not in text:
+        return text, False
+    start = text.index(marker)
+    json_start = start + len(marker)
+    try:
+        runtime_data, json_end = json.JSONDecoder().raw_decode(text, json_start)
+    except ValueError:
+        return text, False
+    if not isinstance(runtime_data, dict) or "live_works_present" not in runtime_data:
+        return text, False
+    tail = text[json_end:]
+    lines_marker = f"\n\n{WORKS_LINES_HEADING}"
+    shorter = tail.startswith(lines_marker)
+    if shorter:
+        after_heading = tail[len(lines_marker):]
+        sep = after_heading.find("\n\n")
+        payload_end = json_end + len(lines_marker) + (len(after_heading) if sep == -1 else sep)
+    else:
+        payload_end = json_end
+    old_slice = text[start:payload_end]
+    baked_live = runtime_data.get("live_works_present")
+    sanitized_live, baked_dirty = _sanitize_live_works_dict(baked_live)
+    lines_dirty = False
+    sanitized_slice = old_slice
+    if shorter:
+        lines_text = text[json_end:payload_end]
+        clean_lines, lines_dirty = _sanitize_works_lines_block(lines_text)
+        if baked_dirty or lines_dirty:
+            clean_obj = {**runtime_data, "live_works_present": sanitized_live}
+            sanitized_slice = marker + json.dumps(clean_obj, ensure_ascii=False, separators=(",", ":")) + clean_lines
+    elif baked_dirty:
+        clean_obj = {**runtime_data, "live_works_present": sanitized_live}
+        sanitized_slice = marker + json.dumps(clean_obj, ensure_ascii=False, separators=(",", ":"))
+    live_slice = None
+    if isinstance(fresh_live, dict):
+        same_live = (not baked_dirty and not lines_dirty and isinstance(baked_live, dict)
+                     and isinstance(baked_live.get("works"), list)
+                     and baked_live.get("works") == fresh_live.get("works")
+                     and baked_live.get("other_live_work") == fresh_live.get("other_live_work"))
+        if not same_live:
+            rendered = runtime_host_section({**runtime_data, "live_works_present": fresh_live})
+            live_slice = rendered.operative_view if shorter and rendered.operative_view else rendered.full_text
+    if only_if_smaller:
+        candidates = [c for c in (live_slice, sanitized_slice if (baked_dirty or lines_dirty) else None)
+                      if c is not None and len(c) < len(old_slice)]
+        if not candidates:
+            return text, False
+        chosen = min(candidates, key=len)
+    else:
+        chosen = live_slice if live_slice is not None else (sanitized_slice if (baked_dirty or lines_dirty) else None)
+        if chosen is None or chosen == old_slice:
+            return text, False
+    return text[:start] + chosen + text[payload_end:], True
+
+
+def _live_works_if_readable(root: Any, *, exclude: str = "") -> Optional[dict]:
+    if not root:
+        return None
+    try:
+        from ouroboros.live_works import live_works_present
+
+        live = live_works_present(root, exclude=exclude)
+        obs = live.get("queue_snapshot") if isinstance(live, dict) else None
+        if isinstance(obs, dict) and obs.get("missing"):
+            return None
+        return live if isinstance(live, dict) and isinstance(live.get("works"), list) else None
+    except Exception:
+        return None
+
+
+def refresh_runtime_section_in_messages(messages: list, plan: Any = None, *, root: Any = None,
+                                        exclude: str = "", only_if_smaller: bool = False) -> tuple[Any, bool]:
+    """Re-render stale/bloated ``## Runtime context`` in ``messages[0]`` and ``plan.core`` at declared boundaries
+    (cold Resume and physical overflow recovery; owner 2026-12-03 Q6=A). Ordinary rounds never call this."""
+    if not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system":
+        return plan, False
+    fresh_live = _live_works_if_readable(root, exclude=exclude)
+    changed = False
+    content = messages[0].get("content")
+    if isinstance(content, str):
+        new_text, hit = _refresh_runtime_text(content, fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+        if hit:
+            messages[0] = {**messages[0], "content": new_text}
+            changed = True
+    elif isinstance(content, list):
+        new_blocks = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                new_text, hit = _refresh_runtime_text(block["text"], fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+                if hit:
+                    new_blocks.append({**block, "text": new_text})
+                    changed = True
+                    continue
+            new_blocks.append(block)
+        if changed:
+            messages[0] = {**messages[0], "content": new_blocks}
+    core = getattr(plan, "core", None)
+    if core is not None and getattr(core, "dynamic_sections", None):
+        from dataclasses import replace as _dc_replace
+
+        updated_sections, core_changed = [], False
+        for part in core.dynamic_sections:
+            if getattr(part, "section_id", "") == "runtime":
+                new_full, hit_f = _refresh_runtime_text(part.full_text, fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+                new_op, hit_o = (_refresh_runtime_text(part.operative_view, fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+                                 if isinstance(part.operative_view, str) else (part.operative_view, False))
+                if hit_f or hit_o:
+                    updated_sections.append(_dc_replace(part, full_text=new_full, operative_view=new_op))
+                    core_changed = True
+                    continue
+            updated_sections.append(part)
+        if core_changed:
+            new_core = _dc_replace(core, dynamic_sections=tuple(updated_sections))
+            plan = _dc_replace(plan, core=new_core)
+            changed = True
+    return plan, changed
+
+
+def refresh_runtime_for_resume(ctx: Any, messages: list, plan: Any) -> tuple[Any, bool]:
+    """Cold-Resume boundary refresh: re-renders ``Runtime context`` from current producers or closes stale stops."""
+    root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
+    return refresh_runtime_section_in_messages(
+        messages, plan, root=root, exclude=str(getattr(ctx, "task_id", "") or ""), only_if_smaller=False)
+
+
+def refresh_runtime_for_overflow(ctx: Any) -> bool:
+    """Overflow-recovery boundary refresh: shrinks stale/bloated ``Runtime context`` before cutting dialogue/memory."""
+    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    root = getattr(tool_ctx, "budget_drive_root", None) or getattr(tool_ctx, "drive_root", None)
+    plan, changed = refresh_runtime_section_in_messages(
+        ctx.messages, ctx.context_fit_plan, root=root, exclude=str(getattr(ctx, "task_id", "") or ""),
+        only_if_smaller=True)
+    if changed:
+        ctx.context_fit_plan = plan
+        if tool_ctx is not None:
+            tool_ctx.context_fit_plan = plan
+            tool_ctx.messages = ctx.messages
+    return changed
+
+
 # The review-continuity host section (moved from review_state, which keeps its extraction bound).
 def earlier_obligation_lines(state: Any, repo_key: str, limit: Optional[int] = None) -> List[str]:
     """The open obligations this checkout recorded before obligations retired, until a commit lands in it
