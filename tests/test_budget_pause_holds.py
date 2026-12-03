@@ -775,8 +775,10 @@ def test_restart_finds_source_backed_direct_park_without_queue_or_handover(tmp_p
         bp.request_pause(limit, rail=bp.RAIL_CONTROL_AUTHORITY, scope="task",
                          reason_text="invalid dispatch fence", cause="dispatch_fence_invalid")
     bp.end_dispatch_fence(task_id)
+    from ouroboros.task_results import load_task_result
     assert saved.value.pause["state"] == "pausing"
-    assert saved.value.pause["park_task"]["task_contract"] == task["task_contract"]
+    assert "park_task" not in saved.value.pause and "park_task" not in bp.budget_pause_row(tmp_path, task_id)
+    assert load_task_result(tmp_path, task_id, strict=True)["park_task"]["task_contract"] == task["task_contract"]
     assert not q.PRIOR_DIRECT_ROOTS.get("task_ids") and not workers.RUNNING and not workers.PENDING
     original = q.publish_queue_snapshot
     with monkeypatch.context() as failure:

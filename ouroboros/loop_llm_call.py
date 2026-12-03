@@ -1072,27 +1072,7 @@ def _emit_empty_response_events(
     })
 
 
-def _context_fit_event_fields(usage: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "context_route_fp": str(usage.get("_context_route_fp") or ""),
-        "estimated_prompt_tokens": int(usage.get("_context_prompt_estimate") or 0),
-        "context_fit_mode": str(usage.get("_context_fit_mode") or ""),
-        "context_profile": str(usage.get("_context_profile") or ""),
-        "context_measurement_basis": str(usage.get("_context_measurement_basis") or ""),
-        "context_measurement_density": float(usage.get("_context_measurement_density") or 0.0),
-        "context_raw_input_tokens": int(usage.get("_context_raw_input_tokens") or 0),
-        "context_reply_allowance_tokens": int(usage.get("_context_reply_allowance_tokens") or 0),  # planned, not sent
-        "context_target_total_tokens": usage.get("_context_target_total_tokens"),
-        "context_capacity_total_tokens": usage.get("_context_capacity_total_tokens"),
-        "context_target_deficit_tokens": usage.get("_context_target_deficit_tokens"),
-        "context_capacity_deficit_tokens": usage.get("_context_capacity_deficit_tokens"),
-        "context_reclaim_goal_tokens": int(usage.get("_context_reclaim_goal_tokens") or 0),
-        "context_target_miss": bool(usage.get("_context_target_miss")),
-        "context_automatic_pass_used": bool(usage.get("_context_automatic_pass_used")),
-        "context_predicted_capacity_miss": bool(
-            usage.get("_context_predicted_capacity_miss")
-        ),
-    }
+from ouroboros.context_view_facts import context_fit_event_fields as _context_fit_event_fields
 
 
 def _record_round_cache_facts(
@@ -1432,7 +1412,7 @@ def call_llm_with_retry(
             model, use_local = host_route.get("model", model), host_route.get("use_local", use_local)
             note_prefix_answer(accumulated_usage, usage, model, use_local)  # a reply that read its input moves its route's base
             physical_context = accumulated_usage.pop(REBOUND_PHYSICAL_CONTEXT_KEY, physical_context)
-            context_fit_event_fields = _context_fit_event_fields(accumulated_usage) if physical_context is not None else {}
+            context_fit_event_fields = _context_fit_event_fields(accumulated_usage, usage) if physical_context is not None else {}
             later_output_limit = _take_response_facts(usage, msg, accumulated_usage)
             cost, display_model, provider, cost_estimated = _normalize_usage_cost(usage, model=model, use_local=use_local)
             accumulated_usage["_observed_route"] = observed_route_stamp(usage)

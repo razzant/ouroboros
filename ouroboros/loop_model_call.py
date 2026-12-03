@@ -227,14 +227,18 @@ def _run_cross_model_fallback_chain(
         asked = fallback_route_words(tools._ctx, fallback_model, fallback_use_local, fallback_role, waiter, pin_note=True)
         previous = (f" after the request to {skipped[-1]['route']} was not sent." if skip else
                     fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
-        emit_progress(f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}{previous}",
-                      incident={"task_incident": "model_lane_attempt", "toast_once": f"{task_id}:model_lane_attempt:{round_idx}:{fallback_model}"})
         _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
         defer = recovering_output or task_type == "presence" or own_wait or _asks_owner() or _route_follows(rows[index + 1:])
         candidate_call = prepare(fallback_model, fallback_use_local, fallback_role, is_primary, facts, defer=defer)
         if recovering_output and not output_recovery.fallback_untried(accumulated_usage, output_recovery.binding(candidate_call)):
             restore_acting_view()
-            continue  # preparation may outlive a change to an already-spent account; keep the existing late check
+            continue
+        announce = _fcd.fallback_attempt_announcer(
+            emit_progress, f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}{previous}",
+            task_id=task_id, round_idx=round_idx, model=fallback_model)
+        setattr(candidate_call, "_on_presend_admit", announce)
+        if candidate_call.context_fit_plan is None or _loop()._call_round_model is not _call_round_model:
+            announce()
         tried.append(fallback_model)
         failure_before, meta_before = accumulated_usage.get("_last_llm_failure"), accumulated_usage.get("_last_llm_call_meta")
         before_size, first_ref = accumulated_usage.get(SIZE_REFUSAL_KEY), len(accumulated_usage.get("llm_call_refs", ()))
@@ -800,7 +804,8 @@ def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Op
         nonlocal refused, admitted_any
         if (refused := main_context_fit_refusal(request)) is None:
             admitted_any = True
-            if ctx is not None:  # it may leave now, with the round's facts row it carries: that row is history
+            if ctx is not None:
+                (on_admit := getattr(ctx, "_on_presend_admit", None)) and on_admit()
                 ctx.accumulated_usage.pop(FRESH_FACTS_KEY, None)
                 if getattr(ctx, "fallback_trial", None) is not None:
                     ctx.fallback_trial = None  # the emitted projection now belongs to that request's history
@@ -1170,13 +1175,8 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True) ->
 
 
 def _emit_overflow_retry_skipped(ctx: _RoundModelCallContext, reason: str, *, rung: Optional[str] = None) -> None:
-    _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
-        "type": "context_overflow_retry_skipped",
-        "round": ctx.round_idx,
-        "route_fp": str(getattr(ctx.context_fit_plan, "route_fp", "") or ""),
-        "reason": reason,
-        **({"rung": rung} if rung else {}),
-    })
+    from ouroboros.context_view_facts import emit_overflow_retry_skipped
+    emit_overflow_retry_skipped(_loop()._emit_checkpoint_event, ctx, reason, rung=rung)
 
 
 def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False) -> bool:
@@ -1446,44 +1446,44 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     if hold_round_change(ctx) and (told := _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)):
         target, fit = None if target is None else target + told.measurement.estimated_input_tokens - fit.measurement.estimated_input_tokens, told
     provider_started = getattr(failed_capture, "predicted_free_tokens", None) is None
-    for steps in ((prepared,),) * bool(prepared) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
-        if steps != (prepared,):
-            key = (fit.measurement.round_id, "+".join(steps))  # once per round, never re-armed for a route
-            if key in done or steps in BOOK_YIELD_PASSES and not book_yield_due(ctx):  # a yield: due on this view
+    for steps in ((prepared,),) * bool(prepared) + (("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
+        if steps == ("runtime_refresh",):
+            from ouroboros.context_sections import refresh_runtime_for_overflow
+            if not refresh_runtime_for_overflow(ctx):
+                continue
+        elif steps != (prepared,):
+            key = (fit.measurement.round_id, "+".join(steps))
+            if key in done or steps in BOOK_YIELD_PASSES and not book_yield_due(ctx):
                 continue
             done.add(key)
             numberless = (steps == REFUSAL_PASSES[0] and not getattr(failed_capture, "refused_before_dispatch", False)
                           and _refusal_window(ctx, fit, failed_capture, own=True)[0] is None)
-            if not _apply_refusal_pass(ctx, steps, fit, target, slack, provider_started, earlier_change=fit.measurement.round_id in changed,
-                                       numberless=numberless):
+            if not _apply_refusal_pass(ctx, steps, fit, target, slack, provider_started, earlier_change=fit.measurement.round_id in changed, numberless=numberless):
                 continue
-            changed.add(fit.measurement.round_id)  # a fallback's re-entry of this round reads it too
-        density, ctx.refused_density = ctx.refused_density, None  # the retry is measured and sent ordinarily
+            changed.add(fit.measurement.round_id)
+        density, ctx.refused_density = ctx.refused_density, None
         if (fit := _loop()._measure_round_main_fit(ctx, automatic_pass_used=True)) is None:
             return None, cost, ctx.active_context_mode
         try:
             retry_msg, retry_cost = _loop()._dispatch_round_model(
-                ctx, fit, attempt_cap=1,
-                candidate_predicate=_strict_context_shrink_predicate(failed_capture), tell_changes=False,  # a later change waits for an ordinary send
-                max_tokens=min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS),
-            )
-        except PhysicalAttemptPreconditionFailed:  # the changed, unsent view is not the refused request
+                ctx, fit, attempt_cap=1, candidate_predicate=_strict_context_shrink_predicate(failed_capture), tell_changes=False,
+                max_tokens=min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS))
+        except PhysicalAttemptPreconditionFailed:
             _emit_overflow_retry_skipped(ctx, "context_candidate_not_strictly_smaller", rung="+".join(steps))
-            target, slack = measured_units(density, fit.measurement, target, slack)  # its excess in fit's units
-            continue  # ``fit`` already measures the changed view the next pass starts from
+            target, slack = measured_units(density, fit.measurement, target, slack)
+            continue
         cost = float(cost or 0.0) + float(retry_cost or 0.0)
         if retry_msg is None and (sized and ctx.accumulated_usage.get("_last_llm_error_kind") == "request_too_large" or cited_limit_refusal(
                 ctx.accumulated_usage, _loop().last_physical_attempt_capture(), fit.measurement, ctx.context_fit_plan)):
-            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"  # ``sized``: its total, in the same words; or the cited limit again
+            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
         if retry_msg is not None or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") != "context_overflow":
-            return retry_msg, cost, ctx.active_context_mode  # answered, or another kind: ordinary recovery
-        # Refused again: the next pass must shrink below THIS candidate, sized by THIS refusal.
+            return retry_msg, cost, ctx.active_context_mode
         refused = ctx.accumulated_usage.get(REFUSED_CANDIDATE_KEY)
         failed_capture = _refused_candidate(refused) if refused else _loop().last_physical_attempt_capture()
-        remember_size_refusal(ctx, failed_capture, measured=True)  # the round's latest, before any early return
+        remember_size_refusal(ctx, failed_capture, measured=True)
         if isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
             return _skipped("round_holds_unresolved_attempt")
-        ctx.accumulated_usage.pop(REFUSED_CANDIDATE_KEY, None)  # consumed past that return, as it always was
+        ctx.accumulated_usage.pop(REFUSED_CANDIDATE_KEY, None)
         if not _failed_capture_is_comparable(failed_capture):
             return _skipped("failed_candidate_not_comparable")
         fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit

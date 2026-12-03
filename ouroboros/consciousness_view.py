@@ -113,6 +113,13 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
                   f"Next wake check {next_at}.")
     elif outcome == "unknown":
         status, detail = "wake_outcome_unknown", f"The last wake-up's outcome is unconfirmed; next check {next_at}."
+    elif outcome == "stopped:budget":
+        if snapshot.get("allowance_status") == "exhausted":
+            status, detail = "allowance_exhausted", f"Last wake-up stopped at its spending limit; next check {next_at}."
+        elif deadline is not None and deadline.timestamp() <= time.time():
+            status, detail = "due", f"Last wake-up stopped at a spending limit; due {next_at}."
+        else:
+            status, detail = "sleeping", f"Last wake-up stopped at a spending limit; next check {next_at}."
     elif outcome == "failed":
         status, detail = "wake_failed", f"The last wake-up failed ({snapshot.get('last_error') or 'runner error'}); next attempt {next_at}, backing off."
     elif deadline is not None and deadline.timestamp() <= time.time():
