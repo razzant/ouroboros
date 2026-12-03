@@ -472,6 +472,18 @@ def test_a_look_whose_picture_went_by_a_lane_that_does_not_fence_holds_no_later_
     asyncio.run(scenario())
 
 
+def test_a_blind_engine_gets_no_line_and_its_socket_nothing_extra(host_world, monkeypatch):
+    """The line is kept only where pictures share a socket with speech. A blind engine's session has no line, so
+    no byte counter and no ping at its connection: its socket carries exactly what it did."""
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'grok') as run:
+            session = run.call.session
+            assert session.line is None and session._counter is None and not session.fences
+            assert run.call.attention.uplink.allowance == math.inf and not run.call.attention.uplink.proven
+        assert run.result[1]['execution_status'] == 'ok', run.result
+    asyncio.run(scenario())
+
+
 def test_a_dense_still_screen_on_a_line_that_pauses_keeps_probing_and_returns_whole(host_world, monkeypatch):
     async def scenario():
         from PIL import Image as Pillow
