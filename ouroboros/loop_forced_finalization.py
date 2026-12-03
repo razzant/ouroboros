@@ -503,9 +503,9 @@ def _forced_state_facts(ctx: _RoundLimitContext, llm_trace: Dict[str, Any]) -> s
         return ""
 
 
-def _plan_for_acting_route(plan: Any, ctx: _RoundLimitContext) -> bool:
-    """Whether Main's plan names the forced call's acting role, model and locality.
-    A local route's plan names provider ``local``, as ``gateway.settings._active_main_route`` resolves it."""
+def _plan_for_acting_route(plan: Any, ctx: _RoundLimitContext, effort: Optional[str] = None) -> bool:
+    """Whether Main's plan names the forced call's role, model, locality and current API."""
+    from ouroboros.loop_routes import request_fit_current
     from ouroboros.model_slots import acting_model_role
     from ouroboros.provider_models import provider_for_model
 
@@ -515,7 +515,8 @@ def _plan_for_acting_route(plan: Any, ctx: _RoundLimitContext) -> bool:
     role = acting_model_role(owner, model_role=getattr(ctx, "model_role", ""))
     return (plan is not None and str(getattr(plan, "model", "") or "") == model
             and (str(getattr(plan, "provider", "") or "") == "local") == local
-            and (not role or getattr(plan, "model_role", "") == role))
+            and (not role or getattr(plan, "model_role", "") == role)
+            and request_fit_current(plan, model, local, effort))
 
 
 def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
@@ -524,7 +525,6 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
     consume that choice. On rebind failure, another route's plan stays unmeasured; a matching route still measures
     the acting effort (``_forced_physical_context``). True when fitted or made plain here; ordinary work that follows
     a priced candidate never sent refits its own round's route from the loop's plan (``loop_routes.bind_round_route``)."""
-    from ouroboros.context_fit import effort_lengthens_request
     from ouroboros.loop_routes import ordinary_view
 
     tools = getattr(ctx, "tools", None)
@@ -532,8 +532,7 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
     plan = getattr(tools_ctx, "context_fit_plan", None)
     if restored := getattr(plan, "first_contact_normal", None) is not None:  # Wrap up before a hint's first send
         plan = ordinary_view(plan, tools_ctx, ctx.messages)  # is priced and sent plain: no gate here checks its scope
-    if plan is None or (_plan_for_acting_route(plan, ctx) and not effort_lengthens_request(
-            getattr(plan, "provider", ""), getattr(plan, "start_reasoning_effort", ""), ctx.active_effort)):
+    if plan is None or _plan_for_acting_route(plan, ctx, ctx.active_effort):
         return restored
     try:
         from ouroboros.model_slots import acting_model_role, task_model_binding

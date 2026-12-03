@@ -484,10 +484,11 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
 
 
 def start_view(plan: Any, user_content_json: str, *, core: Any = None, governance: Any = None,
-               retain: Any = None) -> Tuple[Any, str]:
+               retain: Any = None, shape: Any = None) -> Tuple[Any, str]:
     """``user_content_json`` walked as a fresh start of this plan's one captured frame by the start's own fitter
     (``context_fit._view_projections``): its core (``core``: another memory in it), books (``governance``: rendered
-    once for several walks), the tool schemas in the shape the start priced, window record, reply and working reserves,
+    once for several walks), the tool schemas in the shape the start priced (``shape``: its density, tools and their
+    observed price, ``context_measurement.counterfactual_start_shape``), window record, reply and working reserves,
     density and owner mode. ``retain`` prices a host step's section at the address its capture would publish and writes
     nothing (``memory_floor.counterfactual_starts``)."""
     from ouroboros import context_fit as cf
@@ -495,9 +496,8 @@ def start_view(plan: Any, user_content_json: str, *, core: Any = None, governanc
     core, record = core or plan.core, plan.window_record
     return cf._view_projections(
         core, governance or {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}, user_content_json,
-        preferred=plan.preferred_mode, tool_schemas=json.loads(plan.start_tool_schemas_json),
-        window_tokens=record.total_equivalent, known_window=record.usable is not None,
-        output_reserve=plan.output_reserve_tokens, window_record=record, ratio=float(plan.max_projection.calibration_ratio),
+        preferred=plan.preferred_mode, window_tokens=record.total_equivalent, known_window=record.usable is not None,
+        output_reserve=plan.output_reserve_tokens, window_record=record, **(shape or cf.counterfactual_start_shape(plan)[0]),
         working_reserve_tokens=plan.working_reserve_tokens, retain=retain, provider=plan.provider,
         nano_base=getattr(plan, "start_nano_base", None), reasoning_effort=getattr(plan, "start_reasoning_effort", ""),
         base_url=getattr(plan, "route_base_url", ""))

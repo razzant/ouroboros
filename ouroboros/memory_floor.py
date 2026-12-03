@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import context_budget
+from ouroboros.context_input_selection import SENT_POINTER_KEY, start_view
 from ouroboros.context_timing import timed_section
 from ouroboros import memory_view as mv
 from ouroboros import memory_view_conversations as conversations
@@ -489,7 +490,7 @@ def fit_required_book(shown, *, book, fixed, ratio, reserve, output_reserve, win
     The book does not set the reply allowance. Without a memory snapshot there is no floor receipt."""
     room, room_data = shown.model_parts(opening_address) if shown.level is not None else ("", "")
     if not book:
-        return room, room_data, 0, None
+        return room, room_data, 0, None, 0
     # The fitted envelope already priced the program history header and its row shape.
     data_chars = mv.json_chars(room_data) - mv.json_chars(PROGRAM_HISTORY_HEAD) if room_data else 0
     story_tokens = view_tokens(shown.story)
@@ -501,7 +502,7 @@ def fit_required_book(shown, *, book, fixed, ratio, reserve, output_reserve, win
         presented = "\n\n".join(filter(None, (room, note)))
         note_tokens = view_tokens("\n\n" + note) if note else 0
         if not admit:
-            return presented, room_data, note_tokens, None
+            return presented, room_data, note_tokens, None, len(note)
         reply = context_budget.reply_allowance_tokens(caller_max_tokens=output_reserve, nano=mode == "nano",
             owner_nano=False, input_tokens=math.ceil(ordinary * ratio), raw_input_tokens=ordinary,
             window_tokens=window, window_record=window_record)
@@ -511,11 +512,11 @@ def fit_required_book(shown, *, book, fixed, ratio, reserve, output_reserve, win
                                      if window_record else (None, None, 0))
         available = window - held if room_left is None else room_left
         if math.ceil((book if cold_return else fixed + book + memory) * ratio) <= available:
-            return presented, room_data, note_tokens, None
+            return presented, room_data, note_tokens, None, len(note)
         smaller = None if cold_return else optional_map()
         if smaller is None or smaller >= fixed:
             return presented, room_data, note_tokens, {"fixed_tokens": fixed + book, "memory_tokens": memory,
-                "reserve_tokens": held, "book_bound": (available, limit, charged if limit else held) if cold_return else None}
+                "reserve_tokens": held, "book_bound": (available, limit, charged if limit else held) if cold_return else None}, len(note)
         fixed = smaller
 
 
@@ -1331,10 +1332,9 @@ def yield_for_book(sections, receipts, core, *, retain=None, maps=False):
     mode, schemas, reserves and the book stay as chosen."""
     root, task_id = core.section_root, core.section_task_id
     stepped = optional_for_book(sections, receipts, root=root, task_id=task_id, retain=retain)
-    if len(stepped) > len(receipts):
-        return stepped
-    lowered = lowered_maps(sections, core, stepped, retain=retain) if maps else stepped
-    return lowered if len(lowered) > len(stepped) else None
+    if len(stepped) == len(receipts) and maps:
+        stepped = lowered_maps(sections, core, stepped, retain=retain)
+    return stepped if len(stepped) > len(receipts) else None
 
 
 def lowered_maps(sections, core, receipts, *, retain=None):
@@ -1426,7 +1426,10 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
         return None
     return dataclasses.replace(plan, **{f"{mode}_projection": dataclasses.replace(
         shown, system_content_json=json.dumps(new, ensure_ascii=False, sort_keys=True), estimated_tokens=size,
-        calibrated_tokens=int(size * shown.calibration_ratio), memory_facts={**shown.memory_facts, "host_sections_addressed": stepped})})
+        calibrated_tokens=int(size * shown.calibration_ratio),
+        book_placement=(shown.book_placement.after_rehead(len(new[-1]['text']) - len(system[-1]['text']))
+                        if shown.book_placement is not None else None),
+        memory_facts={**shown.memory_facts, "host_sections_addressed": stepped})})
 
 
 # --- a pairwise start fit of other memories in one captured frame ------------------------------------------------
@@ -1459,7 +1462,6 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
     start's local owner-Nano view, which production counts first and this read never does: not "does not fit"; and every
     arm of a start a fresh chat's first-send preference shaped: its sizes are not this plan's, so no arm repeats it)."""
     from ouroboros import context_fit as cf
-    from ouroboros.context_input_selection import start_view
     from ouroboros.section_floor import predicted_section
 
     core, record = getattr(plan, "core", None), getattr(plan, "window_record", None)
@@ -1471,7 +1473,7 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
         return {"measured": False, "missing": missing}
     if core.held_note_resume is not None:  # a cold return's held frame, receipts and listed maps are its own, never a fresh start's
         core = dataclasses.replace(core, held_note_resume=None)
-    schemas, ratio = json.loads(plan.start_tool_schemas_json), float(plan.max_projection.calibration_ratio)
+    shape, schema_count = cf.counterfactual_start_shape(plan)
     governance = {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}  # one frame, every arm
     rescues, last = rescued_inputs(plan)
     started, cause = plan.start or ("", "")
@@ -1493,7 +1495,7 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
             continue  # an unreadable journal is not an empty history that fits Max
         def fit(user_content_json: str, snapshot=snapshot) -> Tuple[Dict[str, Any], str]:
             arm = dataclasses.replace(core, memory_view_json=mv.snapshot_json(snapshot))  # this memory in the frame
-            return start_view(plan, user_content_json, core=arm, governance=governance, retain=predicted_section)
+            return start_view(plan, user_content_json, core=arm, governance=governance, retain=predicted_section, shape=shape)
         rescued = False
         try:
             try:
@@ -1521,9 +1523,9 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
                           else {"refused": str(unfit)})
             continue
         except Exception as exc:  # the read keeps its other answers; this arm is unknown, never a mode
-            if not isinstance(exc, _UncapturedRescue):
+            if not (uncaptured := isinstance(exc, (_UncapturedRescue, cf.UncapturedStartToolShape))):
                 log.warning("pairwise start fit of %s not measured", name, exc_info=True)
-            arms[name] = {"unmeasured": str(exc) if isinstance(exc, _UncapturedRescue) else type(exc).__name__}
+            arms[name] = {"unmeasured": str(exc) if uncaptured else type(exc).__name__}
             continue
         facts = contents[mode][1]
         deferred = plan.provider == "local" and record.usable is not None and bool(core.required_book_tokens())
@@ -1532,8 +1534,8 @@ def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapsh
                 "host_sections_addressed", ())], **({"input": "rescued"} if rescued else {}),
             **({"local_admission_deferred": True} if deferred else {})}
     frame = {"core": plan.core_sha256[:12], "preferred": plan.preferred_mode, "window": record.total_equivalent,
-             "known": record.usable is not None, "reserve": plan.output_reserve_tokens, "ratio": ratio,
-             "schemas": len(schemas or ()), "started": started,  # the start's own mode
+             "known": record.usable is not None, "reserve": plan.output_reserve_tokens, "ratio": shape["ratio"],
+             "schemas": schema_count, "started": started,  # the start's own mode
              "unmeasured": (started, cause) == ("max", "unmeasured"),
              "maps": physical_maps or (started == "low" and cause == cf.FIRST_CONTACT_START["maps"]),
              "advised": advised}
@@ -1550,8 +1552,6 @@ def rescued_inputs(plan: Any) -> Tuple[List[str], bool]:
     exact input pointer (Nano's alone) last; and whether that last is production's last rescue, so its refusal is
     one. A pointer a refused send put in place (``SENT_POINTER_KEY``) is the send's, not the start's (Astra r13).
     Nothing is read or written: what the start did not capture is not here."""
-    from ouroboros.context_input_selection import SENT_POINTER_KEY
-
     held = {mode: plan.projection(mode).user_content_json for mode in MODES}
     wake = held["max"] or held["low"]
     sent = (plan.projection("nano").memory_facts or {}).get(SENT_POINTER_KEY)
@@ -1573,7 +1573,7 @@ def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
     lines = ["", head, (
         f"frame: core {f['core']}, owner mode {f['preferred']}, window {f['window']:,}"
         f"{'' if f['known'] else ' (not known: no window bound applies)'}, reply reserve {f['reserve']:,}, density "
-        f"{f['ratio']:.3f}, {f['schemas']} tool schemas as this task's start priced them; my story, its status and this "
+        f"{f['ratio']:.3f}, tool schemas for this fit: {f['schemas'] if f['schemas'] is not None else 'unmeasured'}; my story, its status and this "
         "room's retold records read now, everything else as this task captured it. "
         + ("This task's original start is not known: its continuation did not carry it."
            if f["started"] == "unknown" else f"This task started in {started} (its start projection, a separate "

@@ -24,7 +24,6 @@ from ouroboros.loop_messages import _append_addressed_reply_context, _append_rep
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
 from ouroboros.loop_transport import TransportWaitEpisode, finalize_now_transport_terminal as _finalize_now_transport_terminal
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-from ouroboros.physical_attempt_context import shown_fields
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import SIZE_PASS_ROWS_ATTR, departure, rewrite_view, sanction_rewrite, size_pass_host_rows
 from ouroboros.usage_accounting import invalidate_task_cache_splits
@@ -593,7 +592,8 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
     stored receipt carries; when that receipt could not be stored, the row carries them itself."""
     from ouroboros.context_budget import ContextReclaimRequest, authored_view_fields
     from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256
-    from ouroboros.tool_policy import request_tool_schema_selection, select_tool_schemas
+    from ouroboros.tool_policy import remember_nano_selection, request_tool_schema_selection, select_tool_schemas
+    from ouroboros.tools.tool_discovery import restore_text_schema_source
 
     tool_ctx = ctx.tools._ctx
     mode = getattr(tool_ctx, "active_context_mode", "") or "max"
@@ -615,8 +615,8 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
                                                   context_mode=mode, current_schemas=current_tools)
         selected_names = requested.selection.chosen if mode == "nano" else None
     from ouroboros.tool_policy import nano_standing
-    schemas = (list(select_tool_schemas(registry.schemas(), context_mode=mode, schema_names=selected_names,
-                                        standing=nano_standing(tool_ctx), observation_slot=tool_ctx).schemas)
+    schemas = (list(restore_text_schema_source(current_tools, select_tool_schemas(registry.schemas(), context_mode=mode,
+                   schema_names=selected_names, standing=nano_standing(tool_ctx), observation_slot=tool_ctx).schemas))
                if selected_names is not None else list(current_tools))
     fit_candidate = ctx.fit_candidate
     if fit_candidate is None:
@@ -819,6 +819,8 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             invalidate_task_cache_splits(ctx.task_id)
             prune_reclaim_trace_refs(tool_ctx, candidate)
             sanction_rewrite(tool_ctx, "compaction")
+    if mode == "nano" and selected_names is not None and receipt["status"] in {"applied", "no_op"}:
+        remember_nano_selection(tool_ctx, schemas)
     tool_ctx._pending_compaction = None
     tool_ctx._pending_tool_schema_names = None
     tool_ctx._context_view_receipt = receipt
@@ -1445,7 +1447,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
             output_reserve=int(plan.output_reserve_tokens), tool_schemas=ctx.tool_schemas, start_mode=mode,
             tool_frames=(lambda selected: trials(selected).price()) if trials else None,
             current_messages=ctx.messages, measured_input_tokens=measurement.reprojection_input_tokens,
-            reasoning_effort=str(getattr(ctx, "active_effort", "") or ""),
+            reasoning_effort=str(getattr(ctx, "active_effort", "") or ""), input_anchor=getattr(measurement, "reprojection_anchor", None),
             refused_tokens=(int(saving) if saving or (saving == 0 and slack)
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
@@ -1478,7 +1480,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     if (selected_mode == mode and carried(after) == carried(before)
             and (trial is None or trial.schemas == ctx.tool_schemas and not trial.notice)):
         return False
-    from ouroboros.loop_model_call import _adopt_view_facts, map_at_parts
+    from ouroboros.loop_model_call import _adopt_view_facts, map_at_parts, shown_fields
 
     maps_retry = mode == "max" and selected_mode == "low"
     books_only = maps_retry and map_at_parts(after) and (  # named only where the Map really stepped
@@ -1588,7 +1590,7 @@ def _shorten_book_map(ctx: Any) -> bool:
     ctx.messages[:] = stepped.reproject_transcript(ctx.messages, mode)
     rewrite_view(ctx.tools._ctx, ctx.task_id, "book_map_shortened")
     ctx.tools._ctx.messages = ctx.messages
-    from ouroboros.loop_model_call import _adopt_view_facts
+    from ouroboros.loop_model_call import _adopt_view_facts, shown_fields
 
     _adopt_view_facts(ctx.tools._ctx, stepped, mode)
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {  # one owner-visible fact per yield

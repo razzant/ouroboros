@@ -5,6 +5,7 @@ reported, and running remote sessions are stopped only when it does not manage t
 
 from __future__ import annotations
 
+import re
 import json
 import os
 import pathlib
@@ -113,7 +114,7 @@ def test_the_report_names_only_the_bindings_in_use_that_the_next_body_does_not_r
     assert "its next turn may be refused, or goes to its fallback models from Settings" in text  # every outcome
     assert f"follow Main's model ({REMOTE})" in text
     assert "Settings: vps" in text and "agents: builder" in text and "Main chat" not in text and "rooms:" not in text
-    assert "1 of them were allowed to finish on their own until" in text
+    assert re.search(r"1 of them were allowed to finish on their own until \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\)", text)
     assert report["guaranteed"] is False and "or still runs on vps if that version reads such a route" in text
     partial = remote_engines.downgrade_report(frozenset(remote_engines.BINDING_KINDS) - {"placement_agent"})
     assert partial["kinds"] == ["placement_agent"] and len(partial["lines"]) == 1
@@ -234,7 +235,7 @@ def test_the_stop_is_bounded_and_an_unanswered_one_names_its_deadline(world, mon
     report = remote_engines.before_next_generation("x", None)
     assert time.monotonic() - started < remote_engines.STOP_BUDGET_SEC + 3
     assert {item["stop"] for item in report["stops"] if item["run_id"] != "run-3"} == {"unconfirmed"}
-    assert "stop not confirmed, its deadline stops it by" in world["events"][-1][1]
+    assert re.search(r"stop not confirmed, its deadline stops it by \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\)", world["events"][-1][1])
     assert remote_deadline.read("inv-live")["owed_stop"] is True
     release.set()
     for thread in [t for t in threading.enumerate() if t.name == "remote-stop-next-gen"]:

@@ -417,7 +417,7 @@ def test_a_reused_verdict_names_the_rows_of_my_human_its_seats_were_not_sent_by_
     later = run_review_change(ctx, **ask)
     assert later["reused"] is True and later["record_id"] == first["record_id"] and len(sends) == 3
     assert later["owner_words_since_review"]["rows"] == ["[owner · owner_mailbox of task task-reuse · msg m-1]\nда"]
-    assert "not sent these words" in later["owner_words_since_review"]["host_fact"]
+    assert "not sent these owner input records" in later["owner_words_since_review"]["host_fact"]
     def gone(*_args, **_kwargs):
         raise OSError("the retained brief cannot be read")
 

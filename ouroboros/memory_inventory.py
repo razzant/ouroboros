@@ -22,8 +22,8 @@ them a second time:
   transfer's period its source states; each labelled), a part's union over its members, an
   account's union over its sources (several rooms: their rows' span, which is not every event
   between and seals no row). The aggregate a part records is historical and not shown.
-- A **stored moment** prints in one form (``minute``, a period as ``period_text``): UTC minutes of
-  any ISO date CPython 3.12 reads, on an older Python too; the stored value stays whole.
+- A **stored moment** prints in one form (``minute``, a period as ``period_text``): UTC minutes with Z for zoned ISO dates, naive minutes as written.
+  Older Python reads the same dates as CPython 3.12; the stored value stays whole.
 - **Who wrote a record and how a transfer came** are printed in one form by every reader
   (``record_byline``, ``transfer_words``): a claim the record carries, never a confirmed identity;
   the words a transfer brought appear only ``quoted``, as data that never starts a line.
@@ -815,7 +815,7 @@ def _iso_312(text: str) -> datetime.datetime:
 
 
 def minute(value: Any) -> str:
-    """A stored moment as ``YYYY-MM-DD HH:MM`` in UTC (a naive one as written), however its source spelled it;
+    """A zoned moment as ``YYYY-MM-DD HH:MMZ`` in UTC, a naive minute as written;
     anything that is no such date (or leaves the calendar in UTC) is printed as it is."""
     text = str(value)
     try:
@@ -824,7 +824,8 @@ def minute(value: Any) -> str:
         except ValueError:
             moment = _iso_312(text)
         if moment.tzinfo is not None:
-            moment = moment.astimezone(datetime.timezone.utc)
+            # a moment whose source names a zone is that instant in UTC: say so compactly
+            return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%MZ")
     except (ValueError, OverflowError):
         return text
     return moment.strftime("%Y-%m-%d %H:%M")
