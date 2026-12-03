@@ -320,7 +320,10 @@ def turn_texts(body: dict) -> list:
     the end line its header names), so other works' inputs and markers ride in front of the turn's own. That notice,
     and only it, is cut off by its exact frame, from that first message only; every other row stays whole, an owner's
     words that begin like host text included (each stub still finds its own work by its own marker). A row with no
-    text left (a notice alone) is not listed. A half-framed notice raises ``NoticeFrameError``. The strict-template
+    text left (a notice alone) is not listed. A half-framed notice raises ``NoticeFrameError``. These stands are
+    loopback (local) routes, where the notice is always sent: on a route that sends none, a first message that itself
+    begins with a whole quoted notice frame would lose that quote, so a stand on another route must not use this
+    reader unchanged. The strict-template
     copy of #4770 (adjacent user turns joined by ``\\n\\n---\\n\\n``) keeps the notice at the same place."""
     texts, first = [], True
     for message in body.get("messages") or []:
