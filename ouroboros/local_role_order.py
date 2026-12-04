@@ -5,11 +5,13 @@ Devstral 2 and Small 4, Mistral Nemo; llama-cpp-python's ``Jinja2ChatFormatter``
 roles must alternate" when Main sends two user turns in a row (its task, then the host clock line) or a user turn
 right after tool results, and the server refuses the request before generation (400 or 500). Accepting templates
 take the ordinary copy, which keeps its bytes. Nothing here reads a model's name or an error's prose (BIBLE P5): a
-refusal before generation of a copy with that shape earns the same call ONE more send of the copy whose turns
+refusal before generation of a copy with that shape, read from its status, its structured error fields and the output
+it carries (never usage that counts the prompt alone), earns the same call ONE more send of the copy whose turns
 alternate (``llm_messages.alternating_turns``), the host's own repair (``llm_attempt.grant_host_repair_send``). A
-second refusal teaches nothing and the first error goes out as it would have, unless the alternating copy is past
-the window or its send began its answer (``role_order_unlearned``). The built-in model decides before sending, by
-its exact counts of both copies (``llm_local``).
+second refusal teaches nothing and the first error goes out as it would have, an HTTP 200 error body naming no status
+included, unless the alternating copy is past the window or its send began its answer: that send's own error then
+goes out with its receipt (``role_order_unlearned``, ``body_refusal``). The built-in model decides before sending, by
+its exact counts of both copies, made by one serving process (``llm_local``).
 
 One small record per route remembers a success of the alternating copy, so a strict route's next calls send that
 copy first (``alternating_route``, read by the three senders alone, never by an estimate or the history): its key is

@@ -73,12 +73,11 @@ NEMO = _TEXT + """{{- bos_token -}}{%- for m in turns -%}{%- if m.role == 'user'
 
 @pytest.fixture(autouse=True)
 def _offline_and_unlearned(monkeypatch):
-    """No network for pricing, and no record from another test: each route learns here."""
+    """No network for pricing, and a record store of this test's own: no route's record reaches another test, nor one
+    another module's sends left in the process."""
     monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", True, raising=False)
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_kw: {})
-    local_role_order._records.clear()
-    yield
-    local_role_order._records.clear()
+    monkeypatch.setattr(local_role_order, "_records", {})
 
 
 def _renderer(source):
@@ -264,9 +263,9 @@ def _inside_inst(shown, text):
                          ids=["Mistral Small 3.2", "alternate or raise", "system in the last user turn"])
 def test_a_strict_template_takes_two_turns_on_every_local_lane_after_one_refusal(
         tmp_path, monkeypatch, install_http, data_root, source, status):  # noqa: F811
-    """One refusal per route (two where the template refuses with 500: a 5xx alone is no verdict until met again),
+    """One refusal per route (two where the template refuses with 500: a 5xx alone leaves a provisional record until met again),
     then every send is taken: the /v1 and native servers refuse the first request (its task and clock line two user
-    turns) before generation and take the same call's alternating copy, a verdict the route's later sends and the
+    turns) before generation and take the same call's alternating copy, a record the route's later sends and the
     second turn use at once; the built-in model's formatter refuses the first count and counts the
     alternating copy, which is sent. Every rendering holds the system text, the catalogue, every tool result and every
     user line, the person's words inside ``[INST]`` with their image after them, never inside a tool result; a
@@ -281,7 +280,7 @@ def test_a_strict_template_takes_two_turns_on_every_local_lane_after_one_refusal
             assert [answer[2] for answer in answers] == [200] * len(sends), lane
         else:
             expected = [status] + [200] * len(sends)
-            if status >= 500:  # met again, a 5xx makes the verdict: the second send is refused once more
+            if status >= 500:  # met again, a 5xx confirms the record: the second send is refused once more
                 expected.insert(2, status)
             assert [answer[2] for answer in answers] == expected, lane
         taken = [answer for answer in answers if answer[2] == 200]
@@ -751,8 +750,8 @@ def test_a_one_send_scope_sends_once_and_its_refusal_is_the_servers(tmp_path, mo
                                                                     lane, scope, asynchronous):  # noqa: F811
     """A strict one-send scope (a late result's letter, a timeout repeat, a restored round's Resume:
     ``transport_custody.single_physical_send``) gets no second send on either lane that repairs after a refusal: a
-    strict route without a live verdict fails with its server's own refusal, as before this change, never with the
-    scope's accounting refusal; the route learns nothing (disclosed, not built: a later fix may renew the verdict)."""
+    strict route without a live record fails with its server's own refusal, as before this change, never with the
+    scope's accounting refusal; the route learns nothing (disclosed, #4774)."""
     from ouroboros.transport_custody import single_physical_send
 
     rows = _first_request(tmp_path, monkeypatch)
@@ -821,7 +820,7 @@ def test_the_built_in_model_in_a_one_send_scope_sends_once_the_copy_its_counts_a
 @pytest.mark.parametrize("second", ["refusal", "size"])
 def test_an_error_body_on_the_alternating_send_is_a_second_refusal(tmp_path, monkeypatch, install_http, data_root,
                                                                    second, asynchronous):  # noqa: F811
-    """An HTTP 200 whose body is an error, answering the alternating copy, is that copy's refusal: no verdict, no
+    """An HTTP 200 whose body is an error, answering the alternating copy, is that copy's refusal: no record, no
     alternating fact, and the first refusal goes out as it would have; a body that states a size goes out itself (a
     smaller request answers it). The route's next call is sent the ordinary copy."""
     import openai
@@ -1082,9 +1081,9 @@ def test_the_role_order_repair_keeps_a_wire_repair_already_made(tmp_path, monkey
 
 
 def test_the_built_in_model_chooses_by_the_counts_of_one_instance(monkeypatch, data_root):  # noqa: F811
-    """Both counts and the verdict bind to the one serving instance they were made on: when the process answering the
+    """Both counts and the record bind to the one serving instance they were made on: when the process answering the
     count changes between them, the new one's ordinary copy is counted before choosing, and an accepting new process
-    is sent the ordinary copy with no verdict."""
+    is sent the ordinary copy and keeps no record."""
     monkeypatch.setenv("LOCAL_MODEL_PORT", "1")
     pid, counts, answers = [101], [], []
 
@@ -1218,10 +1217,10 @@ def test_joined_answers_keep_their_retained_reasoning_in_order(tmp_path, monkeyp
     assert answers[0]["reasoning_content"].index("one") < answers[0]["reasoning_content"].index("two")
 
 
-def test_an_answered_turn_keeps_its_bytes_from_the_first_repair_to_the_verdict_sends(
+def test_an_answered_turn_keeps_its_bytes_from_the_first_repair_to_the_records_sends(
         monkeypatch, install_http, data_root):  # noqa: F811
-    """The turns are joined at one stage of the send copy, for the first repair and for the sends of the verdict
-    alike, so the turns already answered are sent byte for byte the same (text, text, then text with an image)."""
+    """The turns are joined at one stage of the send copy, for the first repair and for the sends a record
+    chooses alike, so the turns already answered are sent byte for byte the same (text, text, then text with an image)."""
     from ouroboros.context_fit import seal_task_transcript
 
     server = _V1(STRICT, 400)
@@ -1265,9 +1264,9 @@ def test_the_trace_locates_no_row_at_a_turn_the_copy_joined(monkeypatch):
     assert owner["status"] == "position_unverified" and "path" not in owner
 
 
-def test_a_forced_final_admits_the_alternating_copy_without_a_live_verdict(monkeypatch, tmp_path, install_http):  # noqa: F811
+def test_a_forced_final_admits_the_alternating_copy_without_a_live_record(monkeypatch, tmp_path, install_http):  # noqa: F811
     """The forced final's admission binds the clock-free copy up to the turn order a strict template accepts, so a
-    lookahead priced without a verdict admits that copy's send: one refusal, then the alternating copy, no drift."""
+    lookahead priced without a record admits that copy's send: one refusal, then the alternating copy, no drift."""
     import queue
 
     from ouroboros import loop_forced_finalization as forced, task_pacing
@@ -1384,10 +1383,10 @@ def test_a_forced_final_with_an_image_on_native_ollama_admits_either_turn_order(
 
 
 @pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
-def test_the_repair_and_its_verdict_reach_the_async_lanes(tmp_path, monkeypatch, install_http, data_root, lane):  # noqa: F811
+def test_the_repair_and_its_record_reach_the_async_lanes(tmp_path, monkeypatch, install_http, data_root, lane):  # noqa: F811
     """``chat_async`` repairs as ``chat`` does (``_create_chat_completion_with_retries_async``,
     ``chat_ollama_async`` with ``alternating_sent_async``): one refusal, the alternating copy taken in the same call,
-    the verdict, and the next call sent that copy at once."""
+    the record, and the next call sent that copy at once."""
     rows = _first_request(tmp_path, monkeypatch)
     if lane == "/v1":
         server = _V1(STRICT, 400)

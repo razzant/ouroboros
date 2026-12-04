@@ -613,6 +613,7 @@ def test_the_forced_final_prices_the_alternating_copy_its_route_sends(monkeypatc
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_kw: {})
     install_http(LlamaCppHTTP())
     target = _compatible_target(monkeypatch, "http://127.0.0.1:18080/v1")
+    monkeypatch.setattr(local_role_order, "_records", {})  # this test's own record store
     local_role_order.remember_alternating(target, "/v1")
     captured = {}
 
@@ -623,22 +624,19 @@ def test_the_forced_final_prices_the_alternating_copy_its_route_sends(monkeypatc
     _patch_execute_candidate(monkeypatch, llm_module, execute)
     client = LLMClient(api_key="unused")
     (tmp_path / "logs").mkdir()
-    try:
-        built = dict(target)
-        client._build_remote_candidate(built, copy.deepcopy(_MESSAGES), "high", 64, "auto", None, _TOOLS,
-                                       skip_capability_fetch=True)
-        assert ALTERNATING_TURNS_KEY in built["wire_layout"]
-        with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="forced", root_task_id="forced")):
-            with sc.MainSendClock(MOSCOW).bound():
-                admitted = task_pacing.prospective_wrapup_attempt_request(
-                    llm=client, messages=_MESSAGES, model=model, reasoning_effort="high", tools=_TOOLS)
-            try:
-                call_llm_with_retry(client, _MESSAGES, model, _TOOLS, "high", 1, tmp_path / "logs", "forced", 1,
-                                    queue.Queue(), {}, initial_messages=_MESSAGES, send_clock_policy=MOSCOW)
-            except _Captured:
-                pass
-    finally:
-        local_role_order._records.clear()
+    built = dict(target)
+    client._build_remote_candidate(built, copy.deepcopy(_MESSAGES), "high", 64, "auto", None, _TOOLS,
+                                   skip_capability_fetch=True)
+    assert ALTERNATING_TURNS_KEY in built["wire_layout"]
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="forced", root_task_id="forced")):
+        with sc.MainSendClock(MOSCOW).bound():
+            admitted = task_pacing.prospective_wrapup_attempt_request(
+                llm=client, messages=_MESSAGES, model=model, reasoning_effort="high", tools=_TOOLS)
+        try:
+            call_llm_with_retry(client, _MESSAGES, model, _TOOLS, "high", 1, tmp_path / "logs", "forced", 1,
+                                queue.Queue(), {}, initial_messages=_MESSAGES, send_clock_policy=MOSCOW)
+        except _Captured:
+            pass
     actual = captured["request"]
     assert actual.candidate_raw_sha256 != admitted.candidate_raw_sha256
     assert actual.candidate_clock_free_sha256 == admitted.candidate_clock_free_sha256 is not None
