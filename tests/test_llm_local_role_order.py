@@ -1759,3 +1759,37 @@ def test_a_status_that_is_no_integer_is_no_refusal_and_raises_no_type_error(stat
     error = RuntimeError("stub")
     error.status_code, error.response_body_error = status, True
     assert local_role_order.refused_before_generation(error) is False
+
+
+@pytest.mark.parametrize("case", ["NDJSON frame with output", "one JSON document with output", "a 429 inside the frame",
+                                  "a bare error frame"])
+def test_native_ollamas_error_frame_keeps_its_cause_and_its_output(monkeypatch, install_http, data_root, case):  # noqa: F811
+    """An HTTP 200 native Ollama frame with an error keeps what it carried: beside ``message.content`` and a positive
+    ``eval_count`` (one JSON document or NDJSON) the answer began, and an ``error.code`` of another cause (429) names
+    it; neither earns a second send, as the target ended the call at that frame. A bare error frame, before any
+    output, still gets the repair (Astra, r3 A2, ``edge-head-final.log:8``)."""
+    frame = {"a 429 inside the frame": {"error": {"code": 429, "message": "quota"}},
+             "a bare error frame": {"error": "worker stopped"}}.get(case) or {
+        "error": "worker stopped", "message": {"role": "assistant", "content": "I already answered"}, "eval_count": 4}
+    stream = case.startswith("NDJSON")
+
+    def reply(_body):
+        if len(server.posts) > 1:
+            return completed(message={"role": "assistant", "content": "second"})
+        if stream:
+            return httpx.Response(200, content=(json.dumps(frame) + "\n").encode(),
+                                  headers={"content-type": "application/x-ndjson"})
+        return httpx.Response(200, json=frame)
+
+    server = OllamaHTTP(reply=reply, template_source="gguf_chat_template")
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    rows = [{"role": "user", "content": "task"}]
+    with ua.usage_scope(_scope(data_root)):
+        if case == "a bare error frame":
+            message, _usage = _send(rows, stream=stream)
+            assert message["content"] == "second" and len(server.posts) == 2
+            return
+        with pytest.raises(Exception):
+            _send(rows, stream=stream)
+    assert len(server.posts) == 1 and not local_role_order._records

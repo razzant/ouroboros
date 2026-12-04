@@ -391,8 +391,9 @@ class Reply:
             raise OllamaIntegrityError("Ollama sent data after its terminal frame")
         if frame.get("error"):
             normalized = native_error_body(frame)
-            if normalized is frame:
-                normalized = {"error": {"message": str(frame["error"]), "type": "ollama_stream_error"}}
+            if normalized is frame:  # the frame's own fields stay (its output, an error object's code)
+                inner = frame["error"] if isinstance(frame["error"], dict) else {}
+                normalized = {**frame, "error": {"message": str(frame["error"]), "type": "ollama_stream_error", **inner}}
             error = ProviderStreamError(normalized)
             error.adapter_typed_body = True  # its code and type are this adapter's reading of the frame's words
             raise error
