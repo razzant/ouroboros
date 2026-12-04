@@ -195,10 +195,11 @@ def _small_text_without_leading(sheets: dict[str, str]) -> list[str]:
 
 
 def test_a_rule_that_sets_the_small_size_states_its_leading() -> None:
-    """Small text that wraps takes the scale's leading (`--line-meta`, docs/DESIGN.md "Type scale"), where its rule
-    sets the size: a block that sets the small size states a line height, or keeps its text on one line. A compact
-    one-line control states the leading it has (`normal`, or its own value) so its height is the one measured. The
-    product root carries no leading of its own: one there would lengthen every row that has none."""
+    """Small text meant for several lines takes the scale's leading (`--line-meta`, docs/DESIGN.md "Type scale") where
+    its rule sets the size: a block that sets the small size states a line height, or keeps its text on one line. A
+    one-line control, and small text its context already leads looser, keeps its context's leading by stating
+    `inherit`, or states `normal` where a wrapping parent would hand it the scale. The product root carries no leading
+    of its own (test_the_product_root_states_no_leading)."""
     assert _small_text_without_leading(_sheet_sources()) == []
     # Both ways, on a sheet of its own: a new small caption without a leading is caught, in either spelling of the size
     # and in a shorthand; a stated leading, a shorthand's leading and a one-line chip are not.
@@ -214,6 +215,37 @@ def test_a_rule_that_sets_the_small_size_states_its_leading() -> None:
     assert _small_text_without_leading(probe) == [
         "web/probe.css:1: .new-caption", "web/probe.css:2: .new-note", "web/probe.css:3: .new-label",
         "web/probe.css:4: .new-hint", "web/probe.css:9: .fallback"]
+
+
+# A rule whose whole selector is the product's root (`:root`, `html`, `body`, the `.ouro-ui` class on the root), with or
+# without its own attributes or states, as opposed to an element under it.
+ROOT_COMPOUND = re.compile(r"^(?::root|html|body|\.ouro-ui)(?:[.:\[][^\s>+~]*)*$")
+
+
+def _root_leading(sheets: dict[str, str]) -> list[str]:
+    found = []
+    for name, source in sheets.items():
+        for match in RULE.finditer(source):
+            selector, body = match.groups()
+            roots = [each for each in (" ".join(part.split()) for part in _top_level(selector, ",")) if ROOT_COMPOUND.match(each)]
+            shorthands = [value for value in FONT_SHORTHAND.findall(body)]
+            if roots and (LEADING.search(body) or any("/" in value for value in shorthands)):
+                line = source.count("\n", 0, match.start() + len(selector) - len(selector.lstrip())) + 1
+                found.append(f"{name}:{line}: {', '.join(roots)}")
+    return found
+
+
+def test_the_product_root_states_no_leading() -> None:
+    """The product root carries no leading of its own: one there would lengthen every row and one-line control that
+    keeps its context's leading (the Files list's 207 rows by 1.9 px each, every badge, time and sender by 1.19 px)."""
+    assert _root_leading(_sheet_sources()) == []
+    probe = {"web/probe.css": ".ouro-ui, body { line-height: var(--line-meta); }\n"
+                              ":root[data-theme=\"dark\"] { line-height: 1.5; }\n"
+                              "html { font: 14px/1.5 var(--font-sans); }\n"
+                              "body .row { line-height: 1.5; }\n"
+                              "html { font-size: 16px; }\n"}
+    assert _root_leading(probe) == [
+        "web/probe.css:1: .ouro-ui, body", 'web/probe.css:2: :root[data-theme="dark"]', "web/probe.css:3: html"]
 
 
 def test_no_uppercase_label_pattern_in_any_sheet() -> None:
