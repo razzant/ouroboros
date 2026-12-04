@@ -1417,7 +1417,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
         "round": ctx.round_idx, "route_fp": measurement.route_fp, "round_id": measurement.round_id,
         "status": receipt.status, "reclaimed_tokens": receipt.reclaimed_tokens,
         "checkpoint_ref": receipt.checkpoint_ref, "selected_unit_ids": list(receipt.selected_unit_ids),
-        **({"fit": receipt.fit} if receipt.fit else {}),
+        **({"fit": fit_info} if (fit_info := getattr(receipt, "fit", None)) else {}),
     })
     return receipt
 
@@ -1436,7 +1436,6 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     before = plan.projection(mode)
     capacity = measurement.capacity_total_tokens
     from ouroboros.window_learning import route_schema_trials
-
     trials = (route_schema_trials(ctx.tools, ctx.messages, ctx.tool_schemas, mode, plan.model, plan.provider == "local")
               if capacity is not None else None)
     unread = start_unread(ctx.tools._ctx, getattr(ctx, "accumulated_usage", None))
@@ -1453,7 +1452,6 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
             **({"slack_tokens": int(room)} if room else {}),
             unsent_start=unread, **{name: True for name, asked in (("telling_floor", telling_floor), ("tellings_only", tellings_only)) if asked},
         )
-
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")
 
@@ -1467,13 +1465,15 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
         selected = rebound.initial_mode
         schemas, note = trials(selected).price() if trials else (ctx.tool_schemas, [])
         rows = [*rebound.reproject_transcript(ctx.messages, selected), *note]
+        from ouroboros.send_clock import pending_clock_row_tokens
         priced, charge = _measure_trial_candidate(ctx, rows, frame=(rebound, selected, schemas), facts_cost=True)
-        if charge:
+        clock = pending_clock_row_tokens(getattr(ctx.tools._ctx, "task_metadata", None), task_type=getattr(ctx, "task_type", ""))
+        if charge or clock:
             retry = priced.measurement
             bound = min(WHOLE_CATEGORY if ceiling is None else ceiling, WHOLE_CATEGORY if retry.capacity_total_tokens is None
                         else retry.capacity_total_tokens - retry.response_reserve_tokens + retry.required_book_tokens - slack)
-            if retry.estimated_input_tokens > bound:
-                rebound = project(slack + max(retry.estimated_input_tokens, raw_goal + charge) - bound)
+            if retry.estimated_input_tokens + clock > bound:
+                rebound = project(slack + max(retry.estimated_input_tokens + clock, raw_goal + charge + clock) - bound)
     selected_mode = rebound.initial_mode
     after = rebound.projection(selected_mode)
     trial = trials(selected_mode) if trials else None

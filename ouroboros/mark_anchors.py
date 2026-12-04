@@ -248,10 +248,11 @@ def _carried(messages: List[Dict[str, Any]]) -> set:
     """What my memory_mark results in view report (``tools.chronicle``'s reply): a release by its mark id, another
     change by its journal sequence. While its result is in view, my own change needs no row."""
     from ouroboros.tool_result_record import logical_tool_result_text
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
     calls = {call.get("id") for row in messages if row.get("role") == "assistant"
              for call in row.get("tool_calls") or () if isinstance(call, dict)
-             and (call.get("function") or {}).get("name") == "memory_mark"}
+             and unwrap_tool_call_function(call.get("function"))[0] == "memory_mark"}
     carried: set = set()
     for row in messages:
         if row.get("role") != "tool" or row.get("tool_call_id") not in calls:

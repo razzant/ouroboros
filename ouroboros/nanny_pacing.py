@@ -33,6 +33,8 @@ def note_nanny_delegate_activity(
     round_idx: int,
     accumulated_usage: Dict[str, Any],
     tool_calls: List[Dict[str, Any]],
+    *,
+    tools: Any = None,
 ) -> None:
     """Advance metered progress and the latest physical/host coordination baseline.
 
@@ -43,11 +45,17 @@ def note_nanny_delegate_activity(
 
     if not getattr(ctx, "_nanny_route_dispatched", False):
         return
+    from ouroboros.openai_chat_dispatch import custom_validation_by_call_id
+    from ouroboros.tools.tool_discovery import resolve_gateway_call
+
+    validation = tuple(getattr(ctx, "_request_wire_custom_receipts", ()) or ())
+    validation_by_id = custom_validation_by_call_id(validation) if validation else None
     mark = {"round": int(round_idx), "cost": _recorded_cost(accumulated_usage.get("cost"))}
     ctx._nanny_metered_progress = mark
     verbs = set()
     for call in tool_calls or []:
-        fn = call.get("function") if isinstance(call, dict) else None
+        resolved = resolve_gateway_call(call, tools=tools, validation_by_id=validation_by_id)
+        fn = resolved.get("function") if isinstance(resolved, dict) else None
         name = str((fn or {}).get("name") or "").strip() if isinstance(fn, dict) else ""
         if name in DELEGATE_ACTIVITY_TOOLS or name in BASELINE_RESET_TOOLS:
             verbs.add(name)

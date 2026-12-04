@@ -389,6 +389,13 @@ export const ROWS = [
         control: { kind: 'number', integer: true, empty: 'not set' },
         aliases: ['Concurrent Requests per Model', 'concurrency'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    { id: 'OUROBOROS_STANDING_TOOLS', keys: ['OUROBOROS_STANDING_TOOLS'], page: 'models', fold: true,
+        name: 'Standing tools from task start',
+        meta: 'Extra built-in tool or extension skill names loaded in Low and Max from task start (comma-separated). Nano keeps its compact set.',
+        more: 'Tools outside the standing set stay callable from round one via call_tool without changing the request tools array. Applies to new tasks.',
+        control: { kind: 'text' },
+        aliases: ['Standing tools', 'Schemas from task start', 'Tool residency', 'OUROBOROS_STANDING_TOOLS'],
+        writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
 
     // Settings › Models › Local model (settings_local_model.js): what Start launches. A saved change applies when
     // the local model is stopped and started again, never by restarting Ouroboros.

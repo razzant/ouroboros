@@ -122,7 +122,7 @@ def test_tools_are_the_production_initial_selection_not_the_registry_listing(sou
     registry = made[-1]
     selected = initial_tool_schemas(registry, context_mode='low')
     row = next(row for row in result['blocks'] if row['block'] == 'tools')
-    assert row['count'] == len(selected) == len(registry.schemas()) - 2  # the registry's listing is two schemas longer
+    assert row['count'] == len(selected) < len(registry.schemas())
     assert result['tools']['count'] == len(selected) and result['tools']['on_demand_withheld'] == 2
 
 

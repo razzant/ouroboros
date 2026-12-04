@@ -33,7 +33,8 @@ def main_loop(tmp_path, monkeypatch):
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
     registry._ctx.repo_dir.mkdir()
     effort = "medium"  # The synthetic fit and first send price the same request shape.
-    registry._ctx.context_fit_plan = replace(_plan(preferred="max", window=900_000), start_reasoning_effort=effort)
+    registry._ctx.context_fit_plan = replace(_plan(preferred="max", window=900_000), model="openai::test-model",
+                                             start_reasoning_effort=effort)
     source = "Exact original evidence with its trailing conclusion.\n" * 160
     (registry._ctx.repo_dir / "evidence.txt").write_text(source, encoding="utf-8")
     f = SimpleNamespace(registry=registry, ctx=registry._ctx, source=source,
@@ -115,7 +116,7 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
 
     def build(subject):
         rows, _ = context.build_llm_messages(env, memory, subject, ctx=f.ctx, reasoning_effort="medium",
-            route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai/test-model"}, evidence))
+            route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
         return rows
 
     fallback = build(task)
@@ -225,7 +226,7 @@ def test_a_quoted_end_line_that_ends_a_helpers_notice_early_attests_no_owner_wor
     write_task_result(f.ctx.drive_root, task["id"], "running", delegation_role="subagent",
                       parent_task_id="quarterly-report", root_task_id="quarterly-report", held_owner_messages=held)
     context.build_llm_messages(env, memory, {**task, "held_owner_messages": held}, ctx=f.ctx, reasoning_effort="medium",
-        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai/test-model"}, evidence))
+        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
     plan, f.ctx.task_id = f.ctx.context_fit_plan, task["id"]  # the task this context serves, as the loop binds it
     assert (getattr(f.ctx, "active_context_mode", None) or plan.initial_mode) == "max"
     content = json.loads(plan.max_projection.system_content_json)  # a record in C's rest quotes the old end line
@@ -309,7 +310,7 @@ def test_a_row_waiting_at_a_helpers_first_send_is_delivered_whatever_view_is_dis
 
     def build(subject):
         rows, _ = context.build_llm_messages(env, memory, subject, ctx=f.ctx, reasoning_effort="medium",
-            route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai/test-model"}, evidence))
+            route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
         return rows
 
     without_row = build(task)
@@ -607,7 +608,7 @@ def test_main_fit_reports_known_pressure_without_rejecting_useful_shrink(tmp_pat
 def test_standalone_main_without_route_plan_can_author_a_view(main_loop):
     f = main_loop
     f.ctx.context_fit_plan = None
-    f.ctx.task_model_override = "openai/test-model"
+    f.ctx.task_model_override = "openai::test-model"
     f.run([call("read_file", {"path": "evidence.txt"}, "read"),
            call("compact_context", {"working_note": "The source is retained.", "keep_unit_ids": []}, "compact"),
            {"content": "done"}])
@@ -657,7 +658,7 @@ def test_successful_fallback_owns_the_next_authored_view(main_loop, monkeypatch)
     from ouroboros import context
 
     f = main_loop
-    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai/alternate")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::alternate")
     monkeypatch.setattr(context, "_context_fit_route", lambda task, **kw: (
         {"model": task["model"], "provider": "openai"},
         SimpleNamespace(route_fp="fallback-route", status="confirmed", stale=False, window_tokens=900_000)))
@@ -666,7 +667,7 @@ def test_successful_fallback_owns_the_next_authored_view(main_loop, monkeypatch)
     f.run([call("read_file", {"path": "evidence.txt"}, "read"), refused,
            call("compact_context", {"working_note": "The fallback retained the source.", "keep_unit_ids": []}, "compact"),
            {"content": "done"}])
-    assert [row["model"] for row in f.inputs] == ["openai/test-model", "openai/test-model", "openai/alternate", "openai/alternate"]
+    assert [row["model"] for row in f.inputs] == ["openai::test-model", "openai::test-model", "openai::alternate", "openai::alternate"]
     assert f.ctx._context_view_receipt["status"] == "applied"
     assert f.ctx._context_view_receipt["fit"]["route_fp"] == "fallback-route"
     assert "The fallback retained the source." in str(f.inputs[-1]["messages"])

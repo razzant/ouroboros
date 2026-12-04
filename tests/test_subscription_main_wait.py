@@ -223,8 +223,11 @@ def test_a_wait_card_switch_sends_the_list_fitted_to_the_chosen_routes_ceiling(m
     from tests.test_route_tool_schema_limit import PINNED, _catalog, _names
 
     ctx = main_call[0]
-    ctx.tool_schemas[:] = _catalog(129)  # extras first, then core and meta
-    catalog = _names(ctx.tool_schemas)
+    # A route switch reselects from the registry; keep its full catalog independent of the fitted send.
+    available = _catalog(129)  # extras first, then core and meta
+    ctx.tools.schemas = lambda: deepcopy(available)
+    ctx.tool_schemas[:] = ctx.tools.schemas()
+    catalog = _names(available)
     physical = loop._physical_context_for_fit(loop._measure_round_main_fit(ctx, automatic_pass_used=False))
     with ua.bind_physical_attempt_context(physical):
         prepared = _reprepare_waiting_main(ctx, {"messages": deepcopy(ctx.messages), "model": destination,

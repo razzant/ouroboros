@@ -295,7 +295,7 @@ def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
         addressed = any(values.get(k) for k in (*effect.targets, effect.conversation)) or any(
             address.effect == effect.effect for address in touched)
         return (str(descriptor["extension_generation"]), recorded) if addressed and not (effect.problem or problem) else None
-    if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_mcp_tool"}:
+    if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return None  # no historical declaration of the destination
     # Enclosing root, cwd or repo alone never identifies an action. An integer GitHub target is an address too.
     targets = (args.get(key) for key in ("path", "cmd", "script", "name", "outputs", "task_id", "target"))

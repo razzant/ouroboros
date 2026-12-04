@@ -252,12 +252,12 @@ def test_configure_remote_uses_clean_url():
 
 # --- CORE_TOOL_NAMES ---
 
-def test_new_tools_in_core_tool_names():
+def test_new_tools_in_core_tool_names(tmp_path):
     registry = _get_registry_module()
+    reg = registry.ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    available = set(reg.available_tools())
     for name in ("vcs_pull_ff", "vcs_restore", "vcs_revert"):
-        assert name in registry.CORE_TOOL_NAMES, (
-            f"{name} must be in CORE_TOOL_NAMES"
-        )
+        assert name in available, f"{name} must be registered and callable"
 
 
 # --- Revert tool specifics ---

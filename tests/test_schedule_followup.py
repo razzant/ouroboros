@@ -886,18 +886,15 @@ def test_schedule_followup_registration_surfaces():
     assert TOOL_POLICY["schedule_followup"] == POLICY_CHECK
     from ouroboros.tool_capabilities import (
         ACTING_SUBAGENT_TOOL_NAMES,
-        CORE_TOOL_NAMES,
         LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
     )
 
-    assert "schedule_followup" in CORE_TOOL_NAMES
     assert "schedule_followup" not in LOCAL_READONLY_SUBAGENT_TOOL_NAMES
     assert "schedule_followup" not in ACTING_SUBAGENT_TOOL_NAMES
     from ouroboros.tools.registry import ToolRegistry
 
     assert "followup" in ToolRegistry._FROZEN_TOOL_MODULES
     assert TOOL_POLICY["manage_schedules"] == POLICY_SKIP
-    assert "manage_schedules" in CORE_TOOL_NAMES
     # Reading the table is research; changing it is refused inside the tool.
     assert "manage_schedules" in LOCAL_READONLY_SUBAGENT_TOOL_NAMES
     assert "manage_schedules" not in ACTING_SUBAGENT_TOOL_NAMES

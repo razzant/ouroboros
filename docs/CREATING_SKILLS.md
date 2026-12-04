@@ -2187,9 +2187,10 @@ Companion framing and call doors: `CLIENT_CONTRACT.md`, “Live Conversation”.
 
 ```python
 def register(api):
-    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. The Installed Skills
-    # catalog names all of them; enable_tools("<skill name>") loads, in one call, the member
-    # schemas this task can see that fit the request.
+    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. Unpinned extension tools
+    # appear in Block B `## Connections` with full descriptions and are callable from round one via
+    # call_tool(name, arguments); enable_tools("<skill name>") returns their full schemas in text
+    # without changing the request's tools array (owners may pin a skill via OUROBOROS_STANDING_TOOLS).
     api.register_tool(
         "search",
         handler=do_search,

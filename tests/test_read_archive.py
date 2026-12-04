@@ -478,9 +478,10 @@ def test_read_archive_reaches_every_actor_that_extract_pdf_text_reaches(tmp_path
         return {schema["function"]["name"] for schema in initial_tool_schemas(registry, mode, schema_names=schema_names)}
 
     main = ToolContext(repo_dir=system, drive_root=data, task_id="main", workspace_root=work, workspace_mode="external")
-    assert {"read_archive", "extract_pdf_text"} <= compiled(main)
-    assert "read_archive" not in compiled(main, "nano")  # not a round-one core tool
     registry.set_context(main)
+    all_main = {schema["function"]["name"] for schema in registry.schemas()}
+    assert {"read_archive", "extract_pdf_text"} <= all_main
+    assert "read_archive" not in compiled(main, "nano")  # not in Nano standing seed
     assert "read_archive" in registry.execute("enable_tools", {"tools": "read_archive"})
     assert "read_archive" in compiled(main, "nano", ["read_archive"])
 
@@ -508,14 +509,18 @@ def test_read_archive_reaches_every_actor_that_extract_pdf_text_reaches(tmp_path
                                         mode="acting_subagent", surface="external_workspace", write_root=str(work),
                                         allow_enable=False)),
     }
+    def catalog(ctx):
+        registry.set_context(ctx)
+        return {schema["function"]["name"] for schema in registry.schemas()}
+
     for label, ctx in actors.items():
-        assert {"read_archive", "extract_pdf_text"} <= compiled(ctx), label
+        assert {"read_archive", "extract_pdf_text"} <= catalog(ctx), label
         assert registry.execute("read_archive", {"path": "a.zip"}).startswith(
             "ZIP archive active_workspace:a.zip: 1 entry (1 file, 0 folders)"), label
     registry.set_context(actors["place turn at Observe"])
     assert "withholds 'run_command'" in registry.execute("run_command", {"cmd": ["true"]})  # the level's gate is live
     readonly = ToolContext(repo_dir=system, drive_root=data, task_id="readonly",
                            task_constraint=TaskConstraint(mode="local_readonly_subagent", allow_enable=False))
-    assert {"read_archive", "extract_pdf_text"} <= compiled(readonly)
+    assert {"read_archive", "extract_pdf_text"} <= catalog(readonly)
     assert registry.execute("read_archive", {"root": "system_repo", "path": "a.zip"}).startswith(
         "ZIP archive system_repo:a.zip")

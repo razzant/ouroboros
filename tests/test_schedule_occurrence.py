@@ -81,6 +81,65 @@ def test_one_occurrence_one_receipt_with_the_room_address(q, monkeypatch):
     assert row["occurrence"]["phase"] == "admitted" and row["enabled"] is False and row["completed_at"]
 
 
+@pytest.mark.parametrize("write_snapshot", [True, False])
+def test_final_schedule_snapshot_has_its_own_q_phase(q, monkeypatch, write_snapshot):
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from supervisor import queue_publication
+    from supervisor.loop_load import MeasuredRLock
+
+    lock = MeasuredRLock()
+    monkeypatch.setattr(q.queue, "_queue_lock", lock)
+    # Ordinary marks are deferred; the real final barrier still writes synchronously.
+    monkeypatch.setattr(queue_publication, "_PUBLISHER", threading.current_thread())
+    _row(q, intent={"kind": "system_repo"})
+    lock.drain()
+    at_write, release_write = threading.Event(), threading.Event()
+    atomic_write = q.queue.atomic_write_text
+    writes = []
+
+    def write(path, text):
+        if path == q.queue.QUEUE_SNAPSHOT_PATH and json.loads(text).get("reason") == "scheduled_tasks":
+            writes.append(lock._is_owned())
+            at_write.set()
+            if not release_write.wait(10):
+                raise TimeoutError("the test did not release its snapshot writer")
+            if not write_snapshot:
+                return False
+        return atomic_write(path, text)
+
+    monkeypatch.setattr(q.queue, "atomic_write_text", write)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        tick = pool.submit(q.queue.check_scheduled_tasks)
+        try:
+            assert at_write.wait(10)
+            # A phase is published only with its ended outer hold. This diagnostic
+            # slice also proves that the old Q contention is still present.
+            overlap = lock.acquire(blocking=False)
+            if overlap:
+                lock.release()
+            assert not overlap
+            before = lock.drain().get("longest_schedule_hold", {}).get("phases", {})
+            assert "queue_snapshot_publish" not in before
+        finally:
+            release_write.set()
+        tick.result(timeout=10)
+
+    assert writes == [True]
+    phases = lock.drain()["longest_schedule_hold"]["phases"]
+    assert phases["table_write"]["count"] == 1  # in this admission hold, not the earlier claim pass
+    final = phases["queue_snapshot_publish"]
+    assert (final["count"], final["failed"]) == (1, int(not write_snapshot))
+    occurrence = _rows(q)["s1"]["occurrence"]
+    receipt = load_task_result(q.root, occurrence["task_id"])["schedule_admission"]
+    assert (occurrence["phase"], receipt["token"], receipt["dispatch"]) == (
+        "admitted", occurrence["token"], "none",
+    )
+    assert [task["id"] for task in q.pending] == ([occurrence["task_id"]] if write_snapshot else [])
+
+
 def test_capacity_waits_on_the_row_without_phantom_roots(q, monkeypatch):
     from ouroboros import consciousness_allowance
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "1")
