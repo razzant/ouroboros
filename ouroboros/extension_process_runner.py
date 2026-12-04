@@ -341,11 +341,22 @@ def _child_env(
 ) -> Dict[str, str]:
     env = _scrub_env(env_allowlist, skill_state_dir(drive_root, skill_name), skill_name, granted_keys=granted_keys,
                      drive_root=drive_root)
-    from ouroboros.config import resolve_app_root
-    from ouroboros.launch_roots import BASIS_ENV
+    from ouroboros.config import resolve_app_root, resolve_data_dir
+    from ouroboros.launch_roots import BASIS_ENV, same_location
     from ouroboros.node_runtime import forward_playwright_node
+    from ouroboros.platform_layer import interpreter_is_embedded
 
     forward_playwright_node(env)  # this child runs here even beside a work domain (a trusted extension), as companions do
+    # The host interpreter's own packages: none from a user site when the host reads none, else only the userbase the
+    # managed launcher gives the embedded runtime (launcher_bootstrap.embedded_python_env), where an Update installs
+    # with --user (a newer Playwright); never another one. The skill's own environment still comes first in the child.
+    userbase = os.environ.get("PYTHONUSERBASE", "")
+    if sys.flags.no_user_site or os.environ.get("PYTHONNOUSERSITE"):
+        env["PYTHONNOUSERSITE"] = "1"
+    elif userbase and interpreter_is_embedded(_child_python()):
+        managed = (resolve_data_dir() / "state" / "python-userbase").absolute()
+        if same_location(userbase, managed):
+            env["PYTHONUSERBASE"] = str(managed)  # the child runs in repo_dir, not the parent's cwd
 
     env["OUROBOROS_APP_ROOT"] = str(resolve_app_root())  # the host's, never inferred from the drive's parent
     env["OUROBOROS_SETTINGS_PATH"] = str(pathlib.Path(drive_root) / "settings.json")

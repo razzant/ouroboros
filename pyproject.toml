@@ -85,7 +85,12 @@ Issues = "https://github.com/razzant/ouroboros/issues"
 "Previous Version (Colab)" = "https://github.com/razzant/ouroboros/tree/legacy-google-colab"
 
 [project.optional-dependencies]
-browser = ["playwright", "playwright-stealth"]
+# Windows needs the driver fix; ordinary pip installs elsewhere may use newer SDKs.
+browser = [
+    "playwright>=1.65.3; sys_platform == 'win32'",
+    "playwright>=1.62.0; sys_platform != 'win32'",
+    "playwright-stealth",
+]
 desktop = [
     "pywebview==5.4",
     "pythonnet==3.0.5; platform_system == 'Windows'",
@@ -99,7 +104,8 @@ linux-desktop = [
 local-model = ["llama-cpp-python"]
 build = ["pyinstaller>=6.0"]
 all = [
-    "playwright",
+    "playwright>=1.65.3; sys_platform == 'win32'",
+    "playwright>=1.62.0; sys_platform != 'win32'",
     "playwright-stealth",
     "pywebview==5.4",
     "pythonnet==3.0.5; platform_system == 'Windows'",
@@ -113,6 +119,8 @@ dev = ["jinja2>=3.1", "ruff>=0.12", "sentry-sdk==2.71.0"]
 
 [tool.uv]
 required-version = "==0.12.1"
+# Keep the non-Windows lock aligned with Android and Docker without pinning pip extras.
+constraint-dependencies = ["playwright==1.62.0; sys_platform != 'win32'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

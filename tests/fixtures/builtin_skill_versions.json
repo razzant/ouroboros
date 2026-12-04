@@ -36,12 +36,12 @@
   "version": "1.0.0"
  },
  "ui_design": {
-  "content_hash": "3fb26c2c597f9a329c0e1821d4933fb94b048b3d0cfb0bd303f1c3123e0ba3cd",
-  "version": "2.0.11"
+  "content_hash": "8bcbf875f5037812354bf0358fdb96b12e830f0557814a579164e95c6345939e",
+  "version": "2.0.12"
  },
  "ui_look": {
-  "content_hash": "d9e04bb65a16bf47f7386ca233f88f3662804bddabb3309028b021987dacdbf8",
-  "version": "0.1.0"
+  "content_hash": "fa2e02b0eb083ac67222f606c43bf85293aa164525fd7e5f4b3e6ee6f7b5ed52",
+  "version": "0.1.2"
  },
  "unix_computer_use": {
   "content_hash": "bbedb0480e1e5295bc2a12ac3775a1623962ea5a4f29a243deed75441a2eb362",
