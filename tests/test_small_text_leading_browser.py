@@ -1,12 +1,14 @@
 """Small text that wraps reads at the scale's leading; compact one-line controls keep theirs (DESIGN "Type scale").
 
-The issue's named captions are laid out in the real page with the product's own sheets, in a column narrow enough to
-wrap them, beside a chart whose descriptive name makes its data disclosure wrap. The one-line controls are measured
-where their own renderers put them (a delivered file card, the Files list, Skills Browse, first-run setup's starter
-list, the room's bar and its search, the consciousness Shade's wake list): each stays on one line, states its
-context's leading, and is as tall as that one line (with its own padding and border) or as its designed control
-height. Small text its context already leads looser than the scale (a delivered file card's meta, a wake's result)
-keeps that leading. Uses the real UI on a static-server fixture; never starts the runtime or reads live data."""
+The wrapping cases come two ways, both in the real page with the product's own sheets: the issue's named captions are
+built from their tag, classes and a long sample text in a narrow column (CAPTIONS); a chart's data disclosure, a
+widget's code-sample caption and a continued work's earlier-episode heading are painted by their product renderers.
+The product root states no leading, and each one-line control is held to the leading its context must have, not to
+whatever the page hands down. The one-line controls are measured where their own renderers put them (a delivered
+file card, the Files list, Skills Browse, first-run setup's starter list, the room's bar and its search, a work card's
+phase chip, a Kanban card, the consciousness Shade's wake list): each stays on one line, at its context's leading or
+the one its rule states, and its content box is one line tall, or its box is its designed control height. Small text
+its context already leads looser than the scale (a delivered file card's meta, a wake's result) keeps that leading. Uses the real UI on a static-server fixture; never starts the runtime or reads live data."""
 from __future__ import annotations
 
 import json
@@ -174,11 +176,16 @@ FILE_CARD = """async () => { const { createChatMedia } = await import('/static/m
         cards: [{ id: '1', column: 'a', label: 'Review new entries before the next planning meeting' }], on_move: { route: 'move' } },
         { state: {}, pendingActions: new Set(), componentState: {}, visibleKeys: new Set() }, 'components.0');
     document.querySelector('#chat-messages').append(board); }"""
-# Controls stated `inherit` in their own rule: they keep the leading of where they stand.
-OWN_CONTEXT = {'#chat-status', '#leading-file .chat-file-more', '#leading-file .msg-time', '#leading-note .sender',
-               '#files-list .files-entry-meta', '#page-skills .skills-read-more', '.skills-starter-bulk button',
-               # Small text led looser than the scale where it stands keeps that leading (the message's, the wake row's).
-               '#leading-file .chat-file-meta', '.cx-shade .cx-wake-outcome'}
+# Controls that keep the leading of where they stand (their rule states `inherit`, or none, as the find count's), each
+# with the leading that context must give: the page's `normal`, or 18px (1.5 of 12 px) where the message body or the
+# wake row leads looser than the scale.
+OWN_CONTEXT = {'#chat-status': 'normal', '#leading-file .chat-file-more': '18px', '#leading-file .msg-time': 'normal',
+               '#leading-note .sender': 'normal', '#files-list .files-entry-meta': 'normal',
+               '#page-skills .skills-read-more': 'normal', '.skills-starter-bulk button': 'normal',
+               '#page-chat .chat-find-count': 'normal', '#leading-file .chat-file-meta': '18px',
+               '.cx-shade .cx-wake-outcome': '18px'}
+# The product root states no leading (static test_the_product_root_states_no_leading): read on every page measured.
+ROOTS = "() => [getComputedStyle(document.documentElement).lineHeight, getComputedStyle(document.body).lineHeight]"
 # Controls with a designed height of their own (the shared control's size token).
 DESIGNED = {'#page-skills .filter-chip', '.btn.btn-sm'}
 # Controls whose leading is a stated value, not their context's: the working phase chip at the scale's (its rule says
@@ -215,7 +222,7 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
     designed control height: a taller or shorter line box, a forced height or another leading fails here. The padding
     and border themselves are not checked: they come from rules this check does not judge."""
     engine = leading_ui['engine']
-    facts, stated = {}, {}
+    facts, stated, roots = {}, {}, {}
     page = seed_page(leading_ui, 1230, 838, touch=False)
     catalog = json.loads((WEB / 'tests/fixtures/skills_v4/skill_catalog.json').read_text(encoding='utf-8'))
     catalog['items'][0]['description'] = 'Two readable lines and a longer description the reader can open for details. ' * 8
@@ -235,6 +242,7 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
                                       '#leading-file .msg-time', '#leading-note .sender', '#page-chat .chat-find-count',
                                       '#leading-work .chat-live-phase', '#leading-kanban .widget-kanban-move > span']))
         stated.update(page.evaluate(STATED, list(STATES)))
+        roots['main'] = page.evaluate(ROOTS)
         page.keyboard.press('Escape')
         page.locator('[data-nav-page="files"]').first.click()
         page.wait_for_selector('#files-list .files-entry-meta')
@@ -256,6 +264,7 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
             step.mount(document.querySelector('[data-starter-skills]')); }""")
         page.wait_for_selector('.skills-starter-bulk button')
         facts.update(_controls(page, ['.skills-starter-bulk button']))
+        roots['setup'] = page.evaluate(ROOTS)
         page.close()
         # The consciousness Shade's wake list in a wide window, as its own renderer lays it (one line a wake).
         page = leading_ui['new_page'](viewport={'width': 1280, 'height': 844}, has_touch=False)
@@ -265,9 +274,11 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
         page.locator('.cx-chip').click()
         page.wait_for_selector('.cx-shade .cx-wake-outcome')
         facts.update(_controls(page, ['.cx-shade .cx-wake-outcome']))
+        roots['wakes'] = page.evaluate(ROOTS)
     finally:
-        save_evidence(tmp_path, f'one-line-controls-{engine}', {'facts': facts, 'stated': stated})
+        save_evidence(tmp_path, f'one-line-controls-{engine}', {'facts': facts, 'stated': stated, 'roots': roots})
         page.close()
+    assert roots and all(pair == ['normal', 'normal'] for pair in roots.values()), ('the root states no leading', roots)
     for selector, leading in STATES.items():
         assert stated.get(selector) == leading, ('the leading it states', selector, stated)
     missing = [selector for selector, fact in facts.items() if fact is None]
@@ -275,7 +286,9 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
     for selector, fact in facts.items():
         assert fact['lines'] == 1, ('one line', selector, fact)
         if selector in OWN_CONTEXT:
-            assert fact['leading'] == fact['context'], ("its context's leading", selector, fact)
+            expected = OWN_CONTEXT[selector]
+            leading = fact['leading'] if fact['leading'] == 'normal' else f"{round(float(fact['leading'][:-2]), 2):g}px"
+            assert fact['leading'] == fact['context'] and leading == expected, ("its context's leading", selector, expected, fact)
         if selector in DESIGNED:
             assert fact['height'] == pytest.approx(float(fact['control'].removesuffix('px')), abs=0.5), (
                 'its designed control height', selector, fact)
