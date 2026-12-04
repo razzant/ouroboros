@@ -1793,3 +1793,56 @@ def test_native_ollamas_error_frame_keeps_its_cause_and_its_output(monkeypatch, 
         with pytest.raises(Exception):
             _send(rows, stream=stream)
     assert len(server.posts) == 1 and not local_role_order._records
+
+
+@pytest.mark.parametrize("drift", [False, True], ids=["cold", "changed words after admission"])
+@pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
+def test_a_childs_forced_final_without_a_clock_admits_the_alternating_copy(monkeypatch, tmp_path, install_http, lane,
+                                                                            drift):  # noqa: F811
+    """A child's forced final carries no clock line, yet on a cold strict route its admission accepts the alternating
+    form of the admitted source, as Main's does: one refusal, then that copy, answered; changed words after admission
+    still stop before the first POST (Astra, r3 A7, ``admission-head.log:4``, ``child-control.log:4``)."""
+    import queue
+
+    from ouroboros import loop_forced_finalization as forced, task_pacing
+    from ouroboros.loop_llm_call import call_llm_with_retry
+    from tests._openai_sse import streamed_reply
+    from tests.test_send_clock import _forced_predicate
+    from tests.test_wrapup_real_send_parity import _TOOLS
+
+    statuses = []
+
+    def answer(body):
+        accept = _users(body) == 1
+        statuses.append(200 if accept else 400)
+        if lane == "/v1":
+            return streamed_reply() if accept else httpx.Response(400, json=ROLES)
+        return completed(message={"role": "assistant", "content": "ok"}) if accept else httpx.Response(
+            400, json={"error": "conversation roles must alternate"})
+
+    if lane == "/v1":
+        install_http(lambda request: answer(json.loads(request.content)) if request.method == "POST"
+                     and request.url.path == "/v1/chat/completions" else LlamaCppHTTP()(request))
+    else:
+        install_http(OllamaHTTP(reply=answer, template_source="gguf_chat_template"))
+    _compatible_target(monkeypatch, V1 if lane == "/v1" else OLLAMA)
+    rows = [{"role": "system", "content": "policy"}, {"role": "user", "content": "wrap up"},
+            {"role": "user", "content": "the parent's words"}]
+    client, model = LLMClient(api_key="unused"), "openai-compatible::mock-model"
+    (tmp_path / "logs").mkdir()
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="child", root_task_id="child")):
+        admitted = task_pacing.prospective_wrapup_attempt_request(
+            llm=client, messages=copy.deepcopy(rows), model=model, reasoning_effort="high", tools=_TOOLS)
+        if drift:
+            rows[-1]["content"] = "other words"
+        call = lambda: call_llm_with_retry(  # noqa: E731
+            client, copy.deepcopy(rows), model, _TOOLS, "high", 1, tmp_path / "logs", "child", 1, queue.Queue(), {},
+            initial_messages=copy.deepcopy(rows), send_clock_policy=None,
+            candidate_predicate=_forced_predicate(forced, admitted))
+        if drift:
+            with pytest.raises(ua.PhysicalAttemptPreconditionFailed):
+                call()
+        else:
+            message, _cost = call()
+            assert message is not None and message.get("content")
+    assert statuses == ([] if drift else [400, 200]), statuses
