@@ -10,10 +10,27 @@ import {
     withAgentComputer,
 } from '../modules/computers.js';
 import {
-    APPLIES_NOW, changeWords, createRemoteSessions, endWords, failedPressWords, fileSizeWords, hhmm, outageWords, panicLines,
+    APPLIES_NOW, changeWords, createRemoteSessions as mountRemoteSessions, endWords, failedPressWords, fileSizeWords, hhmm, outageWords, panicLines,
     pressWords, sessionLine, sessionRows, sizeWords, stillToComeWords,
 } from '../modules/remote_sessions.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
+
+// The host's whole listing (gateway/engine_connections.py _listing): every member, its stop ledger read. The scenes
+// below give only what they are about; `raw` answers (a failed or malformed listing) go through as they are.
+const whole = new WeakMap();
+function wholeListing(api) {
+    if (!api?.engineConnections || api.raw) return api;
+    if (!whole.has(api)) {
+        whole.set(api, { ...api, engineConnections: async (...args) => {
+            const body = await api.engineConnections(...args);
+            return body && typeof body === 'object'
+                ? { stop_ledger_read: true, this_computer: 'MacBook Pro', connections: [], sessions: [], panic: [], places: [], ...body } : body;
+        } });
+    }
+    return whole.get(api);
+}
+const createRemoteSessions = (options) => mountRemoteSessions({ ...options, api: wholeListing(options.api) });
 
 const STATE = { computers: { this_computer: 'MacBook Pro', new_sessions: '', agents: { reviewer: 'vps' }, order: ORDER_SENTENCE,
     engines: [{ name: 'vps', label: 'build-box', enabled: true, trusted: true }, { name: 'lab', label: 'lab-gpu', enabled: true, trusted: false }] } };
@@ -639,4 +656,273 @@ test('two sessions under one run id from different engines are said as that, nev
         assert.equal(block.querySelector('[data-remote-policy]'), null, 'no policy of either');
         assert.equal(record.footEl.querySelector('.remote-session-line'), null, 'nor a line or a control');
     } finally { remote.destroy(); }
+});
+
+/* ---- The page's one read: one timer while a room is mounted; only a complete answer changes what is said ---------- */
+
+// A page with rooms and a listing the scene answers as it says: `reply(kind)` sets what the next reads get: 'clean'
+// (complete, nothing owed), 'owed' (complete, one run-id-less start owed on a removed computer, and the card's session
+// unreachable), 'fail' (the read throws), 'malformed' (members missing), 'unread' (the stop ledger was not read);
+// `hold()` keeps the next read open until `release()`.
+function pollStand(t) {
+    const env = setup(t);
+    const armed = new Map();
+    let serial = 0;
+    const realSet = globalThis.setInterval, realClear = globalThis.clearInterval;
+    globalThis.setInterval = (fn, ms) => { const id = ++serial; if (ms === 30_000) armed.set(id, fn); return id; };
+    globalThis.clearInterval = (id) => { armed.delete(id); };
+    t.after(() => { globalThis.setInterval = realSet; globalThis.clearInterval = realClear; });
+    let kind = 'clean', held = null, reads = 0;
+    const session = (silent) => ({ ...SESSION, files_waiting: [], unreachable_since: silent ? at(18, 38) : null });
+    const body = (owed) => ({ stop_ledger_read: true, places: [], panic: [], this_computer: 'MacBook Pro',
+        sessions: [session(owed)],
+        connections: owed ? [{ name: 'gone', label: 'gone', removed: true, observation: { state: 'removed' }, owed_stops: { runs: 0, starts: 1 } }] : [] });
+    const answer = (now) => {
+        if (now === 'fail') throw new Error('offline');
+        if (now === 'malformed') return { sessions: [], connections: [] };
+        if (now === 'unread') return { ...body(false), stop_ledger_read: false };
+        if (now === 'none') return { ...body(false), sessions: [] };  // nothing anywhere
+        if (now === 'nostarts') {  // HTTP 200, the owed start's `starts` deleted: not a zero, an incomplete answer
+            const short = body(true);
+            delete short.connections[0].owed_stops.starts;
+            return short;
+        }
+        if (now === 'nullcounts') return { ...body(true), connections: [{ ...body(true).connections[0], owed_stops: null }] };
+        if (now === 'noname') { const short = body(false); delete short.this_computer; return short; }  // nothing owed, but short
+        if (now === 'badname') return { ...body(false), this_computer: 7 };
+        return body(now === 'owed');
+    };
+    const named = (now, name) => { const reply = answer(now); if (name) reply.this_computer = name; return reply; };
+    const api = { raw: true, engineConnections: () => {
+        reads += 1;
+        const now = kind, name = stand.name;
+        if (held) { const gate = held; held = null; return gate.promise.then(() => named(now, name)); }
+        return Promise.resolve().then(() => named(now, name));
+    } };
+    const rooms = [];
+    const stand = {
+        win: new EventTarget(),  // the page's window: Panic is said on it (ouro:panic)
+        state: STATE,
+        get reads() { return reads; },
+        get timers() { return armed.size; },
+        reply(next) { kind = next; },
+        hold() { let release; held = { promise: new Promise((resolve) => { release = resolve; }) }; stand.release = release; },
+        room() {
+            const { page, note } = roomPage(env);
+            const card = cardWithRuns(page, ['run-9']);
+            const view = createRemoteSessions({ page, records: new Map([['card', card]]), latest: () => stand.state, api, win: stand.win });
+            rooms.push(view);
+            view.update();
+            return { view, page, line: () => note.textContent, card: () => card.root.textContent };
+        },
+        async tick() { for (const fn of [...armed.values()]) fn(); await settle(); await settle(); },
+        settle: async () => { await settle(); await settle(); },
+        close() { for (const view of rooms.splice(0)) view.destroy(); },
+    };
+    t.after(() => stand.close());
+    return stand;
+}
+const OWED_LINE = /1 stop on gone asked by Emergency Stop, not confirmed/;
+const SILENT = /No answer since 18:38/;
+
+test('every room of a page shares one half-minute read while a room is mounted; the last room closed releases it', async (t) => {
+    const s = pollStand(t);
+    const rooms = Array.from({ length: 20 }, () => s.room());
+    await s.settle();
+    assert.equal(s.timers, 1, 'twenty rooms, one timer');
+    for (const room of rooms.slice(1)) room.view.destroy();
+    assert.equal(s.timers, 1, 'a room still mounted keeps it');
+    rooms[0].view.destroy();
+    assert.equal(s.timers, 0, 'the last room closed releases it');
+});
+
+test('an install with no remote computer keeps one timer and one request per tick: the accepted cost of never hiding a stop', async (t) => {
+    const s = pollStand(t);
+    s.state = { computers: { ...STATE.computers, engines: [] } };
+    s.reply('none');
+    s.room();
+    await s.settle();
+    const before = s.reads;
+    assert.equal(s.timers, 1);
+    await s.tick();
+    await s.tick();
+    assert.equal(s.reads - before, 2, 'one request per tick, nothing more');
+    assert.equal(s.timers, 1, 'never retired');
+});
+
+for (const failure of ['fail', 'malformed', 'unread']) {
+    test(`a ${failure} answer leaves the known lines and the card's facts as they were; the next complete one updates them`, async (t) => {
+        const s = pollStand(t);
+        s.reply('owed');
+        const main = s.room();
+        await s.settle();
+        assert.match(main.line(), OWED_LINE);
+        assert.match(main.card(), SILENT);
+        s.reply(failure);
+        await s.tick();
+        await s.tick();
+        assert.match(main.line(), OWED_LINE, 'the owed stop is still said');
+        assert.match(main.card(), SILENT, 'and the card still says its session is silent');
+        assert.equal(s.timers, 1);
+        s.reply('clean');
+        await s.tick();
+        assert.doesNotMatch(main.line(), OWED_LINE, 'a complete answer that clears the debt removes its line');
+        assert.doesNotMatch(main.card(), SILENT, 'and updates the card');
+    });
+}
+
+test('Emergency Stop pressed during a read in flight keeps the known line through a failed follow-up', async (t) => {
+    const s = pollStand(t);
+    s.reply('owed');
+    const main = s.room();
+    await s.settle();
+    assert.match(main.line(), OWED_LINE);
+    s.hold();
+    const flight = s.tick();  // a read on its way
+    s.win.dispatchEvent(new Event('ouro:panic'));
+    assert.match(main.line(), OWED_LINE, 'the pending stop adds to what is owed, never in its place');
+    s.reply('fail');
+    s.release();
+    await flight;
+    await new Promise((resolve) => setTimeout(resolve, 1600));  // Panic's own follow-up read, 1.5 s later: it fails
+    await s.settle();
+    assert.match(main.line(), OWED_LINE, 'a failed follow-up changes nothing');
+});
+
+test('a late answer to an older read never replaces a newer complete one', async (t) => {
+    const s = pollStand(t);
+    s.reply('owed');
+    const main = s.room();
+    await s.settle();
+    s.hold();
+    const older = s.tick();  // asked first, answered last: it will say the stop is still owed
+    s.reply('clean');
+    s.win.dispatchEvent(new Event('ouro:panic'));  // Panic reads anew past the read in flight, 1.5 s later
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    await s.settle();
+    assert.doesNotMatch(main.line(), OWED_LINE, 'the newer complete answer cleared the debt');
+    s.reply('owed');
+    s.release();
+    await older;
+    await s.settle();
+    assert.doesNotMatch(main.line(), OWED_LINE, 'the older answer is not adopted over it');
+});
+
+test('a room that mounts says at once what the page already knows', async (t) => {
+    const s = pollStand(t);
+    s.reply('owed');
+    s.room();
+    await s.settle();
+    s.reply('fail');  // nothing new can be read now
+    const second = s.room();
+    assert.match(second.line(), OWED_LINE, 'the known owed stop, before any read of its own');
+});
+
+test('an owed row short of a count, a 503 and an unread ledger leave the known owed line; the next complete answer updates it', async (t) => {
+    const s = pollStand(t);
+    s.reply('owed');
+    const main = s.room();
+    await s.settle();
+    assert.match(main.line(), OWED_LINE);
+    for (const bad of ['nostarts', 'nullcounts', 'noname', 'badname', 'fail', 'unread']) {
+        s.reply(bad);
+        await s.tick();
+        assert.match(main.line(), OWED_LINE, `${bad}: the owed stop is still said, never counted as zero`);
+    }
+    s.reply('clean');
+    await s.tick();
+    assert.doesNotMatch(main.line(), OWED_LINE, 'a complete answer settles it');
+});
+
+test('a visible run on a computer removed during its stop is still asked by id until an addressed answer settles it', async (t) => {
+    const env = setup(t);
+    const ticks = [];
+    const realSet = globalThis.setInterval, realClear = globalThis.clearInterval;
+    globalThis.setInterval = (fn, ms) => { if (ms === 30_000) ticks.push(fn); return ticks.length; };
+    globalThis.clearInterval = () => {};
+    t.after(() => { globalThis.setInterval = realSet; globalThis.clearInterval = realClear; });
+    const { page } = roomPage(env);
+    const record = cardWithRuns(page, ['run-9']);
+    const asked = [];
+    let state = STATE, settled = false;
+    const pending = { ...SESSION, files_waiting: [], stop_owed: true };
+    const ended = { ...SESSION, files_waiting: [], state: 'terminal', ended: 'cancelled', stop_owed: false,
+        returned: { state: 'applied', changed_files: 0, ignored: 0, evidence_files: 0, at: at(19, 5) } };
+    // The host's bulk listing leaves out a terminal run with nothing waiting; only a read by id answers it.
+    const api = { engineConnections: async ({ runs = [] } = {}) => {
+        asked.push([...runs]);
+        const byId = runs.includes('run-9');
+        return { sessions: settled ? (byId ? [ended] : []) : [pending],
+            places: byId ? [{ run_id: 'run-9', computer: 'vps', invocation_id: 'inv-1', returned: settled ? ended.returned : null }] : [] };
+    } };
+    const remote = createRemoteSessions({ page, records: new Map([['card', record]]), latest: () => state, api, win: null });
+    const now = Date.now;
+    try {
+        remote.update();
+        await settle();
+        assert.match(record.root.textContent, /Stop asked, not confirmed/);
+        state = { computers: { ...STATE.computers, engines: [] } };  // the last computer removed during the stop
+        settled = true;  // and the host settles the session meanwhile
+        Date.now = () => now() + 31_000;
+        remote.update();
+        for (const tick of ticks) tick();  // the page's half-minute read
+        await settle();
+        assert.ok(asked.at(-1).includes('run-9'), 'the unsettled run is asked by id though no computer is saved');
+        assert.doesNotMatch(record.root.textContent, /Stop asked, not confirmed/, 'the card no longer says a stop is pending');
+        assert.match(record.root.textContent, /cancelled there/);
+    } finally { Date.now = now; remote.destroy(); }
+});
+
+test('a page that has read nothing reads at its first room, with no computer saved and no card waiting', async (t) => {
+    const env = setup(t);
+    const { page } = roomPage(env);
+    let reads = 0;
+    const api = { engineConnections: async () => { reads += 1; return {}; } };
+    const remote = createRemoteSessions({ page, records: new Map(), latest: () => ({ computers: { ...STATE.computers, engines: [] } }), api, win: null });
+    try {
+        remote.update();
+        assert.equal(reads, 1, 'asked at once, not on the first tick');
+    } finally { remote.destroy(); }
+});
+
+test('this computer\'s name comes only with the newest complete answer', async (t) => {
+    const s = pollStand(t);
+    s.name = 'Mac A';
+    s.reply('clean');
+    s.room();
+    await s.settle();
+    s.name = 'Mac B';
+    s.reply('unread');
+    await s.tick();
+    assert.equal(computersModule.MAC_NAME, 'Mac A', 'a rejected reply names nothing');
+    s.name = 'Mac C';
+    s.reply('clean');
+    s.hold();
+    const older = s.tick();
+    s.name = 'Mac D';
+    s.win.dispatchEvent(new Event('ouro:panic'));
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    await s.settle();
+    assert.equal(computersModule.MAC_NAME, 'Mac D');
+    s.release();
+    await older;
+    await s.settle();
+    assert.equal(computersModule.MAC_NAME, 'Mac D', 'a stale complete reply names nothing over a newer one');
+});
+
+test('a mounting room paints the computers\' labels at once; a Panic after the last room closed reads nothing', async (t) => {
+    const s = pollStand(t);
+    s.state = { computers: { ...STATE.computers, engines: [{ name: 'gone', label: 'old-box', enabled: true, trusted: true }] } };
+    s.reply('owed');
+    const first = s.room();
+    await s.settle();
+    s.reply('fail');
+    const second = s.room();
+    assert.match(second.line(), /on old-box asked by Emergency Stop/, 'its label, not the raw key, from the first paint');
+    s.win.dispatchEvent(new Event('ouro:panic'));
+    first.view.destroy();
+    second.view.destroy();
+    const before = s.reads;
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    assert.equal(s.reads, before, 'the Panic read waits for no room');
 });
