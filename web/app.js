@@ -435,6 +435,9 @@ function syncNavigationState() {
     let exit = Promise.resolve();
     let arrived = Promise.resolve();
     if (projectPanel) {
+        // The shared bar gives up input with a room that leaves to Main, as its page does: what is dropped or pressed
+        // during the exit falls to the room the person is in. A Project that follows keeps the bar.
+        projectPanel.querySelector('.project-panel-bar').inert = !activeProjectId;
         if (activeProjectId) {
             panelExits += 1;
             projectPanel.hidden = false;

@@ -746,6 +746,72 @@ def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
     assert top["status"][0] != top["plain"][0], ("the case: a status line moves the feed's top", facts)
 
 
+# A file released over the Project bar as its room leaves: armed on a gap of the settled bar, it waits for the moment
+# that room is away (to Main: inert, not yet hidden, while the panel slides; replaced by another Project: hidden at
+# once, the bar staying) and drops at that point on whatever the pointer reaches then. Each room's staged files and drop
+# state, the element reached, and whether the drop was cancelled.
+EXIT_DROP = """async ([leave, follow]) => {
+    const panel = document.querySelector('#project-panel'), bar = panel.querySelector('.project-panel-bar');
+    const caps = bar.querySelector('.rw-trigger:not([hidden])').getBoundingClientRect(), b = bar.getBoundingClientRect();
+    const y = caps.top + caps.height / 2;
+    let x = null;
+    for (let px = b.left + 4; px < b.right - 4 && x === null; px += 4) if (document.elementFromPoint(px, y) === bar) x = px;
+    if (x === null) return null;
+    const outgoing = panel.querySelector('.chat-instance-panel:not([hidden])');
+    const away = () => (follow ? outgoing.hidden : outgoing.inert && !outgoing.hidden);
+    const exiting = new Promise((resolve) => { const start = performance.now(); const look = () => (away() ? resolve(true)
+        : performance.now() - start > 3000 ? resolve(false) : requestAnimationFrame(look)); requestAnimationFrame(look); });
+    if (follow) window.dispatchEvent(new CustomEvent('ouro:open-project', { detail: { project: follow } }));
+    else document.querySelector(leave).click();
+    if (!await exiting) return { during: { inert: outgoing.inert, hidden: outgoing.hidden } };
+    // Where the bar still stands as the panel moves: the gap it shows now, else the one armed on the settled bar.
+    const now = bar.getBoundingClientRect();
+    for (let px = Math.max(0, now.left + 4); px < Math.min(innerWidth, now.right - 4); px += 4) {
+        if (document.elementFromPoint(px, y) === bar) { x = px; break; }
+    }
+    const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    transfer.items.add(new File(['dropped'], 'during-exit.txt', { type: 'text/plain' }));
+    const fire = (type) => { const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
+        clientX: x, clientY: y }); at.dispatchEvent(event); return event.defaultPrevented; };
+    const cancelled = ['dragenter', 'dragover', 'drop'].map(fire);
+    const rooms = [...document.querySelectorAll('#page-chat, .chat-instance-panel')];
+    return { during: { inert: outgoing.inert, hidden: outgoing.hidden }, outgoing: outgoing.id,
+        reached: at.closest('#page-chat, .chat-instance-panel, .project-panel-bar')?.id || at.className, cancelled,
+        rooms: Object.fromEntries(rooms.map((r) => [r.id, { staged: r.querySelectorAll('.attach-badge').length,
+            armed: Boolean(r.querySelector('.drag-active')) }])) };
+}"""
+
+
+@pytest.mark.parametrize("follow", [False, True], ids=["to-main", "to-another-project"])
+def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown(shell_ui, follow):
+    """While a Project room leaves for Main (Close), it is inert but not yet hidden as the panel slides away: a file
+    released over the bar then is Main's, the room the person is in, the drop is cancelled, and the leaving room takes
+    nothing, so no draft is left where nobody can reach it. A Project that replaces it in the panel keeps the bar and
+    takes the file (the room it replaces is hidden at once). A settled Project takes its drop (the case above)."""
+    page = shell_ui["new_page"](viewport={"width": 1440, "height": 844}, has_touch=False)
+    Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project"),
+                                                              43: _addressed(43, "Other")})
+    facts = {"engine": shell_ui["engine"], "follow": follow}
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
+        page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
+        page.wait_for_selector("#project-panel.open .chat-message-reply")
+        page.wait_for_timeout(600)
+        facts["drop"] = page.evaluate(EXIT_DROP, ["#project-panel-close", OTHER_PROJECT if follow else None])
+    finally:
+        record(f"room-bar-exit-drop-{'project' if follow else 'main'}-{shell_ui['engine']}", facts)
+        page.close()
+    drop = facts["drop"]
+    leaving = {"inert": False, "hidden": True} if follow else {"inert": True, "hidden": False}
+    assert drop and drop["during"] == leaving and "cancelled" in drop, ("the case: a drop as the room leaves", facts)
+    taker = [room for room, each in drop["rooms"].items() if room not in ("page-chat", drop["outgoing"])] if follow else ["page-chat"]
+    assert drop["cancelled"] == [True, True, True], ("the drop is the page's own, never the browser's", facts)
+    assert drop["rooms"][drop["outgoing"]] == {"staged": 0, "armed": False}, ("the leaving room takes nothing", facts)
+    assert [room for room, each in drop["rooms"].items() if each["staged"]] == taker, ("the room shown takes it", facts)
+
+
 WIDE_LANE = """async (dir) => { const root = document.documentElement, feed = document.getElementById('chat-messages');
     const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     root.dir = dir;
