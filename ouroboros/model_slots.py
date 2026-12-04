@@ -347,7 +347,9 @@ def send_processing_preference(task_metadata: object, model: str, use_local: boo
 
 def served_work_role(task_metadata: object, role: str) -> str:
     """The role whose work a send of ``role`` serves: a fallback row's (``fallback:N``) is the work's own binding (a
-    legacy record's: Main), any other is itself; the built-in lane's template switch follows it (``llm_local``)."""
+    legacy record's: Main), any other is itself; the built-in lane's template switch follows it (``llm_local``). A start's
+    plan reads the metadata of the task its route question binds, which a continuation's carries from the send's own
+    ``ToolContext.task_metadata`` (``context_fit.build_context_fit_plan``, ``owner_wait._continuation_fit_route``)."""
     if not str(role or "").startswith("fallback:"):
         return str(role or "")
     admitted = task_model_binding({"task_metadata": task_metadata})[0]

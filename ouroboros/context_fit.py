@@ -28,7 +28,7 @@ from ouroboros.context_measurement import (
     effort_lengthens_request as effort_lengthens_request, estimate_context_prompt_tokens as estimate_context_prompt_tokens,
     messages_carry_native_images as messages_carry_native_images, payload_prompt_rows as payload_prompt_rows,
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
-    _frame_choices as _frame_choices, resolved_api_surface,
+    _frame_choices as _frame_choices, resolved_api_surface, cold_start_witness,
     StartToolPrice, start_schema_observer, counterfactual_start_shape as counterfactual_start_shape,
     UncapturedStartToolShape as UncapturedStartToolShape,
     BOOK_NOTE_KEY, rebind_request_sizes, _physical_context_for_fit as _physical_context_for_fit, density_model as density_model,
@@ -508,7 +508,6 @@ def _route_calibration_ratio(
     instance counts first, in the local lane's own bucket (``context_measurement.cold_start_witness``)."""
     try:
         from ouroboros.capability_evidence import canonical_evidence_root, resolve_main_token_density
-        from ouroboros.context_measurement import cold_start_witness
 
         root = drive_root if drive_root is not None else canonical_evidence_root()
         model = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens)
@@ -1378,10 +1377,7 @@ def build_context_fit_plan(
         tool_schemas = restore_text_schema_source(tool_schemas, saved_schemas)
         nano_base = tuple(schema["function"]["name"] for schema in tool_schemas)
     rows, memory_chars = _whole_request(core, governance, preferred, current_messages)
-    # The work's metadata its send reads (``ToolContext.task_metadata``): a continuation's route question carries it
-    # (``owner_wait._continuation_fit_route``), an ordinary start's loop copies the record's ``metadata`` (Astra r31).
     asked = {**task, **getattr(route_resolver, "route_fields", {})}
-    sent_meta = asked.get("task_metadata", asked.get("metadata"))  # as the route's binding reads it
     forms = SimpleNamespace(core=core, preferred=preferred, effort=reasoning_effort,  # this start's, a cold local count's too
                             rows=lambda mode, texts: _whole_request(core, governance, mode, current_messages, texts)[0],
                             schemas=lambda mode: list(select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=nano_base, standing=nano_base is None).schemas))
@@ -1401,12 +1397,12 @@ def build_context_fit_plan(
         except Exception:
             log.debug("Context-fit route evidence unavailable; preserving Max", exc_info=True)
             # A cold start asks about its next send; the original task may name another route.
-            return _failed_route_evidence({**task, **getattr(route_resolver, "route_fields", {})})
+            return _failed_route_evidence(asked)
 
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
         """What the start walk reads of one route answer: reserves, the window record, the density and the request's shape."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
-        forms.model_role = served_work_role(sent_meta, str(route.get("model_role") or "main"))  # its counts' switch
+        forms.model_role = served_work_role(asked.get("task_metadata", asked.get("metadata")), route.get("model_role") or "main")
         provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
         api = resolved_api_surface(route)
         priced = {}
