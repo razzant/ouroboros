@@ -586,13 +586,7 @@ def record_token_density(
     pre-fix rows), the retired "bounded_proxy" or ``MAIN_DENSITY_BASIS`` (the
     fit estimator's own count, system included). The row carries it so two
     bases can never be silently mixed again by a later "unification".
-    A bucket keeps five rows of a view, the densest and the four newest. In the built-in lane's bucket, which every
-    local route files in, each route keeps its own five of a view, as the development branch's bucket per configured
-    name does (r38: another route's five pushed a route's receipts out and its next start was priced cold): per view,
-    five rows for each local route that sent it within the TTL. A write drops every row past the TTL.
     """
-    from ouroboros.context_measurement import LOCAL_DENSITY_MODEL
-
     fp = str(fingerprint or "").strip()
     route = str(route_fp or "").strip()
     density = _density_of(prompt_chars, prompt_tokens)
@@ -658,8 +652,6 @@ def record_token_density(
                 "basis": str(basis or "raw"),
                 "view_kind": view_kind,
             })
-            other_routes = [pair for pair in pairs if fp == LOCAL_DENSITY_MODEL and str(pair.get("route_fp") or "") != route]
-            pairs = [pair for pair in pairs if not any(pair is row for row in other_routes)]  # the lane: each route's own five
             other_views = [pair for pair in pairs if str(pair.get("view_kind") or "") != view_kind]
             indexed_pairs = list(enumerate(pair for pair in pairs if str(pair.get("view_kind") or "") == view_kind))
             densest_index, densest = max(
@@ -679,8 +671,7 @@ def record_token_density(
                 )
                 if index != densest_index
             ][:_TOKEN_DENSITY_MAX_PAIRS - 1]
-            kept = [*other_views, densest, *newest_rest, *other_routes]
-            store[fp] = {"pairs": kept}
+            store[fp] = {"pairs": [*other_views, densest, *newest_rest]}
             if _save(drive_root, data):
                 _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars))
     except Exception:
