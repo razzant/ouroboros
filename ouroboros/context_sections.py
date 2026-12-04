@@ -900,14 +900,15 @@ def refresh_runtime_for_resume(ctx: Any, messages: list, plan: Any) -> tuple[Any
         messages, plan, root=root, exclude=str(getattr(ctx, "task_id", "") or ""), only_if_smaller=False)
 
 
-def refresh_runtime_for_overflow(ctx: Any) -> bool:
-    """Overflow-recovery boundary refresh: shrinks stale/bloated ``Runtime context`` before cutting dialogue/memory."""
+def refresh_runtime_for_overflow(ctx: Any, *, only_if_smaller: bool = True) -> bool:
+    """Overflow-recovery boundary refresh: shrinks stale/bloated ``Runtime context`` before cutting dialogue/memory.
+    ``only_if_smaller=False``: the fresh facts whatever their length, for a retry an exact count compares (#4528)."""
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     root = getattr(tool_ctx, "budget_drive_root", None) or getattr(tool_ctx, "drive_root", None)
     before_sys = ctx.messages[0] if ctx.messages else None
     plan, changed = refresh_runtime_section_in_messages(
         ctx.messages, ctx.context_fit_plan, root=root, exclude=str(getattr(ctx, "task_id", "") or ""),
-        only_if_smaller=True)
+        only_if_smaller=only_if_smaller)
     if changed:
         ctx.context_fit_plan = plan
         if tool_ctx is not None:

@@ -1331,13 +1331,14 @@ def test_a_refused_exactly_admitted_start_sends_its_refreshed_whole_input_before
     from ouroboros.utils import utc_now_iso
     from tests._shared import write_queue_document
 
-    ids, capture = [f"neighbour{i:02d}" for i in range(5)], live_works.context_present
+    ids, capture, focuses = [f"neighbour{i:02d}" for i in range(5)], live_works.context_present, {}
 
-    def listed(root, done=0):  # the host's queue: the works that still run, each with its focus
+    def listed(root, done=0):  # the host's queue: the works that still run, each with its focus, authored once
         works = []
         for i, tid in enumerate(ids[done:], done):
-            focus = normalize_focus(f"Neighbour {i}: " + "an independent work's focus line. " * 6,
-                                    {"reader": "get_task_result", "task_id": tid}, task_id=tid, authored_at=utc_now_iso())
+            focus = focuses.setdefault(tid, normalize_focus(
+                f"Neighbour {i}: " + "an independent work's focus line. " * 6,
+                {"reader": "get_task_result", "task_id": tid}, task_id=tid, authored_at=utc_now_iso()))
             write_task_result(root, tid, "running", title="Independent work", chat_id=73, focus=focus)
             works.append({"id": tid, "attempt": 1, "task": {"id": tid, "type": "task", "text": "Independent work",
                                                             "chat_id": 73, "focus": focus}})
@@ -1356,10 +1357,12 @@ def test_a_refused_exactly_admitted_start_sends_its_refreshed_whole_input_before
         write_task_result(env.drive_root, tid, "completed", result="Completed before the request.")
     listed(env.drive_root, finished)
     order, refresh, move = [], context_sections.refresh_runtime_for_overflow, selection.project_start_input
-    monkeypatch.setattr(context_sections, "refresh_runtime_for_overflow", lambda call: order.append(("refresh", refresh(call))) or order[-1][1])
+    monkeypatch.setattr(context_sections, "refresh_runtime_for_overflow",
+                        lambda call, **kw: order.append(("refresh", refresh(call, **kw))) or order[-1][1])
     monkeypatch.setattr(selection, "project_start_input", lambda call: order.append(("pointer", move(call))) or order[-1][1])
     message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
-    assert order == [("refresh", finished > 0)] + [("pointer", True)] * (finished < 5)  # the refresh first, then the pointer
+    # the refresh first (fresh facts, r30: at any length, so its clock fields alone renew it), then the pointer
+    assert [step for step, _ in order] == ["refresh"] + ["pointer"] * (finished < 5) and all(done for _, done in order)
     request, whole = _flat(sent[-1]["messages"]), json.loads(plan.user_content_json)
     assert message["content"] == "Reply." and not any(tid in request for tid in ids[:finished])  # the current list
     assert all(tid in request for tid in ids[finished:])
@@ -1370,6 +1373,78 @@ def test_a_refused_exactly_admitted_start_sends_its_refreshed_whole_input_before
     else:
         assert whole not in request and "[Exact task input source]" in request and passes[0] == "task_input_by_source"
         assert sent[-1]["max_tokens"] > 8_192
+
+
+HASH = "9f2c" * 16  # a commit-like line: its tokenizer reads it densely (her probe: hash lines in five works' focus)
+
+
+@pytest.mark.parametrize("probe", ["fewer-chars-more-bytes", "longer-section", "another-instance"])
+def test_a_refreshed_whole_input_is_compared_by_the_tokens_its_instance_counted(routes, monkeypatch, tmp_path, probe):
+    """Astra r28 (``reproduce-r28.sh``, ``longer_queue.py``): five works whose focus holds hash lines finish before the
+    start's first send, which its round lines refuse; new works take their place in the Runtime list. Her first probe:
+    shorter Chinese focus lines, the request smaller in the instance's tokens (72 032 -> 71 495) and larger in bytes
+    (223 106 -> 223 154); her second: longer English ones, the section grown in characters (13 490 -> 13 795). r28
+    compared the whole retry in bytes and kept a refresh only when the section shrank in characters, so the pointer
+    went out with 18 610 to reply where the development branch sent the whole task at 8 192. Fresh facts at any length,
+    then the exact tokens of one instance decide; where another instance counted the retry (her "swapped" control, 31
+    -> 32), bytes decide and the exact pointer goes out, before any memory pass."""
+    from ouroboros import live_works, local_model
+    from ouroboros.focus import normalize_focus
+    from ouroboros.task_results import write_task_result
+    from ouroboros.utils import utc_now_iso
+    from tests._shared import write_queue_document
+
+    longer, capture = probe == "longer-section", live_works.context_present
+    olds, news = [f"hashwork{i}" for i in range(5)], [f"newwork{i}" for i in range(5 if longer else 4)]
+    text = "A new independent work's longer focus line. " * 5 if longer else "新的独立工作。" * 15  # more bytes
+
+    def listed(root, tids, focus_of):
+        works = []
+        for tid in tids:
+            focus = normalize_focus(focus_of(tid), {"reader": "get_task_result", "task_id": tid}, task_id=tid,
+                                    authored_at=utc_now_iso())
+            write_task_result(root, tid, "running", title="Independent work", chat_id=73, focus=focus)
+            works.append({"id": tid, "attempt": 1, "task": {"id": tid, "type": "task", "text": "Independent work",
+                                                            "chat_id": 73, "focus": focus}})
+        write_queue_document(pathlib.Path(root) / "state" / "queue_snapshot.json",
+                             {"ts": utc_now_iso(), "pending": [], "running": works})
+
+    def running(env, task):
+        if not (pathlib.Path(env.drive_root) / "state" / "queue_snapshot.json").exists():
+            listed(env.drive_root, olds, lambda tid: f"{tid} rebased onto {HASH} and {HASH[::-1]}")
+        return capture(env, task)
+
+    monkeypatch.setattr(live_works, "context_present", running)
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    chars, later = _counted_just_under([], (usable + 100) / view, usable), []
+
+    def tokens(payload):  # the hash lines' characters cost two tokens more each: gone, they free that much
+        flat = json.dumps(payload["messages"], ensure_ascii=False)
+        later.append(HASH not in flat or any(later))  # the refreshed request on (her "swapped") another instance
+        return chars(payload) - 2 * len(HASH) * (2 * len(olds) - flat.count(HASH) - flat.count(HASH[::-1]))
+
+    measure = _exact(tokens, window=80_000)
+
+    def swapped(payload, **_kw):  # her control: the server restarted (31 -> 32) once the refreshed request was counted
+        row, proof = measure(payload), local_model.get_manager().serving_context_evidence()
+        proof["process_id"] = 8 if later[-1] else proof["process_id"]
+        return {**row, "process_id": proof["process_id"]}
+    _instance(monkeypatch, swapped if probe == "another-instance" else measure, window=80_000)
+    plan = _start(env, core, task, local)()
+    assert plan.projection("nano").user_content_json is None and HASH in _flat(plan.messages_for("nano"))
+    for tid in olds:
+        write_task_result(env.drive_root, tid, "completed", result="Completed before the request.")
+    listed(env.drive_root, news, lambda _tid: text)
+    message, passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    request, whole = _flat(sent[-1]["messages"]), json.loads(plan.user_content_json)
+    assert message["content"] == "Reply." and HASH not in request and all(tid in request for tid in news)
+    assert not [step for step in passes if step.startswith("context_reclaim")]  # memory kept whole
+    if probe == "another-instance":
+        assert whole not in request and "[Exact task input source]" in request and passes[0] == "task_input_by_source"
+    else:
+        assert len(sent) == 1 and whole in request and "[Exact task input source]" not in request
+        assert sent[0]["max_tokens"] <= 8_192 and "task_input_by_source" not in passes
 
 
 def test_the_pairwise_start_fit_reads_the_input_its_start_chose_after_a_send_moved_it(routes, monkeypatch, tmp_path):

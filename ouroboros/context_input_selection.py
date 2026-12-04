@@ -526,9 +526,11 @@ def exact_start_unread(ctx: Any) -> bool:
     exact count admitted. The caller refreshes the Runtime section before moving it (Astra r26)."""
     plan = ctx.context_fit_plan
     projection = plan.projection(ctx.active_context_mode) if hasattr(plan, "projection") else None
+    if not (getattr(projection, "memory_facts", None) or {}).get(EXACT_VIEW_KEY):
+        return False  # no receipt (an own wake's start): no history walk
     index = unconsumed_input(ctx.messages, plan, ctx.accumulated_usage, ctx.tools._ctx)
-    return (index is not None and bool((getattr(projection, "memory_facts", None) or {}).get(EXACT_VIEW_KEY))
-            and projection.user_content_json is None and ctx.messages[index].get("content") == json.loads(plan.user_content_json))
+    return (index is not None and projection.user_content_json is None
+            and ctx.messages[index].get("content") == json.loads(plan.user_content_json))
 
 
 def project_start_input(ctx: Any) -> bool:

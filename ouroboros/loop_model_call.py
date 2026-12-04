@@ -1148,9 +1148,11 @@ def _failed_capture_is_comparable(capture: Any) -> bool:
     )
 
 
-def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, moved: bool = False) -> Callable[[Any], bool]:
+def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, moved: bool = False,
+                                     exact: bool = False) -> Callable[[Any], bool]:
     """Admit only a strictly smaller candidate of the same provider/model, or a refused raised reply resent at the reserve.
     ``moved``: a start whose work went to its exact source; no failed reply ceiling, and its exact tokens where counted.
+    ``exact``: its exact tokens where counted, the failed reply ceiling kept (a refreshed whole input, Astra r28).
 
     Size recovery also binds the round. Output recovery may carry its exact
     comparison with an unsent prepared view in the saved task across rounds.
@@ -1170,7 +1172,7 @@ def _strict_context_shrink_predicate(failed: Any, *, same_round: bool = True, mo
                  and request.physical_context.round_id == failed.physical_context.round_id)
             and request.candidate_raw_sha256 != failed.candidate_raw_sha256
             and request.candidate_context_size_bytes is not None
-            and (retry_smaller(failed, request, exact=moved)  # size recovery (``context_anchor.retry_smaller``)
+            and (retry_smaller(failed, request, exact=moved or exact)  # size recovery (``context_anchor.retry_smaller``)
                  or same_round and reserve_retry_smaller(failed, request))  # may carry the host's report of the refusal
         )
 
@@ -1341,7 +1343,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     from ouroboros.context_input_selection import exact_start_unread, project_start_input
     from ouroboros.context_sections import refresh_runtime_for_overflow
     prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else  # Astra r26: refresh, then move
-                REFRESHED_INPUT_STEP if exact_start_unread(ctx) and refresh_runtime_for_overflow(ctx) else
+                REFRESHED_INPUT_STEP if exact_start_unread(ctx) and refresh_runtime_for_overflow(ctx, only_if_smaller=False) else
                 INPUT_POINTER_STEP if project_start_input(ctx) else REBOUND_VIEW_STEP if rebound else
                 RESERVE_REPLY_STEP if sent_reply_tokens(failed_capture) > MAIN_REPLY_RESERVE_TOKENS else "")
     return _recover_context_overflow(ctx, failed_capture, cost, prepared=prepared, sized=sized)
@@ -1353,7 +1355,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
 # receives the view as applied and walks nothing again. The fallback chain and the end of the path follow in the caller.
 WAKE_DELIVERY_STEP = "wake_delivery"  # the change applied before the passes, when there was one
 INPUT_POINTER_STEP = "input_pointer"  # or owner-Nano's exact input pointer beside a view its start counted exactly
-REFRESHED_INPUT_STEP = "refreshed_input"  # or, before that pointer, its whole input beside a Runtime refresh that shrank
+REFRESHED_INPUT_STEP = "refreshed_input"  # or, before that pointer, its whole input beside the Runtime's fresh facts
 REBOUND_VIEW_STEP = "rebound_view"  # or the view the refusal's route rebind narrowed
 RESERVE_REPLY_STEP = "reserve_reply"  # or, its reply raised past the reserve (#4392), the same view at the reserve
 
@@ -1434,8 +1436,8 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     ``prepared`` names a change the caller already made without a model (a wake's stored-source delivery, owner-Nano's
     exact input pointer, the view a route rebind narrowed after the refusal, or a refused raised reply lowered to the
     reserve): it is retried first, then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``). An
-    unread input its start's exact count admitted whole is moved only after the Runtime refresh: a refresh that
-    shrank the request retries it whole first (``REFRESHED_INPUT_STEP``), and the pointer takes the refresh's place.
+    unread input its start's exact count admitted whole is moved only after the Runtime's fresh facts, at any length,
+    retried it whole (``REFRESHED_INPUT_STEP``, exact tokens of one instance); the pointer takes the refresh's place.
     """
     def _skipped(reason: str) -> Tuple[Any, float, str]:
         _emit_overflow_retry_skipped(ctx, reason)
@@ -1479,7 +1481,8 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         moved = steps == (INPUT_POINTER_STEP,)  # the work went to its source: the reply follows the view it left
         try:
             retry_msg, retry_cost = _loop()._dispatch_round_model(
-                ctx, fit, attempt_cap=1, candidate_predicate=_strict_context_shrink_predicate(failed_capture, moved=moved), tell_changes=False,
+                ctx, fit, attempt_cap=1, candidate_predicate=_strict_context_shrink_predicate(
+                    failed_capture, moved=moved, exact=steps == (REFRESHED_INPUT_STEP,)), tell_changes=False,
                 max_tokens=None if moved else min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS))
         except PhysicalAttemptPreconditionFailed:
             _emit_overflow_retry_skipped(ctx, "context_candidate_not_strictly_smaller", rung="+".join(steps))
