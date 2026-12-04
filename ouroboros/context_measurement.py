@@ -188,9 +188,11 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
 
     ``local`` is a start's ``(route, forms, usable)``: ``forms.rows(mode, texts)`` renders its uncut request in a
     mode (``texts``: the story and room the memory view stands in, one-letter markers without), ``forms.schemas(mode)``
-    its tools, ``forms.core`` its capture, ``forms.preferred`` and ``forms.effort`` its mode and effort, ``forms.registry``
-    its tool registry (a restore whose checkpoint's tools it migrates, ``continuation_tools._gateway_due``, or whose
-    saved tools are not the ones counted, counts none); ``sendable`` the size the start's density then multiplies. A
+    its tools, ``forms.core`` its capture, ``forms.preferred`` and ``forms.effort`` its mode and effort; ``sendable``
+    the size the start's density then multiplies. A restored start asks nothing (``ContextCore.held_note_resume``, the
+    mark of a cold return, held notes or none): it sends its saved dialogue, which a fresh sample cannot measure, and
+    plans as the development branch does (r36b, four reviewers of four: r33-r35 each found a count of what a restore
+    did not send; 147 518 counted for a dialogue of 57 149 under a limit of 71 808, a false ``send_target_miss``). A
     local route's density is the built-in lane's own, never the configured cloud model's. With no fresh witness at
     that size the instance counts, once and without generating (a busy slot or a server that cannot count leaves the
     start cold, as before), the frame the walk will send: the preferred mode, or the next lower one whose request
@@ -210,6 +212,8 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     if str((route or {}).get("provider") or "") != "local" or view_kind in TARGET_DENSITY_VIEWS:
         return None
     try:
+        if forms.core.held_note_resume is not None:  # a cold return (``context._capture_context_core``), notes or none
+            return None
         with calibration():
             return _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)
     except Exception:  # a count is advice: the start keeps its estimate
@@ -236,14 +240,8 @@ def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind
 def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable):
     from ouroboros.capability_evidence import _TOKEN_DENSITY_MIN_CHARS, _density_of
 
-    if not route_fp or forms is None or not sendable or sendable * 4 < _TOKEN_DENSITY_MIN_CHARS:
+    if not route_fp or not sendable or sendable * 4 < _TOKEN_DENSITY_MIN_CHARS:
         return None  # an observation this small is never recorded, so every start would ask again
-    from ouroboros.continuation_tools import _gateway_due
-
-    registry = getattr(forms, "registry", None)  # a planning start's (``build_context_fit_plan``)
-    saved = None if registry is None else (forms.core.held_note_resume or {}).get("checkpoint_tool_schemas")
-    if saved is not None and (_gateway_due(registry, saved, forms.preferred) or forms.schemas(forms.preferred) != saved):
-        return None  # Astra r33, r34: the restore adopts its checkpoint's or the current catalog before its send
     known = getattr(forms, "cold_sample", None)
     if start_density(root, route_fp, "local", "", view_kind, sendable, known)[1] != "cold_estimate":
         return known  # warm at the size the start consumes

@@ -174,11 +174,11 @@ def _uniform(counted, density=1.5):
 
 
 def _forms(text, *, preferred="nano"):
-    """A start's request forms (``context_fit.build_context_fit_plan``) with no memory view."""
+    """A fresh start's request forms (``context_fit.build_context_fit_plan``) with no memory view."""
     def rows(_mode, texts):
         return [{"role": "system", "content": text + "".join(texts)}, {"role": "user", "content": "work"}]
-    return SimpleNamespace(core=SimpleNamespace(memory_view_json=""), preferred=preferred, effort="", rows=rows,
-                           schemas=lambda _mode: [])
+    return SimpleNamespace(core=SimpleNamespace(memory_view_json="", held_note_resume=None), preferred=preferred,
+                           effort="", rows=rows, schemas=lambda _mode: [])
 
 
 def _start_witnesses(root):
@@ -666,14 +666,19 @@ def test_a_local_start_is_counted_with_the_template_switch_of_the_work_it_sends(
     assert ("whole" if shown is None else "pointer" if "[Exact task input source]" in shown else "other") == start
 
 
-def test_a_restored_fallback_focus_is_counted_with_the_work_role_its_send_resolves(routes, monkeypatch, tmp_path):
-    """Astra r31: a Consciousness focus restored on a local ``fallback:0`` row. The queue record holds its facts under
-    ``metadata``; the continuation's route question carries the work's metadata (``owner_wait._continuation_fit_route``),
-    and the send resolves the fallback row's work role from that same object (``ToolContext.task_metadata`` through
-    ``send_processing_options``): ``consciousness``, no reasoning switch. r31 resolved the plan's role from the record's
-    absent ``task_metadata`` (``main``): the count rendered Main's switch, 71 807 admitted where the send gives 71 809
-    on the stock Gemma 4 template, and a later focus got the pointer where the target sends the whole task."""
+@pytest.mark.parametrize("restored", [False, True], ids=["fresh", "restored"])
+def test_a_fallback_rows_start_is_counted_with_its_sends_work_role_and_a_restored_one_not_at_all(
+        routes, monkeypatch, tmp_path, restored):
+    """Astra r31: a Consciousness focus on a local ``fallback:0`` row. The queue record holds its facts under
+    ``metadata``, and the send resolves the fallback row's work role from that same object (``ToolContext.task_metadata``
+    through ``send_processing_options``): ``consciousness``, no reasoning switch. r31 resolved the plan's role from the
+    record's absent ``task_metadata`` (``main``): the count rendered Main's switch, 71 807 admitted where the send gives
+    71 809 on the stock Gemma 4 template, and a later focus got the pointer where the target sends the whole task. Her
+    focus was a restored one, whose route question carries the work's metadata (``owner_wait._continuation_fit_route``):
+    since r36b a restored start asks no count at all and plans as the development branch does, while a fresh start
+    answered on such a row is still counted as its send goes."""
     from ouroboros.context_fit import RouteQuestion
+    from ouroboros.held_notes import restored_capture
     from ouroboros.llm_local import MAIN_WORK_ROLES, carry_template_effort
     from ouroboros.local_model_server import template_arguments
     from ouroboros.model_slots import send_processing_options
@@ -691,31 +696,36 @@ def test_a_restored_fallback_focus_is_counted_with_the_work_role_its_send_resolv
     _instance(monkeypatch, _exact(tokens))
     evidence = SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=80_000,
                                source="published_server_arguments", source_id="local")
-    sent_metadata = dict(task["metadata"])  # the restored loop's ToolContext.task_metadata, its preview's copy
-    question = RouteQuestion(task, lambda asked, **_kw: ({"model": MODEL, "provider": "local", "use_local": True,
-                                                          "model_role": asked["model_role"]}, evidence),
-                             route_fields={"model_role": "fallback:0", "task_metadata": sent_metadata})
+    sent_metadata = dict(task["metadata"])  # the loop's ToolContext.task_metadata, a restored one's preview's copy
+    route = {"model": MODEL, "provider": "local", "use_local": True, "model_role": "fallback:0"}
+    if restored:  # as ``agent`` restores it: the continuation's mark on the capture, its route fields on the question
+        core = replace(core, held_note_resume=restored_capture({"tool_schemas": []}))
+    question = RouteQuestion(task, lambda _asked, **_kw: (dict(route), evidence), route_fields={
+        "model_role": "fallback:0", "task_metadata": sent_metadata} if restored else None)
     plan = build_context_fit_plan(env, core, task, preferred_mode="nano", tool_schemas=[], reasoning_effort="medium",
                                   route_resolver=question)
     work = send_processing_options(sent_metadata, MODEL, True, "fallback:0")["work_role"]
     payload = {}
     carry_template_effort(payload, "medium", keeps_reasoning=work in MAIN_WORK_ROLES)
-    assert work == "consciousness" and len(asked) == 2 and all(args == template_arguments(payload) for args in asked)
+    assert work == "consciousness"
+    assert asked == ([] if restored else [template_arguments(payload)] * 2)  # the cold sample and the view, or none
+    assert (plan.cold_sample is None) == restored
     assert plan.projection("nano").user_content_json is None  # the whole task, as the development branch sends it
 
 
 @pytest.mark.parametrize("saved", ["before_call_tool", "current", "ordinary_start", "no_notes_enabled",
-                                   "no_notes_current"])
-def test_a_restored_start_counts_only_the_tool_set_its_send_carries(routes, monkeypatch, tmp_path, saved):
-    """Astra r33: a focus saved before ``call_tool`` existed (#4818) and restored here. The plan counted its cold sample
-    with the checkpoint's 12 schemas, while the restore adopts the current catalog before the send
-    (``continuation_tools._gateway_due``, ``reconcile_restored_tools``): 13 go out. Astra r34: a restore without held
-    notes never saw its checkpoint's schemas (``held_notes.restored_capture`` carried them only beside notes), so a
-    focus that had enabled a tool counted 13 schemas where its send carries 14 (87 120 against 87 325 Gemma tokens).
-    The count is deferred on a migration or on any difference from the checkpoint's saved set, notes or none; a
-    restore whose saved set is the one counted, and an ordinary start, still count theirs. Whatever a start counts
-    is its own (council 04.12): no row reaches the next focus, which plans as the development branch does (here,
-    its slot busy: cold, the whole task)."""
+                                   "no_notes_current", "empty_mark"])
+def test_a_restored_start_takes_no_cold_count_and_the_next_focus_gets_its_whole_task(routes, monkeypatch, tmp_path,
+                                                                                     saved):
+    """r36b (four reviewers of four): a restored start sends its saved dialogue, which a fresh "system + user" sample
+    cannot measure by construction, so it takes no cold count and plans as the development branch does; its first
+    send files density. Three rounds running had found a count of what the restore did not send: the checkpoint's 12
+    schemas where 13 go out (Astra r33: a focus saved before ``call_tool`` existed, #4818), 13 where a tool the focus
+    had enabled makes 14 (Astra r34: 87 120 against 87 325 Gemma tokens), a fresh round in place of the saved dialogue
+    (Neon r35, the next test). The product's own mark of a cold return decides (``ContextCore.held_note_resume``: held
+    notes or none, whatever its tools, an empty mapping included); an ordinary start still counts its own request.
+    Either way no row reaches the next focus, which plans as the development branch does (here, its slot busy:
+    cold, the whole task)."""
     from ouroboros import model_concurrency
     from ouroboros.held_notes import restored_capture
     from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
@@ -737,6 +747,9 @@ def test_a_restored_start_counts_only_the_tool_set_its_send_carries(routes, monk
         resume = restored_capture({"tool_schemas": checkpoint})
         core = replace(core, held_note_resume=resume if saved.startswith("no_notes") else
                        {**resume, "tool_schemas": checkpoint})
+    elif saved == "empty_mark":
+        core = replace(core, held_note_resume={})
+    restored = saved != "ordinary_start"
     counted = []
     _instance(monkeypatch, _exact(lambda _payload: counted.append(1) or 30_000))
     evidence = SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=80_000,
@@ -744,9 +757,9 @@ def test_a_restored_start_counts_only_the_tool_set_its_send_carries(routes, monk
     plan = build_context_fit_plan(env, core, task, preferred_mode="nano", tool_schemas=current,
                                   route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "local",
                                                                       "use_local": True}, evidence),
-                                  tool_registry=registry if saved != "ordinary_start" else None)
-    deferred = saved in {"before_call_tool", "no_notes_enabled"}
-    assert (bool(counted), plan.cold_sample is None) == (not deferred, deferred)
+                                  tool_registry=registry)
+    assert (bool(counted), plan.cold_sample is None) == (not restored, restored)
+    assert (plan.projection("nano").calibration_ratio == 1.0) == restored  # a restore plans on its cold estimate
     assert not _start_witnesses(tmp_path)
     monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 1)
     queue = model_concurrency.built_in_route()
@@ -754,6 +767,57 @@ def test_a_restored_start_counts_only_the_tool_set_its_send_carries(routes, monk
         following = _start(env, fresh, dict(task, id="next-focus"), local)()
     assert following.projection("nano").calibration_ratio == 1.0 and following.cold_sample is None
     assert following.projection("nano").user_content_json is None
+
+
+def test_a_restore_without_held_notes_counts_no_fresh_round_and_prices_its_saved_dialogue_as_the_development_branch(
+        routes, monkeypatch, tmp_path):
+    """Neon r35: a multi-turn task restored without held notes on a cold local route. ``held_notes.restored_capture``
+    hands the plan no saved dialogue beside no notes, so the cold sample counted a fresh "system + user" round that
+    is never sent (147 518 Gemma tokens, 2.04 a token of estimate: a dense memory), and that density then priced the
+    saved dialogue, mostly ASCII tool output: 52 353 estimated tokens read as 107 042 against a limit of 71 808, a
+    false ``send_target_miss`` with nothing sent, where the dialogue counts 57 149 and the development branch sends it
+    on its cold estimate. A restored start asks no count (r36b): the restore's rebind and its first round price the
+    saved dialogue as the development branch does, on the cold estimate, and the round's fit says send."""
+    from ouroboros.held_notes import restored_capture
+
+    local, _remote, _foreign = routes
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=600, notes=20)
+    output = "def compute_metric(alpha, beta, gamma):\n    return (alpha + beta) * gamma + 123456\n" * 1_700
+    saved = [{"role": "system", "content": "The saved view's place."},
+             {"role": "user", "content": task["text"]},
+             {"role": "assistant", "content": "Checking files.", "tool_calls": [
+                 {"id": "tc1", "type": "function", "function": {"name": "repo_read", "arguments": '{"path":"a.py"}'}}]},
+             {"role": "tool", "tool_call_id": "tc1", "content": output},
+             {"role": "assistant", "content": "Waiting for my human's word."},
+             {"role": "user", "content": "Please proceed with the ASCII result."}]
+    core = replace(core, held_note_resume=restored_capture(  # as ``agent`` restores it: no notes, so no dialogue either
+        {"messages": saved, "tool_schemas": [], "held_note_sections": []}))
+    assert "messages" not in core.held_note_resume
+    counted = []
+    _instance(monkeypatch, _exact(_cyrillic_whole(counted), window=80_000), window=80_000)
+    evidence = SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=80_000,
+                               source="published_server_arguments", source_id="local")
+
+    def route(*_a, **_kw):
+        return {"model": MODEL, "provider": "local", "use_local": True}, evidence
+
+    monkeypatch.setattr(context, "_context_fit_route", route)
+    plan = build_context_fit_plan(env, core, task, preferred_mode="nano", route_resolver=route, tool_schemas=[])
+    rows = [plan.messages_for("nano")[0], *saved[1:]]  # the restored loop's transcript under the plan's view
+    tools = SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage={}))
+    rebound, mode = loop._rebind_context_fit_plan(plan, tools, rows, model=MODEL, use_local=True, tool_schemas=[],
+                                                  start_mode="nano")
+    ctx = SimpleNamespace(context_fit_plan=rebound, active_context_mode=mode, active_model=MODEL, messages=rows,
+                          tool_schemas=[], active_effort="", accumulated_usage={}, tools=tools, task_id=task["id"],
+                          round_idx=1)
+    fit = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
+    measured = fit.measurement
+    assert output in _flat(rows[3:4]) and measured.raw_input_tokens <= 71_808  # the saved dialogue, within the input
+    # c700135f: one count of a 2-message round, 1.656 a token of estimate, send_target_miss, a predicted capacity miss
+    assert ([len(payload["messages"]) for payload in counted], plan.cold_sample, rebound.cold_sample,
+            rebound.projection(mode).calibration_ratio, measured.measurement_basis, measured.measurement_density,
+            fit.action, fit.predicted_capacity_miss) == ([], None, None, 1.0, "cold_estimate", 1.0, "send", False)
+    assert measured.estimated_input_tokens == measured.raw_input_tokens and not _start_witnesses(tmp_path)
 
 
 def test_a_cold_start_sends_at_the_density_it_planned_with_no_row_before_its_send(routes, monkeypatch, tmp_path):

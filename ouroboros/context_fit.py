@@ -1378,7 +1378,7 @@ def build_context_fit_plan(
         nano_base = tuple(schema["function"]["name"] for schema in tool_schemas)
     rows, memory_chars = _whole_request(core, governance, preferred, current_messages)
     asked = {**task, **getattr(route_resolver, "route_fields", {})}
-    forms = SimpleNamespace(core=core, preferred=preferred, effort=reasoning_effort, registry=tool_registry,  # a cold count's too
+    forms = SimpleNamespace(core=core, preferred=preferred, effort=reasoning_effort,  # a cold count's too
                             rows=lambda mode, texts: _whole_request(core, governance, mode, current_messages, texts)[0],
                             schemas=lambda mode: list(select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=nano_base, standing=nano_base is None).schemas))
     schemas = forms.schemas(preferred)
