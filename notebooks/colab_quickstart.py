@@ -189,12 +189,15 @@ def _read_drive_settings():
 def _publish_drive_settings(settings, expected):
     # The app's Save takes the settings lock and no Apply lock. The owner's writer proves the
     # document unchanged under that same lock, immediately before its bytes land.
-    from ouroboros.config import SETTINGS_PATH
+    from ouroboros.config import DATA_DIR as CHECKOUT_DATA_DIR, SETTINGS_PATH
     from ouroboros.gateway.owner_settings import _owner_write_settings
     from ouroboros.launch_roots import same_location
 
     if not same_location(_settings_file, SETTINGS_PATH):
         raise RuntimeError(f"This checkout resolves its settings at {SETTINGS_PATH}, not {_settings_file}; "
+                           "nothing was written.")
+    if not same_location(DATA_DIR, CHECKOUT_DATA_DIR):
+        raise RuntimeError(f"This checkout resolves its data root at {CHECKOUT_DATA_DIR}, not {DATA_DIR}; "
                            "nothing was written.")
 
     def unchanged():
@@ -205,8 +208,9 @@ def _publish_drive_settings(settings, expected):
         return "" if current == expected else ("Settings changed while this cell ran; the saved file was left "
                                                "as is. Rerun this cell to launch with them.")
 
+    # The writer uses the bound data root by default; a retained checkout may predate drive_root.
     _owner_write_settings(dict(settings), authored_keys=tuple(settings), allow_context_lowering=True,
-                          allow_safety_lowering=True, drive_root=DATA_DIR, precondition=unchanged)
+                          allow_safety_lowering=True, precondition=unchanged)
     return _settings_file
 
 
