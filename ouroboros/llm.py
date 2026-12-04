@@ -307,8 +307,9 @@ class LLMClient(
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
         schema_reader: Optional[SchemaReader] = None,
-        tools_optional: bool = False,
         work_role: str = "",
+        *,
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
 
@@ -336,9 +337,10 @@ class LLMClient(
         no identity is inherited by other calls. A service call's ``SERVICE_EFFORT`` is chosen here, on the route
         this attempt finally takes (``llm_openai_compatible.resolve_service_effort``). ``work_role`` names the role
         whose work a fallback row's send serves (``model_slots.send_processing_options``); the built-in lane's template
-        switch reads it in place of ``model_role``. ``tools_optional``: the caller takes an answer without its tools on
-        this call (off by default); native Ollama then withholds a catalogue its own ``/api/show`` says the model takes
-        no tools for (``llm_ollama_wire.payload_for``), a request Ollama itself refuses with the catalogue."""
+        switch reads it in place of ``model_role``. ``tools_optional`` (keyword only: no positional caller sets it): the
+        caller takes an answer without its tools on this call (off by default); native Ollama then withholds a
+        catalogue its own ``/api/show`` says the model takes no tools for (``llm_ollama_wire.payload_for``), a request
+        Ollama itself refuses with the catalogue."""
         from ouroboros.delegate_start_claims import check_computer_model
         from ouroboros.llm_claudexor import turn_state_for_route
         from ouroboros.model_slots import processing_on_target
@@ -416,8 +418,9 @@ class LLMClient(
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
         response_format: Optional[Dict[str, Any]] = None,
-        tools_optional: bool = False,
         work_role: str = "",
+        *,
+        tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
 

@@ -389,6 +389,25 @@ def test_a_failed_re_read_after_the_queue_wait_counts_as_unchanged(install_http,
     assert len(server.posts) == 2 and "tools" not in server.posts[-1]
 
 
+@pytest.mark.parametrize("entry", ["chat", "chat_async"])
+def test_a_positional_caller_of_the_client_never_gives_the_leave(monkeypatch, install_http, data_root,
+                                                                 entry):  # noqa: F811
+    """Every parameter the client's entries had before this change, ``work_role`` last, bound by position: a role
+    there never lands on the leave, so the catalogue goes to a model whose ``/api/show`` says it takes no tools."""
+    import asyncio
+    import inspect
+
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    method = getattr(LLMClient(), entry)
+    given = {"messages": copy.deepcopy(ROWS), "model": "openai-compatible::mock-model", "tools": TOOLS,
+             "no_proxy": True, "max_tokens": 32, "work_role": "main"}
+    positional = [given.get(name, parameter.default) for name, parameter in inspect.signature(method).parameters.items()
+                  if name != "tools_optional"]  # the entry as it stood on the development branch
+    reply = asyncio.run(method(*positional)) if entry == "chat_async" else method(*positional)
+    assert reply[0]["content"] and server.posts[-1]["tools"]
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_tool_call_to_a_withheld_catalogue_is_not_run_and_its_usage_is_kept(install_http, tmp_path,
                                                                              stream):  # noqa: F811
