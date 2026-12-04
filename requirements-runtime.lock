@@ -11,7 +11,7 @@ charset-normalizer==3.4.9
 click==8.4.2
 colorama==0.4.6 ; sys_platform == 'win32'
 croniter==6.2.4
-cryptography==50.0.0
+cryptography==51.0.1
 ddgs==9.14.4
 distro==1.9.0
 dulwich==1.2.12
