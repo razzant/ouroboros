@@ -586,7 +586,13 @@ def record_token_density(
     pre-fix rows), the retired "bounded_proxy" or ``MAIN_DENSITY_BASIS`` (the
     fit estimator's own count, system included). The row carries it so two
     bases can never be silently mixed again by a later "unification".
+    A bucket keeps five rows of a view, the densest and the four newest. The built-in lane's bucket, which every
+    local route files in, keeps beside them each route's newest row of the view (r38: another route's five pushed a
+    route's only receipt out, and its next start was priced cold): one more row per local route that sent the view
+    within the TTL. A route's newer row takes its older one's place; a write drops every row past the TTL.
     """
+    from ouroboros.context_measurement import LOCAL_DENSITY_MODEL
+
     fp = str(fingerprint or "").strip()
     route = str(route_fp or "").strip()
     density = _density_of(prompt_chars, prompt_tokens)
@@ -671,7 +677,12 @@ def record_token_density(
                 )
                 if index != densest_index
             ][:_TOKEN_DENSITY_MAX_PAIRS - 1]
-            store[fp] = {"pairs": [*other_views, densest, *newest_rest]}
+            kept = [*other_views, densest, *newest_rest]
+            if fp == LOCAL_DENSITY_MODEL:  # beside the five, the newest row of each route that files here
+                own = {str(pair["route_fp"]): pair for _index, pair in sorted(
+                    indexed_pairs, key=lambda item: (*_density_recency_key(item[1]), item[0])) if pair.get("route_fp")}
+                kept += [pair for pair in own.values() if not any(pair is row for row in kept)]
+            store[fp] = {"pairs": kept}
             if _save(drive_root, data):
                 _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars))
     except Exception:

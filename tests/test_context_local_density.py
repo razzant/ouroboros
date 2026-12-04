@@ -1392,8 +1392,8 @@ TARGET_REVIEW_DENSITY = 67_973 / 45_634 * 1.05  # the development branch's revie
 
 
 def _review_world(monkeypatch, tmp_path, model, start, *, local_seat=False):
-    """A plan seat on the cloud (or ``local_seat``) with a 128 000 window, both settled-attempt density writers and a
-    controlled clock."""
+    """A plan seat on the cloud (or ``local_seat``) with a 128 000 window, both settled-attempt density writers (under
+    ``model``, or the ``name`` a send's route is configured under) and a controlled clock."""
     import socket
     from datetime import timedelta
 
@@ -1415,17 +1415,18 @@ def _review_world(monkeypatch, tmp_path, model, start, *, local_seat=False):
     def at(hours, minutes=0, seconds=0):
         clock[0] = start + timedelta(hours=hours, minutes=minutes, seconds=seconds)
 
-    def settled(provider, view, estimate, real):  # the attempt's own witness, then its accepted request's anchor
-        physical = SimpleNamespace(view_kind=view, route_fp=fps[provider], window_witness_bound=True,
-                                   window_observation_fp=fps[provider], first_contact_plan=None,
+    def settled(provider, view, estimate, real, name=model):  # the attempt's own witness, then its accepted
+        route_fp = ce.route_fingerprint(provider=provider, base_url="", model=name)  # request's anchor, under ``name``
+        physical = SimpleNamespace(view_kind=view, route_fp=route_fp, window_witness_bound=True,
+                                   window_observation_fp=route_fp, first_contact_plan=None,
                                    response_reserve_tokens=8_192)
-        request = SimpleNamespace(provider=provider, model="local-model" if provider == "local" else model,
+        request = SimpleNamespace(provider=provider, model="local-model" if provider == "local" else name,
                                   prompt_tokens_bounded_estimate=estimate, prompt_tokens_estimate=estimate,
                                   physical_context=physical, drive_root=str(tmp_path), max_completion_tokens=8_192)
         usage = {"prompt_tokens": real, "completion_tokens": 1, "provider": provider}
         ce.observe_token_density(request, usage, drive_root_resolver=lambda _root: tmp_path)
-        plan = replace(_plan(model=model, provider=provider, window=80_000 if provider == "local" else 128_000),
-                       view_kind=view, route_fp=fps[provider], window_witness_bound=True)
+        plan = replace(_plan(model=name, provider=provider, window=80_000 if provider == "local" else 128_000),
+                       view_kind=view, route_fp=route_fp, window_witness_bound=True)
         context_anchor.record_input_anchor({"_last_round_cache_usage": usage}, plan, round_idx=1,
                                            estimate_tokens=estimate)
 
@@ -1577,6 +1578,107 @@ def test_ordinary_local_starts_leave_a_reviewer_softer_or_colder_than_the_develo
     assert world.admitted(chars) is admitted
     assert ce.resolve_review_token_density(tmp_path, model) == pytest.approx(density)
     assert not [row for row in world.bucket().get("pairs", []) if row["view_kind"] == "owner_turn"]
+
+
+OPUS, SONNET = "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-4.6"  # two names one local server is configured under
+
+
+def test_the_lanes_bucket_keeps_each_local_routes_newest_receipt_beside_the_views_five(routes, monkeypatch, tmp_path):
+    """Astra r36 (Critical 1), at the store. The built-in lane files every local route's sends in one bucket, where the
+    development branch keeps one per configured name: after five turns under one name the view's five (the densest,
+    then the four newest) were all that name's, and another name's only receipt was gone. Beside those five the lane's
+    bucket keeps each local route's newest receipt of the view, which Main reads by route. Its bound: per view, the
+    five and one row for each further local route that sent that view within 90 days; a route's newer receipt takes
+    its older one's place, and a write drops every row past its 90 days. The lane-named reviewer (S1, r25) reads the
+    bucket's densest fresh row, always one of the five, so those rows change nothing it reads. Every other bucket
+    keeps the development branch's five alone (``test_review_density_and_pairs_are_the_development_branchs_...``
+    above; ``tests/test_memory_density.py``, ``tests/test_capability_evidence.py``)."""
+    from datetime import datetime, timezone
+
+    world = _review_world(monkeypatch, tmp_path, "local-model", datetime(2026, 8, 1, tzinfo=timezone.utc),
+                          local_seat=True)
+    opus, sonnet, third = (ce.route_fingerprint(provider="local", base_url="", model=name)
+                           for name in (OPUS, SONNET, "third-local-fixture"))
+
+    def kept(view="owner_turn"):  # each row of the view as (its route, its real tokens), oldest first
+        return sorted(((row["observed_at"], row["route_fp"], row["prompt_tokens"])
+                       for row in world.bucket().get("pairs", []) if row["view_kind"] == view))
+
+    def turns(name, days, real):  # one accepted ordinary turn a day under ``name``, 50 000 estimated tokens each
+        for day, tokens in zip(days, real):
+            world.at(24 * day)
+            world.settled("local", "owner_turn", 50_000, tokens, name=name)
+
+    def mine(route_fp):  # what a start on that route is priced by
+        return ce.resolve_main_token_density(tmp_path, route_fp, "local-model", estimate_tokens=50_000,
+                                             view_kind="owner_turn")
+
+    def reviewer():
+        return ce.resolve_review_token_density(tmp_path, "local-model")
+
+    world.settled("local", "focus", 50_000, 55_000, name=OPUS)  # another view's row: its own five, untouched below
+    turns(OPUS, [0], [60_000])
+    turns(SONNET, range(1, 6), range(75_000, 80_000, 1_000))  # five denser turns under the other name
+    # 54113fee: the five are Sonnet's and Opus has no row: a cold estimate, 4 / 2.7 for a start under its Claude name
+    assert [route for _at, route, _real in kept()] == [opus] + [sonnet] * 5
+    assert mine(opus) == (1.2, "fresh_route_usage") and mine(sonnet) == (1.58, "fresh_route_usage")
+    assert reviewer() == pytest.approx((1.58 * ce.MEASURED_DENSITY_SAFETY_FACTOR, "measured"))  # the densest of the five
+    turns("third-local-fixture", range(6, 11), range(81_000, 86_000, 1_000))
+    assert [route for _at, route, _real in kept()] == [opus, sonnet] + [third] * 5  # the five, and one row a route
+    assert kept()[1][2] == 79_000 and mine(sonnet) == (1.58, "fresh_route_usage")  # its newest
+    turns(OPUS, [11], [62_000])  # a route's newer receipt takes its older one's place: it is one of the five now,
+    assert [(route, real) for _at, route, real in kept()] == [  # and only Sonnet's stands beside them
+        (sonnet, 79_000), (third, 82_000), (third, 83_000), (third, 84_000), (third, 85_000), (opus, 62_000)]
+    assert mine(opus) == (1.24, "fresh_route_usage")
+    assert reviewer() == pytest.approx((1.7 * ce.MEASURED_DENSITY_SAFETY_FACTOR, "measured"))  # third's densest, kept
+    assert len(kept("focus")) == 1
+    turns(SONNET, [200], [70_000])  # past every earlier row's 90 days: the write drops them all
+    assert [(route, real) for _at, route, real in kept()] == [(sonnet, 70_000)] and not kept("focus")
+    assert mine(opus)[1] == "cold_estimate"
+
+
+@pytest.mark.parametrize("earlier,mode", [(1.0, "max"), (0.75, "low"), (0.75, "max")],
+                         ids=["max-throughout", "nano-turns-then-low", "nano-turns-then-max"])
+def test_a_local_route_back_after_another_names_turns_is_priced_by_its_own_receipt(routes, monkeypatch, tmp_path,
+                                                                                    earlier, mode):
+    """Astra r36 (Critical 1; her probes ``default_history.py`` and ``owner_history.py``): the built-in local Main in
+    Max throughout, one accepted turn under one configured name, five denser ones under another, then the first name
+    again; and six accepted Nano turns (smaller requests) followed by a Low or a Max start. The lane's shared bucket
+    kept the second name's five rows of the view and no row of the first route, whose next start was priced at the
+    cold family estimate and ended in ``MinimumViewUnfit`` before any send (72 495 against 71 808), where the
+    development branch, a bucket per name, reads that route's receipt and sends the task whole (64 436 in, 8 192 for
+    the reply). The route's own receipt is kept beside the five: the start is priced by it and its one send carries
+    the task whole. What the lane-named reviewer reads is what it read before the first name came back."""
+    from datetime import datetime, timezone
+
+    world = _review_world(monkeypatch, tmp_path, "local-model", datetime(2026, 8, 1, tzinfo=timezone.utc),
+                          local_seat=True)
+    opus, sonnet = (ce.route_fingerprint(provider="local", base_url="", model=name) for name in (OPUS, SONNET))
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=2_000)
+    counted = []
+    _instance(monkeypatch, _exact(_uniform(counted, 1.2), window=80_000), window=80_000)
+    start = _start(env, core, task, opus, mode=mode, model=OPUS)
+    with pytest.raises(context_fit.MinimumViewUnfit) as cold:  # no receipt yet: a Claude name's family estimate
+        start()
+    assert cold.value.measurement_density == pytest.approx(4 / 2.7)
+    size = int(cold.value.raw_input_tokens * earlier)  # the earlier turns' requests: this start's size, or Nano's
+    world.settled("local", "owner_turn", size, int(size * 1.2), name=OPUS)
+    for day in range(1, 6):
+        world.at(24 * day)
+        world.settled("local", "owner_turn", size, int(size * (1.5 + day / 50)), name=SONNET)
+    world.at(24 * 8)
+    read = ce.resolve_review_token_density(tmp_path, "local-model")
+    plan = start()  # 54113fee: ``MinimumViewUnfit`` again, priced cold, nothing sent
+    view = plan.projection(plan.initial_mode)
+    assert view.calibration_ratio == pytest.approx(1.2, rel=0.001) and view.user_content_json is None
+    _message, _passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    [request] = sent
+    assert json.loads(core.user_content_json) in _flat(request["messages"])  # the task whole, as the development branch
+    assert "[Exact task input source]" not in _flat(request["messages"]) and plan.cold_sample is None
+    routes_kept = [row["route_fp"] for row in world.bucket()["pairs"] if row["view_kind"] == "owner_turn"]
+    assert sorted(routes_kept) == sorted([opus] + [sonnet] * 5)
+    assert ce.resolve_review_token_density(tmp_path, "local-model") == read == pytest.approx(
+        (int(size * 1.6) / size * ce.MEASURED_DENSITY_SAFETY_FACTOR, "measured"))
 
 
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
