@@ -192,25 +192,19 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     return projected
 
 
-def _tool_cache_marks(messages: List[Dict[str, Any]]) -> List[list]:
+def _tool_cache_marks(messages: List[Dict[str, Any]], sent: List[Dict[str, Any]]) -> List[list]:
     """The marks a local server's tool results no longer carry (#4691), each ``[n, mark]``: the mark of a result with
-    text (an empty one carried none in its list form either) after ``n`` marks the send copy renders before it (a user
-    row's own mark, a block's mark on content that is not empty text, as ``_payload_cache_breakpoints`` reads the
-    wire), so the send-time finalizer counts it in its own slot with its own hour (``LLMClient._normalize_payload_cache_ttl``)."""
+    text (an empty one carried none in its list form either) after ``n`` marks the send copy ``sent`` (row for row
+    ``messages`` converted) renders before it, counted by ``_payload_cache_breakpoints`` (a row's mark joins its last
+    text's, a photo-only row renders none), so the send-time finalizer counts it in its own slot with its own hour
+    (``LLMClient._normalize_payload_cache_ttl``)."""
+    from ouroboros.llm_attempt import _PayloadCachePolicyMixin
     from ouroboros.tool_result_record import logical_tool_result_text
 
-    gone, rendered = [], 0
-    for message in (m for m in messages if isinstance(m, dict)):
-        mark, content = message.get("cache_control"), message.get("content")
-        if isinstance(mark, dict) and message.get("role") == "tool":
-            if (logical_tool_result_text(content) or "").strip():
-                gone.append([rendered, dict(mark)])
-        elif message.get("role") != "tool":
-            rendered += int(isinstance(mark, dict) and message.get("role") == "user") + sum(
-                isinstance(block, dict) and isinstance(block.get("cache_control"), dict)
-                and not (block.get("type") == "text" and not str(block.get("text") or "").strip())
-                for block in (content if isinstance(content, list) else ()))
-    return gone
+    return [[len(_PayloadCachePolicyMixin._payload_cache_breakpoints({"messages": sent[:index]})), dict(mark)]
+            for index, message in enumerate(messages) if isinstance(message, dict) and message.get("role") == "tool"
+            and isinstance(mark := message.get("cache_control"), dict)
+            and (logical_tool_result_text(message.get("content")) or "").strip()]
 
 
 def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[list], List[Dict]]:
@@ -350,8 +344,6 @@ class _OpenAICompatibleLaneMixin:
             # marks those rows' text carried keep their slots and hours where the send-time
             # finalizer decides a schema's mark, the cap and the hour, as their list form did.
             compatible, local = provider == "openai-compatible", local_server_route(target)
-            if local and (gone := _tool_cache_marks(messages)):
-                target.setdefault("wire_layout", {})["tool_cache_marks"] = gone
             clean_messages = self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
                     messages,
@@ -367,6 +359,8 @@ class _OpenAICompatibleLaneMixin:
                 ),
                 keep_reasoning_details=bool(target.get("reasoning_split")),
             )
+            if local and (gone := _tool_cache_marks(messages, clean_messages)):
+                target.setdefault("wire_layout", {})["tool_cache_marks"] = gone
             if compatible and not target.get("requires_reasoning_echo"):
                 for _msg in clean_messages:
                     if isinstance(_msg, dict) and "reasoning_content" in _msg and (

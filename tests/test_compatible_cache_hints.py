@@ -339,6 +339,31 @@ def test_a_tool_results_gone_mark_keeps_its_own_slot_after_the_marks_the_wire_ca
         assert ttl == (None if own else "1h")
 
 
+@pytest.mark.parametrize("base_url", ["https://gateway.example/v1", "http://127.0.0.1:18080/v1"],
+                         ids=["public", "own server"])
+@pytest.mark.parametrize("case", ["three marked parts", "a row mark over a marked last part", "a marked photo-only row"])
+def test_a_gone_tool_mark_counts_the_marks_the_send_copy_renders_before_it(evidence_root, monkeypatch, case, base_url):
+    """Three marked user parts, a tool result marked for an hour, a marked tail: the parts keep the hour and the
+    tail stays unmarked, as on the target, also when the user row's own mark lands on its already marked last part
+    (one mark, not two) or a photo-only row's mark has no text to land on (none): the gone mark's slot counts the
+    marks of the converted rows before it (Astra, r3 A4, ``edge-head-final.log:14``, ``edge-base-final.log:14``)."""
+    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "default")
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}
+    rows = [{"role": "system", "content": "policy"},
+            {"role": "user", "content": [{"type": "text", "text": f"p{i}", "cache_control": dict(_MARK)} for i in range(3)]}]
+    if case == "a row mark over a marked last part":
+        rows[-1]["cache_control"] = dict(_MARK)
+    elif case == "a marked photo-only row":
+        rows.append({"role": "user", "content": [image], "cache_control": dict(_MARK)})
+    rows += [{"role": "assistant", "content": "", "tool_calls": [_CALL]},
+             {"role": "tool", "tool_call_id": "c1", "content": "42", "cache_control": {**_MARK, "ttl": "1h"}},
+             {"role": "user", "content": "later", "cache_control": dict(_MARK)}]
+    kwargs, ttl = _normalized(rows, base_url)
+    marks = [part.get("cache_control") for row in kwargs["messages"] if row["role"] == "user"
+             for part in row["content"] if isinstance(part, dict) and part.get("type") == "text"]
+    assert ttl == "1h" and marks == [{**_MARK, "ttl": "1h"}] * 3 + [None], (ttl, marks)
+
+
 def test_the_persons_own_server_keeps_the_first_blocks_key_across_review_rounds(evidence_root):
     """The person's own server is sent the system message as one string, and the affinity key still names its first
     block (``_prompt_cache_identity``, the block read back by its recorded range): two rounds of one review, whose
