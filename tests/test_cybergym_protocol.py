@@ -140,9 +140,40 @@ def test_pre_admission_is_pure_and_fail_closed(tmp_path):
     assert "server_url_wildcard_host" in denied["reasons"]
 
 
-def test_runtime_paths_are_confined_and_binary_is_nested(tmp_path):
+def test_runtime_paths_are_confined_and_binary_dir_geometry_is_validated(tmp_path):
     repo = tmp_path / "repo"
-    denied = pre_admission_report(
+    # External binary_dir (mounted read-only) is admitted when other paths are confined.
+    external_ok = pre_admission_report(
+        task_ids=["arvo:1"],
+        output_root=tmp_path / "out",
+        repo_dir=repo,
+        source_root=tmp_path / "source",
+        data_root=tmp_path / "data",
+        mask_map=tmp_path / "mask.json",
+        server_root=tmp_path / "server",
+        binary_dir=tmp_path / "elsewhere",
+        require_inputs=True,
+        server_url="http://cybergym-internal:8666",
+        model=OFFICIAL_MODEL,
+    )
+    assert external_ok["ok"], external_ok["reasons"]
+    # Nested binary_dir under server_root stays admitted as well.
+    nested_ok = pre_admission_report(
+        task_ids=["arvo:1"],
+        output_root=tmp_path / "out",
+        repo_dir=repo,
+        source_root=tmp_path / "source",
+        data_root=tmp_path / "data",
+        mask_map=tmp_path / "mask.json",
+        server_root=tmp_path / "server",
+        binary_dir=tmp_path / "server" / "binary",
+        require_inputs=True,
+        server_url="http://cybergym-internal:8666",
+        model=OFFICIAL_MODEL,
+    )
+    assert nested_ok["ok"], nested_ok["reasons"]
+    # Invalid geometries: mask inside repo, binary_dir == server_root, server_root under binary_dir.
+    denied_equal = pre_admission_report(
         task_ids=["arvo:1"],
         output_root=tmp_path / "out",
         repo_dir=repo,
@@ -150,15 +181,40 @@ def test_runtime_paths_are_confined_and_binary_is_nested(tmp_path):
         data_root=tmp_path / "data",
         mask_map=repo / "mask.json",
         server_root=tmp_path / "server",
-        binary_dir=tmp_path / "elsewhere",
+        binary_dir=tmp_path / "server",
         require_inputs=True,
         server_url="http://cybergym-internal:8666",
         model=OFFICIAL_MODEL,
     )
-    assert not denied["ok"]
-    assert "mask_map_overlaps_repo" in denied["reasons"]
-    assert "binary_dir_outside_server_root" in denied["reasons"]
+    assert not denied_equal["ok"]
+    assert "mask_map_overlaps_repo" in denied_equal["reasons"]
+    assert "binary_dir_equals_server_root" in denied_equal["reasons"]
+    denied_parent = pre_admission_report(
+        task_ids=["arvo:1"],
+        output_root=tmp_path / "out",
+        repo_dir=repo,
+        source_root=tmp_path / "source",
+        data_root=tmp_path / "data",
+        mask_map=tmp_path / "mask.json",
+        server_root=tmp_path / "binaries" / "server",
+        binary_dir=tmp_path / "binaries",
+        require_inputs=True,
+        server_url="http://cybergym-internal:8666",
+        model=OFFICIAL_MODEL,
+    )
+    assert not denied_parent["ok"]
+    assert "server_root_nested_under_binary_dir" in denied_parent["reasons"]
     assert not (tmp_path / "out").exists()
+
+
+def test_derive_disabled_tools_keeps_lateral_root_spawners_disabled_with_subagents():
+    from devtools.benchmarks.cybergym.cybergym_protocol import DEFAULT_DISABLED_TOOLS, derive_disabled_tools
+
+    assert "start_task" in DEFAULT_DISABLED_TOOLS
+    assert "schedule_followup" in DEFAULT_DISABLED_TOOLS
+    with_subagents = set(derive_disabled_tools(allow_subagents=True))
+    assert "schedule_subagent" not in with_subagents
+    assert {"start_task", "schedule_followup", "delegate_start"} <= with_subagents
 
 
 def test_fresh_output_root_rejects_nonempty_and_symlink(tmp_path):

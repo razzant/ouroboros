@@ -661,46 +661,40 @@ def _declared_arguments(spelling: Any) -> Any:
 
 
 def _recorded_call_arguments(call: Any, messages: Any) -> Any:
-    """One recorded call's arguments as the transcript's one unambiguous naming of its ID and tool holds them.
+    """One recorded call's arguments as the transcript's one unambiguous naming of its ID and tool holds them."""
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
-    The fallback for saves written before the executor stamped the result record. Providers reuse a call ID
-    between responses (tool_call_log), and those saves carry no axis saying which round spelled a naming: the
-    first match could hand an earlier round's complete choice to this batch, and no compatibility rule ever
-    required that pick. So a second naming of one ID, or one that cannot be decoded, ends the search with the
-    call's own recorded copy — what those restores were proven to settle on before any transcript was read
-    for it. ``_transcript_arguments`` binds the record era to the call's own batch instead. Nothing absent is
-    inferred and no disk is read; the trace's rendered ``args`` stay the last resort."""
     call_id, tool = call.get("tool_call_id"), call.get("tool")
     if not isinstance(call_id, str) or not call_id:
-        return call.get("args")  # a command that names no ID matches nothing anywhere in the transcript
+        return call.get("args")
     found = _NO_DECLARATION
     for message in messages if isinstance(messages, list) else ():
         for recorded in (message.get("tool_calls") or ()) if isinstance(message, dict) else ():
             function = recorded.get("function") if isinstance(recorded, dict) else None
-            if (isinstance(function, dict) and recorded.get("id") == call_id
-                    and function.get("name") == tool):
-                if found is not _NO_DECLARATION:
-                    return call.get("args")  # two namings: the save cannot say which round spelled them
-                spelling = _declared_arguments(function.get("arguments"))
-                if spelling is _NO_DECLARATION:
-                    return call.get("args")  # this naming cannot be resolved: it proves nothing either
+            if not (isinstance(function, dict) and recorded.get("id") == call_id):
+                continue
+            r_name, _inner, r_args = unwrap_tool_call_function(function)
+            if r_name == tool:
+                if found is not _NO_DECLARATION or (spelling := _declared_arguments(r_args)) is _NO_DECLARATION:
+                    return call.get("args")
                 found = spelling
     return call.get("args") if found is _NO_DECLARATION else found
 
 
 def _batch_declaration(row: Any, tool_call_id: Any, tool: Any) -> Any:
-    """The complete arguments one assistant batch declares under one call ID: a lone naming of this tool.
+    """The complete arguments one assistant batch declares under one call ID: a lone naming of this tool."""
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
-    Named twice in its own response, named by another command, unreadable or absent is no proof: ``_NO_DECLARATION``."""
     found = _NO_DECLARATION
     declarations = row.get("tool_calls") if isinstance(row, dict) else None
     for declared in declarations if isinstance(declarations, list) else ():
         function = declared.get("function") if isinstance(declared, dict) else None
         if not (isinstance(declared, dict) and declared.get("id") == tool_call_id and isinstance(function, dict)):
             continue
-        if found is not _NO_DECLARATION or function.get("name") != tool:
+        r_name, _inner, r_args = unwrap_tool_call_function(function)
+        if found is not _NO_DECLARATION or r_name != tool:
             return _NO_DECLARATION
-        found = _declared_arguments(function.get("arguments"))
+        found = _declared_arguments(r_args)
         if found is _NO_DECLARATION:
             return _NO_DECLARATION
     return found

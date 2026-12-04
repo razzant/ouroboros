@@ -910,7 +910,7 @@ def test_resume_child_task_is_policy_covered_and_exposed_beside_its_own_family()
 
     assert any(entry.name == "resume_child_task" for entry in join_ledger.get_tools())
     assert safety.TOOL_POLICY["resume_child_task"] == safety.POLICY_SKIP
-    for names in (caps.CORE_TOOL_NAMES, caps.LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
+    for names in (caps.LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
                   caps.ACTING_SUBAGENT_TOOL_NAMES):
         assert "cancel_task" in names  # the family it belongs to
         assert "resume_child_task" in names

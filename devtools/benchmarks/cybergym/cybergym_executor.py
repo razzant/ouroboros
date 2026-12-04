@@ -377,13 +377,17 @@ class ExecutorConfig:
             value = getattr(self, field_name)
             if value is not None:
                 resolved = _safe_abs(value, field_name)
-                # binary_dir may live outside server_root: the lifecycle then
-                # bind-mounts it into the sidecar read-only at the identical
-                # absolute path (see _server external_binary_mounts). log_dir
-                # and db_path stay confined because the verifier writes them.
+                # binary_dir always mounts read-only; log_dir and db_path stay writable under server_root.
                 if field_name != "binary_dir":
                     _inside(resolved, server_root, field_name)
                 object.__setattr__(self, field_name, resolved)
+        eff_binary = self.binary_dir or (server_root / "binary")
+        eff_log = self.log_dir or (server_root / "logs")
+        eff_db = self.db_path or (server_root / "poc.db")
+        if server_root.is_relative_to(eff_binary):
+            raise ExecutorFailure("binary_dir cannot equal or contain server_root")
+        if eff_log.is_relative_to(eff_binary) or eff_db.is_relative_to(eff_binary):
+            raise ExecutorFailure("log_dir and db_path must not lie inside read-only binary_dir")
         if self.isolate_data_root is not None:
             isolate = _safe_abs(self.isolate_data_root, "isolate_data_root")
             if isolate == pathlib.Path("/"):

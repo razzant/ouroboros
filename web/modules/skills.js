@@ -29,6 +29,7 @@ import { manifestUnread, nameMatch, opensDetail, plural, popularityText, repoLab
 import { runSkillPublishFlow } from './skill_publish_flow.js';
 import { installedTime } from './ui_helpers.js';
 import { readConnectedServers } from './mcp_settings.js';
+import { applyStandingSnapshot, handleStandingToggle } from './skill_standing_tools.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import {
@@ -758,7 +759,7 @@ export function initSkills(ctx = {}) {
             if (snapshot === next) paintInstalled();
             showReads();
         }, () => { if (current()) { optional.state = 'failed'; showReads(); } });
-        // Skills' service sign-ins (the card's meta line and tray); an unread status shows none and keeps the last one.
+        // Skills' service sign-ins; unread statuses keep the last known values.
         void reloadSignIn({ signal: controller.signal }).catch(() => {});
         apiClient.skillLifecycleQueue({ signal: controller.signal }).then((data) => {
             if (!current()) return;
@@ -1340,6 +1341,10 @@ export function initSkills(ctx = {}) {
     // The switch: change, so keyboard and pointer activation match.
     const onChange = async (event) => {
         const target = event.target;
+        if (target?.classList?.contains('skills-standing-toggle')) return void handleStandingToggle(target, {
+            onSaved: (res) => { applyStandingSnapshot(snapshot, res); paintInstalled(); },
+            onConflict: () => void readInstalled(), showToast,
+        });
         if (!target?.classList?.contains('skills-toggle')) return;
         const name = target.dataset.skill;
         if (!name) return;

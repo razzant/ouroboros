@@ -729,10 +729,12 @@ def panic_close(names: Optional[List[str]] = None) -> Dict[str, Any]:
     return close_forwards(config.DATA_DIR, names=names)
 
 
-def status(settings: Optional[Mapping[str, Any]] = None) -> List[dict]:
+def status(settings: Optional[Mapping[str, Any]] = None, *, ledger: Optional[Dict[str, bool]] = None) -> List[dict]:
     """Every configured connection with its last observation (an unconfirmed stop stays so until a confirmed stop
     or a noted reconnect) and the stops Emergency Stop owes (``owed_stops``, ``null``: unreadable), then each removed
-    connection still owed one (``removed``: no tunnel and no delivery until a row names it again); no host contact."""
+    connection still owed one (``removed``: no tunnel and no delivery until a row names it again); no host contact.
+    ``ledger`` (a dict) is told whether the stop ledger was read (``read``): an unread one lists no removed connection,
+    which is unknown, never "none owed"."""
     from ouroboros import config
     from ouroboros.remote_stops import owed_stop_counts
 
@@ -741,6 +743,8 @@ def status(settings: Optional[Mapping[str, Any]] = None) -> List[dict]:
     except Exception:
         log.warning("Owed remote stops could not be read for the engine status", exc_info=True)
         owed = None
+    if ledger is not None:
+        ledger["read"] = owed is not None
     out = []
     for row in engine_connection_rows(settings):
         resolved = _resolved(row)

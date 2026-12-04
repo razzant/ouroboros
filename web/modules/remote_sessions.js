@@ -16,8 +16,8 @@
  *
  * Every time is "no later than" or conditional: a confirmed deadline is the engine's promise, and only while that engine
  * runs and stops every process of the session (its `cgroup` boundary). One read serves every room, asking by id only
- * the runs whose place or facts may still change; without a saved computer only a run no read answered yet is asked
- * (a removed computer's sessions keep their history). Two sessions under one run id are said as that, never one's
+ * the runs whose place or facts may still change, whether or not a computer is still saved (a removed computer's
+ * sessions keep their history, and a stop still owed there is asked about until it is settled). Two sessions under one run id are said as that, never one's
  * policy or controls shown for the other. */
 import { apiClient, withinRequestLifetime } from './api_client.js';
 import { LOCAL, MAC_NAME, adoptListing, computerMarkHtml, computersOf } from './computers.js';
@@ -314,14 +314,13 @@ export function panicLines(panic, label = (name) => name) {
     });
 }
 
-/** The Panic lines after a reload, from Emergency Stop's own record per computer (`owed`: its `owed_stops`; null:
- *  unread): a count with no time, since that record binds no stop to one session's deadline; an unread one is said
- *  as that, never as none. */
-function owedPanicLines(owed, panic, label) {
-    const mayRun = new Set((Array.isArray(panic) ? panic : []).filter((line) => Number(line?.unconfirmed) > 0).map((line) => String(line.computer)));
-    return [...owed].flatMap(([name, n]) => (n === null
-        ? (mayRun.has(name) ? [`${label(name)}: whether Emergency Stop still owes a stop there could not be read`] : [])
-        : n > 0 ? [`${n} ${n === 1 ? 'stop' : 'stops'} on ${label(name)} asked by Emergency Stop, not confirmed`] : []));
+/** The Panic lines after a reload, from Emergency Stop's own record per computer (`owed`: its `owed_stops`): a count
+ *  with no time, since that record binds no stop to one session's deadline. An unread record is never adopted (a
+ *  listing whose ledger was not read, or whose counts are not whole, is incomplete: completeListing), so the last
+ *  known count stands instead of a "could not be read" line. */
+function owedPanicLines(owed, _panic, label) {
+    return [...owed].flatMap(([name, n]) => (n > 0
+        ? [`${n} ${n === 1 ? 'stop' : 'stops'} on ${label(name)} asked by Emergency Stop, not confirmed`] : []));
 }
 
 /* ---- One read for every room ------------------------------------------------------------------------------------- */
@@ -337,7 +336,7 @@ function storeFor(api) {
             places: new Map(),  // run id -> last addressed custody fact (place and return, not policy)
             facts: new Map(),  // run id -> its own RemoteSessionFacts (live, or asked for by id: an ended one's too)
             ambiguous: new Set(),  // run ids more than one listed session carries: neither speaks for a card
-            saved: false,  // a computer is saved: the runs still changing are read again on the timer
+            timer: 0,  // the page's one half-minute read, while a room is mounted (pagePoll)
             wanted: new Map() };  // a room -> the run ids its cards show
         stores.set(api, store);
     }
@@ -361,12 +360,13 @@ function settledRun(store, id) {
     return Boolean(elsewhere(place?.computer) && session?.ended && returned
         && returned.state !== 'outputs_returned' && !(session.files_waiting || []).length);
 }
-/** The runs that can change (or, with no saved computer, have never been answered). New cards join behind runs
- *  already waiting for their turn, newest first within the arriving group. */
+/** The runs that can change: never answered, or not yet settled (asked by id until an addressed answer settles them,
+ *  a removed computer's included). New cards join behind runs already waiting for their turn, newest first within the
+ *  arriving group. */
 function runsToAsk(store) {
     const ids = new Set();
     for (const runs of store.wanted.values()) {
-        for (const id of runs) if (store.saved ? !settledRun(store, id) : !store.places.has(id)) ids.add(id);
+        for (const id of runs) if (!settledRun(store, id)) ids.add(id);
     }
     for (const id of store.pollOrder) if (!ids.has(id)) store.pollOrder.delete(id);
     for (const id of [...ids].reverse()) store.pollOrder.add(id);
@@ -377,8 +377,7 @@ function adopt(store, answer) {
     store.sessions = (Array.isArray(answer?.sessions) ? answer.sessions : []).filter((session) => session?.run_id);
     store.panic = Array.isArray(answer?.panic) ? answer.panic : [];
     store.owed = new Map((Array.isArray(answer?.connections) ? answer.connections : []).filter((row) => row?.name)
-        .map((row) => [String(row.name), row.owed_stops && typeof row.owed_stops === 'object'
-            ? (Number(row.owed_stops.runs) || 0) + (Number(row.owed_stops.starts) || 0) : null]));
+        .map((row) => [String(row.name), row.owed_stops.runs + row.owed_stops.starts]));
     for (const place of Array.isArray(answer?.places) ? answer.places : []) {
         if (!place?.run_id) continue;
         const id = String(place.run_id);
@@ -411,10 +410,13 @@ function readSessions(store, api, { after = 0 } = {}) {
     for (const id of runs) { store.pollOrder.delete(id); store.pollOrder.add(id); }
     const reading = (async () => {
         try {
-            const answer = adoptListing(await withinRequestLifetime((signal) => api.engineConnections({ runs, signal }),
-                { lifetimeMs: READ_LIFETIME_MS }));
+            const answer = await withinRequestLifetime((signal) => api.engineConnections({ runs, signal }),
+                { lifetimeMs: READ_LIFETIME_MS });
+            // Only a complete answer changes what the page says (pagePoll), the newest one only.
+            if (!completeListing(answer)) throw new Error('incomplete listing');
             if (seq > store.adopted) {
                 store.adopted = seq;
+                adoptListing(answer);  // this computer's own name, with the answer's other facts
                 adopt(store, answer);
                 if (store.panicPending && seq > store.panicPending.before) store.panicPending = null;
             }
@@ -427,6 +429,31 @@ function readSessions(store, api, { after = 0 } = {}) {
     store.readingSeq = seq;
     store.since = Date.now();
     return reading;
+}
+
+// The page's one half-minute read (pagePoll). Its lifetime is the rooms': one timer per page, armed while a room is
+// mounted and released with the last; it is never retired for "nothing left to ask". One timer per visited room was
+// the defect (#4583); one per page fixes it. Arming it only while it seemed to have work saved one loopback request
+// per half minute on an install with no remote computer, and every way of judging that wrong hid an unconfirmed
+// Emergency Stop (four review rounds, R19-R22); a read that always comes back heals any transient wrong answer on its
+// next tick. What a read may change on screen: only a complete answer (every member an array, the stop ledger read)
+// replaces the known lines and the cards' facts; a failed or non-2xx read, a body short of a member or an unread ledger
+// changes nothing, and an older answer never replaces a newer one (`adopted`).
+const wholeCount = (value) => Number.isInteger(value) && value >= 0;
+const completeListing = (answer) => Boolean(answer) && answer.stop_ledger_read === true
+    && typeof answer.this_computer === 'string'  // the published shape names this computer: a body without it is short
+    && ['connections', 'sessions', 'panic', 'places'].every((key) => Array.isArray(answer[key]))
+    // Every row carries what Emergency Stop owes there, both counts whole (engine_connection_contracts): a row short of
+    // one is not a zero.
+    && answer.connections.every((row) => typeof row?.name === 'string' && row.name
+        && wholeCount(row.owed_stops?.runs) && wholeCount(row.owed_stops?.starts));
+function pagePoll(store, api) {
+    if (store.listeners.size && !store.timer) {
+        store.timer = setInterval(function pollRemoteSessions() { void readSessions(store, api); }, READ_EVERY_MS);
+    } else if (!store.listeners.size && store.timer) {
+        clearInterval(store.timer);
+        store.timer = 0;
+    }
 }
 
 /* ---- A room's cards and banner ----------------------------------------------------------------------------------- */
@@ -450,7 +477,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
     const painted = new Set();  // the cards holding something this module drew
     const notes = new Map();  // invocation -> what the owner's last press on this page was answered
     const asking = new Set();  // invocations whose press waits for its answer
-    let computers = null;
+    let computers = computersOf(latest?.());  // a mounting room paints with the computers' labels at once
     let banner = null;
     let destroyed = false;
     const label = (name) => (computers?.engines || []).find((entry) => entry.name === name)?.label || name;
@@ -551,8 +578,9 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
             silent.get(session.computer).push(session);
         }
         const lines = [...[...silent].map(([computer, group]) => ({ computer, words: outageWords(group, label(computer)) })),
-            ...(store.panicPending ? panicLines(store.panicPending.lines, label) : owedPanicLines(store.owed, store.panic, label))
-                .map((words) => ({ computer: '', words }))];
+            // A pending Emergency Stop adds its lines to what is known owed, never in place of it.
+            ...[...new Set([...(store.panicPending ? panicLines(store.panicPending.lines, label) : []),
+                ...owedPanicLines(store.owed, store.panic, label)])].map((words) => ({ computer: '', words }))];
         if (!lines.length || !host) { banner?.remove(); banner = null; return; }
         if (!banner) {
             banner = doc.createElement('div');
@@ -626,6 +654,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
     };
     page.addEventListener('click', onClick);
     store.listeners.add(paint);
+    pagePoll(store, api);
     // This page's Panic is said at once from what is known (never behind a read, a lost connection or another room's
     // read in flight); a read begun after it follows.
     if (!store.onPanic) {
@@ -636,14 +665,13 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
                 if (live(session) && session.started_here !== false) store.panicTargets.add(panicTarget(session));
             }
             notify(store);
-            setTimeout(() => void readSessions(store, api, { after: before }), 1500);
+            setTimeout(() => { if (store.listeners.size) void readSessions(store, api, { after: before }); }, 1500);
         };
     }
     if (store.listeners.size === 1) win?.addEventListener?.('ouro:panic', store.onPanic);
-    // While a computer is saved, the runs still changing are read again every half minute and the words move with the
-    // clock; the timer reads by id, never the cards' history.
-    const tick = () => { if (store.saved || runsToAsk(store).length) void readSessions(store, api); };
-    const timer = setInterval(tick, READ_EVERY_MS);
+    // Every half minute the page's one timer reads the runs by id, never the cards' history (pagePoll).
+    // A room that mounts says at once what the page already knows (its lines; its cards come with update()).
+    paint();
 
     return {
         update() {
@@ -658,17 +686,17 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
                 for (const id of runs) wanted.add(id);
             }
             store.wanted.set(room, wanted);
-            store.saved = Boolean(computers?.engines?.length);
             const since = Date.now() - store.at;
             const unasked = [...wanted].some((id) => !store.places.has(id));  // a removed computer's run is asked too
-            if ((store.saved && since > READ_EVERY_MS) || (unasked && since > ASK_AGAIN_MS)) void readSessions(store, api);
+            // A page that has read nothing yet reads at its first room; an unasked card run is asked within 2 s.
+            if (!store.at || (unasked && since > ASK_AGAIN_MS)) void readSessions(store, api);
             if (store.sessions.length || store.places.size || banner || painted.size) paint();
         },
         destroy() {
             destroyed = true;
-            clearInterval(timer);
             store.listeners.delete(paint);
             store.wanted.delete(room);
+            pagePoll(store, api);
             if (!store.listeners.size) win?.removeEventListener?.('ouro:panic', store.onPanic);
             page.removeEventListener('click', onClick);
             banner?.remove();

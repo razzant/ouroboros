@@ -241,3 +241,14 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False,
     else:
         rest.append({"role": "user", "content": note})  # a Responses ``input`` takes the same user message
     return {**payload, key: rest}
+
+
+def pending_clock_row_tokens(task_metadata: Optional[Dict[str, Any]], *, task_type: str = "") -> int:
+    """Estimated token weight of the per-request clock row ``stamp_clock_note`` appends on Main sends."""
+    policy = main_clock_policy(task_metadata, task_type=task_type)
+    if policy is None:
+        return 0
+    import json
+    from ouroboros.utils import estimate_tokens
+
+    return estimate_tokens(json.dumps({"role": "user", "content": render_clock_note(policy, _now())}, ensure_ascii=False))
