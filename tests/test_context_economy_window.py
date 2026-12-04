@@ -1301,12 +1301,16 @@ def test_a_dominant_window_excess_still_leaves_room_for_the_facts_row(tmp_path, 
 
 
 def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, monkeypatch):
-    from ouroboros import loop
+    from ouroboros import config, loop
     from ouroboros import memory_floor as mf
     from ouroboros.context_fit import measure_main_fit
     from ouroboros.loop_round_limits import _coarsen_memory_view
     from ouroboros.memory_view import snapshot_from_json
 
+    # With review or delegation history from other tests, host sections alone can pay the second deficit.
+    # Capture an empty history so this request exercises memory narrowing.
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(config.DATA_DIR))
     core, plan = _built(tmp_path / "w", monkeypatch, books=0, page_chars=4_000)
     built = plan(10_000_000)  # a startup view with every element whole
     events = []
@@ -1324,31 +1328,44 @@ def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, 
     assert [e["checkpoint_kind"] for e in events] == ["context_memory_coarsened"]
     # A measured deficit is saved in full, from the level the refused view showed: nothing it addressed comes back.
     snapshot = snapshot_from_json(core.memory_view_json)
-    kept = {(step, ident) for step, ids in mf.kept_level(snapshot, first.memory_facts).addressed for ident in ids}
+
+    def addresses(projection):
+        return {(step, ident) for step, ids in mf.kept_level(snapshot, projection.memory_facts).addressed for ident in ids}
+
+    kept = addresses(first)
     left = sum(whole - short for step, ident, whole, short in mf.degradable_elements(snapshot) if (step, ident) not in kept)
     # degradable_elements counts overlapping rungs (e.g. F6g + F6a) and ignores the Physical floor header added on the
     # first memory step, so a quarter of that gross sum is a realizable mid-ladder deficit that leaves room for `everything`.
     deficit = max(1, left // 4)
     assert _coarsen_memory_view(ctx, fit, saving=deficit) is True  # the measured target, from the level shown
     second = ctx.context_fit_plan.projection("max")
-    assert second.memory_facts["floor"]["steps"]  # saving exceeds host-section slack and narrows memory
-    assert all(second.memory_facts["floor"]["steps"].get(step, 0) >= count
-               for step, count in first.memory_facts["floor"]["steps"].items())
+    shown = {row["section_id"] for row in first.memory_facts["host_sections_addressed"]}
+    hosts = {row["section_id"]: row["tokens_saved"] for row in second.memory_facts["host_sections_addressed"]}
+    narrowed = addresses(second)
+    assert shown <= hosts.keys()  # the earlier host sections stay addressed
+    assert sum(hosts[section] for section in hosts.keys() - shown) < deficit
+    assert kept < narrowed
+    assert second.memory_facts["floor"]["steps"]  # the shortage report records the memory step too
     assert first.estimated_tokens - second.estimated_tokens >= deficit - 2  # estimator rounding of the rendered view
     assert second.memory_facts["floor"]["allowance_tokens"] == second.memory_facts["floor"]["physical_allowance_tokens"]
     # Each narrowing is the fact the task keeps (read back as a memory shortage); a rung that changes nothing keeps it.
     tool_ctx, trace = ctx.tools._ctx, ctx.tools._ctx._execution_trace
     assert tool_ctx.memory_view_facts == trace[VIEW_TRACE_KEY] == mf.trace_facts(second.memory_facts)
-    # The rung spends a saving on host producers before memory, and which of them still have a shorter form is the
-    # process's (the runtime facts read review and delegation history from the shared data root): everything is both.
+    # The rung spends a saving on host producers before memory: everything is both.
     everything = (sum(whole for _step, _ident, whole, _short in mf.degradable_elements(snapshot))
                   + sum(mf.view_tokens(part) for part in (*core.semi_stable_sections, *core.dynamic_head_sections,
                                                           *core.dynamic_sections)))
     assert _coarsen_memory_view(ctx, fit, saving=everything) is True
-    kept = tool_ctx.memory_view_facts
-    assert kept == trace[VIEW_TRACE_KEY] == mf.trace_facts(ctx.context_fit_plan.projection("max").memory_facts)
+    third = ctx.context_fit_plan.projection("max")
+    exhausted = addresses(third)
+    assert third.estimated_tokens < second.estimated_tokens
+    assert hosts.keys() <= {row["section_id"] for row in third.memory_facts["host_sections_addressed"]}
+    assert mf.normalized(narrowed | exhausted) == exhausted  # a page address can supersede its opening
+    assert any(step == "F3" for step, _ in exhausted - narrowed)  # the last pass reaches retold rooms, not just the page
+    receipt = tool_ctx.memory_view_facts
+    assert receipt == trace[VIEW_TRACE_KEY] == mf.trace_facts(third.memory_facts)
     assert _coarsen_memory_view(ctx, fit, saving=everything) is False  # every element is already an address
-    assert tool_ctx.memory_view_facts is kept and trace[VIEW_TRACE_KEY] == kept
+    assert tool_ctx.memory_view_facts is receipt and trace[VIEW_TRACE_KEY] == receipt
 
 
 def test_a_fold_that_only_shortens_the_program_data_row_still_narrows_the_view(tmp_path, monkeypatch):
