@@ -51,12 +51,25 @@ GLIDE = """async () => {
     const second = toasts[1];
     const tops = [second.getBoundingClientRect().top];
     toasts[0].querySelector('.toast-dismiss').click();
+    // The engine's own transition says what the glide is (its time, its curve, where it starts) and, frame by frame,
+    // how far along it is: that holds however few frames a runner paints (#4656).
+    const glide = () => second.getAnimations().find((a) => a.transitionProperty === 'transform');
+    const run = glide();
+    const motion = run ? { duration: run.effect.getTiming().duration, easing: run.effect.getTiming().easing,
+        from: new DOMMatrixReadOnly(run.effect.getKeyframes()[0].transform).m42 } : null;
+    const curve = [];
     for (let i = 0; i < 40; i += 1) {
         await new Promise((resolve) => requestAnimationFrame(resolve));
+        const now = glide();
         tops.push(second.getBoundingClientRect().top);
+        curve.push(now && now.playState === 'running' ? now.effect.getComputedTiming().progress : null);
     }
-    return { tops, gone: !toasts[0].isConnected, stack: document.querySelectorAll('#toast-stack .toast').length };
+    const root = getComputedStyle(document.documentElement), time = root.getPropertyValue('--motion-close').trim();
+    return { tops, curve, motion, gone: !toasts[0].isConnected, stack: document.querySelectorAll('#toast-stack .toast').length,
+        close: { duration: parseFloat(time) * (/ms$/.test(time) ? 1 : 1000), easing: root.getPropertyValue('--ease-sheet') } };
 }"""
+# The close motion the design book publishes (docs/DESIGN.md "Motion": `--motion-close`, 280 ms going out).
+CLOSE_MS = 280
 
 
 @pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
@@ -80,10 +93,18 @@ def test_a_dismissed_toast_leaves_and_the_one_below_glides_into_its_place(toast_
     if reduce:
         assert sum(1 for step in steps if step < -0.5) <= 1, ('at once with reduced motion', steps)
     else:
-        # A glide is seen on its way: samples strictly inside the travel. A jump has none, however few frames the
-        # runner painted. One sampled step alone says nothing: a runner that drops frames joins several (#4656).
-        inside = [top for top in tops if tops[-1] + 1 < top < tops[0] - 1]
-        assert len(inside) >= 2, ('no jump into the place: the way there is seen', steps)
+        # No jump into the place: the one below runs one transform transition, on the published close motion, from
+        # where it stood, and every frame drawn while it runs stands on that transition's own curve. One sampled step
+        # says nothing by itself: a runner that drops frames joins several into one (#4656).
+        motion, close = facts['motion'], facts['close']
+        assert motion, ('the one below glides by a transform transition', facts)
+        assert motion['duration'] == close['duration'] == CLOSE_MS \
+            and ''.join(motion['easing'].split()) == ''.join(close['easing'].split()), ('on the close motion', motion, close)
+        assert abs(motion['from'] - travel) <= 1, ('the glide starts where the notice stood, the whole way', motion, travel)
+        drawn = [(top, progress) for top, progress in zip(tops[1:], facts['curve']) if progress is not None]
+        assert drawn, ('the glide is seen running', facts)
+        for top, progress in drawn:
+            assert abs(top - (tops[-1] + travel * (1 - progress))) <= 1.5, ('each frame stands on its curve', top, progress, facts)
         assert sum(1 for step in steps if step < -0.5) >= 3, ('it glides over several frames', steps)
 
 
