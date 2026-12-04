@@ -1833,6 +1833,21 @@ def test_only_an_ordinary_local_mains_start_reads_a_routes_own_receipts(routes, 
     assert ce.lowest_main_token_density(tmp_path, route, "local-model", view_kind="owner_turn") == 1.0
 
 
+def _returning_route(monkeypatch, tmp_path):
+    """Astra r39 (2.2, 2.3): one accepted ordinary turn of the first name (0.669), then five of another name evict it
+    from the lane's bucket; the route's own place keeps it."""
+    from datetime import datetime, timezone
+
+    world = _review_world(monkeypatch, tmp_path, "local-model", datetime(2026, 8, 1, tzinfo=timezone.utc),
+                          local_seat=True)
+    world.settled("local", "owner_turn", 50_000, 33_450, name=OPUS)
+    for day in range(1, 6):
+        world.at(24 * day)
+        world.settled("local", "owner_turn", 50_000, 75_000, name=SONNET)
+    world.at(24 * 6)
+    return world, ce.route_fingerprint(provider="local", base_url="", model=OPUS)
+
+
 def test_a_routes_own_place_checks_a_repeat_against_its_own_newest_row(routes, monkeypatch, tmp_path):
     """Astra r39 (2.1; ``case.sh throttle``): the lane's bucket kept the route's dense row (1.306) as the view's
     densest while another name's four turns evicted its lighter newest one (0.668). A new turn at 1.259 is a repeat
@@ -1860,6 +1875,27 @@ def test_a_routes_own_place_checks_a_repeat_against_its_own_newest_row(routes, m
     world.at(0, 35)
     world.settled("local", "owner_turn", 50_000, 63_000, name=OPUS)  # a repeat in both places now
     assert len(_places(tmp_path)[route]) == 3 and world.bucket()["pairs"] == shared
+
+
+def test_a_child_on_a_returning_route_inherits_its_parents_receipt_of_that_route(routes, monkeypatch, tmp_path):
+    """Astra r39 (2.3; ``case.sh child``): a first ``subagent`` (and by the same code a nanny) on a route whose parent
+    turn survives only in the route's own place took the cold family estimate and ended ``MinimumViewUnfit`` where the
+    development branch sends the task whole (68 795, 8 192 for the reply). The development branch's order holds from
+    plan to send: the child's own view in both places, then the same route's comparable ``owner_turn``."""
+    world, route = _returning_route(monkeypatch, tmp_path)
+    for view in ("child", "nanny"):
+        assert context_measurement.start_density(tmp_path, route, "local", OPUS, view, 50_000) == (
+            0.669, "fresh_route_usage")
+    world.settled("local", "child", 50_000, 45_000, name=OPUS)  # the child's own row: in both places
+    assert context_measurement.start_density(tmp_path, route, "local", OPUS, "child", 50_000) == (
+        0.9, "fresh_route_usage")
+    with ce._store_transaction(tmp_path):  # in the lane's bucket alone, it still comes before the parent's
+        data = ce._load(tmp_path)
+        data[ce.LOCAL_ROUTE_DENSITY][route] = [row for row in data[ce.LOCAL_ROUTE_DENSITY][route]
+                                               if row["view_kind"] != "child"]
+        ce._save(tmp_path, data)
+    assert context_measurement.start_density(tmp_path, route, "local", OPUS, "child", 50_000) == (
+        0.9, "fresh_route_usage")
 
 
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}

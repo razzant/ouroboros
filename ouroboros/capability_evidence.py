@@ -773,12 +773,12 @@ def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, 
 
 def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
-    view_kind: Optional[str] = "",
+    view_kind: Optional[str] = "", parent_receipt: float = 0.0,
 ) -> Tuple[float, str]:
     """Newest comparable witness (0.5x..2x raw input) of this exact route and view, else the cold family estimate.
 
     ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8): unclassified legacy rows never calibrate a
-    classified view; ``child``/``nanny`` fall back only to ``owner_turn``; ``None`` reads every view of the exact route
+    classified view; ``child``/``nanny`` fall back only to ``owner_turn`` (its route's own ``parent_receipt`` first); ``None`` reads every view of the exact route
     (a local route's Light calls, which write none of their own). A small helper cannot calibrate a large conversation.
     A Claudexor model's accounts share one engine, serializer and tokenizer, and a witness is written under the account
     that served while a start asks under the one advertised: without an exact-route witness the newest comparable one of
@@ -799,6 +799,8 @@ def resolve_main_token_density(
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
         if view_kind in _SUBAGENT_TREE_VIEWS:
+            if parent_receipt:
+                return parent_receipt, "fresh_route_usage"
             parent_route, parent_model = (
                 [item for item in pairs if comparable(item)]
                 for pairs in _main_density_witnesses(store, route_fp, model_id, "owner_turn")
@@ -813,15 +815,14 @@ def resolve_main_token_density(
     return cold_family_density(model_id), "cold_estimate"
 
 
-def route_receipt(drive_root: Any, route_fp: str, view_kind: Any, size: Optional[int]) -> float:
-    """The newest fresh ``MAIN_DENSITY_BASIS`` receipt a local route filed of its own ``view_kind``
-    (``LOCAL_ROUTE_DENSITY``), comparable at ``size`` as ``resolve_main_token_density`` compares; else 0.0."""
+def route_receipts(drive_root: Any, route_fp: Any, views: Any, size: Optional[int] = None) -> List[float]:
+    """Densities, newest first, of the fresh ``MAIN_DENSITY_BASIS`` receipts a local route filed of ``views`` in its own
+    place (``LOCAL_ROUTE_DENSITY``), comparable at ``size`` as ``resolve_main_token_density`` compares (None: any)."""
     rows = [r for r in (_read(drive_root).get(LOCAL_ROUTE_DENSITY) or {}).get(str(route_fp or ""), []) if
-            isinstance(r, dict) and r.get("view_kind") == view_kind and r.get("basis") == MAIN_DENSITY_BASIS
+            isinstance(r, dict) and r.get("view_kind") in views and r.get("basis") == MAIN_DENSITY_BASIS
             and _age_seconds(str(r.get("observed_at") or "")) < _TOKEN_DENSITY_TTL_SEC
             and (size is None or size / 2 <= int(r["prompt_chars"]) / 4 <= size * 2)]
-    newest = max(rows, key=_density_recency_key, default=None)
-    return _density_of(newest["prompt_chars"], newest["prompt_tokens"]) if newest else 0.0
+    return [_density_of(r["prompt_chars"], r["prompt_tokens"]) for r in sorted(rows, key=_density_recency_key, reverse=True)]
 
 
 def cold_family_density(model_id: Any) -> float:
