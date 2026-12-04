@@ -532,6 +532,7 @@ _TOKEN_DENSITY_SANE_RANGE = (0.5, 4.0)
 # "raw"; this is the witness ``basis`` string, never the physical context's
 # ``measurement_basis`` literals.
 MAIN_DENSITY_BASIS = "bounded_proxy_v2"
+LOCAL_ROUTE_DENSITY = "local_route_density"
 
 # Review cold floor from the measured code-heavy pack; Main never consumes it.
 COLD_START_TOKEN_DENSITY = 1.65
@@ -672,6 +673,8 @@ def record_token_density(
                 if index != densest_index
             ][:_TOKEN_DENSITY_MAX_PAIRS - 1]
             store[fp] = {"pairs": [*other_views, densest, *newest_rest]}
+            from ouroboros.context_measurement import file_route_receipt  # its route's own five too (r39)
+            file_route_receipt(data, fp, pairs[-1])
             if _save(drive_root, data):
                 _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars))
     except Exception:
@@ -806,6 +809,17 @@ def resolve_main_token_density(
     except Exception:
         pass
     return cold_family_density(model_id), "cold_estimate"
+
+
+def route_receipt(drive_root: Any, route_fp: str, view_kind: Any, size: Optional[int]) -> float:
+    """The newest fresh ``MAIN_DENSITY_BASIS`` receipt a local route filed of its own ``view_kind``
+    (``LOCAL_ROUTE_DENSITY``), comparable at ``size`` as ``resolve_main_token_density`` compares; else 0.0."""
+    rows = [r for r in (_read(drive_root).get(LOCAL_ROUTE_DENSITY) or {}).get(str(route_fp or ""), []) if
+            isinstance(r, dict) and r.get("view_kind") == view_kind and r.get("basis") == MAIN_DENSITY_BASIS
+            and _age_seconds(str(r.get("observed_at") or "")) < _TOKEN_DENSITY_TTL_SEC
+            and (size is None or size / 2 <= int(r["prompt_chars"]) / 4 <= size * 2)]
+    newest = max(rows, key=_density_recency_key, default=None)
+    return _density_of(newest["prompt_chars"], newest["prompt_tokens"]) if newest else 0.0
 
 
 def cold_family_density(model_id: Any) -> float:

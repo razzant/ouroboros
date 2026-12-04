@@ -64,6 +64,14 @@ def test_every_row_names_its_lifetime():
                          f"[disposable: package.module.function]: {missing}")
 
 
+def test_each_local_routes_own_density_receipts_are_bounded_and_say_their_bound():
+    """#4528 r39: ``local_route_density`` beside ``token_density`` in the evidence store; its bound and its sweep."""
+    cell = dict(ROWS)["state/capability_evidence.json"]
+    assert lifetime(cell) == ("bounded", None)
+    assert "`local_route_density`" in cell and "past 90 days, then routes with none" in cell
+    assert "routes that sent within 90 days x such views x five rows" in cell
+
+
 def test_every_retirer_is_a_real_function():
     unresolved = [(path, retirer) for path, cell in ROWS
                   for kind, retirer in [lifetime(cell) or ("", None)]
