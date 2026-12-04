@@ -194,10 +194,10 @@ GGUF_TEMPLATE = "gguf_chat_template"  # the record's ``template_source`` on the 
 
 def names_go_template(target):
     """Whether the route's record names a template source other than a GGUF's Jinja one (a Go template joins turns
-    itself): no repair and no record read there. An unnamed source (Ollama before ``/api/show`` named it, or a
-    record saved before) is no such name."""
+    itself): no repair and no record read there. An unnamed source (Ollama before ``/api/show`` named it, a record
+    saved before, an empty name) is no such name."""
     source = (target.get("ollama_record") or {}).get("template_source")
-    return source is not None and source != GGUF_TEMPLATE
+    return bool(source) and source != GGUF_TEMPLATE
 
 
 def native_copy(target, messages, image_urls=None, alternating=None):

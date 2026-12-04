@@ -1673,3 +1673,28 @@ def test_a_route_without_a_record_costs_no_alternation_and_a_write_drops_expired
     assert message["content"] == "public answer" and walks == []
     local_role_order.remember_alternating({"base_url": V1, "resolved_model": "fresh"}, "/v1")
     assert [key[2] for key in local_role_order._records] == ["fresh"]
+
+
+@pytest.mark.parametrize("source,posts", [("", 2), (None, 2), ("go_template", 1)], ids=["empty", "missing", "a Go one"])
+def test_an_empty_template_source_is_no_name_and_gets_the_repair(monkeypatch, install_http, data_root, source,
+                                                                 posts):  # noqa: F811
+    """Native Ollama's ``template_source`` that is an empty string names nothing, as a missing one: a strict model's
+    refusal gets its repair; only a non-empty name other than the GGUF one closes it (Astra, r3 A8,
+    ``edge-head-final.log:16``)."""
+    class Shown(OllamaHTTP):
+        def __call__(self, request):
+            answer = super().__call__(request)
+            if request.url.path == "/api/show" and source is not None:
+                return httpx.Response(200, json={**answer.json(), "template_source": source})
+            return answer
+
+    server = Shown(reply=lambda body: httpx.Response(400, json={"error": "refused roles"}) if _users(body) > 1
+                   else completed())
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    if posts == 2:
+        _send([{"role": "user", "content": "task"}])
+    else:
+        with pytest.raises(Exception):
+            _send([{"role": "user", "content": "task"}])
+    assert len(server.posts) == posts
