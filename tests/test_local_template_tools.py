@@ -262,6 +262,21 @@ def test_native_ollama_found_at_a_llama_cpp_address_retires_its_statement(instal
     assert "server" not in [note.get("source") for note in local_role_order.route_notes(_saved_route())]
 
 
+def test_a_late_removal_of_a_statement_keeps_a_newer_refusal(monkeypatch, data_root):  # noqa: F811
+    """Astra (S5 r4, 8): a read that found another program saw llama.cpp's statement before a nested send replaced it by
+    the refusal it met; that read's late removal leaves the refusal in Settings › Models (compared under the lock)."""
+    target = _compatible_target(monkeypatch, V1)
+    local_role_order.note_props(target, _props())
+    served = {**target, "ollama_record": None}
+    earlier = local_role_order._facts(local_role_order.fact_key(local_role_order._route_of(served)))
+    local_role_order._keep_fact(served, "tools")  # the nested send: its admission retired the statement, then
+    local_role_order._keep_fact(served, "tools", {"source": local_role_order.REFUSAL})  # the server refused the catalogue
+    with monkeypatch.context() as late:
+        late.setattr(local_role_order, "_facts", lambda *_a, **_kw: earlier)  # the late read's own earlier view
+        local_role_order.note_props(target, None)
+    assert [note["source"] for note in local_role_order.route_notes(_saved_route())] == ["refusal"]
+
+
 def test_a_forced_finals_lookahead_keeps_no_fact_and_the_admitted_send_does(install_http, monkeypatch,
                                                                              data_root):  # noqa: F811
     """Astra (S5 r1, 10): pricing a forced final's copy reads the same admission as its send but writes no dated fact

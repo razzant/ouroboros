@@ -571,7 +571,7 @@ def note_props(target: Dict[str, Any], doc: Any) -> None:
         if doc is None or tools or held.get("identity") != identity:  # another program, file or build, or tools
             target.pop("template_caution", None)
             if held.get("source") == SERVER:
-                _keep_fact(served, "tools")
+                _keep_fact(served, "tools", over=SERVER)  # a refusal written meanwhile stays
 
 
 def note_render(target: Dict[str, Any], same: Optional[bool]) -> None:
