@@ -636,7 +636,7 @@ def vendor_formatter(monkeypatch):
 
     class Formatter:
         def __call__(self, *, messages, **kwargs):
-            if messages is not local_model_server._CONTROL:  # a formatter's one control render is not a request's
+            if kwargs.get("tools") is not local_model_server._CONTROL_TOOLS:  # a formatter's control renders
                 rendered.append({key: value for key, value in kwargs.items() if key == "enable_thinking"})
             return "prompt"
 

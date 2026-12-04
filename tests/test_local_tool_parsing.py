@@ -505,8 +505,9 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
     def test_a_replayed_call_goes_as_text_unless_the_template_fails_on_it_or_its_text_render_drops_the_arguments(self):
         """A replayed call's arguments reach the template as the JSON text the OpenAI wire carries, as on the target,
         and as the object it encodes only if the template fails on that text (Qwen3.8's iterates them). A template
-        whose control render shows the text's arguments missing (#4775: Qwen3.5's and Qwen3.6's print ``<function=…>``
-        with no parameter) gets ``ReplayedArguments`` first, and the text only if it fails on that object."""
+        whose control renders show the argument only in the object (#4775: Qwen3.5's and Qwen3.6's print a text's as
+        ``<function=…>`` with no parameter) gets ``ReplayedArguments`` first, and the text only if it fails on that
+        object; one that shows it in neither form, or fails on the object, keeps the text (review qr-r2, Astra)."""
         from ouroboros.local_model_server import ReplayedArguments, object_tool_arguments, served_formatter_call
 
         text = '{"path": "README.md", "limit": 3}'
@@ -532,7 +533,11 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
 
         def dropping(_self, *, messages, **kwargs):  # Qwen3.5's: a call whose arguments are text prints none of them
             arguments = noted(messages)
-            return "rendered " + (" ".join(arguments) if isinstance(arguments, dict) else "")
+            return "rendered " + (" ".join(map(str, arguments.values())) if isinstance(arguments, dict) else "")
+
+        def silent(_self, *, messages, **kwargs):  # prints no arguments in either form
+            noted(messages)
+            return "rendered"
 
         def dropping_and_text_only(_self, *, messages, **kwargs):  # prints no text's arguments, fails on an object
             if not isinstance(noted(messages), str):
@@ -546,12 +551,15 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
         self.assertEqual(served_formatter_call(printing)(None, messages=history), f"rendered {text}")
         self.assertEqual(seen, [text])
         seen.clear()
-        self.assertEqual(served_formatter_call(dropping)(None, messages=history), "rendered path limit")
+        self.assertEqual(served_formatter_call(dropping)(None, messages=history), "rendered README.md 3")
         self.assertEqual([(type(value), value, str(value)) for value in seen],
                          [(ReplayedArguments, {"path": "README.md", "limit": 3}, text)])
         seen.clear()
         self.assertEqual(served_formatter_call(dropping_and_text_only)(None, messages=history), "rendered")
-        self.assertEqual([type(value) for value in seen], [ReplayedArguments, str])
+        self.assertEqual(seen, [text])
+        seen.clear()
+        self.assertEqual(served_formatter_call(silent)(None, messages=history), "rendered")
+        self.assertEqual(seen, [text])
         self.assertEqual(history[1]["tool_calls"][0]["function"]["arguments"], text)
         odd = [history[0], {"role": "assistant", "tool_calls": [{"function": {"name": "x", "arguments": "not json"}}]}]
         self.assertEqual(object_tool_arguments(odd), odd)
@@ -1629,14 +1637,15 @@ def test_a_template_that_prints_only_text_arguments_prints_the_whole_call(tmp_pa
 
 
 def test_the_control_render_runs_once_per_formatter():
-    """The evidence that a template's text render drops the arguments is one control render per formatter, kept with
-    it: further requests on that formatter render once each, another formatter renders its own control once."""
+    """The evidence that a template prints the arguments only as an object is one control render per form and
+    formatter (the text's, then, as the text drops them here, the object's), kept with it: further requests on that
+    formatter render once each, another formatter renders its own controls once."""
     from ouroboros.local_model_server import _CONTROL, served_formatter_call
 
     render, controls = _vendor_render(QWEN_TEMPLATES["qwen35-9b"]), []
 
     def counted(self, *, messages, **kwargs):
-        if messages is _CONTROL:
+        if messages[1]["tool_calls"][0]["id"] == _CONTROL[1]["tool_calls"][0]["id"]:  # the text or object control
             controls.append(self)
         return render(self, messages=messages, **kwargs)
 
@@ -1645,7 +1654,67 @@ def test_the_control_render_runs_once_per_formatter():
     for formatter in (first, first, first, second):
         rendered = served(formatter, messages=_replay_rows({"path": "/x"}, name="read_file"), tools=tools)
         assert "<function=read_file>\n<parameter=path>\n/x\n</parameter>" in rendered
-    assert controls == [first, second]
+    assert controls == [first, first, second, second]
+
+
+def _guarded_rows(values):
+    return [{"role": "user", "content": "Go."}, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "call_control_0", "type": "function",
+         "function": {"name": "control", "arguments": json.dumps(values)}}]},
+        {"role": "tool", "tool_call_id": "call_control_0", "content": "ok"}]
+
+
+def test_a_template_that_spells_the_argument_its_own_way_keeps_the_whole_call(tmp_path):
+    """Review qr-r2, Astra (high): an XML template that writes a hyphen as ``&#45;`` kept the control's argument, but
+    not its literal spelling, and was switched to objects, which its string-only branch prints as nothing: every
+    replayed call vanished. A formatter is switched only on positive evidence, the value present in the object render;
+    this one keeps the text, the target's bytes."""
+    from ouroboros.local_model_server import served_formatter_call
+
+    path = tmp_path / "xml.jinja"
+    path.write_text("<history>{% for m in messages %}{% for c in m.tool_calls or [] %}"
+                    "{% set a = c.function.arguments %}"
+                    "{% if a is string %}<call name=\"{{ c.function.name|e }}\">{{ a|e|replace('-', '&#45;') }}</call>"
+                    "{% endif %}{% endfor %}{% endfor %}</history>", encoding="utf-8")
+    render = _vendor_render(path)
+    for values in ({"control": "one-two"}, {"control": "Paris"}):
+        rendered = served_formatter_call(render)(None, messages=_guarded_rows(values))
+        assert rendered == _the_targets_formatter_call(render)(None, messages=_guarded_rows(values))
+        assert rendered.startswith('<history><call name="control">')
+
+
+def test_the_control_declares_its_function_as_a_tool_tasks_request_does(tmp_path):
+    """Review qr-r2, Astra: a template that prints calls only when tools are declared printed the control in neither
+    form and was switched; a replayed call exists only in a request that declares tools, and the control declares
+    its own, so this template keeps the text and the whole call."""
+    from ouroboros.local_model_server import served_formatter_call
+
+    path = tmp_path / "declared.jinja"
+    path.write_text("USER|{% for m in messages %}{% for c in m.tool_calls or [] %}{% set a = c.function.arguments %}"
+                    "{% if tools %}{% if a is string %}<call>{{ a }}</call>{% endif %}{% endif %}{% endfor %}"
+                    "{% endfor %}|NEXT", encoding="utf-8")
+    rendered = served_formatter_call(_vendor_render(path))(None, messages=_replay_rows({"text": "hi"}),
+                                                          tools=[_tool("note", {"text": {"type": "string"}})])
+    assert rendered == 'USER|<call>{"text": "hi"}</call>|NEXT'
+
+
+def test_a_template_that_shows_the_value_in_neither_form_keeps_the_text(tmp_path):
+    """Review qr-r2, Astra (medium): 15 templates of the corpus print the control's value in neither form (the call's
+    name only, as Phi-3.5's or SmolLM3's); only the seven that print it from the object are switched, the others are
+    served as the target serves them, with no object attempt per request."""
+    from ouroboros.local_model_server import served_formatter_call
+
+    path = tmp_path / "names.jinja"
+    path.write_text("{% for m in messages %}{% for c in m.tool_calls or [] %}<call>{{ c.function.name }}</call>"
+                    "{% endfor %}{% endfor %}", encoding="utf-8")
+    formatter, attempts, render = SimpleNamespace(), [], _vendor_render(path)
+
+    def noted(self, *, messages, **kwargs):
+        attempts.append(type(messages[1]["tool_calls"][0]["function"]["arguments"]))
+        return render(self, messages=messages, **kwargs)
+
+    assert served_formatter_call(noted)(formatter, messages=_replay_rows({"text": "hi"})) == "<call>note</call>"
+    assert formatter._ouroboros_text_drops_arguments is False and attempts[-1] is str
 
 
 def test_a_json_array_of_arguments_stays_text():

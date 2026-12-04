@@ -115,22 +115,32 @@ def formatter_with_request_arguments(chat_formatter):
     return call
 
 
-_CONTROL_VALUE = "ouroboros-replay-control-3f9c"
+_CONTROL_VALUE = "ouroborosReplayControl3f9c"  # letters and digits only: nothing a template escapes
 _CONTROL = [{"role": "user", "content": "control"}, {"role": "assistant", "content": "", "tool_calls": [
     {"id": "call_control_0", "type": "function", "function": {"name": "control", "arguments": json.dumps(
         {"control": _CONTROL_VALUE})}}]}, {"role": "tool", "tool_call_id": "call_control_0", "content": "ok"}]
+_CONTROL_TOOLS = [{"type": "function", "function": {"name": "control", "description": "Control.", "parameters": {
+    "type": "object", "properties": {"control": {"type": "string"}}}}}]
+
+
+def _shows_control(render, formatter, messages) -> bool | None:
+    try:  # rendered as a tool task's request is: its function declared, no request's template arguments
+        rendered = render(formatter, messages=messages, tools=_CONTROL_TOOLS)
+    except Exception:
+        return None  # a template that fails on the text keeps the retry it had
+    return _CONTROL_VALUE in str(getattr(rendered, "prompt", rendered))
 
 
 def _text_drops_arguments(render, formatter) -> bool:
-    """Whether this template, rendering a replayed call's arguments as text, prints none of them (Qwen3.5's and
-    Qwen3.6's print ``<function=…>`` with no parameter, #4775): one control render per formatter, kept on it."""
+    """Whether this template prints a replayed call's arguments only as an object (Qwen3.5's and Qwen3.6's print a
+    text's as ``<function=…>`` with no parameter, #4775): the control value missing from the text render and present
+    in the object render, decided once per formatter and kept on it. The server's ``llama_inner_lock``, held over
+    every count and generation, is the scope of "once"; a formatter called concurrently outside it may decide twice,
+    alike."""
     known = getattr(formatter, "_ouroboros_text_drops_arguments", None)
     if known is None:
-        try:
-            rendered = render(formatter, messages=_CONTROL)
-            known = _CONTROL_VALUE not in str(getattr(rendered, "prompt", rendered))
-        except Exception:
-            known = False  # a template that fails on the text keeps the retry below
+        known = _shows_control(render, formatter, _CONTROL) is False and bool(_shows_control(
+            render, formatter, object_tool_arguments(_CONTROL, read_as_gemma4=True, every=True)))
         with contextlib.suppress(AttributeError, TypeError):
             formatter._ouroboros_text_drops_arguments = known
     return known
@@ -139,8 +149,8 @@ def _text_drops_arguments(render, formatter) -> bool:
 def served_formatter_call(render):
     """The Jinja formatter call this server makes: messages rendered as given and, only if the template fails on them,
     again with object arguments: a template that prints the text keeps it, one that needs a mapping gets one
-    (measurement too). A template whose text render drops the arguments (``_text_drops_arguments``) gets every call
-    first as its object (``ReplayedArguments``), as the text only if it fails on that.
+    (measurement too). A template that prints a call's arguments only as an object (``_text_drops_arguments``) gets
+    every call first as its object (``ReplayedArguments``), as the text only if it fails on that.
 
     A call the built-in Gemma 4 reader read goes first as its object (``ReplayedArguments``): Gemma 4's template writes
     an object in the notation its model wrote (``call:read_file{path:<|"|>/x<|"|>}``), so the next prompt continues
