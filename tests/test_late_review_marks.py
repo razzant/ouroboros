@@ -1088,7 +1088,7 @@ def test_a_late_plan_reply_is_told_in_its_own_terms_never_as_a_verdict(harness, 
     listed = _memory_read(_ctx(harness.drive, "reader"), room_id="late_reviews")
     assert listed.startswith("late reviews: 1 in 1 room; 0 PASS with no findings")
     assert f"plan review of task {PLAN_TASK}; advice, not a verdict; memory_read(node_id='{mark['id']}')" in listed
-    counted = memory_waiting.measure([mark], {}, [])["late_reviews"]
+    counted = memory_waiting.measure([mark], {})["late_reviews"]
     assert (counted["count"], counted["clean_pass"], counted["unrecorded"]) == (1, 0, 0)
 
 
