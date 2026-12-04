@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import capability_evidence as ce, config, context, context_fit, context_measurement, loop
+from ouroboros.context_budget import REFUSAL_PASSES
 from ouroboros.context_fit import build_context_fit_plan
 from scripts.nano_reference_capacity import abracadabra
 from tests._memory_view_context import world
@@ -1519,25 +1520,17 @@ def _later_words(monkeypatch, words):
     return text
 
 
-@pytest.mark.parametrize("later", [2_000, 0], ids=["later-words", "no-later-words"])
-def test_a_start_planned_by_its_own_count_whose_send_is_refused_goes_out_with_the_exact_input_pointer(
-        routes, monkeypatch, tmp_path, later):
-    """Astra r35 (her probe ``full_loop.py``, ``structured``): a cold ordinary local owner-Nano start its own count
-    admitted whole, near the window's edge, holds no exact receipt. My human wrote once more before its first send
-    (the regular queue), the send's exact count refused the request for its size, and both doors of the send-time
-    pointer asked for that receipt: the round ended in ``context_overflow`` with nothing sent, the task and the new
-    words unread, where the development branch's cruder estimate chose the pointer at the start (Gemma 80 000: 57 283
-    in, reply 20 000). Such a start now takes the same pointer: the task readable whole from its source, my human's
-    words whole in a row typed as theirs, memory kept, the reply following that view, and still no invented receipt.
-    Without later words the same start's send fits and goes whole: nothing moves."""
-    from ouroboros.artifacts import read_actor_source_bytes
-    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
+def _count_planned_edge_start(routes, monkeypatch, tmp_path, **memory):
+    """A cold ordinary local owner-Nano start (``_seeded(**memory)``) its own count admitted whole near the window's
+    edge, with no exact receipt: a probe plan prices the frame, so the tokenizer's density lands the view about 3 000
+    tokens under the usable input whatever the frame's size. ``(env, core, task, lines, plan, usable, counted,
+    counts)``: every request the instance counts from here on, and its count."""
     from ouroboros.context_input_selection import EXACT_VIEW_KEY
 
     local, _remote, _foreign = routes
-    env, core, task, lines = _seeded(tmp_path, mark_lines=1_650)
+    env, core, task, lines = _seeded(tmp_path, **memory)
     _instance(monkeypatch, _exact(_uniform([], 1.0), window=80_000), window=80_000)
-    probe = _start(env, core, task, local)()  # prices the frame: the density below lands the view 3 000 under its edge
+    probe = _start(env, core, task, local)()
     usable, view = probe.window_record.usable, probe.projection("nano").estimated_tokens
     counted, counts = [], []
     tokens = _uniform(counted, (usable - 3_000) / view)
@@ -1547,7 +1540,53 @@ def test_a_start_planned_by_its_own_count_whose_send_is_refused_goes_out_with_th
     assert plan.cold_sample and len(counted) == 1 and plan.projection("nano").user_content_json is None
     assert usable - 6_000 < plan.projection("nano").calibrated_tokens <= usable  # whole by its own count, near the edge
     assert EXACT_VIEW_KEY not in plan.projection("nano").memory_facts
+    return env, core, task, lines, plan, usable, counted, counts
+
+
+MEMORY_PASSES = ["+".join(steps) for steps in REFUSAL_PASSES]  # each memory pass by its name, in the recovery's order
+
+
+def _recovery_order(monkeypatch):
+    """A refused send's recovery as it runs, in order: each memory pass applied, by its name, and each try of the
+    exact input pointer as ``("pointer", its arm, whether the input moved)``: no arm is the receipt's, before the
+    passes; ``{"last": True}`` the last rescue of a start planned by its own count."""
+    from ouroboros import context_input_selection as selection, loop_model_call
+
+    order, apply, move = [], loop_model_call._apply_refusal_pass, selection.project_start_input
+    monkeypatch.setattr(loop_model_call, "_apply_refusal_pass", lambda call, steps, *args, **kw: order.append(
+        "+".join(steps)) or apply(call, steps, *args, **kw))
+    monkeypatch.setattr(selection, "project_start_input", lambda call, **arm: order.append(
+        ("pointer", arm, move(call, **arm))) or order[-1][2])
+    return order
+
+
+def _pointer_source(sent):
+    """The source the sent request's exact input pointer names."""
+    pointer = next(row["content"] for row in sent["messages"] if "[Exact task input source]" in str(row["content"]))
+    return json.loads(pointer.rsplit("\n", 1)[1])
+
+
+@pytest.mark.parametrize("later", [2_000, 0], ids=["later-words", "no-later-words"])
+def test_a_start_planned_by_its_own_count_whose_send_is_refused_goes_out_with_the_exact_input_pointer(
+        routes, monkeypatch, tmp_path, later):
+    """Astra r35 (her probe ``full_loop.py``, ``structured``): a cold ordinary local owner-Nano start its own count
+    admitted whole, near the window's edge, holds no exact receipt. My human wrote once more before its first send
+    (the regular queue), the send's exact count refused the request for its size, and both doors of the send-time
+    pointer asked for that receipt: the round ended in ``context_overflow`` with nothing sent, the task and the new
+    words unread, where the development branch's cruder estimate chose the pointer at the start (Gemma 80 000: 57 283
+    in, reply 20 000). Such a start takes that pointer as its last rescue (r36a; r36 gave it before the memory passes,
+    and moved a task they would have fitted whole): the passes run first, as on the development branch, and end here
+    without a request that fits (a mark never folds); then one send carries the pointer: the task readable whole from
+    its source, my human's words whole in a row typed as theirs, memory kept, the reply following that view, and
+    still no invented receipt. Without later words the same start's send fits and goes whole: nothing moves."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
+    from ouroboros.context_input_selection import EXACT_VIEW_KEY
+
+    env, core, task, lines, plan, usable, counted, counts = _count_planned_edge_start(
+        routes, monkeypatch, tmp_path, mark_lines=1_650)
     said = "[Message from my human]: " + _later_words(monkeypatch, later) if later else None
+    order = _recovery_order(monkeypatch)
     message, passes, sent, call = _first_round(env, task, plan, monkeypatch)
     # c700135f with later words: nothing sent, the round's error kind (shown on failure) ``context_overflow``
     assert len(sent) == 1 and message["content"] == "Reply.", call.accumulated_usage.get("_last_llm_error_kind")
@@ -1556,27 +1595,177 @@ def test_a_start_planned_by_its_own_count_whose_send_is_refused_goes_out_with_th
     assert EXACT_VIEW_KEY not in call.context_fit_plan.projection("nano").memory_facts  # no receipt is invented
     if not later:
         assert counts[1] <= usable and len(counts) == 2 and whole in request and "by_source" not in " ".join(passes)
+        assert order == []  # nothing refused, nothing recovered
         return
-    assert counts[1] > usable and passes[0] == "task_input_by_source"  # refused for its size: the pointer goes first
-    assert not [step for step in passes if step.startswith("context_")]  # and no pass folds memory
+    # 1487b6e3: [("pointer", {}, True)], the pointer before any pass. The receipt's door stays shut, every memory pass
+    # is applied and changes nothing the instance could count again, and only then the last rescue moves the input
+    assert order == [("pointer", {}, False), *MEMORY_PASSES, ("pointer", {"last": True}, True)]
+    assert counts[1] > usable and len(counts) == 3  # refused for its size; the next request counted is the pointer's
+    assert passes[-1] == "task_input_by_source" and passes.count("task_input_by_source") == 1
     assert whole not in request and "[Exact task input source]" in request
-    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
-    source = json.loads(pointer.rsplit("\n", 1)[1])
-    assert read_actor_source_bytes(env.drive_root, task["id"], source) == core.user_content_json.encode()
+    assert read_actor_source_bytes(env.drive_root, task["id"], _pointer_source(sent[0])) == core.user_content_json.encode()
     assert [row["content"] for row in sent[0]["messages"] if row["role"] == "user"].count(said) == 1  # whole, on the wire
     assert [row.get(HOST_CONTEXT_KIND_KEY) for row in call.messages if row.get("content") == said] == [OWNER_WORDS_KIND]
     assert sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192 and counts[-1] < counts[1]  # the reply follows that view
 
 
-@pytest.mark.parametrize("case", ["its-own-count", "own-wake", "read", "low", "max", "no-count", "cloud-route"])
-def test_the_send_time_pointer_serves_only_an_unread_ordinary_owner_nano_start_with_a_receipt_or_its_own_count(
-        routes, monkeypatch, tmp_path, case):
-    """The other direction of r36, at the doors themselves (``exact_start_unread``, ``project_start_input``): they open
-    for an unread ordinary local owner-Nano start planned by its own count, and stay shut, as before, for an own wake's
-    start (it takes no count; shut even if its plan carried one), for a start whose input a reply has read, for a Low
-    or Max start (the pointer is owner-Nano's: ``rescued_start`` gives no other mode one, and their passes fold the
-    frame first), for a start with neither receipt nor count (a server that cannot count) and for a plan rebound to a
-    cloud route with the count it once took."""
+def _indexed(notes):
+    """``_seeded``'s ``shape``: a knowledge index of ``notes`` notes with gibberish summaries (``_index_summaries``),
+    whole in a start's view until a size refusal's memory pass outlines it: every note still named, its summary behind
+    the index's reader."""
+    def shape(env, _task):
+        from ouroboros.knowledge import resolve_knowledge_address, write_knowledge_note
+
+        for i, summary in enumerate(_index_summaries(notes)):
+            address = resolve_knowledge_address(env.drive_root, f"fixture-note-{i:03d}", "global")
+            assert write_knowledge_note(address, "Synthetic note body.", writer="turn", summary=summary).ok
+    return shape
+
+
+def _index_summaries(notes):
+    return [abracadabra(f"Nano summary {i:03d}", 2).replace("\n", " ") for i in range(notes)]
+
+
+@pytest.mark.parametrize("later,moved", [(2_500, False), (6_000, True)],
+                         ids=["the-passes-fit", "the-passes-fall-short"])
+def test_a_start_planned_by_its_own_count_takes_its_pointer_only_after_the_memory_passes(
+        routes, monkeypatch, tmp_path, later, moved):
+    """r36a (Neon's council cell, slot free, at home): a cold ordinary local owner-Nano start planned by its own
+    count, its knowledge index whole, whose first send is refused for its size (here my human's later words). r36 moved
+    its task behind the pointer before any memory pass (Neon's cell on that head: 57 955 in, reply 20 000) where the
+    development branch and the head before it outline the index and send the task whole (67 871 / 67 986 in, reply
+    8 192). The passes come first again. Where the outline makes the room, one send carries the whole task at the
+    refused reply and no pointer. Where it does not, the pointer goes out last, in the view the passes left: the index
+    stays the outline (no walk gives its summaries back: here the pointer's own view with them is over the window
+    again beside my human's words, and no pass is left to fold it), every note named, the task readable whole from
+    its source, my human's words whole, the reply following that view."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context_input_selection import EXACT_VIEW_KEY
+
+    env, core, task, lines, plan, usable, counted, counts = _count_planned_edge_start(
+        routes, monkeypatch, tmp_path, mark_lines=1_200, shape=_indexed(120))
+    summaries = _index_summaries(120)
+    assert all(summary in _flat(plan.messages_for("nano")) for summary in summaries)  # the index whole at the start
+    said = "[Message from my human]: " + _later_words(monkeypatch, later)
+    order = _recovery_order(monkeypatch)
+    message, passes, sent, call = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1 and message["content"] == "Reply.", call.accumulated_usage.get("_last_llm_error_kind")
+    request, whole = _flat(sent[0]["messages"]), json.loads(core.user_content_json)
+    assert counts[1] > usable and whole in _flat(counted[1]["messages"])  # the whole request, refused for its size
+    assert "context_memory_coarsened" in passes and all(line in request for line in lines)  # the mark kept
+    assert all(f"fixture-note-{i:03d}" in request for i in range(120))  # the index outlined: every note named,
+    assert not any(summary in request for summary in summaries)  # no summary
+    assert [row["content"] for row in sent[0]["messages"] if row["role"] == "user"].count(said) == 1
+    assert EXACT_VIEW_KEY not in call.context_fit_plan.projection("nano").memory_facts
+    if not moved:  # 1487b6e3: [("pointer", {}, True)], the task behind its pointer, the index whole
+        assert order == [("pointer", {}, False), MEMORY_PASSES[0]] and len(counts) == 3 and counts[2] <= usable
+        assert whole in request and "[Exact task input source]" not in request and "task_input_by_source" not in passes
+        assert sent[0]["max_tokens"] == 8_192  # the refused reply, resent
+        return
+    assert order == [("pointer", {}, False), *MEMORY_PASSES, ("pointer", {"last": True}, True)]
+    assert len(counts) == 4 and counts[2] > usable >= counts[3]  # the outline's retry refused too, then the pointer's
+    assert passes[-1] == "task_input_by_source" and whole not in request and "[Exact task input source]" in request
+    assert read_actor_source_bytes(env.drive_root, task["id"], _pointer_source(sent[0])) == core.user_content_json.encode()
+    assert call.context_fit_plan.projection("nano").user_content_json is None  # the passes' view as it is: no walk
+    assert sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192  # the reply follows that view
+
+
+def test_a_configured_route_takes_a_refused_count_planned_start_whole_before_any_pointer(routes, monkeypatch, tmp_path):
+    """Astra (pr1q-r1): where the memory passes end without a request that fits, the development branch hands the
+    round to its configured routes (``loop_model_call._recover_failed_round``), and a route that holds the whole input
+    delivers the task whole there; a pointer the local model answered first would end the round before it. The last
+    rescue changes none of that: with a configured route to follow, the reviewer's start ends its own recovery with
+    its input unmoved and nothing sent, the round's caller walks, and that route is asked with the whole task and my
+    human's words, no pointer. The pointer goes out only where no route follows (the test of the reviewer's scenario
+    above, which configures none)."""
+    from ouroboros import fallback_cooldown
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::fallback-fixture")
+    fallback_cooldown.reset_for_tests()
+    env, core, task, _lines, plan, usable, _counted, counts = _count_planned_edge_start(
+        routes, monkeypatch, tmp_path, mark_lines=1_650)
+    said = "[Message from my human]: " + _later_words(monkeypatch, 2_000)
+    order = _recovery_order(monkeypatch)
+    message, passes, sent, call = _first_round(env, task, plan, monkeypatch)
+    whole = json.loads(core.user_content_json)
+    # without the route: [..., ("pointer", {"last": True}, True)] and one local send
+    assert order == [("pointer", {}, False), *MEMORY_PASSES] and message is None and not sent
+    assert counts[1] > usable and len(counts) == 2 and "task_input_by_source" not in passes
+    assert call.accumulated_usage["_last_llm_error_kind"] == "context_overflow"
+    assert next(row for row in call.messages if row["role"] == "user")["content"] == whole  # unmoved
+    asked = []
+
+    def route(candidate):  # the configured route's own call: it holds the request and answers
+        asked.append((candidate.active_model, candidate.active_use_local, _flat(candidate.messages)))
+        return {"role": "assistant", "content": "The configured route's reply."}, 0.0, candidate.active_context_mode
+
+    monkeypatch.setattr(loop, "_call_round_model", route)
+    reply, model, use_local, *_rest = loop._recover_failed_round(
+        call, call.tools, None, None, context_fit_plan=call.context_fit_plan,
+        active_context_mode=call.active_context_mode, emit_progress=lambda *_args, **_kw: None)
+    assert reply["content"] == "The configured route's reply." and (model, use_local) == ("openai::fallback-fixture", False)
+    [(asked_model, asked_local, request)] = asked
+    assert (asked_model, asked_local) == (model, False) and not sent  # nothing went to the local model
+    assert whole in request and said in request and "[Exact task input source]" not in request
+    assert order[-1] == MEMORY_PASSES[-1]  # and no pointer was tried after the walk either
+
+
+def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(routes, monkeypatch, tmp_path):
+    """Astra pr1q-r2 (her probe ``late-check.py``): my human writes again before the first send, and the round's route
+    is switched to another local model; the plan that reaches the send holds no count of its own (a rebind to another
+    route or effort drops it). That route refuses the request for its size, the round's caller walks to the task's own
+    local route, which refuses too, and a pointer that asked for the count left the round in ``context_overflow``
+    with nothing sent, where the development branch delivered its pointer (64 208 in, 15 792 for the reply). The
+    unread start's right to the last pointer is kept apart from any density: no pointer while a route follows, and
+    on the route nothing follows one send carries it, my human's words whole."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    env, core, task, _lines, plan, usable, _counted, counts = _count_planned_edge_start(
+        routes, monkeypatch, tmp_path, mark_lines=1_650)
+    call_round, switched = loop._call_round_model, []
+
+    def another_local_route(call):  # once, before the first send: the task's own route stays its primary
+        if not switched:
+            switched.append(call.tools._ctx)
+            call.tools._ctx.primary_route = {"model": MODEL, "use_local": True, "role": "main"}
+            call.context_fit_plan, call.active_context_mode = loop._rebind_context_fit_plan(
+                replace(call.context_fit_plan, cold_sample=None), call.tools, call.messages, model="other-local-fixture",
+                use_local=True, tool_schemas=call.tool_schemas, start_mode=call.active_context_mode)
+            call.active_model = call.tools._ctx.active_model = "other-local-fixture"
+        return call_round(call)
+
+    monkeypatch.setattr(loop, "_call_round_model", another_local_route)
+    said = "[Message from my human]: " + _later_words(monkeypatch, 2_000)
+    order = _recovery_order(monkeypatch)
+    message, _passes, sent, call = _first_round(env, task, plan, monkeypatch)
+    assert message is None and not sent and order == [("pointer", {}, False), *MEMORY_PASSES]  # its own route follows
+    assert (call.active_model, call.context_fit_plan.provider, call.context_fit_plan.cold_sample) == (
+        "other-local-fixture", "local", None)
+    reply, model, use_local, *_rest = loop._recover_failed_round(
+        call, call.tools, None, None, context_fit_plan=call.context_fit_plan,
+        active_context_mode=call.active_context_mode, emit_progress=lambda *_args, **_kw: None)
+    assert reply is not None, call.accumulated_usage.get("_last_llm_error_kind")  # the count asked for: ``context_overflow``
+    assert reply["content"] == "Reply." and (model, use_local) == (MODEL, True) and len(sent) == 1
+    assert order[len(MEMORY_PASSES) + 1:] == [("pointer", {}, False), ("pointer", {"last": True}, True)]
+    assert len(counts) >= 4 and all(count > usable for count in counts[1:-1]) and counts[-1] <= usable  # both refused
+    request = _flat(sent[0]["messages"])
+    assert json.loads(core.user_content_json) not in request and "[Exact task input source]" in request
+    assert read_actor_source_bytes(env.drive_root, task["id"], _pointer_source(sent[0])) == core.user_content_json.encode()
+    assert [row["content"] for row in sent[0]["messages"] if row["role"] == "user"].count(said) == 1
+
+
+@pytest.mark.parametrize("case", ["its-own-count", "count-dropped", "no-count", "own-wake", "read", "low", "max",
+                                  "cloud-route"])
+def test_the_send_time_pointer_serves_only_an_unread_ordinary_local_owner_nano_start(routes, monkeypatch, tmp_path,
+                                                                                     case):
+    """The other direction of r36 and r36a, at the doors themselves (``exact_start_unread``, ``project_start_input``).
+    None of these starts holds the exact receipt, so the doors before the memory passes stay shut for every one of
+    them (r36 opened them for the start planned by its own count). The last rescue's door opens for an unread ordinary
+    local owner-Nano start, walking no view, whether its own count planned it, a rebind has dropped that count or its
+    server could not count (Astra pr1q-r2: the right to the last pointer is kept apart from any density). It stays
+    shut, as before, for an own wake's start, for a start whose input a reply has read, for a Low or Max start (the
+    pointer is owner-Nano's: ``rescued_start`` gives no other mode one, and their passes fold the frame first) and for
+    a plan rebound to a cloud route."""
     from ouroboros.context_input_selection import exact_start_unread, project_start_input
     from ouroboros.transcript_prefix import note_prefix_answer
 
@@ -1588,18 +1777,23 @@ def test_the_send_time_pointer_serves_only_an_unread_ordinary_owner_nano_start_w
     plan = _start(env, core, task, local, mode=case if case in ("low", "max") else "nano")()
     assert (plan.cold_sample is None) == (case in ("own-wake", "no-count")) and plan.provider == "local"
     assert (plan.view_kind == "own_wake") == (case == "own-wake") and plan.projection("nano").user_content_json is None
-    if case == "own-wake":
-        plan = replace(plan, cold_sample=(plan.route_fp, plan.view_kind, 20_000, 1.5))
+    if case == "count-dropped":
+        plan = replace(plan, cold_sample=None)
     if case == "cloud-route":
         plan = replace(plan, provider="openai")
     call = _unsent_round(env, task, plan, monkeypatch)
     if case == "read":  # an empty reply at its output limit: it read the input, and left no row
         note_prefix_answer(call.accumulated_usage, {"prompt_tokens": 30_000, "completion_tokens": 8_192}, MODEL, True)
-    assert exact_start_unread(call) is (case == "its-own-count")
-    assert project_start_input(call) is (case == "its-own-count")
-    shown = next(row for row in call.messages if row["role"] == "user")["content"]
-    assert (shown == json.loads(core.user_content_json)) is (case != "its-own-count")  # every other start keeps it whole
-    assert shown.startswith("[Exact task input source]") is (case == "its-own-count")
+    served, whole = case in ("its-own-count", "count-dropped", "no-count"), json.loads(core.user_content_json)
+
+    def shown():
+        return next(row for row in call.messages if row["role"] == "user")["content"]
+
+    # 1487b6e3: both True for the start planned by its own count, its input moved before any memory pass
+    assert not exact_start_unread(call) and not project_start_input(call) and shown() == whole
+    assert project_start_input(call, last=True) is served
+    assert (shown() == whole) is not served and shown().startswith("[Exact task input source]") is served
+    assert call.context_fit_plan is plan  # the last rescue walks no view: the round's own stays as it is
 
 
 @pytest.mark.parametrize("finished", [5, 1, 0], ids=["refresh-frees-room", "refresh-frees-too-little", "refresh-frees-nothing"])

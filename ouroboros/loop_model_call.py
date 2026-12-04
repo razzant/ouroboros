@@ -1454,12 +1454,12 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     if hold_round_change(ctx) and (told := _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)):
         target, fit = None if target is None else target + told.measurement.estimated_input_tokens - fit.measurement.estimated_input_tokens, told
     provider_started = getattr(failed_capture, "predicted_free_tokens", None) is None
-    for steps in ((prepared,),) * bool(prepared) + (("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
-        if steps == ("runtime_refresh",):
+    for steps in ((prepared,),) * bool(prepared) + (("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES + (("last_pointer",),):
+        if (last := steps == ("last_pointer",)) or steps == ("runtime_refresh",):  # last: after every pass, where no configured route follows
             from ouroboros.context_input_selection import project_start_input
             from ouroboros.context_sections import refresh_runtime_for_overflow
-            if prepared == REFRESHED_INPUT_STEP:  # refreshed already; the whole input refused again: its pointer, before memory
-                if not project_start_input(ctx):
+            if last or prepared == REFRESHED_INPUT_STEP:  # refreshed already; the whole input refused again: its pointer, before memory
+                if last and _fallback_route_follows(ctx) or not (project_start_input(ctx, last=True) if last else project_start_input(ctx)):
                     continue
                 steps = (INPUT_POINTER_STEP,)
             elif not refresh_runtime_for_overflow(ctx):
