@@ -127,14 +127,13 @@ def test_cost_cap_is_discoverable_and_callable(data_root, listed_rooms, supervis
     schemas = initial_tool_schemas(registry, context_mode=mode)
     _setup_dynamic_tools(registry, schemas, [])
     catalog = registry.execute("list_available_tools", {"namespace": "builtin"})
-    if mode == "nano":
-        assert f"- {name} [not loaded]" in catalog
-        before = list(schemas)
-        assert "Call schemas loaded" in registry.execute("enable_tools", {"tools": name})
-        assert schemas == [*before, registry.get_schema_by_name(name)]
-    else:
-        assert f"- {name} [loaded]" in catalog
-        assert schemas == registry.schemas()
+    # #4818 (#4736): outside the standing seed in every mode, the tool is listed cold and callable from round one
+    # through call_tool; enable_tools brings its schema in.
+    names = [schema["function"]["name"] for schema in schemas]
+    assert f"- {name} [not loaded]" in catalog and name not in names and "call_tool" in names
+    before = list(schemas)
+    assert "Call schemas loaded" in registry.execute("enable_tools", {"tools": name})
+    assert schemas == [*before, registry.get_schema_by_name(name)]
     parameters = registry.get_schema_by_name(name)["function"]["parameters"]
     assert parameters["properties"]["instructions_sha256"]["type"] == "string"
     assert "instructions_sha256" not in parameters["required"]
