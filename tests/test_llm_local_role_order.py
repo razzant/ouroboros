@@ -1908,3 +1908,53 @@ def test_a_forced_final_admits_only_the_exact_body_of_either_form_of_its_source(
                                 queue.Queue(), {}, initial_messages=copy.deepcopy(after), send_clock_policy=policy,
                                 candidate_predicate=_forced_predicate(forced, admitted))
     assert posts == []
+
+
+@pytest.mark.parametrize("case", ["a 500 frame with output", "a 408 frame with output", "a 500 frame with output on the repair",
+                                  "a quiet 429 frame"])
+def test_a_native_error_frame_that_carries_output_is_a_started_answer_mains_loop_never_repeats(
+        monkeypatch, install_http, data_root, tmp_path, case):  # noqa: F811
+    """An HTTP 200 native Ollama frame with an integer error code beside ``message.content`` and a positive
+    ``eval_count`` began its answer: its receipt says so before the repeat is classified, so the call ends as a
+    started answer (``provider_outcome_unknown``, no same-request repeat) and Main's outer loop sends no second copy,
+    as with a separate earlier output frame and as on the target; a frame without output keeps the adapter's status
+    (Astra, r4 section 2, ``errors-head.log:10``, ``native-outer-wire.log:5,15``)."""
+    import queue
+
+    from ouroboros import loop_llm_call as loop
+    from tests.test_wrapup_real_send_parity import _TOOLS
+
+    code = {"a 408 frame with output": 408, "a quiet 429 frame": 429}.get(case, 500)
+    frame = {"error": {"code": code, "message": "runner interrupted"}}
+    if case != "a quiet 429 frame":
+        frame.update(message={"role": "assistant", "content": "answer already began"}, eval_count=4)
+    on_repair = case.endswith("on the repair")
+
+    def reply(_body):
+        if on_repair and len(server.posts) == 1:
+            return httpx.Response(400, json={"error": "conversation roles must alternate"})
+        if len(server.posts) > 1 + on_repair:
+            return completed(message={"role": "assistant", "content": "replacement"})
+        return httpx.Response(200, content=(json.dumps(frame) + "\n").encode(),
+                              headers={"content-type": "application/x-ndjson"})
+
+    server = OllamaHTTP(reply=reply, template_source="gguf_chat_template")
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    monkeypatch.setattr(loop, "_retry_backoff_sec", lambda *_args: 0)
+    rows = [{"role": "system", "content": "Policy"}, {"role": "user", "content": "Task"}]
+    (tmp_path / "logs").mkdir()
+    usage = {}
+    with ua.usage_scope(_scope(data_root)):
+        if case == "a quiet 429 frame":
+            with pytest.raises(Exception) as caught:
+                _send(rows, stream=True)
+            assert getattr(caught.value, "status_code", None) == 429 and len(server.posts) == 1
+            return
+        message, _cost = loop.call_llm_with_retry(
+            LLMClient(api_key="unused"), copy.deepcopy(rows), "openai-compatible::mock-model", _TOOLS, "high", 2,
+            tmp_path / "logs", "review", 1, queue.Queue(), usage, initial_messages=copy.deepcopy(rows),
+            send_clock_policy=sc.SendClockPolicy())
+    assert message is None and len(server.posts) == 1 + on_repair, len(server.posts)
+    assert (usage.get("_last_llm_error_kind"), usage.get("_last_llm_retry_same_request")) == (
+        "provider_outcome_unknown", False)

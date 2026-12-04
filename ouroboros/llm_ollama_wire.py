@@ -274,6 +274,7 @@ class Reply:
     def __init__(self):
         self.text, self.thinking, self.calls = [], [], []
         self.final = self.usage = None
+        self.counted = False  # an error frame's own positive eval_count
         self.assembled = None  # the settled reply; set only with its retained receipt
 
     @contextmanager
@@ -327,7 +328,7 @@ class Reply:
                 raise  # the transport or HTTP refusal owns the outcome before a reply body
             if isinstance(exc, asyncio.CancelledError) and self._settle_buffered_terminal(raw, start, facts):
                 raise  # the paid answer is settled and retained; the cancellation still reaches its caller
-            received = any(self.text) or any(self.thinking) or bool(self.calls)
+            received = any(self.text) or any(self.thinking) or bool(self.calls) or self.counted
             unfinished = self.final is None and bool(raw[start:].strip()) and not isinstance(exc, ProviderStreamError)
             error = exc
             if self.final is not None and isinstance(exc, OllamaIntegrityError):
@@ -394,6 +395,12 @@ class Reply:
             if normalized is frame:  # the frame's own fields stay (its output, an error object's code)
                 inner = frame["error"] if isinstance(frame["error"], dict) else {}
                 normalized = {**frame, "error": {"message": str(frame["error"]), "type": "ollama_stream_error", **inner}}
+            said, count = frame.get("message"), frame.get("eval_count")
+            if isinstance(said, dict):  # output in this frame began the answer, as an earlier frame's does (``received``)
+                self.text.append(said.get("content") if isinstance(said.get("content"), str) else "")
+                self.thinking.append(said.get("thinking") if isinstance(said.get("thinking"), str) else "")
+                self.calls.extend(said.get("tool_calls") if isinstance(said.get("tool_calls"), list) else [])
+            self.counted = type(count) is int and count > 0
             error = ProviderStreamError(normalized)
             error.adapter_typed_body = True  # its code and type are this adapter's reading of the frame's words
             raise error
