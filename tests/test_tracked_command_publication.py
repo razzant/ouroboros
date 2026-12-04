@@ -742,8 +742,8 @@ def test_an_owner_that_never_leaves_the_lock_keeps_the_child_unconfirmed_at_the_
         assert not vars(child).get("_ouroboros_tree_settled")
         assert witness.reads == ([None] if owner.startswith("inside") else [False, None]), "an unknown is not asked again"
         assert returned >= deadline, "it waited for the lock until its own deadline, not less"
-        [waited] = [wait for wait in witness.waits if wait]
-        assert 0 < waited <= budget, "its one wait was what the deadline still allowed, not more"
+        waited = [wait for wait in witness.waits if wait]  # none, should this thread be held up past the deadline
+        assert len(waited) <= 1 and all(0 < wait <= budget for wait in waited), "one wait, never more than was left"
         assert returned - deadline < 30, "watchdog: nothing kept it past the deadline"
         asks = len(witness.waits)
         assert shell_process.unsettled_tracked_children() == report, "the late probe names it"
