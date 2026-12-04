@@ -9507,7 +9507,7 @@ body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-input-wrap {
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-text-row {
     padding-block: var(--space-2);
 }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] { --composer-typing-pad: var(--space-1); }
+body.keyboard-open :is(#page-chat, .chat-instance-panel)[data-short-room] { --composer-typing-pad: var(--space-1); }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] :is(#chat-input-area, .chat-input-area) {
     --message-field-max-height: calc(1.45em + 10px);
 }
