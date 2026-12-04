@@ -1491,8 +1491,9 @@ def test_a_message_mark_repair_and_the_turn_order_repair_meet_under_mains_clock(
                                                                                  data_root, learned):  # noqa: F811
     """Neon R2-2 (council S4): a server that refuses a message's cache mark and then the turn order. The field
     repair reads the one-part list back as a string, so two physical forms differ by it alone; the clock refresh
-    compares the clock-free sources, never the physical forms, and every case answers: in one call (the mark, the
-    turn order, then the alternating copy) and with the field repair learned on an earlier call."""
+    stamps the bound source and its physical twin with one line in place, re-deriving no physical form
+    (``request_wire_receipts.rebind_clock_candidate``), and every case answers: in one call (the mark, the turn
+    order, then the alternating copy) and with the field repair learned on an earlier call."""
     from ouroboros import request_wire_contract as wire
 
     monkeypatch.setattr(wire, "canonical_wire_evidence_root", lambda: tmp_path / "wire")
