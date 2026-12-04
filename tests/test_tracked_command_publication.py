@@ -543,6 +543,56 @@ def test_a_real_producer_published_into_the_stop_is_ended_by_its_starter(registr
     assert joined.get("memory_unconfirmed", {}).get("commands") is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the retained POSIX group witness and its lock; a Windows Job has neither")
+@pytest.mark.parametrize("starter", ["reading", "finished", "released", "lost"])
+def test_the_stop_confirms_a_child_its_starter_is_retiring_and_never_one_whose_witness_is_lost(registry, monkeypatch,
+                                                                                              starter):
+    """A child's own starter retires it (``retire_tracked``) while the stop confirms the same handle: the order the
+    witness above met on Linux (CI 47362783978: ``unconfirmed`` for a child that had ended, seconds before the
+    deadline). ``reading``: the starter is inside the handle's witness lock, which no caller waits for, so the stop's
+    read is refused; it asks again until its deadline. ``finished``: the same refusal, and the starter's whole
+    retirement ends before the stop weighs it. ``released``: the starter consumed custody and has not yet written its
+    settle mark; the release, made over a tree it measured empty, is the end. ``lost``: the leader was reaped by
+    someone else, nothing vouches for its group: unknown at once, kept and named, never an exit."""
+    child = shell_process.contained_popen(subprocess.Popen, [sys.executable, "-c", "pass"], **subprocess_new_group_kwargs())
+    shell_process._active_subprocesses.add(child)
+    read, refused = shell_process._tree_remains, []
+    if starter == "lost":
+        os.waitpid(child.pid, 0)  # its exit status is consumed outside its owner
+        assert child.poll() == 0 and child._ouroboros_group_held is False, "the witness is gone, not released"
+    else:
+        assert child.wait(timeout=30) == 0
+        _wait(lambda: read(child) is False, why=lambda: "its one-process group never read empty")
+    if starter in ("reading", "finished"):
+        registry.started.append(child)  # still retained: the fixture reaps it whatever this test finds
+        child._ouroboros_group_lock.acquire()  # where the starter's read (or its release) holds it
+    if starter == "reading":
+        threading.Timer(0.3, child._ouroboros_group_lock.release).start()
+    elif starter == "finished":
+        def refused_then_the_starter_finishes(proc, **kwargs):
+            answer = read(proc, **kwargs)
+            if not refused:
+                refused.append(answer)
+                child._ouroboros_group_lock.release()
+                assert shell_process.retire_tracked(child), "the starter's release and settle mark, before the stop decides"
+            return answer
+
+        monkeypatch.setattr(shell_process, "_tree_remains", refused_then_the_starter_finishes)
+    elif starter == "released":
+        assert shell_process.retained_child_group(child, release=True), "the starter's own release, as retire_tracked makes it"
+        assert not vars(child).get("_ouroboros_tree_settled"), "its settle mark is the next statement, not yet run"
+    started = time.monotonic()
+    report = shell_process.kill_all_tracked_subprocesses(deadline=started + 5)
+    assert time.monotonic() - started < 3, "neither a retiring starter nor a lost witness costs the stop its deadline"
+    if starter == "lost":
+        assert report == {"state": "unconfirmed", "pids": [child.pid], "unpublished": 0}
+        assert child in shell_process._active_subprocesses, "an unknown tree keeps its name"
+    else:
+        assert report is None, "the child ended and its group was measured empty: the stop confirms it"
+        assert child not in shell_process._active_subprocesses and vars(child).get("_ouroboros_tree_settled") is True
+        assert refused == ([None] if starter == "finished" else []), "the stop's first read met the starter's lock"
+
+
 # The restart exit (``server._check_restart``) takes the stop's census, then ``store_switch.switch_at_restart``
 # exports, retires the stores and consumes the intent before the door owner's rescue and reset Git start.
 def _restart_exit_census(data):

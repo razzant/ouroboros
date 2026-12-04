@@ -57,7 +57,9 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False) -> 
 
     Request-only callers never wait for the retirement lock. Only this owner
     consumes status; an unexpected external reap invalidates the witness.
-    A successful kill is a request, and a successful release consumes custody.
+    A successful kill is a request, and a successful release consumes custody:
+    ``_ouroboros_group_held`` then reads None (ended by its owner, who released
+    only a tree it measured empty), never the False of a witness that was lost.
     """
     from ouroboros import platform_layer as platform
 
@@ -79,7 +81,7 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False) -> 
                 if pid != proc.pid:
                     return False
                 os.waitpid(proc.pid, os.WNOHANG)
-                proc._ouroboros_group_held = False
+                proc._ouroboros_group_held = None  # consumed, under this lock: a concurrent reader meets no "lost" gap
             elif kill:
                 return platform.kill_process_group_id(proc.pid)
             return True

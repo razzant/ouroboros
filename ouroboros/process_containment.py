@@ -299,6 +299,23 @@ def settled_remains(read, held: dict, killed: bool):
     return remains
 
 
+def awaited_remains(read, held: dict, deadline):
+    """``read()`` for the ordinary stop, which confirms until its own ``deadline`` and adds no other wait: re-read
+    while the tree says live (its killed members' exits), and while it is unknown beside a witness that was held.
+
+    That unknown is another owner on the same handle: the child's own starter retires it while the stop confirms it,
+    and the handle's witness lock, which no caller waits for, refuses the second read for the length of the first.
+    The starter answers within its few syscalls, so the stop asks again instead of reporting a child that did end as
+    unconfirmed. The witness is sampled before each read, so a refusal is judged by what it met: an unknown whose
+    witness was already gone (lost, or never held) stays unknown at once, and only a measured False reads as ended."""
+    while True:
+        witness = held.get("_ouroboros_group_held")
+        remains = read()
+        if not (remains is True or (remains is None and witness)) or deadline is None or time.monotonic() >= deadline:
+            return remains
+        time.sleep(0.05)
+
+
 def _unattributed_candidate(pid: int, since_ticks: int) -> bool:
     """Select plausible unreadable strangers for disclosure, never membership.
 

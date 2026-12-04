@@ -32,7 +32,7 @@ from typing import Any, Callable, List, Mapping, Optional
 
 from ouroboros.platform_layer import kill_process_tree, request_process_tree_kill, scrub_repo_from_pythonpath, subprocess_new_group_kwargs
 from ouroboros.process_identity import process_kernel_birth
-from ouroboros.process_containment import settled_remains
+from ouroboros.process_containment import awaited_remains, settled_remains
 from ouroboros.platform_layer import (
     IS_WINDOWS,
     WINDOWS_CREATE_SUSPENDED,
@@ -599,7 +599,9 @@ def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None) -> Opt
         return False
     if held.get("_ouroboros_pgid"):
         if "_ouroboros_group_held" not in held or not retained_child_group(proc):
-            return None  # an unknown/reaped/recycled leader cannot vouch for this number
+            # No witness now: an unknown/reaped/recycled leader, or a read another owner's lock refused, cannot vouch
+            # for this number. A witness its owner consumed (None) was released over a tree that owner measured empty.
+            return False if held.get("_ouroboros_group_held", 0) is None else None
         from ouroboros.process_containment import process_group_has_live_members
         if live_groups is not None:
             return live_groups.get(held["_ouroboros_pgid"])
@@ -691,9 +693,7 @@ def _exit_observed(proc, deadline) -> bool:
             return False
     except subprocess.TimeoutExpired:
         return False
-    while (remains := _tree_remains(proc)) is True and deadline is not None and time.monotonic() < deadline:
-        time.sleep(0.05)  # its killed members' exits, until the stop's own deadline
-    return remains is False
+    return awaited_remains(lambda: _tree_remains(proc), _held(proc), deadline) is False
 
 
 def unsettled_tracked_children() -> Optional[dict]:
