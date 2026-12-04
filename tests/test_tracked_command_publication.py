@@ -809,7 +809,12 @@ def test_the_stops_read_spends_only_what_its_deadline_still_allows(monkeypatch):
         clock.now += seconds
 
     def answering(answer):
-        return lambda wait: reads.append((round(clock.now, 3), round(wait, 3))) or answer
+        def read(wait):
+            assert len(reads) < 50, "the read never ends (this clock only moves when it sleeps)"
+            reads.append((round(clock.now, 3), round(wait, 3)))
+            return answer
+
+        return read
 
     monkeypatch.setattr(process_containment, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
     assert process_containment.awaited_remains(answering(True), 0.125) is True
