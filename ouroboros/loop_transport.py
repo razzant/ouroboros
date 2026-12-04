@@ -992,6 +992,9 @@ def _provider_terminal_text(
             kind = "rate_limit" if failure.get("status_code") == 429 else failure.get("failure_code") or "provider_error"
             diagnosis = (provider_failure_hint(accumulated_usage, failure=failure).strip() if reported_failure_cause(failure)
                          else f"A model request ended with {_failure_words(kind)}.")
+            if failure.get("provider_code") == "tool_exchange_refused":  # a 4xx: the deciding record's own, as above
+                from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's quote
+                diagnosis += (provider_failure_hint(accumulated_usage, failure=failure) + TOOL_EXCHANGE_WORDS).rstrip()
             return (f"⚠️ {diagnosis} Any files written so far are preserved."
                     + request_window_fact(accumulated_usage, round_idx=round_idx) + held)
     custody = failure.get("attempt_custody_state")

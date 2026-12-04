@@ -2653,11 +2653,13 @@ def test_an_identical_fresh_fact_takes_no_lock_and_keeps_its_date(data_root, mon
     assert len(taken) == 3 and local_role_order.route_notes(route)[0]["seen"] > older
 
 
+@pytest.mark.parametrize("status", [500, 400, 422])
 def test_a_refused_tool_exchange_keeps_its_words_when_the_fallback_then_does_not_fit(main_call, monkeypatch,  # noqa: F811
-                                                                                     install_http):
-    """Astra (S5 r3, 3.3): Main is a local template that answers the conversation with its tool exchange, in both
-    copies, with a 500 until the call ends; the Fallback is then skipped because the request does not fit its window. The reply and
-    the terminal notice still quote the server and then explain, read from the ended call's own record."""
+                                                                                     install_http, status):
+    """Astra (S5 r3, 3.3; r4, 9): Main is a local template that answers the conversation with its tool exchange, in both
+    copies, with a 500 until the call ends, or with a 400 or 422; the Fallback is then skipped because the request does
+    not fit its window. The reply and the terminal notice still quote the server and then explain, read from the
+    deciding call's own record."""
     from dataclasses import replace
 
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
@@ -2674,7 +2676,7 @@ def test_a_refused_tool_exchange_keeps_its_words_when_the_fallback_then_does_not
     ctx.messages[:] = [*ctx.context_fit_plan.messages_for("max"), *copy.deepcopy(EXCHANGE)]
     _bounded_creates(monkeypatch, gateway, 0)
     server = install_http(_V1("{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant') }}",
-                              500))  # both copies refused, as a template that reads no tool exchange in either
+                              status))  # both copies refused, as a template that reads no tool exchange in either
     text, usage, _trace = _run_denial_loop(ctx, tools, events)
     assert server.answers and (usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}).get("skipped"), "the Fallback did not fit"
     said, words = server.answers[-1][1], local_role_order.TOOL_EXCHANGE_WORDS.strip()
