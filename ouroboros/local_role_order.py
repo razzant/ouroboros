@@ -554,8 +554,9 @@ def note_props(target: Dict[str, Any], doc: Any) -> None:
     """llama.cpp's own ``/props``, read by a send's admission (``llm_ollama._other_program``; no read of its own): a
     template it states takes no tools is kept for the route (``server``, which a refusal never overwrites) with what
     the chat is told once (``template_caution``, carried by an answered send that offered tools,
-    ``llm_ollama.route_notices``); any other verified pair, or another served file or build under the alias, clears
-    that statement. A document that states nothing changes nothing (``server_window.props_tools``)."""
+    ``llm_ollama.route_notices``); any other verified pair, another served file or build under the alias, or another
+    program (``doc`` None) clears that statement and its words to be told; a refusal's evidence stays. A document that
+    states nothing changes nothing (``server_window.props_tools``)."""
     from ouroboros.server_window import props_tools, wanted_ids
 
     served = {**target, "ollama_record": None}  # llama.cpp, also where it replaced a native Ollama just now
@@ -564,9 +565,12 @@ def note_props(target: Dict[str, Any], doc: Any) -> None:
     if tools is False:  # the admission dropped an earlier read's words (``llm_ollama._admit``)
         _keep_fact(served, "tools", {"source": SERVER, "identity": identity})
         target["template_caution"] = template_caution(SERVER, served, identity)
-    elif identity and (held := _facts(fact_key(route)).get("tools") or {}).get("source") == SERVER and (
-            tools or held.get("identity") != identity):
-        _keep_fact(served, "tools")
+    elif doc is None or identity:
+        held = _facts(fact_key(route)).get("tools") or {}
+        if doc is None or tools or held.get("identity") != identity:  # another program, file or build, or tools
+            target.pop("template_caution", None)
+            if held.get("source") == SERVER:
+                _keep_fact(served, "tools")
 
 
 def note_render(target: Dict[str, Any], same: Optional[bool]) -> None:

@@ -301,15 +301,15 @@ def _show(target):
 
 
 def _other_program(target):
-    """Another program's own documented metadata names it; an error or a missing path names nothing. What llama.cpp's
-    own ``/props`` states of the template's tools is kept for the route on the way (``local_role_order.note_props``):
-    a send's admission reads it anyway, a Settings Test or a lookahead keeps nothing."""
+    """Another program's own documented metadata names it; an error or a missing path names nothing. Each program read
+    passes ``local_role_order.note_props`` (llama.cpp's ``/props``; ``None`` for another program, whose read retires a
+    statement it never made); a send's admission reads it anyway, a Settings Test or a lookahead keeps nothing."""
     from ouroboros.server_window import PROGRAM_DOCUMENTS
     for name, path, shaped in PROGRAM_DOCUMENTS:
         status, doc = yield from _metadata(target, path)
         if status == 200 and shaped(doc):
-            if name == "llama.cpp" and not (target.get("settings_test") or target.get("lookahead")):
-                note_props(target, doc)
+            if not (target.get("settings_test") or target.get("lookahead")):
+                note_props(target, doc if name == "llama.cpp" else None)
             return name
     return ""
 

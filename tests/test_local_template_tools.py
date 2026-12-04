@@ -171,9 +171,9 @@ def test_a_statement_read_again_after_the_queue_wait_replaces_the_one_to_be_told
 @pytest.mark.parametrize("after", ["another file and build", "LM Studio"])
 def test_a_statement_read_before_the_queue_wait_says_nothing_of_the_server_after_it(install_http, monkeypatch,
                                                                                    data_root, after):  # noqa: F811
-    """Astra (S5 r2, 4): the read before the wait states no tools; after it the address serves another file and build
-    whose old-format document states nothing, or LM Studio: the answered send carries no "conversation only" words
-    of the earlier read, and no read is added."""
+    """Astra (S5 r2, 4; r3, 3.5): the read before the wait states no tools; after it the address serves another file
+    and build whose old-format document states nothing, or LM Studio: the answered send carries no "conversation
+    only" words of the earlier read, no read is added, and Settings › Models no longer shows that statement."""
     changed, paths = [], []
     old_format = {**_props(tools=True), "model_path": "/models/two.gguf", "build_info": "older",
                   "chat_template_caps": {"supports_tools": True, "supports_tool_calls": True}}
@@ -195,6 +195,42 @@ def test_a_statement_read_before_the_queue_wait_says_nothing_of_the_server_after
     usage = _send()
     assert ("POST", "/v1/chat/completions") in paths and "route_caution" not in usage
     assert paths.count(("GET", "/props")) == 2
+    assert local_role_order.route_notes(_saved_route()) == [], "the statement belonged to the server replaced"
+
+
+def test_a_check_after_the_queue_wait_that_reads_another_llama_cpp_tells_nothing_of_the_first(
+        install_http, monkeypatch, data_root):  # noqa: F811
+    """Astra (S5 r3, 3.4): the admission read llama.cpp A, whose template states no tools; while the send waited,
+    another caller saw native Ollama at the address, so the send's check after the wait reads the address again and
+    finds llama.cpp B with tools. B's tool call comes back without A's "conversation only" words."""
+    from ouroboros import llm_ollama
+
+    phase, native = ["A"], OllamaHTTP()
+
+    def server(request):
+        if phase[0] == "ollama":
+            return native(request)
+        if request.url.path == "/props":
+            return httpx.Response(200, json=_props(tools=phase[0] == "B", model_path=f"/models/{phase[0]}.gguf"))
+        if request.url.path == "/v1/chat/completions":
+            assert json.loads(request.content)["tools"]
+            reply = _chat_completion("ok").json()
+            reply["choices"][0] = {"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [
+                    {"id": "step", "type": "function", "function": {"name": "get_value", "arguments": "{}"}}]}}
+            return httpx.Response(200, json=reply)
+        return httpx.Response(404, json={"error": "not found"})
+
+    install_http(server)
+    target = _compatible_target(monkeypatch, V1)
+
+    def meanwhile():  # an independent caller identified native Ollama at the shared address during the wait
+        phase[0] = "ollama"
+        assert llm_ollama.is_ollama(dict(target), no_proxy=True, before_send=True)
+        phase[0] = "B"
+    _queued(monkeypatch, meanwhile)
+    usage = _send()
+    assert "route_caution" not in usage and local_role_order.route_notes(_saved_route()) == []
 
 
 def test_a_forced_finals_lookahead_keeps_no_fact_and_the_admitted_send_does(install_http, monkeypatch,
