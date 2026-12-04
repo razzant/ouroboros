@@ -2342,6 +2342,46 @@ def test_a_route_that_keeps_refusing_a_tool_exchange_ends_in_its_words_once(tmp_
     assert _seen(local_role_order.route_notes(_saved_route())) == [("tools", "server", "refusal")]
 
 
+@pytest.mark.parametrize("later", [None, 401])
+@pytest.mark.parametrize("status", [400, 500])
+def test_a_turn_ended_by_a_refused_tool_exchange_quotes_the_server_and_then_explains(
+        tmp_path, monkeypatch, install_http, data_root, status, later):  # noqa: F811
+    """Astra (S5 r2, 3): a whole turn on a strict real template that refuses the conversation with its tool exchange
+    until the call ends: the reply and the terminal notice quote the server and then give the same explanation for
+    the final 5xx as for the 400; a later different cause (a 401 on the last sends) keeps its own words."""
+    import queue
+
+    from ouroboros import loop, loop_llm_call
+    from ouroboros.tools.registry import ToolRegistry
+
+    server = _V1(STRICT, status)
+    install_http(lambda request: (httpx.Response(later, json={"error": {"code": later, "message": "Invalid API key",
+                                                                        "type": "authentication_error"}})
+                                  if later and request.url.path == "/v1/chat/completions" and len(server.answers) >= 2
+                                  else server(request)))
+    _compatible_target(monkeypatch, V1)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai-compatible::mock-model")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_args: 0)
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry._ctx.is_direct_chat = registry._ctx.exact_model_route = True
+    registry._ctx.task_model_override = "openai-compatible::mock-model"
+    call = {"id": "work-1", "type": "function", "function": {"name": "get_value", "arguments": "{}"}}
+    rows = [{"role": "system", "content": "System"}, {"role": "user", "content": "First"},
+            {"role": "user", "content": "Continue"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "work-1", "name": "get_value", "content": "42"}]
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="t", root_task_id="t", global_limit_usd=100)):
+        answer, usage, _trace = loop.run_llm_loop(rows, registry, LLMClient(api_key="unused"), tmp_path,
+                                                  lambda *_a, **_kw: None, queue.Queue(), task_id="t",
+                                                  drive_root=tmp_path, event_queue=queue.Queue())
+    said, words = server.answers[0][1], local_role_order.TOOL_EXCHANGE_WORDS.strip()
+    for text in (answer, usage.get("terminal_provider_notice", "")):
+        if later:
+            assert words not in text and "Invalid API key" in text
+        else:
+            assert said in text and words in text and text.index(said) < text.index(words), text
+
+
 def _answered(status, body, base_url=V1):
     """The SDK's error for a server's own answer ``status`` with ``body``."""
     import openai
