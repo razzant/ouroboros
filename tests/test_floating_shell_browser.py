@@ -1,6 +1,7 @@
 """Approved floating shell on the real SPA, with isolated HTTP/WS fixture data."""
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -784,10 +785,11 @@ EXIT_DROP = """async ([leave, follow]) => {
 
 @pytest.mark.parametrize("follow", [False, True], ids=["to-main", "to-another-project"])
 def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown(shell_ui, follow):
-    """While a Project room leaves for Main (Close), it is inert but not yet hidden as the panel slides away: a file
-    released over the bar then is Main's, the room the person is in, the drop is cancelled, and the leaving room takes
-    nothing, so no draft is left where nobody can reach it. A Project that replaces it in the panel keeps the bar and
-    takes the file (the room it replaces is hidden at once). A settled Project takes its drop (the case above)."""
+    """While a Project room leaves for Main (Close), it is inert but not yet hidden as the panel slides away, and its bar
+    still takes the pointer (so a repeated press at its × stays its own, below): a file released over the bar then is
+    refused, the drop cancelled so the browser never opens it, and nobody stages it, so no draft is left where nobody can
+    reach it. A Project that replaces it in the panel takes the file (the room it replaces is hidden at once). A settled
+    Project takes its drop (the case above)."""
     page = shell_ui["new_page"](viewport={"width": 1440, "height": 844}, has_touch=False)
     Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project"),
                                                               43: _addressed(43, "Other")})
@@ -806,10 +808,72 @@ def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown
     drop = facts["drop"]
     leaving = {"inert": False, "hidden": True} if follow else {"inert": True, "hidden": False}
     assert drop and drop["during"] == leaving and "cancelled" in drop, ("the case: a drop as the room leaves", facts)
-    taker = [room for room, each in drop["rooms"].items() if room not in ("page-chat", drop["outgoing"])] if follow else ["page-chat"]
+    taker = [room for room, each in drop["rooms"].items() if room not in ("page-chat", drop["outgoing"])] if follow else []
     assert drop["cancelled"] == [True, True, True], ("the drop is the page's own, never the browser's", facts)
     assert drop["rooms"][drop["outgoing"]] == {"staged": 0, "armed": False}, ("the leaving room takes nothing", facts)
-    assert [room for room, each in drop["rooms"].items() if each["staged"]] == taker, ("the room shown takes it", facts)
+    assert [room for room, each in drop["rooms"].items() if each["staged"]] == taker, (
+        "a Project that follows takes it; to Main nobody does", facts)
+    assert not any(each["armed"] for each in drop["rooms"].values()) or follow, ("no room shows a drop state", facts)
+
+
+# Presses that land in Main while a Project leaves it: the room and the control each click reached, and the socket's
+# command frames.
+CLICKS = """() => { window.__clicks = []; addEventListener('click', (event) => { const button = event.target.closest?.('button');
+    window.__clicks.push({ room: event.target.closest?.('#page-chat, #project-panel')?.id || null,
+        control: button?.id || button?.dataset?.chatCommand || button?.className || null }); }, true); }"""
+
+
+@pytest.mark.parametrize("how", ["second-tap", "registry-removal"])
+@pytest.mark.parametrize("width,height,touch", [(390, 844, True), (844, 722, False)], ids=["phone", "docked-844"])
+def test_a_press_at_a_leaving_projects_close_never_reaches_mains_panic(shell_ui, how, width, height, touch):
+    """Main's Panic (or another control of its bar) stands under a Project's × once the Project is gone. While the room
+    leaves its bar keeps its presses, so a second press at × as the Project fades, or one press there right after the
+    Project was removed elsewhere, ends on the leaving Close: no command is sent and nothing of Main is pressed. Main's
+    settled Panic still sends its command, once (the fixture's socket)."""
+    page = shell_ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
+    transport = Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"),
+                                                                         42: _addressed(42, "Project")})
+    facts = {"engine": shell_ui["engine"], "how": how, "width": width}
+    sent = []
+    press = page.touchscreen.tap if touch else page.mouse.click
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
+        page.wait_for_selector("#project-panel.open .chat-message-reply")
+        page.wait_for_timeout(600)
+        page.evaluate(CLICKS)
+        transport.sockets[-1].on_message(lambda raw: sent.append(json.loads(raw)))
+        box = page.locator("#project-panel-close").bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        if how == "second-tap":  # a finger's second tap 60 ms later; a mouse's double click
+            if touch:
+                press(x, y)
+                page.wait_for_timeout(60)
+            else:
+                page.mouse.dblclick(x, y, delay=30)
+        else:
+            transport.projects = [{**PROJECT, "lifecycle": "deleting"}, OTHER_PROJECT]
+            transport.send({"type": "projects_changed"})
+            page.wait_for_function("""() => { const panel = document.querySelector('#project-panel');
+                return !panel.hidden && !panel.classList.contains('open') && panel.querySelector('.chat-instance-panel')?.inert; }""",
+                                   polling="raf")
+        if how == "registry-removal" or touch:
+            press(x, y)
+        page.wait_for_timeout(400)
+        facts["leaving"] = {"clicks": page.evaluate("window.__clicks.splice(0)"), "panic": [f for f in sent if f.get("cmd") == "/panic"]}
+        page.wait_for_function("() => document.querySelector('#project-panel').hidden")
+        panic = page.locator('#page-chat [data-chat-command="panic"]:visible').first.bounding_box()
+        press(panic["x"] + panic["width"] / 2, panic["y"] + panic["height"] / 2)
+        page.wait_for_timeout(400)
+        facts["settled"] = {"panic": [f for f in sent if f.get("cmd") == "/panic"]}
+    finally:
+        record(f"room-bar-leaving-close-{how}-{width}-{shell_ui['engine']}", facts)
+        page.close()
+    leaving = facts["leaving"]
+    assert leaving["panic"] == [], ("no command from a press at a leaving Project's ×", facts)
+    assert [c for c in leaving["clicks"] if c["room"] == "page-chat"] == [], ("nothing of Main is pressed", facts)
+    assert len(facts["settled"]["panic"]) == 1, ("Main's settled Panic sends its command once", facts)
 
 
 WIDE_LANE = """async (dir) => { const root = document.documentElement, feed = document.getElementById('chat-messages');

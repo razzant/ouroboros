@@ -888,11 +888,24 @@ test('bindComposerFileTargets stages pasted images and dropped files', () => {
     assert.equal(staged.length, 2);
     assert.equal(staged[1].name, 'dropped.txt');
 
-    // A room kept hidden (a Project room behind the one shown in the same panel) takes no drag.
+    // A room kept hidden (a Project room behind the one shown in the same panel) takes no drag, and an outline it had
+    // goes: the room shown handles the event.
+    page.fire('dragenter', fileDrag());
+    assert.ok(inputArea.classes.has('drag-active'));
     page.hidden = true;
     page.fire('dragenter', { preventDefault() { throw new Error('a hidden room keeps the default'); }, dataTransfer: { types: ['Files'] } });
     assert.ok(!inputArea.classes.has('drag-active'));
     page.hidden = false;
+    // A leaving room (inert, not yet hidden) refuses the file: the drop is cancelled, nothing staged, no outline.
+    page.inert = true;
+    let cancelled = 0;
+    const refused = (files = []) => ({ preventDefault() { cancelled += 1; }, dataTransfer: { types: ['Files'], files, dropEffect: '' } });
+    for (const type of ['dragenter', 'dragover']) page.fire(type, refused());
+    page.fire('drop', refused([new File(['z'], 'refused.txt', { type: 'text/plain' })]));
+    assert.equal(cancelled, 3);
+    assert.equal(staged.length, 2);
+    assert.ok(!inputArea.classes.has('drag-active'));
+    page.inert = false;
 
     // A drag carrying no files is not ours: never captured, never armed.
     page.fire('dragenter', {

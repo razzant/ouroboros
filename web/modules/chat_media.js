@@ -229,35 +229,23 @@ export function bindComposerFileTargets({ page, inputArea, input, stagePendingFi
 
     const room = page.closest?.('.project-panel') || page;
     const listening = new AbortController();
-    const dragged = (event) => isFileDrag(event) && !page.hidden;
+    // A file drag by the room's state. Shown, the room takes it: its outline while the file is over it, the file staged
+    // on the drop. Leaving (inert, not yet hidden: its bar still stands under the pointer), it refuses the file but
+    // keeps the browser from opening it. Hidden, another room is shown and takes it. A room away keeps no drag outline.
     let fileDragDepth = 0;
-    function setFileDragActive(active) {
-        inputArea.classList.toggle('drag-active', Boolean(active));
-    }
-    room.addEventListener('dragenter', (event) => {
-        if (!dragged(event)) return;
-        event.preventDefault();
-        fileDragDepth += 1;
-        setFileDragActive(true);
+    const on = (type, depth) => room.addEventListener(type, (event) => {
+        if (!isFileDrag(event)) return;
+        if (!page.hidden && type !== 'dragleave') event.preventDefault();
+        const shown = !page.hidden && !page.inert;
+        fileDragDepth = shown ? depth(fileDragDepth) : 0;
+        inputArea.classList.toggle('drag-active', fileDragDepth > 0);
+        if (shown && type === 'dragover' && event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+        if (shown && type === 'drop') stagePendingFiles(event.dataTransfer?.files || []);
     }, { signal: listening.signal });
-    room.addEventListener('dragover', (event) => {
-        if (!dragged(event)) return;
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-        setFileDragActive(true);
-    }, { signal: listening.signal });
-    room.addEventListener('dragleave', (event) => {
-        if (!dragged(event)) return;
-        fileDragDepth = Math.max(0, fileDragDepth - 1);
-        if (fileDragDepth === 0) setFileDragActive(false);
-    }, { signal: listening.signal });
-    room.addEventListener('drop', (event) => {
-        if (!dragged(event)) return;
-        event.preventDefault();
-        fileDragDepth = 0;
-        setFileDragActive(false);
-        stagePendingFiles(event.dataTransfer?.files || []);
-    }, { signal: listening.signal });
+    on('dragenter', (n) => n + 1);
+    on('dragover', (n) => Math.max(n, 1));
+    on('dragleave', (n) => Math.max(0, n - 1));
+    on('drop', () => 0);
     return () => listening.abort();
 }
 
