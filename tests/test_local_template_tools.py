@@ -689,6 +689,33 @@ def test_a_new_manifests_statement_is_dated_the_day_it_was_read(install_http, mo
 
 
 
+def test_two_reads_of_one_new_manifest_that_state_the_same_facts_both_converse(install_http, monkeypatch,
+                                                                                 data_root):  # noqa: F811
+    """Astra (S5 r4, 10): a tool-less tag selects a new manifest; a second chat reads it too and publishes the same
+    statement first, a moment earlier. The first chat's publication finds the same facts with another date and adopts
+    the saved row: both converse without the catalogue, as with one read."""
+    from ouroboros import llm_ollama
+
+    server = install_http(_Ollama(["completion"], reply=lambda body: httpx.Response(400, json={
+        "error": "registry.ollama.ai/library/mock-model:latest does not support tools"}) if body.get("tools") else completed()))
+    _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    server.shown["manifests"] = [{"digest": "sha256:manifest-b", "selected": True}]
+    remember, nested = llm_ollama._remember, []
+
+    def publish(target, row):
+        if row.get("selected") == "sha256:manifest-b" and not nested:
+            nested.append("started")
+            nested.append(_send(tools_optional=True))  # the other chat's read publishes first
+        return remember(target, row)
+    monkeypatch.setattr(llm_ollama, "_remember", publish)
+    server.posts.clear()
+    _send(tools_optional=True)
+    record = next(iter((ce._read(ce.canonical_evidence_root()).get("native_protocols") or {}).values()))
+    assert nested and len(server.posts) == 2 and not any(post.get("tools") for post in server.posts)
+    assert record["selected"] == "sha256:manifest-b" and record["tools"] is False
+
+
 def test_a_tag_removed_and_restored_converses_again(install_http, monkeypatch, data_root):  # noqa: F811
     """Astra (S5 r3, 3.7): a tool-less tag converses, is removed (Ollama's own 404 for the model, while ``/api/ps``
     still names the old runner), and is restored: the 404 keeps the confirmed window and leaves the tools statement due

@@ -80,9 +80,9 @@ def _remember(target, record):
             # different observation time. Adopt its saved row, not our unsaved date.
             # The unchanged prior row is not evidence of a successful refresh.
             held = (ce._read(root).get("native_protocols") or {}).get(identity)
-            shown_at = held.get("shown_at") if isinstance(held, dict) else None
-            if not (shown_at and record.get("shown_at") and held != previous
-                    and held == {**record, "shown_at": shown_at}):
+            dates = {key: held[key] for key in ("shown_at", "tools_at") if key in held} if isinstance(held, dict) else {}
+            shown_at = dates.get("shown_at")  # the same facts read a moment apart: either date (and its tools date)
+            if not (shown_at and record.get("shown_at") and held != previous and held == {**record, **dates}):
                 raise OllamaRouteUnsettledError("Ollama route evidence could not be saved; request not sent")
             record = held
         with _identity_lock:
