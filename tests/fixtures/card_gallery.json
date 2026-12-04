@@ -6235,6 +6235,7 @@
                 "visible": true
               },
               "title": "",
+              "tool_count": 0,
               "type": "instruction",
               "version": "1.0.0",
               "widget_title": ""
