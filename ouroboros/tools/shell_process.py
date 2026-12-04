@@ -472,9 +472,9 @@ _GENUINE_POPEN = subprocess.Popen  # the stdlib class itself: a test's patched n
 class _RetainedPopen(subprocess.Popen):
     """Return the root's status without relinquishing its POSIX group identity.
 
-    waitid(WNOWAIT) leaves the exited leader waitable: its PID cannot be
-    recycled while this owner retains it. The same Popen waits/communicates
-    and returns the same status; only whole-tree retirement consumes it.
+    waitid(WNOWAIT) leaves the exited leader waitable: its PID cannot be recycled while this owner retains it. The
+    same Popen waits/communicates and returns the same status. Whole-tree retirement consumes it, after measuring
+    the tree empty; so does the finalizer of a handle nobody holds, which measures nothing and proves nothing.
     """
 
     def __init__(self, *args, **kwargs):
