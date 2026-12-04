@@ -944,6 +944,8 @@ def _record_llm_call_error(
                        ("_last_llm_provider_code", classification.provider_code)):
         if value:
             ctx.accumulated_usage[key] = value
+    if not classification.provider_code:  # an earlier failure's code never words this one (``provider_recovery_hint``)
+        ctx.accumulated_usage.pop("_last_llm_provider_code", None)
     stamp_substitutions(ctx.accumulated_usage, error)
     ctx.accumulated_usage.update(execution_status="infra_failed", reason_code="llm_api_error")
     if classification.kind == "context_overflow":

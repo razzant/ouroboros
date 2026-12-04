@@ -690,8 +690,8 @@ def test_a_terminal_names_its_rounds_last_sent_failure(rows, cause):
     assert terminal_display_cause(usage, 2) == cause
 
 
-def _record_display(monkeypatch, error):
-    events, usage = [], {"execution_id": "exec"}
+def _record_display(monkeypatch, error, usage=None):
+    events, usage = [], {"execution_id": "exec"} if usage is None else usage
     monkeypatch.setattr(loop_llm_call, "append_jsonl", lambda _, event, **kw: events.append(event) or True)
     monkeypatch.setattr(loop_llm_call, "has_log_sink", lambda: True)
     monkeypatch.setattr(loop_llm_call, "canonical_owner_root", lambda *args, **kw: Path(".").resolve())
@@ -1017,3 +1017,18 @@ def test_a_local_template_that_refused_the_tool_exchange_ends_the_turn_in_its_wo
                                    "template may be unable to read these messages.") and "only converse" not in text
     other = provider_terminal_fallback_text({**usage, "_last_llm_provider_code": "invalid_request_error"}, **flags)
     assert TOOL_EXCHANGE_WORDS.strip() not in other and "rejected as invalid for this route" in other
+
+
+def test_a_later_refusal_without_a_code_keeps_no_earlier_code(monkeypatch):
+    """Neon (S5 r1): a typed tool-exchange refusal followed in the same task by an unrelated HTTP 400 that names no
+    code: the later failure's own class decides the words, never the earlier code."""
+    from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS
+
+    first, second = RuntimeError("template refused"), RuntimeError("invalid request payload")
+    first.status_code = second.status_code = 400
+    first.tool_exchange_refused = True
+    usage, _ = _record_display(monkeypatch, first)
+    assert usage["_last_llm_provider_code"] == "tool_exchange_refused"
+    _record_display(monkeypatch, second, usage)
+    assert "_last_llm_provider_code" not in usage and usage["_last_llm_error_kind"] == "bad_request"
+    assert loop_transport.provider_recovery_hint(usage) != TOOL_EXCHANGE_WORDS
