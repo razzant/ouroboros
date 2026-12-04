@@ -66,6 +66,10 @@ import json
 from typing import Any
 
 from ouroboros.usage_accounting import PhysicalAttemptPreparationFailed
+# The typed field-refusal reader lives with the other provider-answer readers, outside the llm_* leaf graph.
+from ouroboros.size_refusal import (  # noqa: F401 -- re-exported for the loop and its tests
+    _STATUSLESS_FORMAT_CODE, UNREPAIRABLE_FIELD_CODES, request_parameter_refusal,
+)
 
 from ouroboros import config
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -209,37 +213,6 @@ def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = 
                 and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
             or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage)
             or unrepairable_field_refused(accumulated_usage, compare_output_limit=compare_output_limit))
-
-
-# Invalid continuation has its own wire repair; a bare status code is not a parameter refusal.
-UNREPAIRABLE_FIELD_CODES = frozenset({"unsupported_parameter", "unsupported_value", "invalid_parameter", "invalid_value"})
-_STATUSLESS_FORMAT_CODE = "invalid_request_error"
-_OUTPUT_FIELDS = ("max_completion_tokens", "max_tokens", "max_output_tokens")
-
-
-def request_parameter_refusal(error: Any) -> tuple[str, str]:
-    """Only typed evidence; absence of a named, comparable output field does not undo the rejection."""
-    from ouroboros._usage_response import provider_failure_payload
-    from ouroboros.llm_claudexor import ClaudexorModelError
-
-    if isinstance(error, ClaudexorModelError):
-        # The wrapper's established vendor type preserves its own classification; display-only fields grant nothing.
-        code, param = error.type, (error.problem.get("context") or {}).get("parameter")
-        if (code == _STATUSLESS_FORMAT_CODE and error.code == "provider_failed" and not error.status_code
-                and not error.retryable and getattr(error, "provider_response_received", False) is True
-                and getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "settled"):
-            return code, ""  # a received format refusal names no field that a wire repair may change
-    else:
-        body = provider_failure_payload(error) if isinstance(error, BaseException) else error
-        node = body.get("error", body) if isinstance(body, dict) else {}
-        node = node if isinstance(node, dict) else {}
-        code = node.get("code") or getattr(error, "code", None)
-        if isinstance(error, dict) and type(code) is int:
-            code = node.get("type") if code in (400, 422) else None  # translated Responses terminal
-        param = node.get("param") or getattr(error, "param", None)
-    if not isinstance(code, str) or code not in UNREPAIRABLE_FIELD_CODES:
-        return "", ""
-    return code, param if code != "unsupported_parameter" and param in _OUTPUT_FIELDS else ""
 
 
 def stamp_parameter_refusal(failure: dict, code: str | None, limit: dict | None) -> None:

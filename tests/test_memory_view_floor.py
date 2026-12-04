@@ -562,12 +562,16 @@ def test_lows_target_never_counts_the_windows_cut_of_my_humans_words():
     assert floor["steps"]["F7"] == 1 and floor["target_missed"]  # 24,464 left beside the rest: the window's cut
     assert floor["by_budget"] == 0
     # At the boundary the range the window adds is priced as the window's too: four rows and the range fit the
-    # physical room exactly, so a fifth row keeps its words (Astra's case).
+    # physical room exactly, so a fifth row keeps its words (Astra's case). The exact room moved from 225,983 when
+    # #4798 printed the room's stored moments in UTC with Z (2 tokens more); one token less room addresses the fifth too.
     rows = [{**syn.spoken(i, "human", 8_000), "owner_side": True} for i in range(8)]
     snap = syn.snapshot(room_facts=syn.room("1", lane1=rows))
     edge = mf.render_view_for_mode(snap, mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
-                                   output_reserve=65_536, ratio=1, non_memory_tokens=225_983).facts["floor"]
+                                   output_reserve=65_536, ratio=1, non_memory_tokens=225_981).facts["floor"]
     assert (edge["steps"]["F7"], edge["steps"]["F7a"], edge["by_budget"]) == (4, 1, 0)
+    over = mf.render_view_for_mode(snap, mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
+                                   output_reserve=65_536, ratio=1, non_memory_tokens=225_982).facts["floor"]
+    assert (over["steps"]["F7"], over["steps"]["F7a"], over["by_budget"]) == (5, 1, 0)
 
 
 def test_a_max_start_keeps_my_humans_words_while_its_books_are_whole():
