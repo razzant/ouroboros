@@ -476,7 +476,7 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
     if pointer is None:
         return None
     try:
-        contents, walked = ({}, "") if last else start_view(plan, pointer)  # last: no walk, the passes' view: the smallest request
+        contents, walked = start_view(plan, pointer)
     except Exception as error:  # a walk that failed ends no round (Opus r13, N1): the pointer goes out all the same
         if not isinstance(error, MinimumViewUnfit):
             log.warning("The send-time pointer's walk failed; the view its count admitted stays", exc_info=True)
@@ -546,13 +546,18 @@ def project_start_input(ctx: Any, last: bool = False) -> bool:
     """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
     beside a view its start admitted or planned without the round's own lines (``_send_pointer_start``), with the view the
     start walks for that pointer (``exact_input_delivery``, #1527): delivered like a wake's source
-    (``loop_model_call._project_wake_input``), then the passes (``last``: after them), its reply following that view
-    (``loop_model_call._recover_context_overflow``). The round's call context ``ctx`` is changed in place."""
+    (``loop_model_call._project_wake_input``), then the passes, its reply following that view
+    (``loop_model_call._recover_context_overflow``); or, ``last``, for the next round, where this round's own size
+    refusal would end it with nothing sent (``loop.run_llm_loop``). The round's call context ``ctx`` is changed in place."""
     from ouroboros import loop
-    from ouroboros.loop_model_call import _adopt_view_facts
+    from ouroboros.loop_model_call import CONTEXT_REFUSAL_ROUND_KEY, _adopt_view_facts
     from ouroboros.transcript_prefix import rewrite_view
     from ouroboros.usage_accounting import invalidate_task_cache_splits
 
+    if last and (ctx.accumulated_usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx  # as ``renew_after_refusal`` reads it
+                 or ctx.accumulated_usage.get("_pending_transport_outcome")  # no new generation over an unknown outcome
+                 or ctx.context_fit_plan is not ctx.tools._ctx.context_fit_plan):  # the round's own view still acts
+        return False  # the last rescue serves only a round its own size refusal would end with nothing sent
     if (index := unconsumed_input(ctx.messages, ctx.context_fit_plan, ctx.accumulated_usage, ctx.tools._ctx)) is None:
         return False  # consumed history, never rewritten
     root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)

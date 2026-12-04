@@ -1168,16 +1168,22 @@ def _counted_just_under(counted, witness, usable):
     return tokens
 
 
-def _first_round(env, task, plan, monkeypatch):
-    """The plan's first Main round as the capacity lane runs the product's own (``first_round``), sent at the effort
-    its start was planned for, as a task's own first round is (``agent._prepare_task_context`` plans at the effort
-    ``run_llm_loop`` then sends at; a count is its own request's alone, effort included): a stub server answers
-    whatever reaches it and generates nothing. Returns its answer, the passes' checkpoints, what was sent and the
-    round's context."""
-    from ouroboros import agent_dispatch, context_health
-    from ouroboros.llm import LLMClient
+def _task_tools(env, task):
+    """The task's tool registry bound to its context, as a worker binds it."""
     from ouroboros.tools.registry import ToolContext, ToolRegistry
-    from scripts.nano_reference_capacity import first_round
+
+    registry = ToolRegistry(env.repo_dir, env.drive_root)
+    registry.set_context(ToolContext(
+        repo_dir=env.repo_dir, drive_root=env.drive_root, task_id=task["id"], current_chat_id=1,
+        current_task_type="task", task_metadata=dict(task.get("metadata") or {}), is_direct_chat=False))
+    return registry
+
+
+def _served_task(env, task, monkeypatch):
+    """A stub local server that answers whatever reaches it and generates nothing, beside the task's tools: ``(its
+    client, the registry, what was sent)``."""
+    from ouroboros import context_health
+    from ouroboros.llm import LLMClient
 
     sent, llm = [], LLMClient(api_key="unused")
     reply = {"choices": [{"message": {"role": "assistant", "content": "Reply."}}],
@@ -1187,12 +1193,21 @@ def _first_round(env, task, plan, monkeypatch):
     client = SimpleNamespace(base_url="http://127.0.0.1:1/v1", chat=SimpleNamespace(completions=completions))
     monkeypatch.setattr(llm, "_get_local_client", lambda: client)  # the SDK names its server, as a live one does
     monkeypatch.setattr(context_health, "_stray_server_note", lambda *_args: "")
+    return llm, _task_tools(env, task), sent
+
+
+def _first_round(env, task, plan, monkeypatch):
+    """The plan's first Main round as the capacity lane runs the product's own (``first_round``), sent at the effort
+    its start was planned for, as a task's own first round is (``agent._prepare_task_context`` plans at the effort
+    ``run_llm_loop`` then sends at; a count is its own request's alone, effort included): a stub server answers
+    whatever reaches it and generates nothing. Returns its answer, the passes' checkpoints, what was sent and the
+    round's context."""
+    from ouroboros import agent_dispatch
+    from scripts.nano_reference_capacity import first_round
+
+    llm, registry, sent = _served_task(env, task, monkeypatch)
     monkeypatch.setattr(agent_dispatch, "_initial_effort_for", lambda *_args: plan.start_reasoning_effort)
-    registry = ToolRegistry(env.repo_dir, env.drive_root)
-    ctx = ToolContext(repo_dir=env.repo_dir, drive_root=env.drive_root, task_id=task["id"], current_chat_id=1,
-                      current_task_type="task", task_metadata=dict(task.get("metadata") or {}), is_direct_chat=False)
-    registry.set_context(ctx)
-    call, message, passes = first_round(llm, registry, ctx, plan, [], task, env.drive_root)
+    call, message, passes = first_round(llm, registry, registry._ctx, plan, [], task, env.drive_root)
     return message, passes, sent, call
 
 
@@ -1712,46 +1727,37 @@ def test_a_pointer_walk_that_fails_sends_the_pointer_in_the_view_its_count_admit
     assert "pointer's walk failed" in caplog.text and "could not be written" in caplog.text
 
 
-def _later_words(monkeypatch, words):
-    """My human's later words waiting in the regular queue: drained into the round before its first send by the
-    product's own drain (``loop_round_limits._drain_incoming_messages``, the round top's). Returns their text."""
-    import queue
-
-    from ouroboros import loop_round_limits
-
+def _later_words(words):
+    """My human's later words, written before the start's first send: ``(the text the task's own queue holds, the
+    row a request carries it in)``. ``_first_turn`` leaves the text in that queue and the round top drains it, the
+    product's own way (``loop_round_limits._drain_incoming_messages``)."""
     text = "Owner-revision." + " detail" * words + " End-revision."
-    pending, call_round = queue.Queue(), loop._call_round_model
-    pending.put({"text": text, "source": "web", "client_message_id": "later-owner-words"})
-
-    def drained(call):
-        loop_round_limits._drain_incoming_messages(call.messages, pending, call.drive_root, call.task_id,
-                                                   call.event_queue, set(), owner_ctx=call.tools._ctx)
-        return call_round(call)
-
-    monkeypatch.setattr(loop, "_call_round_model", drained)
-    return text
+    return text, "[Message from my human]: " + text
 
 
 def _count_planned_edge_start(routes, monkeypatch, tmp_path, **memory):
-    """A cold ordinary local owner-Nano start (``_seeded(**memory)``) its own count admitted whole near the window's
-    edge, with no exact receipt: a probe plan prices the frame, so the tokenizer's density lands the view about 3 000
+    """A cold ordinary local owner-Nano start (``_seeded(**memory)``), planned as the agent plans a task, with the
+    Nano schemas its turn sends (``_first_turn``), which its own count admitted whole near the window's edge, with no
+    exact receipt: a probe plan at density 1.0 prices the request, so the tokenizer's density lands it about 3 000
     tokens under the usable input whatever the frame's size. ``(env, core, task, lines, plan, usable, counted,
     counts)``: every request the instance counts from here on, and its count."""
     from ouroboros.context_input_selection import EXACT_VIEW_KEY
+    from ouroboros.tool_policy import initial_tool_schemas
 
     local, _remote, _foreign = routes
     env, core, task, lines = _seeded(tmp_path, **memory)
+    tools = initial_tool_schemas(_task_tools(env, task), context_mode="nano")
     _instance(monkeypatch, _exact(_uniform([], 1.0), window=80_000), window=80_000)
-    probe = _start(env, core, task, local)()
-    usable, view = probe.window_record.usable, probe.projection("nano").estimated_tokens
+    probe = _start(env, core, task, local, tools=tools)()
+    usable, request = probe.window_record.usable, probe.projected_tokens_with_tools("nano", tools, provider="local")
     counted, counts = [], []
-    tokens = _uniform(counted, (usable - 3_000) / view)
+    tokens = _uniform(counted, (usable - 3_000) / request)
     _instance(monkeypatch, _exact(lambda payload: counts.append(tokens(payload)) or counts[-1], window=80_000),
               window=80_000)
-    plan = _start(env, core, task, local)()
+    plan = _start(env, core, task, local, tools=tools)()
     assert plan.cold_sample and len(counted) == 1 and plan.projection("nano").user_content_json is None
-    assert usable - 6_000 < plan.projection("nano").calibrated_tokens <= usable  # whole by its own count, near the edge
-    assert EXACT_VIEW_KEY not in plan.projection("nano").memory_facts
+    assert usable - 6_000 < plan.projected_tokens_with_tools("nano", tools, provider="local") <= usable  # near the edge
+    assert EXACT_VIEW_KEY not in plan.projection("nano").memory_facts  # whole by its own count, no receipt
     return env, core, task, lines, plan, usable, counted, counts
 
 
@@ -1760,15 +1766,21 @@ MEMORY_PASSES = ["+".join(steps) for steps in REFUSAL_PASSES]  # each memory pas
 
 def _recovery_order(monkeypatch):
     """A refused send's recovery as it runs, in order: each memory pass applied, by its name, and each try of the
-    exact input pointer as ``("pointer", its arm, whether the input moved)``: no arm is the receipt's, before the
-    passes; ``{"last": True}`` the last rescue of a start planned by its own count."""
+    exact input pointer as ``("pointer", its arm, whether the input moved)``: no arm is the receipt's, inside the
+    round's own recovery and before the passes; ``{"last": True}`` the last rescue the loop tries where its round
+    would otherwise end with nothing sent."""
     from ouroboros import context_input_selection as selection, loop_model_call
 
     order, apply, move = [], loop_model_call._apply_refusal_pass, selection.project_start_input
+
+    def pointer(call, **arm):
+        order.append(("pointer", arm, move(call, **arm)))
+        return order[-1][2]
+
     monkeypatch.setattr(loop_model_call, "_apply_refusal_pass", lambda call, steps, *args, **kw: order.append(
         "+".join(steps)) or apply(call, steps, *args, **kw))
-    monkeypatch.setattr(selection, "project_start_input", lambda call, **arm: order.append(
-        ("pointer", arm, move(call, **arm))) or order[-1][2])
+    monkeypatch.setattr(selection, "project_start_input", pointer)  # the round's own recovery reads it there
+    monkeypatch.setattr(loop, "project_start_input", pointer)  # and the loop holds its own name for the last rescue
     return order
 
 
@@ -1778,46 +1790,96 @@ def _pointer_source(sent):
     return json.loads(pointer.rsplit("\n", 1)[1])
 
 
+def _first_turn(env, task, plan, monkeypatch, *, said=None, switch=None):
+    """The plan's first turn through the product's own loop (``loop.run_llm_loop``), as a worker runs a task in the
+    owner's Nano mode whose start ``_count_planned_edge_start`` planned, at the effort it was planned for,
+    on the stub server of ``_first_round``. ``said``: my human's later words, waiting in the task's own queue.
+    ``switch``: another local model the round is switched to before its first send, by the product's one-shot switch
+    (the task's own route stays its primary). Returns the turn's answer, its usage, what was sent, the checkpoints
+    and the task's context."""
+    import queue
+
+    llm, registry, sent = _served_task(env, task, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "nano")
+    ctx, messages, pending, events = registry._ctx, plan.messages_for(plan.initial_mode), queue.Queue(), queue.Queue()
+    ctx.context_fit_plan, ctx.active_context_mode, ctx.messages = plan, plan.initial_mode, messages
+    ctx.task_model_override, ctx.task_use_local_override = plan.model, True
+    if switch:
+        ctx.active_model_override, ctx.active_use_local_override = switch, True
+    if said:
+        pending.put({"text": said, "source": "web", "client_message_id": "later-owner-words"})
+    logs = env.drive_root / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    answer, usage, _trace = loop.run_llm_loop(
+        messages, registry, llm, logs, lambda *_args, **_kwargs: None, pending, task_type="task", task_id=task["id"],
+        event_queue=events, initial_effort=plan.start_reasoning_effort, drive_root=env.drive_root)
+    kinds = []
+    while not events.empty():  # each emitted event's data, or the event itself, as the lane's ``first_round`` reads them
+        event = events.get_nowait()
+        data = event.get("data") if isinstance(event, dict) and isinstance(event.get("data"), dict) else event
+        kinds += [data["checkpoint_kind"]] if isinstance(data, dict) and data.get("checkpoint_kind") else []
+    return answer, usage, sent, kinds, ctx
+
+
+def _one_pointer_went(env, core, task, sent, said, ctx, *, as_walked=True):
+    """One request went, and it carries the task behind its exact input pointer in the view walked for that pointer
+    (``as_walked``: sent as the walk left it, no pass of the next round between): the task readable whole from its
+    source, my human's later words whole in one row typed as theirs, no exact receipt invented. Returns its text."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
+    from ouroboros.context_input_selection import EXACT_VIEW_KEY, SENT_POINTER_KEY
+
+    [request] = sent
+    text = _flat(request["messages"])
+    assert json.loads(core.user_content_json) not in text and "[Exact task input source]" in text
+    assert read_actor_source_bytes(env.drive_root, task["id"], _pointer_source(request)) == core.user_content_json.encode()
+    assert [row["content"] for row in request["messages"] if row["role"] == "user"].count(said) == 1  # whole, on the wire
+    assert [row.get(HOST_CONTEXT_KIND_KEY) for row in ctx.messages if row.get("content") == said] == [OWNER_WORDS_KIND]
+    view = ctx.context_fit_plan.projection("nano")  # the loop adopted the view the pointer walked
+    assert view.user_content_json.startswith('"[Exact task input source]') and EXACT_VIEW_KEY not in view.memory_facts
+    assert not as_walked or view.memory_facts[SENT_POINTER_KEY]  # the send's pointer, never a rescue its start chose
+    return text
+
+
 @pytest.mark.parametrize("later", [2_000, 0], ids=["later-words", "no-later-words"])
 def test_a_start_planned_by_its_own_count_whose_send_is_refused_goes_out_with_the_exact_input_pointer(
         routes, monkeypatch, tmp_path, later):
     """Astra r35 (her probe ``full_loop.py``, ``structured``): a cold ordinary local owner-Nano start its own count
     admitted whole, near the window's edge, holds no exact receipt. My human wrote once more before its first send
-    (the regular queue), the send's exact count refused the request for its size, and both doors of the send-time
-    pointer asked for that receipt: the round ended in ``context_overflow`` with nothing sent, the task and the new
+    (the task's queue), the send's exact count refused the request for its size, and both doors of the send-time
+    pointer asked for that receipt: the turn ended in ``context_overflow`` with nothing sent, the task and the new
     words unread, where the development branch's cruder estimate chose the pointer at the start (Gemma 80 000: 57 283
-    in, reply 20 000). Such a start takes that pointer as its last rescue (r36a; r36 gave it before the memory passes,
-    and moved a task they would have fitted whole): the passes run first, as on the development branch, and end here
-    without a request that fits (a mark never folds); then one send carries the pointer: the task readable whole from
-    its source, my human's words whole in a row typed as theirs, memory kept, the reply following that view, and
-    still no invented receipt. Without later words the same start's send fits and goes whole: nothing moves."""
-    from ouroboros.artifacts import read_actor_source_bytes
-    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
+    in, reply 20 000). Such a start takes that pointer as its last rescue, where its round would otherwise end with
+    nothing sent (r36c: the loop, after the passes, the configured routes and the renewal; r36a tried it as the
+    recovery's last step, r36 before the memory passes, and moved a task they would have fitted whole): the passes run
+    first, as on the development branch, and end here without a request that fits (a mark never folds), no route is
+    configured, nothing renews; then the next round's one send carries the pointer in the view walked for it: the
+    task readable whole from its source, my human's words whole in a row typed as theirs, memory kept, the reply
+    following that view, and still no invented receipt. Without later words the same start's send fits and goes
+    whole: nothing moves."""
     from ouroboros.context_input_selection import EXACT_VIEW_KEY
 
     env, core, task, lines, plan, usable, counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
-    said = "[Message from my human]: " + _later_words(monkeypatch, later) if later else None
+    text, said = _later_words(later) if later else (None, None)
     order = _recovery_order(monkeypatch)
-    message, passes, sent, call = _first_round(env, task, plan, monkeypatch)
-    # c700135f with later words: nothing sent, the round's error kind (shown on failure) ``context_overflow``
-    assert len(sent) == 1 and message["content"] == "Reply.", call.accumulated_usage.get("_last_llm_error_kind")
-    request, whole = _flat(sent[0]["messages"]), json.loads(core.user_content_json)
-    assert whole in _flat(counted[1]["messages"]) and all(line in request for line in lines)  # memory kept
-    assert EXACT_VIEW_KEY not in call.context_fit_plan.projection("nano").memory_facts  # no receipt is invented
+    answer, usage, sent, passes, ctx = _first_turn(env, task, plan, monkeypatch, said=text)
+    # c700135f with later words: nothing sent, the turn's error kind (shown on failure) ``context_overflow``
+    assert len(sent) == 1 and answer == "Reply.", usage.get("_last_llm_error_kind")
+    whole = json.loads(core.user_content_json)
+    assert whole in _flat(counted[1]["messages"]) and all(line in _flat(sent[0]["messages"]) for line in lines)  # memory kept
+    assert EXACT_VIEW_KEY not in ctx.context_fit_plan.projection("nano").memory_facts  # no receipt is invented
     if not later:
-        assert counts[1] <= usable and len(counts) == 2 and whole in request and "by_source" not in " ".join(passes)
-        assert order == []  # nothing refused, nothing recovered
+        assert counts[1] <= usable and len(counts) == 2 and "by_source" not in " ".join(passes)
+        assert whole in _flat(sent[0]["messages"]) and order == []  # nothing refused, nothing recovered
         return
     # 1487b6e3: [("pointer", {}, True)], the pointer before any pass. The receipt's door stays shut, every memory pass
-    # is applied and changes nothing the instance could count again, and only then the last rescue moves the input
+    # is applied and changes nothing the instance could count again, and only then, the round over with nothing
+    # sent, the last rescue moves the input for the next round
     assert order == [("pointer", {}, False), *MEMORY_PASSES, ("pointer", {"last": True}, True)]
     assert counts[1] > usable and len(counts) == 3  # refused for its size; the next request counted is the pointer's
     assert passes[-1] == "task_input_by_source" and passes.count("task_input_by_source") == 1
-    assert whole not in request and "[Exact task input source]" in request
-    assert read_actor_source_bytes(env.drive_root, task["id"], _pointer_source(sent[0])) == core.user_content_json.encode()
-    assert [row["content"] for row in sent[0]["messages"] if row["role"] == "user"].count(said) == 1  # whole, on the wire
-    assert [row.get(HOST_CONTEXT_KIND_KEY) for row in call.messages if row.get("content") == said] == [OWNER_WORDS_KIND]
+    _one_pointer_went(env, core, task, sent, said, ctx)
     assert sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192 and counts[-1] < counts[1]  # the reply follows that view
 
 
@@ -1847,141 +1909,159 @@ def test_a_start_planned_by_its_own_count_takes_its_pointer_only_after_the_memor
     its task behind the pointer before any memory pass (Neon's cell on that head: 57 955 in, reply 20 000) where the
     development branch and the head before it outline the index and send the task whole (67 871 / 67 986 in, reply
     8 192). The passes come first again. Where the outline makes the room, one send carries the whole task at the
-    refused reply and no pointer. Where it does not, the pointer goes out last, in the view the passes left: the index
-    stays the outline (no walk gives its summaries back: here the pointer's own view with them is over the window
-    again beside my human's words, and no pass is left to fold it), every note named, the task readable whole from
-    its source, my human's words whole, the reply following that view."""
-    from ouroboros.artifacts import read_actor_source_bytes
-    from ouroboros.context_input_selection import EXACT_VIEW_KEY
-
+    refused reply and no pointer. Where it does not, the round ends with nothing sent and the loop moves the task
+    behind its pointer for the next round (r36c), in the view walked for that pointer: the index whole again, as a
+    start's own pointer rescue has it (r36a sent it in the view the passes left, no walk giving the summaries back).
+    Here that view is over the window again beside my human's words, and the next round's own pass outlines the index
+    once more, which no pass could do while the pointer was the recovery's last step: every note named, the task
+    readable whole from its source, my human's words whole."""
     env, core, task, lines, plan, usable, counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_200, shape=_indexed(120))
     summaries = _index_summaries(120)
     assert all(summary in _flat(plan.messages_for("nano")) for summary in summaries)  # the index whole at the start
-    said = "[Message from my human]: " + _later_words(monkeypatch, later)
+    text, said = _later_words(later)
     order = _recovery_order(monkeypatch)
-    message, passes, sent, call = _first_round(env, task, plan, monkeypatch)
-    assert len(sent) == 1 and message["content"] == "Reply.", call.accumulated_usage.get("_last_llm_error_kind")
+    answer, usage, sent, passes, ctx = _first_turn(env, task, plan, monkeypatch, said=text)
+    assert len(sent) == 1 and answer == "Reply.", usage.get("_last_llm_error_kind")
     request, whole = _flat(sent[0]["messages"]), json.loads(core.user_content_json)
     assert counts[1] > usable and whole in _flat(counted[1]["messages"])  # the whole request, refused for its size
     assert "context_memory_coarsened" in passes and all(line in request for line in lines)  # the mark kept
     assert all(f"fixture-note-{i:03d}" in request for i in range(120))  # the index outlined: every note named,
     assert not any(summary in request for summary in summaries)  # no summary
-    assert [row["content"] for row in sent[0]["messages"] if row["role"] == "user"].count(said) == 1
-    assert EXACT_VIEW_KEY not in call.context_fit_plan.projection("nano").memory_facts
+    # Either way the request that went is a pass's retry: the refused reply, resent (b6d9b9b1 in the second case:
+    # 13 035, the reply following the passes' view, the pointer being that recovery's own last step)
+    assert sent[0]["max_tokens"] == 8_192
     if not moved:  # 1487b6e3: [("pointer", {}, True)], the task behind its pointer, the index whole
         assert order == [("pointer", {}, False), MEMORY_PASSES[0]] and len(counts) == 3 and counts[2] <= usable
         assert whole in request and "[Exact task input source]" not in request and "task_input_by_source" not in passes
-        assert sent[0]["max_tokens"] == 8_192  # the refused reply, resent
+        assert [row["content"] for row in sent[0]["messages"] if row["role"] == "user"].count(said) == 1
         return
-    assert order == [("pointer", {}, False), *MEMORY_PASSES, ("pointer", {"last": True}, True)]
-    assert len(counts) == 4 and counts[2] > usable >= counts[3]  # the outline's retry refused too, then the pointer's
-    assert passes[-1] == "task_input_by_source" and whole not in request and "[Exact task input source]" in request
-    assert read_actor_source_bytes(env.drive_root, task["id"], _pointer_source(sent[0])) == core.user_content_json.encode()
-    assert call.context_fit_plan.projection("nano").user_content_json is None  # the passes' view as it is: no walk
-    assert sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192  # the reply follows that view
+    # the outline's retry refused too; the round over, the last rescue; the next round: the pointer's own view refused
+    # whole (its receipt door shut as before), then its first pass
+    assert order == [("pointer", {}, False), *MEMORY_PASSES, ("pointer", {"last": True}, True), ("pointer", {}, False),
+                     MEMORY_PASSES[0]]
+    assert len(counts) == 5 and min(counts[1:4]) > usable >= counts[4]
+    walked = _flat(counted[3]["messages"])  # the pointer's own view as the next round first asked for it
+    assert "[Exact task input source]" in walked and whole not in walked
+    assert all(summary in walked for summary in summaries)  # the walk gave the summaries back (b6d9b9b1: none)
+    assert passes.count("task_input_by_source") == 1
+    _one_pointer_went(env, core, task, sent, said, ctx, as_walked=False)  # that pass rendered the view again
 
 
 def test_a_configured_route_takes_a_refused_count_planned_start_whole_before_any_pointer(routes, monkeypatch, tmp_path):
     """Astra (pr1q-r1): where the memory passes end without a request that fits, the development branch hands the
     round to its configured routes (``loop_model_call._recover_failed_round``), and a route that holds the whole input
     delivers the task whole there; a pointer the local model answered first would end the round before it. The last
-    rescue changes none of that: with a configured route to follow, the reviewer's start ends its own recovery with
-    its input unmoved and nothing sent, the round's caller walks, and that route is asked with the whole task and my
-    human's words, no pointer. The pointer goes out only where no route follows (the test of the reviewer's scenario
-    above, which configures none)."""
+    rescue changes none of that: it is tried only where the round would otherwise end with nothing sent, so a
+    configured, allowed route that can take the round takes it whole, with my human's words, and no pointer is ever
+    tried (the two tests beside this one: without such a route, or where the routes send nothing, the pointer goes
+    out)."""
     from ouroboros import fallback_cooldown
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::fallback-fixture")
     fallback_cooldown.reset_for_tests()
     env, core, task, _lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
-    said = "[Message from my human]: " + _later_words(monkeypatch, 2_000)
+    text, said = _later_words(2_000)
     order = _recovery_order(monkeypatch)
-    message, passes, sent, call = _first_round(env, task, plan, monkeypatch)
-    whole = json.loads(core.user_content_json)
-    # without the route: [..., ("pointer", {"last": True}, True)] and one local send
-    assert order == [("pointer", {}, False), *MEMORY_PASSES] and message is None and not sent
-    assert counts[1] > usable and len(counts) == 2 and "task_input_by_source" not in passes
-    assert call.accumulated_usage["_last_llm_error_kind"] == "context_overflow"
-    assert next(row for row in call.messages if row["role"] == "user")["content"] == whole  # unmoved
-    asked = []
+    asked, call_round = [], loop._call_round_model
 
-    def route(candidate):  # the configured route's own call: it holds the request and answers
-        asked.append((candidate.active_model, candidate.active_use_local, _flat(candidate.messages)))
-        return {"role": "assistant", "content": "The configured route's reply."}, 0.0, candidate.active_context_mode
+    def route(call):  # the configured route's own call: it holds the request and answers
+        if call.active_use_local:
+            return call_round(call)
+        asked.append((call.active_model, _flat(call.messages)))
+        return {"role": "assistant", "content": "The configured route's reply."}, 0.0, call.active_context_mode
 
     monkeypatch.setattr(loop, "_call_round_model", route)
-    reply, model, use_local, *_rest = loop._recover_failed_round(
-        call, call.tools, None, None, context_fit_plan=call.context_fit_plan,
-        active_context_mode=call.active_context_mode, emit_progress=lambda *_args, **_kw: None)
-    assert reply["content"] == "The configured route's reply." and (model, use_local) == ("openai::fallback-fixture", False)
-    [(asked_model, asked_local, request)] = asked
-    assert (asked_model, asked_local) == (model, False) and not sent  # nothing went to the local model
-    assert whole in request and said in request and "[Exact task input source]" not in request
-    assert order[-1] == MEMORY_PASSES[-1]  # and no pointer was tried after the walk either
+    answer, _usage, sent, passes, ctx = _first_turn(env, task, plan, monkeypatch, said=text)
+    whole = json.loads(core.user_content_json)
+    assert answer == "The configured route's reply." and not sent  # nothing went to the local model
+    [(model, request)] = asked
+    assert model == "openai::fallback-fixture" and whole in request and said in request
+    assert "[Exact task input source]" not in request
+    # without the route: [..., ("pointer", {"last": True}, True)] and one local send
+    assert order == [("pointer", {}, False), *MEMORY_PASSES] and "task_input_by_source" not in passes
+    assert counts[1] > usable and len(counts) == 2
+    assert next(row for row in ctx.messages if row["role"] == "user")["content"] == whole  # unmoved
+
+
+@pytest.mark.parametrize("configured,refused", [
+    ({"OUROBOROS_MODEL_FALLBACKS": "openai::fallback-fixture"}, 1),
+    ({"OUROBOROS_MODEL_FALLBACKS": "other-local-fixture", "USE_LOCAL_FALLBACK": "true"}, 2)],
+    ids=["a-cloud-route-without-a-key", "a-second-local-route"])
+def test_the_last_rescue_follows_configured_routes_that_sent_nothing(routes, monkeypatch, tmp_path, configured, refused):
+    """r36c (option A of the r36a report). r36a tried the pointer as the last step of the round's own recovery and
+    skipped it while a configured route followed, a fact read before the walk. Two configurations therefore still
+    ended with nothing sent, where the development branch delivers the reviewer's scenario by its start-time pointer:
+    a configured cloud route without a key (the walk says it was not asked) and a second local route in the chain
+    (each has the other to follow, and both refuse the request for its size). The rescue is tried exactly where the
+    round would otherwise end with nothing sent, after the walk: the next round sends ONE pointer, my human's words
+    kept."""
+    from ouroboros import fallback_cooldown
+
+    for name, value in configured.items():
+        monkeypatch.setenv(name, value)
+    fallback_cooldown.reset_for_tests()
+    env, core, task, lines, plan, usable, _counted, counts = _count_planned_edge_start(
+        routes, monkeypatch, tmp_path, mark_lines=1_650)
+    text, said = _later_words(2_000)
+    order = _recovery_order(monkeypatch)
+    answer, usage, sent, passes, ctx = _first_turn(env, task, plan, monkeypatch, said=text)
+    # b6d9b9b1: nothing sent, ``context_overflow`` (notes/pr1-r36a-gap-cloud-nokey.log, -gap-local-pair.log)
+    assert len(sent) == 1 and answer == "Reply.", usage.get("_last_llm_error_kind")
+    assert order[:1 + len(MEMORY_PASSES)] == [("pointer", {}, False), *MEMORY_PASSES]  # the round's own recovery first
+    assert order[-1] == ("pointer", {"last": True}, True) and order.count(order[-1]) == 1  # then, after the walk, once
+    assert len(counts) == 2 + refused and min(counts[1:-1]) > usable >= counts[-1]  # each local route refused the whole
+    assert passes.count("task_input_by_source") == 1 and sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192
+    assert all(line in _one_pointer_went(env, core, task, sent, said, ctx) for line in lines)  # memory kept
 
 
 def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(routes, monkeypatch, tmp_path):
     """Astra pr1q-r2 (her probe ``late-check.py``): my human writes again before the first send, and the round's route
-    is switched to another local model; the plan that reaches the send holds no count of its own (a rebind to another
-    route or effort drops it). That route refuses the request for its size, the round's caller walks to the task's own
-    local route, which refuses too, and a pointer that asked for the count left the round in ``context_overflow``
+    is switched to another local model; the plan that reaches the send holds no count of its own (the rebind to
+    another route drops it, r36b). That route refuses the request for its size, the round's caller walks to the task's
+    own local route, which refuses too, and a pointer that asked for the count left the turn in ``context_overflow``
     with nothing sent, where the development branch delivered its pointer (64 208 in, 15 792 for the reply). The
-    unread start's right to the last pointer is kept apart from any density: no pointer while a route follows, and
-    on the route nothing follows one send carries it, my human's words whole."""
-    from ouroboros.artifacts import read_actor_source_bytes
-
-    env, core, task, _lines, plan, usable, _counted, counts = _count_planned_edge_start(
+    unread start's right to the last pointer is kept apart from any density: both routes asked with the whole task
+    first, then one send carries the pointer, my human's words whole."""
+    env, core, task, lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
-    call_round, switched = loop._call_round_model, []
-
-    def another_local_route(call):  # once, before the first send: the task's own route stays its primary
-        if not switched:
-            switched.append(call.tools._ctx)
-            call.tools._ctx.primary_route = {"model": MODEL, "use_local": True, "role": "main"}
-            assert call.context_fit_plan.cold_sample  # the rebind itself drops it for another route (r36b)
-            call.context_fit_plan, call.active_context_mode = loop._rebind_context_fit_plan(
-                call.context_fit_plan, call.tools, call.messages, model="other-local-fixture",
-                use_local=True, tool_schemas=call.tool_schemas, start_mode=call.active_context_mode)
-            call.active_model = call.tools._ctx.active_model = "other-local-fixture"
-        return call_round(call)
-
-    monkeypatch.setattr(loop, "_call_round_model", another_local_route)
-    said = "[Message from my human]: " + _later_words(monkeypatch, 2_000)
+    text, said = _later_words(2_000)
     order = _recovery_order(monkeypatch)
-    message, _passes, sent, call = _first_round(env, task, plan, monkeypatch)
-    assert message is None and not sent and order == [("pointer", {}, False), *MEMORY_PASSES]  # its own route follows
-    assert (call.active_model, call.context_fit_plan.provider, call.context_fit_plan.cold_sample) == (
-        "other-local-fixture", "local", None)
-    reply, model, use_local, *_rest = loop._recover_failed_round(
-        call, call.tools, None, None, context_fit_plan=call.context_fit_plan,
-        active_context_mode=call.active_context_mode, emit_progress=lambda *_args, **_kw: None)
-    assert reply is not None, call.accumulated_usage.get("_last_llm_error_kind")  # the count asked for: ``context_overflow``
-    assert reply["content"] == "Reply." and (model, use_local) == (MODEL, True) and len(sent) == 1
-    assert order[len(MEMORY_PASSES) + 1:] == [("pointer", {}, False), ("pointer", {"last": True}, True)]
-    assert len(counts) >= 4 and all(count > usable for count in counts[1:-1]) and counts[-1] <= usable  # both refused
-    request = _flat(sent[0]["messages"])
-    assert json.loads(core.user_content_json) not in request and "[Exact task input source]" in request
-    assert read_actor_source_bytes(env.drive_root, task["id"], _pointer_source(sent[0])) == core.user_content_json.encode()
-    assert [row["content"] for row in sent[0]["messages"] if row["role"] == "user"].count(said) == 1
+    answer, usage, sent, passes, ctx = _first_turn(env, task, plan, monkeypatch, said=text, switch="other-local-fixture")
+    assert len(sent) == 1 and answer == "Reply.", usage.get("_last_llm_error_kind")  # the count asked for: ``context_overflow``
+    # the round's own route sends it, in its next round (b6d9b9b1: the task's own, asked last, inside the walk)
+    assert (ctx.active_model, ctx.primary_route["model"]) == ("other-local-fixture", MODEL)
+    assert ctx.context_fit_plan.provider == "local" and ctx.context_fit_plan.cold_sample is None  # dropped at the switch
+    assert order[0] == ("pointer", {}, False) and order[-1] == ("pointer", {"last": True}, True)
+    assert order.count(("pointer", {}, False)) == 2 and order.count(order[-1]) == 1  # each route's own door, then once
+    assert len(counts) >= 4 and min(counts[1:-1]) > usable >= counts[-1]  # both refused the whole task
+    assert passes.count("task_input_by_source") == 1 and sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192
+    assert all(line in _one_pointer_went(env, core, task, sent, said, ctx) for line in lines)
 
 
 @pytest.mark.parametrize("case", ["its-own-count", "count-dropped", "no-count", "own-wake", "read", "low", "max",
-                                  "cloud-route", "required-handbook"])
+                                  "cloud-route", "required-handbook", "refused-otherwise", "attempt-unresolved",
+                                  "another-view-acting"])
 def test_the_send_time_pointer_serves_only_an_unread_ordinary_local_owner_nano_start(routes, monkeypatch, tmp_path,
                                                                                      case):
-    """The other direction of r36 and r36a, at the doors themselves (``exact_start_unread``, ``project_start_input``).
-    None of these starts holds the exact receipt, so the doors before the memory passes stay shut for every one of
-    them (r36 opened them for the start planned by its own count). The last rescue's door opens for an unread ordinary
-    local owner-Nano start, walking no view, whether its own count planned it, a rebind has dropped that count or its
-    server could not count (Astra pr1q-r2: the right to the last pointer is kept apart from any density). It stays
+    """The other direction of r36, r36a and r36c, at the doors themselves (``exact_start_unread``,
+    ``project_start_input``). None of these starts holds the exact receipt, so the doors before the memory passes stay
+    shut for every one of them (r36 opened them for the start planned by its own count). The last rescue's door opens
+    for an unread ordinary local owner-Nano start whose round its own size refusal left with nothing sent, whether
+    its own count planned it, a rebind has dropped that count or its server could not count (Astra pr1q-r2: the right
+    to the last pointer is kept apart from any density), and it walks the pointer's own view as the receipt's door
+    does (r36c: the next round's passes can fold it again; r36a, with no pass left, kept the passes' view). It stays
     shut, as before, for an own wake's start, for a start whose input a reply has read, for a Low or Max start (the
     pointer is owner-Nano's: ``rescued_start`` gives no other mode one, and their passes fold the frame first) and for
-    a plan rebound to a cloud route; and for a start whose task directly requires the development handbook, which no
+    a plan rebound to a cloud route; for a start whose task directly requires the development handbook, which no
     step pays for (owner 1.11): the start-time rescue names such a start instead of moving its work, and so does the
-    send (``tests/test_required_development_book.py`` pins its two requests and no third)."""
-    from ouroboros.context_input_selection import exact_start_unread, project_start_input
+    send (``tests/test_required_development_book.py`` pins its two requests and no third). And, the loop's door
+    (r36c), it stays shut for a round that ended for another reason than its own size refusal (an outage moves no
+    task), for a round that holds an attempt whose outcome is unknown (the pointer's round would be a new generation
+    over it), and where the walk left another view acting than this round's own."""
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_input_selection import SENT_POINTER_KEY, exact_start_unread, project_start_input
     from ouroboros.transcript_prefix import note_prefix_answer
 
     local, _remote, foreign = routes
@@ -2002,6 +2082,12 @@ def test_the_send_time_pointer_serves_only_an_unread_ordinary_local_owner_nano_s
         plan = replace(plan, core=replace(plan.core, development_required=True, development_md="# Handbook\n\nIts practice."))
         assert plan.core.required_book_tokens() > 0
     call = _unsent_round(env, task, plan, monkeypatch)
+    if case != "refused-otherwise":  # this round's own size refusal, as the round's call records it
+        call.accumulated_usage[CONTEXT_REFUSAL_ROUND_KEY] = call.round_idx
+    if case == "attempt-unresolved":
+        call.accumulated_usage["_pending_transport_outcome"] = {"attempt_id": "fixture-attempt"}
+    if case == "another-view-acting":
+        call.tools._ctx.context_fit_plan = replace(plan)
     if case == "read":  # an empty reply at its output limit: it read the input, and left no row
         note_prefix_answer(call.accumulated_usage, {"prompt_tokens": 30_000, "completion_tokens": 8_192}, MODEL, True)
     served, whole = case in ("its-own-count", "count-dropped", "no-count"), json.loads(core.user_content_json)
@@ -2013,7 +2099,9 @@ def test_the_send_time_pointer_serves_only_an_unread_ordinary_local_owner_nano_s
     assert not exact_start_unread(call) and not project_start_input(call) and shown() == whole
     assert project_start_input(call, last=True) is served
     assert (shown() == whole) is not served and shown().startswith("[Exact task input source]") is served
-    assert call.context_fit_plan is plan  # the last rescue walks no view: the round's own stays as it is
+    view = call.context_fit_plan.projection("nano")  # served: the pointer's own view, walked; else the round's own, as it was
+    assert (call.context_fit_plan is plan) is not served and bool(view.user_content_json) is served
+    assert bool(view.memory_facts.get(SENT_POINTER_KEY)) is served
 
 
 @pytest.mark.parametrize("finished", [5, 1, 0], ids=["refresh-frees-room", "refresh-frees-too-little", "refresh-frees-nothing"])
