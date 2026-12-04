@@ -994,7 +994,7 @@ def forced_candidate_predicate(admitted_request: Any, admission: Optional[Dict[s
         return (getattr(request, "candidate_clock_free_sha256", None)
                 or getattr(request, "candidate_raw_sha256", None))
 
-    # native Ollama with an image: the other turn order's form too (``llm_ollama.prospective_request``)
+    # a local route: the other turn order's exact form too (``llm_attempt``; ``llm_ollama.prospective_request``)
     allowed = {content(admitted_request),
                getattr(admitted_request, "alternate_clock_free_sha256", None) or content(admitted_request)}
 

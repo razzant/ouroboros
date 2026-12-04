@@ -267,7 +267,7 @@ class AttemptRequest:
     processing_basis: Optional[Dict[str, Any]] = None
     # Digest without the Main clock line, when present. Never a row field.
     candidate_clock_free_sha256: Optional[str] = None
-    # Native Ollama with an image: the other turn order's digest (``llm_ollama.prospective_request``).
+    # A local route: the other turn order's exact digest (``send_clock.alternating_form``, ``llm_ollama``).
     alternate_clock_free_sha256: Optional[str] = None
     effort: Optional[Dict[str, Any]] = None
     allow_live_fetch: bool = True

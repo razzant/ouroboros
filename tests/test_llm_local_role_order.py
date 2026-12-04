@@ -1847,3 +1847,64 @@ def test_a_childs_forced_final_without_a_clock_admits_the_alternating_copy(monke
             message, _cost = call()
             assert message is not None and message.get("content")
     assert statuses == ([] if drift else [400, 200]), statuses
+
+
+def _png(pixel):
+    import base64
+    import struct
+    import zlib
+
+    def chunk(tag, data):
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(b"\x00" + bytes(pixel))) + chunk(b"IEND", b""))
+    return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}
+
+
+def _text(value):
+    return {"type": "text", "text": value}
+
+
+_MOVES = {  # Astra r4, test_astra_r4_roles.py ``variants``: (admitted source, the rows sent after admission)
+    "the photo moved to the next user turn": (
+        [[_text("First caption"), _text(TURN_SEPARATOR), _png((0, 255, 0))], [_text("Second caption")]],
+        [[_text("First caption")], [_png((0, 255, 0)), _text(TURN_SEPARATOR), _text("Second caption")]]),
+    "changed words": ([[_text("Keep all words")]], [[_text("Different words")]]),
+    "changed pixels": ([[_text("Description"), _png((0, 255, 0))]], [[_text("Description"), _png((255, 0, 0))]]),
+}
+
+
+@pytest.mark.parametrize("move", list(_MOVES))
+@pytest.mark.parametrize("actor", ["main", "child"])
+def test_a_forced_final_admits_only_the_exact_body_of_either_form_of_its_source(monkeypatch, tmp_path, install_http,
+                                                                                 actor, move):  # noqa: F811
+    """The forced final's admission compares the exact clock-free body with the two forms of the one admitted source
+    (ordinary and alternating), never an order-blind reduction of it: a photo moved to another user turn renders after
+    the second user marker of a real template, so it stops before any POST at Main and at a child, as changed words
+    and changed pixels do (Astra, r4 section 2, ``photos-head.log:4``; the target stops it at both)."""
+    import queue
+
+    from ouroboros import loop_forced_finalization as forced, task_pacing
+    from ouroboros.loop_llm_call import call_llm_with_retry
+    from tests._openai_sse import streamed_reply
+    from tests.test_send_clock import MOSCOW, _forced_predicate
+    from tests.test_wrapup_real_send_parity import _TOOLS
+
+    posts = []
+    install_http(lambda request: (posts.append(request) or streamed_reply()) if request.method == "POST"
+                 and request.url.path == "/v1/chat/completions" else LlamaCppHTTP()(request))
+    _compatible_target(monkeypatch, V1)
+    before, after = ([{"role": "system", "content": "policy"},
+                      *({"role": "user", "content": parts} for parts in turns)] for turns in _MOVES[move])
+    policy = MOSCOW if actor == "main" else None
+    client, model = LLMClient(api_key="unused"), "openai-compatible::mock-model"
+    (tmp_path / "logs").mkdir()
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id=actor, root_task_id=actor)):
+        with sc.MainSendClock(policy).bound():
+            admitted = task_pacing.prospective_wrapup_attempt_request(
+                llm=client, messages=copy.deepcopy(before), model=model, reasoning_effort="high", tools=_TOOLS)
+        with pytest.raises(ua.PhysicalAttemptPreconditionFailed):
+            call_llm_with_retry(client, copy.deepcopy(after), model, _TOOLS, "high", 1, tmp_path / "logs", actor, 1,
+                                queue.Queue(), {}, initial_messages=copy.deepcopy(after), send_clock_policy=policy,
+                                candidate_predicate=_forced_predicate(forced, admitted))
+    assert posts == []

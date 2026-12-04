@@ -240,18 +240,19 @@ def split_clock_note(payload: Any, *, alternating: bool = False) -> Tuple[Option
     return (None, payload) if note is None else (note, {**payload, key: rest})
 
 
-def one_turn_order(payload: Any, target: Any) -> Any:
-    """``payload`` with its rows in the turn order a strict template accepts when ``target`` is a local route: there
-    the ordinary copy and the alternating one (``local_role_order``) are one candidate's two forms, so a clock-free
-    identity (the forced final's admission, ``AttemptRequest.candidate_clock_free_sha256``) reads them as one and real
-    content drift stays visible."""
+def alternating_form(payload: Any, target: Any) -> Any:
+    """``payload`` with its rows in the turn order a strict template accepts when ``target`` is a local route, else
+    (or when they already alternate) ``payload`` itself: there the ordinary copy and the alternating one
+    (``local_role_order``) are one source's two exact forms, both admitted by the forced final
+    (``AttemptRequest.alternate_clock_free_sha256``)."""
     from ouroboros.llm_messages import alternating_turns
     from ouroboros.llm_openai_compatible import local_server_route
 
     rows = payload.get("messages") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or not isinstance(target, dict) or not local_server_route(target):
         return payload
-    return {**payload, "messages": alternating_turns(rows)[0]}
+    turns = alternating_turns(rows)[0]
+    return payload if turns is rows else {**payload, "messages": turns}
 
 
 def record_candidate(raw_sha256: Optional[str], note: Optional[str]) -> None:
