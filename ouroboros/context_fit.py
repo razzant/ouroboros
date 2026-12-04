@@ -314,7 +314,7 @@ class ContextFitPlan:
                     facts = {**facts, "floor": {**facts["floor"], "no_memory_tokens": number}}
                 projection = replace(projection, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
                                      **projection_fields(system, facts | {key: projection.memory_facts[key]
-                                         for key in ("max_room", "first_contact_preference") if key in projection.memory_facts}),
+                                         for key in ("max_room", "first_contact_preference", memory_floor.SENT_POINTER_KEY) if key in projection.memory_facts}),
                                      continuation_messages_json=tail_json, room_data=data,
                                      estimated_tokens=_request_tokens(system, projection.user_content_json or self.user_content_json,
                                          supplementary_messages_json=self.core.supplementary_messages_json,

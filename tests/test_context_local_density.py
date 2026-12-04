@@ -1821,10 +1821,11 @@ def _first_turn(env, task, plan, monkeypatch, *, said=None, switch=None):
     return answer, usage, sent, kinds, ctx
 
 
-def _one_pointer_went(env, core, task, sent, said, ctx, *, as_walked=True):
+def _one_pointer_went(env, core, task, sent, said, ctx):
     """One request went, and it carries the task behind its exact input pointer in the view walked for that pointer
-    (``as_walked``: sent as the walk left it, no pass of the next round between): the task readable whole from its
-    source, my human's later words whole in one row typed as theirs, no exact receipt invented. Returns its text."""
+    (or that view as a later pass rendered it again, the send's mark kept): the task readable whole from its source,
+    my human's later words whole in one row typed as theirs, no exact receipt invented. Returns its text."""
+    from ouroboros import memory_floor
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
     from ouroboros.context_input_selection import EXACT_VIEW_KEY, SENT_POINTER_KEY
@@ -1837,7 +1838,8 @@ def _one_pointer_went(env, core, task, sent, said, ctx, *, as_walked=True):
     assert [row.get(HOST_CONTEXT_KIND_KEY) for row in ctx.messages if row.get("content") == said] == [OWNER_WORDS_KIND]
     view = ctx.context_fit_plan.projection("nano")  # the loop adopted the view the pointer walked
     assert view.user_content_json.startswith('"[Exact task input source]') and EXACT_VIEW_KEY not in view.memory_facts
-    assert not as_walked or view.memory_facts[SENT_POINTER_KEY]  # the send's pointer, never a rescue its start chose
+    assert view.memory_facts.get(SENT_POINTER_KEY)  # the send's pointer, never a rescue its start chose
+    assert memory_floor.rescued_inputs(ctx.context_fit_plan) == ([], False)  # (r36c re-rendered: mark lost, a rescue)
     return text
 
 
@@ -1945,7 +1947,7 @@ def test_a_start_planned_by_its_own_count_takes_its_pointer_only_after_the_memor
     assert "[Exact task input source]" in walked and whole not in walked
     assert all(summary in walked for summary in summaries)  # the walk gave the summaries back (b6d9b9b1: none)
     assert passes.count("task_input_by_source") == 1
-    _one_pointer_went(env, core, task, sent, said, ctx, as_walked=False)  # that pass rendered the view again
+    _one_pointer_went(env, core, task, sent, said, ctx)  # that pass rendered the view again; the send's mark stays
 
 
 def test_a_configured_route_takes_a_refused_count_planned_start_whole_before_any_pointer(routes, monkeypatch, tmp_path):

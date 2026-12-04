@@ -738,7 +738,7 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
                        allowances={"margin": old.get("allowance_tokens"), "physical": old.get("physical_allowance_tokens"),
                                    "budget": old.get("budget_allowance_tokens")},
                        target_tokens=old.get("target_tokens"), lowered_from=switched.get("from"))
-    facts.update({key: value for key in ("max_room", "first_contact_preference")  # the start's facts, carried as they are
+    facts.update({key: value for key in ("max_room", "first_contact_preference", SENT_POINTER_KEY)  # the start's facts, carried as they are
                   if (value := shown.memory_facts.get(key))})
     # Low's missed target was the start's: what its request took with no memory stays its fact (3A)
     facts["floor"].update({key: old[key] for key in ("no_memory_tokens", "preference") if key in old})
