@@ -205,7 +205,8 @@ def refused_before_generation(error: BaseException) -> bool:
             or not _refused_without_output(error) or _other_cause(error)):
         return False
     status = _status(error)
-    return _framed(error) and status == 200 or 400 <= status < 600 and status not in _NOT_TEMPLATE_REFUSALS
+    return _framed(error) and status == 200 or (type(status) is int and 400 <= status < 600
+                                                and status not in _NOT_TEMPLATE_REFUSALS)
 
 
 def role_order_refused(target: Dict[str, Any], sent: Any, error: BaseException) -> bool:

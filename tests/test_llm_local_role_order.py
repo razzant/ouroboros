@@ -1750,3 +1750,12 @@ def test_a_named_participant_is_never_joined_away_and_a_changed_name_stops_the_f
             message, _cost = call()
             assert message is not None
     assert seen == ([] if drift else [(400, ["owner_A"]), (200, ["owner_A"])]), seen
+
+
+@pytest.mark.parametrize("status", [None, "400"], ids=["no status", "a status that is a word"])
+def test_a_status_that_is_no_integer_is_no_refusal_and_raises_no_type_error(status):
+    """An error body read as a refusal (``response_body_error``) whose status is missing or no integer is compared
+    only after an integer check: no refusal of the template, never a ``TypeError`` (Opus N1, Fable, r3)."""
+    error = RuntimeError("stub")
+    error.status_code, error.response_body_error = status, True
+    assert local_role_order.refused_before_generation(error) is False
