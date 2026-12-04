@@ -112,7 +112,7 @@ def test_accepted_provider_wait_control_survives_storage_and_both_presenters(tmp
     served = public_task_result(stored)
     assert served["completion_notice"]["provider_incident"] == "The request has no confirmed provider outcome."
     rows = [served, final["progress_meta"]]
-    assert all(completion_status_label(row, {}) == word for row in rows)
+    assert all(completion_status_label(row, {}) == word for row in (stored, *rows))  # the raw saved record too
     controls = []
     if button == "stop_now":
         for change in ({"cancel_origin": {**stored["cancel_origin"], "control_reason": "deadline_local"}},
