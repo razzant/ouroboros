@@ -915,7 +915,8 @@ def _call_forced_model_once(
     # The forced call owns the same write-ahead allowance as an ordinary round.
     # Named residual: reads refused-image memory, never recovers a first refusal.
     previous_call = ctx.accumulated_usage.get("_last_llm_call_meta")
-    with model_call_scope(ctx), carried_once_dispatched(ctx, messages=initial_messages):
+    from ouroboros.local_role_order import walking_no_list
+    with model_call_scope(ctx), carried_once_dispatched(ctx, messages=initial_messages), walking_no_list():
         final_msg, _final_cost = _loop().call_llm_with_retry(
             ctx.llm,
             ctx.messages,

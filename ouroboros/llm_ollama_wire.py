@@ -237,7 +237,7 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     The messages, the effort and the reply format are as they were; a required or named choice is refused before as
     always, and ``none`` sends no catalogue as before."""
     from ouroboros.llm_attempt import bound_reply_allowance
-    from ouroboros.local_role_order import OLLAMA, ROUTED, template_caution, tool_rows
+    from ouroboros.local_role_order import NO_WALK, OLLAMA, REFUSED, ROUTED, template_caution, tool_rows
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
     messages, rows = native_copy(target, messages, image_urls, alternating)
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}
@@ -251,7 +251,8 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
         else:
             logical["tools"] = sanitize_function_tools(tools, description_normalizer=lambda value: str(value or ""))
             if target.get("ollama_tools") is False:  # Ollama refuses it; the caller's other routes take the round
-                target["tools_refused"] = template_caution(ROUTED, target, target.get("ollama_selected") or target["resolved_model"])
+                target["tools_refused"] = template_caution(REFUSED if NO_WALK.get() else ROUTED, target,
+                                                           target.get("ollama_selected") or target["resolved_model"])
     logical = bound_reply_allowance(target, logical)
     payload = {"model": logical["model"], "messages": rows, "stream": bool(stream),
                "truncate": False, "shift": False, "options": {"num_predict": logical["max_tokens"]}}

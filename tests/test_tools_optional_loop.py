@@ -222,7 +222,8 @@ def test_a_tool_less_forced_final_reads_the_rounds_routes_and_is_admitted_as_sen
     with no other configured route its lookahead prices the request without the catalogue, both admissible digests are
     of that request (``llm_ollama.prospective_request``), and the send is admitted and answered without it; with a
     Fallback set it goes out as today, with the catalogue, and Ollama refuses it
-    (``bad_request``; the forced call walks no list, so the rail ends as today)."""
+    (``bad_request``; the forced call walks no list, so the rail ends as today) and the chat is told what happened,
+    no Fallback promised."""
     from ouroboros import loop_forced_finalization as forced
     from ouroboros.llm import LLMClient
     from tests._ollama import _compatible_target
@@ -247,6 +248,10 @@ def test_a_tool_less_forced_final_reads_the_rounds_routes_and_is_admitted_as_sen
     assert ctx.tools_optional is (routes == "none") and not getattr(look, "alternate_clock_free_sha256", None)
     carried = [bool(post.get("tools")) for post in server.posts]
     assert carried == [False] if routes == "none" else carried and all(carried), "as today: every send offers it"
+    if routes == "a Fallback":
+        [told] = [entry["words"] for entry in ctx.accumulated_usage.get("_route_cautions_pending", [])]
+        assert told == ("Ollama reports that this model supports chat without tools. This request included tools and "
+                        "Ollama refused it.")
 
 
 def test_both_admissible_digests_of_an_image_lookahead_are_of_the_request_the_wire_sends(install_http, monkeypatch):  # noqa: F811

@@ -37,8 +37,10 @@ in the turn's reply.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
+from contextlib import contextmanager
 from threading import Lock
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
@@ -65,8 +67,10 @@ _OTHER_CAUSE_TYPES = frozenset({"rate_limit_error", "rate_limit_exceeded", "insu
 #: goes when its route disproves it, past the GC retention and past the row cap, at this namespace's own write.
 ROUTE_FACTS = "template_routes"
 REFUSAL, SERVER, OLLAMA, COUNT = "refusal", "server", "ollama", "count"
-#: Words only: a refused catalogue that the Fallback list takes (``template_caution``); never a fact source.
-ROUTED = "ollama_routed"
+#: Words only: a refused catalogue that the Fallback list takes (``template_caution``); never a fact source. A call
+#: that walks no list (the forced final, ``loop_forced_finalization``, sets ``NO_WALK``) is told what happened instead.
+ROUTED, REFUSED = "ollama_routed", "ollama_refused"
+NO_WALK: contextvars.ContextVar[bool] = contextvars.ContextVar("ollama_refusal_walks_no_list", default=False)
 _FACT_ROWS = 64
 #: What the chat is told once per route and served model of a template that takes no tools, by its evidence: the words
 #: name what the server stated or what Ouroboros measured, then the step that exists on that kind of server.
@@ -80,6 +84,8 @@ _CAUTIONS = {
     # The catalogue went as before (other configured routes take the round, ``loop_routes.catalogue_optional``).
     ROUTED: ("Ollama at {address} reports that {model} supports chat without tools, so its turns go to the Fallback "
              "models while they are set. For tools on this route, choose an Ollama model or tag that lists tool support."),
+    REFUSED: ("Ollama reports that this model supports chat without tools. This request included tools and Ollama "
+              "refused it."),
 }
 #: Added once to the words of a catalogue withheld from a send that carries earlier tool calls or results.
 _HISTORY = " This template may skip earlier tool calls and their results."
@@ -133,6 +139,16 @@ def remember_alternating(target: Dict[str, Any], handler: str, refusal: Optional
                 _records[key] = (now + _TERM_SEC, definite or live)
     if definite or key is not None and live:  # a confirming pair: the dated display fact (``route_notes``)
         _keep_fact(target, "turns", {})
+
+
+@contextmanager
+def walking_no_list() -> Any:
+    """A call that walks no list (the forced final): Ollama's refused catalogue is told as what happened (``REFUSED``)."""
+    token = NO_WALK.set(True)
+    try:
+        yield
+    finally:
+        NO_WALK.reset(token)
 
 
 def _definite(refusal: Optional[BaseException]) -> bool:
