@@ -307,8 +307,8 @@ class LLMClient(
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
         schema_reader: Optional[SchemaReader] = None,
-        work_role: str = "",
         tools_optional: bool = False,
+        work_role: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
 
@@ -416,8 +416,8 @@ class LLMClient(
         chat_conversation_id: str = "",
         processing_connection: tuple[str, str] | None = None,
         response_format: Optional[Dict[str, Any]] = None,
-        work_role: str = "",
         tools_optional: bool = False,
+        work_role: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Async remote chat; no_proxy keeps forked macOS workers off OS proxy APIs.
 
