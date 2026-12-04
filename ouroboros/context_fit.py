@@ -159,6 +159,7 @@ class ContextFitPlan:
 
     requested_load_window: Optional[int] = None  # the selected physical load, including Auto (0)
     route_api_surface: str = ""
+    start_standing_pins: Optional[Tuple[str, ...]] = None  # install pins captured at start time
 
     def start_schema_names(self, mode: str) -> Optional[Tuple[str, ...]]:
         """The schema names the start priced, selected for ``mode`` as the start selected them (a live call's own
@@ -170,7 +171,7 @@ class ContextFitPlan:
             return frame[0] if frame is not None else None
         start, base = json.loads(self.start_tool_schemas_json or "null"), self.start_nano_base
         return None if start is None else select_tool_schemas(
-            start, context_mode=mode, schema_names=base, standing=base is None).chosen
+            start, context_mode=mode, schema_names=base, standing=base is None, standing_pins=self.start_standing_pins).chosen
 
     def reproject_for_route(self, *, window_tokens: int, known_window: bool, ratio: float, output_reserve: int,
                             tool_schemas: Optional[List[Dict[str, Any]]], start_mode: Optional[str] = None,
@@ -1592,6 +1593,7 @@ def build_context_fit_plan(
         core=core, start_tool_schemas_json=json.dumps(tool_schemas, ensure_ascii=False, sort_keys=True),
         start_tool_price=StartToolPrice.observed(route, state.api_surface, state.priced, observer, schema_reads),
         start_nano_base=nano_base,
+        start_standing_pins=__import__("ouroboros.tool_policy", fromlist=["configured_standing_tools"]).configured_standing_tools(),
         start_reasoning_effort=reasoning_effort,
         start=started(contents, initial_mode), first_contact=first_contact,
         first_contact_normal=normal_start,

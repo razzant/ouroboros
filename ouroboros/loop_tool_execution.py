@@ -598,12 +598,14 @@ def _execute_single_tool(
                       **{key: invocation[key] for key in ("invocation_id", "task_attempt") if key in invocation}}
     settlement = {"type": CALL_SETTLED, "tool": fn_name, "task_id": task_id, **invocation_fields(invocation),
                   **start_log_field(invocation), **({"via": tc["via"]} if tc.get("via") else {})}
-
     try:
         args = json.loads(tc["function"]["arguments"] or "{}")
     except (json.JSONDecodeError, ValueError, RecursionError) as e:
-        result = f"⚠️ TOOL_ARG_ERROR: Could not parse arguments for '{requested_fn_name}': {e}"
-        tool_result = ToolResult(status="error", code="TOOL_ARG_ERROR", text=result)
+        from ouroboros.tools.tool_discovery import with_gateway_schema
+        tool_result = with_gateway_schema(tools, fn_name, ToolResult(
+            status="error", code="TOOL_ARG_ERROR",
+            text=f"⚠️ TOOL_ARG_ERROR: Could not parse arguments for '{requested_fn_name}': {e}"), via=tc.get("via"))
+        result = tool_result.text
         result_meta = _typed_result_metadata(fn_name, result, True, tool_result)
         trace_ref = {}
         try:
@@ -648,11 +650,9 @@ def _execute_single_tool(
 
     args_for_log = sanitize_tool_args_for_log(fn_name, args if isinstance(args, dict) else {})
 
-    # Drop any stale thread-local facts before dispatch so a path that runs NO
-    # process of its own (arg errors, blocks, a plain read) can never inherit a
-    # previous call's measurements.
+    # Drop any stale thread-local facts before dispatch so a path that runs no process of its own
+    # cannot inherit a previous call's measurements.
     from ouroboros.tools.process_facts import consume_last_process_facts
-
     consume_last_process_facts()
 
     tool_ok, ran_with = True, None

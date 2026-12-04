@@ -156,6 +156,13 @@ def reconcile_restored_tools(tools: Any, state: dict, messages: list, mode: str,
     if mode != "nano" and not migrating_to_door:
         retained |= route_omitted_names(ctx)
     candidate = initial_tool_schemas(tools, context_mode=mode, schema_names=sorted(loaded | history | retained))
+    # Retain only exact historical wire rows whose name is now alias-hidden (e.g. legacy ``call_mcp_tool``)
+    # so migration adopts the new standing list + ``call_tool`` without dragging the entire pre-upgrade catalog
+    # and while keeping the existing transcript representable on custom Chat routes.
+    present_names = _by_name(candidate)
+    for hist_name in sorted((history & old.keys()) - present_names.keys()):
+        if migrating_to_door or hist_name == "call_mcp_tool":
+            candidate.append(old[hist_name])
     legacy = (set() if migrating_to_door
               else set(old) if mode == saved_mode and "actor_loaded_tool_names" not in state else set())
     fitted = fit_route_schemas(tools, messages, candidate, model, limit, loaded=loaded | legacy, history=history,

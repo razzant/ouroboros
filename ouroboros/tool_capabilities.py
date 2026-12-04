@@ -121,7 +121,7 @@ LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     # This child's own callable catalog (the name-miss answer points here) and the loader
     # of a permitted schema a route's ceiling or Nano left out; neither grants a tool.
     "list_available_tools", "enable_tools", "list_image_models",
-    TOOL_GATEWAY_NAME,
+    TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
 
 ACTING_SUBAGENT_MODE: str = "acting_subagent"
@@ -174,7 +174,7 @@ ACTING_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image",
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     "list_available_tools", "enable_tools", "list_image_models", "generate_image", "recover_image",
-    TOOL_GATEWAY_NAME,
+    TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
 
 def schema_selection_tools_for_context(ctx: object) -> frozenset[str]:

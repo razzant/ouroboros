@@ -516,16 +516,17 @@ def _dispatch_extension_tool_untagged(
     if not ext_tool.get("out_of_process"):
         handler = ext_tool["handler"]
         try:
-            from ouroboros.extension_process_runner import _handler_wants_ctx
+            from ouroboros.extension_process_runner import _handler_wants_ctx, _unwrap_host_runtime_wrapper
 
+            raw_handler = _unwrap_host_runtime_wrapper(handler)
             _wants = ext_tool.get("wants_ctx")
             if _wants is None:
-                _wants = _handler_wants_ctx(inspect.unwrap(handler))
+                _wants = _handler_wants_ctx(raw_handler)
         except Exception as exc:
             text = f"⚠️ TOOL_ERROR ({name}): extension tool failed: {failure_words(skill_name, exc)}"
             return _extension_result("error", "EXTENSION_ERROR", text)
         try:
-            inspect.signature(inspect.unwrap(handler)).bind(*((ctx,) if _wants else ()), **call_args)
+            inspect.signature(raw_handler, follow_wrapped=False).bind(*((ctx,) if _wants else ()), **call_args)
         except TypeError as exc:
             text = f"⚠️ TOOL_ARG_ERROR ({name}): invalid arguments: {failure_words(skill_name, exc)}"
             return _extension_result("error", "TOOL_ARG_ERROR", text)
@@ -572,7 +573,8 @@ def _dispatch_extension_tool_untagged(
             kind = exc.failure_kind if isinstance(exc, ExtensionProcessError) else "error"
             if kind == ARG_ERROR:
                 text = f"⚠️ TOOL_ARG_ERROR ({name}): {failure_words(skill_name, exc)}"
-                return _refused_failure(ctx, handoff, _extension_result("error", "TOOL_ARG_ERROR", text))
+                return _refused_failure(ctx, handoff, _extension_result(
+                    "error", "TOOL_ARG_ERROR", text, dispatched=extension_child_was_spawned(exc)))
             text = f"⚠️ TOOL_ERROR ({name}): extension child process failed: {failure_words(skill_name, exc)}"
             timed_out = kind == "timeout"
             # The child refused a payload other than the bound one before any handler ran (typed, retryable).

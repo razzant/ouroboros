@@ -743,11 +743,20 @@ function liveRow(skill, live) {
 
 function standingToolsRow(skill, standingSkills) {
     if (skill.type !== 'extension' || skill.lifecycle_virtual) return '';
-    const pinned = Boolean(standingSkills && typeof standingSkills.has === 'function' && standingSkills.has(skill.name));
-    if (!skill.enabled && !(Array.isArray(skill.tool_surfaces) && skill.tool_surfaces.length) && !pinned) return '';
+    const token = String(skill.standing_pin_token || '').trim();
+    const hasServerFact = typeof skill.schemas_at_start === 'boolean';
+    const hasSetFact = Boolean(standingSkills && typeof standingSkills.has === 'function');
+    const known = hasServerFact || hasSetFact;
+    const pinned = hasServerFact
+        ? skill.schemas_at_start
+        : (hasSetFact && (standingSkills.has(skill.name) || (token && standingSkills.has(token))));
+    const toolCount = Number(skill.tool_count || 0) || (Array.isArray(skill.tool_surfaces) ? skill.tool_surfaces.length : 0);
+    if (!toolCount && !pinned) return '';
     const safeName = escapeHtml(skill.name);
-    const note = pinned ? 'Loaded in Low and Max (next task)' : 'On demand via call_tool';
-    return `<div class="skills-detail-row" data-skill-standing-row><span class="skills-detail-label">Schemas from task start</span><span class="skills-detail-value"><label class="ui-switch"><input type="checkbox" class="skills-standing-toggle" role="switch" data-skill="${safeName}" ${pinned ? 'checked' : ''} aria-checked="${pinned ? 'true' : 'false'}" aria-label="Schemas from task start for ${safeName}"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label> <span class="skills-detail-note">${note}</span></span></div>`;
+    const safeToken = escapeHtml(token);
+    const tokenAttr = safeToken ? ` data-standing-token="${safeToken}"` : '';
+    const note = !known ? 'Reading…' : pinned ? 'Loaded in Low and Max (next task)' : 'On demand via call_tool';
+    return `<div class="skills-detail-row" data-skill-standing-row><span class="skills-detail-label">Schemas from task start</span><span class="skills-detail-value"><label class="ui-switch"><input type="checkbox" class="skills-standing-toggle" role="switch" data-skill="${safeName}"${tokenAttr} ${pinned ? 'checked' : ''} ${known ? '' : 'disabled'} aria-checked="${pinned ? 'true' : 'false'}" aria-label="Schemas from task start for ${safeName}"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label> <span class="skills-detail-note">${note}</span></span></div>`;
 }
 
 function publicationSection(skill) {

@@ -144,8 +144,9 @@ def test_top_level_workspace_focus_has_tool_and_schema_parity(tmp_path, monkeypa
         LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
     )
 
-    # Exact callable aliases intentionally have no second advertised schema.
-    aliases = {entry.name for entry in registry._entries.values() if entry.alias_for in names}
+    # Exact callable aliases (and the legacy MCP-only gateway kept for pre-upgrade compatibility)
+    # intentionally have no second advertised schema.
+    aliases = {entry.name for entry in registry._entries.values() if entry.alias_for in names} | {"call_mcp_tool"}
     assert LOCAL_READONLY_SUBAGENT_TOOL_NAMES <= names | aliases, (
         f"read-only child tools missing from the workspace tool surface: "
         f"{sorted(LOCAL_READONLY_SUBAGENT_TOOL_NAMES - names)}"

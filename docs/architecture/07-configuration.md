@@ -168,6 +168,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS | true | Auto-grant manifest requests to hash-bound accepted bytes (§13) |
 | OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS | true | Derived Built-in trust (`false` = review) until sources saved |
 | OUROBOROS_CONTEXT_MODE | low | Main `nano`/`low`/`max` (brand-new installs `low`; existing unauthored `settings.json` `max`; owner-only outside Cyber; §6) |
+| OUROBOROS_STANDING_TOOLS | "" | Comma-separated built-in tool names, skill names, `ext_<slug>` extension namespaces, or `mcp_<server>` names whose call schemas are pinned from task start in `low`/`max` (`tool_policy.py`; §6) |
 | OUROBOROS_CONTEXT_MODE_AUTO_LOW | false | Tombstone: normalization writes `false`; persisted `low` honoured only beside it (`context_mode_compat.py`) |
 | OUROBOROS_RUNTIME_MODE | advanced | Access `light`/`advanced`/`pro`/`cyber_pro`, next boot (§6) |
 | OUROBOROS_SKILLS_REPO_PATH | "" | My folder (`my-folder`) in place even with saved sources; removing row clears it, other folders stay |

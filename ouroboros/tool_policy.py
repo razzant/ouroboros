@@ -79,6 +79,38 @@ def configured_standing_tools() -> tuple[str, ...]:
     return parse_standing_tools(runtime_setting("OUROBOROS_STANDING_TOOLS", ""))
 
 
+def skill_standing_pin_token(skill_name: str) -> str:
+    """Canonical unambiguous ``OUROBOROS_STANDING_TOOLS`` token for one extension skill (``ext_<slug>``)."""
+    from ouroboros.extension_surface_names import extension_name_prefix
+
+    try:
+        return extension_name_prefix(str(skill_name or "").strip())[:-1]
+    except Exception:
+        return ""
+
+
+def skill_schemas_at_start(
+    skill_name: str,
+    *,
+    configured: Iterable[str] | None = None,
+    builtin_names: Iterable[str] = (),
+) -> bool:
+    """Whether ``OUROBOROS_STANDING_TOOLS`` currently pins ``skill_name``'s extension schemas from task start."""
+    name = str(skill_name or "").strip()
+    if not name:
+        return False
+    entries = set(parse_standing_tools(list(configured)) if configured is not None else configured_standing_tools())
+    if not entries:
+        return False
+    token = skill_standing_pin_token(name)
+    if token and token in entries:
+        return True
+    if name not in entries:
+        return False
+    reserved = {BUILTIN_NAMESPACE} | set(builtin_names)
+    return name not in reserved and not name.startswith(("mcp_", "ext_"))
+
+
 def pinned_standing_names(
     canonical_schemas: Sequence[Dict[str, Any]],
     configured: Iterable[str] | None = None,
@@ -208,6 +240,8 @@ def select_tool_schemas(
     )
     if context_mode == "nano":
         selected = set(requested) | (NANO_STANDING_SET if standing else NANO_SCHEMA_META_NAMES)
+        if standing and TOOL_GATEWAY_NAME not in available and MCP_GATEWAY_TOOL_NAME in available:
+            selected.add(MCP_GATEWAY_TOOL_NAME)
         originals = tuple(schema for schema in canonical_schemas if schema["function"]["name"] in selected)
     elif standing and TOOL_GATEWAY_NAME in available:
         pins = pinned_standing_names(canonical_schemas, configured=standing_pins)
@@ -276,8 +310,8 @@ def fit_tool_schemas_to_limit(
 
     Under the ceiling (or without one) the list is unchanged. Above it, priority order is:
     0: protocol floor, selectors, gateway doors and ``NANO_STANDING_SET``;
-    1: ``STANDARD_STANDING_SET``;
-    2: ``protect`` (names this task's history already called);
+    1: ``protect`` (names this task's history already called, keeping wire history replayable);
+    2: ``STANDARD_STANDING_SET``;
     3: ``first`` (the load being made now);
     4: ``keep`` (names explicitly loaded before);
     5: everything else (install pins and extra schemas in their own order).
@@ -289,8 +323,8 @@ def fit_tool_schemas_to_limit(
     names = [str(schema["function"]["name"]) for schema in schemas]
     rank = [0 if name in NANO_STANDING_SET or name in META_TOOL_NAMES or name in GATEWAY_TOOL_NAMES
             or completion_control_call(name)
-            else 1 if name in STANDARD_STANDING_SET
-            else 2 if name in protect
+            else 1 if name in protect
+            else 2 if name in STANDARD_STANDING_SET
             else 3 if name in first
             else 4 if name in keep
             else 5
@@ -313,12 +347,12 @@ def usable_selectors(registry: Any, resident: Iterable[Dict[str, Any]] | None = 
     return frozenset(names)
 
 
-def tool_purpose(schema: Mapping[str, Any]) -> tuple[str, bool]:
-    """A tool's first whole sentence as its own author wrote it, with no fixed character chop.
+_PURPOSE_SAFETY_CHARS = 600
 
-    Reads the server's own description inside the host frame for an MCP tool
-    (``mcp_schema.server_description``; '' without one). Returns ``(sentence, False)``.
-    """
+
+def tool_purpose(schema: Mapping[str, Any]) -> tuple[str, bool]:
+    """A tool's first whole sentence as its own author wrote it, with a physical safety bound against
+    pathological non-sentence blobs. Reads the server's own description inside the host frame for an MCP tool."""
     from ouroboros.mcp_schema import server_description
     from ouroboros.text_sentences import first_whole_sentence
 
@@ -327,7 +361,10 @@ def tool_purpose(schema: Mapping[str, Any]) -> tuple[str, bool]:
     if tool_namespace(str(function.get("name") or "")).startswith("mcp_"):
         text = server_description(text)
     text = " ".join(text.split())
-    return first_whole_sentence(text), False
+    sentence = first_whole_sentence(text)
+    if len(sentence) > _PURPOSE_SAFETY_CHARS:
+        return sentence[:_PURPOSE_SAFETY_CHARS].rstrip(), True
+    return sentence, False
 
 
 def route_omitted_names(ctx: Any) -> set[str]:

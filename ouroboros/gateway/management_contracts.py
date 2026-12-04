@@ -77,7 +77,10 @@ class InstalledSkill(TypedDict, total=False):
     health_regressed: bool
     last_known_good: Optional[Dict[str, Any]]
     health_observations: Dict[str, Any]
+    tool_count: int  # live registered extension tools for this skill (0 when none or not live)
     dispatch_live: bool
+    schemas_at_start: bool  # extension skills only: whether OUROBOROS_STANDING_TOOLS pins its schemas from task start (Low/Max)
+    standing_pin_token: str  # extension skills only: canonical unambiguous ext_<slug> pin token for OUROBOROS_STANDING_TOOLS
     review_findings: List[Dict[str, Any]]
     skill_review: Dict[str, Any]  # {} or {current, history, history_omitted}; history_omitted counts unprojected records
     # Declared secret fields (manifest ``secret_fields``) and whether each holds a value now, never the value:

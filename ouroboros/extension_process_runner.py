@@ -1145,13 +1145,14 @@ async def _call_tool(surface: str, args: Dict[str, Any], ctx: ToolContext) -> An
     # register time); fall back to inspecting the unwrapped handler for legacy
     # tools registered before the flag existed.
     _wants = tool.get("wants_ctx")
+    raw_handler = _unwrap_host_runtime_wrapper(handler)
     if _wants is None:
-        _wants = _handler_wants_ctx(inspect.unwrap(handler))
+        _wants = _handler_wants_ctx(raw_handler)
     if ctx.owner_dm_condition is not None and _wants is not True:
         raise ExtensionProcessError("The bound owner DM condition requires a context-aware handler")
     call_kwargs = dict(args or {})
     try:
-        inspect.signature(inspect.unwrap(handler)).bind(*((ctx,) if _wants else ()), **call_kwargs)
+        inspect.signature(raw_handler, follow_wrapped=False).bind(*((ctx,) if _wants else ()), **call_kwargs)
     except TypeError as exc:
         raise ExtensionProcessError(f"invalid arguments: {exc}", failure_kind=ARG_ERROR) from exc
     except ValueError:
@@ -1162,6 +1163,14 @@ async def _call_tool(surface: str, args: Dict[str, Any], ctx: ToolContext) -> An
         else handler(**call_kwargs)
     )
     return await _run_maybe_async(result)
+
+
+def _unwrap_host_runtime_wrapper(handler: Any) -> Any:
+    """Strip only host runtime wrappers, never author decorators (which may inject/consume kwargs)."""
+    fn = handler
+    while getattr(fn, "_ouroboros_runtime_wrapper", False) and hasattr(fn, "__wrapped__"):
+        fn = fn.__wrapped__
+    return fn
 
 
 def _handler_wants_ctx(handler: Any) -> bool:

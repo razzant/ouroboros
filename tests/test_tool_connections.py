@@ -738,18 +738,18 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # multi-line, quoted instructions), recorded from the code of origin/ouroboros 4fe3767cf: (Low/Max, Nano) per actor.
 # Nano and Low/Max carry every server's instructions; only a reviewed change of the map renews them.
 BASE_MAPS = {
-    "main": ("795d94e42b0d4caa04f327b63f2995ed24e9ddc3c8bdfd91355bda24b0c17224",
-             "6caa074db1ce07460e281503b359bf46885cddbc2b1a374d10d9a3745192c3d5"),
+    "main": ("19e5b053a8954336f0bd6610d3a48201ed337b7568aac7398c690b54a762ace1",
+             "539423e234a5fb82f637f6bd7f1b3fa20e6cab17ce53ad58b86688b73bf3e889"),
     "helper": ("86ba1dfdd35cd315b4211953772201ff9b05167fc12a3dda9aaf446965d38c56",
-               "6caa074db1ce07460e281503b359bf46885cddbc2b1a374d10d9a3745192c3d5"),
-    "main without list_available_tools": ("4b68eb1542f3abd99fa21b0276fed04b1c2da2585da50531d7fcb3c0bb074d86",
-                                          "db11f7bd0f3e08f5e7e933d47cf7e236da0f4882e97ca0a2cbbf68f9627cba3e"),
+               "539423e234a5fb82f637f6bd7f1b3fa20e6cab17ce53ad58b86688b73bf3e889"),
+    "main without list_available_tools": ("7e81ad6d932b675bea188ad2800ac70b8d5e799383daae08387bdcdea871fff3",
+                                          "69adc6ef7529ff845c314779b565c6b3fbf4497186d45dd6904064c8a6138804"),
     "helper without list_available_tools": ("fcff18815931bd24895be8d9ea8c127b00978971cefb534085ce34a6aad20e3e",
-                                            "db11f7bd0f3e08f5e7e933d47cf7e236da0f4882e97ca0a2cbbf68f9627cba3e"),
-    "main without enable_tools": ("caec8307c0edc19c185ec925eac8624c703a058f76f08f138042596f9b4899e4",
-                                  "8ec875fb9b15a8a474ef438fe2af5ecd1121c1468f24e24189e6872f84c4d463"),
+                                            "69adc6ef7529ff845c314779b565c6b3fbf4497186d45dd6904064c8a6138804"),
+    "main without enable_tools": ("ac5b34ed8cc2fb19c2171b2696728bc71cdff2e68e5e53c919e2c8b215736b3e",
+                                  "e3898d7fc6d2d31d34aa42160bf3f69fe938a83f232fac2497e0b2c3216a9a9e"),
     "helper without enable_tools": ("35f2952d3df441e3e8751135afa34c1742db7031b02d3fc5c66524df52193750",
-                                    "8ec875fb9b15a8a474ef438fe2af5ecd1121c1468f24e24189e6872f84c4d463"),
+                                    "e3898d7fc6d2d31d34aa42160bf3f69fe938a83f232fac2497e0b2c3216a9a9e"),
 }
 
 

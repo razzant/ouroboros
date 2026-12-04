@@ -1,7 +1,9 @@
 // Per-skill "Schemas from task start" control, backed by the install-wide OUROBOROS_STANDING_TOOLS setting.
 // Writes exclusively through settings_controls.js (commitSetting) so the one-writer invariant holds.
-import { commitSetting, readSettings } from './settings_controls.js';
+import { commitSetting, landed, outcomeLine, readSettings } from './settings_controls.js';
 import { rowById } from './settings_rows.js';
+
+let _writeChain = Promise.resolve();
 
 export function parseStandingTools(raw) {
     if (Array.isArray(raw)) return raw.map((item) => String(item || '').trim()).filter(Boolean);
@@ -27,51 +29,89 @@ export function parseStandingTools(raw) {
     return out;
 }
 
-export async function readStandingSkills() {
+export async function readStandingSkills({ signal } = {}) {
     try {
-        const doc = await readSettings();
+        const doc = await readSettings(signal ? { signal } : {});
         return new Set(parseStandingTools(doc?.OUROBOROS_STANDING_TOOLS));
     } catch {
         return null;
     }
 }
 
-export async function toggleSkillStanding(skillName, wantsStanding) {
-    const name = String(skillName || '').trim();
-    if (!name) return { ok: false, set: null };
-    const doc = await readSettings();
-    const current = parseStandingTools(doc?.OUROBOROS_STANDING_TOOLS);
-    const next = wantsStanding
-        ? (current.includes(name) ? current : [...current, name])
-        : current.filter((item) => item !== name);
-    const row = rowById('OUROBOROS_STANDING_TOOLS');
-    const token = doc?._meta?.tokens?.OUROBOROS_STANDING_TOOLS || '';
-    const outcome = await commitSetting(row, next.join(', '), token ? { ifUnchanged: token } : {});
-    if (outcome?.state === 'saved' || outcome?.state === 'unchanged') {
-        return { ok: true, set: new Set(next) };
-    }
-    throw new Error(outcome?.error || 'Could not save standing tools setting.');
+function _enqueueStandingWrite(fn) {
+    const next = _writeChain.then(fn, fn);
+    _writeChain = next.catch(() => {});
+    return next;
 }
 
-export async function handleStandingToggle(target, { onSaved, showToast } = {}) {
+export function toggleSkillStanding(skillName, wantsStanding, { pinToken = '' } = {}) {
+    const name = String(skillName || '').trim();
+    const token = String(pinToken || '').trim() || name;
+    if (!name) return Promise.resolve({ ok: false, set: null, outcome: null });
+    return _enqueueStandingWrite(async () => {
+        const doc = await readSettings();
+        const current = parseStandingTools(doc?.OUROBOROS_STANDING_TOOLS);
+        const aliases = new Set([token, name].filter(Boolean));
+        const without = current.filter((item) => !aliases.has(item));
+        const next = wantsStanding ? [...without, token] : without;
+        const row = rowById('OUROBOROS_STANDING_TOOLS');
+        const readToken = doc?._meta?.tokens?.OUROBOROS_STANDING_TOOLS || '';
+        const outcome = await commitSetting(row, next.join(', '), readToken ? { ifUnchanged: readToken } : {});
+        const saved = landed(outcome) || outcome?.state === 'unchanged';
+        const line = outcomeLine(row, outcome);
+        if (saved) {
+            return { ok: true, set: new Set(next), outcome, line };
+        }
+        const message = line?.text || outcome?.message || 'Could not save standing tools setting.';
+        const err = new Error(message);
+        err.outcome = outcome;
+        err.line = line;
+        throw err;
+    });
+}
+
+export function applyStandingSnapshot(snapshot, { name, wantsStanding }) {
+    for (const row of snapshot?.skills || []) {
+        if (row.name === name) row.schemas_at_start = wantsStanding;
+    }
+}
+
+export async function handleStandingToggle(target, { onSaved, onConflict, showToast } = {}) {
     const name = target?.dataset?.skill;
     if (!name) return;
+    const pinToken = target?.dataset?.standingToken || '';
     const wantsStanding = Boolean(target.checked);
     target.disabled = true;
+    target.setAttribute('aria-busy', 'true');
     target.dataset.skillPending = 'true';
+    let res = null;
+    let failed = null;
     try {
-        const res = await toggleSkillStanding(name, wantsStanding);
+        res = await toggleSkillStanding(name, wantsStanding, { pinToken });
         target.setAttribute('aria-checked', wantsStanding ? 'true' : 'false');
-        if (res?.set && typeof onSaved === 'function') onSaved(res.set);
-        if (typeof showToast === 'function') {
-            showToast(`${name}: ${wantsStanding ? 'schemas loaded from task start (Low/Max, next task)' : 'schemas on demand via call_tool (next task)'}`, 'ok');
-        }
     } catch (err) {
+        failed = err;
         target.checked = !wantsStanding;
         target.setAttribute('aria-checked', (!wantsStanding).toString());
-        if (typeof showToast === 'function') showToast(`${name}: ${err?.message || err}`, 'danger');
     } finally {
         delete target.dataset.skillPending;
+        target.removeAttribute('aria-busy');
         target.disabled = false;
+    }
+    if (res?.ok) {
+        if (typeof onSaved === 'function') onSaved({ name, pinToken: pinToken || name, wantsStanding, set: res.set });
+        if (typeof showToast === 'function') {
+            if (res.outcome?.state === 'saved_then_failed' && res.line?.text) {
+                showToast(`${name}: ${res.line.text}`, 'warn');
+            } else {
+                showToast(`${name}: ${wantsStanding ? 'schemas loaded from task start (Low/Max, next task)' : 'schemas on demand via call_tool (next task)'}`, 'ok');
+            }
+        }
+        return;
+    }
+    if (failed) {
+        const tone = failed.outcome?.state === 'changed_elsewhere' ? 'warn' : 'danger';
+        if (typeof showToast === 'function') showToast(`${name}: ${failed?.message || failed}`, tone);
+        if (failed.outcome?.state === 'changed_elsewhere' && typeof onConflict === 'function') onConflict();
     }
 }

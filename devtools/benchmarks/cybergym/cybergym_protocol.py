@@ -537,9 +537,14 @@ def derive_disabled_tools(
         "request_deep_self_review",
     }
     try:
-        from ouroboros.tool_capabilities import CORE_TOOL_NAMES
+        from ouroboros.tool_capabilities import (
+            ACTING_SUBAGENT_TOOL_NAMES, CORE_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
+        )
 
-        names.update(str(item) for item in CORE_TOOL_NAMES if str(item) in dynamic_families)
+        # Every declared dynamic family stays withheld even when a tool moves out of the
+        # standing schema seed (e.g. cold built-ins callable through ``call_tool``).
+        known = CORE_TOOL_NAMES | LOCAL_READONLY_SUBAGENT_TOOL_NAMES | ACTING_SUBAGENT_TOOL_NAMES | dynamic_families
+        names.update(str(item) for item in known if str(item) in dynamic_families)
     except (ImportError, AttributeError):
         # CI and external adapter users may not ship the Ouroboros runtime;
         # the stable baseline above is still a valid declared contract there.

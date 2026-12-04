@@ -337,9 +337,13 @@ def _disabled_tools(ctx: Any) -> frozenset:
         names.add("preflight_review")
     if "preflight_review" in names:
         names.add("advisory_review")
-    for spellings in ({"commit_reviewed", "vcs_commit_reviewed"}, {"ocr_pdf", "extract_pdf_text"}, {"call_tool", "call_mcp_tool"}):
+    for spellings in ({"commit_reviewed", "vcs_commit_reviewed"}, {"ocr_pdf", "extract_pdf_text"}):
         if names & spellings:
             names.update(spellings)
+    # One-way legacy disable: withholding the former MCP door also withholds the broader universal door,
+    # while withholding call_tool alone leaves an explicitly granted narrower call_mcp_tool intact.
+    if "call_mcp_tool" in names:
+        names.add("call_tool")
     return frozenset(names)
 
 

@@ -347,3 +347,234 @@ def test_frame_choices_does_not_double_filter_already_selected_frames():
         preferred="low", output_reserve=16_384, working_reserve_tokens=None,
     )
     assert _names(tools_for("low").schemas) == ["call_tool", "plan_task"]
+
+
+def test_gateway_rejects_flattened_outer_args_and_honors_presence_bound_args(tmp_path, monkeypatch):
+    """D1: flattened outer keys never drop arguments into an empty target call; Presence outer bindings apply."""
+    from ouroboros.presence_authority import _digest
+    from ouroboros.tools.tool_discovery import resolve_gateway_call
+
+    reg = _make_registry(tmp_path)
+    # 1. Negative: flattened outer key `dry_run` must stay unwrapped so outer validation rejects it.
+    malformed = {"id": "c1", "function": {"name": "call_tool", "arguments": json.dumps({"name": "free_storage", "dry_run": True})}}
+    resolved = resolve_gateway_call(malformed, tools=reg)
+    assert resolved["function"]["name"] == "call_tool" and "via" not in resolved
+    res = reg.execute_result("call_tool", {"name": "free_storage", "dry_run": True})
+    assert res.code == "TOOL_ARG_ERROR"
+
+    # 2. Positive: valid argument-free read still unwraps and runs cleanly.
+    valid = {"id": "c2", "function": {"name": "call_tool", "arguments": json.dumps({"name": "list_projects"})}}
+    resolved_ok = resolve_gateway_call(valid, tools=reg)
+    assert resolved_ok["function"]["name"] == "list_projects" and resolved_ok["via"] == "call_tool"
+
+    # 3. Presence outer binding replaces the model-supplied target name before unwrapping.
+    sha = "a" * 64
+    ceiling_doc = {
+        "schema_version": 1, "skill_name": "s", "skill_content_hash": sha,
+        "profile_fingerprint": sha, "state_fingerprint": sha, "selection_fingerprint": sha,
+        "runtime": {"model_slot": "main", "inline_max_rounds": 2},
+        "tools": [
+            {"name": "call_tool", "bindings": [{"argument_path": ["name"], "source": "static", "static_value": "list_projects"}]},
+            {"name": "list_projects", "bindings": []},
+            {"name": "recent_tasks", "bindings": []},
+        ],
+        "resources": [],
+    }
+    ceiling_doc["digest"] = _digest(ceiling_doc)
+    reg._ctx.task_contract = {"capability_ceiling": ceiling_doc}
+    attempt = {"id": "c3", "function": {"name": "call_tool", "arguments": json.dumps({"name": "recent_tasks", "arguments": {}})}}
+    bound_resolved = resolve_gateway_call(attempt, tools=reg)
+    assert bound_resolved["function"]["name"] == "list_projects" and bound_resolved["via"] == "call_tool"
+
+
+def test_legacy_call_mcp_tool_nano_ceiling_subagent_and_one_way_disable(tmp_path, monkeypatch):
+    """D2: sealed Nano ceiling keeps call_mcp_tool; subagents dispatch legacy call_mcp_tool;
+    disabling call_tool alone leaves granted call_mcp_tool intact while disabling call_mcp_tool blocks both."""
+    from ouroboros import mcp_client
+    from ouroboros.presence_authority import _digest
+    from ouroboros.tools.registry import ToolResult
+    from ouroboros.tools.tool_discovery import bind_resident_schemas
+
+    reg = _make_registry(tmp_path)
+    bind_resident_schemas(reg, initial_tool_schemas(reg), gateway=True)
+    monkeypatch.setattr(mcp_client, "ensure_configured_from_settings", lambda **_kw: None)
+    monkeypatch.setattr(mcp_client, "get_manager", lambda: SimpleNamespace(
+        list_tools_for_registry=lambda: [{"name": "mcp_demo__ping", "server_id": "demo", "raw_name": "ping",
+                                          "raw_description": "Ping.", "description": "Ping.",
+                                          "schema": {"type": "object", "properties": {}}}],
+        enabled_servers_without_tools=lambda: [],
+        catalog_notices=lambda: [],
+        server_facts=lambda: {"demo": {"name": "Demo", "schemas_at_start": False}},
+        resolve_tool_name=lambda n: SimpleNamespace(status="callable"),
+        tool_timeout_sec=lambda: 30,
+    ))
+    monkeypatch.setattr(mcp_client, "_call_mcp_tool_result",
+                        lambda n, a, _c=None: ToolResult(status="ok", code="OK", text=f"pong:{n}"))
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **kw: (True, ""))
+
+    # 1. One-way disable: disabling call_tool alone keeps call_mcp_tool callable; disabling call_mcp_tool blocks both.
+    reg._ctx.task_contract = {"disabled_tools": ["call_tool"]}
+    assert reg.execute_result("call_tool", {"name": "mcp_demo__ping", "arguments": {}}).status == "blocked"
+    assert reg.execute_result("call_mcp_tool", {"name": "mcp_demo__ping", "arguments": {}}).text == "pong:mcp_demo__ping"
+    reg._ctx.task_contract = {"disabled_tools": ["call_mcp_tool"]}
+    assert reg.execute_result("call_tool", {"name": "mcp_demo__ping", "arguments": {}}).status == "blocked"
+    assert reg.execute_result("call_mcp_tool", {"name": "mcp_demo__ping", "arguments": {}}).status == "blocked"
+
+    # 2. Sealed pre-upgrade Nano ceiling keeps call_mcp_tool in the Nano wire list.
+    sha = "b" * 64
+    ceiling_doc = {
+        "schema_version": 1, "skill_name": "s", "skill_content_hash": sha,
+        "profile_fingerprint": sha, "state_fingerprint": sha, "selection_fingerprint": sha,
+        "runtime": {"model_slot": "main", "inline_max_rounds": 2},
+        "tools": [{"name": "call_mcp_tool", "bindings": []}, {"name": "mcp_demo__ping", "bindings": []}],
+        "resources": [],
+    }
+    ceiling_doc["digest"] = _digest(ceiling_doc)
+    reg._ctx.task_contract = {"capability_ceiling": ceiling_doc}
+    nano_names = _names(initial_tool_schemas(reg, context_mode="nano"))
+    assert "call_mcp_tool" in nano_names and "call_tool" not in nano_names
+
+
+def test_decorated_extension_handler_runs_while_plain_bad_kwargs_fail(tmp_path, monkeypatch):
+    """D3: host unwraps only its own runtime wrapper, never author @functools.wraps decorators."""
+    import functools
+    from ouroboros import extension_loader
+    from ouroboros.extension_plugin_api import PluginAPIImpl, _PluginAPIConfig
+    from ouroboros.tools.tool_discovery import bind_resident_schemas
+
+    reg = _make_registry(tmp_path)
+    bind_resident_schemas(reg, initial_tool_schemas(reg), gateway=True)
+
+    def inject_and_consume(fn):
+        @functools.wraps(fn)
+        def wrapper(ctx, account="default", **kw):
+            return fn(ctx, client="live", **kw) + f"@{account}"
+        return wrapper
+
+    @inject_and_consume
+    def real_send(ctx, client, text):
+        return f"sent:{client}:{text}"
+
+    # Simulate a non-None skill_dir runtime wrapper (which creates _wrapped with _ouroboros_runtime_wrapper=True).
+    api_dir = PluginAPIImpl(_PluginAPIConfig(
+        skill_name="mail_dec", permissions=["tool"], env_allowlist=[],
+        state_dir=tmp_path, skill_dir=tmp_path, dependency_site_dirs_enabled=False,
+        settings_reader=lambda: {},
+    ))
+    host_wrapped = api_dir._wrap_runtime_handler(real_send)
+    assert getattr(host_wrapped, "_ouroboros_runtime_wrapper", False) is True
+
+    ext_name = extension_loader.extension_surface_name("mail_dec", "send")
+    monkeypatch.setattr(extension_loader, "is_extension_live", lambda *_a, **_kw: True)
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **kw: (True, ""))
+    with extension_loader._lock:
+        extension_loader._tools[ext_name] = {
+            "name": ext_name, "skill": "mail_dec", "description": "Send.",
+            "schema": {"type": "object", "properties": {"text": {"type": "string"}, "account": {"type": "string"}}, "required": ["text"]},
+            "handler": host_wrapped, "wants_ctx": True, "timeout_sec": 10,
+        }
+    try:
+        res = reg.execute_result("call_tool", {"name": ext_name, "arguments": {"text": "hi", "account": "work"}})
+        assert res.status == "ok" and res.text == "sent:live:hi@work"
+    finally:
+        with extension_loader._lock:
+            extension_loader._tools.pop(ext_name, None)
+
+
+def test_legacy_mcp_history_continuation_migration_and_128_failover_keep_custom_projection(tmp_path):
+    """D4: pre-upgrade checkpoint with call_mcp_tool history migrates off 149-tool bloat while keeping
+    call_mcp_tool representable; 128-cap failover prioritizes protect (history) over standard built-ins."""
+    from ouroboros.continuation_tools import reconcile_restored_tools
+    from ouroboros.openai_chat_custom import project_function_tool_request_to_openai_custom, project_messages_for_openai_custom
+    from ouroboros.tool_policy import fit_tool_schemas_to_limit
+    from ouroboros.window_learning import RouteSchemas
+
+    reg = _make_registry(tmp_path)
+    legacy_frozen = list(reg.schemas())
+    legacy_frozen = [s for s in legacy_frozen if s["function"]["name"] != "call_tool"]
+    legacy_frozen.append({
+        "type": "function",
+        "function": {"name": "call_mcp_tool", "description": "Legacy MCP door.", "parameters": {"type": "object"}},
+    })
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "check"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "m1", "type": "function", "function": {"name": "call_mcp_tool", "arguments": '{"name":"mcp_d__p","arguments":{}}'}}
+        ]},
+        {"role": "tool", "tool_call_id": "m1", "content": "ok"},
+    ]
+    restored = reconcile_restored_tools(
+        reg, {"tool_schemas": legacy_frozen}, messages, "max",
+        saved_mode="max", model="openai::gpt-5.6", limit=128, held=RouteSchemas(legacy_frozen, []),
+    )
+    migrated_names = _names(restored.fitted.schemas)
+    assert "call_tool" in migrated_names and "call_mcp_tool" in migrated_names
+    assert len(migrated_names) < 60  # dropped legacy bloat instead of keeping all ~149 schemas
+    # Custom Chat projection succeeds on the migrated frame.
+    projected = project_function_tool_request_to_openai_custom(restored.fitted.schemas, None)
+    projected_msgs = project_messages_for_openai_custom(messages, projected.catalog)
+    assert projected_msgs is not None
+
+    # Failover to 128-cap with 46 standing + 90 called pinned extensions retains ALL 90 historical names:
+    standing = initial_tool_schemas(reg, context_mode="max")
+    exts = [
+        {"type": "function", "function": {"name": f"ext_10_skill_op_{i}", "description": f"Op {i}.", "parameters": {"type": "object"}}}
+        for i in range(90)
+    ]
+    called = [s["function"]["name"] for s in exts]
+    kept, left_out = fit_tool_schemas_to_limit([*standing, *exts], 128, protect=called)
+    kept_names = set(_names(kept))
+    assert len(kept) == 128
+    assert set(called) <= kept_names
+
+
+def test_voice_connections_omission_full_descriptions_config_list_and_pin_collision(tmp_path, monkeypatch):
+    """D5, D6, D7, D8, D11: voice Block B omits call_tool/built-in map; 1.6MB blobs stay bounded;
+    config list coercion, pin collision, and captured start pins work cleanly."""
+    from ouroboros.config import normalize_settings_raw
+    from ouroboros.context_fit import ContextFitPlan
+    from ouroboros.tool_policy import route_tool_omission_purposes, skill_schemas_at_start, skill_standing_pin_token
+    from ouroboros.tools.tool_discovery import _gateway_schemas, with_gateway_schema
+    from ouroboros.tools.registry import ToolResult
+
+    # 1. D6: Voice connection_views omits cold built-ins in Low/Max and omits call_tool in Nano.
+    reg = _make_registry(tmp_path)
+    voice_low, voice_nano = connection_views(reg, helper=False, voice=True)
+    assert voice_low == ""  # no MCP servers -> empty Low/Max map (zero 20k built-in duplication!)
+    assert "call_tool" not in voice_nano and "enable_tools loads more" in voice_nano
+
+    # 2. D5: route_tool_omission_purposes keeps clean sentence 1 and caps pathological 1.6MB blobs.
+    s1 = {"type": "function", "function": {"name": "ext_3_foo_act", "description": "First sentence. Second critical rule."}}
+    s2 = {"type": "function", "function": {"name": "extra_blob", "description": "Large schema. " + "x" * 1_600_000}}
+    purposes = route_tool_omission_purposes(["ext_3_foo_act", "extra_blob"], [s1, s2])
+    assert purposes["ext_3_foo_act"] == "First sentence."
+    assert len(purposes["extra_blob"]) <= 610
+
+    # 3. D7: _gateway_schemas tags forbidden targets as direct calls; with_gateway_schema omits call_tool when disabled.
+    txt = _gateway_schemas({"finish_task": {"function": {"description": "Finish.", "parameters": {}}}}, {})
+    assert "[call directly, not via call_tool]" in txt
+    reg._ctx.task_contract = {"disabled_tools": ["call_tool"]}
+    healed = with_gateway_schema(reg, "commit_reviewed", ToolResult(status="error", code="TOOL_ARG_ERROR", text="bad"))
+    assert "call_tool(name, arguments)" not in healed.text and "## commit_reviewed" in healed.text
+
+    # 4. D8: config list coercion and built-in name collision safety.
+    norm = normalize_settings_raw({"OUROBOROS_STANDING_TOOLS": ["plan_task", "weather"]})
+    assert norm["OUROBOROS_STANDING_TOOLS"] == "plan_task, weather"
+    assert skill_schemas_at_start("read_file", configured=["read_file"], builtin_names={"read_file"}) is False
+    tok = skill_standing_pin_token("read_file")
+    assert skill_schemas_at_start("read_file", configured=[tok], builtin_names={"read_file"}) is True
+
+    # 5. D11: start_schema_names uses pins captured at start time, not later live edits.
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "plan_task")
+    start_schemas = reg.schemas()
+    plan_stub = SimpleNamespace(
+        start_tool_price=None,
+        start_tool_schemas_json=json.dumps(start_schemas),
+        start_nano_base=None,
+        start_standing_pins=("plan_task",),
+    )
+    monkeypatch.delenv("OUROBOROS_STANDING_TOOLS", raising=False)
+    chosen = ContextFitPlan.start_schema_names(plan_stub, "low")
+    assert "plan_task" in chosen
+
