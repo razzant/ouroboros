@@ -84,10 +84,12 @@ def remember_alternating(target: Dict[str, Any], handler: str, refusal: Optional
     definite = refusal is None or not isinstance(refusal, ProviderStreamError) and type(status) is int and status < 500
     if key is not None:
         with _records_lock:  # one step: a confirmed record is never made provisional and keeps its own term
-            expiry, confirmed = _records.get(key, (0.0, False))
-            live = expiry > time.monotonic()
+            (expiry, confirmed), now = _records.get(key, (0.0, False)), time.monotonic()
+            live = expiry > now
+            for gone in [route for route, (end, _state) in _records.items() if end <= now]:  # expired routes go
+                del _records[gone]
             if not (live and confirmed):
-                _records[key] = (time.monotonic() + _TERM_SEC, definite or live)
+                _records[key] = (now + _TERM_SEC, definite or live)
 
 
 def ordinary_accepted(target: Dict[str, Any], handler: str, sent: Any, response: Any) -> None:
@@ -96,8 +98,8 @@ def ordinary_accepted(target: Dict[str, Any], handler: str, sent: Any, response:
     from ouroboros._usage_response import _plain, _response_failed
 
     rows = sent.get("messages") if isinstance(sent, dict) else None
-    if (_records and not alternating_layout(target) and isinstance(rows, list) and not _response_failed(_plain(response))
-            and alternating_turns(rows)[0] is not rows and (key := _key(target, handler)) is not None):
+    if ((key := _key(target, handler)) in _records and not alternating_layout(target) and isinstance(rows, list)
+            and not _response_failed(_plain(response)) and alternating_turns(rows)[0] is not rows):
         with _records_lock:
             _records.pop(key, None)
 

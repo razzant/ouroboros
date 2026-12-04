@@ -1649,3 +1649,27 @@ def test_a_provisional_write_never_replaces_a_confirmed_record_and_a_confirmed_o
     target = {"local_dispatch_base_url": key[1], "resolved_model": key[2]}
     local_role_order.remember_alternating(target, key[0], _Refused(500))
     assert local_role_order._records[key] == (expiry, True)
+
+
+def test_a_route_without_a_record_costs_no_alternation_and_a_write_drops_expired_records(
+        monkeypatch, install_http, data_root):  # noqa: F811
+    """An accepted ordinary send on a route that has no record (a public address, twelve other routes' records expired)
+    builds no alternating copy: ``ordinary_accepted`` checks the exact key first; the next write of a record drops the
+    expired ones (Astra, r3 A9, ``followup.log:6``; Neon N-2)."""
+    from types import SimpleNamespace
+
+    clock = [1000.0]
+    monkeypatch.setattr(local_role_order, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    for index in range(12):
+        local_role_order.remember_alternating({"base_url": V1, "resolved_model": f"test-{index}"}, "/v1")
+    clock[0] += 601
+    walks, alternating = [], local_role_order.alternating_turns
+    monkeypatch.setattr(local_role_order, "alternating_turns", lambda rows: walks.append(len(rows)) or alternating(rows))
+    install_http(lambda request: _chat_completion("public answer") if request.url.path.endswith("/chat/completions")
+                 else LlamaCppHTTP()(request))
+    _compatible_target(monkeypatch, "https://compat.invalid/v1")
+    with ua.usage_scope(_scope(data_root)):
+        message, _usage = _send([{"role": "user", "content": "one"}, {"role": "user", "content": "two"}])
+    assert message["content"] == "public answer" and walks == []
+    local_role_order.remember_alternating({"base_url": V1, "resolved_model": "fresh"}, "/v1")
+    assert [key[2] for key in local_role_order._records] == ["fresh"]
