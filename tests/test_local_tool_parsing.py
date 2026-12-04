@@ -158,6 +158,45 @@ class TestStripReasoningWrappers(unittest.TestCase):
         self.assertEqual(reasoning, "reasoning")
         self.assertNotIn("<THINK>", cleaned)
 
+    def test_repeated_unclosed_reasoning_openers_are_linear(self):
+        import time
+        from ouroboros.llm import LLMClient
+
+        for opener in ("<think>", "<reasoning>"):
+            text = opener * 25_000
+            start = time.monotonic()
+            cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+            elapsed = time.monotonic() - start
+            self.assertEqual(cleaned, text)
+            self.assertEqual(reasoning, "")
+            self.assertLess(elapsed, 2.0)
+
+    def test_trailing_unclosed_openers_after_closed_block_are_linear(self):
+        import time
+        from ouroboros.llm import LLMClient
+
+        tail = "<think>" * 25_000
+        text = f"<think>ok</think>{tail}"
+        start = time.monotonic()
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+        elapsed = time.monotonic() - start
+        self.assertEqual(cleaned, tail)
+        self.assertEqual(reasoning, "ok")
+        self.assertLess(elapsed, 2.0)
+
+    def test_unicode_expanding_lowercase_before_closed_block_stays_linear(self):
+        import time
+        from ouroboros.llm import LLMClient
+
+        tail = "<think>" * 5_000
+        text = "<think>" + ("İ" * 20_000) + "</think>" + tail
+        start = time.monotonic()
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+        elapsed = time.monotonic() - start
+        self.assertEqual(cleaned, tail)
+        self.assertEqual(reasoning, "İ" * 20_000)
+        self.assertLess(elapsed, 2.0)
+
 
 class TestParseToolCallsWithThink(unittest.TestCase):
     """Tests for _parse_tool_calls_from_content with Qwen3 think blocks."""
