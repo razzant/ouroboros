@@ -574,15 +574,16 @@ def note_render(target: Dict[str, Any], same: Optional[bool]) -> None:
         _keep_fact(target, "tools")
 
 
-def note_accepted(target: Dict[str, Any], sent: Any) -> None:
-    """A copy this local route answered disproves its facts: an ordinary copy whose turns the alternating copy would
-    change, ``turns``; one carrying the catalogue and a tool call or result, a ``tools`` fact a refusal made (one a
-    statement or a measurement made stays: a template that drops the catalogue answers such a copy too). A route that
-    holds none reads the snapshot only."""
+def note_accepted(target: Dict[str, Any], sent: Any, response: Any) -> None:
+    """A copy this local route answered (``response`` no error body, no error finish, as ``ordinary_accepted``)
+    disproves its facts: an ordinary copy whose turns the alternating copy would change, ``turns``; one carrying the
+    catalogue and a tool call or result, a ``tools`` fact a refusal made (one a statement or a measurement made stays:
+    a template that drops the catalogue answers such a copy too). A route that holds none reads the snapshot only."""
+    from ouroboros._usage_response import _plain, _response_failed
     from ouroboros.llm_openai_compatible import local_server_route
 
     messages = sent.get("messages") if isinstance(sent, dict) else None
-    if not isinstance(messages, list) or not local_server_route(target):
+    if not isinstance(messages, list) or not local_server_route(target) or _response_failed(_plain(response)):
         return
     held = _facts(fact_key(_route_of(target)))
     if "turns" in held and not alternating_layout(target) and alternating_turns(messages)[0] is not messages:
@@ -591,9 +592,9 @@ def note_accepted(target: Dict[str, Any], sent: Any) -> None:
         _keep_fact(target, "tools")
 
 
-async def note_accepted_async(target: Dict[str, Any], sent: Any) -> None:
+async def note_accepted_async(target: Dict[str, Any], sent: Any, response: Any) -> None:
     """``note_accepted`` on an event loop: a local route's store work runs in a thread; any other route suspends nothing."""
     from ouroboros.llm_openai_compatible import local_server_route
 
     if local_server_route(target):
-        await asyncio.to_thread(note_accepted, target, sent)
+        await asyncio.to_thread(note_accepted, target, sent, response)

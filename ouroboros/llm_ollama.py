@@ -938,7 +938,7 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             close_after_model_send(client)
         except httpx.RequestError:
             log.debug("Ollama client close failed after the send ended", exc_info=True)
-    note_accepted(target, payload)  # the copy answered disproves the route's display facts (``local_role_order``)
+    note_accepted(target, payload, response)  # the copy answered disproves the route's display facts
     return _result(response, target, payload)
 
 
@@ -1014,5 +1014,5 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
             await aclose_after_model_send(client)
         except httpx.RequestError:
             log.debug("Ollama client close failed after the send ended", exc_info=True)
-    await asyncio.to_thread(note_accepted, target, payload)  # as ``chat_ollama``, its store work off the event loop
+    await asyncio.to_thread(note_accepted, target, payload, response)  # as ``chat_ollama``, off the event loop
     return _result(response, target, payload)

@@ -2113,6 +2113,7 @@ SETTINGS = {"OUROBOROS_MODEL": "openai-compatible::mock-model", "OPENAI_COMPATIB
 TOOLLESS = {"error": {"code": 500, "message": "Only user, system and assistant roles are supported!",
                       "type": "server_error"}}
 TYPED = {"error": {**TOOLLESS["error"], "code": 400, "type": "invalid_request_error"}}  # the same refusal as a 4xx
+ANSWERED = {"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}
 EXCHANGE = [{"role": "assistant", "content": "", "tool_calls": [CALLS[0]]},
             {"role": "tool", "tool_call_id": CALLS[0]["id"], "name": "get_value", "content": "42"}]
 
@@ -2256,6 +2257,32 @@ def test_native_ollama_types_a_refused_tool_exchange_and_names_its_kind_of_serve
     takes.append(True)
     _main_send(rows)
     assert len(server.posts) == 3 and local_role_order.route_notes(route) == []
+
+
+@pytest.mark.parametrize("answer", [
+    {"error": {"code": 429, "message": "busy", "type": "server_error"}},
+    {"id": "x", "object": "chat.completion", "created": 1, "model": "mock-model",
+     "choices": [{"index": 0, "finish_reason": "error", "message": {"role": "assistant", "content": ""}}]},
+], ids=["an error body", "an error finish"])
+def test_an_http_200_that_carries_an_error_clears_no_fact(tmp_path, monkeypatch, install_http, data_root,
+                                                          answer):  # noqa: F811
+    """Only an answer the body-error check accepts disproves a route's facts (``note_accepted``, as
+    ``ordinary_accepted``): an HTTP 200 whose body is an error, or whose finish is ``error``, read nothing."""
+    rows = _first_request(tmp_path, monkeypatch)
+    _strict_v1(install_http, monkeypatch, lambda n: (400, TYPED))
+    with pytest.raises(Exception):
+        _main_send(rows + EXCHANGE)  # both copies refused: the ``tools`` fact
+    _strict_v1(install_http, monkeypatch, lambda n: (400, ROLES) if n == 1 else None)
+    _main_send(rows)  # the alternating copy taken: the ``turns`` fact
+    held = sorted(_seen(local_role_order.route_notes(_saved_route())))
+    assert held == [("tools", "server", "refusal"), ("turns", "server", None)]
+    local_role_order._records.clear()  # the ordinary copy goes first again
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (200, answer))
+    try:
+        _main_send(rows + EXCHANGE)
+    except Exception:
+        pass
+    assert posts and posts[0]["tools"] and sorted(_seen(local_role_order.route_notes(_saved_route()))) == held
 
 
 def _call_with_retry(tmp_path, data_root, rows):  # noqa: F811
@@ -2427,9 +2454,9 @@ def test_an_answered_tool_exchange_clears_only_a_fact_a_refusal_made(data_root, 
     route = LOCAL_ROUTE["capability_route"]
     assert _seen(local_role_order.route_notes(route)) == [("tools", "server", source)]
     rows = [{"role": "user", "content": "task"}, *EXCHANGE, {"role": "user", "content": "clock"}]
-    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows})
+    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows}, ANSWERED)
     assert _seen(local_role_order.route_notes(route)) == [("tools", "server", source)]
-    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows, "tools": TOOLS})
+    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows, "tools": TOOLS}, ANSWERED)
     assert _seen(local_role_order.route_notes(route)) == ([] if source == "refusal" else [("tools", "server", source)])
 
 

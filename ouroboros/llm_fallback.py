@@ -550,7 +550,7 @@ class _RecoveryLadderMixin:
                     _candidate_before_dispatch(candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
-                note_accepted(target, candidate)  # a local route's answer disproves its display facts (local_role_order)
+                note_accepted(target, candidate, result)  # a local route's answer disproves its display facts
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
                 # Only a generated answer means the model read this send; a body error read nothing.
@@ -764,7 +764,7 @@ class _RecoveryLadderMixin:
                     _candidate_before_dispatch(candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
-                await note_accepted_async(target, candidate)  # as the sync send; its store work off the event loop
+                await note_accepted_async(target, candidate, result)  # as the sync send; store work off the loop
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
                 # Only a generated answer means the model read this send; a body error read nothing.

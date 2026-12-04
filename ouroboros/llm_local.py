@@ -513,7 +513,7 @@ class _LocalLaneMixin:
                 raise  # Outer custody owns an unknown physical outcome.
             log.warning("Local model request failed: %s", exc)
             raise
-        note_accepted(local_target, candidate)  # the copy answered disproves the route's display facts
+        note_accepted(local_target, candidate, resp)  # the copy answered disproves the route's display facts
 
         resp_dict = resp.model_dump()
         usage = dict(resp_dict.get("usage") or {})
