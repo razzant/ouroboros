@@ -158,6 +158,62 @@ class TestStripReasoningWrappers(unittest.TestCase):
         self.assertEqual(reasoning, "reasoning")
         self.assertNotIn("<THINK>", cleaned)
 
+    def test_think_blocks_after_the_leading_pair_are_removed_exactly(self):
+        """The leading split takes only the first pair, so the other two reach the scanner, whose second pass keeps
+        just the space between them. A pass sliced from the wrong offset would put an earlier block back."""
+        from ouroboros.llm import LLMClient
+        text = "<think>a</think><think>b</think> <think>c</think><tool_call>{}</tool_call>"
+        self.assertEqual(LLMClient._strip_reasoning_wrappers(text), ("<tool_call>{}</tool_call>", "a\n\nb\n\nc"))
+
+    def test_prose_between_reasoning_blocks_stays_before_the_call(self):
+        """The scanner's second pass keeps the text between two blocks in its place."""
+        from ouroboros.llm import LLMClient
+        text = "<reasoning>a</reasoning>x<reasoning>b</reasoning>\n<tool_call>{}</tool_call>"
+        self.assertEqual(LLMClient._strip_reasoning_wrappers(text), ("x\n<tool_call>{}</tool_call>", "a\n\nb"))
+
+    def test_repeated_unclosed_reasoning_openers_are_linear(self):
+        import time
+        from ouroboros.llm import LLMClient
+
+        for opener in ("<think>", "<reasoning>"):
+            text = opener * 25_000
+            start = time.process_time()
+            cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+            elapsed = time.process_time() - start
+            self.assertEqual(cleaned, text)
+            self.assertEqual(reasoning, "")
+            self.assertLess(elapsed, 2.0)
+
+    def test_trailing_unclosed_openers_after_closed_block_are_linear(self):
+        import time
+        from ouroboros.llm import LLMClient
+
+        tail = "<think>" * 25_000
+        text = f"<think>ok</think>{tail}"
+        start = time.process_time()
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+        elapsed = time.process_time() - start
+        self.assertEqual(cleaned, tail)
+        self.assertEqual(reasoning, "ok")
+        self.assertLess(elapsed, 2.0)
+
+    def test_unicode_expanding_lowercase_before_closed_block_stays_linear(self):
+        """The leading split takes the <think> pair, so the closed <reasoning> block reaches the scanner, which resumes
+        after it into the unclosed tail, where a shortcut for replies without a closing tag would stay quadratic. "İ"
+        lowercases to two code points, so offsets read from a lowercased copy would cut the wrong text."""
+        import time
+        from ouroboros.llm import LLMClient
+
+        block = "İ" * 20_000
+        tail = "<reasoning>" * 25_000
+        text = "<think>" + block + "</think><reasoning>" + block + "</reasoning>" + tail
+        start = time.process_time()
+        cleaned, reasoning = LLMClient._strip_reasoning_wrappers(text)
+        elapsed = time.process_time() - start
+        self.assertEqual(cleaned, tail)
+        self.assertEqual(reasoning, block + "\n\n" + block)
+        self.assertLess(elapsed, 2.0)
+
 
 class TestParseToolCallsWithThink(unittest.TestCase):
     """Tests for _parse_tool_calls_from_content with Qwen3 think blocks."""
@@ -1792,6 +1848,15 @@ def test_a_call_in_the_text_is_read_whenever_the_request_does_not_forbid_tools(t
     ask = _local_lane(tmp_path, monkeypatch, [QCALL])
     message, payload = ask([{"role": "user", "content": "Time?"}], [_tool("get_time")], tool_choice=choice)
     assert payload["tool_choice"] == choice and _shown(message) == ("", "", [("get_time", {})])
+
+
+def test_reasoning_tags_keep_the_old_regexs_unicode_case_folding_before_a_call(tmp_path, monkeypatch):
+    """The linear scanner (#4846) matches reasoning tags as the regex it replaced did, Unicode case-insensitively:
+    "\u017f" (long s) folds to "s", so ``<rea\u017foning>`` still wraps the reasoning and the declared call after
+    it runs."""
+    ask = _local_lane(tmp_path, monkeypatch, ["<rea\u017foning>plan</rea\u017foning>\n" + QCALL])
+    message, _payload = ask([{"role": "user", "content": "Time?"}], [_tool("get_time")])
+    assert _shown(message) == ("", "plan", [("get_time", {})])
 
 
 @pytest.mark.parametrize("key", ["room ", " room"], ids=["trailing-space", "leading-space"])

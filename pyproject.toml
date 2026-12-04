@@ -63,6 +63,7 @@ dependencies = [
     "mcp>=1.30,<2.0",
     "PyYAML>=6.0",
     "croniter",
+    "cryptography>=51.0.1",
     # Upper-bounded: tree-sitter 0.25.x + language-pack 1.x changed the grammar/
     # node-type behavior so the WS3 polyglot symbol extraction returned nothing
     # (green locally on 0.23.2/0.9.1, red in CI which pulled the latest). Pin to
