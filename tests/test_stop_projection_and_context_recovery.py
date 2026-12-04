@@ -226,12 +226,17 @@ def test_own_clock_spending_stop_policy_and_observation_cursor_preservation(tmp_
     renewed_ctx = SimpleNamespace(task_id="w-renewed-cap", root_task_id="w-renewed-cap",
                                   drive_root=tmp_path, task_metadata=own_meta)
     assert own_clock_spending_stop(renewed_ctx, bp.RAIL_GRACEFUL_CEILING, "root") is False
-    # Policy-unverified ceiling fails closed (parks instead of stopping).
+    # Policy-unverified ceiling (bare or suffixed) and unreadable task record fail closed (park instead of stopping).
     from ouroboros.task_pacing import COST_BASIS_POLICY_UNVERIFIED
-    assert own_clock_spending_stop(
-        own_ctx, bp.RAIL_GRACEFUL_CEILING, "root",
-        cost_ceiling=SimpleNamespace(root_cap_usd=None, ceiling_usd=2.0, basis=COST_BASIS_POLICY_UNVERIFIED),
-    ) is False
+    for bad_basis in (COST_BASIS_POLICY_UNVERIFIED, f"{COST_BASIS_POLICY_UNVERIFIED}(producer_allowance)"):
+        assert own_clock_spending_stop(
+            own_ctx, bp.RAIL_GRACEFUL_CEILING, "root",
+            cost_ceiling=SimpleNamespace(root_cap_usd=None, ceiling_usd=2.0, basis=bad_basis),
+        ) is False
+    from ouroboros import task_results as tr_mod
+    with monkeypatch.context() as mp:
+        mp.setattr(tr_mod, "load_task_result", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("StoreBusy")))
+        assert own_clock_spending_stop(renewed_ctx, bp.RAIL_GRACEFUL_CEILING, "root") is False
 
     # End-to-end production pipeline: derive_loop_outcome -> _durable_terminal_status -> _store_task_result -> _settle_wake.
     from ouroboros.agent_task_pipeline import _durable_terminal_status

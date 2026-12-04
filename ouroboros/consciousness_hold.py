@@ -272,7 +272,7 @@ def own_clock_spending_stop(tool_ctx: Any, rail: str, scope: str = "", *, cost_c
     if not isinstance(metadata, dict) or isinstance(metadata.get("producer_allowance_lifted"), dict):
         return False
     ceiling = cost_ceiling if cost_ceiling is not None else getattr(tool_ctx, "_cost_ceiling", None)
-    if ceiling is not None and getattr(ceiling, "basis", None) == COST_BASIS_POLICY_UNVERIFIED:
+    if ceiling is not None and str(getattr(ceiling, "basis", None) or "").startswith(COST_BASIS_POLICY_UNVERIFIED):
         return False
     effective = metadata
     budget_root = getattr(tool_ctx, "budget_drive_root", None) or getattr(tool_ctx, "drive_root", None)
@@ -291,7 +291,8 @@ def own_clock_spending_stop(tool_ctx: Any, rail: str, scope: str = "", *, cost_c
             if isinstance(loaded, dict):
                 effective = wake_ceiling_metadata(loaded) or metadata
         except Exception:
-            log.debug("Could not read renewed ceiling metadata for wake %s", task_id, exc_info=True)
+            log.debug("Could not read renewed ceiling metadata for wake %s; keeping pause", task_id, exc_info=True)
+            return False
     source = str(effective.get("root_cost_ceiling_source") or "")
     if rail not in {RAIL_GRACEFUL_CEILING, RAIL_DISPATCH_REFUSED} or source not in {"allowance", "both"}:
         return False
