@@ -7,7 +7,7 @@ a drained owner act reapplies the durable primary before this round's call.
 Call dispatch and fallback attempts remain in loop_model_call; a fresh chat's start
 hint is armed, restored and spent at the seams below, which every route rebind and
 round call reaches. Whether a call's send may go without its tool catalogue, and what its fit
-then prices, is read here once per call (``catalogue_optional``, ``priced_schemas``).
+then prices, is decided here, read wherever it is used (``catalogue_optional``, ``priced_schemas``; no copy kept).
 """
 from __future__ import annotations
 
