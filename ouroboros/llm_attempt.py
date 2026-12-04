@@ -13,7 +13,6 @@ candidate-attached facts rather than provider prose.
 
 from __future__ import annotations
 
-import contextvars
 import copy
 import hashlib
 import inspect
@@ -95,21 +94,20 @@ def physical_attempt_headroom() -> Optional[int]:
     return None if state is None else max(0, state.maximum - state.used)
 
 
-_HOST_REPAIR = contextvars.ContextVar("ouroboros_host_repair_send", default=None)  # the bound it already widened
-
-
 def grant_host_repair_send() -> None:
     """One more claimable send in this actor's bound, once per bound: repairing the form the host itself chose (a local
-    server's ``none`` with its template switch, ``request_wire_recovery``) is the host's send, never one of the
-    caller's, so a one-send rail (verdict extraction, a conversion's name) still reaches the server's supported form."""
+    server's ``none`` with its template switch, ``request_wire_recovery``; a strict template's turn order,
+    ``local_role_order``) is the host's send, never one of the caller's, so a one-send rail (verdict extraction, a
+    conversion's name) still reaches the server's supported form. The grant is the bound's own, kept on its shared
+    state under its lock: the coroutines that share one bound widen it once between them, not once each."""
     from ouroboros.usage_accounting import _PHYSICAL_LIMIT
 
     state = _PHYSICAL_LIMIT.get()
-    if state is None or _HOST_REPAIR.get() is state:
+    if state is None:
         return
-    _HOST_REPAIR.set(state)
     with state.lock:
-        state.maximum += 1
+        if not getattr(state, "host_repair_granted", False):
+            state.host_repair_granted, state.maximum = True, state.maximum + 1
 
 
 def require_physical_dispatch_window() -> Optional[float]:
@@ -244,7 +242,7 @@ def body_error_facts(error: Dict[str, Any], transient: bool) -> Dict[str, Any]:
     numbers = answer_fact(answer, answer.status)  # an excluded quotation keeps a numberless fact, as ``stamp``
     if numbers is not None:
         facts["size"] = numbers.to_json()
-    from ouroboros.llm_substitution import request_parameter_refusal
+    from ouroboros.size_refusal import request_parameter_refusal
     from ouroboros.request_wire_recovery import output_limit_evidence
 
     code, field = request_parameter_refusal(error) if not size and not transient else ("", "")
@@ -336,6 +334,19 @@ def _route_normalizes_cache_breakpoints(target: Dict[str, Any]) -> bool:
         and supports_message_cache_control(model)
         and model.startswith("anthropic/")
     )
+
+
+def _with_gone_tool_marks(payload: Dict[str, Any], breakpoints: List[Dict[str, Any]], gone: Any) -> List[Dict[str, Any]]:
+    """``breakpoints`` with the marks a local server's tool results no longer carry (#4691; ``[n, mark]``, after ``n``
+    message marks) back in their own slots, as holders of their own that change no byte: the schema's mark, the cap
+    and the hour then read the sequence the results' list form gave."""
+    if not gone:
+        return breakpoints
+    front = len(_PayloadCachePolicyMixin._payload_cache_breakpoints({key: payload.get(key) for key in ("tools", "system")}))
+    merged = list(breakpoints)
+    for count, (rendered, mark) in enumerate(gone):
+        merged.insert(min(len(merged), front + int(rendered) + count), {"cache_control": dict(mark)})
+    return merged
 
 
 def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
@@ -606,12 +617,14 @@ def _attempt_request(
     context = _canonical_candidate_bytes({
         key: payload[key] for key in CANDIDATE_CONTEXT_KEYS if key in payload
     })
-    from ouroboros.send_clock import record_candidate, split_clock_note
+    from ouroboros.send_clock import alternating_form, alternating_layout, record_candidate, split_clock_note
     from ouroboros.vision_routing import note_candidate_images, payload_image_digests
 
     # The same bytes carry the Main clock line; its clock-free twin identifies
-    # the candidate across two samples (the forced-final admission predicate).
-    clock_note, clock_free = split_clock_note(payload)
+    # the candidate across two samples (the forced-final admission predicate),
+    # exactly, beside the other turn order a local server may be sent (``local_role_order``).
+    clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target))
+    alternate = alternating_form(clock_free, target) if image_context is None else clock_free
     raw_sha256 = hashlib.sha256(raw).hexdigest()
     record_candidate(raw_sha256, clock_note)
     if image_context is None:
@@ -627,6 +640,7 @@ def _attempt_request(
         prompt_count_basis="" if target.get("settings_test") else "prompt",
         local_notice=copy.deepcopy((target.get("wire_layout") or {}).get("notice")),
         system_spans=copy.deepcopy((target.get("wire_layout") or {}).get("system_spans")),
+        joined_turns=_joined_turns(target, payload, clock_free),
         prompt_cache_ttl=_applied_payload_cache_ttl(payload) or "",
         candidate_raw_sha256=raw_sha256,
         candidate_image_digests=tuple(sorted(payload_image_digests(image_context))) if image_context is not None else None,
@@ -649,10 +663,23 @@ def _attempt_request(
         provider_receipt_binding=_provider_receipt_binding(target),
         opencode_go=is_go_chat_route(target.get("provider"), target.get("base_url")),
         candidate_clock_free_sha256=(
-            hashlib.sha256(_canonical_candidate_bytes(clock_free)).hexdigest()
-            if clock_note is not None else None
-        ),
+            hashlib.sha256(_canonical_candidate_bytes(clock_free)).hexdigest() if clock_note is not None else None),
+        alternate_clock_free_sha256=(
+            hashlib.sha256(_canonical_candidate_bytes(alternate)).hexdigest() if alternate is not clock_free else None),
     )
+
+
+def _joined_turns(target: Dict[str, Any], payload: Dict[str, Any], clock_free: Any) -> Optional[list]:
+    """The rows of this copy no transcript row stands in whole, where a strict template's copy joined turns or put a
+    bridge (``wire_layout``'s ``alternating_turns``) and where its clock line joined or follows the last turn: the
+    sealed manifest locates no row there (``context_assembly_trace.verified_contributions``)."""
+    fact = (target.get("wire_layout") or {}).get("alternating_turns")
+    rows, free = payload.get("messages"), (clock_free or {}).get("messages") if isinstance(clock_free, dict) else None
+    if not isinstance(fact, dict) or not isinstance(rows, list):
+        return None
+    stamped = [] if not isinstance(free, list) else [
+        index for index in range(len(rows)) if index >= len(free) or rows[index] != free[index]]
+    return sorted({*fact.get("joined", ()), *fact.get("bridges", ()), *stamped})
 
 
 def _physical_candidate(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -688,12 +715,13 @@ def _finalized_physical_candidate(
     target: Dict[str, Any], payload: Dict[str, Any], api_surface: str, *, fresh_clock: bool = False,
 ) -> Dict[str, Any]:
     from ouroboros.request_wire_recovery import refresh_wire_clock
+    from ouroboros.send_clock import alternating_layout
 
     # Bind the caller's exact logical input before removing host/socket metadata
     # or sampling a fresh clock; recovery must not guess those transformations.
     physical = _physical_candidate({key: value for key, value in payload.items() if key != "timeout"})
     if fresh_clock:
-        physical = refresh_wire_clock(physical, api_surface=api_surface)
+        physical = refresh_wire_clock(physical, api_surface=api_surface, alternating=alternating_layout(target))
     physical = bound_reply_allowance(target, physical)
     return priced_for(prepare_wire_payload_for_send(  # the context priced here serves its request too
         {**target, "contract_headers": processing_contract_headers(target, physical)},
@@ -793,6 +821,7 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
                 "contribution_input": getattr(request.physical_context, "contribution_input", None),
                 **({"local_notice": request.local_notice} if request.local_notice else {}),
                 **({"system_spans": request.system_spans} if request.system_spans else {}),
+                **({"joined_turns": request.joined_turns} if request.joined_turns else {}),
             },
         )
         host_step("physical_candidate")
@@ -939,7 +968,9 @@ class _PayloadCachePolicyMixin:
         system message the person's own server is sent as one string declares the marks its
         blocks carried, ``wire_layout["system_cache_marks"]``, and under the cap below they keep
         their slots between the tool schemas and the messages, the first that asked for an hour,
-        ``system_cache_first_1h``, promoting the kept marks as it would from its slot).
+        ``system_cache_first_1h``, promoting the kept marks as it would from its slot; the marks of the tool
+        results that server is sent as strings, ``tool_cache_marks``, stand in their own slots with their own
+        hours, ``_with_gone_tool_marks``).
         A tool-free payload therefore stays uncached HERE, and system/messages never gain a
         marker they did not declare; a tool-free lane is cached only by DECLARING its stable
         prefix at the caller, as the review surfaces and the safety supervisor do via
@@ -975,6 +1006,8 @@ class _PayloadCachePolicyMixin:
         if _route_normalizes_cache_breakpoints(target):
             tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
             joined = int((target.get("wire_layout") or {}).get("system_cache_marks") or 0)  # gone with the list
+            gone = (target.get("wire_layout") or {}).get("tool_cache_marks") or []  # local tool rows' marks (#4691)
+            breakpoints = _with_gone_tool_marks(payload, breakpoints, gone)
             if len(breakpoints) + joined < self._MAX_CACHE_BREAKPOINTS and not any(
                 isinstance(t, dict) and isinstance(t.get("cache_control"), dict) for t in tools
             ):
@@ -985,7 +1018,7 @@ class _PayloadCachePolicyMixin:
                         or tool.get("input_schema") is not None
                     ):
                         tool["cache_control"] = {"type": "ephemeral"}
-                        breakpoints = self._payload_cache_breakpoints(payload)
+                        breakpoints = _with_gone_tool_marks(payload, self._payload_cache_breakpoints(payload), gone)
                         break
             declared = len(breakpoints)
             tool_marks = len(self._payload_cache_breakpoints({"tools": tools}))  # first; the joined marks next
@@ -1013,12 +1046,9 @@ class _PayloadCachePolicyMixin:
         self._cache_breakpoint_tls.pending = note
         # Report the strongest APPLIED TTL — the value that flows into usage metadata
         # (llm_usage/llm_round events) and prices the write tier. Readers consume this
-        # recorded fact; nothing re-derives an "effective TTL" from the route.
-        if any(str(b["cache_control"].get("ttl") or "") == "1h" for b in breakpoints):
-            return "1h"
-        if any(str(b["cache_control"].get("ttl") or "") == "5m" for b in breakpoints):
-            return "5m"
-        return "default" if breakpoints else None
+        # recorded fact; nothing re-derives an "effective TTL" from the route. Read from
+        # the marks the wire carries, never a gone tool result's stand-in (``_with_gone_tool_marks``).
+        return _applied_payload_cache_ttl(payload)
 
     def _stage_reasoning_pin_disclosure(self, candidate: Dict[str, Any]) -> None:
         """Stage the pin fact on send SUCCESS so it describes the TERMINAL sent

@@ -18,7 +18,9 @@ from ouroboros.budget_pause import (
 )
 from ouroboros.owner_pause import SETTLEMENT_EXTERNAL_RUNNING
 from ouroboros.task_results import STATUS_SCHEDULED, _TRULY_TERMINAL_STATUSES, write_task_result
-from ouroboros.utils import _closed_segments, append_jsonl, assert_test_data_path, jsonl_append_lock_path, utc_now_iso
+from ouroboros.utils import (
+    _closed_segments, append_jsonl, assert_test_data_path, file_identity, jsonl_append_lock_path, utc_now_iso,
+)
 from ouroboros.work_stop import hold_fact, record_policy
 from supervisor.log_addressing import address_task_event
 
@@ -543,7 +545,9 @@ class ParkJournal:
     Rotated segments are immutable and keyed by their physical revision. The
     live generation is append-only: read only the suffix on growth and keep an
     incomplete last line outside the indexed prefix. Replacements, truncation
-    and same-size changes restart that segment's scan, not the whole chain.
+    and same-size changes the file's revision shows restart that segment's
+    scan, not the whole chain (on Windows a same-size edit shows by its write
+    time alone).
     """
 
     def __init__(self):
@@ -551,7 +555,9 @@ class ParkJournal:
 
     @staticmethod
     def _revision(stat):
-        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        # One identity for a path read and a handle read of an untouched file: on Windows since Python 3.12 their
+        # ``st_ctime`` differs (creation time by path, change time by handle).
+        return file_identity(stat)
 
     @staticmethod
     def _scan(handle, offset, end, keys, *, archived=False):

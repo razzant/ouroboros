@@ -497,6 +497,7 @@ class _LlmErrorContext:
     configured_api_child: bool = False  # its parent chose this exact API actor (``TIMEOUT_REPEAT_KEY``)
     prior_attempt_id: Optional[str] = None  # the attempt last captured before this call began (``_own_capture``)
     refused_send: Optional[Dict[str, Any]] = None  # the two counts of the refused send this error names (``SendRefusals.close``)
+    plain_request_follows: bool = False  # a letter's one send a strict template refused (``local_role_order``)
 
 
 @dataclass(frozen=True)
@@ -868,7 +869,7 @@ def _record_llm_call_error(
     public_custody = {key: value for key, value in custody_fields.items() if key != "provider_error_type"} if private_frame else custody_fields
     tier_conflict = getattr(error, "processing_refusal_conflict", False)
     timed_out = bool(not tier_conflict and ctx.configured_api_child and custody_fields.get("explicit_timeout") and custody_fields.get("model_output_received"))
-    will_retry = classification.retry_same_request or timed_out  # a typed timeout after output, HTTP-shaped or not (#1886)
+    will_retry = classification.retry_same_request or timed_out or ctx.plain_request_follows  # a typed timeout after output, HTTP-shaped or not (#1886)
     if classification.kind == "provider_outcome_unknown":
         ctx.accumulated_usage["_pending_transport_outcome"] = {
             **public_custody, "model": ctx.model, "operation_id": str(getattr(error, "operation_id", "") or ""),
@@ -1555,6 +1556,7 @@ def call_llm_with_retry(
                     configured_api_child=configured_api_child,
                     requested_profile=host_route.get("credential_profile_id", model_account_override),
                     prior_attempt_id=prior, refused_send=attempts.close(e, accumulated_usage),
+                    plain_request_follows=bool(letter and not local_consideration and getattr(e, "role_order_unrepaired", False)),
                 ),
                 call_identity,
             ):

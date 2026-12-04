@@ -160,7 +160,9 @@ def browsers_root(value: str) -> Optional[pathlib.Path]:
         import playwright
     except ImportError:
         return None
-    return pathlib.Path(playwright.__file__).parent / "driver" / "package" / ".local-browsers"
+    # a removed package may leave an empty folder: a namespace without a file, and without a driver
+    module = getattr(playwright, "__file__", None)
+    return pathlib.Path(module).parent / "driver" / "package" / ".local-browsers" if module else None
 
 
 def installed_executable(root: "str | pathlib.Path", pin: ChromiumPin) -> Optional[pathlib.Path]:

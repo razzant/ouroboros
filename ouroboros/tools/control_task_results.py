@@ -232,6 +232,13 @@ def _unchanged_result_reference(task_id: str, current_hash: str, known_hash: Any
     }
 
 
+def _publish_whole_child(ctx: ToolContext, text: str, task_id: str, result_sha256: str) -> str:
+    from ouroboros.child_result_handoff import WHOLE_CHILD_CANDIDATE
+
+    return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=text, meta={
+        WHOLE_CHILD_CANDIDATE: f"{task_id}:{result_sha256}"}))
+
+
 def get_task_result_entry() -> ToolEntry:
     """The result/source reader schema lives beside its scoped handler."""
     return ToolEntry("get_task_result", {
@@ -282,7 +289,6 @@ def _get_task_result(
     view_head_chars: Any = None, view_tail_chars: Any = None, delegated_output_sha256: str = "",
     view: str = "", call_id: str = "", manifest_sha256: str = "",
     authority_fields: Any = None, source_only: bool = False, authority_projection_sha256: str = "",
-    mark_handoff_shown: bool = True,
 ) -> str:
     """Read a task result, or a bounded canonical work-order/completion source range.
 
@@ -498,10 +504,17 @@ def _get_task_result(
     if selected_view in ("summary", "evidence") or (
             known_result_sha256 == child_result_sha256 and selected_view != "answer"):
         data = current_cost(data, status_drive_root)
+    unchanged = _unchanged_result_reference(str(task_id), child_result_sha256, known_result_sha256)
+    from ouroboros.child_result_handoff import effective_child_id
+
+    physical_child = (effective_child_id(data, str(task_id)) if not unchanged and isinstance(result, str)
+                      and result and reader and data.get("parent_task_id") == reader
+                      and data.get("delegation_role") == "subagent"
+                      and str(status).strip().lower() in SETTLED_STATUSES else "")
     if selected_view and selected_view != "full":
         from ouroboros.tools.task_result_views import render_result_view
 
-        return render_result_view(
+        text = render_result_view(
             data, task_id=str(task_id), view=selected_view,
             known_result_sha256=known_result_sha256,
             child_result_sha256=child_result_sha256,
@@ -510,42 +523,34 @@ def _get_task_result(
             effort=disclosable_effort_fact(data), presence_scope=str(presence_scope or ""),
             current_stop=stop_for_reader(data.get("current_stop") or {}, data, reader),
         )
+        if physical_child and selected_view == "answer":
+            return _publish_whole_child(ctx, text, physical_child, child_result_sha256)
+        return text
 
-    unchanged = _unchanged_result_reference(str(task_id), child_result_sha256, known_result_sha256)
+    heading = f"Task {task_id} [{status}]"
     if unchanged:
         # Accounting, receipts, authority and capability facts are deliberately
         # outside the join-ledger result identity; keep their current projection.
         if data.get("duplicate_of"):
             unchanged["duplicate_of"] = str(data["duplicate_of"])
-        output = (
-            f"Task {task_id} [{status}]: cost={cost_display(data)}\n"
-            f"child_result_sha256={child_result_sha256}\n\n"
-            f"[SUBTASK_OUTCOME]\n{outcome_summary}\n[/SUBTASK_OUTCOME]\n\n"
+        heading += f": cost={cost_display(data)}"
+        body = (
             f"{json_dumps_utf8(unchanged, ensure_ascii=False)}\n"
             "Result and trace are unchanged; omit known_result_sha256 to read them in full."
         )
     elif status == STATUS_COMPLETED:
-        output = (
-            f"Task {task_id} [{status}]: cost={cost_display(data)}\n"
-            f"child_result_sha256={child_result_sha256}\n\n"
-            f"[SUBTASK_OUTCOME]\n{outcome_summary}\n[/SUBTASK_OUTCOME]\n\n"
-            f"[BEGIN_SUBTASK_OUTPUT]\n{result}\n[END_SUBTASK_OUTPUT]"
-        )
+        heading += f": cost={cost_display(data)}"
+        body = f"[BEGIN_SUBTASK_OUTPUT]\n{result}\n[END_SUBTASK_OUTPUT]"
     elif status == STATUS_REJECTED_DUPLICATE:
         duplicate_of = str(data.get("duplicate_of") or "?")
-        output = (
-            f"Task {task_id} [{status}]: duplicate_of={duplicate_of}\n"
-            f"child_result_sha256={child_result_sha256}\n\n"
-            f"[SUBTASK_OUTCOME]\n{outcome_summary}\n[/SUBTASK_OUTCOME]\n\n"
-            f"{result or f'Task was rejected as a duplicate of {duplicate_of}.'}"
-        )
+        heading += f": duplicate_of={duplicate_of}"
+        body = result or f"Task was rejected as a duplicate of {duplicate_of}."
     else:
-        output = (
-            f"Task {task_id} [{status}]\n"
-            f"child_result_sha256={child_result_sha256}\n\n"
-            f"[SUBTASK_OUTCOME]\n{outcome_summary}\n[/SUBTASK_OUTCOME]\n\n"
-            f"{result or 'No details available.'}"
-        )
+        body = result or "No details available."
+    output = (
+        f"{heading}\nchild_result_sha256={child_result_sha256}\n\n"
+        f"[SUBTASK_OUTCOME]\n{outcome_summary}\n[/SUBTASK_OUTCOME]\n\n{body}"
+    )
     if isinstance(data.get("cancel_origin"), dict):
         origin = data["cancel_origin"]
         command = {"immediate": "stop_now", "finalize_then_cancel": "wrap_up"}.get(origin.get("stop_policy"), "unknown")
@@ -564,13 +569,12 @@ def _get_task_result(
         output += f"\n\n{gap}"
     if trace and not unchanged:
         output += f"\n\n[SUBTASK_TRACE]\n{trace}\n[/SUBTASK_TRACE]"
-    if mark_handoff_shown and not unchanged and view_head_chars is None and view_tail_chars is None:
-        from ouroboros.delegate_output import stage_subagent_full_read
-
-        stage_subagent_full_read(ctx, task_id, data, child_result_sha256)
     from ouroboros.task_finalization import provider_terminal_body, terminal_host_notice_text
 
-    return provider_terminal_body(output, terminal_host_notice_text(data))
+    text = provider_terminal_body(output, terminal_host_notice_text(data))
+    if physical_child:  # every unconditional full-view branch placed the nonempty result in body
+        return _publish_whole_child(ctx, text, physical_child, child_result_sha256)
+    return text
 
 
 def _wait_attention_poll(
@@ -718,16 +722,19 @@ def _wait_for_task(
         )
     hold_meta, withdrawn = _held_return(ctx, waited.get("early_return"))
     window = None if bound == "requested" else {"requested_sec": requested, "window_sec": timeout, "window_bound": bound}
-    return _with_held(ctx, _single_wait_text(ctx, tid, waited, view=selected_view, known=known_result_sha256,
-                                             withdrawn=withdrawn, window=window), hold_meta)
+    text, child_meta = _single_wait_result(ctx, tid, waited, view=selected_view, known=known_result_sha256,
+                                          withdrawn=withdrawn, window=window)
+    return _with_held(ctx, text, {**hold_meta, **child_meta})
 
 
-def _single_wait_text(ctx: Any, tid: str, waited: Dict[str, Any], *, view: str, known: str, withdrawn: str = "",
-                      window: Optional[Dict[str, Any]] = None, unfinished: str = "timed out", body: str = "") -> str:
+def _single_wait_result(ctx: Any, tid: str, waited: Dict[str, Any], *, view: str, known: str, withdrawn: str = "",
+                        window: Optional[Dict[str, Any]] = None, unfinished: str = "timed out",
+                        body: str = "") -> tuple[str, dict]:
     """The wait_task envelope over one observation: header, early-return block and advisories, then
     the settled child's handoff in ``view`` or its unsettled compact projection. The in-slot wait and a
     sleeping one (``native_task_wait``) share it; ``unfinished`` names a return before terminal and
-    ``body`` a sleeping wait's already known answer for a child with no record to read."""
+    ``body`` a sleeping wait's already known answer for a child with no record to read. The candidate
+    for exposure, if any, comes from the reader that returned the body, not the wait's earlier poll."""
     status_drive_root = _status_root(ctx)
     early = waited.get("early_return")
     if early and early.get("reason") == "owner_mailbox_pending":
@@ -763,12 +770,14 @@ def _single_wait_text(ctx: Any, tid: str, waited: Dict[str, Any], *, view: str, 
         status_drive_root, tid, tasks.get(tid),
         known if view in {"", "full"} else "", reader=str(getattr(ctx, "task_id", "") or ""),
     )
+    meta = {}
     if not result:
-        kwargs = {"view": view} if view else {}
-        if known:
-            kwargs["known_result_sha256"] = known
-        result = _get_task_result(ctx, tid, **kwargs)
-    return f"{header} after {waited.get('elapsed_sec', 0):.1f}s.{extra}\n\n{result}"
+        from ouroboros.child_result_handoff import WHOLE_CHILD_CANDIDATE
+
+        result, pair = _wait_child_handoff(ctx, tid, view, known)
+        if pair:
+            meta[WHOLE_CHILD_CANDIDATE] = pair
+    return f"{header} after {waited.get('elapsed_sec', 0):.1f}s.{extra}\n\n{result}", meta
 
 
 def _unsettled_wait_body(drive_root: Path, tid: str, data: Any, known_result_sha256: str, *, reader: str = "") -> str:
@@ -1434,15 +1443,19 @@ def _wait_for_tasks(
                     "children_roster / your schedule_subagent results, then wait again."
                 ),
             }
+    from ouroboros.child_result_handoff import whole_batch_meta
+
     hold_meta, withdrawn = _held_return(ctx, waited.get("early_return"))
+    complete: set[str] = set()
     _batch_wait_payload(ctx, waited, normalized_ids, known_result_sha256_by_task, entry_unknown_ids, view=selected_view,
-                        withdrawn=withdrawn, expiry=(requested_timeout, float(timeout), bound))
-    return _with_held(ctx, json_dumps_utf8(waited, ensure_ascii=False, indent=2), hold_meta)
+                        withdrawn=withdrawn, expiry=(requested_timeout, float(timeout), bound), complete=complete)
+    return _with_held(ctx, json_dumps_utf8(waited, ensure_ascii=False, indent=2),
+                      {**hold_meta, **whole_batch_meta(waited, complete)})
 
 
 def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[str], known_result_sha256_by_task: Any,
                         entry_unknown_ids: List[str], *, view: str = "", withdrawn: str = "",
-                        expiry: Optional[tuple] = None) -> Dict[str, Any]:
+                        expiry: Optional[tuple] = None, complete: set[str] | None = None) -> Dict[str, Any]:
     """Project one batch observation in place: each child compact (a settled one in ``view`` when
     chosen), unknown ids with the roster repair surface, an in-slot window's expiry facts (``expiry``:
     requested, window, bound; a sleep had no window and passes none), notes. The in-slot batch wait
@@ -1487,7 +1500,7 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
             known = (known_result_sha256_by_task.get(str(tid))
                      if isinstance(known_result_sha256_by_task, dict) else None)
             if view and str(data.get("status") or "").strip().lower() in SETTLED_STATUSES:
-                public_tasks[str(tid)] = _settled_child_view(ctx, str(tid), data, view, known)
+                public_tasks[str(tid)] = _settled_child_view(ctx, str(tid), data, view, known, complete=complete)
                 continue
             public_tasks[str(tid)] = _compact_child_projection(str(tid), data, known)
             _reader_stop(public_tasks[str(tid)], data, str(getattr(ctx, "task_id", "") or ""))
@@ -1536,15 +1549,49 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
     return waited
 
 
-def _settled_child_view(ctx: Any, tid: str, data: Dict[str, Any], view: str, known: Any) -> Dict[str, Any]:
-    """A settled batch child as ``get_task_result(view=...)`` renders it: the JSON short view, else (the
-    full handoff, or a refused read's own words) that text beside the child's identity."""
+def _settled_child_view(ctx: Any, tid: str, data: Dict[str, Any], view: str, known: Any, *,
+                        complete: set[str] | None = None) -> Dict[str, Any]:
+    """Return the child's chosen view and mark the views that carry a whole body.
+
+    ``view=answer`` is complete evidence only when the reader returned a fresh
+    whole-answer candidate; an unchanged reference, summary or evidence view is
+    not. The batch producer's own JSON is still what ``child_pairs_for_text``
+    verifies before any credit, so a clipped or malformed answer earns nothing.
+    """
     from ouroboros.tools.join_ledger import _child_result_sha256
 
-    text = _get_task_result(ctx, tid, view=view, mark_handoff_shown=False,
-                            **({"known_result_sha256": known} if isinstance(known, str) and known else {}))
+    text, pair = _wait_child_handoff(ctx, tid, view, known)
+    physical, _, sha = pair.partition(":")
+    effective = {"effective_task_id": physical} if sha and physical != tid else {}
     try:
-        return json.loads(text) if view != "full" else {"view": view, "task_id": tid, "status": data.get("status"),
-                                                        "child_result_sha256": _child_result_sha256(data), "handoff": text}
+        if view != "full":
+            payload = json.loads(text)
+            if (view == "answer" and sha and complete is not None
+                    and payload.get("task_id") == physical and payload.get("child_result_sha256") == sha):
+                complete.add(tid)
+                payload.update(effective)
+            return payload
+        if sha and complete is not None:
+            complete.add(tid)
+        return {"view": view, "task_id": tid, **effective, "status": data.get("status"),
+                "child_result_sha256": sha or _child_result_sha256(data), "handoff": text}
     except ValueError:
         return {"view": view, "task_id": tid, "status": data.get("status"), "handoff": text}
+
+
+def _wait_child_handoff(ctx: Any, tid: str, view: str, known: Any) -> tuple[str, str]:
+    """One get_task_result call with its own sidecar; do not credit the wait's earlier observation."""
+    from ouroboros.child_result_handoff import WHOLE_CHILD_CANDIDATE
+    from ouroboros.tools.tool_result import _install_tool_result_sidecar, _published_tool_result, _restore_tool_result_sidecar
+
+    sentinel = object()
+    token = _install_tool_result_sidecar(ctx, sentinel)
+    try:
+        text = _get_task_result(ctx, tid, **({"view": view} if view else {}),
+                                **({"known_result_sha256": known} if isinstance(known, str) and known else {}))
+        typed = _published_tool_result(ctx, sentinel)
+    finally:
+        _restore_tool_result_sidecar(token)
+    if isinstance(typed, ToolResult) and typed.status == "ok" and typed.text == text:
+        return text, typed.meta.get(WHOLE_CHILD_CANDIDATE) or ""
+    return text, ""

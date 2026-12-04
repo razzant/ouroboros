@@ -741,62 +741,25 @@ def test_subagent_handoff_reattaches_only_a_child_result_not_yet_handed(tmp_path
     assert "child2" in again and "second result, revised" in again
 
 
-def test_subagent_handoff_skips_child_results_already_read_in_full(tmp_path):
-    """A terminal full read delivered untruncated via get_task_result / wait_task records (child, sha)
-    so the finish door does not re-attach it, while summary/0-slice/unchanged/partial reads or newer
-    revisions still attach, and concurrent reads lose no marks."""
-    import threading
-    from ouroboros.delegate_output import acknowledge_staged_output_delivery
-    from ouroboros.loop import _compute_subagent_handoff
-    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+def test_concurrent_child_result_reads_keep_each_calls_own_handoff_evidence(tmp_path):
+    """Concurrent children publish candidates on their own call, never to a shared pending hash set."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros.child_result_handoff import WHOLE_CHILD_CANDIDATE
     from ouroboros.task_status import load_effective_task_result
     from ouroboros.tools.control_task_results import _get_task_result
     from ouroboros.tools.join_ledger import _child_result_sha256
-    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from tests.test_native_task_wait import _child, _ctx, _published
 
-    write_task_result(tmp_path, "child1", STATUS_COMPLETED, parent_task_id="parent1", root_task_id="parent1",
-                      delegation_role="subagent", role="reviewer", result="alpha full result")
-    write_task_result(tmp_path, "child2", STATUS_COMPLETED, parent_task_id="parent1", root_task_id="parent1",
-                      delegation_role="subagent", role="reviewer", result="beta unread result")
+    ctx = _ctx(tmp_path)
+    for cid in ("kid-a", "kid-b"):
+        _child(tmp_path, cid, "completed", result=f"Report for {cid}")
 
-    tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="parent1",
-                      task_metadata={"root_task_id": "parent1", "budget_drive_root": str(tmp_path)})
-    tools._ctx = ctx
+    def read(cid):
+        text, typed = _published(ctx, lambda: _get_task_result(ctx, cid))
+        sha = _child_result_sha256(load_effective_task_result(tmp_path, cid))
+        assert f"Report for {cid}" in text
+        assert typed.meta[WHOLE_CHILD_CANDIDATE] == f"{cid}:{sha}"
 
-    # Non-full reads (summary, explicit view_head_chars=0, view_head_chars=5, or known_result_sha256) never stage.
-    sha1 = _child_result_sha256(load_effective_task_result(tmp_path, "child1"))
-    _get_task_result(ctx, "child1", view="summary")
-    _get_task_result(ctx, "child1", view_head_chars=0)
-    _get_task_result(ctx, "child1", view_head_chars=5)
-    _get_task_result(ctx, "child1", known_result_sha256=sha1)
-    assert not getattr(ctx, "_pending_subagent_full_reads", None)
-    assert getattr(ctx, "_subagent_handoff_shown", None) in (None, [])
-
-    # Full read truncated by outer-loop delivery (result_partial=True) must NOT suppress handoff.
-    full_text = _get_task_result(ctx, "child1")
-    assert "alpha full result" in full_text
-    exec_res = {"fn_name": "get_task_result", "tool_args": {"task_id": "child1"}, "result": full_text, "is_error": False}
-    acknowledge_staged_output_delivery(ctx, exec_res, {"result": full_text, "result_partial": True})
-    assert getattr(ctx, "_subagent_handoff_shown", None) in (None, [])
-
-    # Untruncated delivery promotes child1, so finish door attaches only unread child2.
-    acknowledge_staged_output_delivery(ctx, exec_res, {"result": full_text, "result_partial": False})
-    handoff = _compute_subagent_handoff(tools, tmp_path, "parent1", "done")
-    assert "child2" in handoff and "beta unread result" in handoff
-    assert "child1" not in handoff and "alpha full result" not in handoff
-    assert _compute_subagent_handoff(tools, tmp_path, "parent1", "done") == ""
-
-    # Concurrent full reads of both revised children stage and commit both without lost updates.
-    write_task_result(tmp_path, "child1", STATUS_COMPLETED, parent_task_id="parent1", root_task_id="parent1",
-                      delegation_role="subagent", role="reviewer", result="alpha revised result")
-    write_task_result(tmp_path, "child2", STATUS_COMPLETED, parent_task_id="parent1", root_task_id="parent1",
-                      delegation_role="subagent", role="reviewer", result="beta revised result")
-    texts = {}
-    t1 = threading.Thread(target=lambda: texts.__setitem__("child1", _get_task_result(ctx, "child1")))
-    t2 = threading.Thread(target=lambda: texts.__setitem__("child2", _get_task_result(ctx, "child2")))
-    t1.start(); t2.start(); t1.join(); t2.join()
-    for cid in ("child1", "child2"):
-        er = {"fn_name": "get_task_result", "tool_args": {"task_id": cid}, "result": texts[cid], "is_error": False}
-        acknowledge_staged_output_delivery(ctx, er, {"result": texts[cid], "result_partial": False})
-    assert _compute_subagent_handoff(tools, tmp_path, "parent1", "done") == ""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(read, ("kid-a", "kid-b")))

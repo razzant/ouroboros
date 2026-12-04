@@ -738,11 +738,20 @@ class TestDockerfile:
         assert "LANG=C.UTF-8" in runtime
 
     def test_playwright_pin_matches_lock(self):
-        src = _read("Dockerfile")
-        match = re.search(r'\[\[package\]\]\nname = "playwright"\nversion = "([^"]+)"', _read("uv.lock"))
-        assert match is not None, "uv.lock must lock playwright"
-        assert f"PLAYWRIGHT_VERSION={match.group(1)}" in src, (
-            "Dockerfile must pin the browser installer to the locked Playwright version"
+        """The image is Linux: its pin follows the Playwright uv.lock resolves there, whatever a
+        Windows-only entry (``sys_platform == 'win32'``) locks."""
+        from packaging.markers import Marker
+
+        linux = {"sys_platform": "linux", "platform_system": "Linux", "os_name": "posix"}
+        versions = set()
+        for block in _read("uv.lock").split("\n[[package]]\n")[1:]:
+            entry = re.match(r'name = "playwright"\nversion = "([^"]+)"\n', block)
+            forks = entry and re.search(r"^resolution-markers = \[\n(.*?)^\]", block, re.MULTILINE | re.DOTALL)
+            if entry and (not forks or any(Marker(m).evaluate(linux) for m in re.findall(r'"([^"]+)"', forks[1]))):
+                versions.add(entry[1])
+        assert len(versions) == 1, f"uv.lock must lock one Linux playwright, not {sorted(versions)}"
+        assert f"PLAYWRIGHT_VERSION={versions.pop()}" in _read("Dockerfile"), (
+            "Dockerfile must pin the browser installer to the Playwright uv.lock resolves on Linux"
         )
 
     def test_shared_browser_path_is_the_image_environment(self):

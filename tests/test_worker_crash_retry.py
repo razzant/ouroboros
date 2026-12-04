@@ -24,7 +24,17 @@ from tests._worker_recovery_helpers import _make_worker
 @pytest.fixture(autouse=True)
 def _isolate_worker_crash_state(tmp_path, monkeypatch):
     """Crash history is process-global and must not leak between serial tests."""
+    import importlib
+
     import supervisor.workers as workers
+
+    # Tests below patch ``ouroboros.task_results.{load,write}_task_result``. A module the reap path
+    # imports lazily for the first time inside such a patch binds the MagicMock for the rest of the
+    # process (``from ouroboros.task_results import write_task_result``), so a later test's park
+    # projection wrote to a mock and its card stayed ``running`` (supervisor.park_confirmation, #4820).
+    # Import them here, before any patch, so every test sees the real functions it did not patch.
+    for module in ("ouroboros.task_status", "supervisor.events_task_done", "supervisor.park_confirmation"):
+        importlib.import_module(module)
 
     import queue as stdqueue
     import supervisor.queue as q

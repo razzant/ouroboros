@@ -232,7 +232,8 @@ def persist_physical_candidate(
     contributions = None
     if contribution_input is not None:
         try:
-            contributions = verified_contributions(candidate, contribution_input, notice=notice)
+            contributions = verified_contributions(candidate, contribution_input, notice=notice,
+                                                   joined=facts.get('joined_turns'))  # rows a strict copy made
         except Exception:
             log.debug('Context contribution observations could not be bound', exc_info=True)
             contributions = {'status': 'unavailable'}
