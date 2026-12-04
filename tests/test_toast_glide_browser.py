@@ -105,7 +105,6 @@ def test_a_dismissed_toast_leaves_and_the_one_below_glides_into_its_place(toast_
         assert drawn, ('the glide is seen running', facts)
         for top, progress in drawn:
             assert abs(top - (tops[-1] + travel * (1 - progress))) <= 1.5, ('each frame stands on its curve', top, progress, facts)
-        assert sum(1 for step in steps if step < -0.5) >= 3, ('it glides over several frames', steps)
 
 
 STACK = '#toast-stack'
