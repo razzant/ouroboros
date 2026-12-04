@@ -617,7 +617,9 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
     from ouroboros.send_clock import alternating_layout
     args = messages, tools, effort, max_tokens, "auto", None, stream, None, window
     request = _prepare(target, *args)[1]
-    if not request.candidate_image_digests or names_go_template(target):
+    if names_go_template(target):  # a named Go template joins turns itself: its ordinary form is the one admitted
+        return replace(request, alternate_clock_free_sha256=None)
+    if not request.candidate_image_digests:
         return request
     # With an image both turn orders are this candidate's forms (the alternating copy pairs each image with the text
     # before it, which the native rows do not tell apart afterwards): the fresh send's identity may be either

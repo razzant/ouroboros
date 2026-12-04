@@ -2015,3 +2015,38 @@ def test_a_positive_output_count_in_an_earlier_frame_is_a_started_answer(
     assert message is None and len(server.posts) == first[0] + 1 and not local_role_order._records
     assert (usage.get("_last_llm_error_kind"), usage.get("_last_llm_retry_same_request")) == (
         "provider_outcome_unknown", False)
+
+
+@pytest.mark.parametrize("change", ["none", "the alternating copy's joined turns"])
+@pytest.mark.parametrize("actor", ["main", "child"])
+def test_a_named_go_template_admits_one_form_in_the_forced_final(monkeypatch, tmp_path, install_http, data_root,
+                                                                  actor, change):  # noqa: F811
+    """On native Ollama a named Go template joins turns itself and this lane never builds the alternating copy there:
+    the forced final's lookahead admits only the ordinary form, so two user turns joined into one between lookahead and
+    send read as drift and the canonical rows are re-read, at Main and at a child, as on the target (Astra, r5
+    section 2, ``test_astra_r5_go.py:18``, ``go-head.log:4``, ``go-base.log:6``)."""
+    from ouroboros import loop_forced_finalization as forced, task_pacing
+    from tests.test_send_clock import _forced_ctx
+    from tests.test_wrapup_real_send_parity import _TOOLS
+
+    server = OllamaHTTP(reply=completed(message={"role": "assistant", "content": "ok"}), template_source="go_template")
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    rows = [{"role": "system", "content": "STABLE_SYSTEM"}, {"role": "user", "content": "FIRST"},
+            {"role": "user", "content": "SECOND"}]
+    sent = rows if change == "none" else [rows[0], {"role": "user", "content": "FIRST" + TURN_SEPARATOR + "SECOND"}]
+    ctx, _ = _forced_ctx(LLMClient(api_key="unused"), tmp_path, "openai-compatible::mock-model")
+    ctx.drive_logs.mkdir()
+    ctx.drive_root, ctx.messages, ctx.tool_schemas = data_root, copy.deepcopy(rows), _TOOLS
+    ctx.tools._ctx.task_metadata = {"delegation_role": "subagent"} if actor == "child" else {}
+    with ua.usage_scope(_scope(data_root)):
+        look, _prepared = task_pacing.prepared_wrapup_candidate(ctx, copy.deepcopy(rows), allow_server_web_search=False)
+        assert forced._send_admitted_forced_candidate(ctx, copy.deepcopy(sent), look, "review") == "ok"
+    events = []
+    while not ctx.event_queue.empty():
+        events.append(ctx.event_queue.get_nowait())
+    users = [[row["content"] for row in post["messages"] if row["role"] == "user"
+              and "Host clock at this" not in row["content"]] for post in server.posts]
+    assert not getattr(look, "alternate_clock_free_sha256", None)
+    assert users == [["FIRST", "SECOND"]]
+    assert any("forced_candidate_drift" in str(event) for event in events) is (change != "none")
