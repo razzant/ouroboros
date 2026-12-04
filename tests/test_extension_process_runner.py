@@ -112,6 +112,46 @@ def test_extension_child_env_uses_utf8_for_piped_stdio(tmp_path):
     assert env["PYTHONIOENCODING"] == "utf-8:backslashreplace"
 
 
+@pytest.mark.parametrize("host", ["launcher", "relative-launcher", "another-userbase", "not-embedded", "no-user-site"])
+def test_an_extension_child_imports_what_its_embedded_host_has_in_the_launchers_user_site(tmp_path, monkeypatch, host):
+    """A --user Update installs a newer package (Playwright on Windows) into the userbase the managed launcher gives
+    the embedded runtime. A real child of that interpreter imports it from there, and from no other userbase."""
+    import subprocess
+
+    from ouroboros import extension_process_runner as runner
+    from ouroboros import platform_layer
+
+    python = getattr(sys, "_base_executable", "") or sys.executable  # a venv's interpreter reads no user site
+    data = tmp_path / "data"
+    userbase = tmp_path / "elsewhere" if host == "another-userbase" else data / "state" / "python-userbase"
+    where = subprocess.run([python, "-c", "import site; print(site.getusersitepackages())"], capture_output=True,
+                           text=True, check=True, env={**os.environ, "PYTHONUSERBASE": str(userbase)}).stdout.strip()
+    (pathlib.Path(where) / "overlay_probe").mkdir(parents=True)
+    (pathlib.Path(where) / "overlay_probe" / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONUSERBASE", str(userbase.relative_to(tmp_path) if host == "relative-launcher" else userbase))
+    monkeypatch.delenv("PYTHONNOUSERSITE", raising=False)
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(executable=python, flags=SimpleNamespace(
+        no_user_site=int(host == "no-user-site"))))
+    monkeypatch.setattr(platform_layer, "interpreter_is_embedded", lambda path: path == python and host != "not-embedded")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = runner._child_env(drive_root=tmp_path / "drive", repo_dir=repo, skill_name="overlay", skill_dir=tmp_path,
+                            env_allowlist=[], granted_keys=[], host_access=False)
+    managed = host in ("launcher", "relative-launcher")
+    assert (env.get("PYTHONUSERBASE"), env.get("PYTHONNOUSERSITE")) == (
+        str(userbase) if managed else None, "1" if host == "no-user-site" else None)
+    # unset reaches the child as unset: these tests' own child defaults would otherwise turn the user site off
+    child = subprocess.run([runner._child_python(), "-c", "import overlay_probe; print(overlay_probe.__file__)"],
+                           cwd=repo, env={"PYTHONNOUSERSITE": "", **env}, capture_output=True, text=True)
+    if managed:
+        assert child.returncode == 0 and pathlib.Path(child.stdout.strip()).parent == pathlib.Path(where) / "overlay_probe"
+    else:
+        assert child.returncode != 0 and "No module named 'overlay_probe'" in child.stderr
+
+
 def test_child_extension_load_reuses_one_discovered_peer_snapshot(tmp_path, monkeypatch):
     from ouroboros import extension_process_runner as runner
     from ouroboros import skill_loader

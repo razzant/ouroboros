@@ -212,8 +212,8 @@ if __name__ == "__main__":
         os.abort()
     if scenario == "driver":
         from playwright.sync_api import sync_playwright
-        from playwright._impl import _transport
-        from ouroboros.browser_output import driver_diagnostics
+        from ouroboros.browser_output import driver_diagnostics, transport_module
+        _transport = transport_module()
         node, entry = _transport.compute_driver_executable()
         wrapper = progress.parent / "noisy-driver.py"
         wrapper.write_text("import os, sys\nos.write(2, b'D' * 262144)\nos.execv(" +
@@ -228,9 +228,9 @@ if __name__ == "__main__":
         sys.exit(0)
     if scenario in ("async_driver", "sync_prepare"):  # browser.py's own driver starts, a noisy real Node driver
         import types
-        from playwright._impl import _transport
         from ouroboros import browser_output
         from ouroboros.tools import browser, browser_session
+        _transport = browser_output.transport_module()
         node, entry = _transport.compute_driver_executable()
         names = ("noisy-driver.py", "driver-started", "driver-gate")
         wrapper, started, gate = (progress.parent / name for name in names)
@@ -369,15 +369,18 @@ if __name__ == "__main__":
         drain_own()
         mark(phase="done", held=held())
     elif scenario == "browser_install":
-        import builtins, subprocess, types
+        import builtins, subprocess
         from ouroboros.tools import browser
         fill_pipe()
         real_check_call = subprocess.check_call
         calls = []
         def noisy(command, **kwargs):
             calls.append(command)
-            return real_check_call([sys.executable, "-I", "-c",
-                                    "import os; os.write(1, b'b' * 262144)"], **kwargs)
+            result = real_check_call([sys.executable, "-I", "-c",
+                                      "import os; os.write(1, b'b' * 262144)"], **kwargs)
+            if command[-2:] == ["install", "webkit"]:
+                engine_path.touch()  # the mocked installation has published its executable
+            return result
         browser.subprocess.check_call = noisy
         if config["path"] == "package":
             real_import = builtins.__import__
@@ -389,15 +392,11 @@ if __name__ == "__main__":
             browser._pinned_chromium = lambda **kw: "not launched"
             browser._ensure_playwright_installed()
         elif config["path"] == "engine":
-            browser._playwright_ready = False
-            browser._playwright_ready_engines.clear()
-            class MissingEngine:
-                def __enter__(self):
-                    return types.SimpleNamespace(webkit=types.SimpleNamespace(executable_path=str(progress / "absent")))
-                def __exit__(self, *args):
-                    pass
-            import playwright.sync_api
-            playwright.sync_api.sync_playwright = MissingEngine
+            root = progress.parent / "installer-browsers"
+            root.mkdir()
+            engine_path = root / "dummy-webkit"
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(root)
+            browser._sdk_webkit_executable = lambda: engine_path
             browser._ensure_playwright_installed(engine="webkit")
         else:
             browser._repair_host_dependencies("webkit")
@@ -1363,9 +1362,9 @@ def test_a_start_scope_reaches_only_its_own_task_and_the_tasks_it_creates(monkey
     from types import SimpleNamespace
 
     pytest.importorskip("playwright")
-    from playwright._impl import _transport
     from ouroboros import browser_output, process_logging
 
+    _transport = browser_output.transport_module()
     monkeypatch.setattr(_transport, "_get_stderr_fileno", lambda: "original")
     monkeypatch.setattr(process_logging, "_relay", SimpleNamespace(owner=os.getpid(), put=lambda _data: None))
 
