@@ -1609,3 +1609,43 @@ def test_an_answer_that_finished_with_an_error_is_no_success_of_the_alternating_
     assert classify_llm_exception(caught.value).retry_same_request is False
     _send(rows, asynchronous=asynchronous)
     assert len(posts) == 3 and _users(posts[2]) == _users(posts[0])
+
+
+def test_a_provisional_write_never_replaces_a_confirmed_record_and_a_confirmed_one_keeps_its_term(
+        monkeypatch, install_http, data_root):  # noqa: F811
+    """The record's transition is one locked step: a 5xx repair that read no record, paused, and wrote after a 4xx
+    repair of the same route confirmed it, leaves the record confirmed, and the next call sends once (Astra, r3 A5,
+    ``edge-head-final.log:17``: her pause stands where the read was); a later provisional pair on a confirmed record
+    keeps its term (no renewal)."""
+    import sys
+    import threading
+
+    read, release, record = threading.Event(), threading.Event(), local_role_order._record
+
+    def paused(key):
+        value = record(key)
+        if sys._getframe(1).f_code.co_name == "remember_alternating" and threading.current_thread().name == "weak":
+            read.set()
+            assert release.wait(12)
+        return value
+
+    monkeypatch.setattr(local_role_order, "_record", paused)
+    posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(
+        500 if "one" in str(posts[-1]["messages"][0]["content"]) else 400, json=ROLES) if _users(posts[-1]) > 1 else None)
+    weak = threading.Thread(target=lambda: _send([{"role": "user", "content": "one"}]), name="weak")
+    weak.start()
+    try:
+        while weak.is_alive() and not read.wait(0.05):  # the old step paused between its read and its write
+            pass
+        _send([{"role": "user", "content": "two"}])
+    finally:
+        release.set()
+        weak.join(12)
+    assert not weak.is_alive() and [confirmed for _expiry, confirmed in local_role_order._records.values()] == [True]
+    before = len(posts)
+    _send([{"role": "user", "content": "three"}])
+    assert len(posts) - before == 1
+    (key, (expiry, _confirmed)), = local_role_order._records.items()
+    target = {"local_dispatch_base_url": key[1], "resolved_model": key[2]}
+    local_role_order.remember_alternating(target, key[0], _Refused(500))
+    assert local_role_order._records[key] == (expiry, True)

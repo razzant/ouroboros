@@ -83,9 +83,11 @@ def remember_alternating(target: Dict[str, Any], handler: str, refusal: Optional
     key, status = _key(target, handler), _status(refusal)
     definite = refusal is None or not isinstance(refusal, ProviderStreamError) and type(status) is int and status < 500
     if key is not None:
-        confirmed = definite or _record(key) is not None
-        with _records_lock:
-            _records[key] = (time.monotonic() + _TERM_SEC, confirmed)
+        with _records_lock:  # one step: a confirmed record is never made provisional and keeps its own term
+            expiry, confirmed = _records.get(key, (0.0, False))
+            live = expiry > time.monotonic()
+            if not (live and confirmed):
+                _records[key] = (time.monotonic() + _TERM_SEC, definite or live)
 
 
 def ordinary_accepted(target: Dict[str, Any], handler: str, sent: Any, response: Any) -> None:
