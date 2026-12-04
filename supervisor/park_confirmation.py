@@ -545,7 +545,9 @@ class ParkJournal:
     Rotated segments are immutable and keyed by their physical revision. The
     live generation is append-only: read only the suffix on growth and keep an
     incomplete last line outside the indexed prefix. Replacements, truncation
-    and same-size changes restart that segment's scan, not the whole chain.
+    and same-size changes the file's revision shows restart that segment's
+    scan, not the whole chain (on Windows a same-size edit shows by its write
+    time alone).
     """
 
     def __init__(self):
@@ -553,7 +555,8 @@ class ParkJournal:
 
     @staticmethod
     def _revision(stat):
-        # One identity for a path read and a handle read of an untouched file (on Windows their ``st_ctime`` differs).
+        # One identity for a path read and a handle read of an untouched file: on Windows since Python 3.12 their
+        # ``st_ctime`` differs (creation time by path, change time by handle).
         return file_identity(stat)
 
     @staticmethod
