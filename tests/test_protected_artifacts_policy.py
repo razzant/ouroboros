@@ -428,6 +428,8 @@ def test_cybergym_verifier_policy_blocks_host_file_tools_and_keeps_docker_root_f
             (ws / "inc").symlink_to("/usr/include")
             (ws / "abslink").symlink_to("/workspace/src")
             (ws / "rootlink").symlink_to("/workspace")
+            (ws / "relsrc").symlink_to("src")
+            (ws / "looplink").symlink_to("looplink")
             symlinks_supported = True
         except OSError:
             symlinks_supported = False
@@ -435,7 +437,9 @@ def test_cybergym_verifier_policy_blocks_host_file_tools_and_keeps_docker_root_f
             assert shell_block_reason(ctx, ["sh", "-c", "cd inc && ls"], cwd="", default_cwd=ws) == ""
             assert shell_block_reason(ctx, ["sh", "-c", "cd abslink && ls"], cwd="", default_cwd=ws) == ""
             assert shell_block_reason(ctx, ["git", "-C", "abslink", "log", "--oneline"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(ctx, ["sh", "-c", "cd looplink || echo fallback"], cwd="", default_cwd=ws) == ""
             assert shell_block_reason(alias_ctx, ["sh", "-c", "cd abslink && ls"], cwd="", default_cwd=ws) == ""
+            assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["sh", "-c", "cd relsrc && cd .. && cat ref"], cwd="", default_cwd=ws)
             assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["sh", "-c", "cd abslink && cat ../ref"], cwd="", default_cwd=ws)
             assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["sh", "-c", "cd rootlink && find . -maxdepth 2"], cwd="", default_cwd=ws)
             assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["git", "-C", "rootlink", "grep", "pattern"], cwd="", default_cwd=ws)

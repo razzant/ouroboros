@@ -256,6 +256,7 @@ def _advance_docker_backend_cwd(executor: ExecutorRef, current_backend: str, ope
     container_path = posixpath.normpath(norm if is_absolute_path_text(operand) else posixpath.join(current_backend or "/", norm))
     try:
         lexical = map_backend_path_lexical(executor, container_path)
+        resolved = lexical.resolve(strict=False)
     except BackendPathNoMatch:
         if is_absolute_path_text(operand):
             try:
@@ -265,13 +266,17 @@ def _advance_docker_backend_cwd(executor: ExecutorRef, current_backend: str, ope
         return container_path
     except Exception:
         return container_path
-    resolved = lexical.resolve(strict=False)
     if resolved == lexical:
         return container_path  # Preserve the exact container mount alias when no symlink redirected it.
+    for mapping in sorted(executor.mappings, key=lambda item: len(item.backend_path.rstrip("/")), reverse=True):
+        base = mapping.backend_path.rstrip("/")
+        if (container_path == base or container_path.startswith(base + "/")) and path_is_relative_to(resolved, mapping.host_path):
+            rel = resolved.relative_to(mapping.host_path).as_posix()
+            return base if not rel or rel == "." else f"{base}/{rel}"
     try:
         return posixpath.normpath(map_host_path(executor, resolved))
     except ValueError:  # Workspace symlink whose target lives only in container space (e.g. /usr/include, /workspace/src).
-        return posixpath.normpath("/" + "/".join(resolved.parts[1:])) if resolved.is_absolute() else container_path
+        return posixpath.normpath("/" + "/".join(resolved.parts[1:])) if resolved.root else container_path
 
 
 def sequential_docker_cwds(target_rows: list, initial_backend_cwd: str, executor: ExecutorRef) -> list[tuple[pathlib.Path, str]]:
