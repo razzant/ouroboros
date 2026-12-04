@@ -1698,3 +1698,55 @@ def test_an_empty_template_source_is_no_name_and_gets_the_repair(monkeypatch, in
         with pytest.raises(Exception):
             _send([{"role": "user", "content": "task"}])
     assert len(server.posts) == posts
+
+
+@pytest.mark.parametrize("drift", [False, True], ids=["strict server", "a changed name after admission"])
+def test_a_named_participant_is_never_joined_away_and_a_changed_name_stops_the_forced_final(
+        monkeypatch, tmp_path, install_http, drift):  # noqa: F811
+    """Two adjacent user turns are joined only when neither names a participant the join would lose (or both name the
+    same one): ``owner_A``'s turn keeps its own row behind a bridge, so the alternating send still names it; the forced
+    final's clock-free identity then sees a changed name again, and ``owner_B`` after admission stops before the first
+    POST, as on the target (Astra, r3 A6, ``admission-head.log:6``, ``admission-base.log:8``)."""
+    import queue
+
+    from ouroboros import loop_forced_finalization as forced, task_pacing
+    from ouroboros.loop_llm_call import call_llm_with_retry
+    from tests._openai_sse import streamed_reply
+    from tests.test_send_clock import MOSCOW, _forced_predicate
+    from tests.test_wrapup_real_send_parity import _TOOLS
+
+    named = {"role": "user", "content": "Owner words", "name": "owner_A"}
+    assert alternating_turns([{"role": "user", "content": "a"}, named])[0] == [
+        {"role": "user", "content": "a"}, TURN_BRIDGE, named]
+    seen = []
+
+    def server(request):
+        if request.method != "POST" or request.url.path != "/v1/chat/completions":
+            return LlamaCppHTTP()(request)
+        body = json.loads(request.content)
+        accept = drift or _users(body) == 1 or any(row == TURN_BRIDGE for row in body["messages"])
+        seen.append((200 if accept else 400, [row["name"] for row in body["messages"] if row.get("name")]))
+        return streamed_reply() if accept else httpx.Response(400, json=ROLES)
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    rows = [{"role": "system", "content": "policy"}, {"role": "user", "content": "wrap up"}, dict(named)]
+    client, model = LLMClient(api_key="unused"), "openai-compatible::mock-model"
+    (tmp_path / "logs").mkdir()
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="forced", root_task_id="forced")):
+        with sc.MainSendClock(MOSCOW).bound():
+            admitted = task_pacing.prospective_wrapup_attempt_request(
+                llm=client, messages=copy.deepcopy(rows), model=model, reasoning_effort="high", tools=_TOOLS)
+        if drift:
+            rows[-1]["name"] = "owner_B"
+        call = lambda: call_llm_with_retry(  # noqa: E731
+            client, copy.deepcopy(rows), model, _TOOLS, "high", 1, tmp_path / "logs", "forced", 1, queue.Queue(), {},
+            initial_messages=copy.deepcopy(rows), send_clock_policy=MOSCOW,
+            candidate_predicate=_forced_predicate(forced, admitted))
+        if drift:
+            with pytest.raises(ua.PhysicalAttemptPreconditionFailed):
+                call()
+        else:
+            message, _cost = call()
+            assert message is not None
+    assert seen == ([] if drift else [(400, ["owner_A"]), (200, ["owner_A"])]), seen

@@ -493,9 +493,10 @@ def _joined(earlier: Dict[str, Any], later: Dict[str, Any]) -> Optional[Dict[str
     images (``llm_ollama_wire``) takes no later text, which Ollama would print before its images. The later turn's
     images and seal mark stay with the text they followed. Two answers keep the reasoning each retained, in order,
     in the field the route carries it in (strings joined by a blank line); a pair whose reasoning is no string
-    (a gateway's list) is never one turn, so nothing it retained is dropped."""
+    (a gateway's list) is never one turn, so nothing it retained is dropped, nor is a pair that names different
+    participants (``name``): each keeps its own row."""
     first, second = earlier.get("content"), later.get("content")
-    if "images" in earlier:
+    if "images" in earlier or earlier.get("name") != later.get("name"):
         return None
     thought = {}
     for key in _REASONING_FIELDS:
