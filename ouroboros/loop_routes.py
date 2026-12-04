@@ -325,11 +325,14 @@ def catalogue_optional(ctx: Any, role: Optional[str] = None) -> bool:
     ``loop_transport.fallback_chain_allowed`` reads a ``bad_request``); a walk's candidate holds the routes after it
     (``tools_optional`` set where the walk prepares it); a forced rail's one call (its acting ``role``,
     ``task_pacing.wrapup_model_options``) reads the round's routes alike. One value per call, kept on ``ctx``: its
-    fit, its send, its priced copy and their retries."""
-    if getattr(ctx, "tools_optional", None) is None:
+    fit, its send, its priced copy and their retries; read again where the call's route changes on ``ctx`` (a wait
+    card's Switch, a candidate the round adopted) or a rail asks for another role."""
+    route = (getattr(ctx, "active_model", ""), getattr(ctx, "active_use_local", False), role)
+    if getattr(ctx, "tools_optional", None) is None or getattr(ctx, "tools_optional_route", route) != route:
         from ouroboros.loop_model_call import _fallback_route_follows
 
         ctx.tools_optional = not _fallback_route_follows(ctx, refused=True, role=role)
+        ctx.tools_optional_route = route
     return ctx.tools_optional
 
 

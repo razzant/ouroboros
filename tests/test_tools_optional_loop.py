@@ -196,6 +196,24 @@ def test_the_round_reads_one_value_and_its_fit_prices_what_the_send_sends(instal
     assert priced_schemas(_ctx([], tools_optional=True)) == []
 
 
+def test_the_cached_leave_follows_a_route_change_inside_the_round(monkeypatch):
+    """Neon and Opus (S5 r1): the value is kept on the context for the call, and read again when the round's active
+    route changes there (a wait card's Switch, a candidate adopted before a forced final) or a rail reads another
+    role; an unchanged route reads the kept value."""
+    from ouroboros import loop_model_call
+    from ouroboros.loop_routes import catalogue_optional
+
+    follows = {"openai-compatible::mock-model": False, "fb/one": True}
+    calls = []
+    monkeypatch.setattr(loop_model_call, "_fallback_route_follows", lambda ctx, *, refused, role=None:
+                        calls.append(ctx.active_model) or follows[ctx.active_model])
+    ctx = _ctx(TOOLS, tools_optional=None)
+    assert catalogue_optional(ctx) is True and catalogue_optional(ctx) is True and len(calls) == 1
+    ctx.active_model = "fb/one"
+    assert catalogue_optional(ctx) is False and calls == ["openai-compatible::mock-model", "fb/one"]
+    assert catalogue_optional(ctx, "main") is False and len(calls) == 3
+
+
 @pytest.mark.parametrize("state,walks", [
     ({}, True), ({"exact_model_route": True}, False), ({"route_wait_on_primary": True}, True),
     ({"restored": True}, False), ({"cooling": True}, False), ({"duplicate": True}, False)],
