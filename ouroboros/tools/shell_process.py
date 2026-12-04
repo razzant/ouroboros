@@ -32,7 +32,7 @@ from typing import Any, Callable, List, Mapping, Optional
 
 from ouroboros.platform_layer import kill_process_tree, request_process_tree_kill, scrub_repo_from_pythonpath, subprocess_new_group_kwargs
 from ouroboros.process_identity import process_kernel_birth
-from ouroboros.process_containment import awaited_remains, settled_remains
+from ouroboros.process_containment import awaited_remains, seconds_left, settled_remains
 from ouroboros.platform_layer import (
     IS_WINDOWS,
     WINDOWS_CREATE_SUSPENDED,
@@ -591,16 +591,16 @@ def _kill_process_group(proc):
     kill_process_tree(proc)
 
 
-def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None) -> Optional[bool]:
+def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None, wait: float = 0.0) -> Optional[bool]:
     """After its root's exit: whether what its containment holds still runs (its recorded group, or its Job's
     members). None when nothing measured holds it, so an exited root never stands for its tree."""
     held = _held(proc)
     if held.get("_ouroboros_tree_settled"):
         return False
     if held.get("_ouroboros_pgid"):
-        if "_ouroboros_group_held" not in held or not retained_child_group(proc):
-            # No witness now: an unknown/reaped/recycled leader, or a read another owner's lock refused, cannot vouch
-            # for this number. Only a witness consumed by a measured retirement (None) is proof of an empty tree.
+        if "_ouroboros_group_held" not in held or not retained_child_group(proc, wait=wait):
+            # No witness: an unknown/reaped/recycled leader, or a lock another owner held past ``wait`` (the ordinary
+            # stop's own), cannot vouch for this number. One that a measured retirement consumed (None) proved it empty.
             return False if held.get("_ouroboros_group_held", 0) is None else None
         from ouroboros.process_containment import process_group_has_live_members
         if live_groups is not None:
@@ -611,7 +611,8 @@ def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None) -> Opt
     return job_has_running_member(held["_ouroboros_job"])
 
 
-def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, killed: Optional[bool] = None) -> bool:
+def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, killed: Optional[bool] = None,
+                   wait: float = 0.0) -> bool:
     """Release only an exited root AND a measured empty tree; otherwise retain it.
 
     A task-group record is discovery, not transfer of this live OS witness.
@@ -626,11 +627,13 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, kille
     if proc.poll() is None:
         return False
     own = held.get("_ouroboros_kill_requested") or proc.poll() == -9  # this registry's kill, or a root dead of SIGKILL
-    remains = (_tree_remains(proc, live_groups=live_groups) if live_groups is not None
-               else settled_remains(lambda: _tree_remains(proc), held, bool(own if killed is None else killed)))
+    until = time.monotonic() + wait  # the ordinary stop's alone: one budget for both turns at the handle's lock
+    remains = (_tree_remains(proc, live_groups=live_groups) if live_groups is not None else settled_remains(
+        lambda: _tree_remains(proc, wait=seconds_left(until)), held, bool(own if killed is None else killed)))
     if remains is not False:
         return False
-    if held.get("_ouroboros_group_held") and not retained_child_group(proc, release=True, measured=True):
+    if held.get("_ouroboros_group_held") and not retained_child_group(
+            proc, release=True, measured=True, wait=seconds_left(until)):
         if held.get("_ouroboros_group_held"):
             return False  # lock contended or release retryable; keep unsettled
     held["_ouroboros_tree_settled"] = True
@@ -651,16 +654,16 @@ def _end_tree(proc) -> None:
 
 
 def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
-    """Request owned kills without locks (Panic), or stop the tracked children (ordinary cleanup).
+    """Request owned kills without waiting for a lock (Panic), or stop the tracked children (ordinary cleanup).
 
-    The ordinary stop kills its snapshot through the tree owner (``_end_tree``). With the generation
-    stop's ``deadline`` (admission is already closed) it also waits, until then, for starts still in
-    flight, stops what they published and confirms each exit; without one it adds no wait. An exit is
-    the root's and, measured, its contained tree's (``_tree_remains``): a dead root whose descendants
-    may still hold its pipes has not exited. Only handles whose exit it observed leave the registry: a
-    concurrent publication or an unconfirmed kill keeps its name. Returns ``None`` when every child it
-    addressed exited, else the live ``pids`` and the ``unpublished`` starts it could not see, which no
-    durable record names."""
+    The ordinary stop kills its snapshot through the tree owner (``_end_tree``). With the generation stop's
+    ``deadline`` (admission is already closed) it also waits, until then, for starts still in flight and for a
+    handle's lock its child's own starter is on (``awaited_remains``), stops what they published, and confirms and
+    retires each exit; without one it adds no wait. An exit is the root's and, measured, its contained tree's
+    (``_tree_remains``): a dead root whose descendants may still hold its pipes has not exited. Only handles it
+    retired, or found retired, leave the registry: a concurrent publication, an unconfirmed kill or an unknown
+    tree keeps its name. Returns ``None`` when every child it addressed exited, else the ``pids`` it could not
+    confirm and the ``unpublished`` starts it could not see, which no durable record names."""
     global _panic_requested
     if request_only:
         _panic_requested = True
@@ -675,9 +678,8 @@ def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
         for proc in late:  # its starter already handed it to the tree kill; this stop confirms the exit
             _end_tree(proc)
         procs += late
-    alive = [proc for proc in procs if not _exit_observed(proc, deadline)]
-    for proc in (proc for proc in procs if proc not in alive):
-        retire_tracked(proc, killed=False)  # the stop's own deadline was its wait: retirement adds none
+    alive = [proc for proc in procs if not (  # killed=False: the stop's deadline is its only wait, no settle window
+        _exit_observed(proc, deadline) and retire_tracked(proc, killed=False, wait=seconds_left(deadline)))]
     with _start_settled:
         unpublished = _spawning_subprocesses
     if alive or unpublished:
@@ -688,12 +690,10 @@ def kill_all_tracked_subprocesses(*, request_only=False, deadline=None):
 def _exit_observed(proc, deadline) -> bool:
     try:
         if deadline is not None:
-            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        if proc.poll() is None:
-            return False
+            proc.wait(timeout=seconds_left(deadline))
     except subprocess.TimeoutExpired:
         return False
-    return awaited_remains(lambda: _tree_remains(proc), _held(proc), deadline) is False
+    return proc.poll() is not None and awaited_remains(lambda wait: _tree_remains(proc, wait=wait), deadline) is False
 
 
 def unsettled_tracked_children() -> Optional[dict]:

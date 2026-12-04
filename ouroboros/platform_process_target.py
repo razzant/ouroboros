@@ -52,12 +52,17 @@ def observe_child_exit(pid: int, flags: int = 0) -> tuple[int, int]:
     return result.si_pid, (result.si_status << 8 if result.si_code == os.CLD_EXITED else result.si_status)
 
 
-def retained_child_group(proc, *, release: bool = False, kill: bool = False, measured: bool = False) -> bool:
+def retained_child_group(proc, *, release: bool = False, kill: bool = False, wait: float = 0.0,
+                         measured: bool = False) -> bool:
     """Use a retained, waitable session leader, never a saved numeric group alone.
 
-    Request-only callers never wait for the retirement lock. Only this owner
-    consumes status; an unexpected external reap invalidates the witness.
-    A successful kill is a request, and a successful release consumes custody.
+    Nobody waits for the handle's lock unless it brings ``wait`` seconds of its
+    own, as only the ordinary stop does inside its deadline: the child's own
+    starter can be on the same handle, for a few syscalls. Request-only callers
+    never wait. A lock refused, or still held when the wait ran out, answers
+    False like every other unknown. Only this owner consumes status; an
+    unexpected external reap invalidates the witness. A successful kill is a
+    request, and a successful release consumes custody.
     ``measured`` is the releasing owner's word that it has just measured the
     tree empty (``retire_tracked`` alone gives it): only then does the consumed
     witness read None, the proof of that measurement, which ``_tree_remains``
@@ -66,7 +71,8 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False, mea
     """
     from ouroboros import platform_layer as platform
 
-    if not proc._ouroboros_group_lock.acquire(blocking=False):
+    lock = proc._ouroboros_group_lock
+    if not (lock.acquire(timeout=wait) if wait > 0 else lock.acquire(blocking=False)):
         return False
     try:
         if not proc._ouroboros_group_held:
@@ -95,7 +101,7 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False, mea
         except OSError:
             return False
     finally:
-        proc._ouroboros_group_lock.release()
+        lock.release()
 
 
 def job_members_running(job_handle, held: dict) -> bool | None:
