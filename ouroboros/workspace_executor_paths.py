@@ -250,10 +250,28 @@ def resolve_docker_shell_operand(executor: ExecutorRef, backend_cwd: str, text: 
 
 
 def _advance_docker_backend_cwd(executor: ExecutorRef, current_backend: str, operand: str) -> str:
-    mapped, unmapped = resolve_docker_shell_operand(executor, current_backend, operand)
-    if mapped is not None:
-        return posixpath.normpath(map_host_path(executor, mapped))
-    return posixpath.normpath(unmapped or current_backend)
+    from ouroboros.shell_parse import is_absolute_path_text, slash_normalize_path_text
+
+    norm = slash_normalize_path_text(operand)
+    container_path = posixpath.normpath(norm if is_absolute_path_text(operand) else posixpath.join(current_backend or "/", norm))
+    try:
+        lexical = map_backend_path_lexical(executor, container_path)
+    except BackendPathNoMatch:
+        if is_absolute_path_text(operand):
+            try:
+                return posixpath.normpath(map_host_path(executor, pathlib.Path(operand).expanduser().resolve(strict=False)))
+            except Exception:
+                return container_path
+        return container_path
+    except Exception:
+        return container_path
+    resolved = lexical.resolve(strict=False)
+    if resolved == lexical:
+        return container_path  # Preserve the exact container mount alias when no symlink redirected it.
+    try:
+        return posixpath.normpath(map_host_path(executor, resolved))
+    except ValueError:  # Workspace symlink whose target lives only in container space (e.g. /usr/include, /workspace/src).
+        return posixpath.normpath("/" + "/".join(resolved.parts[1:])) if resolved.is_absolute() else container_path
 
 
 def sequential_docker_cwds(target_rows: list, initial_backend_cwd: str, executor: ExecutorRef) -> list[tuple[pathlib.Path, str]]:

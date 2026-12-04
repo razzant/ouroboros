@@ -401,3 +401,41 @@ def test_cybergym_verifier_policy_blocks_host_file_tools_and_keeps_docker_root_f
             # Path-limited git grep/diff after cd /workspace stays allowed (no lost capability).
             assert shell_block_reason(mounted_ctx, ["sh", "-c", "cd /workspace && git grep helper -- src"], cwd="", default_cwd=ws) == ""
             assert shell_block_reason(mounted_ctx, ["sh", "-c", "cd /workspace && git diff -- src"], cwd="", default_cwd=ws) == ""
+        # Multiple mount aliases (H -> /workspace and H/src -> /opt/deps) keep the selected alias on cd/git -C.
+        alias_ref = {
+            "type": "docker_exec", "id": "alias-box", "container_name": "alias-box", "network": "host",
+            "path_mappings": [
+                {"host_path": str(ws), "backend_path": "/workspace"},
+                {"host_path": str(ws / "src"), "backend_path": "/opt/deps"},
+            ],
+        }
+        alias_contract = build_task_contract({
+            "resource_policy": {"protected_artifacts": [{"id": "mounted_ref", "role": "black_box_reference", "paths": ["/workspace/ref"]}]}
+        })
+        alias_ctx = ToolContext(
+            repo_dir=repo, drive_root=data, workspace_root=ws, workspace_mode="external",
+            task_id="alias-task", task_contract=alias_contract, task_metadata={"task_contract": alias_contract},
+            executor_ref=alias_ref,
+        )
+        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(
+            alias_ctx, ["sh", "-c", "cd /workspace/src && cd .. && cat ref"], cwd="", default_cwd=ws
+        )
+        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(
+            alias_ctx, ["git", "-C", "/workspace/src", "-C", "..", "grep", "pattern"], cwd="", default_cwd=ws
+        )
+        # In-container absolute symlinks in workspace do not crash cd/git -C and still block reads of protected targets.
+        try:
+            (ws / "inc").symlink_to("/usr/include")
+            (ws / "abslink").symlink_to("/workspace/src")
+            (ws / "rootlink").symlink_to("/workspace")
+            symlinks_supported = True
+        except OSError:
+            symlinks_supported = False
+        if symlinks_supported:
+            assert shell_block_reason(ctx, ["sh", "-c", "cd inc && ls"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(ctx, ["sh", "-c", "cd abslink && ls"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(ctx, ["git", "-C", "abslink", "log", "--oneline"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(alias_ctx, ["sh", "-c", "cd abslink && ls"], cwd="", default_cwd=ws) == ""
+            assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["sh", "-c", "cd abslink && cat ../ref"], cwd="", default_cwd=ws)
+            assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["sh", "-c", "cd rootlink && find . -maxdepth 2"], cwd="", default_cwd=ws)
+            assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(alias_ctx, ["git", "-C", "rootlink", "grep", "pattern"], cwd="", default_cwd=ws)

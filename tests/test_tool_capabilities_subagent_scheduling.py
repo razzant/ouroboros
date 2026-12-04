@@ -393,27 +393,28 @@ def test_subagent_executor_ref_malformed_absent_backend_folders_and_docker_actin
     assert "outside-secret" not in trav_res.text
     assert "escapes" in trav_res.text.lower()
 
-    # 1b. Overlapping host/backend prefix (e.g. host <tmp>/app/proj mounted at <tmp>/app) never double-maps.
+    # 1b. Overlapping POSIX host/backend prefix (e.g. host <tmp>/app/proj mounted at <tmp>/app) never double-maps.
     app_root = tmp_path / "app"
-    app_proj = app_root / "proj"
-    app_sub = app_proj / "sub"
-    app_sub.mkdir(parents=True)
-    overlap_ref = {
-        "type": "docker_exec", "id": "overlap-box", "container_name": "overlap-box", "network": "host",
-        "workspace_host_path": str(app_proj), "workspace_backend_path": str(app_root),
-    }
-    overlap_ctx = ToolContext(
-        repo_dir=system_repo, drive_root=data, workspace_root=app_proj,
-        workspace_mode="external", task_id="parent-overlap", executor_ref=overlap_ref,
-    )
-    registry.set_context(overlap_ctx)
-    for spelling in (str(app_root / "sub"), str(app_proj / "sub")):
-        res_ov = registry.execute_result("schedule_subagent", {
-            "subagent_id": subagent_id, "objective": "Overlap", "expected_output": "Notes",
-            "workspace_root": spelling,
-        })
-        assert res_ov.status == "ok", (spelling, res_ov.text)
-        assert overlap_ctx.pending_events[-1]["workspace_root"] == str(app_sub.resolve(strict=False))
+    if str(app_root).startswith("/"):
+        app_proj = app_root / "proj"
+        app_sub = app_proj / "sub"
+        app_sub.mkdir(parents=True)
+        overlap_ref = {
+            "type": "docker_exec", "id": "overlap-box", "container_name": "overlap-box", "network": "host",
+            "workspace_host_path": str(app_proj), "workspace_backend_path": str(app_root),
+        }
+        overlap_ctx = ToolContext(
+            repo_dir=system_repo, drive_root=data, workspace_root=app_proj,
+            workspace_mode="external", task_id="parent-overlap", executor_ref=overlap_ref,
+        )
+        registry.set_context(overlap_ctx)
+        for spelling in (str(app_root / "sub"), str(app_proj / "sub")):
+            res_ov = registry.execute_result("schedule_subagent", {
+                "subagent_id": subagent_id, "objective": "Overlap", "expected_output": "Notes",
+                "workspace_root": spelling,
+            })
+            assert res_ov.status == "ok", (spelling, res_ov.text)
+            assert overlap_ctx.pending_events[-1]["workspace_root"] == str(app_sub.resolve(strict=False))
 
     # 2. Acting external_workspace inside mapped /workspace succeeds; unmapped surfaces refuse before provisioning,
     # even when a caller supplies a decoy write_root='/workspace' alongside self_worktree/genesis.
