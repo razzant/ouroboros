@@ -101,6 +101,8 @@ def test_a_dismissed_toast_leaves_and_the_one_below_glides_into_its_place(toast_
     assert travel > 30, ('the one below took the place of the one that left', facts)
     assert all(step <= 0.5 for step in steps), ('it only ever moves up into the place', steps)
     if reduce:
+        # The frames below are sampled after any transition has run out, so the engine says whether one ran at all.
+        assert not facts['motion'], ('no transition with reduced motion', facts)
         assert sum(1 for step in steps if step < -0.5) <= 1, ('at once with reduced motion', steps)
     else:
         # No jump into the place: the one below runs one transform transition, on the published close motion, from
