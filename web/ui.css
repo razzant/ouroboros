@@ -1811,6 +1811,7 @@ select.ui-source-backing {
     padding: var(--space-2) var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 .ui-source-options [data-active] { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
@@ -2364,6 +2365,7 @@ html[data-layout="stack"] { --search-h: 44px; }
     gap: var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 /* One line that grows with its text up to four, then scrolls: the browser sizes it (`field-sizing`); a shell without
    that property keeps the one-line field and manual resize. 22px is the control's own padding and border. */
@@ -2441,6 +2443,7 @@ html[data-layout="stack"] { --search-h: 44px; }
     gap: var(--space-2);
     color: var(--status-warn-fg);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 .available-subagent-route-identity-wrap {
     display: flex;

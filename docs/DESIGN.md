@@ -312,7 +312,10 @@ Four sizes. There is no fifth.
 | `--type-page` | 24px | Page / wizard step title, and display text (a login code) |
 
 Line heights: `--line-meta` (1.35) for short meta lines, `--line-body` (1.5) for
-prose, `--line-title` (1.3) for headings.
+prose, `--line-title` (1.3) for headings. Small text meant for several lines (a caption, a note, help) is never led
+tighter than `--line-meta`: its rule states that leading where it sets the size, or keeps the looser one its context
+gives. A one-line label keeps its control's leading, even when a long name wraps. A rule that sets the small size
+states its leading.
 
 Rules:
 
