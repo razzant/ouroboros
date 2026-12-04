@@ -610,6 +610,40 @@ def test_models_shows_ollamas_statement_from_the_record_the_send_reads(install_h
     assert [(note["fact"], note["source"]) for note in notes] == [("tools", "refusal")]  # the refusal stands, as it was
 
 
+
+@pytest.mark.parametrize("before", ["another manifest without tools", "a record kept before tools were read"])
+def test_a_new_manifests_statement_is_dated_the_day_it_was_read(install_http, monkeypatch, data_root,  # noqa: F811
+                                                                before):
+    """Astra (S5 r3, 3.6), with a controlled clock: yesterday's read kept the window record (manifest A without tools,
+    or a record of a client that kept no tools statement); today the send's extra read finds manifest B without tools.
+    The window keeps its own freshness, and Settings › Models dates B's statement today, not by A's read."""
+    from datetime import datetime, timedelta, timezone
+
+    from ouroboros import utils
+    from ouroboros.response_limits import response_limit_preview
+
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    settings, route = {**SETTINGS, "OPENAI_COMPATIBLE_BASE_URL": OLLAMA}, {**_saved_route(), "base_url": OLLAMA}
+    yesterday = (datetime.now(timezone.utc) - timedelta(hours=23)).isoformat()
+    with monkeypatch.context() as clock:
+        clock.setattr(utils, "utc_now_iso", lambda: yesterday)
+        _send(tools_optional=True)
+    root = ce.canonical_evidence_root()
+    if before.startswith("a record"):
+        with ce._store_transaction(root):
+            saved = ce._load(root)
+            for key in ("tools", "selected"):
+                next(iter(saved["native_protocols"].values())).pop(key, None)
+            assert ce._save(root, saved)
+    server.shown["manifests"] = [{"digest": "sha256:manifest-b", "selected": True}]
+    _send(tools_optional=True)
+    record = next(iter((ce._read(root).get("native_protocols") or {}).values()))
+    [note] = response_limit_preview(root, route, settings=settings)["route_notes"]
+    assert "tools" not in server.posts[-1] and record["selected"] == "sha256:manifest-b"
+    assert record["shown_at"] == yesterday and note["seen"] != yesterday and note["seen"][:10] == utils.utc_now_iso()[:10]
+
+
 # The built-in model: one control render, the catalogue always sent.
 
 def _rendering(data_root, monkeypatch, render):  # noqa: F811

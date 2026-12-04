@@ -423,8 +423,9 @@ def _load_window(target, requested, *, sizing_only=False, leave=False):
             if not recognized and not extra:
                 raise OllamaRouteUnsettledError("Ollama returned invalid model metadata; request not sent")
             updated = _model_record(shown, digest, version, target["resolved_model"]) if recognized else None
-            if extra and recognized:  # it was read for the tools: the record keeps its window and thinking mode
-                updated = {**record, "tools": updated.get("tools"), "selected": updated.get("selected", "")}
+            if extra and recognized:  # read for the tools: the record keeps its window and its freshness, the
+                updated = {**record, "tools": updated.get("tools"), "selected": updated.get("selected", ""),
+                           "tools_at": updated["shown_at"]}  # statement its own read's date (``route_notes``)
             if recognized and record and (any(record.get(key) != updated.get(key) for key in (
                     "version", "digest", "maximum", "thinking_mode", "template_source", "tools", "selected"))
                            or "tools" in updated and "tools" not in record

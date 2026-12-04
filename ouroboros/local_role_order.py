@@ -528,7 +528,8 @@ def route_notes(route: Dict[str, Any], *, drive_root: Any = None, settings: Opti
 
     row, kept = _facts(fact_key(route, settings), drive_root), get_gc_retention_days() * 86400.0
     if isinstance(native, dict) and native.get("protocol") == "ollama" and native.get("tools") is False:
-        row = {**row, "tools": {"path": "ollama", "source": OLLAMA, "seen": native.get("shown_at")}}
+        seen = native.get("tools_at") or native.get("shown_at")  # its own read; an older record: its window's read
+        row = {**row, "tools": {"path": "ollama", "source": OLLAMA, "seen": seen}}
     return [{"fact": name, **row[name]} for name in ("turns", "tools")
             if isinstance(row.get(name), dict) and ce._age_seconds(str(row[name].get("seen") or "")) <= kept]
 
