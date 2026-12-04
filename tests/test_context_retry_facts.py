@@ -92,11 +92,15 @@ def _live(tmp_path, monkeypatch, *, pages, accepted, holds):
 @pytest.mark.parametrize("priced", [True, False], ids=["priced", "facts-unpriced-control"])
 def test_the_retry_pays_its_own_facts_row_out_of_memory(tmp_path, monkeypatch, priced):
     """#4207: the accepted size sizes the refusal's goal. The facts row the retry appends is inside it, so the first
-    retry fits a provider that holds exactly that goal; the control without its price sends one request more."""
+    retry fits a provider that holds exactly that goal; the control without its price sends one request more. Since
+    #4818 the pending clock row is the same bound's second price of the retry's own rows: the control drops both."""
     if not priced:
+        from ouroboros import send_clock
+
         measure = loop_round_limits._measure_trial_candidate
         monkeypatch.setattr(loop_round_limits, "_measure_trial_candidate", lambda *a, facts_cost=False, **kw: (
             (measure(*a, **kw), 0) if facts_cost else measure(*a, **kw)))
+        monkeypatch.setattr(send_clock, "pending_clock_row_tokens", lambda *_a, **_kw: 0)
 
     def holds(main, raw):  # the accepted size less its return-after-fold eighth, and the estimators' own rounding
         return raw <= main[0]["raw"] - main[0]["raw"] // 8 + 64
@@ -191,6 +195,11 @@ def test_address_steps_and_memory_share_the_refused_input_bound(tmp_path, monkey
     assert (host[0], body[0]) == ("host_copies", "bodies") and host[2] == body[1]
     assert len(floor.seen) == walks
     growth = memory_costs[0] - address_costs[-1]
-    assert floor.seen == ([slack, slack + growth] if growth > 0 else [slack])
+    # Main's pending clock row is priced into memory's own bound beside the refresh (#4818).
+    from ouroboros.send_clock import pending_clock_row_tokens
+    clock = pending_clock_row_tokens(getattr(ctx.tools._ctx, "task_metadata", None), task_type=getattr(ctx, "task_type", ""))
+    assert floor.seen == ([slack, slack + growth + clock] if growth > 0 else [slack])
     sent = loop_round_limits._measure_trial_candidate(ctx, list(ctx.messages))
-    assert sent.measurement.estimated_input_tokens == bound + min(0, growth)
+    # A refresh that grew walks memory again, so the request with its clock row lands on the bound; one that shrank
+    # leaves more room than that row takes and no second walk.
+    assert sent.measurement.estimated_input_tokens + (clock if growth > 0 else 0) == bound + min(0, growth)

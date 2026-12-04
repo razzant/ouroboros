@@ -151,7 +151,7 @@ def request_wire_call_scope(schema_reader: Optional[SchemaReader] = None) -> Ite
     except Exception as error:
         capture = getattr(error, "physical_attempt_capture", None)
         if _WIRE_CALL_STATE.get().current and getattr(capture, "provider_status_code", None) in (400, 422):
-            from ouroboros.llm_substitution import request_parameter_refusal
+            from ouroboros.size_refusal import request_parameter_refusal
 
             _, field = request_parameter_refusal(error)
             if field and (limit := output_limit_evidence(field, capture)):
