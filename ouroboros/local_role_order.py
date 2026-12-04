@@ -182,15 +182,20 @@ def role_order_refused(target: Dict[str, Any], sent: Any, error: BaseException) 
     """Whether ``error`` answers the ordinary copy ``sent`` (the physical body, clock line included) of a local
     route with a turn order the alternating copy changes, so ONE more send of that copy is due; that send is
     then claimed as the host's own repair, and False if the caller's bound has no send left for it. A strict
-    one-send scope (``transport_custody.single_physical_send``: a letter, a timeout repeat, a Resume) gets none."""
+    one-send scope (``transport_custody.single_physical_send``: a letter, a timeout repeat, a Resume) gets none; its
+    refusal is marked ``role_order_unrepaired``, so a letter's round goes on with the plain request
+    (``loop_llm_call``)."""
     from ouroboros.llm_attempt import grant_host_repair_send, physical_attempt_headroom
     from ouroboros.llm_openai_compatible import local_server_route
     from ouroboros.transport_custody import single_physical_send_active
 
     messages = sent.get("messages") if isinstance(sent, dict) else None
-    if (single_physical_send_active() or alternating_layout(target) or not local_server_route(target)
+    if (alternating_layout(target) or not local_server_route(target)
             or not isinstance(messages, list) or not refused_before_generation(error)
             or alternating_turns(messages)[0] is messages):
+        return False
+    if single_physical_send_active():
+        error.role_order_unrepaired = True  # a one-send scope's refusal: a letter's plain request follows it
         return False
     grant_host_repair_send()
     headroom = physical_attempt_headroom()

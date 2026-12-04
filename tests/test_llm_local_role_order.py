@@ -1198,3 +1198,88 @@ def test_the_repair_and_its_verdict_reach_the_async_lanes(tmp_path, monkeypatch,
         _message, usage = _send(rows, asynchronous=True)
         assert isinstance(usage["wire_layout"][ALTERNATING_TURNS_KEY], dict)
     assert [status for _body, _shown, status in answers] == [400, 200, 200] and local_role_order._records
+
+
+class _Letter:
+    """A live letter's own contract (``loop_llm_call``'s ``letter_send``): one claim, its frame a row of the copy,
+    retired unless provably unsent."""
+    route: dict = {}
+    frame = "[Local reply to a request from task x]\nthe reply"
+
+    def __init__(self):
+        self.admitted, self.settled = 0, []
+
+    def dispatch_deadline(self):
+        return None
+
+    def admit(self, request, candidate, reservation):
+        self.admitted += 1
+        return self.admitted == 1
+
+    def settle(self, capture):
+        self.settled.append(getattr(capture, "state", None))
+        return getattr(capture, "state", None) == "released"
+
+    def observe(self, capture, usage):
+        return True
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "confirmed record"])
+@pytest.mark.parametrize("status", [400, 500])
+@pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
+def test_a_letter_round_on_a_strict_route_does_not_end_the_task(tmp_path, monkeypatch, install_http, data_root,
+                                                                 lane, status, warm):  # noqa: F811
+    """A late result's letter rides one send (``transport_custody.single_physical_send``). On a cold strict route
+    that send is refused and the scope has no repair: the refusal is marked (``role_order_unrepaired``), the round
+    counts one retry, and its plain request goes without the letter (never attached twice; its copy stays in the
+    room) and is repaired as any call: ``[refusal, refusal, ok]``, the task goes on (Opus, council S4). With a
+    confirmed record the letter's one send is the alternating copy at once, its text in the accepted body."""
+    import queue
+
+    import ouroboros.request_wire_contract as wire
+    from ouroboros import loop_llm_call
+
+    monkeypatch.setattr(wire, "canonical_wire_evidence_root", lambda: tmp_path / "wire")
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_kw: True)
+    error, render = _renderer(STRICT)
+    posts = []
+
+    def taken(body):
+        try:
+            render(body["messages"], body.get("tools"))
+        except error:
+            posts.append((status, False))
+            return False
+        posts.append((200, "the reply" in json.dumps(body["messages"], ensure_ascii=False)))
+        return True
+
+    def compatible(request):
+        from tests._openai_sse import streamed_reply
+
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            body = json.loads(request.content)
+            if not taken(body):
+                return httpx.Response(status, json={"error": {"code": status, "message": "roles", "type": "server_error"}})
+            return streamed_reply() if body.get("stream") else _chat_completion("ok")
+        return LlamaCppHTTP()(request)
+
+    install_http(compatible if lane == "/v1" else OllamaHTTP(reply=lambda body: completed(
+        message={"role": "assistant", "content": "ok"}) if taken(body) else httpx.Response(
+        status, json={"error": "roles"}), template_source="gguf_chat_template"))
+    target = _compatible_target(monkeypatch, V1 if lane == "/v1" else OLLAMA)
+    if warm:
+        local_role_order.remember_alternating(target, "/v1" if lane == "/v1" else "ollama/chat", _Refused(400))
+    root = tmp_path / "run"
+    (root / "logs").mkdir(parents=True)
+    rows = [{"role": "system", "content": "policy"}, {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "ok"}, {"role": "user", "content": "go on"}]
+    letter = _Letter()
+    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="t", root_task_id="t")):
+        message, _cost = loop_llm_call.call_llm_with_retry(
+            LLMClient(api_key="unused"), rows, "openai-compatible::mock-model", copy.deepcopy(TOOLS), "high", 3,
+            root / "logs", "t", 4, queue.Queue(), {}, send_clock_policy=POLICY, letter_send=letter)
+    assert message is not None and message.get("content"), (lane, status, warm)
+    if warm:
+        assert posts == [(200, True)] and letter.admitted == 1
+    else:
+        assert posts == [(status, False), (status, False), (200, False)] and letter.admitted == 1

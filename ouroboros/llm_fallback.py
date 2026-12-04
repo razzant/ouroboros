@@ -23,7 +23,7 @@ from typing import Any, Dict, Optional
 from ouroboros._usage_response import _plain, failed_chat_completion_shows_work, provider_body_error, refusal_failure_payload
 from ouroboros.llm_ollama import limit_compatible_send
 from ouroboros.local_role_order import (
-    body_refusal, ordinary_accepted, remember_alternating, role_order_retry, role_order_unlearned,
+    body_refusal, ordinary_accepted, remember_alternating, role_order_refused, role_order_retry, role_order_unlearned,
 )
 
 from ouroboros.llm_attempt import (
@@ -646,7 +646,8 @@ class _RecoveryLadderMixin:
                     if standard is None:
                         raise
                 return _send(standard)
-            except Exception:
+            except Exception as exc:
+                role_order_refused(target, sent[0], exc)  # marks a one-send scope's refusal, grants nothing
                 self._pop_effort_clamp_disclosure()
                 raise
         try:
@@ -843,7 +844,8 @@ class _RecoveryLadderMixin:
         if single_physical_send_active():
             try:
                 return await _send(kwargs)
-            except Exception:
+            except Exception as exc:
+                role_order_refused(target, sent[0], exc)
                 self._pop_effort_clamp_disclosure()
                 raise
         try:
