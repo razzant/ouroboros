@@ -380,7 +380,9 @@ def restore_send_facts(ctx, trace, messages) -> None:
     pending = set(pending_tool_call_ids(messages))
     batch = next((row for row in reversed(messages)
                   if isinstance(row, dict) and row.get("role") == "assistant"), {}) if pending else {}
-    prefix_calls = ({"tool": fn.get("name")} for call in batch.get("tool_calls") or ()
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
+
+    prefix_calls = ({"tool": unwrap_tool_call_function(fn)[0]} for call in batch.get("tool_calls") or ()
                     if isinstance(call, dict) and str(call.get("id") or "") in pending
                     and isinstance(fn := call.get("function"), dict))
     prior_calls = trace.get("tool_calls") or () if getattr(ctx, "_place_message_calls", None) is None else ()

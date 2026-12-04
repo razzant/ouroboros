@@ -280,6 +280,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # It never sizes or routes context and no runtime writer may set it true.  An explicit
     # false still distinguishes owner-authored Low from a bare forwarded env Low for P3.
     "OUROBOROS_CONTEXT_MODE_AUTO_LOW": "false",
+    # Optional comma-separated built-in tool names or skill names whose call schemas are loaded
+    # from task start in Low/Max (effective next task start; Nano keeps its compact seed).
+    "OUROBOROS_STANDING_TOOLS": "",
     # Optional extra user-managed skills checkout; Ouroboros never clones/pulls it.
     "OUROBOROS_SKILLS_REPO_PATH": "",
     "OUROBOROS_CLAWHUB_REGISTRY_URL": "https://clawhub.ai/api/v1",

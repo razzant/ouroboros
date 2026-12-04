@@ -122,7 +122,7 @@ def test_a_size_refusal_in_the_middle_of_a_task_rebinds_to_the_nano_set_and_keep
         text, _usage, _trace = _run(episode)
     posts = [post for post in server.posts if post["tools"]]
     refused = [index for index, post in enumerate(posts) if post.get("refused")]
-    assert refused and posts[0]["tools"] > 100 and not posts[0].get("refused")  # tools ran in Max first
+    assert refused and posts[0]["tools"] > len(NANO_RESIDENT_SCHEMA_NAMES) and not posts[0].get("refused")  # standing Max first
     after = [body for body in _main_bodies(server)][refused[0]:]  # refused bodies never reach the script's calls
     names = set(_names(after[0]))
     assert "knowledge_list" in names  # called in history: its schema stays

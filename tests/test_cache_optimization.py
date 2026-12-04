@@ -615,7 +615,7 @@ WORK_LIVES = {
     # so ordinary growth in the production schema envelope does not turn its arrival into a different scenario.
     "a_total_refused_as_a_size_with_no_number": (
         Life(places=(Place("opus", OPUS, density=1.4, marked=True, kind="total_as_a_size"), _A), primary="opus",
-             fallbacks=("a",), reads=(_WIDE, 59_000) + (_WIDE,) * 3),
+             fallbacks=("a",), reads=(_WIDE, 62_000, 110_000, 130_000, _WIDE)),
         r"first_request@opus( append@opus)*( (system_changed|history_rewritten)@opus( append@opus)*)+", {}, 2),
     # The same server, and a part far denser than the host counts: the first pass's smaller request is refused in the
     # same words. It is still that total's refusal, so the next pass runs and the work stays on its model.
@@ -643,7 +643,8 @@ WORK_LIVES = {
                  _ON_A + r" entered_model@opus( append@opus)+ returned_to_model@a( append@a)*",
                  {"entered_model": CX, "returned_to_model": OPUS}, 0),
     # The account that takes over admits less than the request holds: the view narrows, to the room line.
-    "a_real_outage": (Life(places=(_A, Place("b", CX, "account-b", window=200_000)), fallbacks=("b",),
+    # Calibrated for the standing 46-tool schema envelope (~28.5k tokens lighter than full catalog).
+    "a_real_outage": (Life(places=(_A, Place("b", CX, "account-b", window=165_000)), fallbacks=("b",),
                            reads=(8_000,) * 4, acts=((2, ("lost",)),)),
                       r"first_request@a system_changed@b( append@b)*", {}, 0),
     "a_full_queue_with_a_fallback": (Life(places=(_OP, _A), primary="opus", fallbacks=("a",), reads=(8_000,) * 3,
@@ -685,7 +686,8 @@ WORK_LIVES = {
         _ON_A + r" history_rewritten@a( append@a)*", {"history_rewritten": "compaction"}, 0),
     "a_200k_window_with_a_small_memory": (Life(places=(_a(window=200_000),), reads=(30_000,) * 4, memory=0.25),
                                           _ON_A + _WALLS + "?", {}, 0),
-    "a_second_work_on_the_same_key": (Life(places=(_OP,), primary="opus", reads=(8_000,), second=True),
+    "a_second_work_on_the_same_key": (Life(places=(Place("opus", OPUS, window=240_000, density=1.4, marked=True),),
+                                           primary="opus", reads=(8_000,), second=True),
                                       r"first_request@opus( append@opus)+", {}, 0),
 }
 

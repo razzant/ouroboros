@@ -59,7 +59,7 @@ def test_summarize_skills_includes_when_to_use_and_tools(tmp_path):
     assert skill["tool_surfaces"][0]["name"] == tool_name
 
 
-def test_initial_tool_schemas_includes_enabled_extension_tools(tmp_path, monkeypatch):
+def test_initial_tool_schemas_includes_enabled_extension_tools_when_pinned_and_maps_when_unpinned(tmp_path, monkeypatch):
     from ouroboros import extension_loader
 
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
@@ -74,13 +74,20 @@ def test_initial_tool_schemas_includes_enabled_extension_tools(tmp_path, monkeyp
         }
     monkeypatch.setattr(extension_loader, "is_extension_live", lambda *_args, **_kwargs: True)
     try:
-        names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
+        # Unpinned extensions default to on-demand (callable via call_tool, mapped in Block B).
+        monkeypatch.delenv("OUROBOROS_STANDING_TOOLS", raising=False)
+        unpinned_names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
+        assert tool_name not in unpinned_names
+        assert tool_name in {schema["function"]["name"] for schema in registry.schemas()}
+        # Pinning the skill loads its schemas from task start in Low/Max.
+        monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "anime_studio")
+        pinned_names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
         non_core = {entry["name"] for entry in list_non_core_tools(registry)}
     finally:
         with extension_loader._lock:
             extension_loader._tools.pop(tool_name, None)
 
-    assert tool_name in names
+    assert tool_name in pinned_names
     assert tool_name not in non_core
 
 
@@ -121,6 +128,7 @@ def test_extension_schema_size_does_not_silently_omit_initial_schema(tmp_path, m
             "handler": lambda ctx: "ok",
         }
     monkeypatch.setattr(extension_loader, "is_extension_live", lambda *_args, **_kwargs: True)
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", "big_skill")
     try:
         names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
         non_core_names = {entry["name"] for entry in list_non_core_tools(registry)}
@@ -165,7 +173,7 @@ def test_system_prompt_lists_installed_skills(tmp_path):
     assert "Installed Skills" in section
     assert "anime_studio" in section
     assert "User wants to generate anime" in section
-    assert tool_name in section
+    assert "1 registered tool (listed in Connections)" in section
 
 
 def test_system_prompt_treats_skill_metadata_as_bounded_untrusted_data(tmp_path):
