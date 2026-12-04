@@ -570,6 +570,12 @@ def _density_of(prompt_chars: Any, prompt_tokens: Any) -> float:
     return density if low <= density <= high else 0.0
 
 
+def _no_drift(density: float, chars: Any, known: float, observed_at: Any, known_chars: Any) -> bool:
+    """The write throttle's repeat: a row of this route, basis and view, fresh, within the drift, of a comparable size."""
+    return (_age_seconds(str(observed_at or "")) < _TOKEN_DENSITY_FRESH_SEC and abs(density - known)
+            <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known and int(chars) / 2 <= int(known_chars) <= int(chars) * 2)
+
+
 def record_token_density(
     drive_root: Any,
     fingerprint: str,
@@ -600,12 +606,9 @@ def record_token_density(
     # upgraded store (final-lane finding, probe-reproduced).
     memo_key = f"{drive_root}\0{fp}\0{route}\0{basis}\0{view_kind}"
     memo = _DENSITY_MEMO.get(memo_key)
-    if (
-        memo and _age_seconds(memo[1]) < _TOKEN_DENSITY_FRESH_SEC
-        and abs(density - memo[0]) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * memo[0]
-        and int(prompt_chars) / 2 <= memo[2] <= int(prompt_chars) * 2
-    ):
-        return
+    from ouroboros.context_measurement import LOCAL_DENSITY_MODEL, file_route_receipt  # its route's own five too (r39)
+    if (repeat := bool(memo) and _no_drift(density, prompt_chars, *memo)) and fp != LOCAL_DENSITY_MODEL:
+        return  # the lane's bucket goes on: a route's own place judges its repeat by its own newest row (r40)
     try:
         with _store_transaction(drive_root):
             data = _load(drive_root)
@@ -631,19 +634,11 @@ def record_token_density(
             known = _density_of(
                 (newest or {}).get("prompt_chars"), (newest or {}).get("prompt_tokens"),
             )
-            if (
-                newest is not None
-                and _age_seconds(str(newest.get("observed_at") or "")) < _TOKEN_DENSITY_FRESH_SEC
-                and abs(density - known) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known
-                and int(prompt_chars) / 2 <= int(newest["prompt_chars"]) <= int(prompt_chars) * 2
-            ):
-                _DENSITY_MEMO[memo_key] = (known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]))
-                return
             observed_at = utc_now_iso()
             observation_seq = max(
                 (_density_observation_seq(pair) for pair in pairs), default=0,
             ) + 1
-            pairs.append({
+            row = {
                 "prompt_chars": int(prompt_chars or 0),
                 "prompt_tokens": int(prompt_tokens or 0),
                 "observed_at": observed_at,
@@ -652,7 +647,16 @@ def record_token_density(
                 "route_fp": route,
                 "basis": str(basis or "raw"),
                 "view_kind": view_kind,
-            })
+            }
+            filed = file_route_receipt(data, fp, row)  # each place judges a repeat by its own newest row (r40)
+            if repeat or newest is not None and _no_drift(density, prompt_chars, known, newest.get("observed_at"),
+                                                          newest["prompt_chars"]):  # the lane's: round 36's decision
+                _DENSITY_MEMO[memo_key] = memo if repeat else (
+                    known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]))
+                if filed:
+                    _save(drive_root, data)
+                return
+            pairs.append(row)
             other_views = [pair for pair in pairs if str(pair.get("view_kind") or "") != view_kind]
             indexed_pairs = list(enumerate(pair for pair in pairs if str(pair.get("view_kind") or "") == view_kind))
             densest_index, densest = max(
@@ -673,8 +677,6 @@ def record_token_density(
                 if index != densest_index
             ][:_TOKEN_DENSITY_MAX_PAIRS - 1]
             store[fp] = {"pairs": [*other_views, densest, *newest_rest]}
-            from ouroboros.context_measurement import file_route_receipt  # its route's own five too (r39)
-            file_route_receipt(data, fp, pairs[-1])
             if _save(drive_root, data):
                 _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars))
     except Exception:

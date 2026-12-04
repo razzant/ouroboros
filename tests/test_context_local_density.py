@@ -1833,6 +1833,35 @@ def test_only_an_ordinary_local_mains_start_reads_a_routes_own_receipts(routes, 
     assert ce.lowest_main_token_density(tmp_path, route, "local-model", view_kind="owner_turn") == 1.0
 
 
+def test_a_routes_own_place_checks_a_repeat_against_its_own_newest_row(routes, monkeypatch, tmp_path):
+    """Astra r39 (2.1; ``case.sh throttle``): the lane's bucket kept the route's dense row (1.306) as the view's
+    densest while another name's four turns evicted its lighter newest one (0.668). A new turn at 1.259 is a repeat
+    there; the shared check decided for both places, so the route's own newest stayed 0.668 and its next Max start
+    ended without a send where the development branch sends 71 671. Each place checks a repeat by its own newest row,
+    under the same lock: the lane's bucket decides as round 36 does, the route's place files the new row."""
+    from datetime import datetime, timezone
+
+    world = _review_world(monkeypatch, tmp_path, "local-model", datetime(2026, 8, 1, tzinfo=timezone.utc),
+                          local_seat=True)
+    route = ce.route_fingerprint(provider="local", base_url="", model=OPUS)
+    for minute, name, real in ((0, OPUS, 65_300), (5, OPUS, 33_400), (10, SONNET, 50_000), (15, SONNET, 55_000),
+                               (20, SONNET, 60_500), (25, SONNET, 45_000)):
+        world.at(0, minute)
+        world.settled("local", "owner_turn", 50_000, real, name=name)
+    shared = world.bucket()["pairs"]
+    assert [row["prompt_tokens"] for row in shared if row["route_fp"] == route] == [65_300]
+    world.at(0, 30)
+    world.settled("local", "owner_turn", 50_000, 62_950, name=OPUS)
+    assert world.bucket()["pairs"] == shared  # a repeat in the lane's bucket, as round 36 decides
+    assert sorted((row["observed_at"], row["prompt_tokens"]) for row in _places(tmp_path)[route]) == [
+        (f"2026-08-01T00:{minute:02d}:00+00:00", real) for minute, real in ((0, 65_300), (5, 33_400), (30, 62_950))]
+    assert context_measurement.start_density(tmp_path, route, "local", OPUS, "owner_turn", 50_000) == (
+        1.259, "fresh_route_usage")
+    world.at(0, 35)
+    world.settled("local", "owner_turn", 50_000, 63_000, name=OPUS)  # a repeat in both places now
+    assert len(_places(tmp_path)[route]) == 3 and world.bucket()["pairs"] == shared
+
+
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 
