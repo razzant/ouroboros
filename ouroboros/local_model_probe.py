@@ -4,7 +4,7 @@ short chat and one tool call, each an ordinary generation that takes the server'
 from __future__ import annotations
 
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 def run_tool_calling_test(port: int) -> Dict[str, Any]:
@@ -41,7 +41,9 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
     # The queue this server's generations and its own count share, at the endpoint the client below reaches.
     route = built_in_route(port)
 
-    def _dispatch_probe(payload: Dict[str, Any]) -> Any:
+    def _dispatch_probe(payload: Dict[str, Any], counted: Optional[Dict[str, Any]] = None) -> Any:
+        """Send ``payload`` in the server's queue slot; ``counted``, when given, first takes the server's exact count of
+        this very request there (``LocalModelManager.measure_prepared_input``), as the lane's sends do."""
         request = AttemptRequest(
             model="local-model",
             provider="local",
@@ -52,6 +54,10 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
         elapsed = {"send": 0.0}
 
         def _send() -> Any:
+            if counted is not None:
+                from ouroboros.local_model import get_manager
+
+                counted.update(get_manager().measure_prepared_input(payload, expected_port=port) or {})
             started = time.monotonic()
             try:
                 return client.chat.completions.create(**payload)
@@ -100,6 +106,9 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
         return result
 
     try:
+        from ouroboros.llm_local import carry_template_effort
+        from ouroboros.settings_scales import effort_range
+
         tools = [{
             "type": "function",
             "function": {
@@ -108,25 +117,31 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
                 "parameters": {"type": "object", "properties": {}},
             },
         }]
-        resp, _elapsed = _dispatch_probe({
+        payload = {
             "model": "local-model",
             "messages": [{"role": "user", "content": "What time is it? Use the get_time tool."}],
             "tools": tools,
             "tool_choice": "auto",
-            "max_tokens": 256,
-        })
+            "max_tokens": 1024,  # room for the thought a reasoning model writes before its call
+        }
+        # The tool check runs in the mode Main works in: Main's template switch at the owner's working effort
+        # (``llm_local.carry_template_effort``), so a model that reasons there writes its thought here too.
+        carry_template_effort(payload, effort_range()["recommended"], keeps_reasoning=True)
+        counted: Dict[str, Any] = {}
+        resp, _elapsed = _dispatch_probe(payload, counted)
         msg = resp.choices[0].message if resp.choices else None
         tool_calls = list(getattr(msg, "tool_calls", None) or []) if msg else []
         if msg and not tool_calls and getattr(msg, "content", None):
             from ouroboros.llm import LLMClient
+            from ouroboros.llm_local import counted_gemma4_tail
+            from ouroboros.local_reply_grammar import read_gemma4_reply
 
-            parsed = LLMClient._parse_tool_calls_from_content(
-                {
-                    "content": msg.content,
-                    "tool_calls": [],
-                },
-                {"get_time"},
-            )
+            # The lane's two readers (``llm_local._chat_local``), with what this very request's exact count says of how
+            # its prompt ended; without such a count the reply's first marker alone decides, as in the lane.
+            tail = counted_gemma4_tail({"provider": "local", "local_input_measurement": counted}, payload)
+            reply = {"content": msg.content, "tool_calls": []}
+            parsed = (read_gemma4_reply(reply, tools, tail=tail, tool_choice=payload["tool_choice"])
+                      or LLMClient._parse_tool_calls_from_content(reply, {"get_time"}))
             tool_calls = parsed.get("tool_calls") or []
         if tool_calls:
             result["tool_call_ok"] = True
