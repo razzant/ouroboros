@@ -31,6 +31,7 @@ from ouroboros.llm_messages import (
 from ouroboros.local_model_server import input_fingerprint
 from tests._ollama import LlamaCppHTTP, OllamaHTTP, TOOLS, _chat_completion, _compatible_target, completed
 from tests._ollama import install_http as install_http  # noqa: F401 - fixture
+from tests._native_model_testing import live_wait, main_call, setup  # noqa: F401 - fixtures
 from tests.test_llm_local_stable_prefix import SAID, STRICT, TEMPLATE, _turns
 from tests.test_nano_local_exact import _nano
 from tests.test_physical_candidate_capture import _Response, _scope, data_root as _data_root
@@ -2621,3 +2622,31 @@ def test_an_identical_fresh_fact_takes_no_lock_and_keeps_its_date(data_root, mon
     local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "server"})
     assert len(taken) == 3 and local_role_order.route_notes(route)[0]["seen"] > older
 
+
+def test_a_refused_tool_exchange_keeps_its_words_when_the_fallback_then_does_not_fit(main_call, monkeypatch,  # noqa: F811
+                                                                                     install_http):
+    """Astra (S5 r3, 3.3): Main is a local template that answers the conversation with its tool exchange, in both
+    copies, with a 500 until the call ends; the Fallback is then skipped because the request does not fit its window. The reply and
+    the terminal notice still quote the server and then explain, read from the ended call's own record."""
+    from dataclasses import replace
+
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
+    from tests._native_model_testing import _bounded_creates, _capacity_main, _run_denial_loop
+
+    ctx, gateway, owner, events, *_ = main_call
+    tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=150_000)
+    local = "openai-compatible::mock-model"
+    for key, value in (("OUROBOROS_MODEL", local), ("OPENAI_COMPATIBLE_BASE_URL", V1),
+                       ("OPENAI_COMPATIBLE_API_KEY", "fixture-only")):
+        monkeypatch.setenv(key, value)
+    ctx.context_fit_plan = replace(ctx.context_fit_plan, model=local, provider="openai-compatible", model_route={})
+    tools._ctx.context_fit_plan, tools._ctx.task_model_override = ctx.context_fit_plan, local
+    ctx.messages[:] = [*ctx.context_fit_plan.messages_for("max"), *copy.deepcopy(EXCHANGE)]
+    _bounded_creates(monkeypatch, gateway, 0)
+    server = install_http(_V1("{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant') }}",
+                              500))  # both copies refused, as a template that reads no tool exchange in either
+    text, usage, _trace = _run_denial_loop(ctx, tools, events)
+    assert server.answers and (usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}).get("skipped"), "the Fallback did not fit"
+    said, words = server.answers[-1][1], local_role_order.TOOL_EXCHANGE_WORDS.strip()
+    for shown in (text, usage.get("terminal_provider_notice", "")):
+        assert said in shown and words in shown and shown.index(said) < shown.index(words), shown

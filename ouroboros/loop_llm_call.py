@@ -1570,4 +1570,5 @@ def call_llm_with_retry(
     if exchange is not None:
         exchange()
         accumulated_usage["_last_llm_provider_code"] = "tool_exchange_refused"  # its words (``loop_transport``)
+        (accumulated_usage.get("_last_llm_failure") or {})["tool_exchange_refused"] = True  # the ended call's own record
     return None, 0.0

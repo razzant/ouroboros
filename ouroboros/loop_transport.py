@@ -972,8 +972,8 @@ def _provider_terminal_text(
             words = reported_failure_words(reported_failure_cause(failure))
             diagnosis = words or f"The model provider {problem}."
             detail = provider_failure_hint(accumulated_usage, failure=failure).strip().removeprefix(words).strip() if words else ""
-            if not words and accumulated_usage.get("_last_llm_provider_code") == "tool_exchange_refused":
-                from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # the call's end mark: after the server's quote
+            if not words and failure.get("tool_exchange_refused"):  # the ended call's own record (``call_llm_with_retry``)
+                from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's quote
                 detail = (provider_failure_hint(accumulated_usage, failure=failure) + TOOL_EXCHANGE_WORDS).strip()
             detail = "\n" + detail if detail else ""
             skipped = ""
