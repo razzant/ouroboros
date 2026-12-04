@@ -266,8 +266,7 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
                  else f"<arguments {len(arguments)} chars, sha256 {compaction._sha256(arguments)[:16]}>")
         result_row = results.get(call_id, {})
         record = read_tool_result_record(result_row)
-        raw_rec = result_row.get("_tool_result_record") if isinstance(result_row, Mapping) else None
-        executed = str(raw_rec.get("tool") or "").strip() if isinstance(raw_rec, Mapping) else ""
+        executed = str(record.get("tool") or "").strip() if record.get("state") == "recorded" else ""
         display_name = (f"{executed} (requested {fn_name})"
                         if executed and fn_name and executed != fn_name else (executed or fn_name or "?"))
         result = result_row.get("content")

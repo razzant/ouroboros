@@ -118,6 +118,20 @@ def known_builtin_names() -> frozenset[str]:
     return _KNOWN_BUILTIN_NAMES_CACHE
 
 
+def skill_name_is_reserved_pin(
+    skill_name: str,
+    *,
+    builtin_names: Iterable[str] | None = None,
+) -> bool:
+    """True when bare ``skill_name`` in ``OUROBOROS_STANDING_TOOLS`` would address a built-in tool or
+    reserved namespace (``builtin``, ``mcp_*``, ``ext_*``) rather than this skill's extension tools."""
+    name = str(skill_name or "").strip()
+    if not name:
+        return False
+    builtins = known_builtin_names() if builtin_names is None else set(builtin_names)
+    return name in ({BUILTIN_NAMESPACE} | builtins) or name.startswith(("mcp_", "ext_"))
+
+
 def skill_schemas_at_start(
     skill_name: str,
     *,
@@ -136,9 +150,7 @@ def skill_schemas_at_start(
         return True
     if name not in entries:
         return False
-    builtins = known_builtin_names() if builtin_names is None else set(builtin_names)
-    reserved = {BUILTIN_NAMESPACE} | builtins
-    return name not in reserved and not name.startswith(("mcp_", "ext_"))
+    return not skill_name_is_reserved_pin(name, builtin_names=builtin_names)
 
 
 def pinned_standing_names(

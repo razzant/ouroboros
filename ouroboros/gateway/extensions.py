@@ -341,7 +341,7 @@ def _build_extensions_index(drive_root, repo_path):
     # Request-invariant too: one settings read and one in-memory MCP status for every skill declaring servers.
     mcp_facts = _skill_mcp_card_facts(skills)
 
-    from ouroboros.tool_policy import configured_standing_tools, known_builtin_names, skill_schemas_at_start, skill_standing_pin_token
+    from ouroboros.tool_policy import configured_standing_tools, known_builtin_names, skill_name_is_reserved_pin, skill_schemas_at_start, skill_standing_pin_token
     standing_configured = configured_standing_tools()
     builtin_names = known_builtin_names()
     for s in skills:
@@ -447,7 +447,7 @@ def _build_extensions_index(drive_root, repo_path):
             ),
             **({"schemas_at_start": skill_schemas_at_start(s.name, configured=standing_configured, builtin_names=builtin_names),
                 "standing_pin_token": skill_standing_pin_token(s.name),
-                "standing_name_collides": s.name in builtin_names or s.name == "builtin"}
+                "standing_name_collides": skill_name_is_reserved_pin(s.name, builtin_names=builtin_names)}
                if s.manifest.is_extension() else {}),
             "review_findings": list(s.review.findings or []),
             "skill_review": skill_review_ui_projection(drive_root, s.name),

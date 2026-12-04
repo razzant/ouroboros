@@ -56,10 +56,26 @@ def _clean(text: Any) -> str:
 def _safe_block_b_text(text: str) -> str:
     """Preserve multiline formatting/examples in Block B while preventing untrusted skill text from
     forging column-0 Markdown headings (4-space continuation indent defeats CommonMark ATX headings)."""
-    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip().split("\n")
+    lines = str(text or "").strip().splitlines()
     if len(lines) <= 1:
         return lines[0] if lines else ""
     return "\n".join([lines[0], *(f"    {line}" if line else "" for line in lines[1:])])
+
+
+def _span_has_linebreak(descriptions: Sequence[str], span: str, *, trailing: bool) -> bool:
+    """True when ``span`` matches across a line break in any description (keep multiline examples unfactored)."""
+    import re
+
+    if not span:
+        return False
+    tokens = r"\s+".join(re.escape(tok) for tok in span.split())
+    pat = re.compile(rf"(?:^|\s+)({tokens})\Z" if trailing else rf"\A({tokens})(?:\s+|$)")
+    for raw in descriptions:
+        text = str(raw or "").strip()
+        m = pat.search(text)
+        if not m or any(len(part) > 1 for part in [m.group(1).splitlines()]):
+            return True
+    return False
 
 
 def _strip_shared_preserving_whitespace(raw: str, head: str, tail: str) -> str:
@@ -204,8 +220,12 @@ def _ext_full_section(namespace: str, skill: str, items: List[Dict[str, Any]], t
     lines = ["", f"### {_ext_header(namespace, skill, len(items), tokens, on_demand=True)}"]
     descriptions = [str(s["function"].get("description") or "") for s in items]
     head, tail = shared_text(descriptions)
-    lines += [f"Every tool description begins: {head}"] if head else []
-    lines += [f"Every tool description ends: {tail}"] if tail else []
+    if head and _span_has_linebreak(descriptions, head, trailing=False):
+        head = ""
+    if tail and _span_has_linebreak(descriptions, tail, trailing=True):
+        tail = ""
+    lines += [f"Every tool description begins: {_safe_block_b_text(head)}"] if head else []
+    lines += [f"Every tool description ends: {_safe_block_b_text(tail)}"] if tail else []
     for schema in items:
         name = schema["function"]["name"]
         raw = str(schema["function"].get("description") or "")
