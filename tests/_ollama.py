@@ -44,9 +44,10 @@ def overflow_reply(body, tokens, window):
 class OllamaHTTP:
     """A transport-level native server with no listening port."""
 
-    def __init__(self, reply=None, *, window=80_000, status=200, loaded=True):
+    def __init__(self, reply=None, *, window=80_000, status=200, loaded=True, template_source=None):
         self.reply = reply or completed()
         self.window, self.status, self.loaded = window, status, loaded
+        self.template_source = template_source  # ``/api/show``'s chosen template: "go_template", "gguf_chat_template"
         self.posts, self.gets, self.shows = [], [], []
 
     def __call__(self, request):
@@ -63,7 +64,8 @@ class OllamaHTTP:
             return httpx.Response(404, json={"error": "not found"})
         if path == "/api/show":
             self.shows.append(json.loads(request.content))
-            return httpx.Response(200, json={"model_info": {"qwen35.context_length": 131072}, "capabilities": ["completion", "tools"]})
+            return httpx.Response(200, json={"model_info": {"qwen35.context_length": 131072}, "capabilities": ["completion", "tools"],
+                                             **({"template_source": self.template_source} if self.template_source else {})})
         assert path == "/api/chat", f"Ollama must use its native API, got {path}"
         body = json.loads(request.content)
         self.posts.append(body)

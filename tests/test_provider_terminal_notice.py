@@ -24,6 +24,215 @@ from tests.test_presence_runner import _admission, _event
 RAW = "Exact model source: λ\n\nA useful intermediate result."
 
 
+@pytest.mark.parametrize(("parameter", "retained"), [
+    pytest.param("tools", False, id="nonrepairable"),
+    pytest.param("tools", True, id="retained-answer"),
+    pytest.param("stream_options", False, id="wire-repair"),
+])
+def test_no_fallback_distinguishes_request_refusal_from_wire_repair(tmp_path, monkeypatch, parameter, retained):
+    import httpx
+
+    from ouroboros import usage_accounting
+    from ouroboros.llm import LLMClient
+    from ouroboros.task_finalization import terminal_result_fields
+    from tests._openai_sse import streamed_reply
+    from tests._openrouter_wire import _socket_wire
+
+    model = "openai-compatible::example-model"
+    task_id = "request-shape"
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://witness.invalid/v1")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "synthetic-placeholder")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.request_wire_contract.canonical_wire_evidence_root", lambda: tmp_path)
+
+    sent = []
+
+    def peer(request):
+        assert request.method == "POST" and str(request.url) == "https://witness.invalid/v1/chat/completions"
+        body = json.loads(request.content)
+        status = 400 if parameter in body else 200
+        sent.append((body, status))
+        if status == 200:
+            return streamed_reply()
+        return httpx.Response(400, json={"error": {
+            "type": "invalid_request_error", "code": "unsupported_parameter", "param": parameter,
+            "message": f"Unsupported parameter: '{parameter}'.",
+        }})
+
+    _socket_wire(monkeypatch, peer)
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    if retained:
+        recover = loop._recover_failed_round
+
+        def recover_with_candidate(ctx, tools, *args, **kwargs):
+            recovered = recover(ctx, tools, *args, **kwargs)
+            assert recovered[0] is None
+            # Exercise failure of a new request with a current answer already held.
+            loop._replace_delivery_candidate(tools, ctx, ctx.llm_trace, RAW, control="selected")
+            return recovered
+
+        monkeypatch.setattr(loop, "_recover_failed_round", recover_with_candidate)
+    kwargs = _loop_kwargs(tmp_path, registry, [], LLMClient())
+    kwargs.update(task_id=task_id, messages=[{"role": "user", "content": "What is 2 + 2?"}])
+    with usage_accounting.usage_scope(usage_accounting.UsageScope(
+        drive_root=tmp_path, task_id=task_id, root_task_id=task_id,
+    )):
+        text, usage, trace = loop.run_llm_loop(**kwargs)
+
+    projected = terminal_result_fields(usage)
+    incidents = []
+    if usage.get("reason_code") == "provider_unavailable":
+        send_provider_death_notice(SimpleNamespace(send_with_budget=lambda *a, **k: incidents.append((a, k))),
+                                   7, task_id, projected)
+    assert sent and sent[0][1] == 400 and parameter in sent[0][0]
+    assert all(body["model"] == "example-model" for body, _ in sent)
+    if parameter == "stream_options":
+        assert [status for _, status in sent] == [400, 200]
+        assert parameter not in sent[1][0] and sent[1][0]["stream"] is True
+        # The host clock is stamped at each actual dispatch, even in a wire repair.
+        first, repaired = ([m for m in body["messages"]
+                            if not str(m.get("content", "")).startswith("[Host clock at this request:")]
+                           for body, _ in sent)
+        assert first == repaired and text == "4" and not incidents
+    elif retained:
+        assert text == RAW
+        assert "request was rejected as invalid" in projected["terminal_provider_notice"]
+        assert incidents, "a retained answer still owes the secondary incident naming the refusal"
+        for args, kwargs in incidents:
+            assert kwargs["progress_meta"]["notice"]["code"] == "provider_request_refused", args[1]
+            assert kwargs["progress_meta"]["notice"]["code"] != "provider_outage", args[1]
+            # Positively name the unfit request shape, not merely the absence of an outage word.
+            assert "request was rejected as invalid" in args[1].casefold(), args[1]
+            assert "outage" not in args[1].casefold(), args[1]
+    else:
+        repeated = [(status, "[PROVIDER_UNAVAILABLE]" in json.dumps(body["messages"]))
+                    for body, status in sent[1:] if body.get(parameter) == sent[0][0][parameter]]
+        assert not repeated, f"Resent the same rejected {parameter} value: {repeated} (HTTP, forced final)"
+        if sent[-1][1] == 400:
+            assert "request was rejected as invalid" in text and not incidents
+
+
+def _technical_refusal_loop(tmp_path, monkeypatch, peer, *, responses=False):
+    from ouroboros.llm import LLMClient
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+    from tests._openrouter_wire import _socket_wire
+
+    model = "openai::gpt-6.1-terra" if responses else "openai-compatible::example-model"
+    monkeypatch.setenv("OUROBOROS_MODEL", model)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    prefix = "OPENAI" if responses else "OPENAI_COMPATIBLE"
+    monkeypatch.setenv(f"{prefix}_BASE_URL", "https://witness.invalid/v1")
+    monkeypatch.setenv(f"{prefix}_API_KEY", "synthetic-placeholder")
+    if responses:
+        monkeypatch.setenv("OPENAI_API_SURFACE", "responses")
+    monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *_a, **_k: None)
+    monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_k: {})
+    monkeypatch.setattr("ouroboros.request_wire_contract.canonical_wire_evidence_root", lambda: tmp_path)
+    _socket_wire(monkeypatch, peer)
+    tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    kwargs = _loop_kwargs(tmp_path, tools, [], LLMClient())
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id=kwargs["task_id"], root_task_id=kwargs["task_id"])):
+        return loop.run_llm_loop(**kwargs)
+
+
+@pytest.mark.parametrize("case", ["clamped-unchanged", "changed-wire", "rejected-name", "unnamed-value",
+                                  "pause-clamped-unchanged", "pause-changed-wire", "zai-1214"])
+def test_ordinary_output_refusal_compares_the_final_wire_value(tmp_path, monkeypatch, case):
+    import httpx
+
+    from ouroboros.response_limits import ResponseLimit
+    from tests._openai_sse import streamed_reply
+
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    sent, requested, waits = [], [], []
+    real_call = loop.call_llm_with_retry
+    interrupted = case.startswith("pause-")
+    wire_unchanged = case.endswith("clamped-unchanged")
+    final_cap = 16384 if wire_unchanged else 2048
+    if interrupted:
+        real_prepare = loop_llm_call._prepare_main_messages
+
+        def pause_before_recap(*args, **kwargs):
+            if len(requested) == 2:
+                assert "_last_llm_failure" not in kwargs["accumulated_usage"]  # cleared by the real caller
+                raise ModelWaitInterrupted("owner_pause")
+            return real_prepare(*args, **kwargs)
+
+        def warm_resume(_ctx, error):
+            assert error.control_reason == "owner_pause"
+            waits.append(error.control_reason)
+            return None
+
+        monkeypatch.setattr(loop_llm_call, "_prepare_main_messages", pause_before_recap)
+        monkeypatch.setattr(loop, "_handle_model_wait_control", warm_resume)
+    monkeypatch.setattr("ouroboros.response_limits.response_limit_for_target",
+                        lambda _target: ResponseLimit(max_output_tokens=4096))
+
+    def call(*args, **kwargs):
+        kwargs["max_tokens"] = 8192 if not requested else final_cap
+        requested.append(kwargs["max_tokens"])
+        return real_call(*args, **kwargs)
+
+    def peer(request):
+        assert request.method == "POST" and request.url.path == "/v1/chat/completions"
+        cap = json.loads(request.content)["max_tokens"]
+        sent.append(cap)
+        if cap != 4096:
+            return streamed_reply()
+        if case == "zai-1214":
+            return httpx.Response(400, json={"error": {"code": "1214",
+                "message": "Parameter `messages[0].content.str` is invalid. Please check the documentation."}})
+        code = "unsupported_parameter" if case == "rejected-name" else "invalid_value"
+        return httpx.Response(400, json={"error": {"code": code, "type": "invalid_request_error",
+            "message": "The request option was rejected.",
+            "param": None if case == "unnamed-value" else "max_tokens"}})
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", call)
+    text, usage, trace = _technical_refusal_loop(tmp_path, monkeypatch, peer)
+    assert waits == (["owner_pause"] if interrupted else [])
+    if case.endswith("changed-wire"):
+        assert requested == [8192] + [2048] * (1 + interrupted) and sent == [4096, 2048] and text == "4"
+    else:
+        assert sent == [4096] and trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+        assert requested == ([8192] + [16384] * (1 + interrupted) if wire_unchanged else [8192])
+        failure = usage.get("_acting_route_failure") or usage["_last_llm_failure"]
+        assert bool(failure.get("refused_output_limit")) is wire_unchanged
+        if wire_unchanged:
+            assert failure["refused_output_limit"]["value"] == sent[0]
+        if case == "zai-1214":
+            assert failure["request_parameter_code"] == "invalid_parameter" and failure["failure_code"] == "bad_request"
+
+
+def test_returned_responses_parameter_error_never_opens_a_recap(tmp_path, monkeypatch):
+    import httpx
+
+    sent = []
+
+    def peer(request):
+        assert request.method == "POST" and request.url.path == "/v1/responses"
+        sent.append(json.loads(request.content))
+        base = {"id": "resp_one", "object": "response", "model": "gpt-6.1-terra", "output": []}
+        frames = [{"type": "response.created", "response": {**base, "status": "in_progress"}},
+                  {"type": "response.failed", "response": {**base, "status": "failed", "error": {
+                      "code": "unsupported_parameter", "param": "instructions", "message": "Unknown field."}}}]
+        return httpx.Response(200, content="".join(
+            f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"})
+
+    _, usage, trace = _technical_refusal_loop(tmp_path, monkeypatch, peer, responses=True)
+    assert len(sent) == 1 and sent[0]["stream"] is True
+    failure = usage["_last_llm_failure"]
+    assert failure["provider_body_status_code"] == 400 and failure["attempt_end_known"] is True
+    assert failure["request_parameter_code"] == "unsupported_parameter"
+    assert trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
+
+
 def _terminal(tmp_path, *, current, task_id="parent1"):
     usage = {"_last_llm_error_kind": "provider_outcome_unknown",
              loop_llm_call.RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "round", "count": 1,
@@ -317,6 +526,8 @@ def test_body_error_diagnostic_is_masked_before_terminal_publication(tmp_path, m
     monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_k: True)
     message, _ = _primary_call(llm, tmp_path / "logs", usage)
     assert message is None and llm.calls == 1
+    own = loop_transport.provider_failure_hint(usage, failure=usage["_last_llm_failure"])
+    assert "Request failed for api_key=" in own and "***" in own and secret not in own
     # Exercise terminal composition after a lost dispatch, without buying a recap.
     usage["_pending_transport_outcome"] = {"physical_attempt_id": "pa-notice", "outcome": "unknown"}
     _, registry, ctx, trace = _forced_test_context(tmp_path, usage=usage)
@@ -330,7 +541,8 @@ def test_body_error_diagnostic_is_masked_before_terminal_publication(tmp_path, m
         a[1] + "\n" + k["progress_meta"]["notice"]["details"])), 7, "parent1", usage)  # the words and their details
     assert text == RAW
     assert secret not in usage["_last_llm_error"] + usage["terminal_provider_notice"] + notices[0]
-    assert "***" in notices[0]
+    foreign = usage["terminal_provider_notice"] + "\n" + notices[0]
+    assert "Request failed for api_key=" not in foreign and "***" not in foreign
 
 
 # ---- 12.10 incident: owner-facing terminal truth (transport-not-delivered sprint) ----
@@ -395,21 +607,383 @@ def test_a_usable_response_clears_the_released_attempt_fact():
     assert "_last_llm_attempt_custody" not in usage and "_last_llm_error_kind" not in usage
 
 
-def test_a_withheld_route_ends_the_turn_in_the_guards_own_words():
-    """A send the host withheld (``UnidentifiedRouteWithheld``) never reached a provider: the lasting text is the guard's
-    sentence with its one way out, not the provider-failure frame; a later answer or failure no longer carries it."""
+def test_a_withheld_route_ends_the_turn_in_the_guards_own_words(monkeypatch):
+    """Only a selected attempt's before-send receipt can explain a request the host did not send."""
     from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
     from ouroboros.loop_transport import provider_terminal_fallback_text
 
     flags = dict(is_context_overflow=False, is_transport_wait=False, waited_sec=0.0, is_deadline_exhausted=False)
-    words = UnidentifiedRouteWithheld("ollama_guard_consent", "The server at http://10.0.0.5:8000 does not show which "
-                                      "program it runs; nothing was sent. To allow it, turn on the consent in Settings.").route_caution
-    withheld = provider_terminal_fallback_text(
-        {"_last_llm_error_kind": "bad_request", "_last_llm_route_withheld": words}, **flags)
-    assert words in withheld and "nothing was sent" in withheld
-    assert "returned no usable response" not in withheld and "classified the failure" not in withheld
-    ordinary = provider_terminal_fallback_text({"_last_llm_error_kind": "bad_request"}, **flags)
-    assert ordinary.startswith("⚠️ The model provider returned no usable response.") and words not in ordinary
-    usage = {"_last_llm_route_withheld": words, "_last_llm_error_kind": "bad_request"}
+    words = ("The server at http://server.invalid:8000 does not show which program it runs; "
+             "nothing was sent. To allow it, turn on the consent in Settings.")
+    usage, _ = _record_display(monkeypatch, UnidentifiedRouteWithheld("ollama_guard_consent", words))
+    own = usage["_last_llm_failure"]
+    assert own["provider_not_dispatched"] is True and own["presend_guidance"] == words
+    other = "Different route; nothing was sent."
+    usage["_last_llm_route_withheld"] = other
+    withheld = provider_terminal_fallback_text(usage, round_idx=2, **flags)
+    assert withheld.startswith("⚠️ " + words) and "nothing was sent" in withheld
+    assert all(term not in withheld for term in (other, "returned no usable response", "classified the failure"))
+    ordinary = provider_terminal_fallback_text(usage, round_idx=3, **flags)
+    assert ordinary.startswith("⚠️ The model request ended without a usable response.")
+    assert words not in ordinary and other not in ordinary
     loop_llm_call._take_response_facts({}, {"tool_calls": []}, usage)
     assert "_last_llm_route_withheld" not in usage
+
+
+@pytest.mark.parametrize(("cause", "code"), [
+    pytest.param("bad_request", "provider_request_refused", id="request-refused"),
+    pytest.param("request_too_large", "provider_request_too_large", id="too-large"),
+    pytest.param("quota_exhausted", "provider_quota_refused", id="quota"),
+    pytest.param("auth_error", "provider_auth_refused", id="auth"),
+    pytest.param("content_filter", "provider_content_refusal", id="content-stop"),
+    pytest.param("access_refused", "provider_access_refused", id="refused-403"),
+])
+def test_a_stamped_refusal_is_one_incident_on_the_card_and_in_the_chat(cause, code):
+    """#3547/#4284: a received refusal's stamped cause is one incident: its own code, and the card's provider line is
+    the chat incident's phrase; only an unstamped ending keeps the outage default. Display projection only: a
+    structured cause with no provider body, network or payload."""
+    from ouroboros.task_finalization import _provider_incident, provider_incident_line
+
+    final_result = {"terminal_provider_cause": cause, "terminal_origin": "model_final",
+                    "terminal_provider_notice": "⚠️ The model provider returned no usable response."}
+    sent = []
+    chat = SimpleNamespace(send_with_budget=lambda *a, **k: sent.append((k["progress_meta"]["notice"]["code"], a[1])))
+    assert send_provider_death_notice(chat, 7, "shape", final_result)
+    assert send_provider_death_notice(chat, 7, "shape", {**final_result, "terminal_provider_cause": ""})
+    (said_code, said), (default_code, default) = sent
+    assert (said_code, said) == (code, provider_incident_line(final_result)) == _provider_incident(cause)
+    assert default_code == "provider_outage" and "outage" in default and "outage" not in said
+    assert not any(advice in said.casefold() for advice in ("sign in", "sign-in", "log in", "login"))
+
+
+_THIS_ROUND = {"round": 2, "round_id": "exec:round:2"}
+_ENDED = {**_THIS_ROUND, "attempt_custody_state": "settled", "attempt_end_known": True}
+_POLICY_403 = {**_ENDED, "failure_code": "auth_error", "stream_403_display_kind": "content_filter"}
+_PLAIN_403 = {**_ENDED, "failure_code": "auth_error", "stream_403_display_kind": "access_refused"}
+_FIELD = {**_ENDED, "failure_code": "bad_request", "provider_code": "unsupported_parameter"}
+
+
+@pytest.mark.parametrize(("rows", "cause"), [
+    pytest.param([_POLICY_403], "content_filter", id="content-policy-frame"),
+    pytest.param([_PLAIN_403], "access_refused", id="plain-frame"),
+    pytest.param([{**_THIS_ROUND, "failure_code": "content_filter"}], "content_filter", id="filtered-reply"),
+    pytest.param([_FIELD], "bad_request", id="received-request-refusal"),
+    pytest.param([_POLICY_403, _THIS_ROUND], "content_filter", id="a-later-summary-answer-changes-nothing"),
+    pytest.param([_POLICY_403, {**_ENDED, "failure_code": "context_overflow", "attempt_custody_state": "released",
+                                "attempt_end_known": False}], "content_filter", id="an-unsent-alternative-changes-nothing"),
+    pytest.param([_POLICY_403, _PLAIN_403], "access_refused", id="a-later-frame-is-its-own"),
+    pytest.param([_POLICY_403, _FIELD], "bad_request", id="a-later-refusal-is-its-own"),
+    pytest.param([_POLICY_403, {**_THIS_ROUND, "failure_code": "provider_outcome_unknown",
+                                "attempt_custody_state": "unresolved"}], "provider_outcome_unknown", id="a-later-unknown-is-no-content-stop"),
+    pytest.param([{**_FIELD, "attempt_custody_state": "dispatched", "attempt_end_known": False}], "",
+                 id="a-refusal-without-a-known-end"),
+    pytest.param([{**_POLICY_403, "round": 1, "round_id": "exec:round:1"}], "", id="an-earlier-round"),
+    pytest.param([{**_POLICY_403, "round_id": ""}], "", id="missing-round-id"),
+    pytest.param([{**_POLICY_403, "round_id": "earlier-exec:round:2"}], "", id="another-execution"),
+])
+def test_a_terminal_names_its_rounds_last_sent_failure(rows, cause):
+    """#4284/#3547 over inert rows: the cause a terminal of round 2 stamps is that round's last sent failure the
+    provider typed. Display only: no send decision reads it."""
+    from ouroboros.primary_route_observation import terminal_display_cause
+
+    usage = {"execution_id": "exec", "llm_call_refs": [{"llm_call_id": f"call-{i}", **row} for i, row in enumerate(rows)]}
+    assert terminal_display_cause(usage, 2) == cause
+
+
+def _record_display(monkeypatch, error):
+    events, usage = [], {"execution_id": "exec"}
+    monkeypatch.setattr(loop_llm_call, "append_jsonl", lambda _, event, **kw: events.append(event) or True)
+    monkeypatch.setattr(loop_llm_call, "has_log_sink", lambda: True)
+    monkeypatch.setattr(loop_llm_call, "canonical_owner_root", lambda *args, **kw: Path(".").resolve())
+    monkeypatch.setattr(loop_llm_call, "_scope_lineage", lambda: {})
+    loop_llm_call._record_llm_call_error(error, loop_llm_call._LlmErrorContext(
+        task_id="shape", task_type="task", execution_id="exec", round_id=_THIS_ROUND["round_id"],
+        llm_call_id="current", round_idx=2, attempt=0, model="m", use_local=True,
+        request_ref=None, drive_logs=Path("logs"), event_queue=None, accumulated_usage=usage))
+    return usage, events
+
+
+def _terminal_views(usage, *, incident_codes=None):
+    from ouroboros.primary_route_observation import terminal_display_cause
+    from ouroboros.task_finalization import provider_terminal_body
+    from ouroboros.terminal_projection import provider_completion_fields
+
+    notice = loop_transport.provider_terminal_fallback_text(
+        usage, round_idx=2, is_context_overflow=False, is_transport_wait=False,
+        waited_sec=0, is_deadline_exhausted=False)
+    record = {"status": "failed", "reason_code": "provider_unavailable", "terminal_origin": "model_final",
+              "terminal_provider_cause": terminal_display_cause(usage, 2), "terminal_provider_notice": notice}
+    sent = []
+    chat = SimpleNamespace(send_with_budget=lambda chat_id, text, **kwargs: sent.append((text, kwargs["progress_meta"])))
+    assert send_provider_death_notice(chat, 7, "shape", record)
+    [(incident, progress_meta)] = sent
+    if incident_codes is not None:
+        incident_codes.append(progress_meta["notice"]["code"])
+    card = provider_completion_fields(record).get("completion_notice", {}).get("provider_incident", "")
+    return notice, card, incident, provider_terminal_body("", notice)
+
+
+@pytest.mark.parametrize(("value", "words", "incident_code"), [
+    pytest.param("server_overloaded", "The provider reported server overload.", "provider_overloaded", id="server-overloaded"),
+    pytest.param("overloaded_error", "", None, id="overloaded-error"),
+    pytest.param("resource_unavailable", "The provider reported that a requested resource was unavailable.",
+                 "provider_resource_unavailable", id="resource"),
+    pytest.param("rate_limit_error", "The provider reported a rate limit.", "provider_rate_limited", id="rate-limit-error"),
+    pytest.param("rate_limit_exceeded", "The provider reported a rate limit.", "provider_rate_limited", id="rate-limit-exceeded"),
+    pytest.param("server_is_overloaded", "", None, id="undocumented-spelling"),
+    pytest.param("private-fixture-value", "", None, id="private"),
+    pytest.param("   ", "", None, id="blank"),
+    pytest.param(7, "", None, id="number"),
+    pytest.param({}, "", None, id="object"),
+])
+def test_diagnostic_type_names_only_this_attempt(monkeypatch, value, words, incident_code):
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.primary_route_observation import failed_attempt_facts
+
+    problem = {"code": "invalid_request", "message": "Codex model request was refused (HTTP 400).",
+               "retryable": False, "context": {"httpStatus": 400}}
+    ordinary = ClaudexorModelError(problem)
+    error = ClaudexorModelError({**problem, "context": {
+        **problem["context"], "diagnosticVendorType": value, "providerMessage": "private diagnostic fixture"}})
+    assert "private diagnostic fixture" not in error.display_message
+    error.physical_attempt_capture = SimpleNamespace(state="settled", attempt_id="received-fixture", provider_status_code=400)
+    error.provider_response_received = True
+    usage, events = _record_display(monkeypatch, error)
+    failure = usage["_last_llm_failure"]
+    assert failure["attempt_end_known"] is True
+    assert failure["failure_code"] == loop_llm_call.classify_llm_exception(ordinary).kind
+    api = next(event for event in events if event["type"] == "llm_api_error")
+    assert api.get("diagnostic_vendor_type") == failure.get("diagnostic_vendor_type") == (value if words else None)
+    incident_codes = []
+    views = (_terminal_views(usage, incident_codes=incident_codes) + (api["error"], loop_transport.provider_failure_hint(usage),
+             loop_transport.fallback_reason_text(usage, "m", True), failed_attempt_facts(usage, "m", True)))
+    if words:
+        assert loop_transport.owner_provider_fields(error) == {"diagnostic type": value}
+        assert all(words in view for view in views)
+        assert incident_codes == [incident_code]
+    else:
+        assert error.display_message == ordinary.display_message
+        assert loop_transport.owner_provider_fields(error) == {}
+        if isinstance(value, str) and value.strip():
+            assert value not in json.dumps([events, views])
+    # A later attempt's fields, even on the same model, cannot explain this one.
+    usage["llm_call_refs"].append({**_ENDED, "llm_call_id": "later", "failure_code": "bad_request", "model": "m"})
+    usage["_last_llm_failure"] = usage["llm_call_refs"][-1]
+    assert not any("server overload" in view or "requested resource" in view for view in _terminal_views(usage))
+
+
+def test_other_technical_refusals_keep_the_reported_field():
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    error = ClaudexorModelError({"code": "unsupported_parameter", "message": "Request refused.",
+                                 "context": {"httpStatus": 400, "vendorCode": "unsupported_parameter", "parameter": "tools"}})
+    assert loop_transport.owner_provider_fields(error) == {"code": "unsupported_parameter", "parameter": "tools"}
+
+
+def _route_view(failure):
+    from ouroboros.primary_route_observation import route_facts_text
+
+    ctx = SimpleNamespace(primary_route={"model": "m", "use_local": True, "role": "main"})
+    return route_facts_text(ctx, model="local-spare", use_local=True, role="fallback:0", failed_model="m",
+                            failure=failure, waiter=None)
+
+
+@pytest.mark.parametrize(("metadata", "conflict", "kind", "words"), [
+    pytest.param({"error_type": "content_policy_violation"}, False, "content_filter",
+                 "The provider's content filter stopped this request.", id="explicit-stop"),
+    pytest.param({}, False, "access_refused", "The provider refused access to this request.", id="ordinary-403"),
+    pytest.param({"other": "content_policy_violation"}, False, "access_refused",
+                 "The provider refused access to this request.", id="other-field"),
+    pytest.param({"error_type": "content_policy_violation"}, True, "unattributed_403",
+                 "The provider reported HTTP 403 on a stream that could not be tied to this request.", id="unrelated-frame"),
+])
+def test_received_403_projects_only_the_reported_fact(monkeypatch, metadata, conflict, kind, words):
+    from ouroboros.llm_stream import ProviderStreamError
+    from ouroboros.primary_route_observation import failed_attempt_facts
+
+    private = "private-fixture-sentence"
+    error = ProviderStreamError({"error": {"code": 403, "message": private, "type": "fixture label", "metadata": metadata}})
+    error.stream_receipt = {"model_output_received": True, "generation_conflict": conflict}
+    usage, events = _record_display(monkeypatch, error)
+    api = next(event for event in events if event["type"] == "llm_api_error")
+    assert api["error"] == api["provider_message"] == words
+    assert api["stream_403_display_kind"] == usage["_last_llm_failure"]["stream_403_display_kind"] == kind
+    assert private not in json.dumps(events) and "fixture label" not in json.dumps(events)
+    assert "provider_error_type" not in api
+    assert not {"_last_llm_provider_message", "_last_llm_provider_answer"} & usage.keys()
+    views = _terminal_views(usage) + (failed_attempt_facts(usage, "m", True),)
+    assert all(words in view for view in views)
+    assert all(term not in view.lower() for view in views for term in (private, "sign in", "sign-in", "api key", "switch_model"))
+    # An answering fallback sees the closed projection, even if the operational row carries the private type.
+    route = _route_view({**usage["_last_llm_failure"], "error": private, "provider_code": "fixture label"})
+    assert route.startswith("[ROUTE FACTS]") and words in route and "HTTP 403" in route
+    assert all(term not in route for term in (private, "fixture label", "Recorded error text:"))
+    assert error.body["error"]["message"] == private and error.body["error"]["type"] == "fixture label"
+
+
+def test_stream_timeout_403_has_only_closed_public_diagnostics(monkeypatch):
+    from ouroboros.llm_stream import ProviderStreamError
+
+    error = ProviderStreamError({"error": {"code": 403, "type": "timeout_error", "message": "fixture sentence"}})
+    error.physical_attempt_capture = SimpleNamespace(state="unresolved", attempt_id="stream-fixture")
+    usage, events = _record_display(monkeypatch, error)
+    api = next(row for row in events if row["type"] == "llm_api_error")
+    assert api["explicit_timeout"] and api["attempt_end_known"] is False
+    assert api["status_code"] == 403 and api["provider_code"] == "403"
+    assert "provider_error_type" not in api and "stream_403_display_kind" not in api
+    assert error.body["error"]["message"] == "fixture sentence"
+    views = _terminal_views(usage)
+    assert "server timeout" in views[0] and "unconfirmed" in views[0]
+    assert "fixture sentence" not in json.dumps([events, views])
+    assert "timeout_error" not in json.dumps([events, views])
+    route = _route_view(usage["_last_llm_failure"])
+    assert "HTTP 403 in a stream timeout" in route and "timeout_error" not in route
+
+
+def test_terminal_missing_key_guidance_belongs_only_to_the_selected_unsent_attempt(monkeypatch):
+    from ouroboros.credential_refusal import CredentialMissing
+
+    first = CredentialMissing("openrouter", "", "m")
+    usage, _ = _record_display(monkeypatch, first)
+    own = usage["_last_llm_failure"]
+    unrelated = CredentialMissing("openai", "", "another-model").route_caution
+    skip = {**own, "llm_call_id": "skipped", "model": "another-model", "presend_guidance": unrelated}
+    usage.update(_last_llm_route_withheld=unrelated, _acting_route_failure=own, _last_llm_failure=skip)
+    usage["llm_call_refs"].append(skip)
+    notice = _terminal_views(usage)[0]
+    assert "OpenRouter, so m was not asked" in notice and "Settings › Accounts and keys" in notice
+    assert "another-model" not in notice
+    usage["llm_call_refs"].append({**_ENDED, "llm_call_id": "sent", "model": "sent-model", "failure_code": "bad_request"})
+    assert "could not get an API key" not in _terminal_views(usage)[0]
+
+
+def test_scoped_pre_send_terminal_keeps_its_own_reset_not_the_skipped_route():
+    primary = {**_THIS_ROUND, "model": "primary", "attempt_custody_state": "released", "llm_call_id": "primary-call",
+               "failure_code": "subscription_window_exhausted", "reset_at": "2026-12-03T08:00:00Z"}
+    skipped = {**_THIS_ROUND, "model": "alternative", "llm_call_id": "skip", "provider_not_dispatched": True,
+               "failure_code": "provider_policy_refusal", "reset_at": "2026-12-04T08:00:00Z"}
+    usage = {"execution_id": "exec", "llm_call_refs": [primary, skipped],
+             "_acting_route_failure": primary, "_last_llm_failure": skipped}
+    notice, card, incident, _body = _terminal_views(usage)
+    assert "did not start generation" in notice and "spent subscription window" in notice
+    assert primary["reset_at"] in notice and skipped["reset_at"] not in notice
+    assert all("did not start generation" in line for line in (card, incident))
+    assert all("outage" not in line and "provider returned" not in line for line in (notice, card, incident))
+    # A newer unknown attempt must not be rendered as the earlier pre-send fact.
+    usage["llm_call_refs"].append({**_THIS_ROUND, "failure_code": "provider_outcome_unknown", "attempt_custody_state": "unresolved"})
+    assert "did not start generation" not in _terminal_views(usage)[0]
+
+
+def test_round_description_names_only_received_stream_stops_and_sent_alternatives():
+    from ouroboros.primary_route_observation import round_failure_words
+
+    usage = {"execution_id": "exec", "llm_call_refs": [
+        {**_POLICY_403, "model": "streaming-model"},
+        {**_ENDED, "model": "other-model", "failure_code": "provider_transient", "status_code": 503},
+        {**_FIELD, "model": "unasked-model", "provider_not_dispatched": True},
+    ]}
+    words = round_failure_words(usage, 2)
+    assert "a content filter stop reported by the provider" in words and "streaming-model" in words
+    assert "other-model" in words and "authentication" not in words and "unasked-model" not in words
+
+
+@pytest.mark.parametrize(("status", "diagnostic", "cause", "code"), [
+    (503, "server_overloaded", "server_is_overloaded", "provider_overloaded"),
+    (504, "request_timeout", "server_timeout", "provider_server_timeout"),
+])
+def test_server_diagnostic_keeps_the_incident_and_details(status, diagnostic, cause, code):
+    from ouroboros.primary_route_observation import terminal_display_cause
+    from ouroboros.task_finalization import terminal_incident_view
+
+    row = {**_ENDED, "status_code": status, "failure_code": "provider_transient", "diagnostic_vendor_type": diagnostic,
+           "provider_display": {"_last_llm_provider_fields": {"code": "example_code"}}}
+    usage = {"execution_id": "exec", "llm_call_refs": [row]}
+    record = _terminal_views(usage)
+    assert terminal_display_cause(usage, 2) == cause
+    phrase, meta = terminal_incident_view(cause, record[0])
+    assert phrase == record[1] == record[2]
+    assert "example_code" not in phrase and "Reported error code" in meta["notice"]["details"]
+    assert meta["notice"]["code"] == code and "Logs" in meta["notice"]["details"]
+    row["attempt_end_known"] = False
+    assert terminal_display_cause(usage, 2) == ""
+
+
+def test_later_unknown_outcome_does_not_quote_the_previous_request():
+    usage = {"execution_id": "exec", "_last_llm_provider_message": "a private earlier sentence",
+             "_last_llm_provider_call_id": "first", "_last_llm_error_kind": "auth_error",
+             "llm_call_refs": [{**_POLICY_403, "llm_call_id": "first"},
+                               {**_THIS_ROUND, "llm_call_id": "last", "failure_code": "provider_outcome_unknown",
+                                "attempt_custody_state": "unresolved"}]}
+    views = _terminal_views(usage)
+    for view in views:
+        assert any(word in view.lower() for word in ("unknown", "no terminal provider outcome", "no confirmed provider outcome"))
+    assert all(term not in view.lower() for view in views for term in ("content filter", "private earlier", "sign-in"))
+
+
+@pytest.mark.parametrize(("marked", "retained"), [
+    pytest.param(True, False, id="marked-primary"),
+    pytest.param(True, True, id="marked-retained"),
+    pytest.param(False, False, id="plain-primary"),
+])
+def test_stream_403_reaches_stored_result_and_card(tmp_path, monkeypatch, marked, retained):
+    from contextvars import Context
+
+    import httpx
+
+    from ouroboros.llm_stream import ProviderStreamError, consume_stream
+    from ouroboros.terminal_projection import provider_completion_fields
+
+    def no_model(*_a, **_kw):
+        pytest.fail("displaying recorded facts must not call a model")
+
+    # Fix the no-call branch independently of the diagnostic under test.
+    monkeypatch.setattr(loop, "provider_no_call_source", lambda *_a, **_kw: ("test_display_only", False))
+    monkeypatch.setattr(loop, "_forced_final_answer", no_model)
+    monkeypatch.setattr(loop_llm_call, "_send_main_candidate", no_model)
+    monkeypatch.setattr(loop_llm_call, "canonical_owner_root", lambda root: root.resolve())
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *_a, **_kw: None)
+    usage = {"execution_id": "frame-test"}
+    _, registry, ctx, trace = _forced_test_context(tmp_path, usage=usage)
+    ctx.llm = SimpleNamespace(chat=no_model)
+    if retained:
+        loop._replace_delivery_candidate(registry, ctx, trace, RAW, control="selected")
+
+    marker = "synthetic-private-frame-marker"
+    metadata = {"flagged_input": marker}
+    if marked:
+        metadata["error_type"] = "content_policy_violation"
+    frames = ({"choices": [{"index": 0, "delta": {"content": "part"}}]},
+              {"error": {"code": 403, "message": marker, "metadata": metadata}})
+    body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+    with pytest.raises(ProviderStreamError) as received:
+        # Buffered bytes, no client or reservation inherited from another test.
+        Context().run(consume_stream, httpx.Response(200, content=body))
+    assert received.value.stream_receipt["model_output_received"] is True
+    loop_llm_call._record_llm_call_error(received.value, loop_llm_call._LlmErrorContext(
+        task_id=ctx.task_id, task_type="task", execution_id="frame-test", round_id=f"frame-test:round:{ctx.round_idx}",
+        llm_call_id="frame-call", round_idx=ctx.round_idx, attempt=0, model=ctx.active_model, use_local=ctx.active_use_local,
+        request_ref=None, drive_logs=ctx.drive_logs, event_queue=None, accumulated_usage=usage))
+
+    kind, code, words = (("content_filter", "provider_content_refusal", "The provider's content filter stopped this request.")
+                         if marked else ("access_refused", "provider_access_refused", "The provider refused access to this request."))
+    rows = [json.loads(line) for line in (ctx.drive_logs / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    api, = [r for r in rows if r.get("type") == "llm_api_error" and r.get("llm_call_id") == "frame-call"]
+    assert api["stream_403_display_kind"] == usage["_last_llm_failure"]["stream_403_display_kind"] == kind
+    assert api["error"] == api["provider_message"] == words
+
+    text, usage, trace = loop._handle_provider_unavailable(ctx, error_kind=usage["_last_llm_error_kind"])
+    pending = []
+    task = {"id": ctx.task_id, "type": "task", "chat_id": 7, "text": "finish the task"}
+    pipeline.emit_task_results(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path), None, None,
+                               pending, task, text, usage, trace, start_time=0.0, drive_logs=ctx.drive_logs)
+    stored = load_task_result(tmp_path, ctx.task_id)
+    assert stored["terminal_provider_cause"] == kind
+    assert stored["terminal_provider_notice"] == "⚠️ " + words
+    assert provider_completion_fields(stored)["completion_notice"]["provider_incident"] == words
+    primary = next(r["text"] for r in pending if r["type"] == "send_message")
+    assert primary == stored["result"] == (RAW if retained else stored["terminal_provider_notice"])
+    incidents = []
+    chat = SimpleNamespace(send_with_budget=lambda _, message, **kw: incidents.append((message, kw["progress_meta"]["notice"])))
+    assert send_provider_death_notice(chat, 7, ctx.task_id, stored) is retained
+    assert [(message, note["code"]) for message, note in incidents] == ([(words, code)] if retained else [])
+    assert marker not in json.dumps([rows, usage["llm_call_refs"], primary, stored["terminal_provider_notice"], incidents])

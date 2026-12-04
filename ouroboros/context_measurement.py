@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
+from functools import cache
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 from ouroboros.context_timing import counted
@@ -32,30 +33,43 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def _custom_ladder(provider: str, reasoning_effort: str) -> bool:
-    """Whether a send on ``provider`` at ``reasoning_effort`` may take direct OpenAI reasoning's custom ladder."""
+def resolved_api_surface(route: Any) -> str:
+    """The API of the already resolved dispatch target, not an inference from model or account names."""
+    return str((route.get("_resolved_target") or {}).get("api_surface") or "")
+
+
+def _custom_ladder(provider: str, reasoning_effort: str, api_surface: str = "") -> bool:
+    """Direct OpenAI Chat may try its custom ladder; Responses never uses that codec."""
+    from ouroboros.provider_models import OPENAI_API_SURFACES
+
     return (str(provider or "").strip().lower() == "openai"
+            and OPENAI_API_SURFACES.get(api_surface, api_surface) in {"", OPENAI_API_SURFACES["chat_completions"]}
             and str(reasoning_effort or "").strip().lower() not in {"", "none"})
 
 
-def effort_lengthens_request(provider: str, before: str, after: str) -> bool:
+def effort_lengthens_request(provider: str, before: str, after: str, *, api_surface: str = "") -> bool:
     """Whether a send's move from effort ``before`` to ``after`` can lengthen the request a fit priced: only opening
     the custom ladder adds a shape beside the canonical one (``_request_shapes``); any other move keeps or drops it."""
-    return _custom_ladder(provider, after) and not _custom_ladder(provider, before)
+    return _custom_ladder(provider, after, api_surface) and not _custom_ladder(provider, before, api_surface)
 
 
 def _request_shapes(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]], provider: str,
-                    reasoning_effort: str) -> Tuple[Tuple[Any, Any], ...]:
+                    reasoning_effort: str, *, declarations_only: bool = False, api_surface: str = "",
+                    schema_reference=None) -> Tuple[Tuple[Any, Any], ...]:
     """Every ``(messages, tools)`` shape this route may send: direct OpenAI reasoning adds its custom ladder.
     Other routes read canonical data without borrowing the public helper's owned deep copies."""
-    if _custom_ladder(provider, reasoning_effort):
+    if _custom_ladder(provider, reasoning_effort, api_surface):
         from ouroboros.openai_chat_dispatch import direct_openai_context_projections
+        from ouroboros.tools.tool_discovery import schema_reader_for
 
-        return direct_openai_context_projections(messages, tools, provider=provider, reasoning_effort=reasoning_effort)
+        return direct_openai_context_projections(
+            messages, tools, provider=provider, reasoning_effort=reasoning_effort, declarations_only=declarations_only,
+            schema_reader=None if declarations_only else (schema_reference or schema_reader_for)(tools))
     return ((messages, [dict(item) for item in tools or []]),)
 
 
-def tool_schema_tokens(tools: Optional[List[Dict[str, Any]]], *, provider: str = "", reasoning_effort: str = "") -> int:
+def tool_schema_tokens(tools: Optional[List[Dict[str, Any]]], *, provider: str = "", reasoning_effort: str = "",
+                       api_surface: str = "") -> int:
     """chars/4 estimate of the TOOL-SCHEMA segment of a prompt: the ``tools`` member as the request estimator
     serializes it, in its longest shape for this provider and effort (``_request_shapes``).
 
@@ -68,7 +82,8 @@ def tool_schema_tokens(tools: Optional[List[Dict[str, Any]]], *, provider: str =
     """
     if not tools:
         return 0
-    return max(estimate_tokens(_compact_json(shape)) for _rows, shape in _request_shapes([], tools, provider, reasoning_effort))
+    shapes = _request_shapes([], tools, provider, reasoning_effort, declarations_only=True, api_surface=api_surface)
+    return max(estimate_tokens(_compact_json(shape)) for _rows, shape in shapes)
 
 
 def payload_prompt_rows(prompt_payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
@@ -124,13 +139,16 @@ def estimate_context_prompt_tokens(
     reasoning_effort: str = "",
     chars: bool = False,
     base_url: str = "",
+    api_surface: str = "",
+    schema_reference=None,
 ) -> int:
     """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters).
 
     A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
-    own predicate) is sent a declared leading system message as one system message and a notice opening the task
-    (``llm_messages.split_local_system_prefix``), and is priced so; any other route, a compatible one whose
-    address is not given included, is priced as it is sent, without the notice."""
+    own predicate) is sent a declared leading system message as one system message and a notice opening the task,
+    that system message as one string on the person's own server (``llm_openai_compatible.project_route_system``,
+    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given
+    included, is priced as it is sent, without the notice."""
     from ouroboros.anthropic_native_custody import (
         context_custody_proxy,
         custody_private_key,
@@ -189,12 +207,13 @@ def estimate_context_prompt_tokens(
         counted("request_serializations", key=hash(text))
         return text
 
-    shapes = _request_shapes(visible(messages), tools, provider, reasoning_effort)
+    shapes = _request_shapes(visible(messages), tools, provider, reasoning_effort, api_surface=api_surface,
+                             schema_reference=schema_reference)
     if sends_local_copy(provider, base_url):  # from the declarations visible() drops
-        from ouroboros.llm_messages import split_local_system_prefix
+        from ouroboros.llm_openai_compatible import project_route_system
 
-        local, moved = split_local_system_prefix(messages)
-        shapes = ((visible(local), shapes[0][1]),) if moved else shapes
+        local = project_route_system({"provider": provider, "base_url": base_url}, messages)
+        shapes = ((visible(local), shapes[0][1]),) if local is not messages else shapes
     longest = max(len(serialized(*shape)) for shape in shapes)
     return longest if chars else max(1, (longest + 3) // 4)
 
@@ -207,6 +226,122 @@ def sends_local_copy(provider: str, base_url: str) -> bool:
     return local_server_route({"provider": provider, "base_url": base_url})
 
 
+class UncapturedStartToolShape(RuntimeError):
+    """A paired preview requires a tool price input the task never observed."""
+
+
+def start_schema_observer(schemas):
+    """Record only the reference reads the text estimator actually makes; never use them to send or execute."""
+    from ouroboros.tools.tool_discovery import schema_reader_for
+
+    if schema_reader_for(schemas) is None:
+        return None, {}
+    observations = {}
+
+    def for_tools(tools):
+        reader = schema_reader_for(tools)
+        if reader is None:
+            return None
+
+        def read(names):
+            available = reader(names)
+            observations.setdefault(tuple(sorted(names)), set()).add(tuple(sorted(available)))
+            return available
+
+        return read
+
+    return for_tools, observations
+
+
+@dataclass(frozen=True)
+class StartToolPrice:
+    """Evidence for the paired memory preview, not a reusable catalog or a grant."""
+
+    route: tuple[str, str, str]
+    frames: tuple[tuple[bool, tuple[tuple[str, ...], tuple[str, ...]]], ...]
+    references: Optional[tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]]
+
+    @classmethod
+    def observed(cls, route, api_surface, frames, observer, observations):
+        return cls((str(route["model"] or ""), str(route["provider"] or ""), api_surface), tuple(frames.items()),
+                   tuple(sorted((query, next(iter(answers))) for query, answers in observations.items()
+                                if len(answers) == 1)) if observer else None)
+
+    def matches(self, plan) -> bool:
+        return self.route == (plan.model, plan.provider, plan.route_api_surface)
+
+
+def counterfactual_start_shape(plan):
+    """Price a hypothetical memory with the observed tool inputs, without consulting current tool availability."""
+    from ouroboros.provider_models import tool_schema_limit
+
+    schemas = json.loads(plan.start_tool_schemas_json)
+    api_surface = getattr(plan, "route_api_surface", "")
+    shape = {"ratio": float(plan.max_projection.calibration_ratio), "tool_schemas": schemas, "api_surface": api_surface,
+             "standing_pins": getattr(plan, "start_standing_pins", None)}
+    price = getattr(plan, "start_tool_price", None)
+    same = price is not None and price.matches(plan)
+    if price is None or price.references is not None:
+        answers = dict(price.references or ()) if same else {}
+
+        def read(names):
+            key = tuple(sorted(names))
+            if key not in answers:
+                raise UncapturedStartToolShape("the tool schema reference price was not captured")
+            return set(answers[key])
+
+        shape["schema_reference"] = lambda _tools: read
+
+    limit = tool_schema_limit(plan.model, use_local=plan.provider == "local")
+    if (plan.start_nano_base is None and not plan.core.held_note_resume
+            and ((price and price.frames) or (not same and limit is not None and len(schemas or ()) > limit))):
+        modes = dict(price.frames) if same else {}
+        by_name = {row["function"]["name"]: row for row in schemas or ()}
+
+        @cache
+        def frame(nano):
+            if nano not in modes:
+                raise UncapturedStartToolShape("the tool ceiling frame for this route and mode was not captured")
+            names, notices = modes[nano]
+            return [by_name[name] for name in names], [{"role": "user", "content": text} for text in notices]
+
+        shape["tool_frames"] = lambda mode: frame(mode == "nano")
+        preferred = modes.get(plan.preferred_mode == "nano")
+        return shape, len(preferred[0]) if preferred is not None else None
+    return shape, len(plan.start_schema_names(plan.preferred_mode) or ())
+
+
+def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, tool_frames,
+                   window_record, window_tokens, admitted, preferred, output_reserve, working_reserve_tokens,
+                   standing_pins=None):
+    """Resolve per-frame tools and admissible window before pricing any memory; alternative tools stay lazy."""
+    from ouroboros.context_budget import context_mode_limits
+    from ouroboros.tool_policy import passthrough_tool_schemas, select_tool_schemas
+
+    names = [schema["function"]["name"] for schema in tool_schemas or []] if resident else nano_base
+
+    @cache
+    def tools_for(mode):
+        if tool_frames:
+            return passthrough_tool_schemas(tool_frames(mode)[0])
+        alternative = nano_tools if mode == "nano" else low_tools if mode == "low" else None
+        if alternative is not None:
+            return passthrough_tool_schemas(alternative() if callable(alternative) else alternative)
+        return select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=names,
+                                   standing=resident or nano_base is None, standing_pins=standing_pins)
+
+    @cache
+    def limits(mode):
+        target, reserve = context_mode_limits(mode, preferred, output_reserve,
+                                             working_reserve_tokens=working_reserve_tokens)
+        record = replace(window_record, reserve=reserve) if window_record else None
+        window = ((record.admitted_equivalent if admitted else record.total_equivalent)
+                  if record and record.usable is not None else window_tokens)
+        return target, reserve, window, record
+
+    return tools_for, limits
+
+
 def required_book_addition(plan: Any, mode: str) -> int:
     """What this task's directly required handbook adds to ``mode``'s view of ``plan``, its start note included
     (estimator tokens; 0 without a captured core). The window charges it; no target, memory or transcript narrowing
@@ -214,6 +349,47 @@ def required_book_addition(plan: Any, mode: str) -> int:
     core = getattr(plan, "core", None)
     return 0 if core is None else core.required_book_tokens() + int(
         (plan.projection(mode).memory_facts or {}).get(BOOK_NOTE_KEY) or 0)
+
+
+def _ordinary_rows(rows, placement):
+    """Estimator copy: remove only the renderer's block and span from its leading system row."""
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+
+    system = placement.ordinary_system(rows[0]["content"])
+    leading = {**rows[0], "content": system}
+    if STABLE_PREFIX_BLOCKS_KEY in leading:
+        leading[STABLE_PREFIX_BLOCKS_KEY] = max(1, len(system) - 1)
+    return [leading, *rows[1:]]
+
+
+def measured_book_placement(plan, mode, rows):
+    """The coordinates belong to one rendered leading row, never to a matching user string.
+
+    A caller may measure preview/engine rows rather than the plan's declared text
+    transcript. Do not apply another layout's indices to those rows.
+    """
+    project = getattr(plan, "projection", None)
+    shown = project(mode) if project is not None else None
+    placement = getattr(shown, "book_placement", None)
+    if placement is None or not rows or rows[0].get("role") != "system":
+        return None
+    if rows[0].get("content") != shown.system_message()["content"]:
+        return None
+    return placement
+
+
+def rebind_request_sizes(plan, shown, mode, rows, tools, *, measured_input_tokens, reasoning_effort):
+    """Ordinary input, signed preparation offset, legacy separate book debit (raw units)."""
+    shape = dict(provider=plan.provider, reasoning_effort=reasoning_effort, base_url=plan.route_base_url,
+                 api_surface=getattr(plan, "route_api_surface", ""))
+    placement = shown.book_placement
+    if placement is None or measured_input_tokens is not None:
+        full = estimate_context_prompt_tokens(rows, tools, **shape)
+    overhead = int(measured_input_tokens) - full if measured_input_tokens is not None else 0
+    if placement is None:
+        return full + overhead, overhead, required_book_addition(plan, mode)
+    ordinary = estimate_context_prompt_tokens(_ordinary_rows(rows, placement), tools, **shape)
+    return ordinary + overhead, overhead, 0
 
 
 @dataclass(frozen=True)
@@ -263,9 +439,13 @@ class MainFitMeasurement:
     requested_load_window: Optional[int] = None
     window_record: InitVar[Optional[WindowRecord]] = None  # carried only to the actual admission predicate
 
-    def __post_init__(self, window_record):
+    reprojection_anchor: InitVar[Optional[InputAnchor]] = None  # only if this round used it to price the input
+
+    def __post_init__(self, window_record, reprojection_anchor):
         if window_record is not None:
             object.__setattr__(self, "window_record", window_record)
+        if reprojection_anchor is not None:
+            object.__setattr__(self, "reprojection_anchor", reprojection_anchor)
 
     @property
     def raised_reply_tokens(self) -> int:
@@ -286,14 +466,9 @@ class MainFitMeasurement:
 
     @property
     def reprojection_input_tokens(self) -> Optional[int]:
-        """Carry the anchored input into the floor's estimator units, rounding conservatively.
-
-        Unanchored, refused-density and estimator-window measurements already price the
-        transcript directly; they need no preparation offset at reprojection.
-        """
-        if self.anchor_input_tokens is None or self.measurement_basis != "fresh_route_usage":
-            return None
-        return math.ceil(self.estimated_input_tokens / self.measurement_density)
+        """Carry the exact prepared estimate for either view, never a float inverse of rounded usage."""
+        anchor = self.reprojection_anchor
+        return anchor.view_terms(self.raw_input_tokens)[1] if anchor is not None else None
 
 
 @dataclass(frozen=True)
@@ -371,8 +546,9 @@ def measure_main_fit(
         reply_allowance_tokens,
     )
 
-    raw_input = int(estimate_context_prompt_tokens(messages, tools, provider=plan.provider, reasoning_effort=reasoning_effort,
-                                                   base_url=getattr(plan, "route_base_url", "")))
+    shape = dict(provider=plan.provider, reasoning_effort=reasoning_effort,
+                 base_url=getattr(plan, "route_base_url", ""), api_surface=getattr(plan, "route_api_surface", ""))
+    raw_input = estimate_context_prompt_tokens(messages, tools, **shape)
     anchored = anchor is not None and plan.window_basis != "estimator" and not refused_density
     density, basis = ((1.0, "cold_estimate") if plan.window_basis == "estimator" else
                       (float(refused_density), "refused_input") if refused_density else
@@ -380,7 +556,8 @@ def measure_main_fit(
                       resolve_main_token_density(canonical_evidence_root(), plan.route_fp, plan.model,
                                                  estimate_tokens=raw_input, view_kind=plan.view_kind))
     # The anchor carries its accepted U: a send's image preparation stays counted, never priced twice.
-    estimated_input = anchor.measure(raw_input) if anchored else int(math.ceil(raw_input * density))
+    price = anchor.measure if anchored else lambda raw: math.ceil(raw * density)
+    estimated_input = price(raw_input)
     ceiling = int(plan.output_reserve_tokens or 0)
     nano = profile.endswith("_nano")
     reserve_args = ({"working_reserve_tokens": plan.working_reserve_tokens}
@@ -399,8 +576,14 @@ def measure_main_fit(
     capacity = current.admitted_equivalent if current.admitted is not None else None
     if capacity is None:
         reading = None
-    raw_book = required_book_addition(plan, rendered_mode)
-    book = math.ceil(raw_book * density)
+    placement = measured_book_placement(plan, rendered_mode, messages)
+    if placement is None:
+        raw_book = required_book_addition(plan, rendered_mode)
+        book = math.ceil(raw_book * density)
+    else:
+        ordinary = estimate_context_prompt_tokens(_ordinary_rows(messages, placement), tools, **shape)
+        raw_book = raw_input - ordinary
+        book = estimated_input - price(ordinary)
     # A directly required handbook keeps the reply the same candidate without it gets (Nano's is the only elastic one):
     # a known window holds both or its deficit says so; nothing here shrinks for the book (owner 1.11.2026).
     # Past the reserve the reply is planned only on the plan's own proof (``main_reply_ceiling``), as the send asks.
@@ -428,6 +611,7 @@ def measure_main_fit(
     goal = deficit + margin
     from ouroboros.context_view_facts import window_projection
     measurement = MainFitMeasurement(
+        reprojection_anchor=anchor if anchored else None,
         window=window_projection(current, under_way=True),
         view_kind=plan.view_kind,
         requested_load_window=getattr(plan, "requested_load_window", None),
@@ -500,10 +684,13 @@ def mode_cause(plan: Any, rendered_mode: str) -> str:
 
 
 def _physical_context_for_fit(disposition: MainFitDisposition, plan: Any = None) -> PhysicalAttemptContext:
-    """Carry the measured candidate's facts to the physical attempt; dispatch still binds the actual scope."""
+    """Carry the measured candidate's facts to the physical attempt; dispatch still binds the actual scope, and an
+    OpenAI plan's API, the one this measurement priced, is compared with the actual send in ``loop_routes.first_contact_guard``."""
+    from ouroboros.provider_models import OPENAI_API_SURFACES
     from ouroboros.usage_accounting import PhysicalAttemptContext
 
     measurement = disposition.measurement
+    surface = getattr(plan, "route_api_surface", "") or "chat_completions"  # never chosen: the Chat it always ran
     projection_for = getattr(plan, "projection", None)
     projection = projection_for(measurement.rendered_mode) if callable(projection_for) else None
     return PhysicalAttemptContext(
@@ -531,4 +718,6 @@ def _physical_context_for_fit(disposition: MainFitDisposition, plan: Any = None)
         assembly_witnesses=getattr(projection, "assembly_witnesses", ()),
         first_contact_plan=((plan.first_contact, plan.first_contact_normal is not None)
                             if getattr(plan, "first_contact", "") else None),
+        planned_api_surface=(OPENAI_API_SURFACES.get(surface, surface)
+                             if str(getattr(plan, "provider", "") or "") == "openai" else ""),
     )

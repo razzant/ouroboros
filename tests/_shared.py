@@ -38,6 +38,19 @@ def press_native_clear(page, selector):
     return None
 
 
+# A page's glyph that points to the line's end, read where it is drawn (Playwright `evaluate` on the glyph's element):
+# its computed `scale` left to right, then right to left as i18n.js turns an RTL language on, the document's own
+# direction put back. ["none", "-1 1"] is a glyph that its direction mirrors (DESIGN §10 "Icons").
+LINE_END_SCALES = """el => {
+    const root = document.documentElement, was = root.getAttribute('dir'), scale = () => getComputedStyle(el).scale;
+    const ltr = scale();
+    root.dir = 'rtl';
+    const rtl = scale();
+    if (was === null) root.removeAttribute('dir'); else root.setAttribute('dir', was);
+    return [ltr, rtl];
+}"""
+
+
 def producer_evidence_dir(fallback, name, *, env=()):
     """Where one test producer's published diagnostics (frames, DOM, JSON) go: one destination per invocation.
 

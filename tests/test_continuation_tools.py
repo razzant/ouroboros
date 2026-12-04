@@ -51,7 +51,7 @@ class OnDemand(Registry):
 
 
 def prepare(tmp_path, monkeypatch, *, frozen=None, current=None, mode="max", system_changed=True,
-            baseline=True, loaded=(), legacy=False, history=None, registry_type=None):
+            baseline=True, loaded=(), legacy=False, history=None, registry_type=None, route_omissions=(), saved=None):
     frozen = deepcopy(frozen if frozen is not None else [_schema("old")])
     current = deepcopy(current if current is not None else [_schema("new")])
     registry = (registry_type or Registry)(tmp_path, current, mode)  # a test may patch this module's Registry
@@ -63,12 +63,15 @@ def prepare(tmp_path, monkeypatch, *, frozen=None, current=None, mode="max", sys
     if baseline:
         ctx._last_context_observation = {"messages": deepcopy(saved_messages), "tool_schemas": deepcopy(frozen)}
     ctx._actor_loaded_tool_names = set(loaded)
-    state = json.loads(json.dumps(owner_wait.continuation_state(ctx, saved_messages, {}, {}, 2, frozen, set())))
+    if route_omissions:
+        ctx._route_left_out_tool_names = set(route_omissions)
+    state = json.loads(json.dumps(owner_wait.continuation_state(ctx, saved_messages, {}, {}, 2, frozen, set())
+                                  if saved is None else saved))
     if legacy:
         state.pop("actor_loaded_tool_names")
-    del ctx._actor_loaded_tool_names
     # A cold process has no send observer, but discovery already closes over the saved list.
-    ctx.__dict__.pop("_last_context_observation", None)
+    registry = (registry_type or Registry)(tmp_path, current, mode)
+    ctx = registry._ctx
     resident = state["tool_schemas"]
     messages, trace = [], {}
     _, enabled = loop._setup_dynamic_tools(registry, resident, messages, context_mode=mode)
@@ -102,11 +105,11 @@ def resume_on(monkeypatch, state, model):
 
 @pytest.mark.parametrize("mode", ["max", "nano"])
 def test_a_list_saved_before_the_mcp_gateway_adopts_it_once_where_a_fresh_start_carries_it(tmp_path, monkeypatch, mode):
-    """An intact prefix whose saved list predates call_mcp_tool is adopted once on resume when a fresh start in its
-    mode carries the gateway (Max); Nano, whose fresh start carries none, keeps its frozen list."""
-    prepared = prepare(tmp_path, monkeypatch, frozen=[_schema("old")], current=[_schema("old"), _schema("call_mcp_tool")],
+    """An intact prefix whose saved list predates call_tool is adopted once on resume in both Max and Nano
+    when a fresh start carries call_tool, without dragging legacy uncalled schemas."""
+    prepared = prepare(tmp_path, monkeypatch, frozen=[_schema("old")], current=[_schema("old"), _schema("call_tool")],
                        mode=mode, system_changed=False)
-    assert ("call_mcp_tool" in _names(restore(prepared))) is (mode == "max")
+    assert "call_tool" in _names(restore(prepared))
 
 
 def test_intact_own_prefix_keeps_frozen_tools_and_reasoning(tmp_path, monkeypatch):
@@ -254,23 +257,107 @@ def test_history_check_is_after_the_route_ceiling(tmp_path, monkeypatch, enabled
     assert not any("saved tool set was kept" in str(row.get("content")) for row in messages)
 
 
-def test_a_cold_rebuild_names_one_cut_once_in_the_history(tmp_path, monkeypatch):
-    """The route's notice is deterministic for one cut: a rebuild whose history already holds it adds no copy,
-    while the first rebuild of that cut still names it."""
-    def rebuild(root, history):
-        root.mkdir(exist_ok=True)
-        prepared = prepare(root, monkeypatch, frozen=[_schema("old")], current=_catalog(130), history=history)
-        prepared[0]._ctx.active_model = "openai::unseen-model"
-        resume_on(monkeypatch, prepared[1], "openai::unseen-model")
-        restore(prepared)
-        return [row.get("content") for row in prepared[2] if "accepts at most 128" in str(row.get("content"))]
-
-    (notice,) = rebuild(tmp_path / "first", [])
+@pytest.mark.parametrize("multipart", [False, True])
+def test_a_cold_rebuild_names_one_cut_once_in_the_history(tmp_path, monkeypatch, multipart):
+    catalog = _catalog(130)
+    first = prepare(tmp_path, monkeypatch, frozen=[_schema("old")], current=catalog)
+    resume_on(monkeypatch, first[1], "openai::unseen-model")
+    resident = restore(first)
+    notice, = [row["content"] for row in first[2] if "accepts at most 128" in str(row.get("content"))]
     assert "Not loaded for now:" in notice
-    assert rebuild(tmp_path / "second", [{"role": "user", "content": notice}]) == [notice]  # the history's own
-    # Saved as a text part of a multipart message, the same notice is still the history's own.
-    parts = [{"type": "text", "text": "Earlier."}, {"type": "text", "text": notice}]
-    assert rebuild(tmp_path / "third", [{"role": "user", "content": parts}]) == [parts]
+    saved = json.loads(json.dumps(owner_wait.continuation_state(
+        first[0]._ctx, first[2], {}, {}, 3, resident, set())))
+    carried = [{"type": "text", "text": "Earlier."}, {"type": "text", "text": notice}] if multipart else notice
+    saved["messages"] = [{**row, "content": carried} if row.get("content") == notice else row
+                         for row in saved["messages"]]
+    second = prepare(tmp_path, monkeypatch, current=catalog, saved=saved)
+    resume_on(monkeypatch, second[1], "openai::unseen-model")
+    assert restore(second) == resident
+    assert [r["content"] for r in second[2] if "accepts at most 128" in str(r.get("content"))] == [carried]
+
+
+def _checkpoint_after_send(prepared, resident):
+    ctx, messages = prepared[0]._ctx, prepared[2]
+    ctx._last_context_observation = {"messages": deepcopy(messages), "tool_schemas": deepcopy(resident)}
+    return json.loads(json.dumps(owner_wait.continuation_state(ctx, messages, {}, {}, 3, resident, set())))
+
+
+@pytest.mark.parametrize("scenario", ["unchanged", "changed", "legacy", "revoked", "kept_for_history"])
+def test_cold_resume_refreshes_only_visible_stale_omission_guidance(tmp_path, monkeypatch, scenario):
+    catalog = _catalog(129)
+    tail = [row["function"] for row in catalog if row["function"]["name"].startswith("extra_")][-1]
+    name = tail["name"]
+    tail["description"] = "Read a summary."
+    first = prepare(tmp_path, monkeypatch, current=catalog, system_changed=False, baseline=False)
+    resume_on(monkeypatch, first[1], "openai::unseen-model")
+    resident = restore(first)
+    assert len(resident) == 128 and name not in _names(resident)
+    assert f"- {name}: Read a summary." in first[2][-1]["content"]
+    saved = _checkpoint_after_send(first, resident)
+    if scenario == "legacy":
+        saved.pop("route_left_out_tool_purposes", None)
+    if scenario in ("changed", "kept_for_history", "revoked"):
+        tail["description"] = "Export a report. This second sentence does not enter the short purpose."
+    if scenario == "revoked":
+        catalog = [row for row in catalog if row["function"]["name"] != name]
+    if scenario == "kept_for_history":
+        gone = next(n for n in _names(resident) if n.startswith("extra_"))
+        saved["messages"].append({"role": "assistant", "content": [{"type": "tool_use", "name": gone}]})
+        catalog = [row for row in catalog if row["function"]["name"] != gone]
+    second = prepare(tmp_path, monkeypatch, current=catalog, saved=saved,
+                     system_changed=scenario == "kept_for_history")
+    priced, rebind = [], loop._rebind_context_fit_plan
+
+    def observe(plan, tools, messages, **kwargs):
+        priced.append(deepcopy(kwargs["schema_trials"]("max").price()[1]))
+        return rebind(plan, tools, messages, **kwargs)
+
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", observe)
+    assert restore(second) == resident and name not in second[4]
+    added = second[2][len(saved["messages"]):]
+    assert added == priced[-1]
+    if scenario in ("unchanged", "revoked"):
+        assert not added
+    else:
+        purpose = "Read a summary." if scenario == "legacy" else "Export a report."
+        assert added[-1]["content"].splitlines()[-1] == f"- {name}: {purpose}"
+        assert len(added) == 1 + (scenario == "kept_for_history")
+        if scenario == "kept_for_history":
+            assert "saved tool set was kept" in added[0]["content"]
+        assert _checkpoint_after_send(second, resident)["route_left_out_tool_purposes"] == {name: purpose}
+    if scenario in ("changed", "legacy"):
+        saved = _checkpoint_after_send(second, resident)
+        third = prepare(tmp_path, monkeypatch, current=catalog, saved=saved, system_changed=False)
+        assert restore(third) == resident and third[2][1:] == saved["messages"][1:]
+
+
+@pytest.mark.parametrize("mode", ["nano", "max"])
+def test_intact_parent_checkpoint_recovers_selected_names_only_from_current_registry(tmp_path, monkeypatch, mode):
+    frozen = _catalog(128)
+    kept, revoked, other = "extra_selected", "extra_revoked", "extra_unselected"
+    prepared = prepare(tmp_path, monkeypatch, frozen=frozen, current=[*frozen, _schema(kept), _schema(other)],
+                       registry_type=OnDemand, system_changed=False, mode=mode, loaded=[kept, revoked])
+    tools, state, _, _, enabled, _ = prepared
+    assert "route_left_out_tool_names" not in state and state["actor_loaded_tool_names"]
+    resume_on(monkeypatch, state, "anthropic::fixture")
+    assert set(_names(restore(prepared))) == {*_names(frozen), kept}
+    assert enabled == {kept} and enabled is tools._ctx._actor_loaded_tool_names
+
+
+def test_entering_nano_never_promotes_displaced_full_mode_extras(tmp_path, monkeypatch):
+    from ouroboros.window_learning import route_schema_trials
+
+    prepared = prepare(tmp_path, monkeypatch, frozen=[_schema("finish_task")],
+                       current=[_schema("finish_task"), _schema("extra_unselected"), _schema("extra_selected")],
+                       loaded=["extra_selected"], route_omissions=["extra_unselected"], registry_type=OnDemand)
+    tools, state, messages, trace, _, _ = prepared
+    owner_wait.restore_continuation_state(tools, state, messages, trace, {}, set())
+    resident = state["tool_schemas"]
+    for source_mode in ("max", "nano"):
+        trial = route_schema_trials(tools, messages, resident, source_mode, "anthropic::test", False,
+                                    reselect=True)("nano")
+        trial.adopt(tools._ctx, resident, messages, by="route_rebind")
+        assert _names(resident) == ["finish_task", "extra_selected"]
 
 
 @pytest.mark.parametrize(("model", "count", "legacy"), [
@@ -317,6 +404,24 @@ def test_a_ceiling_never_forgets_a_selection_across_cold_resumes(tmp_path, monke
     resume_on(monkeypatch, second[1], "anthropic::unseen")
     names = _names(restore(second))
     assert chosen in names and revoked not in names
+
+
+def test_roomier_cold_route_restores_only_permitted_ceiling_omissions(tmp_path, monkeypatch):
+    frozen = _catalog(128)
+    kept, revoked, not_loaded = "extra_kept", "extra_revoked", "extra_not_loaded"
+    fresh = [*frozen, _schema(kept), _schema(not_loaded)]
+    prepared = prepare(tmp_path, monkeypatch, frozen=frozen, current=fresh, registry_type=OnDemand,
+                       system_changed=False, route_omissions=(kept, revoked))
+    tools, state, messages, trace, _, projections = prepared
+    resume_on(monkeypatch, state, "anthropic::fixture")
+
+    assert len(restore(prepared)) == 129, messages[-1]
+    assert state["tool_schemas"] == [*frozen, _schema(kept)]
+    assert projections == [frozen, state["tool_schemas"]]  # even with an intact system prefix
+    assert trace["continuation_tools"][0]["added"] == [kept]
+    notice, = [row["content"] for row in messages if "Back in this request" in str(row.get("content"))]
+    assert kept in notice and revoked not in notice and not_loaded not in notice
+    assert not getattr(tools._ctx, "_route_left_out_tool_names", None)
 
 
 def test_nano_extras_use_current_definitions_and_current_policy(tmp_path, monkeypatch):

@@ -853,7 +853,6 @@ def test_the_tool_is_registered_once_with_its_policy_and_classes():
     assert len(entries) == 1 and entries[0].safety_policy == "skip"
     schema = entries[0].schema["parameters"]
     assert schema["required"] == ["project_id"] and schema["properties"]["action"]["enum"] == ["view", "clear", "choose"]
-    assert "manage_project_folder" in tool_capabilities.CORE_TOOL_NAMES
     assert "manage_project_folder" in tool_capabilities.OBSERVE_WORLD_MUTATION_TOOLS
 
 

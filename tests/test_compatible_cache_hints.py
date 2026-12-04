@@ -106,6 +106,16 @@ def _transcript(rounds=2):
     return messages
 
 
+def _sealed_on_a_user_row(messages):
+    """``messages`` with round facts after the last result, sealed again: the seal on a user row, whose mark the
+    person's own server is sent as the gateway is (a tool result's mark is not: it is sent as a string, #4691)."""
+    from ouroboros.loop import seal_task_transcript
+
+    messages.append({"role": "user", "content": "round facts"})
+    seal_task_transcript(messages, min_prefix_tokens=0)
+    return messages
+
+
 def _payload(target=None, messages=None):
     target = target or _target()
     client = LLMClient(api_key="unused")
@@ -205,6 +215,170 @@ def test_never_more_than_four_markers_and_no_schema_marker_without_a_slot(eviden
     assert len(_markers(kwargs)) == 4
     assert all("cache_control" not in tool for tool in kwargs["tools"])
     assert "cache_control" not in json.dumps(kwargs["messages"][5])  # the cap keeps the earliest four
+
+
+@pytest.mark.parametrize("marked", [2, 3])
+def test_the_persons_own_server_marks_a_schema_where_its_system_blocks_left_room(evidence_root, marked):
+    """The person's own server is sent the leading system message as one string, which carries none of its blocks'
+    marks (``llm_openai_compatible.project_route_system``); the finalizer still counts them, so the last schema is
+    marked exactly where the same request sent as blocks marks it: with two marked blocks and the seal, yes; with
+    three, no (a server that refuses a schema mark answered that send before the join; Astra, sys-r1). The sealed tool
+    result goes to that server as a string (#4691), its mark counted the same way (``tool_cache_marks``)."""
+    client = LLMClient(api_key="unused")
+    messages = _transcript()
+    if marked == 3:
+        messages[0]["content"][2]["cache_control"] = {"type": "ephemeral"}
+    decided = []
+    for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
+        target = {**_target(), "base_url": base_url}
+        kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
+                                             copy.deepcopy(TOOLS), skip_capability_fetch=True)
+        client._normalize_payload_cache_ttl(target, kwargs)
+        decided.append((type(kwargs["messages"][0]["content"]).__name__, "cache_control" in kwargs["tools"][-1],
+                        type(kwargs["messages"][-1]["content"]).__name__))
+    assert decided == [("list", marked == 2, "list"), ("str", marked == 2, "str")]
+
+
+def test_the_persons_own_server_keeps_its_system_blocks_slots_under_the_cap(evidence_root):
+    """Joined into one string, the system blocks' marks still hold their slots under the four-mark cap
+    (``wire_layout["system_cache_marks"]``): with four marked blocks the seal's mark, a fifth, is dropped and disclosed
+    before the owner's TTL is stamped, as where the blocks go as a list, and with three it stays. A kept fifth took that
+    ``ttl`` to a server that refuses the field, on the one send ``single_physical_send`` allows (Astra, sys-r2). The
+    seal is on a user row, whose mark both shapes send."""
+    client, seen = LLMClient(api_key="unused"), []
+    for marked in (3, 4):
+        messages = _sealed_on_a_user_row(_transcript())
+        messages[0]["content"] = [{"type": "text", "text": f"block {index}", "cache_control": {"type": "ephemeral"}}
+                                  for index in range(marked)]
+        for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
+            target = {**_target(), "base_url": base_url}
+            kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
+                                                 copy.deepcopy(TOOLS), skip_capability_fetch=True)
+            client._normalize_payload_cache_ttl(target, kwargs)
+            shape, note = type(kwargs["messages"][0]["content"]).__name__, client._cache_breakpoint_tls.pending or {}
+            seen.append((shape, _markers({"messages": kwargs["messages"][1:]}), note.get("dropped")))
+    sealed = [{"type": "ephemeral", "ttl": "1h"}]
+    assert seen == [("list", sealed, None), ("str", sealed, None), ("list", [], 1), ("str", [], 1)], seen
+
+
+def test_the_persons_own_server_keeps_the_hour_a_joined_system_mark_asked_for(evidence_root, monkeypatch):
+    """Joined into one string, a system block's explicit ``ttl="1h"`` leaves the wire with its mark and still sets the
+    hour where it would have from its slot: with the owner's ``default`` the schema and the seal carry 1h in both
+    shapes and the send reports 1h; with ``5m`` the owner's tier is stamped in both (Astra, sys-r3). The seal is on a
+    user row, whose mark both shapes send."""
+    client, seen = LLMClient(api_key="unused"), []
+    messages = _sealed_on_a_user_row(_transcript())
+    messages[0]["content"] = [{"type": "text", "text": "policy", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                              {"type": "text", "text": "other"}]
+    for setting in ("default", "5m"):
+        monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", setting)
+        for base_url in ("https://gateway.example/v1", "http://127.0.0.1:8080/v1"):
+            target = {**_target(), "base_url": base_url}
+            kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None,
+                                                 copy.deepcopy(TOOLS), skip_capability_fetch=True)
+            ttl = client._normalize_payload_cache_ttl(target, kwargs)
+            rest = _markers({"tools": kwargs["tools"], "messages": kwargs["messages"][1:]})
+            seen.append((type(kwargs["messages"][0]["content"]).__name__, [mark.get("ttl") for mark in rest], ttl))
+    assert seen == [("list", ["1h", "1h"], "1h"), ("str", ["1h", "1h"], "1h"),
+                    ("list", ["5m", "5m"], "5m"), ("str", ["5m", "5m"], "5m")], seen
+
+
+def _normalized(messages, base_url):
+    """``(payload, reported ttl)`` of ``messages`` built for ``base_url`` and finalized at send time."""
+    client, target = LLMClient(api_key="unused"), {**_target(), "base_url": base_url}
+    kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 64, "auto", None,
+                                         copy.deepcopy(TOOLS), skip_capability_fetch=True)
+    return kwargs, client._normalize_payload_cache_ttl(target, kwargs)
+
+
+_MARK, _CALL = {"type": "ephemeral"}, {"id": "c1", "type": "function", "function": {"name": "zeta_tool", "arguments": "{}"}}
+_SYSTEM3 = {"role": "system", "content": [{"type": "text", "text": f"block {index}", "cache_control": dict(_MARK)}
+                                          for index in range(3)]}
+
+
+@pytest.mark.parametrize("base_url", ["https://gateway.example/v1", "http://127.0.0.1:18080/v1"],
+                         ids=["public", "own server"])
+@pytest.mark.parametrize("case", ["four marked parts before an hour-marked result",
+                                  "three system marks, a marked part, a marked result",
+                                  "three system marks, an hour-marked result, a marked tail"])
+def test_a_tool_results_gone_mark_keeps_its_own_slot_after_the_marks_the_wire_carries(evidence_root, monkeypatch,
+                                                                                      case, base_url):
+    """The person's own server is sent tool results as strings (#4691), so their marks leave the wire; each keeps its
+    slot after the marks the send copy carries before it, a marked text part of a user row included, as the list form
+    put it: four marked parts stay as they were (the target, 06e99c41); a marked part keeps its mark under the cap
+    beside three joined system marks; and the reported hour is the wire's own, never the gone mark's stand-in
+    (Astra M4, Neon R2-5 C1 and C2)."""
+    from ouroboros.llm_attempt import _applied_payload_cache_ttl
+
+    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "default")
+    hour = {**_MARK, "ttl": "1h"}
+    turn = [{"role": "assistant", "content": "", "tool_calls": [_CALL]}]
+    messages = {
+        "four marked parts before an hour-marked result": [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": [{"type": "text", "text": f"part {i}", "cache_control": dict(_MARK)}
+                                         for i in range(4)]},
+            *turn, {"role": "tool", "tool_call_id": "c1", "content": "42", "cache_control": hour}],
+        "three system marks, a marked part, a marked result": [
+            _SYSTEM3, {"role": "user", "content": [{"type": "text", "text": "inline", "cache_control": dict(_MARK)}]},
+            *turn, {"role": "tool", "tool_call_id": "c1", "content": "42", "cache_control": dict(_MARK)}],
+        "three system marks, an hour-marked result, a marked tail": [
+            _SYSTEM3, {"role": "user", "content": "u1"}, *turn,
+            {"role": "tool", "tool_call_id": "c1", "content": "42", "cache_control": hour},
+            {"role": "user", "content": "tail", "cache_control": dict(_MARK)}],
+    }[case]
+    kwargs, ttl = _normalized(messages, base_url)
+    own = base_url.startswith("http://127")
+    assert ttl == _applied_payload_cache_ttl(kwargs)
+    if case.startswith("four"):
+        assert [part.get("cache_control") for part in kwargs["messages"][1]["content"]] == [_MARK] * 4
+    elif case.endswith("a marked result"):
+        user = next(row for row in kwargs["messages"] if row["role"] == "user")
+        assert user["content"][0].get("cache_control") == _MARK
+    else:
+        assert ttl == (None if own else "1h")
+
+
+@pytest.mark.parametrize("base_url", ["https://gateway.example/v1", "http://127.0.0.1:18080/v1"],
+                         ids=["public", "own server"])
+@pytest.mark.parametrize("case", ["three marked parts", "a row mark over a marked last part", "a marked photo-only row"])
+def test_a_gone_tool_mark_counts_the_marks_the_send_copy_renders_before_it(evidence_root, monkeypatch, case, base_url):
+    """Three marked user parts, a tool result marked for an hour, a marked tail: the parts keep the hour and the
+    tail stays unmarked, as on the target, also when the user row's own mark lands on its already marked last part
+    (one mark, not two) or a photo-only row's mark has no text to land on (none): the gone mark's slot counts the
+    marks of the converted rows before it (Astra, r3 A4, ``edge-head-final.log:14``, ``edge-base-final.log:14``)."""
+    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "default")
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}
+    rows = [{"role": "system", "content": "policy"},
+            {"role": "user", "content": [{"type": "text", "text": f"p{i}", "cache_control": dict(_MARK)} for i in range(3)]}]
+    if case == "a row mark over a marked last part":
+        rows[-1]["cache_control"] = dict(_MARK)
+    elif case == "a marked photo-only row":
+        rows.append({"role": "user", "content": [image], "cache_control": dict(_MARK)})
+    rows += [{"role": "assistant", "content": "", "tool_calls": [_CALL]},
+             {"role": "tool", "tool_call_id": "c1", "content": "42", "cache_control": {**_MARK, "ttl": "1h"}},
+             {"role": "user", "content": "later", "cache_control": dict(_MARK)}]
+    kwargs, ttl = _normalized(rows, base_url)
+    marks = [part.get("cache_control") for row in kwargs["messages"] if row["role"] == "user"
+             for part in row["content"] if isinstance(part, dict) and part.get("type") == "text"]
+    assert ttl == "1h" and marks == [{**_MARK, "ttl": "1h"}] * 3 + [None], (ttl, marks)
+
+
+def test_the_persons_own_server_keeps_the_first_blocks_key_across_review_rounds(evidence_root):
+    """The person's own server is sent the system message as one string, and the affinity key still names its first
+    block (``_prompt_cache_identity``, the block read back by its recorded range): two rounds of one review, whose
+    tails differ, share the key, the key the same request has where the blocks go as a list (Astra, Opus; sys-r1)."""
+    from ouroboros.tools.review_multi_model import triad_api_messages
+
+    client, prefix, sent = LLMClient(api_key="unused"), "Stable checklist.\n", []
+    for base_url in ("http://127.0.0.1:8080/v1", "https://gateway.example/v1"):
+        for tail in ("round 1", "round 2"):
+            rows, _bible = triad_api_messages(prefix + tail, len(prefix), "same task", layer="core")
+            kwargs = client._build_remote_kwargs({**_target(), "base_url": base_url}, rows, "high", 64, "auto", None,
+                                                 None, skip_capability_fetch=True)
+            sent.append((type(kwargs["messages"][0]["content"]).__name__, kwargs["prompt_cache_key"]))
+    assert [shape for shape, _key in sent] == ["str", "str", "list", "list"]
+    assert len({key for _shape, key in sent}) == 1
 
 
 def test_the_next_round_extends_the_previous_prefix(evidence_root):

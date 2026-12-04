@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,38 @@ FILES = {
     "broken.txt": b"valid start \xff\xfe invalid middle\n", "binary.txt": b"text\x00\x01\x02 binary",
     "page.html": b"<h1>not read here</h1>", "tampered.md": b"# Tampered\n\nOriginal delivered bytes.\n",
 }
+
+# What a file card wears, read as drawn: whether it has an end at all, the end's words (Read, View) or the `d` of each
+# glyph path at its end, and the `d` of the file's own glyph ([] beside a photo's thumbnail). `file_card_end` says it in
+# one word against the set.
+FILE_CARD = """card => {
+    const end = card.querySelector('.chat-file-more');
+    const paths = (root, sel) => (root ? [...root.querySelectorAll(sel)] : []).map(p => p.getAttribute('d') || '');
+    return { present: Boolean(end), words: end ? end.textContent.trim() : '', end: paths(end, ':scope > svg > path'),
+        glyph: paths(card, '.chat-file-glyph > svg > path'), thumb: Boolean(card.querySelector('.chat-file-thumb')) };
+}"""
+
+
+def set_glyph(key: str) -> str:
+    """The `d` of one glyph of the shell's set (web/modules/fluent_glyphs.js)."""
+    source = (Path(__file__).resolve().parents[1] / "web" / "modules" / "fluent_glyphs.js").read_text(encoding="utf-8")
+    found = re.search(rf"'{re.escape(key)}': '<path d=\"([^\"]+)\"", source)
+    assert found and found.group(1), key
+    return found.group(1)
+
+
+def file_card_end(facts: dict) -> str:
+    """'Read' or 'View' where the file opens in the reader, 'more' only for exactly the set's More, '' where the card
+    has no end at all (an unavailable file). An end that is present but draws an empty or another glyph is named
+    ('drawn []' for an empty svg), never passed as More. A file's own glyph is exactly the set's document."""
+    if facts["glyph"] != ([] if facts["thumb"] else [set_glyph("document-20-filled")]):
+        return f"file glyph {facts['glyph']}"
+    if not facts.get("present", True):
+        return ""
+    if facts["words"]:
+        return facts["words"] if not facts["end"] else f"words and a glyph {facts['end']}"
+    return "more" if facts["end"] == [set_glyph("more-horizontal-20-regular")] else f"drawn {facts['end']}"
+
 
 READER_STATE = """() => {
     const dialog = document.querySelector('dialog.document-reader[open]');
@@ -74,19 +107,26 @@ READER_STATE = """() => {
 
 
 def _send_files_mock(paths, calls, *, tool="send_file", captions=None):
-    """The mock model's first turn calls the real ``tool`` (``send_file`` or ``send_photo``) once per path."""
+    """The mock model's first turn calls the real ``tool`` (``send_file`` or ``send_photo``) once per path: by its own
+    name where its schema rides the request, else through ``call_tool`` (since #4818 the delivery tools are on-demand,
+    outside the standing seed, and a model calls them that way)."""
     state = {"sent": False}
 
     def handler(request_handler):
         request = json.loads(request_handler.rfile.read(int(request_handler.headers.get("content-length") or 0)))
         names = {entry.get("function", {}).get("name") for entry in request.get("tools") or []}
         message = {"role": "assistant", "content": "The files are delivered."}
-        if not state["sent"] and tool in names:
+        if not state["sent"] and (tool in names or "call_tool" in names):
+
+            def function(path):
+                arguments = {"file_path": str(path), "caption": (captions or {}).get(path.name, "")}
+                if tool in names:
+                    return {"name": tool, "arguments": json.dumps(arguments)}
+                return {"name": "call_tool", "arguments": json.dumps({"name": tool, "arguments": arguments})}
+
             state["sent"] = True
             message = {"role": "assistant", "content": "", "tool_calls": [{
-                "id": f"reader-file-{index}", "type": "function", "function": {
-                    "name": tool, "arguments": json.dumps({"file_path": str(path), "caption": (captions or {}).get(path.name, "")}),
-                },
+                "id": f"reader-file-{index}", "type": "function", "function": function(path),
             } for index, path in enumerate(paths)]}
             calls.extend(path.name for path in paths)
         finish = "tool_calls" if message.get("tool_calls") else "stop"
@@ -251,9 +291,9 @@ def test_delivered_documents_open_in_the_reader_live_and_after_reload(direct_ser
             assert sorted(calls) == sorted(FILES) and sorted(frames) == sorted(FILES)
             assert all(frame["file_base64"] and frame["download_url"].startswith("/api/tasks/") for frame in frames.values())
             artifact = {name: url + frame["download_url"] for name, frame in frames.items()}
-            readable = {name: page.locator(".chat-file-card").filter(has_text=name).locator(".chat-file-more").inner_text()
+            readable = {name: file_card_end(page.locator(".chat-file-card").filter(has_text=name).evaluate(FILE_CARD))
                         for name in FILES}
-            assert readable == {name: ("•••" if name == "page.html" else "Read") for name in FILES}
+            assert readable == {name: ("more" if name == "page.html" else "Read") for name in FILES}
 
             # A delivered frame precedes the model's final answer. Wait for that
             # answer before measuring a fixed scroll offset: while following the

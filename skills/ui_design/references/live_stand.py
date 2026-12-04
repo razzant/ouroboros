@@ -32,8 +32,8 @@ CLI (run with a Python that imports Playwright; Playwright's own browsers unless
          that drew them; a place or view that does not show when pressed is named, not measured under its name. With a draft and frames a second page
          shows the served interface on the same data: every screen it also has is a pair, served then draft, the changed classes are looked for on
          both, and a finding the served page lacks (matched one by one) is marked new. Ouroboros's `ui_look` tool writes SPEC; look() reads its keys.
-  --engine webkit|chromium (default webkit, the owner's macOS app engine; falls back to chromium when WebKit is missing). --executable-path PATH
-  launches exactly that Chromium (Ouroboros's pinned headless shell, as browse_page) and nothing else: no fallback to another engine or build.
+  --engine webkit|chromium (default webkit, the macOS app's engine: Playwright's or, while PLAYWRIGHT_BROWSERS_PATH is unset, the one an app carries
+  beside it; else chromium). --executable-path PATH launches exactly that Chromium (Ouroboros's pinned headless shell, as browse_page), never another.
 Library: from live_stand import Stand; with Stand(theme="dark", width=1440) as s: s.open(); s.nav("settings"); s.shot("x").
 """
 from __future__ import annotations
@@ -214,15 +214,13 @@ class Stand:
     def __init__(self, theme="dark", width=1440, height=900, scale=2, engine="webkit", mutations="ok",
                  out=None, web_root=None, url=None, executable_path=None, sandbox=True, fallback=True, touch=None,
                  keep_intercepted=True, launch_args=(), twin=False):
-        self.theme, self.width, self.height, self.scale, self.engine = theme, width, height, scale, engine
-        self.mutations = mutations
+        self.theme, self.width, self.height, self.scale, self.mutations = theme, width, height, scale, mutations
         self.out = Path(out) if out else Path.cwd() / "live-stand"
         self.out.mkdir(parents=True, exist_ok=True)
         self.web_root = Path(web_root) if web_root else None
         self.url = url or live_url()
         self.executable_path = str(executable_path or "")   # an exact Chromium build: launched alone, never replaced
-        if self.executable_path:
-            self.engine = "chromium"
+        self.engine = "chromium" if self.executable_path else engine
         self.launch_args = [str(arg) for arg in launch_args or ()]   # browse_page's own, for that build
         self.sandbox, self.fallback, self.keep_intercepted = bool(sandbox), bool(fallback), bool(keep_intercepted)
         self.touch = self.width < 700 if touch is None else bool(touch)
@@ -258,19 +256,21 @@ class Stand:
         return self
 
     def _context(self, draft):
-        ctx = self._browser.new_context(viewport={"width": self.width, "height": self.height},
-                                        device_scale_factor=self.scale, color_scheme=self.theme,
-                                        service_workers="block", has_touch=self.touch)
+        ctx = self._browser.new_context(viewport={"width": self.width, "height": self.height}, device_scale_factor=self.scale,
+                                        color_scheme=self.theme, service_workers="block", has_touch=self.touch)
         ctx.route("**/*", lambda route: self._http(route, draft))
         ctx.route_web_socket(re.compile(r".*"), self._ws)
         return ctx
 
     def _launch(self):
         if self.executable_path:   # Ouroboros's pinned headless shell, sandboxed and with browse_page's arguments
-            return self._pw.chromium.launch(headless=True, executable_path=self.executable_path,
-                                            chromium_sandbox=self.sandbox, args=self.launch_args)
+            return self._pw.chromium.launch(headless=True, executable_path=self.executable_path, chromium_sandbox=self.sandbox, args=self.launch_args)
         try:
-            return getattr(self._pw, self.engine).launch()
+            engine, carried = getattr(self._pw, self.engine), None
+            if self.engine == "webkit" and not (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or (wanted := Path(engine.executable_path)).is_file()):
+                # no folder is named and the default one lacks this SDK's build for this host: an app carries it beside the SDK
+                carried = Path(importlib.util.find_spec("playwright").origin).parent.joinpath("driver/package/.local-browsers", *wanted.parts[-2:])
+            return engine.launch(executable_path=carried if carried and carried.is_file() else None)
         except Exception as exc:   # the engine is not installed in this browsers root
             if self.engine == "chromium" or not self.fallback:
                 raise

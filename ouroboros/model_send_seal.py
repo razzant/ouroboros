@@ -223,15 +223,17 @@ def persist_physical_candidate(
     assembly_witnesses = facts.pop('assembly_witnesses', ())
     contribution_input = facts.pop('contribution_input', None)
     notice = facts.get('local_notice')  # the local projection's insertion fact; the manifest keeps it for readers
+    spans = facts.get('system_spans')  # each block's range in a system message sent as one string; kept the same way
     try:
-        layout = verified_layout(candidate, assembly_witnesses, notice=notice)
+        layout = verified_layout(candidate, assembly_witnesses, notice=notice, spans=spans)
     except Exception:  # only these optional, effect-free projections are guarded
         log.debug('Context assembly observations could not be bound', exc_info=True)
         layout = []
     contributions = None
     if contribution_input is not None:
         try:
-            contributions = verified_contributions(candidate, contribution_input, notice=notice)
+            contributions = verified_contributions(candidate, contribution_input, notice=notice,
+                                                   joined=facts.get('joined_turns'))  # rows a strict copy made
         except Exception:
             log.debug('Context contribution observations could not be bound', exc_info=True)
             contributions = {'status': 'unavailable'}

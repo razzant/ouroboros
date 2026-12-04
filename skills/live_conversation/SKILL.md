@@ -1,7 +1,7 @@
 ---
 name: live_conversation
 description: Talk with Ouroboros using this room's ordinary memory, tools and controls.
-version: 0.1.51
+version: 0.1.53
 type: extension
 runtime: python3
 entry: plugin.py
@@ -31,6 +31,7 @@ key does not turn on calls; an unavailable selection is never replaced. The
 selected catalog supplies models, voices, supported controls, privacy and
 memory-window facts. Call instructions and engine choices apply to the next call.
 Microphone, speaker, camera and echo/noise/gain choices stay on this client and apply live.
+On a slow upload the voice comes first: a shown screen or camera reaches the voice smaller, or pauses, so speech does not wait behind it. The call says "Screen reduced · slow upload" or "Screen paused · slow upload", the voice is told, and the full picture returns when the line allows.
 Leaving the settings form ends a short device test. It does not end a call.
 
 Talk occupies Send while the composer is empty. Text or a file restores Send;
@@ -47,10 +48,15 @@ time cap or per-call reserve. The driver uses only LiveHost, greets once through
 Respond, and renews at a quiet boundary. Its call-local tools remember BCP-47
 recognition languages per owner/Presence binding and end after goodbye playback.
 A session that offers `update_languages` takes a newly recorded list in place
-and its tool result says what recognition took; one that declares
+and its tool result says what recognition took (on OpenAI a code the transcriber
+refuses is answered once with detection, which the result says too); one whose
+setup could not take the list it opened with names what recognition holds instead
+in `recognition_held` (`()` for detection), which the call records beside the
+unchanged list (any fresh connection would answer it the same, so the list waits
+for none); one that declares
 `languages_take_effect = "next_connection"` gets no renewal for it: the list waits
-for its next fresh connection or call, and a native resume keeps the list its
-session was created with. Otherwise, or when the engine refuses an update or it
+for its next fresh connection or call, and a native resume keeps the recognition
+its session holds. Otherwise, or when the engine refuses an update or it
 is withdrawn unsent, a renewal at the next quiet moment applies the list; an
 update written and never acknowledged switches to a fresh connection at once
 (the withheld-result refit), since everything behind it waits on that socket.

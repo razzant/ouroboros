@@ -10,6 +10,7 @@ from tests._first_contact import ANSWER, _episode, _run
 from tests.system_e2e.harness import ScriptedStubModel, StubHttpError
 
 ROOMS, PAGES = 4, 30
+OWNER_WORDS = "OWNER-WORDS: read the proof file."
 
 
 class Numberless(ScriptedStubModel):
@@ -37,7 +38,7 @@ class Numberless(ScriptedStubModel):
             refused = turn == 0 or turn > 0 and not self.holds(self.main, raw)
             self.main.append({"raw": raw, "status": 400 if refused else 200, "map": "## Body map\\n" in text, "parts": "## Body map (parts and addresses)" in text,
                               "tellings": text.count("settled mock topic"), "pages": text.count("The whole page of topic"),
-                              "owner": text.count("OWNER-WORDS"), "facts": text.count("[CONTEXT_FACTS]")})
+                              "owner": text.count(OWNER_WORDS), "facts": text.count("[CONTEXT_FACTS]")})
             if refused:
                 raise StubHttpError(400, "refused")
         result = super()._completion(body)
@@ -76,31 +77,36 @@ def _live(tmp_path, monkeypatch, *, pages, accepted, holds):
         proof.write_text("PROOF " * 400, encoding="utf-8")
         if pages:
             _lay_pages(seed.drive, pages)
-        seed.task["text"] = "OWNER-WORDS: read the proof file."
+        seed.task["text"] = OWNER_WORDS
         repo = seed.tools._ctx.repo_dir
         env = SimpleNamespace(repo_dir=repo, drive_root=seed.drive, repo_path=lambda p: repo / p,
                               drive_path=lambda p: seed.drive / p)
         seed.plan = seed.tools._ctx.context_fit_plan = context.build_context_fit_plan(
             env, Memory(drive_root=seed.drive, repo_dir=repo), seed.task, lambda: "", ctx=seed.tools._ctx,
             preferred_mode="max", tool_schemas=initial_tool_schemas(seed.tools, context_mode="max"), tool_registry=seed.tools)
-        text, _usage, _trace = _run(seed)
+        _text, usage, _trace = _run(seed)
     print(json.dumps(server.main))
-    return server.main, str(text)
+    return server, usage
 
 
 @pytest.mark.parametrize("priced", [True, False], ids=["priced", "facts-unpriced-control"])
 def test_the_retry_pays_its_own_facts_row_out_of_memory(tmp_path, monkeypatch, priced):
     """#4207: the accepted size sizes the refusal's goal. The facts row the retry appends is inside it, so the first
-    retry fits a provider that holds exactly that goal; the control without its price sends one request more."""
+    retry fits a provider that holds exactly that goal; the control without its price sends one request more. Since
+    #4818 the pending clock row is the same bound's second price of the retry's own rows: the control drops both."""
     if not priced:
+        from ouroboros import send_clock
+
         measure = loop_round_limits._measure_trial_candidate
         monkeypatch.setattr(loop_round_limits, "_measure_trial_candidate", lambda *a, facts_cost=False, **kw: (
             (measure(*a, **kw), 0) if facts_cost else measure(*a, **kw)))
+        monkeypatch.setattr(send_clock, "pending_clock_row_tokens", lambda *_a, **_kw: 0)
 
     def holds(main, raw):  # the accepted size less its return-after-fold eighth, and the estimators' own rounding
         return raw <= main[0]["raw"] - main[0]["raw"] // 8 + 64
 
-    main, _text = _live(tmp_path, monkeypatch, pages=PAGES, accepted=1, holds=holds)
+    server, _usage = _live(tmp_path, monkeypatch, pages=PAGES, accepted=1, holds=holds)
+    main = server.main
     assert [row["status"] for row in main[:3]] == [200, 400, 200 if priced else 400], main
     assert (len(main) == 3) is priced
     assert main[2]["tellings"] == ROOMS * PAGES and main[2]["map"] and 0 < main[2]["pages"] < ROOMS * PAGES
@@ -109,12 +115,39 @@ def test_the_retry_pays_its_own_facts_row_out_of_memory(tmp_path, monkeypatch, p
 
 def test_a_request_nothing_can_shorten_enough_is_never_sent_twice_unchanged(tmp_path, monkeypatch):
     """The neighbour: no memory to fold and a provider that holds nothing. Each send is smaller than the one it follows,
-    the passes earn at most one each, and the work ends by itself."""
-    main, _text = _live(tmp_path, monkeypatch, pages=0, accepted=1, holds=lambda main, raw: False)
+    only the two refusal passes earn retries, and the work ends by itself."""
+    from ouroboros import loop_model_call
+
+    recover, apply_pass = loop_model_call._recover_context_overflow, loop_model_call._apply_refusal_pass
+    stage, retries = (), []
+
+    def observe_recovery(*args, prepared="", **kwargs):
+        nonlocal stage
+        stage = (prepared,) if prepared else ()
+        return recover(*args, prepared=prepared, **kwargs)
+
+    def observe_pass(ctx, steps, *args, **kwargs):
+        nonlocal stage
+        stage = steps
+        return apply_pass(ctx, steps, *args, **kwargs)
+
+    def holds(_main, _raw):
+        retries.append(stage)
+        return False
+
+    monkeypatch.setattr(loop_model_call, "_recover_context_overflow", observe_recovery)
+    monkeypatch.setattr(loop_model_call, "_apply_refusal_pass", observe_pass)
+    server, usage = _live(tmp_path, monkeypatch, pages=0, accepted=1, holds=holds)
+    main = server.main
     refused = [row["raw"] for row in main[1:]]
-    assert main[0]["status"] == 200 and all(row["status"] == 400 for row in main[1:])
-    assert refused == sorted(set(refused), reverse=True) and len(refused) == 4, refused
+    assert [row["status"] for row in main] == [200, 400, 400, 400], main
+    assert refused == sorted(set(refused), reverse=True), refused
+    # On this fixed route, no prepared step earns a send before these two passes.
+    assert retries == [("host_copies", "bodies", "floor"), ("books", "unseen_bodies")], (retries, main)
+    assert main[2]["map"] and main[3]["parts"] and not main[3]["map"], main
     assert all(row["owner"] for row in main)
+    assert len(server.calls) == 1, server.kinds()  # only the initial tool call was answered, no tool-less final send
+    assert usage["execution_status"] == "infra_failed" and usage["_last_llm_error_kind"] == "context_overflow"
 
 
 @pytest.mark.parametrize("fresh_chars,walks", [(2_000, 1), (6_000, 2)], ids=["already-paid", "larger-refresh"])
@@ -162,6 +195,11 @@ def test_address_steps_and_memory_share_the_refused_input_bound(tmp_path, monkey
     assert (host[0], body[0]) == ("host_copies", "bodies") and host[2] == body[1]
     assert len(floor.seen) == walks
     growth = memory_costs[0] - address_costs[-1]
-    assert floor.seen == ([slack, slack + growth] if growth > 0 else [slack])
+    # Main's pending clock row is priced into memory's own bound beside the refresh (#4818).
+    from ouroboros.send_clock import pending_clock_row_tokens
+    clock = pending_clock_row_tokens(getattr(ctx.tools._ctx, "task_metadata", None), task_type=getattr(ctx, "task_type", ""))
+    assert floor.seen == ([slack, slack + growth + clock] if growth > 0 else [slack])
     sent = loop_round_limits._measure_trial_candidate(ctx, list(ctx.messages))
-    assert sent.measurement.estimated_input_tokens == bound + min(0, growth)
+    # A refresh that grew walks memory again, so the request with its clock row lands on the bound; one that shrank
+    # leaves more room than that row takes and no second walk.
+    assert sent.measurement.estimated_input_tokens + (clock if growth > 0 else 0) == bound + min(0, growth)

@@ -87,11 +87,14 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
     its rest inside the notice that opens the task's user item: every lane's layout, given the insertion fact its
     sender stamped, locates C there, both ranges rejoined by the blank line that joined them; a C with no head is
     located inside the notice whole. A room record that quotes the notice's end line does not move the range, nor
-    does the task's shape. Without the fact the same bytes hold no notice, so C's rest is located nowhere."""
+    does the task's shape. Without the fact the same bytes hold no notice, so C's rest is located nowhere. The
+    person's own server on /v1 is sent that system item as one string: given where its sender put each block
+    (``system_spans``) every block is located in it, each at its own range; without them only C."""
     from ouroboros.context_assembly_trace import prepared_inventory, verified_layout
     from ouroboros.llm import LLMClient
     from ouroboros.llm_messages import project_local_system_prefix
     from ouroboros.llm_ollama_wire import native_messages
+    from ouroboros.llm_openai_compatible import project_route_system
 
     for head in ((HostSection('knowledge_index', 'Knowledge'),), ()):
         core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text',
@@ -105,16 +108,29 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
         canonical = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
                      {'role': 'user', 'content': copy.deepcopy(words)}]
         local, _moved, notice = project_local_system_prefix(canonical)
+        routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+        v1 = project_route_system(routed, canonical)
         target, built = LLMClient.__new__(LLMClient)._build_local_candidate(canonical, None, 512, 'auto')
-        lanes = {'/v1': (local, notice), 'Ollama': (native_messages(local, notice=notice), notice),
-                 'built-in': (built['messages'], target['wire_layout']['notice'])}
-        for lane, (messages, fact) in lanes.items():
+        stamped = routed['wire_layout']
+        assert stamped['notice'] == {**notice, 'stable_blocks': len(blocks) - 1}  # C's head is the range after them
+        lanes = {'blocks': (local, notice, None), '/v1': (v1, stamped['notice'], stamped['system_spans']),
+                 'Ollama': (native_messages(local, notice=notice), notice, None),
+                 'built-in': (built['messages'], target['wire_layout']['notice'], None)}
+        assert isinstance(v1[0]['content'], str) and v1[1] == local[1]
+        for lane, (messages, fact, spans) in lanes.items():
             candidate = {'messages': messages}
-            assert verified_layout(candidate, layout)[-1]['status'] == 'position_unverified', lane
-            found = verified_layout(candidate, layout, notice=fact)
+            assert verified_layout(candidate, layout, spans=spans)[-1]['status'] == 'position_unverified', lane
+            found = verified_layout(candidate, layout, notice=fact, spans=spans)
             assert [block['status'] for block in found][-1] == 'located', (lane, head, found)
-            if lane == '/v1':
+            if lane in ('blocks', '/v1'):
                 assert [block['status'] for block in found] == ['located'] * 4, found
+            if lane == '/v1':  # one string: without where its sender put each block, only C is located in it
+                unplaced = verified_layout(candidate, layout, notice=fact)
+                assert [block['status'] for block in unplaced] == ['position_unverified'] * 3 + ['located'], unplaced
+                placed = [row['prepared_text'] for row in found[:3]]
+                assert {span['path'] for span in placed} == {'$.messages[0].content'}, placed
+                assert [v1[0]['content'][span['start_char']:span['end_char']] for span in placed] == [
+                    block['text'] for block in blocks[:3]]
             span, rest = found[-1]['prepared_text'], found[-1].get('continued_text')
             joined = _at(candidate, span['path'])[span['start_char']:span['end_char']]
             if rest is not None:
@@ -122,7 +138,8 @@ def test_a_local_send_locates_c_across_the_system_and_the_notice(room, words):
             assert joined == blocks[-1]['text'] and (rest is not None) is bool(head), (lane, head)
             assert span['path'].startswith('$.messages[0]' if head else '$.messages[1]'), (lane, span)
             inventory = prepared_inventory(candidate, found)
-            assert inventory['fields'][0]['items_with_origin'] == (2 if lane == '/v1' or head else 1), (lane, inventory)
+            assert inventory['fields'][0]['items_with_origin'] == (2 if lane in ('blocks', '/v1') or head else 1), (
+                lane, inventory)
 
 
 @pytest.mark.parametrize("words", ["Where did the attachment go?", [{"type": "text", "text": "Where did the attachment go?"}]])
@@ -352,8 +369,11 @@ def test_the_hosts_own_notice_part_takes_none_of_the_parts_the_report_reads(text
 def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monkeypatch):
     """The local sender's insertion fact rides the per-call target (``wire_layout``) into the attempt's request and the
     sealed manifest (``llm_attempt._candidate_before_dispatch``), where the report locates C's rest inside the notice.
-    The same bytes dispatched without that fact report no notice."""
+    The same bytes dispatched without that fact report no notice. The person's own server's send, its system item one
+    string, carries where each block lies in it (``system_spans``) the same way, and every block is located there;
+    without them none is but C."""
     from ouroboros.llm_messages import project_local_system_prefix
+    from ouroboros.llm_openai_compatible import project_route_system
     from ouroboros.observability import read_call_manifest_ref
     from tests._context_reports import _target
 
@@ -369,25 +389,337 @@ def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monk
     layout = []
     blocks = _system_blocks(core, governance, 'Story', 'This room', 'max', trace=lambda live: layout.extend(
         layout_witnesses(core, governance, {}, (), live, story_whole=True, room_pieces=[])))
-    sent, moved, notice = project_local_system_prefix([
-        {'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
-        {'role': 'user', 'content': 'My input'}])
+    canonical = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+                 {'role': 'user', 'content': 'My input'}]
+    sent, moved, notice = project_local_system_prefix(canonical)
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    folded = project_route_system(routed, canonical)
     fit = PhysicalAttemptContext(profile='owner_max', rendered_mode='max', measurement_basis='cold_estimate',
         route_fp='', round_id='1', target_total_tokens=None, capacity_total_tokens=None, context_target_miss=False,
         automatic_pass_used=False, assembly_witnesses=tuple(layout))
-    for stamped in (True, False):
-        target = {**_target(), **({'wire_layout': {'local_stable_prefix': True, 'moved_blocks': moved, 'notice': notice}}
-                                  if stamped else {})}
+    for messages, shape in ((sent, {'local_stable_prefix': True, 'moved_blocks': moved, 'notice': notice}),
+                            (folded, routed['wire_layout'])):
+        for stamped in (True, False):
+            target = {**_target(), **({'wire_layout': shape} if stamped else {})}
+            with usage_accounting.bind_physical_attempt_context(fit):
+                attempt = _dispatch(root, 'sealed-test', target=target,
+                                    payload={'model': 'gpt-x', 'messages': copy.deepcopy(messages), 'tools': []})
+            facts, _request = context_attempt_reader.read_attempt(root, 'sealed-test', attempt['attempt_id'],
+                                                                  report_facts=True)
+            manifest = read_call_manifest_ref(root, attempt['candidate_manifest_ref'], task_id='sealed-test')
+            assert manifest.get('local_notice') == (shape['notice'] if stamped else None)
+            assert manifest.get('system_spans') == (shape.get('system_spans') if stamped else None)
+            statuses = [block['status'] for block in facts['assembly_source_map']]
+            unplaced = 'position_unverified' if messages is folded else 'located'  # the blocks before C, unstamped
+            assert statuses == (['located'] * len(blocks) if stamped
+                                else [unplaced] * (len(blocks) - 1) + ['position_unverified']), statuses
+            if stamped:
+                assert facts['assembly_source_map'][-1]['continued_text']['path'] == '$.messages[1].content'
+    assert isinstance(folded[0]['content'], str) and len(routed['wire_layout']['system_spans']) == len(blocks)
+    assert routed['wire_layout']['notice'] == {**notice, 'stable_blocks': len(blocks) - 1}
+
+
+def _boundary_view(stable, head, common='A'):
+    """One start's system rows and witnesses: the governance block ``common``, a stable block ``stable``, and C whose
+    head is ``head`` and whose rest is the room (``capture_system_projection``)."""
+    core = ContextCore(base_prompt=common, bible_md='', body_map='', development_md='', semi_stable_text='',
+                       dynamic_text='', user_content_json='"task"',
+                       semi_stable_sections=(HostSection('identity', stable),),
+                       dynamic_head_sections=(HostSection('knowledge_index', head),))
+    blocks, facts = capture_system_projection(core, (common,), '', 'R', 'max', {}, (), True, shown=None, facts={})
+    rows = [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+            {'role': 'user', 'content': 'task'}]
+    return rows, projection_fields(blocks, facts)['assembly_witnesses']
+
+
+def _layout_of(messages, witnesses, layout):
+    """``verified_layout`` of ``messages`` with the facts their sender stamped (``wire_layout``)."""
+    from ouroboros.context_assembly_trace import verified_layout
+
+    return verified_layout({'messages': messages}, witnesses, notice=layout.get('notice'),
+                           spans=layout.get('system_spans'))
+
+
+def _view(*, handbook='', identity='', head='', room='R'):
+    """One start's rows and witnesses as Main sends them (``ContextFitProjection.system_message``): the governance
+    block ``A``, a required handbook ``handbook`` (D), an identity block ``identity`` (B) and C, whose head is
+    ``head`` and whose rest is ``room``; an empty part renders nothing."""
+    import json
+
+    from ouroboros.context_fit import ContextFitProjection
+
+    core = ContextCore(base_prompt='A', bible_md='', body_map='', development_md=handbook, semi_stable_text='',
+                       dynamic_text='', user_content_json='"task"', development_required=bool(handbook),
+                       semi_stable_sections=(HostSection('identity', identity),) if identity else (),
+                       dynamic_head_sections=(HostSection('knowledge_index', head),) if head else ())
+    blocks, facts = capture_system_projection(core, ('A', handbook), '', room, 'max', {}, (), True, shown=None, facts={})
+    projection = ContextFitProjection('max', json.dumps(blocks), 1, 1, 1.0, **projection_fields(blocks, facts))
+    return [projection.system_message(), {'role': 'user', 'content': 'task'}], projection.assembly_witnesses
+
+
+def test_a_view_from_before_a_moved_boundary_claims_none_of_its_neighbours_text(tmp_path, monkeypatch):
+    """Between two builds the boundary between the stable block and C's head moved: ``B`` and ``X\\n\\nH`` became
+    ``B\\n\\nX`` and ``H``. The person's own server is sent ``A\\n\\nB\\n\\nX\\n\\nH`` with each block's range recorded.
+    Sealed against the earlier view's witnesses, C's head is its own block's whole range or nothing: the earlier C is
+    not located over the ``X`` this send's stable block holds, where a suffix of the string would place it (Astra,
+    sys-r1). Sealed against the current witnesses, every block is located at its own range."""
+    from ouroboros.llm_openai_compatible import project_route_system
+    from ouroboros.observability import read_call_manifest_ref
+    from tests._context_reports import _target
+
+    root = tmp_path / 'moved'
+    monkeypatch.setenv('OUROBOROS_DATA_DIR', str(root))
+    monkeypatch.setenv('OUROBOROS_SETTINGS_PATH', str(root / 'settings.json'))
+    monkeypatch.setattr(usage_accounting, 'estimate_cost_optional', lambda *args, **kwargs: 0.01)
+    _earlier_rows, earlier = _boundary_view('B', 'X\n\nH')
+    rows, current = _boundary_view('B\n\nX', 'H')
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    assert sent[0]['content'] == 'A\n\nB\n\nX\n\nH'
+    assert routed['wire_layout']['system_spans'] == [[0, 1, 'A'], [3, 7, 'B'], [9, 10, 'C']]
+    sealed = {}
+    for name, witnesses in (('current', current), ('earlier', earlier)):
+        fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False,
+                                     assembly_witnesses=tuple(witnesses))
         with usage_accounting.bind_physical_attempt_context(fit):
-            attempt = _dispatch(root, 'sealed-test', payload={'model': 'gpt-x', 'messages': copy.deepcopy(sent), 'tools': []},
-                                target=target)
-        facts, _request = context_attempt_reader.read_attempt(root, 'sealed-test', attempt['attempt_id'], report_facts=True)
-        manifest = read_call_manifest_ref(root, attempt['candidate_manifest_ref'], task_id='sealed-test')
-        assert manifest.get('local_notice') == (notice if stamped else None)
-        last = facts['assembly_source_map'][-1]
-        assert last['status'] == ('located' if stamped else 'position_unverified'), last
-        if stamped:
-            assert last['continued_text']['path'] == '$.messages[1].content'
+            attempt = _dispatch(root, 'moved', target={**_target(), 'wire_layout': routed['wire_layout']},
+                                payload={'model': 'gpt-x', 'messages': copy.deepcopy(sent), 'tools': []})
+        manifest = read_call_manifest_ref(root, attempt['candidate_manifest_ref'], task_id='moved')
+        sealed[name] = manifest['assembly_source_map']
+        assert sealed[name] == _layout_of(sent, witnesses, routed['wire_layout'])
+    assert [block['status'] for block in sealed['current']] == ['located'] * 3
+    assert sealed['current'][-1]['prepared_text'] == {'path': '$.messages[0].content', 'start_char': 9, 'end_char': 10}
+    assert [block['status'] for block in sealed['earlier']] == ['located', 'position_unverified', 'position_unverified']
+
+
+@pytest.mark.parametrize("bad", ["one edge", "text edges", "reversed", "past the end", "missing", "negative", "floats"])
+def test_a_malformed_block_range_locates_nothing_and_keeps_the_rest_of_the_map(bad):
+    """A recorded range that is not two whole numbers inside the joined string locates its block nowhere: no negative
+    positions, and no error that would empty the whole map at the seal; the other blocks keep their ranges (Neon,
+    sys-r1)."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    rows, witnesses = _boundary_view('B', 'H')
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    size = len(sent[0]['content'])
+    span = {'one edge': [0], 'text edges': ['0', '1'], 'reversed': [1, 0], 'past the end': [0, size + 1],
+            'missing': None, 'negative': [-size, 1 - size], 'floats': [0.0, 1.0]}[bad]
+    layout = {**routed['wire_layout'], 'system_spans': [span, *routed['wire_layout']['system_spans'][1:]]}
+    found = _layout_of(sent, witnesses, layout)
+    assert [block['status'] for block in found] == ['position_unverified', 'located', 'located'], found
+    assert all(row['prepared_text']['start_char'] >= 0 for row in found if row['status'] == 'located')
+
+
+def test_the_first_block_of_the_joined_string_is_located_only_at_its_own_range():
+    """The first block of the one string the person's own server is sent lies at its recorded range, as every other
+    block does, never at the whole string: a view from before whose first block hashes that whole string locates it
+    nowhere and leaves B and C their ranges, and a lone block's malformed range locates it nowhere; the whole string
+    as a carrier located both (Astra, sys-r2). The current view locates every block, a lone block at its range."""
+    from ouroboros.context_assembly_trace import source_rows
+    from ouroboros.llm_messages import BLOCK_ROLE_KEY
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    def joined(rows):
+        routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+        return project_route_system(routed, rows), routed['wire_layout']
+
+    rows, current = _boundary_view('B', 'H')
+    sent, layout = joined(rows)
+    assert sent[0]['content'] == 'A\n\nB\n\nH' and layout['system_spans'] == [[0, 1, 'A'], [3, 4, 'B'], [6, 7, 'C']]
+    _earlier_rows, earlier = _boundary_view('B', 'H', common=sent[0]['content'])
+    found = {name: [block['status'] for block in _layout_of(sent, witnesses, layout)]
+             for name, witnesses in (('current', current), ('earlier', earlier))}
+    assert found == {'current': ['located'] * 3, 'earlier': ['position_unverified', 'located', 'located']}, found
+    lone, layout = joined([{'role': 'system', 'content': [{'type': 'text', 'text': 'A', BLOCK_ROLE_KEY: 'A'}]},
+                           {'role': 'user', 'content': 'task'}])
+    witness = [source_rows('A', 0, [{'family': 'governance', 'form': 'rendered', 'start': 0, 'chars': 1}], role='A')]
+    found = [_layout_of(lone, witness, {**layout, 'system_spans': spans})[0]
+             for spans in ([[0, 1, 'A']], [[-1, 1, 'A']], [[0, 1]])]  # a range with no recorded role locates nothing
+    assert layout == {'system_spans': [[0, 1, 'A']]} and [row['status'] for row in found] == [
+        'located', 'position_unverified', 'position_unverified'], found
+
+
+@pytest.mark.parametrize('case', ['changed', 'unchanged', 'all moved'])
+def test_c_is_located_only_at_this_sends_own_c(case):
+    """C's head lies at this send's own C: after the stable blocks its notice counts (``stable_blocks``), at the end of
+    the one string; C moved whole has no head there. A stable block added since an earlier view, reading like that
+    view's head, never becomes its C (Astra, sys-r3); the earlier C is located only where this send's C holds its very
+    bytes, as when the two sends are byte-identical. The current view locates every block."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    def joined(rows):
+        routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+        return project_route_system(routed, rows), routed['wire_layout']
+
+    head = {'changed': 'Q', 'unchanged': 'H', 'all moved': ''}[case]
+    rows, current = _boundary_view('H', head)
+    earlier_rows, earlier = _boundary_view('', 'H', common='A\n\nH' if case == 'unchanged' else 'A')
+    sent, layout = joined(rows)
+    assert sent[0]['content'] == 'A\n\nH' + (f'\n\n{head}' if head else '')
+    if case == 'unchanged':  # the earlier view's send is these very bytes
+        assert joined(earlier_rows)[0] == sent
+    found = {name: _layout_of(sent, witnesses, layout) for name, witnesses in (('current', current), ('earlier', earlier))}
+    assert [block['status'] for block in found['current']] == ['located'] * 3, found['current']
+    own = found['current'][-1]['prepared_text']
+    assert own['path'] == ('$.messages[1].content' if case == 'all moved' else '$.messages[0].content'), own
+    assert found['earlier'][-1].get('prepared_text') == (own if case == 'unchanged' else None), found['earlier']
+    assert layout['notice']['stable_blocks'] == 2
+
+
+def test_a_block_of_an_earlier_view_is_never_located_in_another_blocks_range():
+    """In the one string, a stable block lies only before the stable blocks this send's notice counts, never at C's
+    head, and C never whole at a stable block's range: an earlier view's stable block reading like this send's head,
+    and an earlier C reading like this send's stable block, are located nowhere (sys-r3, the class Astra's case
+    belongs to). The current view locates every block."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    found = {}
+    for name, (now, before) in {'stable at the head': (('', 'H'), ('H', 'Q')),
+                                'C at a stable block': (('X\n\nR', 'Q'), ('', 'X'))}.items():
+        rows, current = _boundary_view(*now)
+        _earlier_rows, earlier = _boundary_view(*before)
+        routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+        sent = project_route_system(routed, rows)
+        found[name] = [[block['status'] for block in _layout_of(sent, witnesses, routed['wire_layout'])]
+                       for witnesses in (current, earlier)]
+    assert found == {'stable at the head': [['located'] * 2, ['located', 'position_unverified', 'position_unverified']],
+                     'C at a stable block': [['located'] * 3, ['located', 'position_unverified']]}, found
+
+
+@pytest.mark.parametrize('case', ['repeated', 'tail only'])
+def test_the_notice_holds_a_whole_c_only_where_c_moved_whole(case):
+    """While C's head still ends the one string (its notice counts fewer stable blocks than the string has ranges),
+    the notice holds C's rest alone: an earlier C that reads like that rest is located nowhere, also where a stable
+    block repeats it and so left the notice its only candidate (Astra, sys-r4: 257aeb79 then confirmed it). The
+    current view locates every block, C across the string and the notice."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    rows, current = _view(identity='R' if case == 'repeated' else '', head='H')
+    _earlier_rows, earlier = _view(head='R', room='')
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    assert sent[0]['content'] == ('A\n\nR\n\nH' if case == 'repeated' else 'A\n\nH')
+    found = {name: _layout_of(sent, witnesses, routed['wire_layout'])
+             for name, witnesses in (('current', current), ('earlier', earlier))}
+    assert [block['status'] for block in found['current']] == ['located'] * len(current), found['current']
+    assert found['current'][-1]['continued_text']['path'] == '$.messages[1].content'
+    assert found['earlier'][-1]['status'] == 'position_unverified', found['earlier']
+
+
+@pytest.mark.parametrize('case', ['identity to development', 'development to identity', 'nothing moved'])
+def test_a_block_is_located_only_in_the_role_this_send_records_beside_its_range(case):
+    """Each range of the one string carries the role its assembler gave the block there (``system_spans``: A, D, B or
+    C), and a witness is located at a range only in that same role: an earlier identity block (B) whose bytes and
+    index a required handbook (D) now holds, or the reverse, and an earlier C whose index names today's B where
+    nothing moved, are located nowhere (Astra, sys-r4). The current view locates every block in its own role."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    before, now, family, roles = {
+        'identity to development': (dict(identity='H', head='C'), dict(handbook='H', head='C'), 'identity', 'ADC'),
+        'development to identity': (dict(handbook='H', head='C'), dict(identity='H', head='C'), 'development', 'ABC'),
+        'nothing moved': (dict(head='H', room=''), dict(identity='H', room=''), 'knowledge_index', 'ABC')}[case]
+    rows, current = _view(**now)
+    _earlier_rows, earlier = _view(**before)
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    found = {name: _layout_of(sent, witnesses, routed['wire_layout'])
+             for name, witnesses in (('current', current), ('earlier', earlier))}
+    assert [block['status'] for block in found['current']] == ['located'] * len(current), found['current']
+    old = next(block for block in found['earlier'] if any(group['family'] == family for group in block['groups']))
+    assert old['status'] == 'position_unverified', found['earlier']
+    assert [span[2] for span in routed['wire_layout']['system_spans']] == list(roles)
+
+
+@pytest.mark.parametrize('form', ['quoted notice', 'quoted notice as a text part', 'separate system message'])
+def test_a_joined_send_holds_its_blocks_only_in_its_string_and_its_declared_notice(form):
+    """Where the sender joined the system blocks into one string and recorded their ranges, nothing after that string
+    carries one of them but the notice its insertion fact declares: a task that quotes an earlier view's cloud notice,
+    as a string or as a text part, and a separate system message after the joined one hold no block. The current view
+    keeps B at its range of the string (Astra, sys-r5: the earlier C was located inside the owner's words or in that
+    second system message, and the real B lost its range to it)."""
+    from ouroboros.llm_openai_compatible import project_route_system
+
+    older_rows, older = _view(head='H', room='')
+    rows, current = _view(identity='H', room='')
+    if form == 'separate system message':
+        rows.insert(1, {'role': 'system', 'content': 'H'})
+    else:
+        quote = split_leading_system_prefix(older_rows)[0][1]['content']  # the notice an earlier cloud send carried
+        rows[1] = {'role': 'user', 'content': quote if form == 'quoted notice' else [{'type': 'text', 'text': quote}]}
+    routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+    sent = project_route_system(routed, rows)
+    assert sent[0]['content'] == 'A\n\nH\n\n' and 'notice' not in routed['wire_layout']
+    found = {name: _layout_of(sent, witnesses, routed['wire_layout'])
+             for name, witnesses in (('current', current), ('earlier', older))}
+    assert [block['status'] for block in found['current']] == ['located'] * len(current), found['current']
+    assert found['current'][1]['prepared_text'] == {'path': '$.messages[0].content', 'start_char': 3, 'end_char': 4}
+    assert [block['status'] for block in found['earlier']] == ['located', 'position_unverified'], found['earlier']
+
+
+def test_an_alternating_send_locates_no_row_it_joined_and_every_other_row_at_its_own_place():
+    """The copy a strict chat template is sent once it refused the turn order (``llm_messages.alternating_turns``)
+    joins a user row with the user row after it, the send's clock line with the last user row, and puts a one-space
+    answer before a user row that follows a tool round. Its system string and the notice its insertion fact declares
+    hold every block where the ordinary copy holds them; a row it joined is located nowhere, the task the notice opened
+    too once the first send's clock line joins it; every other row is located at its own place in that copy, never at
+    a joined turn or a bridge."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_assembly_trace import bind_contribution_input, note_contribution, verified_contributions
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+    from ouroboros.llm_messages import alternating_turns, project_wire_messages
+    from ouroboros.llm_openai_compatible import project_route_system
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+    from ouroboros.send_clock import MainSendClock, SendClockPolicy, stamp_clock_note
+
+    rows, witnesses = _view(handbook='D', identity='B', head='H', room='R')
+
+    def round_(n, *after):
+        call = {'id': f'c{n}', 'type': 'function', 'function': {'name': 'f', 'arguments': '{}'}}
+        return [{'role': 'assistant', 'content': None, 'tool_calls': [call]},
+                {'role': 'tool', 'tool_call_id': f'c{n}', 'content': f'result {n}'}, *after]
+
+    def typed(kind, text):
+        return {'role': 'user', HOST_CONTEXT_KIND_KEY: kind, 'content': text}
+
+    facts = {'role': 'user', 'content': 'round facts'}
+    later = [*rows, *round_(1, facts, typed('owner_words', 'the words')), *round_(2, typed('return_facts', 'back')),
+             *round_(3, typed('reply_citation', 'cited'))]
+    found = {}
+    for name, canonical in (('first', rows), ('later', later)):
+        slot = SimpleNamespace()  # a bind retires the notes of rows it does not hold
+        note_contribution(slot, rows[1], 'attachment_manifest', form='opening_input', observation={'manifest_items': 1})
+        note_contribution(slot, facts, 'place_arrival', form='containing_row')
+        fit = PhysicalAttemptContext('owner_max', 'max', 'cold_estimate', '', '', None, None, False, False)
+        fit = bind_contribution_input(fit, {'messages': canonical}, canonical, slot)
+        for strict in (False, True):
+            routed = {'provider': 'openai-compatible', 'base_url': 'http://127.0.0.1:8080/v1'}
+            sent, fact = project_route_system(routed, canonical), None
+            if strict:  # the send copy's turns joined as the route's verdict asks (``_build_remote_kwargs``)
+                sent, fact = alternating_turns(sent)
+            with MainSendClock(SendClockPolicy()).bound():
+                messages = stamp_clock_note({'messages': project_wire_messages(sent)}, alternating=strict)['messages']
+            layout = routed['wire_layout']
+            entries = verified_contributions({'messages': messages}, fit.contribution_input, notice=layout['notice'])
+            found[name, strict] = (fact, _layout_of(messages, witnesses, layout),
+                                   [(row['family'], row.get('path', row['status'])) for row in entries['entries']])
+    for name in ('first', 'later'):
+        assert found[name, True][1] == found[name, False][1], name
+        assert [block['status'] for block in found[name, True][1]] == ['located'] * len(witnesses), found[name, True]
+    assert [found[name, True][0] for name in ('first', 'later')] == [
+        {'user_merges': 0, 'assistant_merges': 0, 'joined': [], 'bridges': []},
+        {'user_merges': 1, 'assistant_merges': 0, 'joined': [5], 'bridges': [4, 8, 12]}]
+    assert found['first', False][2] == [('attachment_manifest', '$.messages[1]')]
+    assert found['first', True][2] == [('attachment_manifest', 'position_unverified')]
+    at = [f'$.messages[{i}]' for i in range(14)]
+    assert found['later', False][2] == [
+        ('attachment_manifest', at[1]), ('tool_result', at[3]), ('place_arrival', at[4]), ('protected_input', at[5]),
+        ('tool_result', at[7]), ('return_context', at[8]), ('tool_result', at[10]), ('reply_context', at[11])]
+    assert found['later', True][2] == [
+        ('attachment_manifest', at[1]), ('tool_result', at[3]), ('place_arrival', 'position_unverified'),
+        ('protected_input', 'position_unverified'), ('tool_result', at[7]), ('return_context', at[9]),
+        ('tool_result', at[11]), ('reply_context', 'position_unverified')]
 
 
 def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append():

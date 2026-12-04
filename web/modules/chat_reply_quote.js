@@ -11,6 +11,7 @@ import { attachmentViews } from './chat_attachments.js';
 import { validExcerpt } from './chat_reply_excerpt.js';
 import { ellipsize, fitText } from './text_fit.js';
 import { bindScrollFade, replaceScrollFade } from './scroll_fade.js';
+import { AWAY_ICON, fluentIcon } from './page_icons.js';
 
 const ROLES = ['user', 'assistant', 'system'];
 // The referenced row's kind as the host names it (CONTRACTS K5); anything else reads as a message.
@@ -25,8 +26,7 @@ const DEFAULT_ROOM_LABEL = {
     main: () => tx('Main'),
     project: () => tr('project.reference.generic', 'Project'),
 };
-const CANCEL_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"'
-    + ' stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8"></path><path d="M12 4l-8 8"></path></svg>';
+const CANCEL_ICON = fluentIcon('dismiss', 14, 'regular');
 
 const oneSpace = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
 const QUOTE_SIGNATURES = new WeakMap();
@@ -190,7 +190,8 @@ export function createReplyQuote(raw, { onJump = null, onCancel = null, composer
     if (roomLabel) head.append(node('span', 'chat-quote-room', `· ${roomLabel}`));
     if (when) head.append(node('span', 'chat-quote-when', `· ${when}`));
     if (roomLabel) {
-        const away = node('span', 'chat-quote-away', '↗');
+        const away = node('span', 'chat-quote-away');
+        away.innerHTML = AWAY_ICON;
         away.setAttribute('aria-hidden', 'true');
         head.append(away);
     }

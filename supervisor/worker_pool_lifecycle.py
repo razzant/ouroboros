@@ -693,9 +693,9 @@ def _open_ready_slot(
                     (f"worker_drift:{uuid.uuid4().hex[:12]}", utc_now_iso(), phrase, details_text),
                 )
         if should_send:
-            from ouroboros.host_notice import fields
+            from ouroboros.host_notice import notice
 
-            meta = {**fields("worker_checkout_drift", step="restart", details=frozen_details),
+            meta = {"notice": notice("worker_checkout_drift", step="restart", details=frozen_details),
                     "delivery_id": delivery_id}
             try:
                 sent = _pool().send_with_budget(  # static translatable phrase + step; full operands/Git reason in Details (DESIGN principle 7)

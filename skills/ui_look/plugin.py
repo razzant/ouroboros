@@ -4,14 +4,16 @@ One tool, ``look``. It gathers what the stand needs: the owner's window from the
 second window (a phone beside a desk, a desk beside a phone), both themes, the pinned Chromium of the browser tools
 with their launch arguments and a WebKit that is already installed, the served ``web/`` and a draft one. It then runs
 ``skills/ui_design/references/live_stand.py look`` in a child process group of its own and answers that child's
-report briefly. The stand plans the places, measures and draws the frames; nothing of it is copied here. Stop, the
-time budget and the work's own deadlines end the child, and the report keeps what was measured until then. Frames
+report briefly. The stand plans the places, measures and draws the frames; nothing of it is copied here. Which WebKit
+build is the right one only Playwright itself knows, so a short child of the same interpreter asks it first. Stop, the
+time budget and the work's own deadlines end either child, and the report keeps what was measured until then. Frames
 and the report are flat files in ``uploads/screenshots`` named after the work, which the existing age-out of that
 folder removes.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import pathlib
@@ -20,11 +22,17 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 TOOL_TIMEOUT_SEC = 1800
 BUDGET_SEC, BUDGET_MIN_SEC, BUDGET_MAX_SEC = 480, 30, 1500
 GRACE_SEC = 90  # after the budget the child finishes its screen and writes its report, then it is ended
+STAND_MIN_SEC = 10  # the stand's own floor (live_stand.look: max(10.0, budget_sec)): with less left it would overrun
+LOOKUP_SEC = 30  # at most, and never over half of the look's time: asking Playwright which WebKit build is its own
+# `0` (set for this child alone) makes the SDK name its own root too; a file, as stdout carries the driver's words
+WEBKIT_LOOKUP = ("import os, pathlib, sys\nfrom playwright.sync_api import sync_playwright\n"
+                 "with sync_playwright() as pw:\n"
+                 "    pathlib.Path(sys.argv[1]).write_bytes(os.fsencode(pw.webkit.executable_path))\n")
 DESK = {"name": "desk", "width": 1440, "height": 900, "scale": 2, "touch": False}
 PHONE = {"name": "phone", "width": 390, "height": 844, "scale": 3, "touch": True}
 ENGINES = ("chromium", "webkit")
@@ -130,15 +138,6 @@ def _owner_engine_is_webkit(fact: dict) -> bool:
     return "AppleWebKit" in agent and not any(mark in agent for mark in ("Chrome/", "Chromium/", "Edg/"))
 
 
-def _default_browsers_cache() -> pathlib.Path:
-    home = pathlib.Path.home()
-    if sys.platform == "darwin":
-        return home / "Library" / "Caches" / "ms-playwright"
-    if os.name == "nt":
-        return pathlib.Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local") / "ms-playwright"
-    return pathlib.Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache") / "ms-playwright"
-
-
 def pinned_chromium() -> tuple[dict | None, str]:
     """The browser tools' pinned Chromium if it is installed: (engine row, "") or (None, why not). Never installs."""
     try:
@@ -155,29 +154,61 @@ def pinned_chromium() -> tuple[dict | None, str]:
         return None, f"the pinned Chromium {version} cannot run here: {_first_line(exc)}"
 
 
-def installed_webkit(data_dir: pathlib.Path) -> str | None:
-    """The browsers root holding a WebKit build, where the browser tools look: the child's PLAYWRIGHT_BROWSERS_PATH."""
+class Stopped(Exception):
+    """Stop, or a Stop that cannot be read, ended the WebKit lookup: the whole call ends with it."""
+
+
+def installed_webkit(data_dir: pathlib.Path, seconds: float, stop_reason: Callable[[], str]) -> tuple[str | None, str]:
+    """The directory with the exact WebKit of the stand's Playwright: (directory, "") or (None, why not). An explicitly
+    configured directory comes first, then wherever the browser tools may have one. Never installs, starts no browser."""
     try:
-        from ouroboros import chromium_runtime
-        from ouroboros.tools.browser import _has_platform_webkit
-    except Exception:
-        return None
-    configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
-    roots = [chromium_runtime.browsers_root(configured)] if configured else []
-    roots += [chromium_runtime.browsers_root("0"), data_dir / "playwright-browsers", _default_browsers_cache()]
-    return next((str(root) for root in roots if root is not None and _has_platform_webkit(pathlib.Path(root))), None)
+        from ouroboros.node_runtime import forward_playwright_node, pinned_node_wait
+        from ouroboros.tools.browser import _configured_browsers_root, _sdk_browsers_root, _webkit_roots
+
+        # The lookup ``_child_env`` makes for the child, by record and file: no Node runs in this process. As in the
+        # browser tools, the SDK's own Node stands in only on a host the pin has none for, never for an unreadable pin.
+        no_node = forward_playwright_node(dict(os.environ))
+        if no_node and pinned_node_wait()[0]:
+            return None, f"no WebKit was looked for: {no_node}"
+        with tempfile.TemporaryDirectory(prefix="ui-look-", ignore_cleanup_errors=True) as tmp:
+            answer = pathlib.Path(tmp) / "webkit"
+            outcome = _watched([_helper_python(), "-B", "-c", WEBKIT_LOOKUP, str(answer)], pathlib.Path(tmp) / "lookup.log",
+                               {"PLAYWRIGHT_BROWSERS_PATH": "0"}, seconds, stop_reason)
+            if outcome["stopped"]:
+                raise Stopped(outcome["stopped"])
+            if outcome["late"]:
+                return None, f"Playwright did not name its WebKit build within {seconds:.0f} s, so none was looked for"
+            if outcome["exit"] != 0 or not answer.is_file():
+                said = (outcome["log"].strip().splitlines() or [f"exit {outcome['exit']}"])[-1][:300]
+                return None, f"Playwright could not name its WebKit build, so none was looked for: {said}"
+            executable = pathlib.Path(os.fsdecode(answer.read_bytes()))
+        own = _sdk_browsers_root(executable)
+        build = executable.relative_to(own)
+        configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+        first = [_configured_browsers_root(configured)] if configured not in ("", "0") else []
+        for root in itertools.chain(first, [own], _webkit_roots(data_dir)):
+            if (root / build).is_file():
+                return str(root), ""
+        return None, (f"Playwright's own build {build.parts[0]} is not installed where the browser tools look; a "
+                      "browse_page call with engine 'webkit' installs it, this tool never installs a browser")
+    except Stopped:
+        raise
+    except Exception as exc:
+        return None, f"the WebKit lookup failed: {_first_line(exc)}"
 
 
-def engine_rows(asked: list, fact: dict, data_dir: pathlib.Path) -> tuple[list, list, dict]:
-    """(engine rows for the stand in the owner's engine first, the ones not available with why, child environment)."""
+def engine_rows(asked: list, fact: dict, data_dir: pathlib.Path, seconds: float = LOOKUP_SEC,
+                stop_reason: Callable[[], str] = lambda: "") -> tuple[list, list, dict]:
+    """(engine rows for the stand in the owner's engine first, the ones not available with why, child environment);
+    ``Stopped`` when Stop came during the WebKit lookup, which takes ``seconds`` at most."""
     order = ("webkit", "chromium") if _owner_engine_is_webkit(fact) else ENGINES
     rows, missing, env = [], [], {}
     for name in (engine for engine in order if engine in asked):
         if name == "chromium":
             row, why = pinned_chromium()
         else:
-            root = installed_webkit(data_dir)
-            row, why = ({"engine": "webkit"}, "") if root else (None, "no WebKit build is installed; this tool never downloads one")
+            root, why = installed_webkit(data_dir, seconds, stop_reason)
+            row = {"engine": "webkit"} if root else None
             if root:
                 env["PLAYWRIGHT_BROWSERS_PATH"] = root
         (rows.append(row) if row else missing.append({"engine": name, "why": why}))
@@ -216,10 +247,12 @@ def web_roots(ctx: Any, web_root: str) -> tuple[pathlib.Path | None, pathlib.Pat
     return (None if draft.resolve() == served.resolve() else draft), served, ""
 
 
-def budget(ctx: Any, asked: Any) -> tuple[float, str]:
-    """The look's time: what was asked within bounds, never past the earliest of the work's deadline, its execution
-    window and this dispatch's window (each less the reserve its owner keeps to answer), with the stand's grace."""
-    seconds = float(min(BUDGET_MAX_SEC, max(BUDGET_MIN_SEC, int(asked or BUDGET_SEC))))
+def budget(ctx: Any, asked: Any, spent: float | None = None) -> tuple[float, str]:
+    """(the look's time, why that is too little to go on or ""): what was asked within bounds less what finding a
+    browser ``spent`` of it, never past the earliest of the work's deadline, its execution window and this dispatch's
+    window (each less the reserve its owner keeps to answer), with the stand's grace. Before a browser is found the
+    work must leave a whole look's minimum; once one is (``spent`` given), only the stand's own."""
+    seconds = float(min(BUDGET_MAX_SEC, max(BUDGET_MIN_SEC, int(asked or BUDGET_SEC)))) - (spent or 0.0)
     bounds = []
     try:
         from ouroboros.deadline_utils import deadline_remaining_sec, has_deadline
@@ -239,9 +272,13 @@ def budget(ctx: Any, asked: Any) -> tuple[float, str]:
     except Exception:
         pass
     if bounds:
-        seconds = min(seconds, min(bounds) - GRACE_SEC)
-        if seconds < BUDGET_MIN_SEC:
+        left = min(bounds) - GRACE_SEC
+        seconds = min(seconds, left)
+        if left < (BUDGET_MIN_SEC if spent is None else STAND_MIN_SEC):
             return seconds, f"this work has about {int(max(0.0, min(bounds)))} s left to spend, too little for a look"
+    if seconds < STAND_MIN_SEC:
+        return seconds, (f"finding a browser took {spent:.0f} s of the look's time; the {int(max(0.0, seconds))} s left are "
+                         f"under the stand's own minimum of {STAND_MIN_SEC} s, so the stand was not started")
     return seconds, ""
 
 
@@ -266,7 +303,7 @@ def _group_kwargs() -> dict:
 
 
 def _end_tree(proc: subprocess.Popen) -> None:
-    """End the stand and every browser it started: its whole process tree, by its own PID."""
+    """End a child and everything it started (driver, browsers): its whole process tree, by its own PID."""
     try:
         from ouroboros.platform_layer import kill_process_tree
 
@@ -277,6 +314,25 @@ def _end_tree(proc: subprocess.Popen) -> None:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _watched(command: list, log_path: pathlib.Path, env: dict, seconds: float, stop_reason: Callable[[], str]) -> dict:
+    """Run one child in a group of its own until it ends, or end its whole tree at Stop or after ``seconds``."""
+    stopped, late, deadline = "", False, time.monotonic() + seconds
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                env=_child_env(env), **_group_kwargs())
+        try:
+            while proc.poll() is None and not (stopped or late):
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    stopped, late = stop_reason(), time.monotonic() > deadline
+        finally:
+            if proc.poll() is None:
+                _end_tree(proc)
+    return {"exit": proc.returncode, "stopped": stopped, "late": late,
+            "log": log_path.read_text(encoding="utf-8", errors="replace")[-600:]}
 
 
 def _examples(screen: dict) -> list:
@@ -366,7 +422,7 @@ def summary(report: dict, report_path: pathlib.Path, outcome: dict, missing: lis
 
 
 class Look:
-    """The ``look`` tool: one child process per call, watched for Stop, budget and its own end."""
+    """The ``look`` tool: its children run one at a time, watched for Stop, budget and their own end."""
 
     def __init__(self, api: Any):
         self.api = api
@@ -393,16 +449,27 @@ class Look:
         draft, served, refusal = web_roots(ctx, web_root)
         if refusal:
             return _answer(ok=False, reason="bad_web_root", message=refusal)
-        fact = owner_client(ctx)
-        rows, missing, env = engine_rows(asked_engines, fact, data_dir)
-        if not rows:
-            return _answer(ok=False, reason="no_browser", message="No browser to look with; nothing was started.",
-                           engines=missing)
+        fact, started = owner_client(ctx), time.monotonic()
         seconds, refusal = budget(ctx, budget_sec)
-        stopped = refusal or self._stop_reason()
+        if refusal:
+            return _answer(ok=False, reason="no_time", message=refusal)
+        rows, missing, env = [], [], {}
+        stopped = self._stop_reason()  # before the first child, and again before the stand
+        if not stopped:
+            try:
+                rows, missing, env = engine_rows(asked_engines, fact, data_dir, min(LOOKUP_SEC, seconds / 2), self._stop_reason)
+                stopped = self._stop_reason()
+            except Stopped as exc:
+                stopped = str(exc)
         if stopped:
-            reason = "no_time" if refusal else "stop_unreadable" if stopped.startswith("stop_unreadable") else "stopped"
-            return _answer(ok=False, reason=reason, message=stopped)
+            return _answer(ok=False, reason="stop_unreadable" if stopped.startswith("stop_unreadable") else "stopped",
+                           message=stopped)
+        if not rows:
+            return _answer(ok=False, reason="no_browser", message="No browser to look with; the stand was not started.",
+                           engines=missing)
+        seconds, refusal = budget(ctx, budget_sec, time.monotonic() - started)  # what is really left for the stand
+        if refusal:
+            return _answer(ok=False, reason="no_time", message=refusal)
         work = re.sub(r"[^A-Za-z0-9_-]+", "_", str(getattr(ctx, "task_id", "") or "work"))[:48]
         shots = data_dir / "uploads" / "screenshots"
         shots.mkdir(parents=True, exist_ok=True)
@@ -434,26 +501,10 @@ class Look:
             spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
             # -B only: the interpreter's own site (a user-installed Playwright) stays reachable
             command = [_helper_python(), "-B", str(stand), "look", "--spec", str(spec_path), "--report", str(report_path)]
-            ended, deadline = "", time.monotonic() + seconds + GRACE_SEC
-            with open(log_path, "wb") as log:
-                proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                        env=_child_env(env), **_group_kwargs())
-                try:
-                    while proc.poll() is None:
-                        try:
-                            proc.wait(timeout=1.0)
-                            break
-                        except subprocess.TimeoutExpired:
-                            pass
-                        reason = self._stop_reason()
-                        if reason or time.monotonic() > deadline:
-                            ended = f"stopped ({reason})" if reason else f"ended after {int(seconds + GRACE_SEC)} s"
-                            break
-                finally:
-                    if proc.poll() is None:
-                        _end_tree(proc)
-            return {"exit": proc.returncode, "ended": ended,
-                    "log": log_path.read_text(encoding="utf-8", errors="replace")[-600:]}
+            outcome = _watched(command, log_path, env, seconds + GRACE_SEC, self._stop_reason)
+            ended = (f"stopped ({outcome['stopped']})" if outcome["stopped"]
+                     else f"ended after {int(seconds + GRACE_SEC)} s" if outcome["late"] else "")
+            return {"exit": outcome["exit"], "ended": ended, "log": outcome["log"]}
 
 
 def register(api: Any) -> None:

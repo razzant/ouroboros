@@ -1008,7 +1008,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .chat-live-project-icon { display: inline-flex; flex: none; line-height: 1; }
 .chat-live-project-icon > svg { width: 1em; height: 1em; }
 .chat-live-project-name { min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-live-project-status { flex: none; }
+.chat-live-project-status { flex: none; display: inline-flex; }
 
 /* Inline, it is ONE capsule wherever content points at a Project: under a System row or a mirrored answer
    (`createSystemMessageActions`), at the end of a routed message's receipt line, in a mirrored question's voice line
@@ -1338,16 +1338,23 @@ html[data-layout="stack"] .resize-handle { display: none; }
 }
 
 #page-files > :is(.app-page-header, .files-band) { position: relative; z-index: 2; pointer-events: none; }
-#page-files > :is(.app-page-header, .files-band) :is(button, input) { pointer-events: auto; }
-/* A location that scrolls takes the pointer whole, so a sideways wheel on a separator moves it as on a name; the band's
-   other empty parts stay the list's. */
-#page-files > :is(.app-page-header, .files-band) .files-breadcrumb:is([data-scroll-start], [data-scroll-end]) { pointer-events: auto; }
+#page-files > :is(.app-page-header, .files-band) :is(button, input, label) { pointer-events: auto; }
+/* A location or a row of actions that scrolls takes the pointer whole, so a sideways wheel or swipe between two of its
+   controls moves it as one on a control does; the band's other empty parts stay the list's. */
+#page-files > :is(.app-page-header, .files-band) :is(.files-breadcrumb, .app-page-toolbar):is([data-scroll-start], [data-scroll-end]) { pointer-events: auto; }
 .files-layout .files-sidebar { --scroll-fade-top-clear: var(--files-band-h, 0px); }
 .files-preview { padding-top: var(--files-band-h); }
 
-/* The filter (the one search capsule, ui.css .ui-search) and the Hidden files switch share a row while the filter keeps
-   room for its words (14.5em of its own type: the magnifier, the placeholder and the capsule's insets); a narrower row,
-   or a finger's larger type, puts the switch on the next line rather than cutting the filter's words. */
+/* The filter (the one search capsule, ui.css .ui-search) keeps its example whole in its own type, a desk's 14 px as a
+   finger's 16 px: 11em holds the words, in a wider face than the Mac's too (an empty field keeps no room for its clear,
+   ui.css), the rest is the capsule's own chrome (its 18 px magnifier, the gap after it and its two insets). The list's
+   head and the band read this one basis. */
+#page-files {
+    --files-filter-basis: calc(11em + 18px + 3 * var(--space-3) + 1px);
+}
+
+/* The filter and the Hidden files switch share a row while the filter keeps that room; a narrower row, or a finger's
+   larger type, puts the switch on the next line rather than cutting the filter's words. */
 .files-toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -1356,8 +1363,13 @@ html[data-layout="stack"] .resize-handle { display: none; }
     flex-shrink: 0;
 }
 
-.files-toolbar > .ui-search { flex: 1 1 14.5em; }
+.files-toolbar > .ui-search { flex: 1 1 var(--files-filter-basis); }
+/* On a phone the filter and the switch leave the list's head (files.js): the toolbar left empty keeps only the list
+   clear of the band. */
+.files-toolbar:not(:has(> *)) { padding: var(--files-band-h, 0px) 0 0; }
 
+/* A phone's band under the header row (the stack layout): the location and the filter share its line, the filter with
+   its words' room and the location with the rest, as one line of folders that scrolls sideways (below). */
 .files-browser-header {
     display: flex;
     align-items: center;
@@ -1367,6 +1379,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
     padding: 12px 16px;
     flex-shrink: 0;
 }
+.files-browser-header > .ui-search { flex: 0 1 var(--files-filter-basis); }
 
 .files-breadcrumb {
     display: flex;
@@ -1377,18 +1390,27 @@ html[data-layout="stack"] .resize-handle { display: none; }
     overflow: hidden;
 }
 
-.files-browser-actions {
-    display: inline-flex;
-    gap: 8px;
-    flex-shrink: 0;
-    margin-left: auto;
-}
-
 /* In its band (a phone's row under the header) the location stands at the band's one inset, not a second one. */
 .files-band > .files-browser-header { padding-inline: 0; }
-.files-browser-header > .files-browser-actions { flex-wrap: wrap; flex-shrink: 1; min-width: 0; }
-/* On a phone (the stack layout) the location shares its row with its actions: its folders wrap beside them. */
-html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis: 0; }
+.files-browser-header > .files-breadcrumb { flex-basis: 0; }
+
+/* A phone's Files header (the band stands under its row: no data-lead, page_header.js): Paste, + File, + Folder,
+   Refresh and the Hidden files switch end the row after its name, which keeps its width; when they do not fit, their
+   row scrolls sideways under the shared fade, each control whole (owner decision 27.11.2026: two rows above the list).
+   As a tab strip does, the row lends its controls' focus rings and shadows room inside its own box. */
+#page-files > .app-page-header:not([data-lead]) { grid-template-columns: auto auto minmax(0, 1fr); }
+#page-files > .app-page-header:not([data-lead]) > .app-page-toolbar {
+    justify-content: flex-start;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    max-width: calc(100% + 2 * var(--space-1));
+    padding: var(--space-2) var(--space-1) var(--space-4);
+    margin: calc(-1 * var(--space-2)) calc(-1 * var(--space-1)) calc(-1 * var(--space-4));
+    scroll-padding-inline: var(--space-1);
+}
+#page-files > .app-page-header:not([data-lead]) > .app-page-toolbar::-webkit-scrollbar { display: none; }
+#page-files > .app-page-header:not([data-lead]) > .app-page-toolbar > * { flex: none; }
 
 .files-crumb {
     border: none;
@@ -1406,8 +1428,8 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
     color: var(--text-primary);
 }
 
-/* The location's folders wrap on a phone inside a row that clips (overflow: hidden), so under a finger each folder
-   takes the touch minimum as its own height rather than a reach the row would cut. */
+/* Under a finger each folder takes the touch minimum as its own height rather than a reach its row would cut: the
+   band's location scrolls sideways, and Telegram's fullscreen row wraps it in a box that clips (overflow: hidden). */
 @media (pointer: coarse) {
     .files-breadcrumb { align-items: center; }
     .files-crumb { min-height: var(--touch-target-min); }
@@ -1467,6 +1489,8 @@ html[data-layout="stack"] .files-browser-header > .files-breadcrumb { flex-basis
 .files-entry-chevron { color: var(--text-muted); }
 .files-entry-icon svg { width: 16px; height: 16px; }
 .files-entry-chevron svg { width: 14px; height: 14px; }
+/* A folder's chevron says "in", toward the line's end: mirrored right to left, as Back is (.shell-back). */
+:root[dir="rtl"] .files-entry-chevron > svg { scale: -1 1; }
 
 .files-entry-name {
     min-width: 0;
@@ -1868,31 +1892,32 @@ html[data-layout="docked"] .app-page-lead { --control-h: var(--control-h-float);
 html[data-layout="docked"] .app-page-lead .app-tab-strip > button { pointer-events: auto; flex: none; }
 /* Files: the folder's location starts the bar at reading size, each folder by its name, the one you are in in primary
    ink. A location longer than the bar's start scrolls inside it as a tab strip does, fading where folders hide: it
-   rests at its end (files.js), so the folders above give way first, and no folder is wider than the strip less one
-   fade, so the one you are in rests clear of it (a longer name ellipsizes; its words stay its accessible name). Its
-   own actions (Paste, + File, + Folder) join Refresh at the bar's end. */
-html[data-layout="docked"] .app-page-lead > .files-breadcrumb {
-    flex: 1 1 auto;
+   rests on the folder you are in (files.js), so the folders above give way first. On a desk no folder is wider than
+   the strip less one fade, so the one you are in rests clear of it (a longer name ellipsizes; its words stay its
+   accessible name); its actions (Paste, + File, + Folder, Refresh) end the bar. The band under a phone's row holds the
+   same strip beside the filter with every name whole, so a swipe reads any folder: one wider than the strip rests with
+   its own first letters clear, each name running as its letters do, and its end fading (scroll_fade.js). */
+:is(html[data-layout="docked"] .app-page-lead, .files-browser-header) > .files-breadcrumb {
     flex-wrap: nowrap;
-    align-items: center;
-    gap: 2px;
     overflow-x: auto;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
 }
-html[data-layout="docked"] .app-page-lead > .files-breadcrumb::-webkit-scrollbar { display: none; }
+:is(html[data-layout="docked"] .app-page-lead, .files-browser-header) > .files-breadcrumb::-webkit-scrollbar { display: none; }
+:is(html[data-layout="docked"] .app-page-lead, .files-browser-header) :is(.files-crumb, .files-crumb-sep) { flex: none; }
+.files-browser-header .files-crumb { max-width: none; }
+/* Inset: the strip clips an outer ring (DESIGN "Focus"). */
+:is(html[data-layout="docked"] .app-page-lead, .files-browser-header) .files-crumb:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+html[data-layout="docked"] .app-page-lead > .files-breadcrumb { flex: 1 1 auto; align-items: center; gap: 2px; }
 html[data-layout="docked"] .app-page-lead .files-crumb {
-    flex: none;
     max-width: min(360px, calc(100% - var(--space-4)));
     min-height: var(--control-h-float);
     padding: 0 var(--space-1);
     font-size: var(--type-body);
     font-weight: 500;
 }
-/* Inset: the strip clips an outer ring (DESIGN "Focus"). */
-html[data-layout="docked"] .app-page-lead .files-crumb:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 html[data-layout="docked"] .app-page-lead .files-crumb:last-of-type { color: var(--text-primary); }
-html[data-layout="docked"] .app-page-lead .files-crumb-sep { flex: none; font-size: var(--type-body); }
+html[data-layout="docked"] .app-page-lead .files-crumb-sep { font-size: var(--type-body); }
 .files-browser-header:not(:has(> *)) { display: none; }
 
 .app-tab-strip {
@@ -3853,6 +3878,9 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
+/* Read goes on to the reader: its chevron points to the line's end, mirrored right to left. The panel's own chevron
+   (.review-chevron) turns up and down, which no direction changes. */
+:root[dir="rtl"] .review-read > .review-chevron-right { scale: -1 1; }
 
 .review-check-foot,
 .review-history,
@@ -3892,8 +3920,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 .review-facts-summary::-webkit-details-marker { display: none; }
-.review-facts-summary > svg { transition: transform 0.18s ease; }
-.review-facts[open] > .review-facts-summary > svg { transform: rotate(90deg); }
 
 .review-facts-summary:focus-visible,
 .review-facts-body:focus-visible {
@@ -3952,8 +3978,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 @media (prefers-reduced-motion: reduce) {
     .chat-live-chevron,
-    .review-check-head > .review-chevron,
-    .review-facts-summary > svg { transition: none; }
+    .review-check-head > .review-chevron { transition: none; }
 }
 
 .chat-live-timeline {
@@ -6233,8 +6258,9 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 }
 .chat-model-row[aria-selected="true"] :is(.chat-model-row-facts, .chat-model-row-tag) { color: inherit; }  /* full ink: AA on the fill */
 :is(.chat-model-typed, .chat-model-door) .chat-model-row-id { color: var(--text-secondary); }
-.chat-model-fold { display: inline-flex; flex: 0 0 auto; color: var(--text-meta); transition: transform 0.18s; }
-.chat-model-sources[aria-expanded="true"] .chat-model-fold { transform: rotate(90deg); }
+/* All sources' caret is the shared one (ui.css .ui-caret: its turn by the row's aria-expanded, its mirroring, motion and
+   forced colours); here it takes the meta ink beside the words. */
+.chat-model-fold { color: var(--text-meta); }
 /* A row's Pin: the Project rows' pin glyph in a target of its own beside the facts. Under a mouse an unpinned row's
    Pin shows on the row's hover or keyboard focus; a pinned row's always shows, stronger; under a finger every row's
    shows, a finger's width. */
@@ -6741,7 +6767,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-measures-sep { position: absolute; inset-block: 0; inset-inline-start: calc(-1px - var(--measure-gap));
     width: 1px; background: rgba(var(--neutral-rgb), 0.12); }
 .evo-quiet { --control-pad-x: var(--space-2); }
-.evo-quiet svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.evo-quiet svg { width: 16px; height: 16px; }
 .evo-link { padding: 0; border: 0; background: none; color: var(--text-primary); font-family: inherit; font-size: var(--type-meta);
     line-height: var(--line-meta); text-decoration: underline; text-decoration-color: rgba(var(--neutral-rgb), 0.3);
     text-underline-offset: 3px; cursor: pointer; }
@@ -7108,22 +7134,16 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 /* A group folds under its head and one line; the caret is drawn because the row's own layout drops the native marker. */
 .storage-group-fold > summary { position: relative; display: block; padding-inline-end: 20px; list-style: none; cursor: pointer; }
 .storage-group-fold > summary::-webkit-details-marker { display: none; }
-/* A caret drawn on a summary's ::after sets all four sides: under a finger ui.css gives every summary's ::after the
-   touch reach's inset, and a side left unset would pull the caret onto the row's first column. */
-.storage-group-fold > summary::after {
-    content: '';
+.storage-group-fold > summary > .ui-caret {
     position: absolute;
-    inset-inline-end: 4px;
-    inset-inline-start: auto;
-    top: 7px;
-    bottom: auto;
-    width: 6px;
-    height: 6px;
-    border-right: 1.5px solid var(--text-meta);
-    border-bottom: 1.5px solid var(--text-meta);
-    transform: rotate(-45deg);
+    inset-inline-end: 1px;
+    top: 4px;
+    color: var(--text-meta);
+    pointer-events: none;
 }
-.storage-group-fold[open] > summary::after { transform: rotate(45deg); }
+@media (pointer: coarse) {
+    .storage-group-fold > summary { min-height: var(--touch-target-min); }
+}
 .storage-group-fold > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; border-radius: var(--radius-inner); }
 .storage-group-said { display: block; margin: 2px 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .storage-group-open { margin-top: var(--space-2); }
@@ -7710,8 +7730,9 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     display: none !important;
 }
 
-/* Activity's retained schedules (a fired one-shot, a withdrawn row) and Storage's folds; a Skills card's Details is
-   the shared details.ui-disclosure (ui.css). */
+/* Storage's folds (largest parts and items, the paths a Free goes over): their own quiet line, with the shared caret
+   (.ui-caret, ui.css) as the summary's first child, which draws, turns, mirrors and meets reduced motion and forced
+   colours in one place. A Skills card's Details and Activity's retained schedules are details.ui-disclosure. */
 .activity-history {
     margin-top: 4px;
     border-top: 1px solid rgba(var(--neutral-rgb), 0.06);
@@ -7736,17 +7757,6 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 /* Under a finger the fold's words are the touch minimum tall, like a shared disclosure's (ui.css "Touch reach"). */
 @media (pointer: coarse) {
     .activity-history > summary { min-height: var(--touch-target-min); }
-}
-
-.activity-history > summary::before {
-    content: '\25B8';
-    display: inline-block;
-    transition: transform 120ms ease;
-    font-size: var(--type-meta);
-}
-
-.activity-history[open] > summary::before {
-    transform: rotate(90deg);
 }
 
 .skills-card-menu {
@@ -7860,16 +7870,19 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 .toast > .toast-dismiss { --control-pad-x: 0; grid-column: 2; grid-row: 1 / span 2; width: var(--control-h); color: var(--text-meta); }
 .toast > .toast-dismiss:not(:disabled):hover { background: transparent; color: var(--text-primary); }
 .toast > .toast-dismiss > svg { width: 16px; height: 16px; }
-/* The page's stack ends 18 px above the screen's bottom, as it keeps from its right, and the notices it keeps scroll
-   there as one column: every word and close button is reached by wheel, touch or keyboard (toast.js names it a region
-   once cut). A scrolling box clips what it holds, so its padding is the toasts' shadow room (the float shadow, 18px
-   down and 44px of blur): left and below them, and the 18 px to the right edge that `right` kept before. Room notices
-   keep their own place. */
+/* The page's stack ends 18 px above the screen's bottom, as it keeps from its right (below an open room sheet, at that
+   room's composer where it stands higher: toast.js --toast-lift), and the notices it keeps scroll there as one column:
+   every word and close button is reached by wheel, touch or keyboard (toast.js names it a region once cut). A
+   scrolling box clips what it holds, so its padding is the toasts' shadow room (the float shadow, 18px down and 44px
+   of blur): left and below them, and the 18 px to the right edge that `right` kept before; below them never more than
+   the column's own room, since a box is never shorter than its padding and the column ends where it must (a composer
+   under an open sheet). Room notices keep their own place. */
 #toast-stack {
     inset-inline-end: 0;
     box-sizing: border-box;
-    max-height: calc(var(--vvh) - var(--toast-top) - var(--inset-bottom) - 18px);
-    padding-block: 0 62px;
+    --toast-room: calc(var(--vvh) - var(--toast-top) - var(--inset-bottom) - 18px - var(--toast-lift, 0px));
+    max-height: var(--toast-room);
+    padding-block: 0 min(62px, var(--toast-room));
     padding-inline: 44px 18px;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -7984,6 +7997,8 @@ button.skills-card-name { cursor: pointer; }
     outline: 2px solid var(--focus-accent-border);
     outline-offset: 2px;
 }
+/* External addresses sit inline: their decorative glyph scales and aligns with the surrounding words. */
+.external-link-mark > svg { width: 1em; height: 1em; vertical-align: -0.125em; }
 .skills-mark {
     display: inline-flex;
     align-items: center;
@@ -8099,6 +8114,8 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 .skills-detail-label { min-width: 72px; color: var(--text-meta); font-size: var(--type-meta); font-weight: 500; }
 .skills-detail-value { min-width: 0; flex: 1 1 240px; overflow-wrap: anywhere; color: var(--text-primary); }
 .skills-detail-row[data-contribution-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-2); }
+.skills-detail-row[data-skill-standing-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.skills-detail-row[data-skill-standing-row] .skills-detail-note { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-detail-row code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); }
 .skills-review-block { display: grid; gap: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-block:empty { display: none; }
@@ -8759,8 +8776,9 @@ dialog .confirm-dialog.is-simple {
     white-space: nowrap;
 }
 
-/* One check column, so a plain item (Reset size) lines up with the radios. */
+/* One check column, so a plain item (Reset size) lines up with the radios; the set's check centred in the row. */
 .widgets-menu-check {
+    display: flex;
     flex: 0 0 auto;
     width: 1em;
 }
@@ -10626,9 +10644,6 @@ html[data-layout="stack"] .project-panel {
 @media (hover: hover) {
     .settings-disclosure:hover { background: var(--tone-quiet-hover); }
 }
-.settings-disclosure-caret { flex: none; transition: transform 0.18s ease; }
-.settings-disclosure[aria-expanded="true"] .settings-disclosure-caret { transform: rotate(90deg); }
-@media (prefers-reduced-motion: reduce) { .settings-disclosure-caret { transition: none; } }
 /* A quiet fact of the family head, not a second status: who an unpinned run takes next, or that Connect waits for the program. */
 .agent-family-next { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 /* Accounts are grouped by FAMILY, one card each (owner: "все акки клод кода
@@ -11381,7 +11396,7 @@ html[data-layout="stack"] .project-panel {
     font-size: var(--type-meta);
 }
 
-.chat-file-more { color: var(--text-meta); }
+.chat-file-more { display: inline-flex; align-items: center; color: var(--text-meta); }
 
 /* The file dialog and the document reader (below) are one modal surface; the
    commands of both are `.btn.btn-default`. */
@@ -12114,6 +12129,7 @@ html[data-layout="stack"] .project-panel {
 }
 
 .chat-link-button:hover { background: var(--accent-18); }
+.chat-link-button > span { display: inline-flex; align-items: center; }
 
 /* The bubble owns the width floor against the definite transcript column:
    260px card plus its 36px bubble padding and 2px border. A child percentage
@@ -12681,7 +12697,7 @@ html[data-layout="stack"] .project-panel {
 .chat-quote-when { flex: none; color: var(--text-meta); }
 /* A quoted row in another room: its room's name (a long one shortens before the time does) and, at the head's end, ↗. */
 .chat-quote-room { min-width: 0; overflow: hidden; color: var(--text-meta); text-overflow: ellipsis; }
-.chat-quote-away { flex: none; margin-inline-start: auto; padding-inline-start: var(--space-2); color: var(--text-meta); }
+.chat-quote-away { flex: none; display: inline-flex; margin-inline-start: auto; padding-inline-start: var(--space-2); color: var(--text-meta); }
 .chat-quote-author {
     min-width: 0;
     overflow: hidden;

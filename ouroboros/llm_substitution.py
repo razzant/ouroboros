@@ -65,6 +65,12 @@ import hashlib
 import json
 from typing import Any
 
+from ouroboros.usage_accounting import PhysicalAttemptPreparationFailed
+# The typed field-refusal reader lives with the other provider-answer readers, outside the llm_* leaf graph.
+from ouroboros.size_refusal import (  # noqa: F401 -- re-exported for the loop and its tests
+    _STATUSLESS_FORMAT_CODE, UNREPAIRABLE_FIELD_CODES, request_parameter_refusal,
+)
+
 from ouroboros import config
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -189,11 +195,11 @@ def remember_failed_profile(target: dict, parameters: dict, error: Any) -> None:
         _FAILED_PROFILE.set((*key, route["credentialProfileId"]))
 
 
-def same_route_refusal(accumulated_usage: dict) -> bool:
+def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = False) -> bool:
     """Did this round already get a refusal that a repeat of it cannot cure?"""
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
 
-    # A smaller, unsent fallback cannot qualify a new recap on the still-acting rejected route.
+    # An unsent fallback's size says nothing about the still-acting route's rejected request.
     walk = accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
     displaced = walk.get("failure") or {}
     reached = walk.get("reached") or {}
@@ -201,10 +207,82 @@ def same_route_refusal(accumulated_usage: dict) -> bool:
     return (str(accumulated_usage.get("_last_llm_error_kind") or "") == "model_substituted"
             or str(accumulated_usage.get("_last_llm_provider_code") or "") == "invalid_continuation"
             or (displaced.get("failure_code") == "bad_request" and acting.get("llm_call_id")
-                and displaced.get("llm_call_id") == acting["llm_call_id"])
+                and displaced.get("llm_call_id") == acting["llm_call_id"]
+                and not (compare_output_limit and _comparable_output_limit(acting)))
             or (walk.get("trailing_skip") and reached.get("failure_code") == "content_filter"
                 and acting.get("llm_call_id") and reached.get("llm_call_id") == acting["llm_call_id"])
-            or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage))
+            or capability_refused(accumulated_usage) or unsent_policy_refusal(accumulated_usage)
+            or unrepairable_field_refused(accumulated_usage, compare_output_limit=compare_output_limit))
+
+
+def stamp_parameter_refusal(failure: dict, code: str | None, limit: dict | None) -> None:
+    """Keep one refusal on its own row, with a wire value only from that same physical attempt."""
+    if code and failure.get("failure_code") in {"bad_request", "provider_body_error"}:
+        failure["request_parameter_code"] = code
+        if limit and limit["attempt_id"] == failure.get("physical_attempt_id"):
+            failure["refused_output_limit"] = limit
+
+
+def received_parameter_refusal(failure: dict) -> bool:
+    from ouroboros.loop_transport import ended_provider_failure
+
+    kind, stamped = failure.get("failure_code"), failure.get("request_parameter_code")
+    code = stamped or (failure.get("provider_code") if kind == "bad_request" else None)
+    status = failure.get("status_code")
+    return (kind in {"bad_request", "provider_body_error"} and ended_provider_failure(failure)
+            and not failure.get("provider_not_dispatched") and status in (None, 0, 400, 422)
+            and isinstance(code, str) and (code in UNREPAIRABLE_FIELD_CODES
+                 or (stamped == _STATUSLESS_FORMAT_CODE and status in (None, 0))))
+
+
+def _acting_parameter_failure(usage: dict) -> dict:
+    return (usage.get("_acting_route_failure", usage.get("_last_llm_failure")) or {})
+
+
+def recap_parameter_failure(usage: dict) -> dict:
+    """Snapshot the deciding field refusal before the next logical call clears the last-attempt slots."""
+    failure = _acting_parameter_failure(usage)
+    return failure if received_parameter_refusal(failure) else {}
+
+
+def _comparable_output_limit(failure: dict) -> dict:
+    limit = failure.get("refused_output_limit") or {}
+    return limit if received_parameter_refusal(failure) and limit else {}
+
+
+def unrepairable_field_refused(usage: dict, *, compare_output_limit: bool = False) -> bool:
+    failure = recap_parameter_failure(usage)
+    return bool(failure and not (compare_output_limit and _comparable_output_limit(failure)))
+
+
+class UnrepairedRequestParameter(PhysicalAttemptPreparationFailed):
+    """A recap did not demonstrate a repaired field on the rejecting route."""
+
+    def __init__(self, failure: dict):
+        super().__init__("The final candidate did not repair its route's rejected request field.")
+        self.failure = failure
+
+
+def recap_parameter_predicate(failure: dict, *, model: str, use_local: bool):
+    """Re-use this rail's refusal after a pause; an explicitly changed model/local route has its own evidence.
+
+    Only a positive different value in the final prepared request can repair the same route's output allowance.
+    Changed wording or requested allowances that clamp to the same value prove nothing about that field.
+    """
+    if not failure or (failure.get("model"), bool(failure.get("use_local"))) != (model, use_local):
+        return None
+    limit = _comparable_output_limit(failure)
+    if not limit:
+        raise UnrepairedRequestParameter(failure)
+    from ouroboros.request_wire_recovery import output_limit_evidence
+
+    def admit(request):
+        candidate = output_limit_evidence(limit["field"], request)
+        if not candidate or candidate["binding"] != limit["binding"] or candidate["value"] == limit["value"]:
+            raise UnrepairedRequestParameter(failure)
+        return True
+
+    return admit
 
 
 def capability_refused(accumulated_usage: dict) -> bool:

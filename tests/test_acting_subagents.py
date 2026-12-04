@@ -174,14 +174,13 @@ def test_cyber_acting_registry_exposes_review_skill_and_runtime_tools(tmp_path, 
     reg = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
     reg._ctx = ctx
 
-    names = {schema["function"]["name"] for schema in initial_tool_schemas(reg)}
-    assert {"review_status", "plan_task", "skill_review", "skill_exec", "toggle_evolution"} <= names
-    assert "commit_reviewed" in names
+    standing = {schema["function"]["name"] for schema in initial_tool_schemas(reg)}
+    assert "call_tool" in standing
     schemas = {
         item["function"]["name"] for item in reg.schemas()
         if item.get("function")
     }
-    assert {"review_status", "plan_task", "skill_review", "skill_exec"} <= schemas
+    assert {"review_status", "plan_task", "skill_review", "skill_exec", "toggle_evolution", "commit_reviewed"} <= schemas
     assert reg.get_schema_by_name("review_status") is not None
     assert "TOOL_ACCESS_BLOCKED" not in reg.execute("review_status", {})
 
@@ -287,15 +286,17 @@ def test_shrink_guard_covers_redundant_root_prefix(tmp_path, monkeypatch):
 
 def test_acting_tool_visibility_is_acting_set(tmp_path):
     reg, _ctx, _wt = _acting_registry(tmp_path)
-    # The array the child's first request really carries: the acting set less the compat
-    # aliases, which stay callable and are never advertised.
+    # The actor's permitted capability catalog is the acting set less compat aliases and hidden legacy doors;
+    # its first request carries the standing subset plus call_tool so cold acting tools stay callable round 1.
+    all_names = {schema["function"]["name"] for schema in reg.schemas()}
     names = {schema["function"]["name"] for schema in initial_tool_schemas(reg)}
-    aliases = {entry.name for entry in reg._entries.values() if entry.alias_for}
+    aliases = {entry.name for entry in reg._entries.values() if entry.alias_for} | {"call_mcp_tool"}
     # The schema selectors ride every role (#1860): they load schemas and grant nothing.
-    assert META_TOOL_NAMES <= names
-    assert names == (set(ACTING_SUBAGENT_TOOL_NAMES) | META_TOOL_NAMES) - aliases
-    assert "commit_reviewed" not in names
-    assert "integrate_subagent_patch" in names
+    assert META_TOOL_NAMES <= names and "call_tool" in names
+    assert all_names == (set(ACTING_SUBAGENT_TOOL_NAMES) | META_TOOL_NAMES) - aliases
+    assert names <= all_names
+    assert "commit_reviewed" not in all_names
+    assert "integrate_subagent_patch" in all_names
 
 
 # 4. Worktree lifecycle

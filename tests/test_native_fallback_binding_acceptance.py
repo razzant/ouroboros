@@ -701,6 +701,8 @@ def test_denial_from_the_first_alternative_sends_nothing_after_it(main_call, mon
     ("server_error", "sse-small", "provider_transient", "provider_unavailable", "returned a server error"),
     ("server_is_overloaded", "sse-none", "provider_transient", "provider_unavailable", "reported overload"),
     ("server_error", "sse-none", "provider_transient", "provider_unavailable", "returned a server error"),
+    ("invalid_value", "sse-none", "bad_request", "provider_unavailable", "a rejected request"),
+    ("invalid_request_error", "sse-none", "bad_request", "provider_unavailable", "a rejected request"),
 ])
 def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call, monkeypatch, vendor_code,
                                                                       spare, kind, reason, notice):
@@ -714,17 +716,18 @@ def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call
     if spare == "sse-none":
         monkeypatch.delenv("OUROBOROS_MODEL_FALLBACKS")
     size = vendor_code == "context_length_exceeded"
-    primary_bad = size or vendor_code == "invalid_value"
+    primary_bad = size or vendor_code in {"invalid_value", "invalid_request_error"}
     primary_rate_limited = vendor_code == "rate_limit_exceeded"
     sse = spare.startswith("sse-")
     first_count = 1 if primary_bad else 6
     if size:  # this control supplies no successful reduction; refusal passes have their own tests
         monkeypatch.setattr("ouroboros.loop_model_call._apply_refusal_pass", lambda *_a, **_kw: False)
     gateway.results = [result(outcome="failed", route=ROUTE, problem={
-        "code": "invalid_request" if primary_bad else "provider_failed", "message": "Synthetic provider reply",
-        "retryable": not (primary_bad or sse), "context": ({"httpStatus": 400 if primary_bad else 429 if primary_rate_limited else 503} if vendor_code
-            not in {"server_is_overloaded", "server_error"} else {}) | ({"vendorCode": vendor_code} if vendor_code else {})
-            | ({"stage": "event"} if sse else {}),
+        "code": "invalid_request" if primary_bad and not sse else "provider_failed", "message": "Synthetic provider reply",
+        "retryable": not (primary_bad or sse), "context": ({"httpStatus": 400 if primary_bad else 429 if primary_rate_limited else 503}
+            if not sse and vendor_code not in {"server_is_overloaded", "server_error"} else {})
+            | ({"vendorCode": vendor_code} if vendor_code else {}) | ({"stage": "event"} if sse else {})
+            | ({"parameter": "reasoning.effort"} if sse and vendor_code == "invalid_value" else {}),
     })] * first_count
     if spare == "fits":
         gateway.results.append(_reply(ROUTE_B, {"role": "assistant", "content": "Spare answered"}))
@@ -757,6 +760,10 @@ def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call
     assert notice in terminal
     if spare in {"sse-none", "fitting-400"}:
         assert "not sent" not in terminal and FALLBACK_PRESEND_SIZE_KEY not in usage
+        if spare == "sse-none" and primary_bad:
+            failure = usage["_last_llm_failure"]
+            assert failure["request_parameter_code"] == vendor_code and not failure["status_code"]
+            assert trace["forced_finalization"]["source"] == "same_route_refusal_no_resend"
         if spare == "fitting-400":
             assert usage["_last_llm_failure"]["status_code"] == 400
             assert usage["_last_llm_failure"]["requested_profile"] == "account-b"
@@ -785,7 +792,7 @@ def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call
                 assert deciding["failure"]["status_code"] == 503
                 assert deciding["failure"]["provider_code"] not in {"server_is_overloaded", "server_error"}
         else:
-            assert "terminal_provider_cause" not in usage
+            assert usage.get("terminal_provider_cause") == ("bad_request" if kind == "bad_request" else None)
             assert deciding["failure"]["status_code"] == (429 if primary_rate_limited else 400)
     if not size and spare != "later-503":
         assert CONTEXT_REFUSAL_ROUND_KEY not in usage
@@ -819,3 +826,41 @@ def test_native_fallback_exact_local_nano_refusal_preserves_server_reply(main_ca
     assert derive_loop_outcome(text, usage, trace)["reason_code"] == "provider_unavailable"
     assert usage[FALLBACK_PRESEND_SIZE_KEY]["failure"]["requested_profile"] == "account-a"
     assert "reported overload" in usage["terminal_provider_notice"]
+
+
+@pytest.mark.parametrize(("vendor_fields", "kind", "retry"), [
+    pytest.param({"vendorCode": "invalid_request_error"}, "bad_request", False, id="request-format"),
+    pytest.param({"vendorCode": "invalid_value"}, "bad_request", False, id="invalid-value"),
+    pytest.param({"diagnosticVendorType": "invalid_request_error"}, "provider_error", True, id="display-only"),
+    pytest.param({"vendorCode": "context_length_exceeded"}, "context_overflow", False, id="context-size"),
+    pytest.param({"vendorCode": "server_error"}, "provider_transient", True, id="server-error"),
+])
+def test_claudexor_received_event_without_http_status(setup, vendor_fields, kind, retry):
+    from ouroboros.llm_substitution import received_parameter_refusal, request_parameter_refusal, stamp_parameter_refusal
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    _, gateway, client = setup
+    problem = {"code": "provider_failed", "message": "The provider refused the request.", "retryable": False,
+               "context": {"stage": "event", **vendor_fields}}
+    gateway.results = [{**result(outcome="failed", problem=problem), "message": None}]
+    gateway.dispatch = ["response_received"]
+    with pytest.raises(llm_claudexor.ClaudexorModelError) as raised:
+        client.chat([{"role": "user", "content": "An ordinary test."}], MODEL, model_role="main")
+    error = raised.value
+    assert error.provider_response_received and error.physical_attempt_capture.state == "settled"
+    assert error.status_code == 0 and error.retryable is False
+    assert error.type == vendor_fields.get("vendorCode", "") and len(gateway.accepted_operations) == 1
+    classification = classify_llm_exception(error)
+    assert (classification.kind, classification.retry_same_request) == (kind, retry)
+    code, field = request_parameter_refusal(error)
+    failure = {"failure_code": classification.kind, "status_code": classification.status_code,
+               "attempt_custody_state": error.physical_attempt_capture.state, "provider_code": classification.provider_code}
+    assert field == ""  # no named field was rejected for any of the fixture variants
+    if kind == "bad_request":
+        assert code == error.type
+        stamp_parameter_refusal(failure, code, limit=None)
+        assert received_parameter_refusal(failure) is True
+        if code == "invalid_request_error":
+            assert not received_parameter_refusal({**failure, "request_parameter_code": ""})
+    else:
+        assert code == "" and not received_parameter_refusal(failure)

@@ -33,7 +33,8 @@ def main_loop(tmp_path, monkeypatch):
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
     registry._ctx.repo_dir.mkdir()
     effort = "medium"  # The synthetic fit and first send price the same request shape.
-    registry._ctx.context_fit_plan = replace(_plan(preferred="max", window=900_000), start_reasoning_effort=effort)
+    registry._ctx.context_fit_plan = replace(_plan(preferred="max", window=900_000), model="openai::test-model",
+                                             start_reasoning_effort=effort)
     source = "Exact original evidence with its trailing conclusion.\n" * 160
     (registry._ctx.repo_dir / "evidence.txt").write_text(source, encoding="utf-8")
     f = SimpleNamespace(registry=registry, ctx=registry._ctx, source=source,
@@ -67,9 +68,11 @@ def main_loop(tmp_path, monkeypatch):
                     target.update({"wire_layout": layout} if layout else {})
                 request = _attempt_request(target, candidate)
                 attempt_id = f"authored-send-{len(f.inputs)}"
-                notice = (target.get("wire_layout") or {}).get("notice")  # sealed as ``_candidate_before_dispatch`` does
+                # sealed as ``_candidate_before_dispatch`` does: the request's notice fact and block ranges, when set
+                facts = {key: value for key, value in (("local_notice", request.local_notice),
+                                                        ("system_spans", request.system_spans)) if value}
                 persisted = persist_physical_candidate(f.ctx.drive_root, task_id="authored-main",
-                    attempt_id=attempt_id, candidate=candidate, candidate_facts={"local_notice": notice} if notice else {})
+                    attempt_id=attempt_id, candidate=candidate, candidate_facts=facts)
                 ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
                     attempt_id, kwargs["model"], "openai", "settled", "canonical_json_v1",
                     candidate_manifest_ref=persisted["manifest_ref"], physical_context=request.physical_context,
@@ -99,6 +102,7 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.llm import LLMClient
     from ouroboros.llm_messages import project_local_system_prefix, split_leading_system_prefix
+    from ouroboros.llm_openai_compatible import project_route_system
     from ouroboros.chat_uploads import store_upload
     from ouroboros.task_results import write_task_result
     from tests.test_doc_context import _make_env_and_memory
@@ -112,7 +116,7 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
 
     def build(subject):
         rows, _ = context.build_llm_messages(env, memory, subject, ctx=f.ctx, reasoning_effort="medium",
-            route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai/test-model"}, evidence))
+            route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
         return rows
 
     fallback = build(task)
@@ -156,13 +160,16 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
             sent, moved = split_leading_system_prefix(source, placement="before_task")
             assert moved, "the fixture's composed system message declares no splittable stable prefix"
             return {**candidate, "messages": sent}, {"system_prefix_split": True, "moved_blocks": moved}
-        if carrier == "local_compatible":  # a local server's /v1 copy: one system row of blocks, then the notice
-            sent, layout = local(source)
-            return {**candidate, "messages": sent}, layout
-        if carrier == "local_after_answer":  # no user row after the system one: the notice is a row of its own
-            sent, layout = local([source[0], {"role": "assistant", "content": "Earlier."}, *source[1:]])
-            assert [row["role"] for row in sent[:3]] == ["system", "user", "assistant"]
-            return {**candidate, "messages": sent}, layout
+        if carrier in ("local_compatible", "local_after_answer"):
+            # the person's own server's /v1 copy: one system string, then the notice; after an answer there is no user
+            # row right after the system one, so the notice is a row of its own
+            answered = carrier == "local_after_answer"
+            shaped = [source[0], {"role": "assistant", "content": "Earlier."}, *source[1:]] if answered else source
+            routed = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:8080/v1"}
+            sent = project_route_system(routed, shaped)
+            assert isinstance(sent[0]["content"], str) and routed["wire_layout"]["system_spans"]
+            assert not answered or [row["role"] for row in sent[:3]] == ["system", "user", "assistant"]
+            return {**candidate, "messages": sent}, routed["wire_layout"]
         if carrier == "local_ollama_native":  # native /api/chat folds that system row's blocks with one newline
             from ouroboros.llm_ollama_wire import native_messages
 
@@ -219,7 +226,7 @@ def test_a_quoted_end_line_that_ends_a_helpers_notice_early_attests_no_owner_wor
     write_task_result(f.ctx.drive_root, task["id"], "running", delegation_role="subagent",
                       parent_task_id="quarterly-report", root_task_id="quarterly-report", held_owner_messages=held)
     context.build_llm_messages(env, memory, {**task, "held_owner_messages": held}, ctx=f.ctx, reasoning_effort="medium",
-        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai/test-model"}, evidence))
+        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
     plan, f.ctx.task_id = f.ctx.context_fit_plan, task["id"]  # the task this context serves, as the loop binds it
     assert (getattr(f.ctx, "active_context_mode", None) or plan.initial_mode) == "max"
     content = json.loads(plan.max_projection.system_content_json)  # a record in C's rest quotes the old end line
@@ -303,7 +310,7 @@ def test_a_row_waiting_at_a_helpers_first_send_is_delivered_whatever_view_is_dis
 
     def build(subject):
         rows, _ = context.build_llm_messages(env, memory, subject, ctx=f.ctx, reasoning_effort="medium",
-            route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai/test-model"}, evidence))
+            route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
         return rows
 
     without_row = build(task)
@@ -601,7 +608,7 @@ def test_main_fit_reports_known_pressure_without_rejecting_useful_shrink(tmp_pat
 def test_standalone_main_without_route_plan_can_author_a_view(main_loop):
     f = main_loop
     f.ctx.context_fit_plan = None
-    f.ctx.task_model_override = "openai/test-model"
+    f.ctx.task_model_override = "openai::test-model"
     f.run([call("read_file", {"path": "evidence.txt"}, "read"),
            call("compact_context", {"working_note": "The source is retained.", "keep_unit_ids": []}, "compact"),
            {"content": "done"}])
@@ -624,6 +631,23 @@ def test_main_schema_only_view_uses_the_active_envelope(main_loop, monkeypatch, 
     if mode == "nano":
         assert "query_code" not in before and "query_code" in after
         assert f.ctx._context_view_receipt["status"] == "applied"
+        # Drop the actor-selected schema at a real route-fit boundary; its definition comes
+        # back on the roomy route even though no earlier call used query_code.
+        from ouroboros import provider_models
+        from ouroboros.continuation_tools import capture_schema_choices
+        from ouroboros.window_learning import route_schema_trials
+
+        slot, resident = f.ctx, deepcopy(f.inputs[1]["tools"])
+        assert "query_code" in capture_schema_choices(slot)["actor_loaded_tool_names"]
+        monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", 1)
+        messages = deepcopy(f.messages)
+        cut = route_schema_trials(f.registry, messages, resident, "nano", "openai::test", False, reselect=True)("nano")
+        cut.adopt(slot, resident, messages, by="route_rebind")
+        assert "query_code" in cut.left_out
+        back = route_schema_trials(f.registry, messages, resident, "nano", "anthropic::test", False, reselect=True)("nano")
+        back.adopt(slot, resident, messages, by="route_rebind")
+        assert {s["function"]["name"] for s in resident} == after
+        assert any("Back in this request" in r["content"] and "query_code" in r["content"] for r in back.notice)
     else:
         assert before == after and f.ctx._context_view_receipt["status"] == "no_op"
     assert f.ctx._context_view_receipt["checkpoint_ref"] is None
@@ -634,7 +658,7 @@ def test_successful_fallback_owns_the_next_authored_view(main_loop, monkeypatch)
     from ouroboros import context
 
     f = main_loop
-    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai/alternate")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::alternate")
     monkeypatch.setattr(context, "_context_fit_route", lambda task, **kw: (
         {"model": task["model"], "provider": "openai"},
         SimpleNamespace(route_fp="fallback-route", status="confirmed", stale=False, window_tokens=900_000)))
@@ -643,7 +667,7 @@ def test_successful_fallback_owns_the_next_authored_view(main_loop, monkeypatch)
     f.run([call("read_file", {"path": "evidence.txt"}, "read"), refused,
            call("compact_context", {"working_note": "The fallback retained the source.", "keep_unit_ids": []}, "compact"),
            {"content": "done"}])
-    assert [row["model"] for row in f.inputs] == ["openai/test-model", "openai/test-model", "openai/alternate", "openai/alternate"]
+    assert [row["model"] for row in f.inputs] == ["openai::test-model", "openai::test-model", "openai::alternate", "openai::alternate"]
     assert f.ctx._context_view_receipt["status"] == "applied"
     assert f.ctx._context_view_receipt["fit"]["route_fp"] == "fallback-route"
     assert "The fallback retained the source." in str(f.inputs[-1]["messages"])

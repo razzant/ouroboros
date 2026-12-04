@@ -132,7 +132,8 @@ def largest_parts(view, *, measured):
                     else _producer_kind(messages, i, first_user))
             parts.append((kind, kind, (i,), int(estimate_context_prompt_tokens([chunk]) * density)))
     parts.append(("tool schemas", "tool schemas", (), int(tool_schema_tokens(view.tool_schemas,
-        provider=getattr(plan, "provider", ""), reasoning_effort=getattr(view, "active_effort", "")) * density)))
+        provider=getattr(plan, "provider", ""), reasoning_effort=getattr(view, "active_effort", ""),
+        api_surface=getattr(plan, "route_api_surface", "")) * density)))
     kinds: Dict[str, list] = {}
     for kind, _name, rows, tokens in parts:  # each kind's tokens, transcript rows and parts
         total = kinds.setdefault(kind, [0, set(), 0])
@@ -159,21 +160,25 @@ def largest_parts_text(pairs):
 
 
 def memory_facts(plan, mode, messages=()):
-    """Captured memory facts of an integrating focus, absent from visible facts rows:
+    """Captured memory facts, absent from visible facts rows. A delegated child or nanny is told only what its read of
+    my other conversations lacks (``registry_fact``); an integrating focus, its measures, marks and waiting classes:
     on the owner's Max with a known window, the build's Max room (``memory_floor.measure_text``: the gate's need, the
     ordinary need, the measure by whose part it is) and how that build settled, a lowered one with its cause, in the
     build's own mode (its start's Low or Nano: a later route may take it lower; else the current mode).
     A cold restore builds a new capture; the task's historical ``plan.start`` is separate and may be unknown.
     my memory: the story with its pages no part or account holds yet (how many, their tokens, the rooms holding
     most of them) and the rooms' lines; what this view shows only by address and, beside it, the held note heads
-    that stand whole where the window took that from memory (``held_heads_fact``); marks and waiting classes
+    that stand whole where the window took that from memory (``held_heads_fact``); my other conversations read
+    without the Project registry (``registry_fact``); marks and waiting classes
     with their count, oldest date, list reader and closure act. Where the gate priced a shortest telling, what it is
     made of by kind (``start_facts``) rides the measure.
     Counted from the captured snapshot and its receipt; measures only, no advice and no
     threshold. Without a Max room fact (the owner's Low or Nano, an unknown window) it names the memory alone."""
     snapshot = memory_snapshot(plan)
-    if snapshot is None or snapshot.spec.role in DELEGATED_FOCUS_ROLES:
+    if snapshot is None:
         return ""
+    if snapshot.spec.role in DELEGATED_FOCUS_ROLES:
+        return _unseen(registry_fact(snapshot).removeprefix("; "), messages)
     receipt = plan.projection(mode).memory_facts or {}
     room, blocks, pages = receipt.get("max_room"), receipt.get("blocks") or {}, floor.unfolded_pages(snapshot)
     composition = start_facts(plan, snapshot, receipt)
@@ -197,9 +202,27 @@ def memory_facts(plan, mode, messages=()):
         line += f"; first send chose {form} after a refusal on its planned connection; that refusal stated no window"
     shown = floor.addressed_text((receipt.get("floor") or {}).get("steps") or {})
     line += (resident_fact(plan, snapshot, receipt) + (f"; shown only by address: {shown}" if shown else "")
-             + held_heads_fact(plan, receipt) + f"; marks in view {len(snapshot.marks)}" + waiting_text(snapshot.waiting))
+             + held_heads_fact(plan, receipt) + registry_fact(snapshot) + f"; marks in view {len(snapshot.marks)}"
+             + waiting_text(snapshot.waiting))
+    return _unseen(line, messages)
+
+
+def _unseen(line, messages):
+    """``line``, or "" when a facts row in view already carries it."""
     return "" if any(message.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME
                      and f" | {line} | " in f" | {message.get('content') or ''} | " for message in messages) else line
+
+
+def registry_fact(snapshot):
+    """What my other conversations may lack when this capture read them without the Project registry
+    (``store_status["project_registry"]``): a running work bound only to its Project is not placed by it
+    (``memory_room_activity.running_by_room``) and a closed Project's closure notice is not linked to its closure
+    (``memory_sealing.linked_rows``). A fact of the capture, never a waiting class; "" when the registry was read or
+    this view reads no other conversations."""
+    error = snapshot.store_status.get("project_registry")
+    return (f"; my other conversations were read without the Project registry ({error}): a running work bound only "
+            "to a Project may be missing or misplaced there, and a closed Project's closure notice may show as an open "
+            "row") if error else ""
 
 
 def held_heads_fact(plan, receipt):
@@ -657,6 +680,11 @@ WINDOW_SOURCES = {"user_setting": "set in Settings", "owner_ack": "owner confirm
                   "server_metadata": "the server's own window", "accepted": "an accepted request of that size"}
 
 
+def window_observation_minute(value: str) -> str:
+    """Keep a catalogue date as a date; keep the UTC marker on a known instant."""
+    return value if len(value) <= 10 else mv._minute(value)[:17]
+
+
 def window_projection(record, *, under_way: bool = False, book_bound=None):
     """Pure sourced projection shared by Main, Settings and terminal failures. ``under_way``: the reader is a Main
     work, whose requests after its start are read at ``admitted``; a single-shot caller sizes by ``usable`` alone.
@@ -670,7 +698,7 @@ def window_projection(record, *, under_way: bool = False, book_bound=None):
     source = limit.source if limit else "unknown"
     labels = WINDOW_SOURCES
     label = labels.get(source, source)
-    dated = f"{label} {observed.replace('T', ' ')[:16]}".strip()
+    dated = f"{label} {window_observation_minute(observed)}".strip()
     if source == "refusal":
         dated += f" ({_REFUSAL_BASES.get(limit.basis, 'basis not recorded')})"
     if book_bound is not None:
@@ -687,7 +715,7 @@ def window_projection(record, *, under_way: bool = False, book_bound=None):
     else:
         text = "window unknown"
         if record.accepted:
-            text += f"; accepted input ≥ {record.accepted:,} ({record.accepted_at.replace('T', ' ')[:16]})"
+            text += f"; accepted input ≥ {record.accepted:,} ({window_observation_minute(record.accepted_at)})"
     text += f"; reply reserve {record.reserve:,}"
     contradiction = asdict(record.contradicted_by) if record.contradicted_by else None
     if contradiction and record.limiting == record.contradicted_by:
@@ -697,9 +725,9 @@ def window_projection(record, *, under_way: bool = False, book_bound=None):
     elif contradiction:
         label = labels.get(contradiction["source"], contradiction["source"])
         text += (f"; {label} says {contradiction['tokens']:,} {contradiction['kind']}"
-                 f" ({contradiction['observed_at'].replace('T', ' ')[:16]})")
+                 f" ({window_observation_minute(contradiction['observed_at'])})")
     if record.retired_ack:
-        stamp = str(record.retired_ack.get("ts") or "date unknown").replace("T", " ")[:16]
+        stamp = window_observation_minute(str(record.retired_ack.get("ts") or "date unknown"))
         text += f"; old confirmation {record.retired_ack['window_tokens']:,}, {stamp} — not used"
     return dict(tokens=limit.tokens if limit else None, kind=limit.kind if limit else "unknown",
                 reserve=record.reserve, source=source, observed_at=observed, contradiction=contradiction,
@@ -853,7 +881,7 @@ def _largest_first(parts: Iterable[Tuple[str, int]]) -> Tuple[Tuple[str, int], .
 
 def refusal_parts(core: Any, sections: Iterable[Any], receipts: Iterable[Mapping[str, Any]], schemas: Iterable[Any],
                   shown: Any, user_content_json: str, *, mode: str, provider: str,
-                  reasoning_effort: str) -> Tuple[Tuple[str, int], ...]:
+                  reasoning_effort: str, api_surface: str = "") -> Tuple[Tuple[str, int], ...]:
     """Named sizes, in estimator tokens and largest first, of what a request the fitter refused holds.
 
     Host sections by their producer's name (governance as ``system prompt`` and ``constitution``, a report by its
@@ -877,7 +905,46 @@ def refusal_parts(core: Any, sections: Iterable[Any], receipts: Iterable[Mapping
             sizes["other host sections"] = sizes.get("other host sections", 0) + mv.json_chars(text) // 4
     sizes["connections"] = mv.json_chars(core.connections[mode == "nano"]) // 4
     sizes["assignment"] = len(user_content_json) // 4
-    sizes["tool schemas"] = tool_schema_tokens(list(schemas), provider=provider, reasoning_effort=reasoning_effort)
+    sizes["tool schemas"] = tool_schema_tokens(list(schemas), provider=provider, reasoning_effort=reasoning_effort, api_surface=api_surface)
     if shown is not floor.NO_VIEW:
         sizes["story"], sizes["room"] = floor.tokens_of(shown.story_chars), floor.tokens_of(shown.room_chars)
     return _largest_first(sizes.items())
+
+
+def context_fit_event_fields(usage: Dict[str, Any], reply_usage: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Observability fields for ``llm_round`` and empty-response events, including estimate-vs-actual delta."""
+    from ouroboros.event_usage import event_token_counts
+
+    est = int(usage.get("_context_prompt_estimate") or 0)
+    actual = event_token_counts(reply_usage).get("prompt_tokens") if isinstance(reply_usage, dict) else None
+    known_actual = isinstance(actual, int) and not isinstance(actual, bool)
+    delta = ({"actual_prompt_tokens": actual, **({"prompt_tokens_estimate_delta": actual - est} if est > 0 else {})}
+             if known_actual else {})
+    return {
+        "context_route_fp": str(usage.get("_context_route_fp") or ""),
+        "estimated_prompt_tokens": est, **delta,
+        "context_fit_mode": str(usage.get("_context_fit_mode") or ""),
+        "context_profile": str(usage.get("_context_profile") or ""),
+        "context_measurement_basis": str(usage.get("_context_measurement_basis") or ""),
+        "context_measurement_density": float(usage.get("_context_measurement_density") or 0.0),
+        "context_raw_input_tokens": int(usage.get("_context_raw_input_tokens") or 0),
+        "context_reply_allowance_tokens": int(usage.get("_context_reply_allowance_tokens") or 0),
+        "context_target_total_tokens": usage.get("_context_target_total_tokens"),
+        "context_capacity_total_tokens": usage.get("_context_capacity_total_tokens"),
+        "context_target_deficit_tokens": usage.get("_context_target_deficit_tokens"),
+        "context_capacity_deficit_tokens": usage.get("_context_capacity_deficit_tokens"),
+        "context_reclaim_goal_tokens": int(usage.get("_context_reclaim_goal_tokens") or 0),
+        "context_target_miss": bool(usage.get("_context_target_miss")),
+        "context_automatic_pass_used": bool(usage.get("_context_automatic_pass_used")),
+        "context_predicted_capacity_miss": bool(usage.get("_context_predicted_capacity_miss")),
+    }
+
+
+def emit_overflow_retry_skipped(emit_checkpoint, ctx: Any, reason: str, *, rung: Optional[str] = None) -> None:
+    emit_checkpoint(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
+        "type": "context_overflow_retry_skipped",
+        "round": ctx.round_idx,
+        "route_fp": str(getattr(ctx.context_fit_plan, "route_fp", "") or ""),
+        "reason": reason,
+        **({"rung": rung} if rung else {}),
+    })

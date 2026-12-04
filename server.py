@@ -927,13 +927,20 @@ def _wait_for_supervisor_update_finalize() -> bool:
 def _boot_managed_update_tasks() -> None:
     """Finalize a pending update, restart after rollback, then refresh its feed."""
     try:
-        from ouroboros.gateway.update_progress import observe_boot
+        from ouroboros.gateway.update_progress import defer_boot, observe_boot
         from supervisor import git_ops, git_ops_updates as checkout
         from supervisor.update_merge import active_update_tx, boot_outcome_notice, finalize_managed_update_on_boot
 
         colab = checkout.colab_checkout_kind(REPO_DIR)
         if colab:
             if (gate := server_boot.colab_boot_gate(sys.modules[__name__], finalize_managed_update_on_boot)) is None:
+                # Update stays alone (store not published, boot unready): nothing is read, settled or spent. Status
+                # reports the deferral while this generation serves, for a panel holding "Restarting…" to read.
+                def stopping() -> bool:
+                    return any(e.is_set() for e in (_supervisor_stop, _restart_requested, _exit_signalled))
+
+                if not stopping():
+                    defer_boot(stopping)
                 return
             ready, bootstrap_ok, finalize, supervisor_ready = gate
         else:
@@ -944,7 +951,8 @@ def _boot_managed_update_tasks() -> None:
             result = observe_boot(finalize, ready=ready, bootstrap_ok=bootstrap_ok)
         # A failed bootstrap (dependency sync or the import test of this tree) is not a ready generation even when
         # the supervisor thread survived it: the adoption of a tree that does not import is returned, not finalized.
-        # An unproven Colab source settles nothing; its status still releases the Updates panel below.
+        # An unproven Colab source settles nothing; its status still releases the Updates panel below. A switched
+        # adoption refuses the update lock before that check and is judged by its own loaded-tree attestation.
         if result.get("reason") != "colab_boot_source_mismatch":
             body_adoption.settle_on_boot(DATA_DIR, REPO_DIR, supervisor_ready=supervisor_ready and _bootstrap_ok is True)
         stash_note = str(result.get("stash_note") or "")
@@ -971,18 +979,8 @@ def _boot_managed_update_tasks() -> None:
             handoff.resume_inline()  # completed restore, no restart follows
         if not colab:
             git_ops.advance_recovery_point(ready and bootstrap_ok and result.get("rolled_back") is not True)
-        update_status = git_ops.compute_managed_update_status(fetch=not (colab and checkout.colab_update_pending(REPO_DIR)))
-        try:
-            from ouroboros.update_letter import refresh_after_check, runtime_status
-
-            refresh_after_check(runtime_status(update_status))
-        except Exception:
-            log.debug("boot update letter refresh failed", exc_info=True)
-        broadcast_ws_sync({
-            "type": "update_status_ready",
-            "available": bool(update_status.get("available")),
-            "check_ok": update_status.get("check_ok"),
-        })
+        server_boot.publish_boot_update_status(git_ops.compute_managed_update_status(
+            fetch=not (colab and checkout.colab_update_pending(REPO_DIR))), broadcast_ws_sync)
     except Exception:
         log.debug("boot managed-update tasks failed", exc_info=True)
 

@@ -18,8 +18,8 @@ Design contract:
   threshold, text, and time computation lives here.
 - Threshold notices carry ``resource_facts`` (``with_resource_facts``): per-tool
   call/error counts, producer-reported durations, own/tree/delegated ledger buckets and
-  the unreserved global remainder. Only tool name, error flag and reported duration are
-  read; no argv, stdout or sleep/poll classification selects behaviour. The every-round
+  the unreserved global remainder. Counts use the delivered status and known phase for an interrupted voice batch;
+  no argv, stdout or sleep/poll classification selects behaviour. The every-round
   carrier is the facts line (``loop_messages``), not these notices.
 """
 
@@ -36,6 +36,7 @@ from ouroboros.config import get_finalization_grace_sec
 from ouroboros.contracts.task_contract import normalize_budget_profile
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 from ouroboros.host_notice import STEPS
+from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 
 
 log = logging.getLogger(__name__)
@@ -810,7 +811,7 @@ def prospective_wrapup_attempt_request(
     cache_affinity: Optional[str] = None,
     processing_preference: Optional[str] = None,
     task_id: str = "",
-    processing_connection: tuple[str, str] | None = None,
+    processing_connection: tuple[str, str] | None = None, work_role: str = "",
 ) -> Any:
     """Build the conservative request facts from the prospective wire payload.
 
@@ -825,14 +826,16 @@ def prospective_wrapup_attempt_request(
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.request_wire_recovery import request_wire_call_scope
     from ouroboros.pricing import infer_provider_from_model
-    from ouroboros.send_clock import stamp_clock_note
+    from ouroboros.send_clock import alternating_layout, stamp_clock_note
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
+    from ouroboros.tools.tool_discovery import schema_reader_for
 
     processing_preference = resolve_processing_preference(model_role, override=processing_preference)
     if use_local:
         target, candidate = llm._prepared_local_candidate(
-            messages, tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort)
+            messages, tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
+            model_role=work_role or model_role)
         return _merge_scope(_attempt_request(target, candidate, source="llm.local"))[0]
 
     resolved = None
@@ -867,7 +870,7 @@ def prospective_wrapup_attempt_request(
             "prospective": True}))
         return _merge_scope(replace(_attempt_request(target, candidate),
             force_unknown_reservation=True, max_completion_tokens=MAIN_LOOP_MAX_TOKENS))[0]
-    with request_wire_call_scope():
+    with request_wire_call_scope(schema_reader_for(tools)):
         # The send's own options, from their one owner: a key the send carries and
         # this copy does not is a different payload, and the admitted answer is refused.
         wire_options = main_loop_wire_options(model, allow_server_web_search=allow_server_web_search)
@@ -901,7 +904,7 @@ def prospective_wrapup_attempt_request(
         llm._normalize_payload_cache_ttl(target, candidate)
         anthropic = target.get("provider") == "anthropic"
         candidate = _finalized_physical_candidate(
-            target, stamp_clock_note(candidate, blocks=anthropic),
+            target, stamp_clock_note(candidate, blocks=anthropic, alternating=alternating_layout(target)),
             _wire_surface(target),
         )
         llm._pop_thread_disclosure("_cache_breakpoint_tls")
@@ -973,6 +976,49 @@ def prepared_wrapup_candidate(
             use_local=ctx.active_use_local, **options,
         )
     return request, send_messages
+
+
+class ForcedCandidateUnaffordable(PhysicalAttemptPreconditionFailed):
+    """The fresh forced candidate, priced on its own sealed bytes, does not fit the admitted balances.
+
+    Not drift: the candidate is the admitted one (its clock line aside), so the
+    drift rail's unpredicated resend does not apply; nothing was sent or paid.
+    """
+
+
+def forced_candidate_predicate(admitted_request: Any, admission: Optional[Dict[str, Any]]):
+    if admitted_request is None:
+        return None
+
+    def content(request: Any):
+        return (getattr(request, "candidate_clock_free_sha256", None)
+                or getattr(request, "candidate_raw_sha256", None))
+
+    # a local route: the other turn order's exact form too (``llm_attempt``; ``llm_ollama.prospective_request``)
+    allowed = {content(admitted_request),
+               getattr(admitted_request, "alternate_clock_free_sha256", None) or content(admitted_request)}
+
+    def candidate_predicate(actual: Any) -> bool:
+        """Final admission of the FRESH request the host measured, priced and sealed, before a byte leaves.
+
+        The lookahead priced a copy whose Main clock line was sampled earlier; equal
+        width is not equal tokens, so its price is advice only. ``actual`` is the
+        ``AttemptRequest`` the ledger reserved and whose candidate was just sealed
+        (``llm_attempt._candidate_before_dispatch``). It must be the admitted
+        candidate apart from that line (clock-free identity, else the whole digest):
+        a genuine drift returns False for the drift rail. Its OWN price must fit the
+        admission's balances through the same ``wrapup_reservation_fits``, or it is
+        refused as unaffordable — not drift, never resent unpredicated.
+        """
+        if (any(getattr(actual, key, None) != getattr(admitted_request, key, None) for key in ("model", "provider"))
+                or content(actual) not in allowed):
+            return False
+        if admission is not None and wrapup_reservation_fits(request=actual, **admission) is False:
+            raise ForcedCandidateUnaffordable(
+                "the fresh forced candidate does not fit the admitted balances at its own price")
+        return True
+
+    return candidate_predicate
 
 
 def wrapup_reservation_fits(
@@ -1367,11 +1413,16 @@ def record_tool_activity(ctx: Any, result: Dict[str, Any]) -> None:
         "calls": 0, "error_calls": 0, "duration_observations": 0,
         "reported_duration_ms": None,
     })
-    row["calls"] += 1
-    row["error_calls"] += int(bool(result.get("is_error")))
+    meta = result.get("result_meta") or {}
+    # Only a cut voice batch delivers a synthetic host settlement. Registry answers retain their delivery counts.
+    from ouroboros.tool_call_log import HOST_INTERRUPTED, HOST_SETTLED_STATUSES
+    settlement = (getattr(ctx, "_live_tool_step", None) and result.get("tool_result") is None
+                  and meta.get("status") in HOST_SETTLED_STATUSES)
+    row["calls"] += int(not (settlement and meta.get("invocation_not_started") is True))
+    row["error_calls"] += int(bool(result.get("is_error")) and not (settlement and meta.get("status") == HOST_INTERRUPTED))
     from ouroboros.task_activity_facts import record_tool_count
     record_tool_count(ctx, activity)
-    duration = (result.get("result_meta") or {}).get("duration_ms")
+    duration = meta.get("duration_ms")
     if (isinstance(duration, (int, float)) and not isinstance(duration, bool)
             and math.isfinite(duration) and duration >= 0):
         row["duration_observations"] += 1

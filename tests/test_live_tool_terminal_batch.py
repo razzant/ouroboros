@@ -52,12 +52,42 @@ def raising(control):
     return behaviour
 
 
-@pytest.mark.parametrize('control', [ModelWaitInterrupted('owner_stop'), BudgetExceeded('Synthetic spend limit reached'),
-                                     UsageAccountingError('Synthetic accounting authority failure')],
-                         ids=['stop', 'budget', 'accounting'])
-def test_a_control_after_a_completed_effect_keeps_it_and_names_the_rest(host_world, monkeypatch, control):
-    """Sequential: the first effect's exact result, the interrupted call's unknown outcome, the third never entered."""
+def batch_accounting(checkpoint):
+    from ouroboros.outcomes import build_verification_ledger, derive_loop_outcome, refresh_verification_ledger_artifacts
+    from ouroboros.post_task_synthesis import build_trace_summary, task_tool_metrics
+
+    assert checkpoint['working']['boundary'] == 'post_batch'
+    trace = checkpoint['trace']
+    outcome = derive_loop_outcome('The call ended.', {}, trace)
+    artifacts = {'status': 'not_applicable'}
+    ledger = build_verification_ledger(task={}, loop_outcome=outcome, llm_trace=trace, artifact_bundle=artifacts)
+    assert refresh_verification_ledger_artifacts(ledger, artifacts)['summary'] == ledger['summary']
+    return (trace, outcome['outcome_axes']['execution'], ledger, task_tool_metrics(trace), build_trace_summary(trace))
+
+
+def transcript_record(checkpoint, call_id):
+    from ouroboros.tool_result_record import read_tool_result_record
+    return read_tool_result_record(next(row for row in checkpoint['messages'] if row.get('tool_call_id') == call_id))
+
+
+def logged(host, call_id):
+    """The call's own primary rows in ``tools.jsonl``, by type."""
+    rows = [json.loads(line) for line in (host.ctx.drive_root / 'logs' / 'tools.jsonl').read_text().splitlines()]
+    return {row['type']: row for row in rows if row.get('tool_call_id') == call_id}
+
+
+@pytest.mark.parametrize(('control', 'status', 'reason'), [
+    (ModelWaitInterrupted('owner_stop'), 'interrupted', 'owner_stop'),
+    (ModelWaitInterrupted('owner_pause'), 'interrupted', 'owner_pause'),
+    (BudgetExceeded('Synthetic spend limit reached'), 'interrupted', 'spend_limit_global'),
+    (UsageAccountingError('Synthetic accounting authority failure'), 'host_error', None),
+    (ModelWaitInterrupted('owner_pause_authority_unreadable'), 'host_error', None),
+], ids=['stop', 'pause', 'budget', 'accounting', 'unreadable-pause-authority'])
+def test_a_control_after_a_completed_effect_keeps_it_and_names_the_rest(host_world, monkeypatch, control, status, reason):
+    """Sequential: the first effect's exact result; the interrupted attempt with the outcome, invocation and reason of
+    its own primary record; the third, never reached, answered in the transcript alone: no attempt, no trace row."""
     host = host_world.host
+    host.ctx._accumulated_usage = {}  # where the delivered tool results are counted for pacing
     entered = effects(monkeypatch, {'write_file': completed(), 'edit_file': raising(control), 'run_shell': completed('Never.')})
     calls = [invocation('done', 'write_file', path='synthetic', content='done'),
              invocation('cut', 'edit_file', path='synthetic'), invocation('left', 'run_shell', cmd=['true'])]
@@ -66,9 +96,11 @@ def test_a_control_after_a_completed_effect_keeps_it_and_names_the_rest(host_wor
         with pytest.raises(type(control)) as raised:
             await host.tool_batch(calls)
         assert raised.value is control, 'the original control object, never a substitute'
+        checkpoint = saved(host)
         await host.finish()
+        return checkpoint
 
-    asyncio.run(run())
+    checkpoint = asyncio.run(run())
     assert entered == ['write_file', 'edit_file'], 'no effect reran and nothing started after the control'
     assert tool_row(host, 'done')['content'].startswith('Exact completed effect result.')
     assert not json.loads(json.dumps(tool_row(host, 'done').get('_tool_result_record', {}))).get('is_error')
@@ -84,8 +116,30 @@ def test_a_control_after_a_completed_effect_keeps_it_and_names_the_rest(host_wor
     assert not any('did not run: the call ended first' in str(row.get('content')) for row in host.messages), (
         'a call the batch already answered gets no second, contradicting fact')
     assert set(host.executed) == {'done', 'cut', 'left'}
-    checkpoint = saved(host)
     assert {'done', 'cut', 'left'} <= {row.get('tool_call_id') for row in checkpoint['messages']}, 'durable before the raise'
+    trace, execution, ledger, metrics, summary = batch_accounting(checkpoint)
+    rows = {row['tool_call_id']: row for row in trace['tool_calls']}
+    assert [(key, row['status'], row['is_error'], row.get('control_reason')) for key, row in rows.items()] == [
+        ('done', 'ok', False, None), ('cut', status, True, reason)], 'the member never reached is no trace row'
+    primary, cut = logged(host, 'cut'), transcript_record(checkpoint, 'cut')
+    assert (primary['tool_call']['status'], primary['tool_call'].get('control_reason')) == (status, reason)
+    assert (cut['state'], cut['facts']['status'], cut['facts'].get('control_reason')) == ('recorded', status, reason)
+    assert cut['invocation']['invocation_id'] == primary['tool_call_started']['invocation_id'] == (
+        primary['tool_call']['invocation_id']), 'the issued attempt keeps its own identity'
+    left = transcript_record(checkpoint, 'left')
+    assert (left['state'], left['facts'].get('control_reason'), 'invocation' in left) == ('not_started', reason, False)
+    assert not logged(host, 'left'), 'no attempt was issued for it'
+    assert rows['done']['tool_result_code'] == 'OK' and 'tool_result_code' not in rows['cut']
+    assert metrics['tool_call_counts'] == {'write_file': 1, 'edit_file': 1}
+    activity = host.ctx._accumulated_usage['_pacing_tool_activity']
+    assert {name: row['calls'] for name, row in activity.items()} == metrics['tool_call_counts']
+    assert sum(row['error_calls'] for row in activity.values()) == metrics['tool_errors']
+    assert metrics['tool_errors'] == int(status == 'host_error')
+    assert [row['status'] for row in execution['unresolved_tool_errors']] == (['host_error'] if not reason else [])
+    assert ledger['summary']['has_failures'] is (status == 'host_error')
+    assert [(row['tool'], row['status'], row.get('control_reason')) for row in ledger['entries']
+            if row['kind'] == 'tool_call'] == [('edit_file', status, reason)]
+    assert 'run_shell' not in summary and (f'control_reason={reason}' in summary) == bool(reason)
 
 
 def test_a_host_failure_mid_batch_leaves_the_same_whole_history_and_stays_itself(host_world, monkeypatch):
@@ -114,6 +168,47 @@ def test_a_host_failure_mid_batch_leaves_the_same_whole_history_and_stays_itself
     assert 'may' in tool_row(host, 'cut')['content'] and 'NOT STARTED' in tool_row(host, 'left')['content']
 
 
+@pytest.mark.parametrize('reason', ['owner_stop', 'owner_pause_authority_unreadable'])
+def test_a_pre_handler_refusal_keeps_effect_phase_and_host_fault_separate(host_world, monkeypatch, reason):
+    """An attempt its gate refused before the handler repeats its settlement, marked never entered: a control's is no
+    error, the host's own failure is one; neither is an executed call, and the member after it is only answered."""
+    from ouroboros import loop_tool_execution as execution
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+    host = host_world.host
+    host.ctx._accumulated_usage = {}
+    refused = PhysicalDispatchInterrupted(reason)
+    refused.invocation_not_started = True  # the ordinary pre-dispatch gate marks this phase on its exception
+    monkeypatch.setattr(execution, '_execute_with_timeout', lambda *args: raising(refused)(None))
+
+    async def run():
+        with pytest.raises(PhysicalDispatchInterrupted) as raised:
+            await host.tool_batch([invocation('refused', 'write_file', path='s', content='not written'),
+                                   invocation('left', 'edit_file', path='s')])
+        assert raised.value is refused
+        checkpoint = saved(host)
+        await host.finish()
+        return checkpoint
+
+    checkpoint = asyncio.run(run())
+    trace, outcome, ledger, metrics, summary = batch_accounting(checkpoint)
+    first, = trace['tool_calls']
+    assert 'NOT STARTED' in first['result'] and (first['is_error'], first['invocation_not_started']) == (True, True)
+    assert transcript_record(checkpoint, 'left')['state'] == 'not_started'
+    assert metrics['tool_calls'] == 0 and metrics['tool_call_counts'] == {} and 'invocation_not_started=True' in summary
+    activity = host.ctx._accumulated_usage['_pacing_tool_activity']
+    assert list(activity) == ['write_file']
+    assert (activity['write_file']['calls'], activity['write_file']['error_calls']) == (0, metrics['tool_errors'])
+    if reason == 'owner_stop':
+        assert (first['status'], first['control_reason']) == ('interrupted', reason)
+        assert not ledger['summary']['has_failures'] and metrics['tool_errors'] == 0
+        assert not outcome['unresolved_tool_errors']
+    else:
+        failing, = outcome['unresolved_tool_errors']
+        assert first['status'] == 'host_error' and failing['invocation_not_started'] is True
+        assert ledger['summary']['has_failures'] and metrics['tool_errors'] == 1
+
+
 def test_a_control_keeps_an_effects_own_rows_and_metadata(host_world, monkeypatch):
     """What a completed effect produced beside its text still follows its unit."""
     host = host_world.host
@@ -136,6 +231,37 @@ def test_a_control_keeps_an_effects_own_rows_and_metadata(host_world, monkeypatc
     assert any(row.get('content') == attached['content'] for row in host.messages[last_tool + 1:])
 
 
+def test_a_typed_refusal_the_registry_returned_stays_its_answer_in_both_loops(host_world, monkeypatch):
+    """A Pause refusal the registry returned before the handler is the host's answer, in a call's batch as in the
+    ordinary loop: its status, error, code and meta stand as returned, it counts as it always did, and it is no
+    executed check."""
+    from ouroboros._outcome_receipts import executed_check
+    from ouroboros.owner_pause import OwnerPauseRefused
+    from ouroboros.tools.tool_result import launch_refusal_result
+    host = host_world.host
+    host.ctx._accumulated_usage = {}
+    effects(monkeypatch, {'write_file': lambda registry: launch_refusal_result(OwnerPauseRefused('owner_pause'),
+                                                                              not_started=True)})
+
+    async def run():
+        await host.tool_batch([invocation('refused', 'write_file', path='s', content='not written')])
+        return saved(host)
+
+    trace, _execution, _ledger, metrics, _summary = batch_accounting(asyncio.run(run()))
+    live, = trace['tool_calls']
+    pacing = host.ctx._accumulated_usage['_pacing_tool_activity']['write_file']
+    assert (pacing['calls'], pacing['error_calls']) == (1, 1)
+    ordinary, = ordinary_batch(host, [invocation('again', 'write_file', path='s', content='not written')])
+    keys = ('is_error', 'status', 'tool_result_code', 'tool_result_meta')
+    assert {key: live[key] for key in keys} == {key: {**ordinary, **ordinary['result_meta']}[key] for key in keys}
+    assert (live['is_error'], live['status'], live['tool_result_code']) == (True, 'blocked', 'OWNER_PAUSE_NOT_STARTED')
+    assert {key: live['tool_result_meta'].get(key) for key in ('owner_pause_not_started', 'control_reason')} == {
+        'owner_pause_not_started': True, 'control_reason': 'owner_pause'}
+    assert 'invocation_not_started' not in live, 'nothing rewrites the answer it returned'
+    assert not executed_check({**live, 'tool': 'verify_and_record', 'args': {'contract_kind': 'explicit_command'}})
+    assert (metrics['tool_calls'], metrics['tool_errors']) == (1, 1), 'counted as it always was'
+
+
 def test_a_control_starts_no_call_tool_of_the_same_batch(host_world, monkeypatch):
     host = host_world.host
     control = ModelWaitInterrupted('owner_stop')
@@ -152,11 +278,170 @@ def test_a_control_starts_no_call_tool_of_the_same_batch(host_world, monkeypatch
         with pytest.raises(ModelWaitInterrupted) as raised:
             await host.tool_batch([invocation('cut', 'write_file', path='s', content='d'), invocation('side', 'call_side')])
         assert raised.value is control
+        checkpoint = saved(host)
         await host.finish()
+        return checkpoint
 
-    asyncio.run(run())
+    checkpoint = asyncio.run(run())
     assert not ran and 'did not run' in tool_row(host, 'side')['content']
     assert [row['tool_call_id'] for row in host.messages if row.get('role') == 'tool'] == ['cut', 'side']
+    trace, _execution, ledger, metrics, summary = batch_accounting(checkpoint)
+    assert [(row['tool'], row['status']) for row in trace['tool_calls']] == [('write_file', 'interrupted')]
+    side = transcript_record(checkpoint, 'side')
+    assert (side['state'], side['facts']['control_reason']) == ('not_started', 'owner_stop')
+    assert 'invocation' not in side, 'no attempt, so no invocation'
+    assert not ledger['summary']['has_failures'] and (metrics['tool_calls'], metrics['tool_errors']) == (1, 0)
+    assert 'call_side' not in summary
+
+
+@pytest.mark.parametrize('refusal', ['ledger-write-failed', 'owner-stop'])
+def test_a_call_tools_own_start_check_is_its_own_settlement(host_world, refusal):
+    """The first call tool's own check failing in the host is that tool's one error, nothing run; a control the check
+    reads ended the call before it, so it is only answered, as is every call tool after it."""
+    from ouroboros.contracts.live_conversation import CallTool
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    host, ran = host_world.host, []
+
+    async def handler(host, arguments):
+        ran.append(arguments)
+        return 'Never.'
+    for name in ('call_first', 'call_second'):
+        host.call_tools[name] = CallTool(name, 'Synthetic.', {'type': 'object', 'properties': {}}, handler)
+    admitted, check = [], host.check
+
+    async def checked():  # the batch is admitted; the refusal reaches the first call tool's own check
+        if admitted and refusal == 'ledger-write-failed':
+            host._connection_ledger.failure = host._connection_ledger.failure or OSError('synthetic write failure')
+        elif admitted:
+            host._end_reason = ('owner_stop', 'ordinary owner control ended the call')
+        admitted.append(True)
+        await check()
+    host.check = checked
+
+    async def run():
+        with pytest.raises(OSError if refusal == 'ledger-write-failed' else RealtimeSetupError) as raised:
+            await host.tool_batch([invocation('first', 'call_first'), invocation('second', 'call_second')])
+        assert raised.value is host._connection_ledger.failure or raised.value.code == 'owner_stop'
+        checkpoint = saved(host)
+        await host.finish()
+        return checkpoint
+
+    checkpoint = asyncio.run(run())
+    assert not ran
+    trace, execution, ledger, metrics, _summary = batch_accounting(checkpoint)
+    second = transcript_record(checkpoint, 'second')
+    assert (second['state'], 'invocation' in second) == ('not_started', False)
+    if refusal == 'ledger-write-failed':
+        assert 'its start check failed (OSError)' in tool_row(host, 'first')['content']
+        assert 'an earlier call in this batch failed' in tool_row(host, 'second')['content']
+        first, = trace['tool_calls']
+        keys = ('tool', 'tool_call_id', 'status', 'is_error', 'invocation_not_started')
+        assert [first.get(key) for key in keys] == ['call_first', 'first', 'host_error', True, True]
+        assert ledger['summary']['has_failures'] and (metrics['tool_calls'], metrics['tool_errors']) == (0, 1)
+        assert [row['status'] for row in execution['unresolved_tool_errors']] == ['host_error']
+    else:
+        assert not trace['tool_calls']
+        assert transcript_record(checkpoint, 'first')['facts']['control_reason'] == 'owner_stop'
+        for call_id in ('first', 'second'):
+            assert 'the call ended first' in tool_row(host, call_id)['content']
+        assert not ledger['summary']['has_failures'] and metrics['tool_errors'] == 0
+
+
+@pytest.mark.parametrize(('failure', 'typed'), [(RuntimeError('Synthetic handler failure'), None),
+                                                (ModelWaitInterrupted('owner_pause'), ('interrupted', 'owner_pause'))],
+                         ids=['ordinary-failure', 'control'])
+def test_a_call_tool_that_raised_is_typed_only_when_a_control_interrupted_it(host_world, failure, typed):
+    """A call tool's own failure after entry keeps the plain row and accounting it always had; a control interrupting
+    its handler is the interruption, named. The call tool after it is only answered."""
+    from ouroboros.contracts.live_conversation import CallTool
+    host = host_world.host
+
+    async def handler(host, arguments):
+        raise failure
+    host.call_tools['call_side'] = CallTool('call_side', 'Synthetic.', {'type': 'object', 'properties': {}}, handler)
+
+    async def run():
+        with pytest.raises(type(failure)) as raised:
+            await host.tool_batch([invocation('side', 'call_side'), invocation('after', 'call_side')])
+        assert raised.value is failure
+        checkpoint = saved(host)
+        await host.finish()
+        return checkpoint
+
+    checkpoint = asyncio.run(run())
+    trace, execution, ledger, metrics, _summary = batch_accounting(checkpoint)
+    side, = trace['tool_calls']
+    if typed is None:
+        assert side['result'] == f'Call tool failed: {type(failure).__name__}'
+        assert set(side) == {'name', 'call_id', 'result'}, 'the plain row'
+    else:
+        assert (side['tool'], side['tool_call_id'], side['status'], side['control_reason'], side['is_error']) == (
+            'call_side', 'side', *typed, True)
+        assert typed[1] in side['result'] and 'effect is unknown' in side['result']
+    assert transcript_record(checkpoint, 'after')['state'] == 'not_started'
+    assert not execution['unresolved_tool_errors'] and not ledger['summary']['has_failures']
+    assert metrics['tool_errors'] == 0
+
+
+def test_call_tool_reason_reaches_history_and_model_under_its_own_id():
+    from types import SimpleNamespace
+    from ouroboros.contracts.realtime import RealtimeControl
+    from ouroboros.live_tool_lane import _call_tools
+    from ouroboros.realtime_setup import rows_for_engine
+    from ouroboros.tool_result_record import read_tool_result_record
+
+    boundary = RealtimeControl('sample_boundary', 'End of sample.')
+    answers = iter([ValueError('sample value'), TypeError('sample type'), 'sample_boundary', boundary])
+
+    async def read_label(host, arguments):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def ready():
+        pass
+
+    host = SimpleNamespace(check=ready, ctx=SimpleNamespace(), _end_reason=None,
+        hub=SimpleNamespace(closed=False, ended_by_owner=False),
+        call_tools={'label': SimpleNamespace(name='label', handler=read_label)})
+    calls = [invocation(key, 'label') for key in ('value', 'type', 'text', 'current', 'later')]
+    replies, trace, ended = asyncio.run(_call_tools(host, calls, None))
+    assert ended is boundary
+    assert [row['content'] for row in replies[:3]] == [
+        'Call tool argument error: sample value', 'Call tool argument error: sample type', 'sample_boundary']
+    current, later = map(read_tool_result_record, replies[3:])
+    assert [row['call_id'] for row in trace] == ['value', 'type', 'text', 'current']
+    assert current['state'] == 'recorded' and current['invocation']['tool_call_id'] == 'current'
+    assert current['invocation']['invocation_id'] == trace[-1]['invocation_id']
+    assert (later['state'], later['tool_call_id'], 'invocation' in later) == ('not_started', 'later', False)
+    assert current['facts']['control_reason'] == later['facts']['control_reason'] == 'sample_boundary'
+    wire = rows_for_engine(replies, vision=True)
+    assert wire[-2]['content'] == replies[-2]['content'] == trace[-1]['result']
+    assert 'sample_boundary' in wire[-2]['content'] and 'effect is unknown' in wire[-2]['content']
+    assert 'did not run' in wire[-1]['content'] and 'sample_boundary' in wire[-1]['content']
+
+
+def test_answered_call_tools_keep_their_plain_rows(host_world, monkeypatch):
+    """A call tool that answered, with an argument error too, keeps the plain row and accounting it always had."""
+    host = host_world.host
+    effects(monkeypatch, {'write_file': completed()})
+    malformed = {'id': 'bad', 'type': 'function', 'function': {'name': 'set_test_language', 'arguments': '[]'}}
+
+    async def run():
+        await host.tool_batch([invocation('done', 'write_file', path='s', content='d'),
+                               invocation('side', 'set_test_language', languages=['en']), malformed])
+        checkpoint = saved(host)
+        await host.finish()
+        return checkpoint
+
+    trace, execution, ledger, metrics, _summary = batch_accounting(asyncio.run(run()))
+    assert host.state['languages'] == ['en'] and 'argument error' in tool_row(host, 'bad')['content']
+    done, side, bad = trace['tool_calls']
+    assert (done['tool_call_id'], done['status'], done['is_error']) == ('done', 'ok', False)
+    assert [set(row) for row in (side, bad)] == [{'name', 'call_id', 'result'}] * 2
+    assert not execution['unresolved_tool_errors'] and metrics['tool_errors'] == 0
+    assert not [row for row in ledger['entries'] if row['kind'] == 'tool_call']
 
 
 def test_a_publication_failure_never_replaces_the_control(host_world, monkeypatch):
@@ -615,7 +900,7 @@ def test_the_legacy_pool_reports_the_control_its_collector_surfaced(host_world, 
     assert execution.legacy_pool_response([call['function']['name'] for call in calls])
     results, raised = batch_of(host, calls)
     assert raised is stop, repr(raised)
-    assert 'BudgetExceeded' in results[0]['result'] and 'owner_stop' in results[1]['result']
+    assert 'spend_limit_global' in results[0]['result'] and 'owner_stop' in results[1]['result']
 
 
 def test_a_legacy_sibling_ending_outside_exception_after_a_control_keeps_its_own_error(host_world, monkeypatch):

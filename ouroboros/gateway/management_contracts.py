@@ -77,7 +77,11 @@ class InstalledSkill(TypedDict, total=False):
     health_regressed: bool
     last_known_good: Optional[Dict[str, Any]]
     health_observations: Dict[str, Any]
+    tool_count: int  # live registered extension tools for this skill (0 when none or not live)
     dispatch_live: bool
+    schemas_at_start: bool  # extension skills only: whether OUROBOROS_STANDING_TOOLS pins its schemas from task start (Low/Max)
+    standing_pin_token: str  # extension skills only: canonical unambiguous ext_<slug> pin token for OUROBOROS_STANDING_TOOLS
+    standing_name_collides: bool  # extension skills only: true when skill name matches a built-in tool or reserved namespace
     review_findings: List[Dict[str, Any]]
     skill_review: Dict[str, Any]  # {} or {current, history, history_omitted}; history_omitted counts unprojected records
     # Declared secret fields (manifest ``secret_fields``) and whether each holds a value now, never the value:
@@ -1023,60 +1027,6 @@ class OpenAICompatibleModelsResponse(TypedDict):
     error: NotRequired[str]
 
 
-class LocalModelStartRequest(TypedDict):
-    """``POST /api/local-model/start``: the request stays open while the model downloads; then poll
-    ``GET /api/local-model/status`` (downloading, loading, ready or error). Not idempotent."""
-
-    source: str  # a local path or a Hugging Face repo
-    filename: NotRequired[str]  # required for a repo
-    port: NotRequired[int]  # default 8766
-    n_gpu_layers: NotRequired[int]  # default -1
-    n_ctx: NotRequired[int]  # 0 means the factory LOCAL_MODEL_CONTEXT_LENGTH
-    chat_format: NotRequired[str]
-
-
-class LocalModelStartResponse(TypedDict):
-    status: Literal["starting"]
-    model_path: str
-
-
-class LocalModelRuntimeMissingResponse(TypedDict):
-    """412: the local runtime is not installed; ``POST /api/local-model/install-runtime`` installs it."""
-
-    error: Literal["runtime_missing"]
-    message: str
-    hint: str
-
-
-class LocalModelStatusResponse(TypedDict, total=False):
-    """``GET /api/local-model/status``. ``status``: offline, downloading, loading, ready or error
-    (an internal failure answers 200 with only ``status`` and ``error``). ``runtime_status``:
-    unknown, ok, missing, installing, install_ok or install_error. ``settings_application`` says
-    whether the saved local-model settings are the ones running."""
-
-    status: Required[str]
-    error: Optional[str]
-    model_path: Optional[str]
-    model_name: Any
-    context_length: Any
-    port: Any
-    download_progress: Any
-    gpu: Dict[str, Any]  # {"layers": the launch's --n_gpu_layers (-1 all, 0 CPU; null: CONFIG_FILE's), "note": why}
-    runtime_status: str
-    runtime_install_log: str  # the last 500 characters
-    settings_application: Dict[str, Any]  # {status, pending_keys, unknown_keys, summary}
-
-
-class LocalModelTestResponse(TypedDict):
-    """``POST /api/local-model/test``: two real completions; a failed probe is still 200."""
-
-    success: bool
-    chat_ok: bool
-    tool_call_ok: bool
-    details: Any
-    tokens_per_sec: Any
-
-
 class McpListingAttempt(TypedDict):
     """The latest listing attempt, independent of any retained successful listing."""
 
@@ -1324,6 +1274,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     update_progress: Required[UpdateProgress]
     letter: Optional[UpdateLetter]
     letter_unavailable: bool  # projection failed; a null letter alone is an observed absence; the other update facts stay usable
+    boot_deferred: bool  # only true: this serving generation's boot left Update undecided (e.g. store unpublished, smoke unable to run); its transaction stays
     after_update: Optional[Dict[str, Any]]  # Retained before/after process samples; missing observations stay null.
     managed: bool
     remote: str
@@ -1587,9 +1538,8 @@ __all__ = [
     "ClaudexorProfileEnabledResponse", "ReviewPoolResponse",
     "ModelPriceTier", "ModelPrice",
     "ModelCatalogItem", "ModelCatalogApiSource", "ModelCatalogResponse", "ModelProcessingEndpoint", "ModelProcessing",
-    "ModelProcessingResponse", "OpenAICompatibleModelsRequest", "OpenAICompatibleModelsResponse", "LocalModelStartRequest",
-    "LocalModelStartResponse", "LocalModelRuntimeMissingResponse", "LocalModelStatusResponse",
-    "LocalModelTestResponse", "McpListingAttempt", "McpSignIn", "McpServerStatus", "McpStatusResponse",
+    "ModelProcessingResponse", "OpenAICompatibleModelsRequest", "OpenAICompatibleModelsResponse",
+    "McpListingAttempt", "McpSignIn", "McpServerStatus", "McpStatusResponse",
     "McpRefreshRequest", "McpRefreshResponse", "McpSignInRequest", "McpSignInResponse", "McpTestRequest",
     "McpTestResponse",
     "UpdateProgress", "UpdateLetter", "UpdateTransactionState", "UpdateStatusResponse",

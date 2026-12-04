@@ -2169,7 +2169,10 @@ a forced switch waits for it, and a loss with it set gives a fresh session the h
 `input_started` may name a `response_id` already begun for its words when no VAD start preceded them, so that response
 answers them. History keeps speaking order: a spoken row follows the owner's words begun before its response and never
 waits for words begun after it; owner rows are never held. Words are counted by `input_started`, which may name the
-`item_id` their transcript will carry (transcripts of different utterances can land in any order). A final owner
+`item_id` their transcript will carry (transcripts of different utterances can land in any order). An optional `audio_ms`
+on `input_started`, on `input_done`, or on a final owner caption that arrives before its `input_done` places that
+boundary on the audio sent on this connection; without it a meeting caption is named only when every frame its words
+could cover agrees. A final owner
 caption closes the words of its item; one whose item was never named closes the oldest open words that no item names;
 a converted batch that leaves nothing said or awaiting recognition closes them all. A provider that names an item owes
 it one final owner caption: when recognition fails, an empty one, which closes the words and writes no row. A native resume needs a handle published after the open calls and last native result; one history outran
@@ -2184,9 +2187,10 @@ Companion framing and call doors: `CLIENT_CONTRACT.md`, “Live Conversation”.
 
 ```python
 def register(api):
-    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. The Installed Skills
-    # catalog names all of them; enable_tools("<skill name>") loads, in one call, the member
-    # schemas this task can see that fit the request.
+    # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. Unpinned extension tools
+    # appear in Block B `## Connections` with full descriptions and are callable from round one via
+    # call_tool(name, arguments); enable_tools("<skill name>") returns their full schemas in text
+    # without changing the request's tools array (owners may pin a skill via OUROBOROS_STANDING_TOOLS).
     api.register_tool(
         "search",
         handler=do_search,
@@ -2237,6 +2241,13 @@ def register(api):
     # failed read locks fields and Save; reopen the form to retry. Password
     # fields are never pre-filled, so treat an empty password on save as
     # "unchanged". Reference: skills/telegram/plugin.py, GET+POST settings/save.
+    # Submit always POSTs the field values as JSON to the component's route
+    # (a fieldless action is never read first and POSTs {}); Settings ignores
+    # `method` and `target`, so a GET-only route answers 405. Beside the button
+    # appears the answer's `message`, else a summary of its `{state}` objects,
+    # else "Saved." ("Status checked." for a status form, below); a non-2xx
+    # answer, `error` or `ok: false` shows as a failure. A `json` component
+    # shows only its own `value`/`data`, never an answer.
     # A form whose fields are all disabled is a status (Telegram's Connection):
     # its neutral button checks again (busy_label) and refills them from the
     # POST answer, announcing no save; a disabled textarea is shown whole.
@@ -2244,7 +2255,7 @@ def register(api):
         "config",
         title="Search settings",
         schema={"components": [
-            {"type": "form", "route": "config/save", "method": "POST", "fields": [...]},
+            {"type": "form", "route": "config/save", "fields": [...]},
         ]},
     )
 
@@ -2454,6 +2465,16 @@ skill's health record, once it exists, keeps that permission open and dated, and
 is told. Only a success that lists it in
 `permissions_available` (`{"ok": true, "permissions_available": ["accessibility"], ...}`) closes it: a skill that
 reports refusals but never what is available keeps the line open.
+
+### Attaching an image to a result
+
+A successful extension tool (`ext_…`) result whose JSON carries `"auto_attach_image": "<local path>"`, and that
+does not report its own failure (`TOOL_REPORTED_FAILURE`), attaches that image in the same round, sparing a
+`view_image` call (the bundled `unix_computer_use` screenshot uses it). MCP result text never attaches this way.
+The file passes `view_image`'s own checks: a root `view_image` may read (relative means the task's workspace),
+an image by its bytes, at most 20 MiB. Failure never fails the call; the path stays in the result. Routes that
+cannot see images get a caption or placeholder. Optional `auto_attach_source` names the capture target, so a
+newer image of it replaces older pixels in what is sent.
 
 ### Async tool handlers
 

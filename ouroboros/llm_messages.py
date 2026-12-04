@@ -41,6 +41,10 @@ SHARED_HEAD_KEY = "_shared_head"
 # its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
 # or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
 STABLE_HEAD_KEY = "_stable_head"
+# Each Main system block's role as its assembler made it (``section_floor._system_blocks``): governance "A", a required
+# handbook "D", identity and story "B", the changing block "C". A local send that joins the blocks records it beside
+# each block's range, so a witness is located only in its own role (``context_assembly_trace``); host-only.
+BLOCK_ROLE_KEY = "_block_role"
 # A reply's display projection, ``{"text", "reasoning"}``, where its history bytes hold both
 # (``llm_local.stamp_display``, the one reader of a local server's reasoning grammar). Progress and salvage read it;
 # no send carries it.
@@ -51,9 +55,10 @@ DISPLAY_KEY = "_display"
 HOST_ONLY_MESSAGE_KEYS = frozenset({
     "_host_context_kind", "_host_text_sha256", TOOL_RESULT_RECORD_KEY,
     REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY, STABLE_HEAD_KEY,
-    "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
+    BLOCK_ROLE_KEY, "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_tool_answer", "_call_frame_source", "_call_frame_digest",
+    "_call_frame_original",
     DISPLAY_KEY,
 })
 DELIVERY_MESSAGE_KEYS = frozenset({"_call_frame_source", "_call_frame_digest"})
@@ -435,7 +440,10 @@ def project_local_system_prefix(
     chars = bound.get("chars") if isinstance(bound, dict) else None
     if (isinstance(chars, int) and not isinstance(chars, bool) and 0 < chars < len(tail[0])
             and tail[0][:chars].strip()):
-        kept.append({"type": "text", "text": tail[0][:chars]})
+        head = {"type": "text", "text": tail[0][:chars]}
+        if BLOCK_ROLE_KEY in content[declared]:  # C's head is still C
+            head[BLOCK_ROLE_KEY] = content[declared][BLOCK_ROLE_KEY]
+        kept.append(head)
         tail[0] = tail[0][chars:].removeprefix("\n\n")  # the blank line that joined them belongs to neither
     moved = [text for text in tail if text.strip()]
     if not moved:
@@ -453,6 +461,94 @@ def project_local_system_prefix(
     placed = {"message": 1, "part": "alone" if opened is None else opened[1], "chars": len(notice),
               "end": notice.rsplit("\n", 1)[1]}
     return [system, *rest], len(moved), placed
+
+
+# The copy a strict chat template accepts (``alternating_turns``): two turns of one role become one with the separator
+# the canonical transcript already merges user content with (``loop_messages._append_or_merge_user_content``), and a
+# user turn that would follow another across a tool round gets an assistant turn of one ASCII space first (an empty one
+# is refused by 4 of 6 strict templates surveyed and by mistral-common; the space by none: council S4, 01.12.2026).
+TURN_SEPARATOR = "\n\n---\n\n"
+TURN_BRIDGE: Dict[str, Any] = {"role": "assistant", "content": " "}
+ALTERNATING_TURNS_KEY = "alternating_turns"  # ``wire_layout``'s fact of that copy: its merges and where its bridges stand
+# The fields an answer keeps the reasoning it retained in, by route: Chat's string, a native Ollama row's, a gateway's.
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking", "reasoning_details")
+
+
+def _turn(message: Any) -> str:
+    """The turn a strict template counts ``message`` as: ``user``, ``assistant`` (an answer without calls), or ``""``
+    for what its check skips (tool results, a turn of calls, a system message)."""
+    role = message.get("role") if isinstance(message, dict) else None
+    return "user" if role == "user" else "assistant" if role == "assistant" and not message.get("tool_calls") else ""
+
+
+def _parts(content: Any) -> Optional[List[Any]]:
+    """``content`` as parts: a string is one text part; None for a shape no turn has."""
+    if content is None or isinstance(content, str):
+        return [{"type": "text", "text": content or ""}]
+    return copy.deepcopy(content) if isinstance(content, list) else None
+
+
+def _joined(earlier: Dict[str, Any], later: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Two adjacent turns of one role as one, or None where they cannot be one. Strings join by ``TURN_SEPARATOR``;
+    else the parts stay parts, a separator part between them, an image in its place. A native Ollama row carrying
+    images (``llm_ollama_wire``) takes no later text, which Ollama would print before its images. The later turn's
+    images and seal mark stay with the text they followed. Two answers keep the reasoning each retained, in order,
+    in the field the route carries it in (strings joined by a blank line); a pair whose reasoning is no string
+    (a gateway's list) is never one turn, so nothing it retained is dropped, nor is a pair that names different
+    participants (``name``): each keeps its own row."""
+    first, second = earlier.get("content"), later.get("content")
+    if "images" in earlier or earlier.get("name") != later.get("name"):
+        return None
+    thought = {}
+    for key in _REASONING_FIELDS:
+        values = [row[key] for row in (earlier, later) if row.get(key) not in (None, "")]
+        if values and not all(isinstance(value, str) for value in values):
+            return None
+        if values:
+            thought[key] = "\n\n".join(values)
+    if (first is None or isinstance(first, str)) and (second is None or isinstance(second, str)):
+        content: Any = (first or "") + TURN_SEPARATOR + (second or "")
+    else:
+        head, tail = _parts(first), _parts(second)
+        if head is None or tail is None:
+            return None
+        content = [*head, {"type": "text", "text": TURN_SEPARATOR}, *tail]
+    return {**earlier, "content": content, **{key: copy.deepcopy(later[key]) for key in ("images", "cache_control")
+                                              if key in later}, **thought}
+
+
+def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
+    """The send copy of ``messages`` whose turns alternate as a strict chat template requires; ``(messages, fact)``.
+
+    Strict templates (old Mistral GGUF copies, Ministral 3, Devstral 2, Mistral Nemo) count user turns and answers
+    without calls, skipping tool results and turns of calls, and raise unless they alternate from a user turn. Two
+    adjacent user turns become one (Main's task, facts, the owner's words and the clock line, each verbatim with its
+    header), so do two adjacent answers (host receipts, ``tools/owner_delivery.py``), and a user turn that would follow
+    another across a tool round gets ``TURN_BRIDGE`` before it; nothing is ever written into a tool result, so a
+    template that prints the system message only inside a final user turn keeps it (Nemo). A turn of a shape no turn
+    has, or after a native row with images, is bridged instead of merged. Roles, order and every text stay; no user
+    turn is invented. Pure, idempotent, and unchanged input comes back as the same list: the canonical transcript is
+    never touched. ``fact``: ``user_merges``, ``assistant_merges``, and the indices in the copy of the turns it joined
+    (``joined``) and of its ``bridges``: places the copy made, where no row of the transcript stands whole."""
+    out: List[Any] = []
+    fact: Dict[str, Any] = {"user_merges": 0, "assistant_merges": 0, "joined": [], "bridges": []}
+    last = ""
+    for message in messages:
+        turn = _turn(message)
+        if turn and turn == last:
+            joined = _joined(out[-1], message) if _turn(out[-1]) == turn else None
+            if joined is not None:
+                out[-1] = joined
+                fact[f"{turn}_merges"] += 1
+                fact["joined"] += [] if fact["joined"][-1:] == [len(out) - 1] else [len(out) - 1]
+                continue
+            if turn == "user":
+                fact["bridges"].append(len(out))
+                out.append(dict(TURN_BRIDGE))
+        out.append(message)
+        last = turn or last
+    changed = fact["user_merges"] or fact["assistant_merges"] or fact["bridges"]
+    return (out if changed else messages), fact
 
 
 def project_declared_system_prefix(
@@ -603,7 +699,10 @@ class _MessageShapingMixin:
         flatten_tool_content_blocks: bool,
         flatten_non_user_content_blocks: bool = False,
         allow_cache_ttl: bool = False,
+        tool_cache_boundary: bool = True,
     ) -> List[Dict[str, Any]]:
+        """``tool_cache_boundary=False``: a tool row's seal mark is dropped, never rendered, so its content keeps the
+        string the flattening gives it (a server that reads no cache hints and whose template prints the content)."""
         cleaned = scrub_native_custody(messages)
         sealed = allow_message_cache_control and any(isinstance(m.get("cache_control"), dict) for m in cleaned)
         for msg in cleaned:
@@ -631,7 +730,8 @@ class _MessageShapingMixin:
                     block.get("text", "") if isinstance(block, dict) else str(block)
                     for block in msg["content"]
                 )
-            if allow_message_cache_control and isinstance(boundary, dict) and role in {"user", "tool"}:
+            if (allow_message_cache_control and isinstance(boundary, dict)
+                    and (role == "user" or role == "tool" and tool_cache_boundary)):
                 msg["content"] = cls._content_with_cache_boundary(msg.get("content"), boundary)
             content = msg.get("content")
             if not isinstance(content, list):

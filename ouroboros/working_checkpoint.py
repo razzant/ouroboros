@@ -245,7 +245,7 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
     if model_call is not None:  # a provisional alternative can checkpoint before route adoption
         from ouroboros.lead_fact import fallback_trial_choice
 
-        state["messages"] = model_call.messages
+        state["messages"] = list(model_call.messages)  # retain dated selection facts, not the mutable fit handle
         state["tool_schemas"] = list(model_call.tool_schemas or [])
         role = model_call.model_role or state["context_model_role"]
         state["route"].update(active_model=model_call.active_model, active_model_override=model_call.active_model,

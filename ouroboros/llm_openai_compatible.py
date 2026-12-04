@@ -22,6 +22,7 @@ from ouroboros.llm_attempt import (
     openai_family_route, supports_message_cache_control,
 )
 from ouroboros.llm_messages import (
+    ALTERNATING_TURNS_KEY, BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
     normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
 )
 from ouroboros.openai_responses import (
@@ -50,7 +51,8 @@ from ouroboros.utils import sanitize_tool_result_for_log
 from ouroboros.config import runtime_setting
 from ouroboros._usage_response import (
     _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total, malformed_token_counts,
-    normalize_go_price, observed_processing_mode, response_reported_price, text_token_counts,
+    normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
+    sdk_choice_has_finish_reason, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, AssembledResponse
@@ -163,14 +165,88 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     A local server (``local_server_route``) gets one system message and the notice before the task
     (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
     OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
-    that family."""
+    that family. The person's own server is sent that system message as one string whatever moved
+    (``_one_system_string``), each block's place in it and its role stamped as ``wire_layout["system_spans"]`` for
+    the readers of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the
+    range after them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first
+    that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
+    folds its own copy (``llm_local``). The turn order a strict template accepts is joined later, on the send copy's
+    rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``)."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
     projected, moved_blocks, notice = project_local_system_prefix(messages)
-    if moved_blocks:
-        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice}
+    layout = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice} if moved_blocks else {}
+    if str(target.get("provider") or "").strip().lower() != "local":
+        projected, spans, marks = _one_system_string(projected)
+        if spans:
+            layout["system_spans"] = spans
+            if notice is not None:  # where C starts in the string: after the declared stable blocks
+                notice["stable_blocks"] = int(messages[0][STABLE_PREFIX_BLOCKS_KEY])
+        if marks:
+            layout["system_cache_marks"] = len(marks)
+        if (hour := next((i for i, mark in enumerate(marks) if mark.get("ttl") == "1h"), None)) is not None:
+            layout["system_cache_first_1h"] = hour  # the first of those marks that asked for an hour
+    if layout:
+        target["wire_layout"] = layout
     return projected
+
+
+def _tool_cache_marks(messages: List[Dict[str, Any]], sent: List[Dict[str, Any]]) -> List[list]:
+    """The marks a local server's tool results no longer carry (#4691), each ``[n, mark]``: the mark of a result with
+    text (an empty one carried none in its list form either) after ``n`` marks the send copy ``sent`` (row for row
+    ``messages`` converted) renders before it, counted by ``_payload_cache_breakpoints`` (a row's mark joins its last
+    text's, a photo-only row renders none), so the send-time finalizer counts it in its own slot with its own hour
+    (``LLMClient._normalize_payload_cache_ttl``)."""
+    from ouroboros.llm_attempt import _PayloadCachePolicyMixin
+    from ouroboros.tool_result_record import logical_tool_result_text
+
+    return [[len(_PayloadCachePolicyMixin._payload_cache_breakpoints({"messages": sent[:index]})), dict(mark)]
+            for index, message in enumerate(messages) if isinstance(message, dict) and message.get("role") == "tool"
+            and isinstance(mark := message.get("cache_control"), dict)
+            and (logical_tool_result_text(message.get("content")) or "").strip()]
+
+
+def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[list], List[Dict]]:
+    """``messages`` with a leading system message of text blocks as one string, each block's ``[start, end]`` in it
+    (then the role its assembler gave the block, ``BLOCK_ROLE_KEY``, where it gave one, so a reader locates a block
+    only in its own role), and the cache marks those blocks carried on non-empty text, in order (the marks the
+    compatible lane's send copy kept, ``_copy_messages_with_cache_policy``); any other shape comes back as it is,
+    with no spans and no marks.
+
+    llama.cpp hands a list of parts as it is to a template that iterates them, and a template that also takes a
+    string may print only the first part (Mistral Small 3.2, Magistral, Devstral, Gemma 3: 18 of 110 templates
+    surveyed on 01.12.2026; Main's system message shrank to its first 257 of about 7,000 characters, silently) or
+    every part with no seam between them (Qwen 3.5: "…`docs/DEVELOPMENT.md`.## Available subagents"). The blocks
+    are joined by the blank line they were composed with, as the built-in model's sender joins them. Their cache
+    hints go with the list (a local server reads none), but the finalizer still counts them in their slots, with the
+    hour one of them asked for (``LLMClient._normalize_payload_cache_ttl``): a server that refuses a schema mark is
+    sent none where the blocks left it no room, and the marks that stay keep the hour they had beside the list."""
+    leading = messages[0] if messages and isinstance(messages[0], dict) else {}
+    blocks = leading.get("content")
+    if leading.get("role") != "system" or not isinstance(blocks, list) or not blocks or not all(
+            isinstance(block, dict) and str(block.get("type") or "text") == "text"
+            and isinstance(block.get("text"), str) for block in blocks):
+        return messages, [], []
+    spans, start = [], 0
+    for block in blocks:
+        spans.append([start, start + len(block["text"]), *([block[BLOCK_ROLE_KEY]] if BLOCK_ROLE_KEY in block else [])])
+        start = spans[-1][1] + 2  # the blank line before the next block
+    marks = [block["cache_control"] for block in blocks
+             if isinstance(block.get("cache_control"), dict) and block["text"].strip()]
+    return [{**leading, "content": "\n\n".join(block["text"] for block in blocks)}, *messages[1:]], spans, marks
+
+
+def _joined_blocks_read_back(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``messages`` with a leading system string this route joined read back as its blocks, by the ranges it recorded
+    (``wire_layout["system_spans"]``), for the affinity key alone: ``_prompt_cache_identity`` names the first
+    non-empty block, as before the join, so the rounds of one review keep one key while the server gets the string."""
+    spans = (target.get("wire_layout") or {}).get("system_spans")
+    content = messages[0].get("content") if messages and isinstance(messages[0], dict) else None
+    if not spans or not isinstance(content, str):
+        return messages
+    blocks = [{"type": "text", "text": content[span[0]:span[1]]} for span in spans]
+    return [{**messages[0], "content": blocks}, *messages[1:]]
 
 
 def _bounded_response_metadata_label(value: Any) -> Optional[str]:
@@ -263,7 +339,11 @@ class _OpenAICompatibleLaneMixin:
             # A generic compatible server gets the canonical cache hints (unknown is not
             # no); one that refuses a hint is repaired and remembered by request-wire
             # recovery on that exact route. The other direct lanes keep their strip.
-            compatible = provider == "openai-compatible"
+            # The person's own server reads no hints: its tool results stay strings,
+            # which a template printing ``content|string`` prints as text (#4691); the
+            # marks those rows' text carried keep their slots and hours where the send-time
+            # finalizer decides a schema's mark, the cap and the hour, as their list form did.
+            compatible, local = provider == "openai-compatible", local_server_route(target)
             clean_messages = self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
                     messages,
@@ -272,12 +352,15 @@ class _OpenAICompatibleLaneMixin:
                     # DeepSeek accepts content arrays only on user turns.
                     flatten_non_user_content_blocks=provider == "deepseek",
                     allow_cache_ttl=compatible,
+                    tool_cache_boundary=not local,
                 ),
                 keep_reasoning_content=(
                     provider in {"minimax", "openai-compatible"} or bool(target.get("requires_reasoning_echo"))
                 ),
                 keep_reasoning_details=bool(target.get("reasoning_split")),
             )
+            if local and (gone := _tool_cache_marks(messages, clean_messages)):
+                target.setdefault("wire_layout", {})["tool_cache_marks"] = gone
             if compatible and not target.get("requires_reasoning_echo"):
                 for _msg in clean_messages:
                     if isinstance(_msg, dict) and "reasoning_content" in _msg and (
@@ -295,6 +378,12 @@ class _OpenAICompatibleLaneMixin:
                     if isinstance(_msg, dict) and _msg.get("role") == "assistant":
                         if not isinstance(_msg.get("reasoning_content"), str):
                             _msg["reasoning_content"] = ""
+            from ouroboros.local_role_order import alternating_route
+
+            if local and alternating_route(target, "/v1"):  # a strict template's turn order (``local_role_order``), joined
+                # on these rows as its first repair joins them, so a turn already answered keeps its bytes
+                clean_messages, fact = alternating_turns(clean_messages)
+                target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
             requested_effort = normalize_reasoning_effort(reasoning_effort)
             # Direct OpenAI Chat custom-ladder candidates normalize function rungs in
             # ``request_wire_receipts._derive_physical_payload`` so custom rungs keep raw ``custom.input``.
@@ -314,7 +403,7 @@ class _OpenAICompatibleLaneMixin:
             if direct_openai or compatible:
                 cache_identity = self._prompt_cache_identity(
                     str(target.get("usage_model") or resolved_model),
-                    clean_messages,
+                    _joined_blocks_read_back(target, clean_messages),
                 ) or self._explicit_cache_affinity_identity(
                     str(target.get("usage_model") or resolved_model), cache_affinity,
                 )
@@ -525,6 +614,9 @@ class _OpenAICompatibleLaneMixin:
         cost, cost_invalid, cost_basis = response_reported_price(
             resp_dict, dict(resp_dict.get("usage") or {}), getattr(wire_completion, "total_cost_usd", None))
         if responses_route(target):
+            # Only an explicit incomplete_details.reason is a reported ending; completed Chat labels are synthesized.
+            details = resp_dict.get("incomplete_details") if resp_dict.get("status") == "incomplete" else None
+            reported = details if isinstance(details, dict) else {}
             resp_dict, responses_facts = completion_view(resp_dict)
         usage = dict(resp_dict.get("usage") or {})
         for host_key in REPLY_FACT_KEYS:  # host-owned terminal facts: a provider usage extension never sets them
@@ -583,15 +675,16 @@ class _OpenAICompatibleLaneMixin:
         choices = resp_dict.get("choices") or [{}]
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
         msg = dict(first_choice.get("message") or {})
-        # ``finish_reason`` belongs to the response choice, not the assistant
-        # message. Preserve it as an observational usage fact so diagnostics can
-        # distinguish a provider-selected stop/length from an absent marker. Do
-        # not put it into canonical history: strict providers reject response-only
-        # fields when that history is replayed.
+        # Keep the existing reader unchanged. Round telemetry uses the original choice, before bounding.
+        finish_reason = first_choice.get("finish_reason")
         if "finish_reason" in first_choice:
-            usage["response_finish_reason"] = _bounded_response_metadata_label(
-                first_choice.get("finish_reason"),
-            )
+            usage["response_finish_reason"] = _bounded_response_metadata_label(finish_reason)
+        if responses_facts is not None:
+            preserve_round_finish(usage, msg, value=reported.get("reason"), present="reason" in reported)
+        else:
+            preserve_round_finish(usage, msg, value=finish_reason, present="finish_reason" in first_choice and (
+                wire_completion is None or isinstance(wire_completion, AssembledResponse)
+                or sdk_choice_has_finish_reason(wire_completion, finish_reason)))
         # The first finish stays every reader's. A real stream's receipt may name this choice's output limit stated
         # after it (``llm_stream``: Chat only); that label rides beside it for ordinary call admission alone.
         later = (usage.get("stream_receipt") or {}).get("later_output_limits") or {}

@@ -17,7 +17,9 @@ from websockets.exceptions import ConnectionClosed
 from ouroboros import call_protocol as cp
 from ouroboros.contracts.live_conversation import Audio, ContextUpdate, Interrupt, LiveHost, Respond, ToolOutputs
 from .attention import Attention
-from .call_setup import NEXT_CONNECTION, RECONNECTING, recorded_call_languages, session_options
+from .call_setup import (NEXT_CONNECTION, RECONNECTING, hold_instead, languages_waiting, recorded_call_languages,
+                         session_options)
+from .input_source import InputSources
 from ouroboros.contracts.realtime import RealtimeSetupError
 from ouroboros.realtime_session import joined
 
@@ -96,14 +98,13 @@ class _Call:
         self.pending_offers = []
         self.attention = host.state["attention"] = Attention(host)
         host.state["take_languages"] = self.take_languages
-        self.participants, self.meeting_speakers = {}, set()
+        self.inputs = InputSources(host.hub)  # each recording's media evidence until its final caption takes it
         self.session = self.last_session = None
         self.played, self.audio_ms, self.pending_spoken = {}, {}, {}
         self.interrupted, self.started_responses, self.active_responses = set(), set(), set()
         self.receipts = {}
         self.tool_responses = set()
         self.response_open = self.tools_running = self.input_open = False
-        self.meeting_audio = False
         self.playing_item = ""
         self.empty_since = time.monotonic()
         self.ever_attached = False
@@ -158,16 +159,9 @@ class _Call:
         # request that crossed new speech stay owed, and a transcript landing after the answer finds nothing to owe.
         # A fresh fit holds recognised words, so a fresh switch owes them as room words; other words stay the gap fact's.
         self.spoken_answers, self.spoken_known = None, False
-        # Speaking order. History is append-only, so an answer's row is placed before it is queued: it follows the owner's
-        # words begun before its response and never waits for words begun after it; owner rows never wait. Recognition can
-        # close words after their answer was heard (ordinary Gemini closes both captions at one turn completion paced to
-        # the end of playback; OpenAI and xAI transcribe beside the response). Utterances are counted as they begin. A
-        # final owner caption closes the words of the item it names (OpenAI and xAI name each utterance's item as it
-        # begins, and their transcripts of different utterances land in any order; a failed recognition is an empty
-        # final); a caption whose item was never named closes the oldest open words no item names. Once a converted
-        # batch leaves nothing said or awaiting recognition, all have closed. ``answer_words`` is how many had begun when
-        # each response did (a response the adapter names for lagging words counts them too); ``spoken_rows`` holds
-        # heard or interrupted answers until those have all closed.
+        # An answer waits in spoken_rows for the words begun before its response (answer_words). Owner rows never wait.
+        # A final closes its named item or the oldest unnamed words. A batch with no pending speech closes them all.
+        # These counters order append-only history. InputSources keeps a recording until its own caption arrives.
         self.words_begun = self.words_closed = 0
         self.word_items, self.words_shut = {}, set()  # item -> its utterance; utterances closed ahead of an older one
         self.answer_words, self.item_answer, self.spoken_rows, self.answering = {}, {}, [], ""
@@ -213,6 +207,8 @@ class _Call:
                 self.tool_responses.clear()
                 self.response_open = self.input_open = False
             if not handle:
+                if self.last_session is not None:  # a planned resume fell back to a fresh fit
+                    await joined(self.finalize())
                 self.host.state.pop("refit", None)
                 self.host.state.pop("refit_after_answer", None)
                 self.host.state.pop("resume_handle", None)
@@ -275,8 +271,12 @@ class _Call:
 
     async def consume(self, session):
         previous = self.last_session
-        self.session = self.last_session = session
+        if self.resume:
+            self.inputs.retire(resumed=True)  # the new clock starts only once the resume succeeds
+        self.session = self.last_session = self.attention.session = session
         self.language_policy = getattr(session, "languages_take_effect", None)  # read between connections too
+        if getattr(session, "recognition_held", None) is not None:  # its engine could not take the list it opened with
+            hold_instead(self.host.state, self.host.state.get("recognition", ()), session.recognition_held)
         self.resume_tool_output = None
         self.expiry_announced = False
         # A native resume whose fit selected other tools declares them in its opening (Gemini's resumed setup carries
@@ -305,8 +305,7 @@ class _Call:
             self.deferred_tool_outputs.clear()  # completed effects are in this adopted fresh prefix
             self.pending_context_rows.clear()
             if self.host.model.vision:
-                self.attention.seen.clear()  # pixels are transport state; blind frame facts are already in the fit
-                self.attention.include_images(getattr(self.host, "fitted_frame_rows", lambda: ())())
+                self.attention.refit(getattr(self.host, "fitted_frame_rows", lambda: ())())
             self.refit_offers()
         # Words drained around a cancelled worker, owed like any request. A fresh fit holds them. A native resume continues
         # a conversation that never saw them, so they take the worker's lane, ahead of their pointer.
@@ -671,7 +670,7 @@ class _Call:
             self.told_refusals.add((self.conversation, code))  # after the record: a cancelled one is told again
         waiting = [what for what, pending in (
             ("the tool catalog I asked for", self.session is not None and list(self.host.schemas) != list(self.serving_catalog())),
-            ("the recorded recognition languages", self.host.state.get("recognition", ()) != self.host.state.get("languages", ())))
+            ("the recorded recognition languages", languages_waiting(self.host.state)))
             if pending]
         if waiting:
             self.host.state["refit_after_answer"] = True
@@ -885,22 +884,19 @@ class _Call:
         speaker, item = data["speaker"], data["item_id"]
         text = ("[Partial transcript] " if data.get("incomplete") else "") + data["text"]
         if speaker == "owner":
-            # A transcript closes its own words, never newer ones its adapter still reports as being said.
-            self.input_open = not data["final"] or (self.input_open
-                                                    and bool(getattr(self.session, 'input_pending', False)))
+            # A final closes only its own words while the adapter still reports newer speech.
+            self.input_open = not data["final"] or (self.input_open and bool(getattr(self.session, 'input_pending', False)))
             self.spoken_known |= bool(data["final"] and data["text"] and self.spoken_answers is not None)
+            if item not in self.word_items:
+                self.inputs.identify(item, final=data["final"])
         self.hub.send_caption(speaker, text, data["final"], item, replace=bool(data.get("replace")))
         if data["final"]:
-            heard = speaker == "owner" and (self.meeting_audio or any(
-                peer.role == cp.PEER_MEETING and peer.mic for peer in self.hub.peers()))
             if speaker == "ouroboros":
                 self.pending_spoken[item] = dict(text=text, **({"replace": True} if data.get("replace") else {}))
                 if item in self.interrupted or self.heard(item):
                     await self.finish_spoken(item, interrupted=item in self.interrupted, completed=item not in self.interrupted)
             else:
-                if data["text"]:  # an empty final is a recognition that failed: it closes its words and says none
-                    await self.rows.put(dict(speaker=speaker, text=text, item_id=item, heard=heard,
-                        **({"speaker_label": ", ".join(sorted(self.meeting_speakers))} if heard and self.meeting_speakers else {})))
+                untracked = item not in self.word_items
                 words = self.word_items.get(item)
                 if words is None:  # an item never named: the oldest words still open that no item names, if any
                     named = set(self.word_items.values())
@@ -908,12 +904,15 @@ class _Call:
                                   if number not in self.words_shut and number not in named), 0)
                     if item:
                         self.word_items[item] = words  # its repeat closes nothing more, nor later words
+                heard, label = self.inputs.caption_source(
+                    item, untracked=untracked, begun=self.words_begun, complete=not data.get("incomplete"),
+                    audio_ms=data.get("audio_ms"))
+                if data["text"]:  # an empty final is a recognition that failed: it closes its words and says none
+                    await self.rows.put(dict(speaker=speaker, text=text, item_id=item, heard=heard,
+                        **({"speaker_label": label} if label else {})))
                 if words > self.words_closed:
                     self.words_shut.add(words)
                 await self.write_spoken(self.words_closed)
-            if speaker == "owner" and data["text"]:  # words carry the meeting's evidence; an empty final has none
-                self.meeting_audio = False
-                self.meeting_speakers.clear()
 
     async def save_rows(self):
         while True:
@@ -936,6 +935,8 @@ class _Call:
         for item in tuple(self.pending_spoken):
             await self.finish_spoken(item, interrupted=item in self.interrupted)
         await self.write_spoken(self.words_begun)  # an ending connection waits for no words
+        self.inputs.retire(resumed=False)
+        self.word_items.clear()
         drain = asyncio.create_task(self.rows.join())
         try:
             done, _ = await asyncio.wait((drain, self.writer), return_when=asyncio.FIRST_COMPLETED)
@@ -1034,6 +1035,7 @@ class _Call:
             finally:
                 for _ in calls:
                     self.tool_queue.task_done()
+                self.attention.awaited = None  # a look's claim ends with its batch, written or handed to a fit
                 self.tools_running = self.language_switch = False
                 self.hub.send_activity("idle")
 
@@ -1149,6 +1151,7 @@ class _Call:
                     self.input_open = True
                     self.spoken_answers = {data["response_id"]} if data.get("response_id") else set()
                     self.words_begun += 1
+                    self.inputs.start(data.get("item_id"), data.get("audio_ms"))
                     if data.get("item_id"):  # the item its transcript will name
                         self.word_items[data["item_id"]] = self.words_begun
                     if data.get("response_id"):  # begun already for these words: its spoken rows follow them
@@ -1156,6 +1159,7 @@ class _Call:
                     await self.reader_wrote(self.input_frames())
                 elif event.kind == "input_done":
                     self.input_open = False
+                    self.inputs.end(data.get("audio_ms"))
                 elif event.kind == "response_started":
                     response = data["response_id"]
                     if response not in self.started_responses:
@@ -1386,25 +1390,19 @@ class _Call:
                 if event is None:
                     break
                 if isinstance(event, cp.PeerAudio) and self.input_rate:
-                    self.meeting_audio |= event.role == cp.PEER_MEETING
-                    participant = self.participants.get(event.peer_id)
-                    if event.role == cp.PEER_MEETING and participant and participant["speaking"]:
-                        self.meeting_speakers.add(participant["label"])
+                    self.inputs.audio(event, self.input_rate)
                     await self.session.send(Audio(event.pcm, self.input_rate))
                 elif isinstance(event, cp.PeerVideo):
-                    self.attention.frame(event)
-                    if self.attention.mode == "stream":
-                        # A blind stream retains its latest source but offers no turn per frame.
-                        if self.host.model.vision:
-                            await self.attention.deliver(self.session)
+                    await self.attention.framed(event, self.session)
                 elif isinstance(event, cp.PeerJoined):
                     self.peer_info[event.peer.peer_id] = event.peer
                     if event.peer.role == cp.PEER_MEETING:
+                        self.inputs.joined(event.peer)
                         await self.offer_fact(f"Meeting peer {event.peer.peer_id} joined: {event.peer.label}.")
                 elif isinstance(event, cp.PeerLeft):
                     peer = self.peer_info.pop(event.peer_id, None)
                     self.attention.forget(event.peer_id)
-                    self.participants.pop(event.peer_id, None)
+                    self.inputs.left(event.peer_id)
                     if peer is not None and peer.role == cp.PEER_MEETING:
                         await self.offer_fact(f"Meeting peer {event.peer_id} left: {peer.label}. Reason: {event.reason}.")
                 elif isinstance(event, cp.PeerControl):
@@ -1416,10 +1414,8 @@ class _Call:
                             self.played[item] = min(message["played_ms"], self.audio_duration(item))
                             if self.heard(item):
                                 await self.finish_spoken(item, completed=True)
-                    elif message["type"] == "participant":
-                        self.participants[event.peer_id] = message
-                        if event.role == cp.PEER_MEETING and message["speaking"] and message["label"]:
-                            self.meeting_speakers.add(message["label"])
+                    elif message["type"] == "participant" and event.role == cp.PEER_MEETING:
+                        self.inputs.report(event.peer_id, message)
                     elif message["type"] == "share":
                         await self.share_fact(event)
                     elif message["type"] == "context":
@@ -1430,6 +1426,9 @@ class _Call:
                 if time.monotonic() >= drain_until:
                     drain_busy = True
                     break
+            for fact in await self.attention.tend(self.session):  # what a slow upload did to a shared picture
+                await self.tell(fact)
+                self.delivery_due.set()
             if not self.renewing and (self.pending_offers or self.attention.revisit_due()) and self.quiet():
                 if self.attention.revisit_due():
                     self.attention.revisit_at = None  # one shot, even if the offer must await a refit

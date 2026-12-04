@@ -75,6 +75,21 @@ def transcription_echoed(requested, echoed):
     return isinstance(echoed, dict) and all(echoed.get(key) == requested.get(key) for key in ("model", "language"))
 
 
+def _at(event, key):
+    """Where VAD put a speech boundary on the audio this connection appended (ms), when the event says."""
+    value = event.get(key)
+    return {"audio_ms": value} if type(value) in (int, float) and value >= 0 else {}
+
+
+def code_refused(error, event_id, config):
+    """The transcriber's refusal of the one code our event ``event_id`` pinned (#4446). Recorded 28.11.2026 for an
+    invalid code: invalid_value naming this field and our event id, the session left as it was. The transcriber takes a
+    fixed set of codes that a valid recorded tag (bn-BD, nb-NO) can miss; only this answer is asked again, once, with no
+    code, so recognition detects each utterance as with several languages."""
+    return ("language" in config and error.get("code") == "invalid_value"
+            and error.get("param") == "session.audio.input.transcription.language" and error.get("event_id") == event_id)
+
+
 class OpenAISession(JsonSession):
     silent_context_updates = True
     def __init__(self, selected, options, *, connect, observe):
@@ -136,6 +151,12 @@ class OpenAISession(JsonSession):
         # A recognition-language change: requested (config, tags it applies, future), then sent with its event id.
         self.language_request = self.language_update = None
         self.language_number = 0
+        # The whole setup sent once more with no code after the transcriber refused its one (#4446); once that echo
+        # confirms detection, what recognition holds instead of the list it opened with (the call records it).
+        self.unpinned_setup = self.recognition_held = None
+        # True only while open() awaits the setup session.update's own answer: an already accepted, late or foreign
+        # error is never that refusal and never earns the one retry (#4446).
+        self.setup_pending = False
         self.context_queue = []
         self.context_lock = asyncio.Lock()
         self.response_requested = self.want_response = self.speech_active = False
@@ -167,11 +188,21 @@ class OpenAISession(JsonSession):
 
     async def open(self):
         await self.connect_wire()
+        # The largest single message of the opening is the first thing this socket shows about its line.
+        largest = max(self.events, key=lambda event: len(canonical_json(event)), default=None)
         for outgoing in self.events:
-            await self.write(outgoing)
+            self.setup_pending = outgoing is self.events[0]
+            await (self.write_opening if outgoing is largest else self.write)(outgoing)
             while True:
                 event = await self.read()
                 kind = event.get("type")
+                if kind == "error":  # read() passes only the pending setup's refused code as benign (#4446)
+                    if self.unpinned_setup is None:  # not the pending setup's refusal: previous fatal diagnostics
+                        raise RealtimeSetupError("provider_error",
+                                                 "provider refused a live event; see the task evidence")
+                    outgoing = self.unpinned_setup
+                    await self.write(outgoing)
+                    continue
                 if kind == "session.updated" and outgoing["type"] == "session.update":
                     actual, expected = event.get("session", {}), outgoing["session"]
                     for field in ("instructions", "tools", "truncation", "output_modalities", "max_output_tokens"):
@@ -179,6 +210,12 @@ class OpenAISession(JsonSession):
                             raise RealtimeSetupError("session_mismatch", f"OpenAI changed {field}")
                     if actual.get("audio", {}).get("input", {}).get("turn_detection") is not None:
                         raise RealtimeSetupError("session_mismatch", "OpenAI started VAD before complete setup")
+                    if outgoing is self.unpinned_setup:  # detection holds only once the echo says so
+                        if not transcription_echoed(expected["audio"]["input"]["transcription"],
+                                                    echoed_transcription(actual)):
+                            raise RealtimeSetupError("session_mismatch", "OpenAI changed transcription")
+                        self.recognition_held = ()
+                    self.setup_pending = False  # the setup's answer arrived: no later error can retry it
                     break
                 if kind == "conversation.item.done" and outgoing.get("item", {}).get("id") == event.get("item", {}).get("id"):
                     actual, sent = event["item"], outgoing["item"]
@@ -242,28 +279,43 @@ class OpenAISession(JsonSession):
             await self.advance_context()
             return await request[2]
         finally:
-            if self.language_request is request:
+            if self.language_request is not None and self.language_request[2] is request[2]:  # or its one retry
                 self.language_request = None
             if not request[2].done():
                 request[2].cancel()
 
     def language_refused(self, error):
-        """28.11.2026: an invalid code is refused naming our event id; an unsupported field names none, only its param."""
+        """28.11.2026: an invalid code is refused naming our event id; an unsupported field names none, only its param.
+        A code the transcriber does not take is asked once more with none, alone on the wire, for the same answer."""
         pending = self.language_update
         if pending is None or not (error.get("event_id") == pending[0] or error.get("event_id") is None
                                    and str(error.get("param", "")).startswith("session.audio.input.transcription")):
             return False
         self.language_update = None
-        if not pending[3].done():
+        if pending[3].done():
+            return True
+        if code_refused(error, pending[0], pending[1]):
+            self.language_request = (transcription(()), (), pending[3])  # the next advance_context writes it
+        else:
             pending[3].set_result(None)
         return True
 
     def is_benign_error(self, event):
         error = event.get("error")
-        if event.get("type") == "error" and isinstance(error, dict) and self.language_refused(error):
-            return True  # the session keeps its previous recognition; the call applies the list by renewal
-        if (event.get("type") != "error" or not isinstance(error, dict) or not self.pending_cancel
-                or error.get("code") != "response_cancel_not_active"
+        if event.get("type") != "error" or not isinstance(error, dict):
+            return False
+        if self.language_refused(error):
+            return True  # the session keeps its previous recognition: detection is asked for, or the call renews
+        setup = self.events[0]
+        # setup_pending, not "not ready": the refusal must answer the setup update open() is still waiting for;
+        # ready stays false through items and VAD, where an already accepted or late error is fatal as before.
+        if self.setup_pending and self.unpinned_setup is None and code_refused(
+                error, setup["event_id"], setup["session"]["audio"]["input"]["transcription"]):
+            audio = setup["session"]["audio"]
+            self.unpinned_setup = {**setup, "event_id": setup["event_id"] + "_unpinned", "session": {
+                **setup["session"], "audio": {**audio, "input": {**audio["input"], "transcription": transcription(())}}}}
+            return True  # open() sends the refused setup again whole, with no code, and checks it as any setup
+        if (not self.pending_cancel or error.get("code") != "response_cancel_not_active"
                 or error.get("event_id") not in (None, "cancel_" + self.pending_cancel)
                 or error.get("response_id") not in (None, self.pending_cancel)
                 or event.get("response_id") not in (None, self.pending_cancel)):
@@ -331,7 +383,7 @@ class OpenAISession(JsonSession):
         self.outstanding[item["id"]] = item
         if source and image:
             self.source_images[source] = item["id"]
-        await self.write({"type": "conversation.item.create", "item": item})
+        await (self.write_picture if image else self.write)({"type": "conversation.item.create", "item": item})
 
     def convert(self, event):
         kind, item = event.get("type", ""), event.get("item_id", "")
@@ -382,11 +434,11 @@ class OpenAISession(JsonSession):
                 # interrupt_response=true makes VAD cancel before notifying us.
                 # Keep the response active until its final usage receipt arrives.
                 self.cancelled.add(self.active_response)
-            return ([LiveEvent("input_started", {"item_id": item} if item else {})]
+            return ([LiveEvent("input_started", {**({"item_id": item} if item else {}), **_at(event, "audio_start_ms")})]
                     + ([LiveEvent("speech_started", {"item_id": item})] if self.options.interruptions else []))
         if kind == "input_audio_buffer.speech_stopped":
             self.speech_active = False
-            return [LiveEvent("input_done")]
+            return [LiveEvent("input_done", _at(event, "audio_end_ms"))]
         if kind == "input_audio_buffer.committed":
             self.input_transcripts.add(item)
             self.want_response = True
@@ -486,6 +538,7 @@ class OpenAISession(JsonSession):
             if command.rate != 24000 or len(command.pcm) % 2:
                 raise RealtimeSetupError("audio_format", "OpenAI expects PCM16 mono at 24000 Hz")
             await self.write({"type": "input_audio_buffer.append", "audio": base64.b64encode(command.pcm).decode()})
+            self.heard(len(command.pcm) / 48000)
         elif isinstance(command, Video):
             # Frames are observations. They do not trigger a response by themselves.
             async with self.context_lock:

@@ -1012,3 +1012,24 @@ def test_the_beyond_window_fact_is_recorded_once_and_told_once_on_the_wire(host_
         call.tell_beyond_window()
         assert sum(fact in str(row.get("content")) for row in call.pending_context_rows) == 1, "told once on the wire"
     asyncio.run(exercise())
+
+
+def test_a_list_its_engine_answered_instead_waits_for_no_fresh_connection(host_world):
+    """#4446 beside this settlement: an engine that did not take the one recorded code answers it with detection on any
+    connection, so a failed candidate neither tells the mind that list waits nor arms a renewal for it. A list recorded
+    later, which the serving connection never took, still waits and is told once."""
+    from skills.live_conversation.call_setup import hold_instead
+    host = host_world.host
+    waiting = "the recorded recognition languages"
+
+    async def exercise():
+        host.state.update(languages=("bn-BD",), recognition=("bn-BD",))  # what a fresh open records for its list
+        hold_instead(host.state, ("bn-BD",), ())  # the record of the setup's recognition_held, or of the in-place answer
+        await _call(host).settle_candidate("rate_limit")
+        assert not host.state.get("refit_after_answer"), "nothing waits for a fresh connection"
+        assert not any(waiting in str(row.get("content")) for row in host.messages)
+        host.state["languages"] = ("en-US", "bn-BD")  # recorded later; the serving connection never took it
+        await _call(host).settle_candidate("rate_limit")
+        assert host.state.pop("refit_after_answer", None) is True, "a newer list stays armed for the next answer"
+        assert sum(waiting in str(row.get("content")) for row in host.messages) == 1
+    asyncio.run(exercise())

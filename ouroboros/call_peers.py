@@ -103,11 +103,73 @@ class LinearResampler:
             self._offset = last
         return _pcm(result)
 
+    def tail_reads(self) -> int:
+        """How many of the next converted samples still read the last sample already fed, each interpolating it with the
+        next feed's first: those whose clock lies before the next input sample's, on the same integer sample clock."""
+        if not self._tail:
+            return 0
+        return max(0, -(-((self._offset + 1) * self.output_rate - self._position) // self.input_rate))
+
 
 @dataclass
 class _Track:
     converter: LinearResampler
     samples: array = field(default_factory=lambda: array("h"))
+    # [count, speaking reports, unnamed] runs over ``samples``: the reports in force when they arrived and whether some
+    # arrived under none; a converted sample interpolating two runs carries both runs' reports and unnamed share
+    reported: deque = field(default_factory=deque)
+    fed: tuple = (frozenset(), True)  # the reports and unnamed share of the last sample fed to ``converter``
+
+    def arrived(self, pcm: bytes, speaking: frozenset) -> None:
+        """Convert one frame's samples and queue them under the reports in force at their arrival."""
+        if pcm:
+            self.fed = self._convert(self.converter, pcm, (speaking, not speaking), self.fed)
+
+    def take(self, count: int) -> tuple[set, bool]:
+        """Remove the ``count`` oldest samples and their runs; return the speaking reports in force over any of them and
+        whether some of them arrived under none."""
+        del self.samples[:count]
+        speaking, unnamed = set(), False
+        while count > 0 and self.reported:
+            run = self.reported[0]
+            used = min(count, run[0])
+            speaking |= run[1]
+            unnamed |= run[2]
+            run[0], count = run[0] - used, count - used
+            if not run[0]:
+                self.reported.popleft()
+        return speaking, unnamed
+
+    def resample(self, previous_rate: int, rate: int) -> None:
+        """Convert the queued samples to ``rate`` run by run, so each run keeps only the reports it arrived under."""
+        if rate == previous_rate:
+            return
+        converter = LinearResampler(previous_rate, rate)
+        queued, runs = self.samples, tuple(self.reported)
+        self.samples, self.reported = array("h"), deque()
+        offset, before = 0, (frozenset(), True)
+        for count, speaking, unnamed in runs:
+            before = self._convert(converter, _pcm(queued[offset:offset + count]), (speaking, unnamed), before)
+            offset += count
+
+    def _convert(self, converter: LinearResampler, pcm: bytes, stamp: tuple, before: tuple) -> tuple:
+        """Queue ``pcm`` converted under ``stamp`` (reports, unnamed share); every first converted sample that still
+        reads the last sample fed before carries ``before``'s too. Returns ``stamp``, now the last fed sample's."""
+        across = converter.tail_reads()
+        converted = _samples(converter.feed(pcm))
+        self.samples.extend(converted)
+        across = min(across, len(converted))
+        self._run(across, before[0] | stamp[0], before[1] or stamp[1])
+        self._run(len(converted) - across, *stamp)
+        return stamp
+
+    def _run(self, count: int, speaking: frozenset, unnamed: bool) -> None:
+        if not count:
+            return
+        if self.reported and self.reported[-1][1:] == [speaking, unnamed]:
+            self.reported[-1][0] += count
+        else:
+            self.reported.append([count, speaking, unnamed])
 
 
 @dataclass
@@ -124,6 +186,7 @@ class _Peer:
     video_seq: int | None = None
     output_seq: int = 0
     failure: str = ""
+    speaking: dict = field(default_factory=dict)  # a meeting platform's active label -> the report that began it
 
 
 @dataclass(frozen=True)
@@ -161,6 +224,7 @@ class LiveCallHub(cp.CallHub):
         self._input_dropped_ms = 0.0
         self._input_drop_causes = {}
         self._input_paused = False
+        self._reports = 0  # numbers every accepted speaking report, across peers and rejoins
         self._closed = False
         self._owner_bye = False
         self._ouroboros_bye = False
@@ -168,6 +232,7 @@ class LiveCallHub(cp.CallHub):
         self._state = {"type": "state", "state": cp.STATE_PREPARING, "reason": "", "engine": spec.engine,
                        "phase": "memory"}
         self._turn = {"type": "turn", "turn": cp.TURN_IDLE}
+        self._video = {"type": "video", "status": cp.VIDEO_OK, "kind": ""}
 
 
     @property
@@ -263,6 +328,8 @@ class LiveCallHub(cp.CallHub):
             self._send(peer, cp.encode_control({"type": "flush", "epoch": self._epoch}))
             if self._turn["turn"] != cp.TURN_IDLE:  # a surface starts idle: only another turn is news
                 self._send(peer, cp.encode_control(self._turn))
+            if self._video["status"] != cp.VIDEO_OK:  # a surface starts with the whole picture
+                self._send(peer, cp.encode_control(self._video))
 
     def leave(self, peer_id: str, reason: str = "") -> None:
         with self._condition:
@@ -350,7 +417,7 @@ class LiveCallHub(cp.CallHub):
             peer.input_seq = frame.seq
             if not any(t.samples for p in self._audio_peers() for t in p.tracks.values()):
                 self._mix_at = time.monotonic() + MIX_FRAME_MS / 1000
-            track.samples.extend(_samples(track.converter.feed(frame.pcm)))
+            track.arrived(frame.pcm, frozenset(peer.speaking.items()))
             self._condition.notify_all()
             return True
 
@@ -390,6 +457,13 @@ class LiveCallHub(cp.CallHub):
             if kind == "played" and not peer.info.speaker:
                 raise CallPeerError("audio_direction_forbidden")
             self._event(cp.PeerControl(peer_id, peer.info.role, dict(message)))
+            if kind == "participant":  # audio arriving from now on is stamped with it; audio queued before is not
+                self._reports += 1
+                label = message["label"].strip()
+                if message["speaking"]:
+                    peer.speaking.setdefault(label, self._reports)
+                else:
+                    peer.speaking.pop(label, None)
             if kind == "bye" and peer.info.role == cp.PEER_OWNER:
                 self._owner_bye = True
             if kind == "mute":
@@ -411,17 +485,18 @@ class LiveCallHub(cp.CallHub):
             return None
         self._mix_at = min(self._mix_at, now) + MIX_FRAME_MS / 1000
         length = min(chunk, max(len(t.samples) for _, t in tracks))
-        mixed = [0] * length
+        mixed, speaking, unnamed = [0] * length, set(), False
         for _, track in tracks:
             consumed = min(length, len(track.samples))
             for index in range(consumed):
                 mixed[index] += track.samples[index]
-            del track.samples[:consumed]
+            reports, share = track.take(consumed)
+            speaking, unnamed = speaking | reports, unnamed or share
         self._draining_peers[:] = [peer for peer in self._draining_peers if any(t.samples for t in peer.tracks.values())]
         peers = {p.info.peer_id for p, _ in tracks}
         role = cp.PEER_MEETING if any(p.info.role == cp.PEER_MEETING for p, _ in tracks) else cp.PEER_OWNER
         return cp.PeerAudio(next(iter(peers)) if len(peers) == 1 else "mixed", role,
-                            _pcm(array("h", (max(-32768, min(32767, v)) for v in mixed))))
+                            _pcm(array("h", (max(-32768, min(32767, v)) for v in mixed))), frozenset(speaking), unnamed)
 
     def next_event(self, timeout_s: float):
         deadline = time.monotonic() + max(0, timeout_s)
@@ -474,7 +549,7 @@ class LiveCallHub(cp.CallHub):
             for peer in self._audio_peers():
                 if input_rate != previous_rate:
                     for track in peer.tracks.values():
-                        track.samples = _samples(LinearResampler(previous_rate, input_rate).feed(_pcm(track.samples)))
+                        track.resample(previous_rate, input_rate)
                         track.converter = LinearResampler(peer.rate, input_rate)
                 peer.converter = LinearResampler(output_rate, peer.rate)
             self.flush()
@@ -540,6 +615,17 @@ class LiveCallHub(cp.CallHub):
             if self._turn["turn"] != turn:
                 self._turn = {"type": "turn", "turn": turn}
                 self._broadcast(self._turn)
+
+    def send_video(self, status: str, kind: str = "") -> None:
+        """What a slow upload leaves of the shared picture: the page says so in one quiet line, and a
+        surface that joins later learns it too. An unchanged status is not news."""
+        if status not in cp.CALL_VIDEO_STATUSES or kind not in ("screen", "camera", ""):
+            raise ValueError("unknown call video status")
+        with self._condition:
+            video = {"type": "video", "status": status, "kind": kind}
+            if self._video != video:
+                self._video = video
+                self._broadcast(video)
 
     def send_caption(self, speaker: str, text: str, final: bool, item_id: str = "", *, replace: bool = False) -> None:
         if speaker not in ("owner", "ouroboros"):

@@ -70,6 +70,7 @@ TESTS = (
     "tests/test_llm_ollama_gateway.py",
     "tests/test_llm_ollama_physical_admission.py",
     "tests/test_llm_local_stable_prefix.py",
+    "tests/test_llm_local_role_order.py",
     "tests/test_context_assembly_trace.py",
     "tests/test_main_authored_context.py::test_late_helper_delivery_uses_the_first_accepted_owner_words",
     "tests/test_llm_fallback.py",

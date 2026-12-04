@@ -262,7 +262,9 @@ def test_first_contact_preference_reaches_the_next_real_chat_request(tmp_path, m
                     # E refuses the uncut view, but can hold its ordinary telling plus a real required book.
                     # M refuses its first two sends (the whole view, then memory's pass) and holds anything smaller
                     # than the second: the books rung, the Body Map at its parts, is the first request it accepts.
-                    self.limit = {"enough": raw - 1_000, "maps": 0, "none": 100_000}[scenario]
+                    # N holds nothing it is sent: since #4818's smaller standing schemas its smallest send is 83,428
+                    # (A1's held tellings 89,520, which 100,000 once refused), so its limit sits well under that.
+                    self.limit = {"enough": raw - 1_000, "maps": 0, "none": 60_000}[scenario]
                 elif scenario == "maps" and len(self.wire) == 1:
                     self.limit = raw  # memory's pass is refused at its own size; a smaller request is held
                 rooms = tuple(i for i in range(16) if room_needle(FIRST_ROOM + i) in text)
@@ -506,7 +508,8 @@ def test_a_cited_limit_declared_for_the_route_recognises_size_sizes_the_pass_and
     monkeypatch.setattr(pricing, "get_pricing", lambda **route: reads.append(route) or dict(catalogue))
 
     def stamped(sentence, *, speaker="Alibaba", untyped=True):
-        return {"_last_llm_error_kind": "bad_request", "_last_llm_provider_message": sentence, "_last_llm_provider_answer": {
+        return {"_last_llm_error_kind": "bad_request", "_last_llm_provider_call_id": "catalogue-case",
+                "_last_llm_provider_message": sentence, "_last_llm_provider_answer": {
             "speaker": speaker, "sentence": sentence, "untyped": untyped,
             "said": [["", "Provider returned error", False], [speaker, sentence, False]]}}
 
@@ -526,7 +529,7 @@ def test_a_cited_limit_declared_for_the_route_recognises_size_sizes_the_pass_and
     from ouroboros.loop_transport import provider_terminal_fallback_text
     from ouroboros.primary_route_observation import failed_attempt_facts
 
-    row = {"model": plan.model, "failure_code": "bad_request", "status_code": 400}
+    row = {"model": plan.model, "llm_call_id": "catalogue-case", "failure_code": "bad_request", "status_code": 400}
     unread = failed_attempt_facts({**stamped(bracket), "_last_llm_failure": row}, plan.model, False)
     assert "established no size cause" in unread and "size refusal" not in unread
     told = failed_attempt_facts({**usage, "_last_llm_error_kind": "context_overflow", "_last_llm_failure": row}, plan.model, False)
@@ -699,8 +702,11 @@ def test_a_numberless_first_refusal_drops_the_slack_and_a_further_one_the_rest(t
         shown = ctx.context_fit_plan.projection(ctx.active_context_mode)
         return shown.memory_facts["floor"]["steps"].get("F6w", 0), shown.memory_facts["blocks"]["room_tokens"]
 
+    # The measurement fields the retry's own bound reads once a Main clock row is pending (#4818): the reply floor
+    # and no directly required book, as a real ``ContextMeasurement`` of this view states them.
     fit = SimpleNamespace(measurement=SimpleNamespace(capacity_total_tokens=1_000_000, measurement_density=1.0,
-        reprojection_input_tokens=None, estimated_input_tokens=0, capacity_deficit_tokens=0, route_fp="probe"))
+        reprojection_input_tokens=None, estimated_input_tokens=0, capacity_deficit_tokens=0, route_fp="probe",
+        response_reserve_tokens=65_536, required_book_tokens=0))
     monkeypatch.setattr(loop, "_measure_round_main_fit", lambda *_a, **_kw: fit)
     monkeypatch.setattr(loop_messages, "append_context_facts", lambda _trial: False)  # this stub prices no refresh
     monkeypatch.setattr(loop, "_emit_checkpoint_event", lambda *_a, **_kw: None)

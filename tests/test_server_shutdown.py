@@ -351,7 +351,7 @@ def test_boot_update_check_notifies_the_live_ui(monkeypatch, pending_colab):
     monkeypatch.setattr(server, "_supervisor_stop", threading.Event())
     monkeypatch.setattr(server, "_restart_requested", threading.Event())
     monkeypatch.setattr(server, "_exit_signalled", threading.Event())
-    monkeypatch.setattr(server.server_boot, "colab_update_bootstrap", lambda *_: False)
+    monkeypatch.setattr(server.server_boot, "colab_update_bootstrap", lambda *_a, **_kw: False)
     monkeypatch.setattr(server.store_switch, "capture_history_handoff", nullcontext)
     monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, **_kw: None)
     monkeypatch.setattr(update_progress, "observe_boot", lambda *_a, **_kw: {})
@@ -1125,7 +1125,10 @@ def test_emergency_cleanup_reaches_a_model_child_the_graceful_stop_still_awaits(
 def test_an_install_that_exits_after_its_stop_leaves_the_model_manager(tmp_path, monkeypatch, held):
     """A stop kills an install that ignores TERM after 5 s and polls it once; that poll can come before the exit, or
     while another thread's wait holds the handle. The install's own thread reaps it and lets it go, so no later Stop
-    or Panic keeps or asks it; until something sees the exit it stays where Panic's request reaches it."""
+    or Panic keeps or asks it; until something sees the exit it stays where Panic's request reaches it.
+
+    Since #4778 the install's thread goes straight into its blocking wait, which holds the handle for as long as the
+    installer lives: the other waiter takes the handle first, the install's thread held just before its own wait."""
     import signal
     import sys
 
@@ -1137,6 +1140,9 @@ def test_an_install_that_exits_after_its_stop_leaves_the_model_manager(tmp_path,
     monkeypatch.setattr(local_model, "_get_install_command", lambda: [sys.executable, "-c", code, str(ready)])
     monkeypatch.setattr(local_model, "_get_install_env", lambda: dict(os.environ))
     manager = local_model.LocalModelManager()
+    reap, own_wait = manager._reap_install, threading.Event()
+    if held:  # the install's thread stops just before its own wait until the other waiter has let the handle go
+        monkeypatch.setattr(manager, "_reap_install", lambda proc: (own_wait.wait(60), reap(proc))[1])
     owner = threading.Thread(target=manager._run_install, daemon=True)  # the install's thread, as install_runtime's
     owner.start()
     deadline = time.monotonic() + 10
@@ -1146,10 +1152,16 @@ def test_an_install_that_exits_after_its_stop_leaves_the_model_manager(tmp_path,
     assert child is not None and ready.is_file(), "the install never started"
     try:
         if held:
-            with child._waitpid_lock:  # another thread's wait: no poll can see the exit yet
+            started = time.monotonic()
+            assert child._waitpid_lock.acquire(timeout=5), "the handle was already held: the other waiter came late"
+            try:  # another thread's wait: no poll can see the exit yet
                 manager.stop_server()
                 assert child in manager._stopping, "an install whose exit nothing has seen left Panic's reach"
                 assert [receipt["pid"] for receipt in manager.panic_stop(request_only=True)] == [child.pid]
+            finally:
+                child._waitpid_lock.release()
+            assert time.monotonic() - started < 30, "the stop waited out the installer instead of killing it"
+            own_wait.set()
         else:
             manager.stop_server()
         owner.join(10)
@@ -1157,6 +1169,7 @@ def test_an_install_that_exits_after_its_stop_leaves_the_model_manager(tmp_path,
         assert child not in manager._stopping, "the reaped install stayed in the model manager"
         assert manager.panic_stop(request_only=True) == [], "Panic asked a reaped install to die"
     finally:
+        own_wait.set()
         _end(child)
         owner.join(10)
 

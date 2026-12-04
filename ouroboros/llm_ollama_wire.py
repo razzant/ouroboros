@@ -60,8 +60,11 @@ class OllamaUnsupportedRequest(OllamaIntegrityError, ProviderNotDispatched):
     code, kind = "ollama_unsupported_request", "bad_request"
 
 
-def _content_rows(role, content, image_urls, notice_part=False):
-    """``notice_part``: the host put a local notice as this content's own leading part (its insertion fact)."""
+def _content_rows(role, content, image_urls, notice_part=False, paired=False):
+    """``notice_part``: the host put a local notice as this content's own leading part (its insertion fact).
+    ``paired``: the copy a strict template accepts (``llm_messages.alternating_turns`` then bridges its rows), where
+    each image row carries the text before it, which Ollama's renderer prints before the image, as one string never
+    could (``image_context`` binds every image to its own row)."""
     if content is None or isinstance(content, str):
         return [{"role": role, "content": content or ""}]
     if not isinstance(content, list):
@@ -83,6 +86,15 @@ def _content_rows(role, content, image_urls, notice_part=False):
     # Ollama's own compatible reader splits mixed content into same-role messages:
     # one image array next to concatenated text cannot say which caption belongs where.
     if any("images" in part for part in parts):
+        if paired:
+            rows, texts = [], []
+            for part in parts:
+                if "images" in part:
+                    rows.append({**part, "content": "\n".join(texts)})
+                    texts = []
+                else:
+                    texts.append(part["content"])
+            return [*rows, *([{"role": role, "content": "\n".join(texts)}] if texts else [])]
         if notice_part and len(parts) > 1 and "images" in parts[1] and not parts[1]["content"]:
             # The host's local notice before the person's first image (``llm_messages._opened_by_notice``) rides
             # that image's row, so it adds no row of its own and the other parts keep their rows and order.
@@ -92,9 +104,9 @@ def _content_rows(role, content, image_urls, notice_part=False):
     return [{"role": role, "content": separator.join(part["content"] for part in parts)}]
 
 
-def native_messages(messages, image_urls=None, *, notice=None):
+def native_messages(messages, image_urls=None, *, notice=None, paired=False):
     """``notice``: the local projection's insertion fact (``llm_messages.project_local_system_prefix``), the one
-    witness of a notice the host put in; a message quoting one is the person's text."""
+    witness of a notice the host put in; a message quoting one is the person's text. ``paired``: as ``_content_rows``."""
     from ouroboros.llm_messages import (
         _decode_strict_json, _strict_json_value_ok, normalize_tool_call_arguments_object, project_wire_messages,
     )
@@ -106,7 +118,8 @@ def native_messages(messages, image_urls=None, *, notice=None):
     projected = project_wire_messages(messages)
     n_projected = len(projected)
     for index, message in enumerate(projected):
-        parts = _content_rows(message["role"], message.get("content"), image_urls, notice_part=index == own)
+        parts = _content_rows(message["role"], message.get("content"), image_urls, notice_part=index == own,
+                              paired=paired)
         row = parts[-1]
         if message.get("reasoning"):
             row["thinking"] = message["reasoning"]
@@ -176,22 +189,52 @@ def image_context(payload, urls):
     return {**payload, "messages": rows}
 
 
-def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                *, stream, response_format, window, image_urls=None):
-    from ouroboros.llm_attempt import bound_reply_allowance
-    from ouroboros.llm_messages import project_local_system_prefix
-    from ouroboros.openai_chat_dispatch import sanitize_function_tools
+GGUF_TEMPLATE = "gguf_chat_template"  # the record's ``template_source`` on the one path a turn order is refused
+
+
+def names_go_template(target):
+    """Whether the route's record names a template source other than a GGUF's Jinja one (a Go template joins turns
+    itself): no repair and no record read there. An unnamed source (Ollama before ``/api/show`` named it, a record
+    saved before, an empty name) is no such name."""
+    source = (target.get("ollama_record") or {}).get("template_source")
+    return bool(source) and source != GGUF_TEMPLATE
+
+
+def native_copy(target, messages, image_urls=None, alternating=None):
+    """``(projected messages, native rows)`` this lane sends for ``messages``: the local system projection (its
+    insertion fact on ``target``'s ``wire_layout``), each row native and, where the route's record asks (or
+    ``alternating``), each image paired with the text before it and the turns alternating, the fact beside
+    (``local_role_order``)."""
+    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, alternating_turns, project_local_system_prefix
+    from ouroboros.local_role_order import alternating_route
+
     messages, moved, notice = project_local_system_prefix(messages)  # a local server: its cache resumes at message boundaries
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's notice
     if moved:  # the per-call target carries the shape into usage (``llm_ollama._result``)
         target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
+    strict = alternating if alternating is not None else not names_go_template(target) and alternating_route(
+        target, "ollama/chat")
+    rows = native_messages(messages, image_urls, notice=notice, paired=strict)
+    if strict:
+        rows, fact = alternating_turns(rows)
+        target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
+    return messages, rows
+
+
+def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
+                *, stream, response_format, window, image_urls=None, alternating=None):
+    """``alternating``: send the copy a strict template accepts (a Jinja template Ollama took from a GGUF refused the
+    ordinary one, ``local_role_order``); None asks the route's record. Go templates join turns themselves."""
+    from ouroboros.llm_attempt import bound_reply_allowance
+    from ouroboros.openai_chat_dispatch import sanitize_function_tools
+    messages, rows = native_copy(target, messages, image_urls, alternating)
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}
     if tools and tool_choice != "none":
         if tool_choice != "auto":
             raise OllamaUnsupportedRequest("Ollama native chat does not support forced tool_choice")
         logical["tools"] = sanitize_function_tools(tools, description_normalizer=lambda value: str(value or ""))
     logical = bound_reply_allowance(target, logical)
-    payload = {"model": logical["model"], "messages": native_messages(messages, image_urls, notice=notice), "stream": bool(stream),
+    payload = {"model": logical["model"], "messages": rows, "stream": bool(stream),
                "truncate": False, "shift": False, "options": {"num_predict": logical["max_tokens"]}}
     if window:
         payload["options"]["num_ctx"] = window
@@ -231,6 +274,7 @@ class Reply:
     def __init__(self):
         self.text, self.thinking, self.calls = [], [], []
         self.final = self.usage = None
+        self.counted = False  # a positive eval_count in any frame of this request
         self.assembled = None  # the settled reply; set only with its retained receipt
 
     @contextmanager
@@ -284,7 +328,8 @@ class Reply:
                 raise  # the transport or HTTP refusal owns the outcome before a reply body
             if isinstance(exc, asyncio.CancelledError) and self._settle_buffered_terminal(raw, start, facts):
                 raise  # the paid answer is settled and retained; the cancellation still reaches its caller
-            received = any(self.text) or any(self.thinking) or bool(self.calls)
+            has_partial = any(self.text) or any(self.thinking) or bool(self.calls)
+            received = has_partial or self.counted
             unfinished = self.final is None and bool(raw[start:].strip()) and not isinstance(exc, ProviderStreamError)
             error = exc
             if self.final is not None and isinstance(exc, OllamaIntegrityError):
@@ -292,7 +337,10 @@ class Reply:
             elif self.final is None and (isinstance(exc, httpx.RequestError)
                     or received and isinstance(exc, (OllamaIntegrityError, ProviderStreamError))):
                 error = IncompleteProviderStream("Ollama stream ended before a valid terminal frame")
-            if (received or unfinished) and isinstance(error, IncompleteProviderStream):
+            # A count alone began the answer (the receipt) but leaves nothing to keep: only the server's own error
+            # after it ends the call as a started answer; a silent end leaves the caller's transport recovery open.
+            counted_error = self.counted and isinstance(exc, (OllamaIntegrityError, ProviderStreamError))
+            if (has_partial or unfinished or counted_error) and isinstance(error, IncompleteProviderStream):
                 error.retain_partial_reply = True
             partial = {"content": "".join(self.text), "thinking": "".join(self.thinking), "tool_calls": self.calls}
             retain_stream(raw, partial, {**facts, "complete": self.final is not None,
@@ -346,10 +394,18 @@ class Reply:
             raise OllamaIntegrityError("Ollama response frame must be a JSON object")
         if self.final is not None:
             raise OllamaIntegrityError("Ollama sent data after its terminal frame")
+        count = frame.get("eval_count")  # a positive output count in any frame began the answer, until the request ends
+        self.counted = self.counted or (type(count) is int and count > 0)
         if frame.get("error"):
             normalized = native_error_body(frame)
-            if normalized is frame:
-                normalized = {"error": {"message": str(frame["error"]), "type": "ollama_stream_error"}}
+            if normalized is frame:  # the frame's own fields stay (its output, an error object's code)
+                inner = frame["error"] if isinstance(frame["error"], dict) else {}
+                normalized = {**frame, "error": {"message": str(frame["error"]), "type": "ollama_stream_error", **inner}}
+            said = frame.get("message")
+            if isinstance(said, dict):  # output in this frame began the answer, as an earlier frame's does (``received``)
+                self.text.append(said.get("content") if isinstance(said.get("content"), str) else "")
+                self.thinking.append(said.get("thinking") if isinstance(said.get("thinking"), str) else "")
+                self.calls.extend(said.get("tool_calls") if isinstance(said.get("tool_calls"), list) else [])
             error = ProviderStreamError(normalized)
             error.adapter_typed_body = True  # its code and type are this adapter's reading of the frame's words
             raise error
@@ -402,7 +458,6 @@ class Reply:
         reason = self.final.get("done_reason")
         if reason not in ("stop", "length"):
             raise OllamaIntegrityError(f"Ollama chat has no valid finish reason: {reason!r}")
-        if reason == "stop" and self.calls:
-            reason = "tool_calls"
-        return {"model": self.final.get("model"), "choices": [{"message": message, "finish_reason": reason}],
-                "usage": self.usage}
+        finish = "tool_calls" if reason == "stop" and self.calls else reason
+        return {"model": self.final.get("model"), "choices": [{"message": message, "finish_reason": finish}],
+                "done_reason": reason, "usage": self.usage}

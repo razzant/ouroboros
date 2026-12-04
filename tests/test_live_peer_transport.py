@@ -374,6 +374,47 @@ def test_mixed_audio_and_meeting_bye_keep_nonowner_provenance():
     hub.close("fixture_cleanup")
 
 
+def test_a_slow_uploads_picture_reaches_every_surface_once_and_a_late_one_on_joining():
+    """The page's quiet line about a reduced or paused picture (#2466): news once per change, replayed to a
+    surface that joins while it holds, and nothing to replay once the picture is whole again."""
+    hub = LiveCallHub(cp.CallSpec("synthetic-video-status", 1, "synthetic", "synthetic"), rates=(24000, 24000))
+
+    def received(peer_id):
+        messages = []
+        while (text := hub.next_outgoing(peer_id)) is not None:
+            messages.append(json.loads(text))
+        return [message for message in messages if message["type"] == "video"]
+
+    try:
+        hub.join(cp.PeerInfo("owner", cp.PEER_OWNER, True, True), 24000)
+        assert received("owner") == [], "a joining surface starts with the whole picture"
+        hub.send_video(cp.VIDEO_REDUCED, "screen")
+        hub.send_video(cp.VIDEO_REDUCED, "screen")
+        assert received("owner") == [{"type": "video", "status": "reduced", "kind": "screen"}]
+        hub.send_video(cp.VIDEO_PAUSED, "screen")
+        assert received("owner") == [{"type": "video", "status": "paused", "kind": "screen"}]
+        hub.join(cp.PeerInfo("late", cp.PEER_OWNER, True, True), 24000)
+        assert received("late") == [{"type": "video", "status": "paused", "kind": "screen"}]
+        hub.send_video(cp.VIDEO_OK, "screen")
+        assert received("owner") == received("late") == [{"type": "video", "status": "ok", "kind": "screen"}]
+        hub.join(cp.PeerInfo("later", cp.PEER_OWNER, True, True), 24000)
+        assert received("later") == [], "a whole picture is not news to a joining surface"
+        with pytest.raises(ValueError):
+            hub.send_video("blurred", "screen")
+        with pytest.raises(ValueError):
+            hub.send_video(cp.VIDEO_PAUSED, "window")
+    finally:
+        hub.close("fixture_cleanup")
+
+
+def test_the_video_status_is_a_published_server_message():
+    from ouroboros.gateway.call_contracts import socket_contract
+
+    message = {"type": "video", "status": cp.VIDEO_PAUSED, "kind": ""}
+    assert json.loads(cp.encode_control(message)) == message
+    assert socket_contract()["server_messages"]["video"] == "CallVideo"
+
+
 @pytest.mark.parametrize("claimed_role", ["owner", "meeting"])
 def test_shared_socket_parser_refuses_only_peer_role_escalation(claimed_role):
     class Socket:

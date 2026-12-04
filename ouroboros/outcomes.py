@@ -24,6 +24,7 @@ from ouroboros import _outcome_receipts
 # here so `from ouroboros.outcomes import _classify_tool_errors/_POLICY_DENIAL_STATUSES/...`
 # keeps resolving for every historical import site.
 from ouroboros._outcome_tool_errors import (  # explicit re-exports, one statement
+    HOST_INTERRUPTED as HOST_INTERRUPTED,
     _BLOCKING_TOOL_STATUSES as _BLOCKING_TOOL_STATUSES,
     _classify_tool_errors as _classify_tool_errors,
     _COSMETIC_TOOL_NAMES as _COSMETIC_TOOL_NAMES,
@@ -1100,6 +1101,10 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
         execution_status = EXECUTION_FAILED
         reason_code = usage_reason or REASON_EMPTY_FINAL_TEXT
         failure = {"kind": "agent", "reason_code": reason_code}
+    elif usage_status == EXECUTION_CANCELLED:
+        execution_status = EXECUTION_CANCELLED
+        reason_code = usage_reason or EXECUTION_CANCELLED
+        failure = None
     elif (
         (usage_status == EXECUTION_DEGRADED and usage_reason == REASON_AUTHORING_HANDOVER_INCOMPLETE)
         or bool(llm_trace.get("authoring_handover_incomplete"))
@@ -1195,7 +1200,7 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
         objective.update(status=OBJECTIVE_FAIL, source="task_completion", reason="author_stop")
     outcome_axes = {
         "schema_version": 1,
-        "lifecycle": {"status": "completed"},
+        "lifecycle": {"status": "cancelled" if execution_status == EXECUTION_CANCELLED else "completed"},
         "execution": {
             "status": execution_status,
             **({"task_completion": completion} if completion else {}),
@@ -1390,7 +1395,7 @@ def refresh_verification_ledger_artifacts(
 
 
 def _ledger_summary(entries: List[Any]) -> Dict[str, Any]:
-    """Count every entry; a plain host refusal is a control observation, including after refresh."""
+    """Count every entry; host refusals and a control's interruptions are observations, including after refresh."""
     from ouroboros.tool_call_log import is_plain_step_refusal
 
     return {
@@ -1398,7 +1403,8 @@ def _ledger_summary(entries: List[Any]) -> Dict[str, Any]:
         "has_failures": any(
             str(item.get("status") or "").lower() not in _LEDGER_NON_FAILURE_STATUSES
             and not (str(item.get("kind") or "") == "task_contract" and str(item.get("status") or "").lower() in {"draft", "recorded"})
-            and not (item.get("kind") == "tool_call" and is_plain_step_refusal(item))
+            and not (item.get("kind") == "tool_call" and (
+                item.get("status") == HOST_INTERRUPTED or is_plain_step_refusal(item)))
             for item in entries
             if isinstance(item, dict)
         ),
@@ -1460,6 +1466,7 @@ def build_verification_ledger(
             }
             if ignored:
                 entry["blocked_status"] = status
+            entry.update({key: call[key] for key in ("control_reason", "invocation_not_started") if key in call})
             if has_refused_step(call):
                 # Keep only the host's control facts, in their recorded shape for the same reader on refresh.
                 meta = call["tool_result_meta"]

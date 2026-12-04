@@ -173,7 +173,19 @@ On a local route only the send's insertion fact in the sealed manifest
 (`local_notice`) attests the host's notice: a block whose head ends the system
 item and whose rest sits inside the notice gets two ranges (`prepared_text`,
 `continued_text`), and the first turn the notice opened is located by that fact
-alone, never by text that reads like a notice.
+alone, never by text that reads like a notice. The person's own server is sent
+the system item as one string; the ranges its sender gave each block in it, each
+with the block's role (`system_spans`: A, D, B or C, kept beside that fact),
+locate each block at its own range and only in its own role (a range with no
+recorded role locates nothing), and the stable blocks that fact counts before C
+(`stable_blocks`) make C's head the range after them, at the end of the string.
+A route whose server refused the ordinary turn order is sent the copy whose
+turns alternate (`usage.wire_layout.alternating_turns`: its merges, and the
+indices of its joined turns and its one-space bridges before the send's clock
+line joins or follows its last turn). The places that copy made, the clock
+line's included (`joined_turns`, kept beside the notice fact), locate no row,
+even where their bytes read like one (`position_unverified`); every other row is
+located at its own place in the copy.
 Ranges use Python Unicode positions before masking. They do not index the redacted
 body. Chapter identities attest the navigation's inputs, not delivery of whole
 chapter text. Conversation address samples are not a list of members or evidence

@@ -35,6 +35,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import threading
 import uuid
 from types import SimpleNamespace
@@ -129,11 +130,51 @@ def _elements(tools: Any, rows: List[Dict[str, Any]], *, clock: bool = False
             [_marked(item) for _, item in raw])
 
 
+_RECORD_BODY = re.compile(r"^(?:### .* (page-\d+)|#### page (page-u\d+) — .*|note (note-here-\d+) by [^\n]*)\n(  [^\n]*)$", re.M)
+_NODE_READER = re.compile(r"memory_read\(node_id='([^']+)'\)")
+_ROOM_ROW_READER = re.compile(r"memory_read\(room_id='([^']+)', rows=true\)")
+
+
+def _numberless_wire(items, body_maps, sources, reply_fields):
+    """Observe whole texts and individually readable lines of these fixtures as delivered by the SDK."""
+    system = "\n".join(item["text"] for kind, item in items if kind == "system" and "text" in item)
+    map_heads = re.findall(r'^## Body map(?: \(parts and addresses\))?$', system, re.M)
+    framed = '\n' + system + '\n'
+    form = next((name for name, text in body_maps if map_heads == [text.splitlines()[0]]
+                 and '\n' + text + '\n' in framed), None)
+    records, own_replies, other_rooms = sources
+    whole = {key for story, under, note, body in _RECORD_BODY.findall(system)
+             if (key := story or under or note) in records and body == "  " + records[key]}
+    lines = system.splitlines()
+    whole.update(own_replies[line] for line in set(lines) & own_replies.keys())
+    heads = {line.partition("] ")[0] + "]" for line in own_replies}
+    # Keep the observed reader line for each fixture record without an authored lead, and its opening if shown.
+    readable = {line + ("\n" + following if following.startswith("  ") else "")
+                for line, following in zip(lines, lines[1:] + [""])
+                if (match := _NODE_READER.search(line)) and match[1] in records}
+    readable.update(line for line in lines if line.startswith("[") and line.partition("] ")[0] + "]" in heads
+                    and line not in own_replies)
+    # A room can yield to a telling; its direct reader must still be there. An aggregate count promises no readers.
+    conversations = framed.partition("\n## Other conversations\n")[2].partition("\n## ")[0]
+    return {
+        "whole": whole,
+        "readable": readable,
+        "other_rooms": set(_ROOM_ROW_READER.findall(conversations)) & other_rooms,
+        "map": form,
+        "reads": {item["tool_call_id"]: _digest(item["content"]) for kind, item in items
+                  if kind == "row" and item.get("role") == "tool" and item.get("tool_call_id")
+                  and item.get("content") and RESULT_VIEW_MARKER not in str(item["content"])},
+        "reply": reply_fields,
+    }
+
+
 class Provider:
     """The far side of both transports: one answer per physical request, a cache per place, a log per request."""
 
     def __init__(self, places: Dict[str, Place], script: List[tuple], parts: Optional[Dict[str, int]] = None):
         self.places, self.script = places, list(script)
+        self.body_maps = ()
+        self.numberless_sources = None
         self.parts = dict(parts or {})  # a readable part's name -> its characters
         self.asked: Dict[str, int] = {}  # a read's call id -> the characters of the part it asked for
         self.cache: Dict[str, Tuple[List[str], List[int]]] = {}
@@ -150,7 +191,7 @@ class Provider:
                 return place
         raise AssertionError(f"no place for {model!r} {account!r}")
 
-    def answer(self, place: Place, tools: Any, rows: List[Dict[str, Any]], reply: int) -> Dict[str, Any]:
+    def answer(self, place: Place, tools: Any, rows: List[Dict[str, Any]], reply: int, *, reply_fields=()) -> Dict[str, Any]:
         """``{"kind": "refused"|"lost"|"answered", ...}`` for one request at ``place``."""
         with self.lock:
             items, start, marked = _elements(tools, rows, clock=bool(place.rule))
@@ -166,6 +207,8 @@ class Provider:
                      "marks": [k for k, flag in enumerate(marked) if flag],
                      "clock": bool(items) and items[-1][0] == "row" and _is_clock(items[-1][1]),
                      "facts": next((text for text in reversed(texts) if "[CONTEXT_FACTS]" in text), "")}
+            if place.kind == "total_as_a_size" and self.numberless_sources is not None:
+                entry["numberless_wire"] = _numberless_wire(items, self.body_maps, self.numberless_sources, reply_fields)
             before = next((row for row in reversed(self.log) if row.get("kind") == "answered"), None)
             entry["reads"] = [  # each part that arrives in this request: its size, whether it came as a partial view
                 {"chars": self.asked.pop(call), "cut": RESULT_VIEW_MARKER in text,
@@ -309,7 +352,9 @@ def wire_remote(client: Any, provider: Provider, monkeypatch: Any) -> None:
 
         def create(**candidate):
             reply = int(candidate.get("max_tokens") or candidate.get("max_completion_tokens") or REPLY_ALLOWANCE)
-            entry = provider.answer(provider.place_of(model), candidate.get("tools"), candidate.get("messages"), reply)
+            fields = tuple((key, candidate[key]) for key in ("max_tokens", "max_completion_tokens") if key in candidate)
+            entry = provider.answer(provider.place_of(model), candidate.get("tools"), candidate.get("messages"),
+                                    reply, reply_fields=fields)
             if entry["kind"] != "answered":
                 raise _Refused(entry.get("message") or "upstream lost the answer")
             message = entry["message"]
@@ -552,11 +597,13 @@ class Life:
     keeps_mode: bool = False  # nothing in this life is a reason to run in a lower mode than it started in
 
 
-def run_life(life: Life, main_call: Any, monkeypatch: Any, tmp_path: Any) -> Dict[str, Any]:
+def run_life(life: Life, main_call: Any, monkeypatch: Any, tmp_path: Any, *, chaptered_map=None) -> Dict[str, Any]:
     """Drive ``life`` and return what it did: the provider's log, the ledger, the loop's events, the final text."""
     places = {place.name: place for place in life.places}
     world = World(main_call, monkeypatch, tmp_path, places, primary=life.primary, fallbacks=life.fallbacks,
                   light=life.light, mode=life.mode, memory=life.memory, pinned=life.pinned)
+    if chaptered_map is not None:
+        chaptered_map(world.env.repo_dir)
     names = growth_files(world.ctx.drive_root, list(life.reads))
     for index in life.dense:
         path = pathlib.Path(world.ctx.drive_root) / "task_drives" / "task-one" / names[index]
@@ -575,6 +622,28 @@ def run_life(life: Life, main_call: Any, monkeypatch: Any, tmp_path: Any) -> Dic
         provider.before[life.rotate - 1] = lambda: setattr(provider, "engine_account", "account-b")
     try:
         built = world.plan()
+        if chaptered_map is not None:
+            from ouroboros.context_layout import body_map_section
+            from ouroboros.memory_floor import view_tokens
+            from ouroboros.memory_view import snapshot_from_json
+            from ouroboros.section_floor import predicted_section
+
+            full, parts = built.core.body_map, built.core.body_map_parts
+            assert parts and parts != full, "the fixture needs a distinct Body Map parts form"
+            section = body_map_section(full, parts, steppable=True)
+            root, task_id = built.core.section_root, built.core.section_task_id
+            receipt = predicted_section(section, root=root, task_id=task_id) if root and task_id else {"reader": section.reader}
+            short = section.view_for_receipt(receipt, {})
+            assert view_tokens(short) < view_tokens(full), "Map parts must save space even with their reader"
+            provider.body_maps = (("full", full.strip()), ("parts", short.strip()))
+            snapshot = snapshot_from_json(built.core.memory_view_json)
+            room = snapshot.room
+            provider.numberless_sources = (
+                {entry["id"]: entry["text"] for entry in (*snapshot.story, *room["notes"], *room["under_parts"])
+                 if "lead_rule" not in entry},
+                {entry["line"]: entry["address"] for entry in room["lane1"] if entry["kind"] == "ouroboros"},
+                {other["room_id"] for group in snapshot.conversations for other in group["rooms"]},
+            )
         world.ctx.messages[:] = built.messages_for(built.initial_mode)
         text = world.run(built)[0]
         if life.door:
@@ -635,13 +704,69 @@ def answered_rows(record: Dict[str, Any]) -> List[Dict[str, Any]]:
         if entry["kind"] != "answered":
             continue
         room = (row["window"] - (row["reserve"] or 0) - entry["known"]) if row["window"] else None
-        rows.append({**row, "place": entry["place"], "tokens": entry["tokens"], "known": entry["known"], "room": room,
+        rows.append({**row, "n": entry["n"], "round": entry["round"], "place": entry["place"],
+                     "tokens": entry["tokens"], "known": entry["known"], "room": room,
                      "token": f"{row['class']}@{entry['place']}"})
     return rows
 
 
+def _check_numberless_memory(before, wire, send):
+    assert before["map"] in ("full", "parts"), "the first refusal must expose a complete known Body Map form"
+    assert wire["map"] == before["map"], (send, "changed or lost Body Map", before["map"], wire["map"])
+    assert not (lost := before["whole"] - wire["whole"]), (send, "lost full memory", sorted(lost))
+    assert not (lost := before["readable"] - wire["readable"]), (send, "lost readable memory", sorted(lost))
+    assert not (lost := before["other_rooms"] - wire["other_rooms"]), (send, "lost other-room readers", sorted(lost))
+
+
+def _protected_numberless_retry(record, rows, place):
+    """Prove #4321's first retry and the separate ordinary narrowing before relaxing the first retry's room claim."""
+    log = record["log"]
+    refused = [entry for entry in log if entry["kind"] == "refused"]
+    assert place.kind == "total_as_a_size" and refused
+    episode = (refused[0]["round"], place.name)
+    assert all((entry["round"], entry["place"]) == episode and not re.search(r"\d", entry["message"])
+               for entry in refused), "expected real, numberless refusals of the same round and place"
+    sent = {row["n"]: row for row in rows}
+    prior = next(entry for entry in reversed(log) if entry["n"] < refused[0]["n"] and entry["kind"] == "answered")
+    first = refused[0]
+    # n is one-based; check the next two physical attempts, not the next accepted response.
+    transport, retry = log[first["n"]:first["n"] + 2]
+    assert transport["kind"] == "refused" and (transport["round"], transport["place"]) == episode
+    assert (retry["round"], retry["place"]) == episode and retry["tokens"] < min(first["tokens"], transport["tokens"])
+    before = first["numberless_wire"]
+    assert any(key.startswith("page-u") for key in before["whole"]), "the fixture must expose a whole nested page"
+    assert any(key.startswith("row:") for key in before["whole"]), "the fixture must expose whole untold replies"
+    assert before["readable"], "the fixture must already expose an individually readable short form"
+    [call] = prior["message"]["tool_calls"]  # the still-current read, not the old bodies the wall may fold
+    args = json.loads(call["function"]["arguments"])
+    assert call["function"]["name"] == "read_file" and args["root"] == "task_drive"
+    path = args["path"]
+    file = pathlib.Path(record["world"].ctx.drive_root) / "task_drives" / "task-one" / path
+    expected_read = _digest(f"# task_drive:{path} — lines 1–1 of 1\n     1\t{file.read_text(encoding='utf-8')}")
+    for entry in (first, transport, retry):
+        wire = entry["numberless_wire"]
+        _check_numberless_memory(before, wire, entry["n"])
+        assert wire["reads"].get(call["id"]) == expected_read, (entry["n"], "lost or cut latest whole read", path)
+        assert wire["reply"] in ((('max_tokens', REPLY_ALLOWANCE),), (('max_completion_tokens', REPLY_ALLOWANCE),)), (
+            entry["n"], "missing or different SDK reply ceiling", wire["reply"])
+    # Only an accepted first recovery can take the named exemption. Later passes cannot inherit it.
+    assert retry["kind"] == "answered" and retry["tokens"] + REPLY_ALLOWANCE <= place.limit
+    mode = sent[prior["n"]]["mode"]
+    assert mode and sent[retry["n"]]["mode"] == mode, "the retry changed the running mode"
+    following = next(entry for entry in log[retry["n"]:] if entry["kind"] == "answered")
+    following_row = sent[following["n"]]
+    assert (following["round"], following["place"]) == (episode[0] + 1, place.name)
+    assert any(event.get("checkpoint_kind") == "context_fit_refused" and event.get("cause") == "known_window_prediction"
+               and event.get("round") == following["round"] and event.get("model") == following_row["model"]
+               for event in record["events"]), "the next room must come from an ordinary pre-send narrowing"
+    assert (following_row["class"] in START_CLASSES - {"first_request"} and following_row["room"] is not None
+            and any(origin.startswith("memory_coarsened") for origin in following_row["origins"])), (
+        "the next narrowing must still enter P4")
+    return retry["n"]
+
+
 def breaches(record: Dict[str, Any], places: Dict[str, Place], *, sequence: str, details: Dict[str, str],
-             refusals: int = 0, queued: bool = False, mode: str = "") -> List[str]:
+             refusals: int = 0, queued: bool = False, mode: str = "", protected_numberless: str = "") -> List[str]:
     """Every clause of the law ``record`` breaks, each named by the mechanism that holds it (``tests/test_cache_
     optimization.py``): the sequence of (class, answering place); P4's room after a start write that narrowed the
     view for its window (a wall's pass, or a bind onto a place whose line the request answered before it did not fit:
@@ -653,9 +778,8 @@ def breaches(record: Dict[str, Any], places: Dict[str, Place], *, sequence: str,
     waits in line and states the time on the mind's next facts line (``queued``: this life met a full queue; a life
     that met none reads neither); a start change that no seam of the host claims; and, where ``mode`` names one, that
     no request ran in another mode."""
-    import re
-
     rows = answered_rows(record)
+    protected = _protected_numberless_retry(record, rows, places[protected_numberless]) if protected_numberless else None
     found: List[str] = []
     tokens = " ".join(row["token"] for row in rows)
     if not re.fullmatch(sequence, tokens):
@@ -675,7 +799,7 @@ def breaches(record: Dict[str, Any], places: Dict[str, Place], *, sequence: str,
             carried = math.ceil(before["known"] * places[row["place"]].density / places[before["place"]].density)
             walled = any(str(origin).startswith(("refusal_pass", "memory_coarsened")) for origin in row["origins"])
             if walled or carried > line:
-                if row["room"] < eighth // 2:
+                if row["n"] != protected and row["room"] < eighth // 2:
                     found.append(f"P4 room: {row['token']} left {row['room']} of {stated} after its start write, "
                                  f"under the eighth {eighth}")
             elif carried - row["known"] > max(0, eighth - (line - carried)) // 2 > 0:

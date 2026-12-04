@@ -1,7 +1,7 @@
 ---
 name: gemini_live
 description: Gemini native Live audio and image provider for Live Conversation.
-version: 0.1.25
+version: 0.1.27
 type: extension
 runtime: python3
 entry: plugin.py
@@ -27,7 +27,8 @@ window: its trigger (128,000, measured 2026-11-27) and sliding target (118,000, 
 trigger minus the reserve: a choice, not a measurement) are this adapter's own wire
 constants. The host also owns usage-driven
 total-window renewals; both use the same quiet boundary. Idle time alone does
-not renew. GoAway asks for server-side resumption.
+not renew. GoAway asks for server-side resumption. On a fresh stream, Gemini's
+voice activity offsets locate the utterance on the sent PCM timeline.
 Session resumption is enabled; handle updates reach the feature, and transport
 loss is marked resumable only while a valid handle exists; otherwise the shared
 feature can continue through a fresh fitted session. Provider refusals remain terminal.

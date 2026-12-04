@@ -696,16 +696,18 @@ def _build_child_subagent_contract(spec: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _resolve_executor_ref(ctx: Any) -> dict:
-    """The child's workspace executor reference (docker/host), or {} when unavailable."""
+    """The child's validated workspace executor reference (docker/host), or {} when absent."""
+    from ouroboros.workspace_executor_paths import validate_raw_executor_ref
+
     accessor = getattr(ctx, "workspace_executor_ref", None)
     if callable(accessor):
-        try:
-            candidate = accessor()
-            if isinstance(candidate, dict) and candidate:
-                return dict(candidate)
-        except Exception:
-            return {}
-    return {}
+        raw = accessor()
+    elif getattr(ctx, "executor_ref", None) not in (None, {}):
+        raw = getattr(ctx, "executor_ref")
+    else:
+        meta = getattr(ctx, "task_metadata", None)
+        raw = meta.get("executor_ref") if isinstance(meta, dict) else None
+    return validate_raw_executor_ref(raw)
 
 
 def _inherited_workspace_from_active_repo(
@@ -722,6 +724,20 @@ def _inherited_workspace_from_active_repo(
     except Exception:
         pass
     return workspace_root, workspace_mode
+
+
+def _mapped_param_write_root(ctx: Any, params: Dict[str, Any]) -> str:
+    """Map an optional Docker backend write_root spelling for pre-constraint checks."""
+    raw = str(params.get("write_root") or "").strip()
+    if not raw:
+        return ""
+    try:
+        from ouroboros.workspace_executor import executor_ref_from_ctx
+        from ouroboros.workspace_executor_paths import map_executor_backend_folder
+
+        return map_executor_backend_folder(executor_ref_from_ctx(ctx), raw)
+    except Exception:
+        return raw
 
 
 def _child_workspace(ctx, metadata, params):
@@ -743,6 +759,10 @@ def _child_workspace(ctx, metadata, params):
     selected_folder = str(params.get("workspace_root") or "").strip()
     if selected_folder:
         try:
+            from ouroboros.workspace_executor import executor_ref_from_ctx
+            from ouroboros.workspace_executor_paths import map_executor_backend_folder
+
+            selected_folder = map_executor_backend_folder(executor_ref_from_ctx(ctx), selected_folder)
             selected_path = Path(selected_folder).expanduser()
             if not selected_path.is_absolute() and (not parent_workspace["root"]
                     or parent_workspace.get("availability") == "unavailable"):
@@ -901,7 +921,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     if folder_error:
         return folder_error
     try:
-        write_root = str(params.get("write_root") or "").strip() if computer_label else ""
+        write_root = _mapped_param_write_root(ctx, params) if computer_label else ""
         choice = confirm_computer(ctx, configured_subagent, computer_label, door="schedule_subagent", args=params,
                                   geometry=(workspace_root, workspace_mode, str(Path(write_root).resolve()) if write_root else ""))
     except ValueError as exc:
@@ -914,7 +934,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         requested_surface = ""
     from ouroboros.delegate_directory import git_directory_options_refusal
     if requested_surface and (error := git_directory_options_refusal(
-            params.get("write_root") or workspace_root or system_repo_dir_for(ctx),
+            _mapped_param_write_root(ctx, params) or workspace_root or system_repo_dir_for(ctx),
             fields.get("directory_strategy"), fields.get("scope_paths"),
             git_workspace=requested_surface in {"self_worktree", "genesis"})):
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {error}")
@@ -1146,6 +1166,30 @@ def _child_constraint(ctx, params, requested_surface, workspace, metadata, named
     check in a fresh tree comes before the tree is registered (``ensure_cooperative_shared_root``)."""
     fields, child, session = named
     workspace_root, workspace_mode = workspace
+    from ouroboros.workspace_executor_paths import (
+        docker_acting_target_refusal,
+        map_executor_backend_folder,
+        normalize_executor_ref,
+    )
+
+    try:
+        raw_executor = _resolve_executor_ref(ctx)
+        executor = normalize_executor_ref(raw_executor) if raw_executor else None
+        mapped_write_root = map_executor_backend_folder(executor, params.get("write_root", ""))
+    except Exception as exc:
+        return "", "", _publish_scheduling_refusal(
+            ctx, "error", "TOOL_ERROR",
+            f"⚠️ TOOL_ERROR (schedule_subagent): invalid executor_ref or write_root: {exc}",
+            reason="invalid_executor_ref",
+        )
+    if requested_surface:
+        candidate_root = (mapped_write_root or workspace_root) if requested_surface == "external_workspace" else ""
+        if refusal := docker_acting_target_refusal(executor, surface=requested_surface, write_root=candidate_root):
+            return "", "", _publish_scheduling_refusal(
+                ctx, "error", "TOOL_ARG_ERROR",
+                f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {refusal}",
+                reason="executor_surface_unmapped",
+            )
     in_tree = {}  # the constraint a shared tree's own check settled, so it is not checked twice
 
     def constraint(root, readonly=False):
@@ -1164,7 +1208,7 @@ def _child_constraint(ctx, params, requested_surface, workspace, metadata, named
         return selected if isinstance(selected, str) else ""
 
     root, profile, error = resolve_cooperative_write_root(
-        ctx, requested_surface, params.get("write_root", ""), workspace_root, metadata,
+        ctx, requested_surface, mapped_write_root, workspace_root, metadata,
         admit=admit if "named_note_selection" in fields else None)
     if error or "constraint" in in_tree:
         return root, profile, error or in_tree["constraint"]

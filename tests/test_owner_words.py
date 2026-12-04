@@ -306,9 +306,12 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
         ("ctx", "chat 1 / cm-relay", _at(5), "Quoted by the teller")]
     [form] = [row for row in rows if row["ref"] == "msg card-1"]
     assert form["source"] == "owner_card_input"
+    # Its snapshot kept values, so it reads as a form (``card_store.press_snapshot``), as ``legacy_form`` says: the fact
+    # carries that kind for its readers (``answer_facts.card_reference``), never words.
     assert form["answer_input"] == {"source_task_id": "chart-maker", "card_id": "card_7777777777777777",
                                     "reply_address": "card card_7777777777777777 of task chart-maker",
-                                    "pressed_label": "Save", "submitted_values": {"caption": "typed into the card"}}
+                                    "pressed_label": "Save", "submitted_values": {"caption": "typed into the card"},
+                                    "form": True}
     assert not ow.owner_words_contain(root, "typed into the card")
     assert ow.render_owner_words(rows, audience="child").count("[received ") == 4
     place = [item for item in root._owner_directives if item.get("content") == "Place words mid-turn"]

@@ -9,7 +9,9 @@ retry after a model change). Safety and the memory draft are not changed here.
 
 ``none`` reaches each local wire in the form that server reads: on a compatible server ``reasoning_effort`` (llama.cpp)
 with ``chat_template_kwargs.enable_thinking: false`` beside it (vLLM and SGLang with a Qwen template); on the built-in
-server the switch alone, handed to whichever formatter is selected, counted and sent alike; native Ollama's
+server the switch alone, handed to whichever formatter is selected, counted and sent alike, and there Main's own work
+sends it true at every other effort: Main on the built-in model reasons, and Gemma 4's template and the shipped
+Qwen3.5-9B preset's do not reason unless told, while service calls keep the template's default; native Ollama's
 ``think: false`` (``tests/test_llm_ollama_wire.py``). Each explicit refusal of a field costs one retry with the form the
 server takes, the attempt records the mode actually sent, evidence learned with the switch binds to that form, and a
 timeout never resends. A one-send rail gets exactly one more send when a local server refuses part of none's form,
@@ -476,10 +478,22 @@ def _completion(content):
             "usage": {"prompt_tokens": 42, "completion_tokens": 3, "total_tokens": 45}}
 
 
-@pytest.mark.parametrize("effort", ["none", "low"])
-def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkeypatch, tmp_path, effort):
+@pytest.mark.parametrize(("effort", "model_role", "work_role", "switch"), [
+    ("none", "", "", {"enable_thinking": False}), ("low", "", "", None), ("low", "safety", "", None),
+    ("high", "light", "", None), ("none", "main", "", {"enable_thinking": False}),
+    ("low", "main", "", {"enable_thinking": True}), ("high", "lead", "", {"enable_thinking": True}),
+    ("medium", "fallback:0", "main", {"enable_thinking": True}), ("none", "fallback:0", "lead", {"enable_thinking": False}),
+    ("low", "fallback:0", "", None), ("medium", "fallback:1", "subagent:reader", None),
+], ids=["none", "low-unnamed", "low-safety", "high-light", "none-main", "low-main", "high-lead", "medium-mains-fallback",
+        "none-leads-fallback", "low-safetys-fallback", "medium-a-childs-fallback"])
+@pytest.mark.parametrize("entry", ["chat", "chat_async"])
+def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkeypatch, tmp_path, effort, model_role,
+                                                                 work_role, switch, entry):
     """The count (``/extras/measure_chat``) and the generation the SDK sends carry the same switch, and the
-    count's fingerprint names it; another effort keeps the template's own default on both."""
+    count's fingerprint names it: off for ``none``; on for any other effort of Main's own work, on its fallback rows
+    too (the loop names the work a ``fallback:N`` send serves; Safety's own chain names none); for any other call no
+    switch, the template's own default (Safety's 60 s and 2,000 tokens assume it). Both client entries alike (review
+    gtc-r3, Fable F: ``chat_async`` passes ``work_role`` on as ``chat`` does)."""
     from ouroboros import usage_accounting
     from ouroboros.local_model_server import input_fingerprint
 
@@ -501,16 +515,90 @@ def test_the_built_in_model_counts_and_sends_one_template_switch(manager, monkey
                         http_client=httpx.Client(transport=httpx.MockTransport(respond)))
     client = LLMClient(api_key="unused")
     monkeypatch.setattr(client, "_get_local_client", lambda: sdk)
+    request = dict(messages=[{"role": "user", "content": "Name this"}], model="local", use_local=True,
+                   reasoning_effort=effort, max_tokens=64, model_role=model_role,
+                   **({"work_role": work_role} if work_role else {}))
     with usage_accounting.usage_scope(usage_accounting.UsageScope(drive_root=tmp_path, task_id="built-in-switch")):
-        message, usage = client.chat(messages=[{"role": "user", "content": "Name this"}], model="local",
-                                     use_local=True, reasoning_effort=effort, max_tokens=64)
+        message, usage = (asyncio.run(client.chat_async(**request)) if entry == "chat_async"
+                          else client.chat(**request))
     sdk.close()
-    switch = SWITCH if effort == "none" else None
     assert message["content"] == "Weekly totals" and len(counted) == len(wire) == 1
     assert (counted[0].get("extra_body") or {}).get("chat_template_kwargs") == switch  # the counted candidate
     assert wire[0].get("chat_template_kwargs") == switch  # the SDK puts it at the top of the sent body
     assert input_fingerprint(counted[0]) == input_fingerprint(wire[0])
     assert usage["effort"]["sent"] == ({"extra_body.chat_template_kwargs": switch} if switch else {})
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max", None])
+def test_mains_own_work_on_the_built_in_model_is_told_to_reason_at_every_effort_but_none(effort):
+    """Gemma 4's template reasons only when told (``enable_thinking | default(false)``), and so does the shipped
+    Qwen3.5-9B preset's; llama.cpp's own server tells every template true unless asked otherwise (b12421 ``chat.h``).
+    So Main's own work on the built-in server is told at every effort; every other call keeps ``none``'s switch alone,
+    its default the template's own, as on the person's own server."""
+    from ouroboros.llm_local import carry_template_effort
+
+    main, other = {}, {}
+    carry_template_effort(main, effort, keeps_reasoning=True)
+    carry_template_effort(other, effort)
+    assert main == {"extra_body": {"chat_template_kwargs": {"enable_thinking": effort != "none"}}}
+    assert other == ({"extra_body": {"chat_template_kwargs": SWITCH}} if effort == "none" else {})
+
+
+def test_a_budget_lookahead_prices_the_switch_its_send_will_carry(monkeypatch):
+    """Main's lookahead (``task_pacing``) prepares the candidate with its role, a fallback row's with the role whose
+    work it serves, so its price is of the switch Main's send carries; a service role's lookahead carries none."""
+    from ouroboros import task_pacing
+
+    seen = []
+
+    class Lane:
+        def _prepared_local_candidate(self, *args, model_role="", **kwargs):
+            seen.append(model_role)
+            raise RuntimeError("stop here")
+
+    for role, work in (("main", ""), ("safety", ""), ("fallback:0", "main"), ("fallback:0", "")):
+        with pytest.raises(RuntimeError, match="stop here"):
+            task_pacing.prospective_wrapup_attempt_request(
+                llm=Lane(), messages=[{"role": "user", "content": "hi"}], model="local", reasoning_effort="high",
+                use_local=True, model_role=role, **({"work_role": work} if work else {}))
+    assert seen == ["main", "safety", "main", "fallback:0"]
+
+
+@pytest.mark.parametrize(("metadata", "role", "work"), [
+    ({}, "fallback:0", "main"),  # a root's fallback row serves Main's own work
+    ({"lead": {"source": "owner", "model": "x", "use_local": False}}, "fallback:1", "lead"),  # this work's model
+    ({"model_role": "consciousness"}, "fallback:0", "consciousness"),  # a Consciousness wake's row stays its own
+    ({"configured_subagent": {"selected_subagent_id": "reader", "route": {"kind": "api_model"}}}, "fallback:0",
+     "subagent:reader"),
+    ({}, "main", None), ({}, "safety", None),  # no fallback row: the send's own role, nothing more to name
+], ids=["root", "lead", "consciousness", "configured-child", "main", "safety"])
+def test_the_loops_send_options_name_the_work_a_fallback_row_serves(metadata, role, work):
+    """The one seam the round's call, its wrap-up and the lookahead ask a send's options from
+    (``model_slots.send_processing_options``) names a ``fallback:N`` row's work by the work's own binding, so Main's
+    own work keeps its template switch on the built-in model as a fallback; the loop's rows of other work, and Safety's
+    chain, which asks no options here, stay their own."""
+    from ouroboros.model_slots import send_processing_options
+
+    options = send_processing_options(metadata, "local", True, role)
+    assert options.get("work_role") == work
+
+
+def test_a_fallback_rows_options_reach_the_call_and_the_wrap_up_alike(monkeypatch):
+    """The loop's call takes the options whole (``loop_llm_call.call_llm_with_retry``), as the wrap-up's lookahead
+    and forced send take ``task_pacing.wrapup_model_options``: a Main root acting on a fallback row names Main."""
+    import inspect
+
+    from ouroboros import task_pacing
+    from ouroboros.loop_llm_call import call_llm_with_retry
+
+    assert "work_role" in inspect.signature(call_llm_with_retry).parameters
+    assert "work_role" in inspect.signature(task_pacing.prospective_wrapup_attempt_request).parameters
+    owner = SimpleNamespace(task_metadata={}, context_fit_plan=SimpleNamespace(model_role="fallback:0"),
+                            model_turn_state=None)
+    ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner), model_role="", active_model="local",
+                          active_use_local=True)
+    options = task_pacing.wrapup_model_options(ctx)
+    assert (options["model_role"], options["work_role"]) == ("fallback:0", "main")
 
 
 def test_the_input_fingerprint_names_the_template_switch_in_either_carrier():
@@ -548,7 +636,8 @@ def vendor_formatter(monkeypatch):
 
     class Formatter:
         def __call__(self, *, messages, **kwargs):
-            rendered.append({key: value for key, value in kwargs.items() if key == "enable_thinking"})
+            if kwargs.get("tools") is not local_model_server._CONTROL_TOOLS:  # a formatter's control renders
+                rendered.append({key: value for key, value in kwargs.items() if key == "enable_thinking"})
             return "prompt"
 
     _package, module = _vendor_modules(monkeypatch, Formatter)
@@ -941,3 +1030,29 @@ def test_the_slot_compared_is_the_one_the_turn_itself_runs_on(tmp_path, monkeypa
     assert [(call["use_local"], call["reasoning_effort"]) for call in light.calls] == asked
     stored = results.load_task_result(tmp_path, "chosen")
     assert stored["suggested_name"] == ("Weekly totals" if asked else project_naming.fallback_project_name(request))
+
+
+@pytest.mark.parametrize("entry", ["chat", "chat_async"])
+def test_a_positional_caller_keeps_every_parameter_in_its_place(monkeypatch, tmp_path, entry):
+    """Review gtc-r3, Astra: ``work_role`` follows every parameter the client's entries had, so a caller passing them
+    by position (``chat_async``'s ``response_format`` last among them) binds them as before, and the built-in lane
+    answers."""
+    import inspect
+
+    from ouroboros import llm_local, local_model, usage_accounting
+
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(serving_context_evidence=lambda **_: {}))
+    monkeypatch.setattr(llm_local, "local_context_limits", lambda maximum, evidence=None: (0, maximum))
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=lambda **_payload: SimpleNamespace(model_dump=lambda: _completion("OK"))))))
+    parameters = inspect.signature(getattr(LLMClient, entry)).parameters
+    names = [name for name in parameters if name != "self"]
+    given = {"messages": [{"role": "user", "content": "hi"}], "model": "local", "use_local": True, "max_tokens": 32,
+             "response_format": {"type": "json_object"}}
+    # The entry's parameters as they stood before ``work_role``, every one by position.
+    positional = [given.get(name, parameters[name].default) for name in names if name != "work_role"]
+    call = getattr(client, entry)
+    with usage_accounting.usage_scope(usage_accounting.UsageScope(drive_root=tmp_path, task_id="positional")):
+        reply = asyncio.run(call(*positional)) if entry == "chat_async" else call(*positional)
+    assert reply[0]["content"] == "OK" and names[-1] == "work_role"

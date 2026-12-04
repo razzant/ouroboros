@@ -347,11 +347,17 @@ def send_processing_preference(task_metadata: object, model: str, use_local: boo
 
 def send_processing_options(task_metadata: object, model: str, use_local: bool, role: str, *,
                             overrides: dict | None = None) -> dict:
-    """Request options for one send. The API condition is checked on the exact target, not one resolved earlier."""
+    """Request options for one send. The API condition is checked on the exact target, not one resolved earlier.
+
+    A fallback row's send (``fallback:N``) also names the role whose work it serves (``work_role``: the work's own
+    binding, as its tier is), for the built-in lane's template switch (``llm_local.MAIN_WORK_ROLES``)."""
     from ouroboros.route_choice import PROCESSING_KEY, processing_snapshot
 
     tier = send_processing_preference(task_metadata, model, use_local, role, overrides=overrides)
     options = {"processing_preference": tier}
+    if str(role or "").startswith("fallback:"):
+        admitted = task_model_binding({"task_metadata": task_metadata})[0]
+        options["work_role"] = "main" if admitted.startswith("fallback:") else admitted  # a legacy record's: Main
     if tier == "ultrafast" and isinstance(task_metadata, dict):
         carrier = processing_snapshot(task_metadata.get(PROCESSING_KEY)) or {}
         if carrier.get("connection"):

@@ -8,6 +8,7 @@ from pathlib import Path
 from ouroboros.contracts.live_conversation import LiveConfig
 from ouroboros.contracts.realtime import RealtimeSetupError
 from ouroboros.live_conversation import call_offer, end_feature_calls
+from ouroboros.realtime_credentials import registered_credential_issue
 
 # Calls are off until the owner turns them on; Gemini is the default engine.
 DEFAULTS = {"enabled": False, "provider": "gemini_live:gemini", "model": "", "voice": "", "instructions": "",
@@ -43,10 +44,20 @@ def configuration_view(config, catalogs):
         model = selected.model(config.model) if selected else None
     except RealtimeSetupError:
         model = None
-    offered = call_offer(config)["offered"]
-    return {**asdict(config), "offered": offered, "selected_model": model_json(model) if model else None,
-            "catalogs": [{"id": key, "label": catalog.label, "privacy": catalog.privacy,
-                          "models": [model_json(item) for item in catalog.models]} for key, catalog in catalogs]}
+    offer = call_offer(config)
+    rows = []
+    for key, catalog in catalogs:
+        # The offer can detect a more recent settings document during the actual grant read.
+        if key == config.provider and offer.get('reason') == 'credential_source':
+            issue = {'code': offer['reason'], 'detail': offer['detail']}
+        elif key == config.provider and offer['offered']:
+            issue = None
+        else:
+            issue = registered_credential_issue(key, catalog.credential_settings)
+        rows.append({"id": key, "label": catalog.label, "privacy": catalog.privacy, "credential_issue": issue,
+                     "models": [model_json(item) for item in catalog.models]})
+    return {**asdict(config), "offered": offer["offered"], "selected_model": model_json(model) if model else None,
+            "catalogs": rows}
 
 
 def register(api):

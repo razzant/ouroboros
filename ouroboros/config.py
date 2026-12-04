@@ -739,6 +739,8 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None):
             return default if fallback is None else fallback
     if fallback is not None and key in EFFORT_RANGE_KEYS and str(value or "").strip().lower() not in EFFORT_SCALE:
         return fallback  # its range reads an unknown tier as the default (``settings_scales.effort_range``)
+    if key == "OUROBOROS_STANDING_TOOLS" and isinstance(value, (list, tuple)):
+        return ", ".join(str(item or "").strip() for item in value if str(item or "").strip())
     return str(value or "")
 
 

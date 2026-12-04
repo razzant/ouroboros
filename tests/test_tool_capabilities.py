@@ -144,8 +144,9 @@ def test_top_level_workspace_focus_has_tool_and_schema_parity(tmp_path, monkeypa
         LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
     )
 
-    # Exact callable aliases intentionally have no second advertised schema.
-    aliases = {entry.name for entry in registry._entries.values() if entry.alias_for in names}
+    # Exact callable aliases (and the legacy MCP-only gateway kept for pre-upgrade compatibility)
+    # intentionally have no second advertised schema.
+    aliases = {entry.name for entry in registry._entries.values() if entry.alias_for in names} | {"call_mcp_tool"}
     assert LOCAL_READONLY_SUBAGENT_TOOL_NAMES <= names | aliases, (
         f"read-only child tools missing from the workspace tool surface: "
         f"{sorted(LOCAL_READONLY_SUBAGENT_TOOL_NAMES - names)}"
@@ -310,16 +311,11 @@ def test_every_inert_read_is_an_unchecked_silent_call_by_its_real_declarations(t
 def test_extract_video_frames_visible_where_media_siblings_are_visible():
     from ouroboros.tool_capabilities import (
         ACTING_SUBAGENT_TOOL_NAMES,
-        CORE_TOOL_NAMES,
         LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
-        ROUTE_TAIL_TOOL_NAMES,
     )
 
     for tool_set in (LOCAL_READONLY_SUBAGENT_TOOL_NAMES, ACTING_SUBAGENT_TOOL_NAMES):
         assert {"ocr_pdf", "youtube_transcript", "extract_video_frames"} <= tool_set
-    assert {"ocr_pdf", "extract_pdf_text"} <= CORE_TOOL_NAMES  # the document readers stay always sent
-    # On a route that cannot carry every schema the two one-off media helpers wait together in its tail.
-    assert {"youtube_transcript", "extract_video_frames"} <= ROUTE_TAIL_TOOL_NAMES - CORE_TOOL_NAMES
 
 
 def test_extract_video_frames_visible_to_workspace_tasks(tmp_path):
@@ -420,8 +416,10 @@ def test_child_profiles_expose_existing_descendant_controls(tmp_path, constraint
         task_constraint=task_constraint,
     ))
 
-    names = {item["function"]["name"] for item in initial_tool_schemas(registry)}
-    assert {"peek_task", "cancel_task", "discard_child_result"} <= names
+    all_names = {item["function"]["name"] for item in registry.schemas()}
+    standing_names = {item["function"]["name"] for item in initial_tool_schemas(registry)}
+    assert {"peek_task", "cancel_task", "discard_child_result"} <= all_names
+    assert {"peek_task", "call_tool"} <= standing_names
 
 
 def test_local_readonly_verify_is_typed_zero_run_only(tmp_path, monkeypatch):
@@ -674,9 +672,8 @@ def test_policy_hidden_reason_pins_get_schema_by_name(tmp_path):
         registry.set_context(ctx)
         drift = []
         for name in list(registry._entries):
-            if registry._entries[name].alias_for:
-                # A compat alias is a non-public name by design: both methods
-                # answer as for an unknown name (no schema, no reason).
+            if registry._entries[name].alias_for or name == "call_mcp_tool":
+                # Compat aliases and the legacy Presence-only MCP door are non-public outside sealed ceilings.
                 assert registry.get_schema_by_name(name) is None
                 assert registry.policy_hidden_reason(name) is None
                 continue
@@ -753,7 +750,7 @@ def test_discovery_lists_the_callable_catalog_in_every_mode(mode):
     assert names
     for name in names:
         assert f"- {name} [" in output, f"schemas() offers {name!r} but discovery does not list it"
-    assert ("[not loaded]" in output) is (mode == "nano")
+    assert "[loaded]" in output and "[not loaded]" in output
 
 
 def test_burst_absorb_clause_states_the_prefix_write_cost():
@@ -773,11 +770,11 @@ def test_burst_absorb_clause_states_the_prefix_write_cost():
 
 def test_escalate_is_available_wherever_planning_runs():
     from ouroboros.tool_capabilities import (
-        ACTING_SUBAGENT_TOOL_NAMES, CORE_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
+        ACTING_SUBAGENT_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
     )
 
     assert all("escalate" in names for names in
-               (CORE_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES, ACTING_SUBAGENT_TOOL_NAMES))
+               (LOCAL_READONLY_SUBAGENT_TOOL_NAMES, ACTING_SUBAGENT_TOOL_NAMES))
 
 
 def test_enable_tools_loads_a_whole_skill_by_its_name(tmp_path, monkeypatch):
@@ -897,9 +894,8 @@ def test_every_catalog_that_names_extract_pdf_text_names_read_archive():
     catalogs = {f"{module.__name__}.{name}": value
                 for module in (caps, authority, safety, guards) for name, value in vars(module).items()
                 if isinstance(value, (frozenset, set, tuple, list, dict)) and "extract_pdf_text" in value}
-    assert {"ouroboros.tool_capabilities.CORE_TOOL_NAMES", "ouroboros.tool_capabilities.ACTING_SUBAGENT_TOOL_NAMES",
+    assert {"ouroboros.tool_capabilities.ACTING_SUBAGENT_TOOL_NAMES",
             "ouroboros.tool_capabilities.LOCAL_READONLY_SUBAGENT_TOOL_NAMES"} <= set(catalogs)
-    missing = [name for name, value in catalogs.items()
-               if name != "ouroboros.tool_capabilities.CORE_TOOL_NAMES" and "read_archive" not in value]
+    missing = [name for name, value in catalogs.items() if "read_archive" not in value]
     assert not missing, missing
-    assert "read_archive" not in caps.CORE_TOOL_NAMES
+    assert "read_archive" not in caps.CORE_TOOL_NAMES and "extract_pdf_text" not in caps.CORE_TOOL_NAMES

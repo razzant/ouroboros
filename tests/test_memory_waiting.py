@@ -27,7 +27,7 @@ def line(snapshot):
     return memory_facts(dataclasses.replace(p, core=dataclasses.replace(p.core, memory_view_json=mv.snapshot_json(snapshot))), "max")
 
 
-def test_counts_include_foreign_reviews_notes_and_only_open_projects_and_fall_after_their_acts(tmp_path):
+def test_counts_include_foreign_reviews_and_notes_never_open_projects_and_fall_after_their_acts(tmp_path):
     rooms = shared.world(tmp_path)
     ctx = _ctx(tmp_path, "root0001")
     review = publish_late_review(tmp_path, _record(tmp_path, "bound", 1, "late words")).mark_id
@@ -39,11 +39,11 @@ def test_counts_include_foreign_reviews_notes_and_only_open_projects_and_fall_af
         facts, shown = snapshot.waiting, line(snapshot)
         assert set(facts) == set(WAITING_CLASSES)
         assert facts["late_reviews"]["count"] == facts["notes"]["count"] == facts["late_reviews"]["in_rooms"] == 1
-        projects = pr.list_projects(tmp_path, closed=False, oldest_first=True)
-        assert facts["projects"] == {"count": len(projects), "oldest": projects[0]["last_active_at"]}
+        assert pr.list_projects(tmp_path, closed=False) and "projects" not in facts  # open is not owed
         assert facts["notes"]["rooms"] == [(str(rooms["beta"]), 1)]
         assert "waiting for me at the start: late reviews 1 in 1 room, oldest " in shown
-        assert "release_ids=[...]" in shown and "chronicle_write(kind='page'" in shown and "close_project(" in shown
+        assert "release_ids=[...]" in shown and "chronicle_write(kind='page'" in shown
+        assert "close_project(" not in shown and "open projects" not in shown and "list_projects(" not in shown
         assert "failed001" not in shown and "late words" not in shown
     for role in ("child", "nanny"):
         snapshot = view(tmp_path, role)
@@ -158,7 +158,7 @@ def test_unavailable_project_census_keeps_readable_memory_and_other_waiting_fact
     ctx = _ctx(tmp_path, "root0001")
     _chronicle_write(ctx, kind="note", text="A readable thought.")
     before = view(tmp_path)
-    assert before.active and before.waiting["projects"]["count"] > 0
+    assert before.active and pr.list_projects(tmp_path, closed=False) and "projects" not in before.waiting
 
     def unavailable(*args, **kwargs):
         raise error("project census unavailable")
@@ -170,11 +170,44 @@ def test_unavailable_project_census_keeps_readable_memory_and_other_waiting_fact
         assert snapshot.conversations == before.conversations and snapshot.marks == before.marks
         assert snapshot.waiting["notes"] == before.waiting["notes"]
         assert snapshot.waiting["late_reviews"] == before.waiting["late_reviews"]
-        assert snapshot.waiting["projects"] == {"count": "unknown", "oldest": "unknown"}
+        assert snapshot.waiting == before.waiting
         shown = line(snapshot)
-        assert "open projects unknown, oldest unknown" in shown
-        assert "unsealed mind notes 1" in shown and "list_projects(closed=false, oldest_first=true)" in shown
+        assert "unsealed mind notes 1" in shown and "open projects" not in shown and "list_projects(" not in shown
     assert view(tmp_path).waiting == before.waiting
+
+
+def test_only_conversations_read_without_the_project_registry_name_that_gap(tmp_path, monkeypatch):
+    """A failed census is named in my memory facts; a read registry, an empty one (a first boot's) and a view that
+    reads no other conversations name nothing."""
+    shared.world(tmp_path)
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    assert pr.list_projects(tmp_path, strict=True) and pr.list_projects(fresh, strict=True) == []
+    named = "my other conversations were read without the Project registry"
+    narrow = dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id="1", other_conversations=False)
+
+    def lost(*args, **kwargs):
+        raise StoreLost("project registry lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pr, "list_projects", lost)
+        failed = view(tmp_path)
+        unread = mv.capture_memory_view(tmp_path, {"id": "root0001", "chat_id": 1}, narrow)  # reads no census
+    assert failed.store_status["project_registry"] == "StoreLost" and f"{named} (StoreLost): " in line(failed)
+    for snapshot in (view(tmp_path), view(fresh), unread):
+        assert snapshot.active and "project_registry" not in snapshot.store_status and named not in line(snapshot)
+
+
+def test_a_saved_open_projects_fact_of_an_older_view_is_not_read():
+    """A view captured while open projects counted as waiting renders as the current classes alone."""
+    from ouroboros.memory_waiting import text
+
+    stale = {"count": 514, "oldest": "2026-08-01T00:00:00Z"}
+    notes = {"count": 1, "oldest": "2026-12-01", "rooms": [["7", 1]]}
+    shown = text({"projects": stale, "notes": notes})
+    assert shown and shown == text({"notes": notes})
+    assert "514" not in shown and "open projects" not in shown and "close_project(" not in shown
+    assert text({"projects": stale}) == "" == text({})  # nothing current waits: no header
 
 
 def _github_row(conversation, thread, minute, text, **extra):
@@ -701,7 +734,7 @@ def test_event_openings_are_bounded_and_an_empty_room_names_its_last_fact(tmp_pa
     snapshot = view(tmp_path)
     room = _event_group(snapshot)["rooms"][0]
     empty = events.room_line(room)
-    assert "; no arrivals; last 2026-09-09 00:01; memory_read(" in empty
+    assert "; no arrivals; last 2026-09-09 00:01Z; memory_read(" in empty
     assert "author not recorded" not in empty
     # The zero-arrival line prints the captured last-activity scalar; its span's source carries it.
     assert held_event_source(snapshot, room["room_id"])["facts"] == {"latest": room["facts"]["latest"]}
