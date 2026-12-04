@@ -93,6 +93,7 @@ def _stop_during_unknown_wait(root, monkeypatch, button):
 
 @pytest.mark.parametrize("button,word", [("stop_now", "Stopped"), ("wrap_up", "Failed")])
 def test_accepted_provider_wait_control_survives_storage_and_both_presenters(tmp_path, monkeypatch, button, word):
+    from ouroboros.outcomes import public_task_result
     from ouroboros.preflight_node import resolve_node
     from ouroboros.test_evidence import diagnostic_directory, write_record
     from ouroboros.tools.control_task_results import _get_task_result
@@ -106,14 +107,18 @@ def test_accepted_provider_wait_control_survives_storage_and_both_presenters(tmp
         reader = _get_task_result(SimpleNamespace(drive_root=tmp_path, task_metadata={}), "t-death")
         assert "[OWNER_CONTROL] command=stop_now" in reader and "[CANCELLED_BY]" not in reader
         assert "no terminal provider outcome" in reader
-    rows = [stored, final["progress_meta"]]
+    # The web reads a stored task through its public projection (/api/tasks, Logs): since #4786 an unknown provider
+    # outcome is a typed incident there, so the saved record carries it as ``completion_notice.provider_incident``.
+    served = public_task_result(stored)
+    assert served["completion_notice"]["provider_incident"] == "The request has no confirmed provider outcome."
+    rows = [served, final["progress_meta"]]
     assert all(completion_status_label(row, {}) == word for row in rows)
     controls = []
     if button == "stop_now":
         for change in ({"cancel_origin": {**stored["cancel_origin"], "control_reason": "deadline_local"}},
                        {"cancel_origin": {**stored["cancel_origin"], "control_reason": ""}},
                        {"reason_code": "worker_crash_signal"}):
-            control = {**stored, **change}
+            control = {**served, **change}
             assert completion_status_label(control, {}) == "Failed"
             controls.append(control)
     # Do not invent fixture-only origins: feed the actual saved/live records to JS.
