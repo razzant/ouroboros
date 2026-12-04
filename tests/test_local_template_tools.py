@@ -403,6 +403,51 @@ def test_a_call_without_a_leave_makes_no_extra_read_and_sends_as_today(install_h
     assert len(server.posts) == 4 and len(server.shows) == reads
 
 
+@pytest.mark.parametrize("form", ["no catalogue", "tool_choice none", "auto"])
+def test_the_extra_read_changes_only_the_tools_and_only_where_it_can_change_the_request(install_http, monkeypatch,
+                                                                                      data_root, form):  # noqa: F811
+    """Astra (S5 r2, 2): the record says 16384 and no tools; the tag moves to a manifest whose ``/api/show`` states
+    tools with an empty ``model_info``. A call that can withhold nothing makes no extra read; the ``auto`` one reads
+    it, sends its catalogue and keeps the record's window (``num_ctx`` 4096) instead of ending before its POST."""
+    from ouroboros import llm_ollama
+    server = install_http(_Ollama(["completion"], model_info={"general.architecture": "sample",
+                                                              "sample.context_length": 16384}))
+
+    def send(tools, choice="auto", **options):
+        target = _compatible_target(monkeypatch, OLLAMA)
+        assert llm_ollama.is_ollama(target, no_proxy=True, before_send=True)
+        return chat(target=target, tools=tools, tool_choice=choice, window=4096, **options)
+
+    send(None)
+    reads = len(server.shows)
+    server.shown = {"capabilities": ["completion", "tools"], "model_info": {}, "details": {"format": "safetensors"},
+                    "manifests": [{"selected": True, "digest": "sha256:B"}]}
+    message, _usage = send(None if form == "no catalogue" else TOOLS, "none" if form == "tool_choice none" else "auto",
+                           tools_optional=True)
+    assert message["content"] and server.posts[-1]["options"]["num_ctx"] == 4096
+    assert len(server.shows) == reads + (form == "auto") and bool(server.posts[-1].get("tools")) is (form == "auto")
+
+
+def test_the_extra_read_adds_no_think_to_a_call_without_a_catalogue(install_http, monkeypatch,
+                                                                    data_root):  # noqa: F811
+    """Astra (S5 r2, 2): a tag moved to a manifest with tools and thinking; a leave on a call without a catalogue reads
+    nothing more and sends no ``think`` the target would not send."""
+    from ouroboros import llm_ollama
+    server = install_http(_Ollama(["completion"]))
+
+    def send(**options):
+        target = _compatible_target(monkeypatch, OLLAMA)
+        assert llm_ollama.is_ollama(target, no_proxy=True, before_send=True)
+        return chat(target=target, tools=None, reasoning_effort="high", **options)
+
+    send()
+    reads = len(server.shows)
+    server.shown.update(capabilities=["completion", "tools", "thinking"],
+                        manifests=[{"digest": "sha256:other", "selected": True}])
+    send(tools_optional=True)
+    assert len(server.posts) == 2 and len(server.shows) == reads and "think" not in server.posts[-1]
+
+
 def test_a_failed_re_read_after_the_queue_wait_counts_as_unchanged(install_http, monkeypatch,
                                                                    data_root):  # noqa: F811
     """With the leave, the prepared request without its catalogue goes when the wait's re-read fails: no answer of now

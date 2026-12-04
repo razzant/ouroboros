@@ -422,6 +422,8 @@ def _load_window(target, requested, *, sizing_only=False, leave=False):
             if not recognized and not extra:
                 raise OllamaRouteUnsettledError("Ollama returned invalid model metadata; request not sent")
             updated = _model_record(shown, digest, version, target["resolved_model"]) if recognized else None
+            if extra and recognized:  # it was read for the tools: the record keeps its window and thinking mode
+                updated = {**record, "tools": updated.get("tools"), "selected": updated.get("selected", "")}
             if recognized and record and (any(record.get(key) != updated.get(key) for key in (
                     "version", "digest", "maximum", "thinking_mode", "template_source", "tools", "selected"))
                            or "tools" in updated and "tools" not in record
@@ -645,7 +647,7 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
         return None
     with httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
         try:
-            window, _ = _drive(_load_window(target, requested, leave=tools_optional),
+            window, _ = _drive(_load_window(target, requested, leave=tools_optional and bool(tools)),
                                _metadata_reader(client, target))
         except OllamaProgramChanged:
             return None
@@ -880,8 +882,8 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     from ouroboros._usage_wait import close_after_model_send
     client = httpx.Client(**_client_options(target, no_proxy, timeout))
     try:
-        requested = window
-        window, previous_load = _drive(_load_window(target, window, leave=tools_optional),
+        requested, leave = window, tools_optional and bool(tools) and tool_choice == "auto"  # all it can withhold
+        window, previous_load = _drive(_load_window(target, window, leave=leave),
                                        _metadata_reader(client, target))
         payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                     temperature, stream, response_format, window, tools_optional=tools_optional)
@@ -951,8 +953,8 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
     from ouroboros._usage_wait import aclose_after_model_send, presend_off_loop
     client = httpx.AsyncClient(**_client_options(target, no_proxy, timeout))
     try:
-        requested = window
-        window, previous_load = await _drive_async(_load_window(target, window, leave=tools_optional),
+        requested, leave = window, tools_optional and bool(tools) and tool_choice == "auto"  # all it can withhold
+        window, previous_load = await _drive_async(_load_window(target, window, leave=leave),
                                                    _metadata_reader(client, target))
         payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                     temperature, stream, response_format, window, tools_optional=tools_optional)
