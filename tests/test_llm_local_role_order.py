@@ -2112,6 +2112,7 @@ SETTINGS = {"OUROBOROS_MODEL": "openai-compatible::mock-model", "OPENAI_COMPATIB
 # A template without a tool role refuses any tool row, in any turn order (lmstudio's Mistral Small 3.2 copy says so).
 TOOLLESS = {"error": {"code": 500, "message": "Only user, system and assistant roles are supported!",
                       "type": "server_error"}}
+TYPED = {"error": {**TOOLLESS["error"], "code": 400, "type": "invalid_request_error"}}  # the same refusal as a 4xx
 EXCHANGE = [{"role": "assistant", "content": "", "tool_calls": [CALLS[0]]},
             {"role": "tool", "tool_call_id": CALLS[0]["id"], "name": "get_value", "content": "42"}]
 
@@ -2189,13 +2190,16 @@ def test_a_rebuilt_route_keeps_its_fact_only_where_its_record_is_confirmed(tmp_p
     assert [confirmed for _expiry, confirmed in local_role_order._records.values()] == [True]
 
 
-@pytest.mark.parametrize("case", ["a tool exchange", "no tool exchange", "an image", "the copy past the window"])
+@pytest.mark.parametrize("case", ["a tool exchange", "a tool exchange, 5xx", "no tool exchange", "an image",
+                                  "the copy past the window"])
 def test_a_tool_exchange_refused_in_both_copies_is_typed_and_kept(tmp_path, monkeypatch, install_http, data_root,
                                                                   case):  # noqa: F811
-    """Both copies refused before generation while they carry a tool call and its result in text only: the server's
-    own first refusal goes out typed (``tool_exchange_refused``: not repeated, its words), and the route keeps a dated
-    ``tools`` fact a later taken exchange clears. Without a tool exchange, with an image in the copy, or with the
-    second refusal past the window, nothing is typed or kept and the refusal goes out as before."""
+    """Both copies refused with a typed 4xx before generation while they carry a tool call and its result in text
+    only: the server's own first refusal goes out typed (``tool_exchange_refused``: not repeated, its words), and the
+    route keeps a dated ``tools`` fact a later taken exchange clears. A 5xx pair is ambiguous (a runner's crash answers
+    alike): it keeps its class and repeats, typed only where the call ends with it (``loop_llm_call``). Without a tool
+    exchange, with an image in the copy, or with the second refusal past the window, nothing is typed or kept and the
+    refusal goes out as before."""
     import openai
 
     from ouroboros.loop_llm_call import classify_llm_exception
@@ -2204,7 +2208,7 @@ def test_a_tool_exchange_refused_in_both_copies_is_typed_and_kept(tmp_path, monk
     if case == "an image":
         rows.append({"role": "user", "content": [{"type": "text", "text": WORDS}, IMAGE]})
     posts = _strict_v1(install_http, monkeypatch, lambda n: (400, SIZE) if case == "the copy past the window" and n > 1
-                       else (500, TOOLLESS))
+                       else (400, TYPED) if case == "a tool exchange" else (500, TOOLLESS))
     with pytest.raises(openai.APIStatusError) as refused:
         _main_send(rows)
     typed = case == "a tool exchange"
@@ -2213,12 +2217,13 @@ def test_a_tool_exchange_refused_in_both_copies_is_typed_and_kept(tmp_path, monk
     said = classify_llm_exception(refused.value)
     if typed:
         assert (said.kind, said.retry_same_request, said.provider_code) == ("bad_request", False, "tool_exchange_refused")
-        assert refused.value.status_code == 500 and "Only user" in str(refused.value)  # the server's own answer
+        assert refused.value.status_code == 400 and "Only user" in str(refused.value)  # the server's own answer
         _strict_v1(install_http, monkeypatch, lambda n: None)  # a build whose template takes the exchange
         _main_send(rows)
         assert local_role_order.route_notes(_saved_route()) == []
     else:
         assert said.provider_code != "tool_exchange_refused"
+        assert callable(getattr(refused.value, "tool_exchange_settle", None)) is (case == "a tool exchange, 5xx")
         past = case == "the copy past the window"  # a 500 no cause names is repeated as before; a size refusal is not
         assert (said.kind, said.retry_same_request) == (("context_overflow", False) if past else ("provider_transient", True))
 
@@ -2244,12 +2249,70 @@ def test_native_ollama_types_a_refused_tool_exchange_and_names_its_kind_of_serve
     rows = _first_request(tmp_path, monkeypatch) + EXCHANGE
     with pytest.raises(Exception) as refused:
         _main_send(rows)
-    assert len(server.posts) == 2 and getattr(refused.value, "tool_exchange_refused", False) is True
-    assert classify_llm_exception(refused.value).provider_code == "tool_exchange_refused"
+    assert len(server.posts) == 2 and not getattr(refused.value, "tool_exchange_refused", False)
+    assert classify_llm_exception(refused.value).retry_same_request and local_role_order.route_notes(route) == []
+    refused.value.tool_exchange_settle()  # the call ended with it standing (``loop_llm_call``)
     assert _seen(local_role_order.route_notes(route)) == [("tools", "ollama", "refusal")]
     takes.append(True)
     _main_send(rows)
     assert len(server.posts) == 3 and local_role_order.route_notes(route) == []
+
+
+def _call_with_retry(tmp_path, data_root, rows):  # noqa: F811
+    """The round's own call with its retries (``loop_llm_call.call_llm_with_retry``): its answer and usage."""
+    import queue
+
+    from ouroboros import loop_llm_call
+
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    usage = {}
+    with ua.usage_scope(ua.UsageScope(drive_root=data_root, task_id="t", root_task_id="t")):
+        message, _ = loop_llm_call.call_llm_with_retry(
+            LLMClient(api_key="unused"), copy.deepcopy(rows), "openai-compatible::mock-model", TOOLS, "high", 3,
+            tmp_path / "logs", "t", 1, queue.Queue(), usage, send_clock_policy=POLICY)
+    return message, usage
+
+
+def test_two_transient_5xx_of_a_tool_exchange_are_repeated_as_before(tmp_path, monkeypatch, install_http,
+                                                                     data_root):  # noqa: F811
+    """A request carrying a tool exchange meets 500, 500, then the runner answers: the call repeats as on the
+    development branch and gets its answer by the third POST; nothing is typed and no ``tools`` fact is kept."""
+    from ouroboros import loop_llm_call
+
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_args: 0)
+    from tests._openai_sse import streamed_reply
+
+    crash, posts = {"error": {"code": 500, "type": "server_error", "message": "server runner has stopped"}}, []
+
+    def server(request):
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            posts.append(json.loads(request.content))
+            return httpx.Response(500, json=crash) if len(posts) <= 2 else streamed_reply()
+        return LlamaCppHTTP()(request)
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    message, usage = _call_with_retry(tmp_path, data_root, _first_request(tmp_path, monkeypatch) + EXCHANGE)
+    assert len(posts) == 3 and posts[-1]["stream"] and message["content"]
+    assert usage.get("_last_llm_provider_code") != "tool_exchange_refused"
+    assert local_role_order.route_notes(_saved_route()) == []
+
+
+def test_a_route_that_keeps_refusing_a_tool_exchange_ends_in_its_words_once(tmp_path, monkeypatch, install_http,
+                                                                            data_root):  # noqa: F811
+    """The same 5xx pair standing at the call's end: its class and repeats as before, then the turn's words and the
+    route's ``tools`` fact, once."""
+    from ouroboros import loop_llm_call
+    from ouroboros.loop_transport import provider_recovery_hint
+
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_args: 0)
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (500, TOOLLESS))
+    message, usage = _call_with_retry(tmp_path, data_root, _first_request(tmp_path, monkeypatch) + EXCHANGE)
+    assert message is None and len(posts) > 2 and len(posts) % 2 == 0, "repeated as before, each time in both copies"
+    assert usage["_last_llm_error_kind"] == "provider_transient"
+    assert usage["_last_llm_provider_code"] == "tool_exchange_refused"
+    assert provider_recovery_hint(usage) == local_role_order.TOOL_EXCHANGE_WORDS
+    assert _seen(local_role_order.route_notes(_saved_route())) == [("tools", "server", "refusal")]
 
 
 def _answered(status, body, base_url=V1):

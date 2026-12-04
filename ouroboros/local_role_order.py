@@ -122,10 +122,7 @@ def alternating_route(target: Dict[str, Any], handler: str) -> bool:
 def remember_alternating(target: Dict[str, Any], handler: str, refusal: Optional[BaseException] = None) -> None:
     """A success of the alternating copy after ``refusal`` (None: the built-in model's two counts): a typed 4xx
     confirms at once; a 5xx or a stream's error frame leaves a provisional record, or confirms one already there."""
-    from ouroboros.llm_stream import ProviderStreamError
-
-    key, status = _key(target, handler), _status(refusal)
-    definite = refusal is None or not isinstance(refusal, ProviderStreamError) and type(status) is int and status < 500
+    key, definite = _key(target, handler), _definite(refusal)
     if key is not None:
         with _records_lock:  # one step: a confirmed record is never made provisional and keeps its own term
             (expiry, confirmed), now = _records.get(key, (0.0, False)), time.monotonic()
@@ -136,6 +133,15 @@ def remember_alternating(target: Dict[str, Any], handler: str, refusal: Optional
                 _records[key] = (now + _TERM_SEC, definite or live)
     if definite or key is not None and live:  # a confirming pair: the dated display fact (``route_notes``)
         _keep_fact(target, "turns", {})
+
+
+def _definite(refusal: Optional[BaseException]) -> bool:
+    """A typed 4xx (None: the built-in model's two counts); a 5xx or a stream's error frame is ambiguous: a template's
+    refusal and a runner's crash answer alike."""
+    from ouroboros.llm_stream import ProviderStreamError
+
+    status = _status(refusal)
+    return refusal is None or not isinstance(refusal, ProviderStreamError) and type(status) is int and status < 500
 
 
 def ordinary_accepted(target: Dict[str, Any], handler: str, sent: Any, response: Any) -> None:
@@ -388,14 +394,21 @@ def exchange_refused(target: Dict[str, Any], error: BaseException, sent: Any, se
     """Both forms a strict template could take were refused before generation (``second``: the alternating copy's
     refusal; on the built-in model its formatter refused both counts and ``error`` is the send's own) while the copy
     ``sent`` carried a tool call or result in text only: ``error``, the server's own answer, is typed for the loop
-    (``tool_exchange_refused``: its words, no repeat of the same request) and the route keeps the fact ``tools``. Any
-    other refusal (an image in the copy, a size, a timeout, a copy without a tool exchange) stays as it is."""
+    (``tool_exchange_refused``: its words, no repeat of the same request) and the route keeps the fact ``tools``, at
+    once where both refusals are a typed 4xx (or the built-in model's counts). A 5xx or a stream frame keeps its class
+    and repeats: ``tool_exchange_settle`` does both only where the call ends with it (``loop_llm_call``). Any other
+    refusal (an image in the copy, a size, a timeout, a copy without a tool exchange) stays as it is."""
     messages = sent.get("messages") if isinstance(sent, dict) else None
     if (isinstance(messages, list) and tool_rows(messages) and _text_only(messages)
             and refused_before_generation(error if second is None else second)):
-        error.tool_exchange_refused = True
-        if (_facts(fact_key(_route_of(target))).get("tools") or {}).get("source", REFUSAL) == REFUSAL:
-            _keep_fact(target, "tools", {"source": REFUSAL})  # a statement or a measurement held is the better evidence
+        def settle() -> None:
+            if (_facts(fact_key(_route_of(target))).get("tools") or {}).get("source", REFUSAL) == REFUSAL:
+                _keep_fact(target, "tools", {"source": REFUSAL})  # a statement or a measurement is better evidence
+        if second is None or _definite(error) and _definite(second):
+            error.tool_exchange_refused = True
+            settle()
+        else:
+            error.tool_exchange_settle = settle
 
 
 def _path(target: Dict[str, Any]) -> str:

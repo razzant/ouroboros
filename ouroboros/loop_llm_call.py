@@ -1326,6 +1326,7 @@ def call_llm_with_retry(
     response_cache_bypass_requested, send_messages = False, None
     from ouroboros.loop_transport import note_route_caution, note_withheld_route
     route_caution = (None, False, "")  # a failed send's caution, whether it was withheld and its route; noted when no answer came
+    exchange = None  # an ambiguous refusal of a tool exchange: typed only if the call ends with it (``local_role_order``)
     for attempt in range(transient_budget):
         letter = letter_send if attempt == 0 else None
         account = (letter.route.get("credential_profile_id") or model_account_override) if letter else model_account_override
@@ -1530,6 +1531,7 @@ def call_llm_with_retry(
             if getattr(e, "route_caution", None):
                 route_caution = (e.route_caution, bool(getattr(e, "route_withheld", False)), getattr(e, "route_caution_key", ""))
             note_withheld_route(accumulated_usage, route_caution)
+            exchange = getattr(e, "tool_exchange_settle", None)
             if letter:
                 capture = _own_capture(physical_attempt_capture_from_exception(e), prior)
                 if letter.settle(capture) and not local_consideration:  # provably unsent: the plain request goes
@@ -1563,4 +1565,7 @@ def call_llm_with_retry(
             ):
                 break
     note_route_caution(accumulated_usage, route_caution[0], withheld=route_caution[1], route=route_caution[2])
+    if exchange is not None:
+        exchange()
+        accumulated_usage["_last_llm_provider_code"] = "tool_exchange_refused"  # its words (``loop_transport``)
     return None, 0.0

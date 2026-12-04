@@ -1499,7 +1499,7 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
             "rather than the request itself. Dropping it and sending the same "
             "conversation again is the repair, and this round already spent it."
         )
-    if kind == "bad_request" and accumulated_usage.get("_last_llm_provider_code") == "tool_exchange_refused":
+    if accumulated_usage.get("_last_llm_provider_code") == "tool_exchange_refused":  # a 4xx, or a 5xx at the end
         from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's own quoted sentence
         return TOOL_EXCHANGE_WORDS
     from ouroboros.llm_substitution import capability_refused
