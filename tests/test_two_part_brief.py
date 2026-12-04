@@ -249,7 +249,7 @@ MEASURED_DELIVERY = [
                                      # ca7009c149c1: 280; d94d2b0788: 281; 1e8e05a7d8: 277)
     (150, 276, 100_000, "diff"),     # the last size that does: one line more than 275, still the whole design section
     (150, 277, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
-                                     # The pair 276/277 moves with any inlined text (the 06-1 preamble lost 4
+                                     # The pair 276/277 moves with any inlined text (the 06-1 preamble lost 3
                                      # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
                                      # release cut). 275, 276 (whole) and 277 (principles) were measured on both the
                                      # development and the release title, as were 582/583, 282/283 and the history
