@@ -379,6 +379,26 @@ def test_park_journal_indexes_two_tickets_once_and_sees_only_the_new_suffix(tmp_
     assert offsets == [0, end], f"indexed revision {indexed}, path stat before the rescan {current}"
 
 
+def test_park_journal_revision_is_one_for_a_path_read_and_a_handle_read_on_windows(monkeypatch):
+    """CPython 3.12+ on Windows keeps the creation time in ``os.stat``'s ``st_ctime_ns`` and the change time in
+    ``os.fstat``'s. The journal compares a path read with the handle read it stored, so a revision built from that
+    field never matched once the file was written again, and every lookup rescanned the journal from its start."""
+    import functools
+    from types import SimpleNamespace
+
+    from ouroboros import utils
+    from supervisor.park_confirmation import ParkJournal
+
+    monkeypatch.setattr(utils, "change_stamp_ns", functools.partial(utils.change_stamp_ns, windows=True))
+    seen = {"st_dev": 7, "st_ino": 9, "st_size": 321, "st_mtime_ns": 5_000, "st_birthtime_ns": 1_000}
+    by_path = ParkJournal._revision(SimpleNamespace(**seen, st_ctime_ns=1_000))
+    assert ParkJournal._revision(SimpleNamespace(**seen, st_ctime_ns=5_000)) == by_path  # the handle read
+    assert by_path[:3] == (7, 9, 321)  # ``_keys`` reads the file, then its size, by position
+    # The guard stays whole: a same-size rewrite, a re-created file and a replaced one are other revisions.
+    for field, value in (("st_mtime_ns", 6_000), ("st_birthtime_ns", 2_000), ("st_ino", 10)):
+        assert ParkJournal._revision(SimpleNamespace(**{**seen, field: value}, st_ctime_ns=1_000)) != by_path, field
+
+
 def test_park_journal_distinguishes_repark_grant_and_source_in_rotated_history(tmp_path, monkeypatch):
     import json
 
