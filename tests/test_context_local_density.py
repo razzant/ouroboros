@@ -310,10 +310,19 @@ def test_a_warm_route_is_neither_counted_again_nor_overwritten(routes, monkeypat
     assert ce._read(tmp_path)["token_density"] == before
 
 
+@pytest.mark.parametrize("mode", ["max", "low"])
 @pytest.mark.parametrize("older", [False, True], ids=["cold", "older-smaller-witness"])
-def test_a_cold_max_start_counts_the_lower_frame_it_can_send(routes, monkeypatch, tmp_path, older):
-    """On 80k a Max book does not fit: the count is of the Low frame the walk sends, never the book. A smaller
-    witness of the same density, too small to compare with what the start sends, spares no count."""
+def test_a_max_or_low_start_counts_nothing_and_plans_as_the_development_branch_does(routes, monkeypatch, tmp_path,
+                                                                                   older, mode):
+    """r36b (four reviewers of four): the cold count is the owner's Nano mode's alone (owner 15.11 and 28.11: the exact
+    price of the minimum Nano view on this computer). A Max or Low start asks its instance nothing and plans exactly
+    as the development branch does, here on 80k, where a Max book does not fit: with its slot free it plans as with
+    its slot busy, where no count could ever open (Max: the Nano the window leaves, a task-local one; Low: Low). Before,
+    a Max start counted the lower frame it could send, and that count lowered a Low start to Nano here (1.498 where
+    the development branch plans on 1.0). A smaller witness, too small to compare with what the start sends, changes
+    nothing."""
+    from ouroboros import model_concurrency
+
     local, _remote, _foreign = routes
     book = "## Fixture Max book\n\n" + "An unsendable chapter. " * 70_000
     sections = context_fit.reference_doc_sections
@@ -333,18 +342,75 @@ def test_a_cold_max_start_counts_the_lower_frame_it_can_send(routes, monkeypatch
 
     monkeypatch.setattr(context_fit, "_route_calibration_ratio", spy)
     env, core, task, _lines = _seeded(tmp_path)
-    if older:  # its size is learned on another route first: smaller than half the sendable, within twice the sample
-        first = ce.route_fingerprint(provider="local", base_url="http://127.0.0.1:2/v1", model=MODEL)
-        sample = _start(env, core, task, first, mode="max")().cold_sample[2]
-        size = (sample // 2 + asked[0] // 2) // 2 + 1
-        assert sample // 2 < size < asked[0] / 2
-        ce.record_token_density(tmp_path, "local-model", prompt_chars=size * 4, prompt_tokens=int(size * 1.5),
-                                route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
-        counted.clear()
-    plan = _start(env, core, task, local, mode="max")()
-    [payload] = counted
-    assert "An unsendable chapter" not in _flat(payload["messages"])
-    assert plan.projection("max").calibration_ratio == pytest.approx(1.5, rel=0.01)
+    monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 1)
+    queue = model_concurrency.built_in_route()
+    with model_concurrency.model_call_slot(queue["usage_model"], True, route=queue):  # no count can open: as there
+        there = _start(env, core, task, local, mode=mode)()
+    if older:  # under half of what the start sends: nothing its density can be compared with
+        ce.record_token_density(tmp_path, "local-model", prompt_chars=(asked[0] // 2 - 1) * 4,
+                                prompt_tokens=int((asked[0] // 2 - 1) * 1.5), route_fp=local,
+                                basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    plan = _start(env, core, task, local, mode=mode)()  # its slot free
+    assert not counted and plan.cold_sample is None
+    assert plan.initial_mode == there.initial_mode == {"max": "nano", "low": "low"}[mode]
+    shown, as_there = plan.projection(plan.initial_mode), there.projection(there.initial_mode)
+    assert shown.calibration_ratio == 1.0 and shown.estimated_tokens == as_there.estimated_tokens
+    assert "An unsendable chapter" not in _flat(plan.messages_for(plan.initial_mode))
+
+
+def _cyrillic_beside_tools(counted):
+    """A tokenizer at the estimator's own density, its tool schemas included, that spends three more quarters of a
+    token on every Cyrillic letter: a gibberish chronicle is dense, an English task and the tools beside it are not."""
+    def tokens(payload):
+        counted.append(payload)
+        chars = context.estimate_context_prompt_tokens(payload["messages"], payload.get("tools") or [],
+                                                       provider="local", chars=True)
+        text = _flat(payload["messages"])
+        return (chars + 3 * sum("а" <= ch <= "я" or "А" <= ch <= "Я" or ch in "ёЁ" for ch in text)) // 4
+    return tokens
+
+
+@pytest.mark.parametrize("mode", ["max", "low"])
+def test_a_max_or_low_start_on_128k_keeps_low_with_every_tool_as_the_development_branch_does(routes, monkeypatch,
+                                                                                            tmp_path, mode):
+    """Neon r35 (finding 3): a cold sample is counted on a dense uncut request (a gibberish chronicle up to what the
+    start can send) and was applied as a multiplier to a folded view of another make-up (an English task and the tool
+    schemas). On a 128k window with a free slot the development branch keeps Low with 45 tools (82 009 Gemma tokens
+    under 96 000) where the count's 1.54 lowered the start to Nano with 13 and folded its memory; by the code an
+    inflated estimate could even raise ``MinimumViewUnfit`` with nothing sent. A Max or Low start takes no count
+    (r36b, four reviewers of four): with its slot free it plans exactly as with its slot busy, where no count could
+    ever open, which is the development branch's plan: Low, every tool, the cold estimate."""
+    from ouroboros import model_concurrency
+    from ouroboros.tool_policy import initial_tool_schemas
+    from ouroboros.tools.registry import ToolRegistry
+
+    local, _remote, _foreign = routes
+    env, core, task, _lines = _seeded(tmp_path, notes=60, work=12_000)
+    registry = ToolRegistry(env.repo_dir, env.drive_root)
+    tools, nano = (initial_tool_schemas(registry, context_mode=frame) for frame in (mode, "nano"))
+    counted = []
+    _instance(monkeypatch, _exact(_cyrillic_beside_tools(counted), window=128_000), window=128_000)
+    evidence = SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=128_000,
+                               source="published_server_arguments", source_id="local")
+
+    def start():
+        return build_context_fit_plan(env, core, task, preferred_mode=mode, tool_schemas=tools, tool_registry=registry,
+                                      route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "local",
+                                                                          "use_local": True}, evidence))
+
+    monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 1)
+    queue = model_concurrency.built_in_route()
+    with model_concurrency.model_call_slot(queue["usage_model"], True, route=queue):  # no count can open: as there
+        there = start()
+    plan = start()  # its slot free
+    names = plan.start_schema_names(plan.initial_mode)
+    assert not counted and plan.cold_sample is None and not _start_witnesses(tmp_path)
+    assert (plan.initial_mode, len(names)) == ("low", len(tools)) and len(tools) > 3 * len(nano)  # 46 and 13 today
+    shown, as_there = plan.projection("low"), there.projection("low")
+    assert names == there.start_schema_names("low") and shown.calibration_ratio == 1.0
+    assert (shown.system_content_json, shown.user_content_json, shown.estimated_tokens) == (
+        as_there.system_content_json, as_there.user_content_json, as_there.estimated_tokens)
+    assert plan.projected_tokens_with_tools("low", tools, provider="local") <= plan.window_record.usable == 96_000
 
 
 @pytest.mark.parametrize("configured", ["google/gemini-4-hydrogen", "claudexor::codex=gpt-6.2-astra"])
@@ -953,17 +1019,24 @@ def test_a_count_that_raises_leaves_the_refusal_standing(routes, monkeypatch, tm
 
 
 @pytest.mark.parametrize("mode", ["low", "max"])
-def test_a_local_low_or_max_start_asks_no_count_of_its_refused_view(routes, monkeypatch, tmp_path, mode):
+def test_a_local_low_or_max_start_asks_no_count_at_all(routes, monkeypatch, tmp_path, mode):
     """Opus r11 (4): the exact count prices owner-Nano's minimum view alone; my human's Low or Max on a local route
-    keeps its refusal as before, never a start counted and sent whole in their stead."""
+    keeps its refusal as before, never a start counted and sent whole in their stead. r36b: it takes no cold count
+    either, so the density that refuses it here is the one its route's own sends filed."""
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+
     local, _remote, _foreign = routes
     env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
     counted, density = [], (usable + 100) / view
+    sendable = 80_000 - MAIN_REPLY_RESERVE_TOKENS  # what a Low or Max start can send on 80k: the size it asks at
+    ce.record_token_density(tmp_path, "local-model", prompt_chars=sendable * 4, route_fp=local,
+                            prompt_tokens=math.ceil(sendable * density), basis=ce.MAIN_DENSITY_BASIS,
+                            view_kind="owner_turn")
     _instance(monkeypatch, _exact(_dense_first(counted, density, density * 0.9)))
     walks = _walks(monkeypatch)
     with pytest.raises(context_fit.MinimumViewUnfit):
         _start(env, core, task, local, mode=mode)()
-    assert len(counted) == 1 and False not in walks  # the cold witness only
+    assert not counted and False not in walks  # neither a cold count nor one of its refused view
 
 
 def test_a_refusal_of_the_frame_alone_counts_the_view_with_its_memory(routes, monkeypatch, tmp_path):
