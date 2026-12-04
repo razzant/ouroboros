@@ -1091,7 +1091,7 @@ test('the Models list shows each role\'s route in the picture\'s order, and the 
     assert.deepEqual(['light', 'safety', 'vision', 'consciousness', 'websearch'].map((slot) => value(`models:${slot}`)),
         ['gpt-light', 'gpt-light · as Light', 'Main model', 'Main model', 'Auto'], 'an empty Supervisor names the model it checks with');
     assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local', 'models:catalogue']);
-    assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROCESSING_PREFERENCE', 'OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY']);
+    assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROCESSING_PREFERENCE', 'OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY', 'OUROBOROS_STANDING_TOOLS']);
     // A request over the limit waits in line and is never sent elsewhere for waiting: the queue names no clock of its own.
     const limit = page.container.querySelector('[data-setting-row="OUROBOROS_MODEL_MAX_CONCURRENCY"]').textContent;
     assert.match(limit, /waits in line until a slot frees.*never sent elsewhere for waiting/s);

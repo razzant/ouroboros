@@ -24,97 +24,44 @@ COGNITIVE_MEMORY_TOOL_NAMES: frozenset[str] = frozenset({
     "memory_read", "memory_mark",
 })
 
-# Where a route cannot carry every schema in one request (direct OpenAI takes 128;
-# ``tool_policy.fit_tool_schemas_to_limit``), the tools with which this mind reads and
-# revises its own memory and the work in front of it are always sent: this set, the
-# selectors and the MCP gateway. Owner administration of the installation, rescue and
-# one-off media wait in the tail (``ROUTE_TAIL_TOOL_NAMES``), and the route's notice
-# names every tool left out with its purpose. The provider's limit is the physical fact;
-# this rule only orders the default, and enable_tools still loads any permitted schema.
-# The set's size stays where it is (103), so one explicitly loaded skill (25 tools) fits beside it; a tool
-# outside the set that this task already called keeps its place ahead of a load and takes one of those 25.
-CORE_TOOL_NAMES: frozenset[str] = frozenset({
-    # Installation upkeep is neither this mind's memory nor the work in front of it: inspect_harness reads in
-    # ordinary order, maintain_harness and free_storage wait in the route tail. skill_exec runs the enabled skills.
-    "inspect_subagent", "skill_exec",
-    "finish_task",
-    "read_file", "list_files", "write_file", "edit_text",
-    "apply_patch", "edit_batch",
-    "search_code", "query_code", "query_data", "plan_task",
-    "run_command", "run_script",
-    "start_service", "service_status", "service_logs", "stop_service",
-    "vcs_read", "vcs_commit_reviewed", "commit_reviewed",
-    "github_read", "github_write",
-    "vcs_restore", "vcs_revert", "vcs_pull_ff", "vcs_rollback",
-    # One-shot deferred follow-up (W=A): core so a root task facing a typed wait
-    # instant (e.g. a structurally unreachable review quorum with a known reset)
-    # can register it without an enable_tools detour. Deliberately absent from
-    # the subagent profiles below — a child may not mint future root tasks.
-    "schedule_followup",
-    "schedule_subagent", "manage_schedules", "integrate_subagent_patch", "compare_subagent_patches",
-    "integrate_delegated_patch",
-    "wait_task", "wait_tasks", "get_task_result",
-    # Serial addressed turns: wait for an unread mailbox entry without spending
-    # model rounds (slot held for the requested window, delivers nothing).
-    "await_messages", "continue_in_background", "pause_task", "resume_task", "continue_task",
-    # D#7 soft-join child controls (siblings of tell_task): inspect/decide a child's fate
-    # before finalizing (peek = pure read, discard = explicit abandon, cancel = real stop).
-    "cancel_task", "peek_task", "discard_child_result", "override_delegation_constraint",
-    # The same family (#1196, owner Q9): a resumed parent selects each of its OWN
-    # budget-paused children explicitly. It belongs in the round-one envelope for
-    # the reason cancel_task does — a task that just came back from a pause must
-    # not need an enable_tools detour to continue the children it still needs.
-    "resume_child_task",
-    # Task-tree coordination must be in the round-one envelope so a parent can publish the
-    # shared frame BEFORE fanning out interdependent children (no enable_tools detour).
-    "tree_note", "tree_read",
-    # Main-chat routing capabilities the SYSTEM.md decision turn relies on
-    # (kept in the core envelope so the anti-freeze ephemeral turn never needs an
-    # enable_tools detour to route — though initial_tool_schemas exposes the full
-    # set today, this makes the coupling explicit).
-    "list_projects", "start_task", "tell_task",
-    "move_to_project", "close_project", "manage_project_folder",
-    *COGNITIVE_MEMORY_TOOL_NAMES,
-    "chronicle_write",
-    "recent_tasks", "live_roots", "update_focus",
-    # The project's progress memory and working page, the hand-written source registry of memory
-    # (memory/registry.md), and the fold of this actor's own transcript.
-    "journal_read", "journal_write", "workpad_read", "workpad_write", "memory_map", "memory_update_registry",
-    "compact_context",
-    "web_search",
-    "browse_page", "browser_action", "analyze_screenshot", "view_image",
-    "ocr_pdf", "extract_pdf_text",
-    *OWNER_DELIVERY_TOOL_NAMES,
-    "escalate",
-    "switch_model",
-    "request_restart", "promote_to_stable", "prepare_self_change",
-    "preflight_review", "advisory_review", "review_change", "review_status",
-    "verify_and_record",
-    # Skill discovery and review are core capabilities; installing, updating and source changes
-    # load on demand (enable_tools) after a search found something worth it.
-    "list_skills", "skill_review", "skill_preflight",
-    "submit_skill_to_hub", "skill_search",
-})
-
-# What waits behind every other schema on such a route: the installation's saved
-# settings the owner administers (interface wording, the global tool timeout, the
-# consciousness and evolution switches), its upkeep (vendor program updates, the
-# Dashboard's Free storage), and one-off media helpers with the rescue of
-# an earlier image attempt. A name this task already called or the actor loaded keeps
-# its place ahead of the tail.
-ROUTE_TAIL_TOOL_NAMES: frozenset[str] = frozenset({
-    "pin_ui_translation", "set_tool_timeout", "toggle_consciousness", "toggle_evolution",
-    "maintain_harness", "free_storage",
-    "youtube_transcript", "extract_video_frames", "generate_image", "list_image_models", "recover_image",
-})
-
-# Meta-tools: always visible alongside core tools
+# Meta-tools: always visible alongside standing tools
 META_TOOL_NAMES: frozenset[str] = frozenset({
     "list_available_tools", "enable_tools",
 })
-# Text tasks keep this envelope resident to inspect MCP schemas without changing their request's tools.
-# The named MCP tool retains its own permissions and Safety check.
+# Universal text-loop gateway: calls any tool in the actor's catalog (built-in, skill extension, MCP)
+# without loading its schema into the request's tools array; the inner dispatch keeps its own permissions & Safety.
+TOOL_GATEWAY_NAME: str = "call_tool"
+# Legacy MCP-only gateway, retained strictly for sealed Presence ceilings that named it explicitly.
 MCP_GATEWAY_TOOL_NAME: str = "call_mcp_tool"
+GATEWAY_TOOL_NAMES: frozenset[str] = frozenset({TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME})
+
+# Unified standing built-in residency seeds (SSOT re-exported by ``ouroboros.tool_policy``).
+# Every new built-in defaults to on-demand automatically unless added here by explicit review.
+# Nano holds the 13-tool floor; Low and Max share the 46-tool standing seed (Nano 13 + 33).
+NANO_STANDING_SEED: tuple[str, ...] = (
+    "finish_task",
+    "compact_context",
+    "list_available_tools",
+    "enable_tools",
+    TOOL_GATEWAY_NAME,
+    "read_file", "list_files", "search_code", "write_file", "edit_text",
+    "run_command", "memory_read", "knowledge_read",
+)
+STANDARD_STANDING_SEED: tuple[str, ...] = NANO_STANDING_SEED + (
+    # Coding & verification (5)
+    "vcs_read", "run_script", "query_code", "apply_patch", "verify_and_record",
+    # Main 1-turn chat routing & owner delivery (6)
+    "send_user_message", "start_task", "tell_task", "move_to_project", "update_focus", "continue_in_background",
+    # Memory, journal, workpad & structured data (5)
+    "knowledge_write", "journal_write", "workpad_read", "workpad_write", "query_data",
+    # Web, browser, vision, batch edit, GitHub & model switching (7)
+    "web_search", "browse_page", "browser_action", "view_image", "edit_batch", "github_read", "switch_model",
+    # Delegation & task-tree coordination (10)
+    "schedule_subagent", "wait_task", "wait_tasks", "get_task_result", "peek_task",
+    "forward_to_worker", "tree_note", "await_messages", "delegate_wait", "delegate_message",
+)
+# Historical compatibility facade (``ouroboros.tools.registry`` re-exports it): equals the 46 standing built-ins.
+CORE_TOOL_NAMES: frozenset[str] = frozenset(STANDARD_STANDING_SEED)
 
 # An actor's own working form: which model thinks (switch_model) and how its own
 # transcript is folded under its own note, exact sources kept (compact_context).
@@ -174,7 +121,7 @@ LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     # This child's own callable catalog (the name-miss answer points here) and the loader
     # of a permitted schema a route's ceiling or Nano left out; neither grants a tool.
     "list_available_tools", "enable_tools", "list_image_models",
-    MCP_GATEWAY_TOOL_NAME,
+    TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
 
 ACTING_SUBAGENT_MODE: str = "acting_subagent"
@@ -227,7 +174,7 @@ ACTING_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image",
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     "list_available_tools", "enable_tools", "list_image_models", "generate_image", "recover_image",
-    MCP_GATEWAY_TOOL_NAME,
+    TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
 
 def schema_selection_tools_for_context(ctx: object) -> frozenset[str]:
@@ -524,14 +471,14 @@ def mcp_gateway_arguments(value: Any) -> Optional[dict]:
 
 def requested_call_view(name: str, tool_args: Any) -> Optional[tuple[Optional[int], Optional[int]]]:
     """``requested_result_view`` of a whole call: the catalog view ``enable_tools`` returns, and any namespace
-    ``list_available_tools`` was asked to list by name (the connections map points there for complete MCP
-    descriptions), are forms the mind asked for; a call through the MCP gateway asks for the view its inner
-    arguments name."""
+    ``list_available_tools`` was asked to list by name (the connections map points there for complete
+    descriptions), are forms the mind asked for; a call through ``call_tool`` or ``call_mcp_tool`` asks for
+    the view its inner arguments name."""
     if name == "enable_tools":
         return (None, None)
     if name == "list_available_tools" and isinstance(tool_args, dict) and str(tool_args.get("namespace") or "").strip():
         return requested_result_view(tool_args) or (None, None)
-    if name == MCP_GATEWAY_TOOL_NAME and isinstance(tool_args, dict):
+    if name in GATEWAY_TOOL_NAMES and isinstance(tool_args, dict):
         tool_args = mcp_gateway_arguments(tool_args.get("arguments"))
     return requested_result_view(tool_args)
 

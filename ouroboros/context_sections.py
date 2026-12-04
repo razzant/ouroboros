@@ -369,9 +369,10 @@ def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "") -
             if token_effect:
                 lines.append(f"  Token effect: {token_effect}")
         if surfaces:
-            # Every name, sorted so registration order never moves these cached bytes: a cut list read as the
-            # whole set (the 27.10 call enabled 7 of 24 desktop tools and told the owner the rest did not exist).
-            lines.append(f"  Tools: {', '.join(sorted(surfaces))}")
+            # Live extension tools are mapped with full descriptions in Block B (Connections); keep only the count
+            # pointer here so Block C never duplicates the whole tool list or drifts from Block B (#4736).
+            count = len(surfaces)
+            lines.append(f"  Tools: {count} registered tool{'' if count == 1 else 's'} (listed in Connections)")
             listed = True
         elif skill.get("runnable_via_skill_exec"):
             lines.append("  Tools: skill_exec")
@@ -380,11 +381,10 @@ def _installed_skills_section(env: Any, skills: Any, selected_skill: str = "") -
     for form in (lines, operative):  # the call each address completes, once per form, before the untrusted metadata
         if any(line.startswith(_ADDRESSED) or _WHOLE in line for line in form):
             form.insert(len(_INSTALLED_SKILLS_HEADING) - 1, _MANIFEST_READ)
-    if listed:  # a skill_exec line names no registered tool, and its skill's name loads nothing
-        lines.insert(1, 'A "Tools" line that lists a skill\'s registered tools names all of them; '
-                        'enable_tools("<skill name>") loads them in one call where their schemas are not in the '
-                        "request yet.")
-        operative.insert(1, 'enable_tools("<skill name>") loads all tools a skill registers in one call.')
+    if listed:  # a skill_exec line names no registered tool, and its skill's name inspects nothing
+        lines.insert(1, 'Registered extension tools are listed in Connections and callable via call_tool; '
+                        'enable_tools("<skill name>") shows all call schemas for that skill.')
+        operative.insert(1, 'enable_tools("<skill name>") shows all call schemas a skill registers.')
     return HostSection("installed_skills", "\n".join(lines), "\n".join(operative), "list_skills")
 
 

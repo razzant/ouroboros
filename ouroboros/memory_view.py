@@ -254,7 +254,8 @@ def view_spec_for_task(task: Mapping[str, Any], drive_root: Any, *, ctx: Any = N
 class MemoryViewSnapshot:
     """Everything a render needs, read once per request; ``snapshot_json`` is its canonical form."""
     spec: ViewSpec
-    store_status: Dict[str, Any]  # {"state": "active" | an import kind, "reason"?, "tail_facts": "filling"?}
+    store_status: Dict[str, Any]  # {"state": "active" | an import kind, "reason"?, "tail_facts": "filling"?,
+    #   "project_registry": its error type when my other conversations were read without the Project registry?}
     frontier: Dict[str, Any]  # {"status", "pos"} of the legacy frontier
     story: Tuple[Dict[str, Any], ...] = ()  # legacy records, pages, parts and selected accounts; told_by keeps source addresses, in story order
     room: Optional[Dict[str, Any]] = None  # the current room's facts and texts
@@ -872,8 +873,9 @@ def _room_legacy(store: ChronicleStore, record: Mapping[str, Any], units: Mappin
 
 def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, label: Callable[..., str],
                   story: List[Dict[str, Any]] = ()) -> tuple:
-    """``(this room, my other conversations, marks, waiting, acting)`` from the same captured rows, notes and active
-    marks; ``acting`` is every room's acting marks as read here (None when this view reads none)."""
+    """``(this room, my other conversations, marks, waiting, acting, registry)`` from the same captured rows, notes and
+    active marks; ``acting`` is every room's acting marks as read here (None when this view reads none); ``registry``
+    is the error type of a Project registry my other conversations were read without ("" when read or not needed)."""
     from ouroboros import memory_view_conversations as conversations
 
     lineage = row_lineage(root)
@@ -896,26 +898,25 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps, summaries=summaries)
             if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None
-    waiting, projects = {}, None
-    if integrating or spec.other_conversations:
+    waiting, projects, registry = {}, None, ""
+    if spec.other_conversations:  # running works and closure notices (``closed.delivery``) of my other conversations
         from ouroboros.projects_registry import list_projects
         from ouroboros.store import StoreError
 
         try:
             projects = list_projects(root, strict=True, oldest_first=True)
         except (OSError, ValueError, StoreError) as exc:
-            # An unavailable project census does not make readable room history unavailable.
-            log.warning("memory view: project waiting facts unavailable (%s)", type(exc).__name__)
-            projects = None
+            # An unavailable project census does not make readable room history unavailable: the view names the gap.
+            registry = type(exc).__name__
+            log.warning("memory view: project census unavailable (%s)", registry)
     groups = (conversations.capture(store, root, spec, label, by_room, notes, lineage, quiet=quiet, sealed=sealed,
                                     gaps=gaps, projects=projects or [], summaries=summaries) if spec.other_conversations else [])
     bind(room, groups, summaries)
     if integrating:
         from ouroboros.memory_waiting import measure
 
-        waiting = measure(marks, notes, [p for p in projects if "closed" not in p] if projects is not None else None,
-                          groups, store.waiting_drafts())
-    return room, groups, _capture_marks(store, spec, label, marks), waiting, marks
+        waiting = measure(marks, notes, groups, store.waiting_drafts())
+    return room, groups, _capture_marks(store, spec, label, marks), waiting, marks, registry
 
 
 def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec) -> MemoryViewSnapshot:
@@ -944,7 +945,7 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
         with capture(root, tail=tail) as derived:
             frontier, sequence = legacy_frontier(store), store.newest_sequence()  # the marks below read this state
             story, story_status, refusals = capture_story(store, root, label) if spec.story else ([], {}, [])
-            room, groups, marks, waiting, acting = _capture_live(store, root, spec, label, story)
+            room, groups, marks, waiting, acting, registry = _capture_live(store, root, spec, label, story)
         owner_words = words(acting)
         if room:
             from ouroboros.owner_words import task_governing_words
@@ -973,6 +974,8 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
                                   frontier={}, room=bare, owner_words=words() if owner_words is None else owner_words, owner_words_sources=word_sources)
     if any(not read.complete for read in ((derived or {}).get(key) for key in ("tail", "terminal_tail")) if read):
         status = {**status, "tail_facts": "filling"}  # its rows were read live: the stored tail is not complete
+    if registry:  # named in my memory facts (``context_view_facts.registry_fact``), never a waiting class
+        status = {**status, "project_registry": registry}
     return MemoryViewSnapshot(spec=spec, store_status=status,
                               frontier={"status": frontier.get("status"), "pos": frontier.get("pos")},
                               story=tuple(story), room=room, conversations=tuple(groups), marks=tuple(marks), waiting=waiting,

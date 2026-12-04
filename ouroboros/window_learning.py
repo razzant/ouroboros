@@ -124,16 +124,30 @@ def route_schema_trials(tools, messages, resident, mode, model, use_local, *, re
     def selected(nano):
         schemas = resident
         overflowing = limit is not None and len(resident) > limit
+        missing_history = bool(history - resident_names)
         rebuild = (callable(getattr(tools, "schemas", None))
-                   and ((reselect and (mode == "nano" or earlier or overflowing)) or (nano and mode != "nano")))
+                   and ((reselect and (mode == "nano" or earlier or overflowing or missing_history))
+                        or (nano and mode != "nano")))
         if rebuild:
+            from ouroboros.tool_capabilities import MCP_GATEWAY_TOOL_NAME, TOOL_GATEWAY_NAME
+
             names = history | loaded | (resident_names if mode == "nano" else set())
             if not nano:
                 names |= resident_names | earlier  # includes the permitted on-demand schemas already resident
             schemas = initial_tool_schemas(tools, context_mode="nano" if nano else "max",
                                            schema_names=sorted(names), standing=nano_standing(slot))
             if not nano and mode != "nano":
-                schemas = [schema for schema in schemas if schema["function"]["name"] in names]
+                migrating_legacy = MCP_GATEWAY_TOOL_NAME in resident_names and TOOL_GATEWAY_NAME not in resident_names
+                keep_names = names | ({TOOL_GATEWAY_NAME} if migrating_legacy else set())
+                schemas = [schema for schema in schemas if schema["function"]["name"] in keep_names]
+            # Preserve exact historical wire rows (e.g. alias-hidden legacy ``call_mcp_tool``) still present
+            # in ``resident`` so custom Chat replay never fails on failover.
+            rebuilt_names = {s["function"]["name"] for s in schemas}
+            for row in resident:
+                rname = row["function"]["name"]
+                if rname in history and rname not in rebuilt_names:
+                    schemas.append(row)
+                    rebuilt_names.add(rname)
         return fit_route_schemas(tools, messages, schemas, model, limit, loaded=loaded, history=history,
                                  refreshed_full=rebuild and not nano)
 

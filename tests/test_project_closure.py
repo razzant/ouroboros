@@ -382,12 +382,11 @@ def test_skipped_project_beside_tombstone_does_not_prove_empty_sidebar(room, unr
 def test_closure_tool_matches_move_access_and_publishes_its_arguments(tmp_path, monkeypatch):
     from ouroboros import consciousness_authority as ca
     from ouroboros.contracts.task_constraint import TaskConstraint
-    from ouroboros.tool_capabilities import CORE_TOOL_NAMES
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
-    assert "close_project" in CORE_TOOL_NAMES
     entries = {e.name: e for e in get_tools()}
+    assert "close_project" in entries
     assert entries["close_project"].schema["parameters"]["required"] == ["project_id", "note"]
     for mode in (None, "local_readonly_subagent", "acting_subagent"):
         tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)

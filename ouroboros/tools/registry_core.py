@@ -141,13 +141,8 @@ _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS = frozenset({
 
 
 def _alias_hidden(ctx: Any, entry: ToolEntry) -> bool:
-    """Hide exact duplicate spellings only outside sealed name-bound grants.
-
-    A Presence ceiling may select the old name alone, or bind the two names
-    differently. Keep its exact schema and dispatch identity, not a renamed grant.
-    Older aliases retain their existing presentation contract.
-    """
-    if entry.name in {"vcs_commit_reviewed", "ocr_pdf"} and entry.alias_for:
+    """Hide exact duplicate spellings and legacy MCP-only door outside sealed ceilings."""
+    if entry.name == "call_mcp_tool" or (entry.name in {"vcs_commit_reviewed", "ocr_pdf"} and entry.alias_for):
         from ouroboros.presence_authority import presence_ceiling_from_context
 
         return presence_ceiling_from_context(ctx) is None
