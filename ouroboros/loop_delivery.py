@@ -147,21 +147,15 @@ def _compute_subagent_handoff(tools: Any, drive_root: Any, task_id: str, content
             child for child in children
             if _loop()._child_disposition_state(child) not in HANDLED_CHILD_DISPOSITIONS
         ]
-        from ouroboros.tools.join_ledger import _child_result_sha256
+        from ouroboros.delegate_output import filter_unseen_subagent_handoff
 
-        pairs = frozenset(
-            f"{child.get('task_id') or child.get('id')}:{_child_result_sha256(child)}"
-            for child in children
-        )
-        shown = frozenset(getattr(tools._ctx, "_subagent_handoff_shown", None) or ())  # a list across a continuation
-        # P5: shown again ONLY on a structured change — a child result (id:sha) this parent was not handed
-        # yet; a decision recorded for some children drops them from the set and re-attaches nothing. Never
-        # by parsing final PROSE; finalizing with unhandled children appends a loud orphan note (P1).
-        if pairs - shown:
-            tools._ctx._subagent_handoff_shown = sorted(shown | pairs)
+        # P5: shown again ONLY on a structured change — a child result (id:sha) not yet handed off or read
+        # in full; a decision drops it and re-attaches nothing (P1 orphan note stays).
+        unseen = filter_unseen_subagent_handoff(tools._ctx, children)
+        if unseen:
             _absorb_budget = 160_000 if str(get_context_mode()).lower() == "max" else 60_000
             return format_subagent_absorption_message(
-                children, parent_task_id=task_id, budget_chars=_absorb_budget,
+                unseen, parent_task_id=task_id, budget_chars=_absorb_budget,
             )
     except Exception:
         log.debug("Failed to build subagent handoff reminder", exc_info=True)

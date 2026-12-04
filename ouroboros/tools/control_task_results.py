@@ -282,6 +282,7 @@ def _get_task_result(
     view_head_chars: Any = None, view_tail_chars: Any = None, delegated_output_sha256: str = "",
     view: str = "", call_id: str = "", manifest_sha256: str = "",
     authority_fields: Any = None, source_only: bool = False, authority_projection_sha256: str = "",
+    mark_handoff_shown: bool = True,
 ) -> str:
     """Read a task result, or a bounded canonical work-order/completion source range.
 
@@ -563,6 +564,10 @@ def _get_task_result(
         output += f"\n\n{gap}"
     if trace and not unchanged:
         output += f"\n\n[SUBTASK_TRACE]\n{trace}\n[/SUBTASK_TRACE]"
+    if mark_handoff_shown and not unchanged and view_head_chars is None and view_tail_chars is None:
+        from ouroboros.delegate_output import stage_subagent_full_read
+
+        stage_subagent_full_read(ctx, task_id, data, child_result_sha256)
     from ouroboros.task_finalization import provider_terminal_body, terminal_host_notice_text
 
     return provider_terminal_body(output, terminal_host_notice_text(data))
@@ -1536,7 +1541,8 @@ def _settled_child_view(ctx: Any, tid: str, data: Dict[str, Any], view: str, kno
     full handoff, or a refused read's own words) that text beside the child's identity."""
     from ouroboros.tools.join_ledger import _child_result_sha256
 
-    text = _get_task_result(ctx, tid, view=view, **({"known_result_sha256": known} if isinstance(known, str) and known else {}))
+    text = _get_task_result(ctx, tid, view=view, mark_handoff_shown=False,
+                            **({"known_result_sha256": known} if isinstance(known, str) and known else {}))
     try:
         return json.loads(text) if view != "full" else {"view": view, "task_id": tid, "status": data.get("status"),
                                                         "child_result_sha256": _child_result_sha256(data), "handoff": text}

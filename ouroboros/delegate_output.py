@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import pathlib
+import threading
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,6 +25,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
 from ouroboros.delegate_custody import RunCustody as _RunCustody
+from ouroboros.task_status import SETTLED_STATUSES
 from ouroboros.tools.registry import ToolContext
 from ouroboros.utils import truncate_review_artifact
 
@@ -710,6 +712,81 @@ def acknowledge_staged_output_delivery(ctx: ToolContext, exec_result: Dict[str, 
     if not read_view:
         _acknowledge_inline_terminal(ctx, projected)
     _acknowledge_staged_output(ctx, read_view, exec_result.get("result", ""), projected, shown_ranges)
+    acknowledge_subagent_full_read(ctx, exec_result, projected)
+
+
+_HANDOFF_READ_LOCK = threading.Lock()
+
+
+def subagent_handoff_key(child_id: Any, sha: Any) -> str:
+    """Canonical ``id:sha`` key shared by tool-read staging and finish-door handoff."""
+    cid, digest = str(child_id or "").strip(), str(sha or "").strip()
+    return f"{cid}:{digest}" if cid and digest else ""
+
+
+def stage_subagent_full_read(ctx: Any, task_id: Any, data: Mapping[str, Any], sha: str) -> None:
+    """Stage a terminal full-view read; committed only after untruncated loop delivery."""
+    if ctx is None or str(data.get("status") or "").strip().lower() not in SETTLED_STATUSES:
+        return
+    parent_id = str(data.get("parent_task_id") or "").strip()
+    caller_id = str(getattr(ctx, "task_id", "") or "").strip()
+    if parent_id and caller_id and parent_id != caller_id:
+        return
+    key = subagent_handoff_key(task_id, sha)
+    if not key:
+        return
+    with _HANDOFF_READ_LOCK:
+        pending = getattr(ctx, "_pending_subagent_full_reads", None)
+        if not isinstance(pending, set):
+            pending = set()
+            ctx._pending_subagent_full_reads = pending
+        pending.add(key)
+
+
+def acknowledge_subagent_full_read(
+    ctx: Any, exec_result: Mapping[str, Any], projected: Mapping[str, Any],
+) -> None:
+    """Promote staged full reads to ``_subagent_handoff_shown`` when delivered untruncated."""
+    if (
+        ctx is None
+        or exec_result.get("fn_name") not in ("get_task_result", "wait_task")
+        or exec_result.get("is_error")
+        or projected.get("result_partial")
+    ):
+        return
+    tid = str((exec_result.get("tool_args") or {}).get("task_id") or "").strip()
+    body = str(exec_result.get("result") or "")
+    if not tid or not body:
+        return
+    with _HANDOFF_READ_LOCK:
+        pending = getattr(ctx, "_pending_subagent_full_reads", None)
+        if not isinstance(pending, set) or not pending:
+            return
+        matched = {
+            k for k in pending
+            if k.startswith(f"{tid}:") and f"child_result_sha256={k.split(':', 1)[1]}" in body
+        }
+        if matched:
+            pending.difference_update(matched)
+            shown = set(getattr(ctx, "_subagent_handoff_shown", None) or ())
+            ctx._subagent_handoff_shown = sorted(shown | matched)
+
+
+def filter_unseen_subagent_handoff(ctx: Any, children: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return children not yet handed off or read in full, and record them on ``ctx``."""
+    from ouroboros.tools.join_ledger import _child_result_sha256
+
+    pairs = [
+        (subagent_handoff_key(c.get("task_id") or c.get("id"), _child_result_sha256(c)), c)
+        for c in children
+    ]
+    pairs = [(k, c) for k, c in pairs if k]
+    with _HANDOFF_READ_LOCK:
+        shown = frozenset(getattr(ctx, "_subagent_handoff_shown", None) or ())
+        unseen = [c for key, c in pairs if key not in shown]
+        if unseen:
+            ctx._subagent_handoff_shown = sorted(shown | {key for key, _c in pairs})
+        return unseen
 
 
 def _acknowledge_inline_terminal(ctx: ToolContext, projected: Dict[str, Any]) -> None:
