@@ -121,7 +121,9 @@ def test_an_extension_child_imports_what_its_embedded_host_has_in_the_launchers_
     from ouroboros import extension_process_runner as runner
     from ouroboros import platform_layer
 
-    python = getattr(sys, "_base_executable", "") or sys.executable  # a venv's interpreter reads no user site
+    # A venv's interpreter reads no user site. Before Python 3.11 a POSIX venv names itself as its base executable,
+    # so the base interpreter is the file that name resolves to.
+    python = os.path.realpath(getattr(sys, "_base_executable", "") or sys.executable)
     data = tmp_path / "data"
     userbase = tmp_path / "elsewhere" if host == "another-userbase" else data / "state" / "python-userbase"
     where = subprocess.run([python, "-c", "import site; print(site.getusersitepackages())"], capture_output=True,
