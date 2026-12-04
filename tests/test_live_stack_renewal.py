@@ -39,7 +39,10 @@ def test_full_stack_host_window_growth_carries_pending_canonical_facts(host_worl
             run.wire.complete()
             if engine == 'grok':
                 # The same growth reaches the one serving connection, its facts once each; nothing renews for size.
-                await run.wait(lambda: any(text in json.dumps(v) for v in run.wire.sent))
+                # The typed mail goes at once; the screen fact is a pending offer the driver's loop sends only after it
+                # observes quiet (`_Call.offer_pending`), so a count taken right after `quiet()` raced it (#4821).
+                await run.wait(lambda: all(any(needle in json.dumps(v) for v in run.wire.sent)
+                                           for needle in ('started showing the screen', text)))  # the whole text
                 await run.quiet()
                 assert len(run.provider.connections) == before and run.host.state.get('refit') is None
                 assert [sum(needle in json.dumps(v) for v in run.wire.sent)
