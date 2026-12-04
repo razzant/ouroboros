@@ -30,8 +30,9 @@ from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.llm_ollama_policy import load_version, record_window, thinking_mode_from_show
 from ouroboros.llm_ollama_policy import native_target_key as _identity
 from ouroboros.llm_ollama_wire import (  # noqa: F401 - error classes are this module's public names
-    OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, native_error_body, payload_for)
+    OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, names_go_template, native_error_body, payload_for)
 from ouroboros.llm_stream import ProviderStreamError
+from ouroboros.local_role_order import alternating_sent, alternating_sent_async, ordinary_accepted, role_order_refused
 from ouroboros.server_window import _positive, ollama_load, ollama_model_maximum, private_host, server_root
 
 
@@ -265,10 +266,13 @@ def _metadata(target, path, body=None):
 
 
 def _model_record(shown, digest, version):
+    """``template_source``: the template Ollama chose (``/api/show``): only a GGUF's Jinja one may refuse a turn
+    order (``llm_ollama_wire.GGUF_TEMPLATE``); a Go template joins turns itself."""
     from ouroboros.utils import utc_now_iso
+    source = {"template_source": shown["template_source"]} if isinstance((shown or {}).get("template_source"), str) else {}
     return {"protocol": "ollama", "version": version, "source": "/api/version+/api/ps+/api/show",
             **({"thinking_mode": thinking_mode_from_show(shown), "maximum": ollama_model_maximum(shown),
-                "digest": digest, "shown_at": utc_now_iso()} if shown is not None else {})}
+                "digest": digest, "shown_at": utc_now_iso(), **source} if shown is not None else {})}
 
 
 def _missing_model(doc, target):
@@ -394,7 +398,8 @@ def _load_window(target, requested, *, sizing_only=False):
         if not recognized:
             raise OllamaRouteUnsettledError("Ollama returned invalid model metadata; request not sent")
         updated = _model_record(shown, digest, version)
-        if record and (any(record.get(key) != updated.get(key) for key in ("version", "digest", "maximum", "thinking_mode"))
+        if record and (any(record.get(key) != updated.get(key) for key in ("version", "digest", "maximum", "thinking_mode",
+                                                                            "template_source"))
                        or bool(shown) != bool(record.get("shown_at")) or shown is not None and not fresh):
             _remember(target, updated)
         record = updated
@@ -573,13 +578,16 @@ async def _read_window_async(client, target):
         return None
 
 
-def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream, response_format, window=0):
+def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream, response_format,
+             window=0, alternating=None):
     from dataclasses import replace
     from ouroboros.llm_attempt import _attempt_request, _finalized_physical_candidate
+    from ouroboros.send_clock import alternating_layout, stamp_clock_note
     image_urls = []
-    payload = payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                          stream=stream, response_format=response_format, window=window, image_urls=image_urls)
-    payload = _finalized_physical_candidate(target, payload, "ollama/chat", fresh_clock=True)
+    payload = payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream=stream,
+                          response_format=response_format, window=window, image_urls=image_urls, alternating=alternating)
+    payload = stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True)  # a fresh copy
+    payload = _finalized_physical_candidate(target, payload, "ollama/chat")
     target = {**target, "requested_reasoning_effort": reasoning_effort}
     request = _attempt_request(target, payload, image_context=image_context(payload, image_urls),
                                source="provider_test" if target.get("settings_test") else None)
@@ -605,10 +613,21 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
                                _metadata_reader(client, target))
         except OllamaProgramChanged:
             return None
-    return _prepare(target, messages, tools, effort, max_tokens, "auto", None, stream, None, window)[1]
+    from dataclasses import replace
+    from ouroboros.send_clock import alternating_layout
+    args = messages, tools, effort, max_tokens, "auto", None, stream, None, window
+    request = _prepare(target, *args)[1]
+    if names_go_template(target):  # a named Go template joins turns itself: its ordinary form is the one admitted
+        return replace(request, alternate_clock_free_sha256=None)
+    if not request.candidate_image_digests:
+        return request
+    # With an image both turn orders are this candidate's forms (the alternating copy pairs each image with the text
+    # before it, which the native rows do not tell apart afterwards): the fresh send's identity may be either
+    other = _prepare(dict(target), *args, alternating=not alternating_layout(target))[1]
+    return replace(request, alternate_clock_free_sha256=other.candidate_clock_free_sha256 or other.candidate_raw_sha256)
 
 
-def _result(response, target):
+def _result(response, target, payload):
     from ouroboros._usage_response import preserve_round_finish
     from ouroboros.llm_attempt import attach_processing_receipt
     from ouroboros.llm_local import split_message_reasoning
@@ -627,6 +646,7 @@ def _result(response, target):
         usage["wire_layout"] = dict(target["wire_layout"])
     attach_processing_receipt(target, usage)
     preserve_round_finish(usage, msg, value=response.get("done_reason"), present="done_reason" in response)
+    ordinary_accepted(target, "ollama/chat", payload, response)  # a strict route's record ends (``local_role_order``)
     return msg, usage
 
 
@@ -858,14 +878,24 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             loaded, current = _post_load(target, window, previous_load, _read_window(client, target), sequence)
             return _completed(reply.assembled, payload, loaded, _load_statement(target, current))
 
-        response = _execute_candidate(request, _native_send(target, send, no_proxy, requested, window, previous_load),
+        def execute():
+            return _execute_candidate(request, _native_send(target, send, no_proxy, requested, window, previous_load),
                                       _candidate_before_dispatch(payload, request))
+
+        try:
+            response = execute()
+        except Exception as error:  # a Jinja template from a GGUF may refuse the turn order (``local_role_order``)
+            if names_go_template(target) or not role_order_refused(target, payload, error):
+                raise
+            payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
+                                        temperature, stream, response_format, window, alternating=True)
+            response = alternating_sent(target, error, execute)
     finally:
         try:
             close_after_model_send(client)
         except httpx.RequestError:
             log.debug("Ollama client close failed after the send ended", exc_info=True)
-    return _result(response, target)
+    return _result(response, target, payload)
 
 
 async def chat_ollama_async(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature=None, *,
@@ -920,11 +950,21 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
                 loaded, current = None, sequence
             return _completed(reply.assembled, payload, loaded, _load_statement(target, current))
 
-        response = await _execute_candidate_async(request, _native_send(target, send, no_proxy, requested, window, previous_load),
-                                                  _candidate_before_dispatch(payload, request))
+        def execute():
+            return _execute_candidate_async(request, _native_send(target, send, no_proxy, requested, window, previous_load),
+                                            _candidate_before_dispatch(payload, request))
+
+        try:
+            response = await execute()
+        except Exception as error:  # as ``chat_ollama``
+            if names_go_template(target) or not role_order_refused(target, payload, error):
+                raise
+            payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
+                                        temperature, stream, response_format, window, alternating=True)
+            response = await alternating_sent_async(target, error, execute)
     finally:
         try:
             await aclose_after_model_send(client)
         except httpx.RequestError:
             log.debug("Ollama client close failed after the send ended", exc_info=True)
-    return _result(response, target)
+    return _result(response, target, payload)
