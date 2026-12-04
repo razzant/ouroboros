@@ -5124,7 +5124,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    --composer-air: 24px;  /* above the capsule row: the room's bottom edge clears at its end */
+    /* --composer-air (the room's, so its feed reserves the same): above the capsule row, the bottom edge clears at its end */
     padding: var(--composer-air) var(--room-gutter, var(--space-4)) max(16px, var(--inset-bottom));
     align-items: stretch;
     position: absolute;
@@ -9417,9 +9417,11 @@ html[data-layout="stack"] #chat-messages::after {
    drops its composer air, keeps one field line and leaves the rest to the feed. While typing the composer keeps only
    its typing air, and the feed's end clears the measured composer: the newest line and its time rest just above it.
    The composer never rises above the bar's reading band: its staged files give way first (their strip scrolls). */
-body.keyboard-open :is(#chat-input-area, .chat-input-area) {
+body.keyboard-open :is(#page-chat, .chat-instance-panel) {
     --composer-typing-pad: var(--space-2);
     --composer-air: var(--composer-typing-pad);
+}
+body.keyboard-open :is(#chat-input-area, .chat-input-area) {
     padding-top: var(--composer-air);
     padding-bottom: var(--composer-typing-pad);
     max-height: calc(var(--vvh) - var(--chat-top-reserve, 56px));
@@ -9505,8 +9507,8 @@ body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-input-wrap {
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-text-row {
     padding-block: var(--space-2);
 }
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] { --composer-typing-pad: var(--space-1); }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] :is(#chat-input-area, .chat-input-area) {
-    --composer-typing-pad: var(--space-1);
     --message-field-max-height: calc(1.45em + 10px);
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap {
@@ -13128,6 +13130,7 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
    no edge (room_work.js), and its measured reserve stands alone. */
 :is(#page-chat, .chat-instance-panel) {
     --chat-input-reserve: max(92px, var(--chat-composer-height, 92px) + 16px);
+    --composer-air: 24px;  /* the composer's air above its capsule row, read by the composer and the feed's end reserve */
     --chat-top-reserve: max(var(--chat-header-reserve, 56px), var(--chat-header-bar, 56px) + var(--edge-reach, 0px));
 }
 /* Each side of a room is three nodes (page_header.js ROOM_EDGE_HTML, in the bar and in the composer's area; the bar's
