@@ -73,12 +73,12 @@ NEMO = _TEXT + """{{- bos_token -}}{%- for m in turns -%}{%- if m.role == 'user'
 
 @pytest.fixture(autouse=True)
 def _offline_and_unlearned(monkeypatch):
-    """No network for pricing, and no verdict from another test: each route learns here."""
+    """No network for pricing, and no record from another test: each route learns here."""
     monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", True, raising=False)
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_kw: {})
-    local_role_order._verdicts.clear()
+    local_role_order._records.clear()
     yield
-    local_role_order._verdicts.clear()
+    local_role_order._records.clear()
 
 
 def _renderer(source):
@@ -178,8 +178,8 @@ def _built_in(data_root, monkeypatch, source):
     monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(
         serving_context_evidence=evidence, measure_prepared_input=measure))
     client = LLMClient(api_key="unused")
-    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
-        completions=SimpleNamespace(create=create))))
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(  # the SDK's address keys the record
+        base_url="http://127.0.0.1:1/v1", chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
     return client, answers, counts
 
 
@@ -329,7 +329,7 @@ def test_the_qwen35_template_is_sent_the_ordinary_copy_once_on_every_local_lane(
     starts = _turns(tmp_path, monkeypatch)
     for lane, (sends, answers, *counts) in _lanes(monkeypatch, install_http, data_root, TEMPLATE, 400, starts).items():
         assert [answer[2] for answer in answers] == [200] * len(sends), lane
-        assert not local_role_order._verdicts and (lane != "built-in" or None not in counts[0]), lane
+        assert not local_role_order._records and (lane != "built-in" or None not in counts[0]), lane
         for (_turn, _rows, note, usage), (body, _shown, _status) in zip(sends, answers, strict=True):
             assert ALTERNATING_TURNS_KEY not in (usage.get("wire_layout") or {}), lane
             assert body["messages"][-1] == {"role": "user", "content": note}, lane
@@ -399,7 +399,7 @@ def test_only_a_refusal_before_generation_of_the_refused_shape_earns_one_more_se
         else:
             _main_send(rows)
     assert len(posts) == (1 if answer else 2)
-    assert refused.value.status_code == (401 if case == "401" else 400) and not local_role_order._verdicts
+    assert refused.value.status_code == (401 if case == "401" else 400) and not local_role_order._records
     assert is_size_refusal(refused.value) is (case in {"size", "the alternating copy past the window"})
     assert (refused.value.body == REPLY) is (case == "reply over the window")
     if case == "every copy refused":
@@ -420,7 +420,7 @@ def test_a_one_send_rail_still_reaches_the_alternating_copy_and_never_a_third(tm
     with ua.physical_attempt_limit(1):
         message, usage = _main_send(rows)
     assert message["content"] == "ok" and len(posts) == 2 and isinstance(usage["wire_layout"][ALTERNATING_TURNS_KEY], dict)
-    local_role_order._verdicts.clear()
+    local_role_order._records.clear()
     posts = _strict_v1(install_http, monkeypatch, lambda n: (400, ROLES))
     with ua.physical_attempt_limit(1), pytest.raises(openai.BadRequestError):
         _main_send(rows)
@@ -440,7 +440,7 @@ def test_the_built_in_model_sends_the_alternating_copy_only_on_its_own_count(tmp
         with pytest.raises(Exception, match="refused"):
             client._chat_local(copy.deepcopy(rows), TOOLS, max_tokens=4096, tool_choice="auto")
     assert counts == ([None, None] if case == "both copies refused" else [None]) and not answers
-    assert not local_role_order._verdicts
+    assert not local_role_order._records
 
 class _Refused(Exception):
     def __init__(self, status):
@@ -491,25 +491,164 @@ def test_a_refusal_before_generation_is_read_from_its_status_and_stream_facts_ne
     assert not refused(ended)
 
 
-def test_a_verdict_is_kept_for_its_route_a_bounded_time():
-    """Keyed by provider, address, model and serving instance: a reader that names fewer parts (the estimator) reads
-    the route by those; another instance's verdict goes, and none outlives its lifetime."""
+def test_the_record_is_one_exact_route_with_two_states_and_a_ten_minute_term(monkeypatch):
+    """The record (council S4, P): keyed by the handler, the normalized address and the route's exact model, each
+    named. A typed 4xx answered by the alternating copy, or the built-in model's two counts, confirm at once; a 5xx
+    or a stream's error frame leaves a provisional record that ordinary calls do not read and a one-send scope does;
+    a second such pair confirms it, its own ten minutes from then, never renewed by use; an accepted ordinary send
+    whose turns the alternation would change deletes it, one that is already alternating proves nothing."""
     import time
 
-    built_in = {"provider": "local", "local_dispatch_base_url": "http://127.0.0.1:1/v1", "resolved_model": "local-model",
-                "window_instance_id": "123"}
-    local_role_order.remember_alternating(built_in)
-    assert local_role_order.alternating_route(built_in)
-    assert local_role_order.alternating_route({"provider": "local", "base_url": ""})  # the estimator's target
-    assert not local_role_order.alternating_route({**built_in, "window_instance_id": "456"})
-    assert not local_role_order.alternating_route({**built_in, "resolved_model": "another"})
-    assert not local_role_order.alternating_route({"provider": "openai-compatible", "base_url": V1})
-    local_role_order.remember_alternating({**built_in, "window_instance_id": "456"})
-    key = ("local", "http://127.0.0.1:1/v1", "local-model", "456")
-    assert list(local_role_order._verdicts) == [key]
-    assert time.monotonic() + local_role_order._VERDICT_TTL_SEC - 5 < local_role_order._verdicts[key]
-    local_role_order._verdicts[key] = time.monotonic() - 1  # its lifetime over
-    assert not local_role_order.alternating_route({**built_in, "window_instance_id": "456"})
+    from ouroboros import transport_custody
+    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY
+    from ouroboros.llm_stream import ProviderStreamError
+
+    route = {"provider": "openai-compatible", "base_url": V1 + "/", "resolved_model": "strict"}
+    ok = {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+    rows = {"messages": [{"role": "user", "content": "task"}, {"role": "user", "content": "clock"}]}
+    read, remember, accepted = (local_role_order.alternating_route, local_role_order.remember_alternating,
+                                local_role_order.ordinary_accepted)
+    one_send = [False]
+    monkeypatch.setattr(transport_custody, "single_physical_send_active", lambda: one_send[0])
+    frame = ProviderStreamError({"error": {"message": "anything", "code": 400}})
+
+    remember(route, "/v1", _Refused(400))  # a typed 4xx: confirmed at once
+    assert read(route, "/v1") and read({**route, "base_url": V1}, "/v1")  # the address normalized
+    for other in ({**route, "resolved_model": "accepting"}, {**route, "base_url": "http://127.0.0.1:1/v1"}):
+        assert not read(other, "/v1")
+    assert not read(route, "ollama/chat") and not read(route, "local")  # another handler at the same address
+    remember({**route, "resolved_model": ""}, "/v1", _Refused(400))
+    assert len(local_role_order._records) == 1  # an unnamed part: no record
+    accepted(route, "/v1", {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]}, ok)
+    accepted({**route, "wire_layout": {ALTERNATING_TURNS_KEY: {}}}, "/v1", rows, ok)
+    accepted(route, "/v1", rows, {"error": {"message": "x"}})
+    assert read(route, "/v1")  # an unchanged turn order, an alternating copy and an error body prove nothing
+    accepted(route, "/v1", rows, ok)
+    assert not local_role_order._records
+
+    for refusal in (_Refused(500), frame):  # a 5xx, or a stream's error frame whatever code it names
+        local_role_order._records.clear()
+        remember(route, "/v1", refusal)
+        assert not read(route, "/v1") and local_role_order._records  # provisional: an ordinary call does not read it
+        one_send[0] = True
+        assert read(route, "/v1")  # where no repair send can follow it is read
+        one_send[0] = False
+        remember(route, "/v1", refusal)  # a second independent pair
+        assert read(route, "/v1")
+    key = next(iter(local_role_order._records))
+    expiry = local_role_order._records[key][0]
+    assert time.monotonic() + local_role_order._TERM_SEC - 5 < expiry and read(route, "/v1")
+    assert local_role_order._records[key][0] == expiry  # use never renews it
+    local_role_order._records[key] = (time.monotonic() - 1, True)  # its term over
+    assert not read(route, "/v1") and not local_role_order._records
+
+
+@pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
+def test_an_accepting_route_after_a_crash_answers_the_ordinary_copy_and_forgets(tmp_path, monkeypatch, install_http,
+                                                                                 data_root, lane):  # noqa: F811
+    """An accepting template whose runner crashed once (500, then the alternating copy taken): the provisional record
+    does not steer the next call, whose accepted ordinary send deletes it, so a second crash starts again from
+    nothing instead of confirming. Astra's sequence (users, status): (2, 500), (1, 200), (2, 200), (2, 500),
+    (1, 200), (2, 200)."""
+    rows = [{"role": "user", "content": "task"}]
+    crash = (1, 4)
+    if lane == "/v1":
+        posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(
+            500, json={"error": {"code": 500, "message": "runner stopped", "type": "server_error"}}) if n in crash else None)
+        statuses = []
+    else:
+        posts = []
+        server = OllamaHTTP(reply=lambda body: posts.append(body) or (httpx.Response(
+            500, json={"error": "model runner has unexpectedly stopped"}) if len(posts) in crash else completed()),
+            template_source="gguf_chat_template")
+        install_http(server)
+        _compatible_target(monkeypatch, OLLAMA)
+    for _call in range(4):
+        _send(rows)
+    statuses = [500 if n + 1 in crash else 200 for n in range(len(posts))]
+    assert [(_users(body), status) for body, status in zip(posts, statuses)] == [
+        (2, 500), (1, 200), (2, 200), (2, 500), (1, 200), (2, 200)], lane
+    assert not local_role_order._records
+
+
+@pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
+def test_a_provisional_record_is_read_in_a_one_send_scope(tmp_path, monkeypatch, install_http, data_root, lane):  # noqa: F811
+    """A 500 template's first pair leaves a provisional record; a one-send scope (a letter, a timeout repeat) that
+    follows sends the alternating copy at once, its one send answered, while an ordinary call still tries the
+    ordinary copy first."""
+    from ouroboros.transport_custody import single_physical_send
+
+    rows = _first_request(tmp_path, monkeypatch)
+    if lane == "/v1":
+        server = _V1(ALTERNATE, 500)
+        posts = server.answers
+    else:
+        server, posts = _native(ALTERNATE, 500)
+    install_http(server)
+    _compatible_target(monkeypatch, V1 if lane == "/v1" else OLLAMA)
+    _send(rows)
+    assert [status for *_rest, status in posts] == [500, 200]
+    with single_physical_send(lambda _reservation: None):
+        _send(rows)
+    assert [status for *_rest, status in posts] == [500, 200, 200], lane
+
+
+def test_a_named_go_template_neither_repairs_nor_reads_a_record(monkeypatch, install_http, data_root):  # noqa: F811
+    """Ollama names the template it chose (``/api/show`` ``template_source``): on a Go template neither the repair
+    nor a record of the same route applies (a record the route left before its template changed included); an
+    unnamed source is no such name."""
+    from ouroboros.llm_ollama_wire import names_go_template
+
+    server = OllamaHTTP(reply=lambda body: httpx.Response(500, json={"error": "runtime failure"}),
+                        template_source="go_template")
+    install_http(server)
+    target = _compatible_target(monkeypatch, OLLAMA)
+    local_role_order.remember_alternating({**target, "resolved_model": "mock-model"}, "ollama/chat", _Refused(400))
+    with pytest.raises(Exception):
+        _send([{"role": "user", "content": "task"}, {"role": "user", "content": "more"}])
+    assert len(server.posts) == 1 and _users(server.posts[0]) == 3  # the ordinary copy, once
+    assert names_go_template({"ollama_record": {"template_source": "go_template"}})
+    assert not names_go_template({"ollama_record": {}}) and not names_go_template({})
+
+
+@pytest.mark.parametrize("change", ["learned", "ended"])
+def test_no_estimate_and_no_start_walk_reads_the_record(tmp_path, monkeypatch, change):
+    """The estimator prices the ordinary copy and never reads the record (council S4, 5 of 5): a record alive leaves
+    every estimate as it was, and one learned or ended while the start walk runs, between its frame and its
+    projection, changes nothing and raises nothing."""
+    from ouroboros import context, context_fit
+    from ouroboros.context_measurement import estimate_context_prompt_tokens as estimate
+    from tests._context_fit_fixtures import _TASK
+    from tests._memory_view_context import world
+
+    route = {"provider": "openai-compatible", "base_url": V1, "resolved_model": "mock-model"}
+    rows = [{"role": "user", "content": "task"}, {"role": "user", "content": "clock"}]
+    ordinary = estimate(rows, TOOLS, provider="openai-compatible", base_url=V1)
+    local_role_order.remember_alternating(route, "/v1", _Refused(400))
+    assert estimate(rows, TOOLS, provider="openai-compatible", base_url=V1) == ordinary
+    env, memory, _rooms = world(tmp_path)
+    core = context._capture_context_core(env, memory, dict(_TASK), None, None)
+    evidence = SimpleNamespace(route_fp="r", status="asserted", stale=False, window_tokens=500_000)
+    resolved = {"model": "mock-model", "provider": "openai-compatible", "base_url": V1, "_resolved_target": dict(route)}
+
+    def plan():
+        return context._build_context_fit_plan(env, core, dict(_TASK), preferred_mode="max",
+                                               route_resolver=lambda *_a, **_kw: (resolved, evidence))
+
+    with_record = plan().projected_tokens_with_tools("max", TOOLS)
+    if change == "learned":
+        local_role_order._records.clear()
+    ratio = context_fit._route_calibration_ratio
+
+    def between(*args, **kwargs):  # the frame has sized the request; the projection has not read it yet
+        if change == "learned":
+            local_role_order.remember_alternating(route, "/v1", _Refused(400))
+        else:
+            local_role_order._records.clear()
+        return ratio(*args, **kwargs)
+
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", between)
+    assert plan().projected_tokens_with_tools("max", TOOLS) == with_record
 
 
 def _random_history(rng):
@@ -632,7 +771,7 @@ def test_a_one_send_scope_sends_once_and_its_refusal_is_the_servers(tmp_path, mo
 
     with single_physical_send(claim), pytest.raises(Exception) as refused:
         _send(rows, asynchronous=asynchronous)
-    assert len(posts) == 1 and len(claims) == 1 and not local_role_order._verdicts
+    assert len(posts) == 1 and len(claims) == 1 and not local_role_order._records
     assert not isinstance(refused.value, ua.UsageAccountingError) and _status_of(refused.value) == 400
 
 
@@ -668,7 +807,7 @@ def test_an_error_body_on_the_alternating_send_is_a_second_refusal(tmp_path, mon
                         httpx.Response(200, json=body) if n == 2 else None)
     with pytest.raises(Exception) as refused:
         _send(rows, asynchronous=asynchronous)
-    assert len(posts) == 2 and not local_role_order._verdicts
+    assert len(posts) == 2 and not local_role_order._records
     if second == "size":
         assert is_size_refusal(refused.value, any_status=True)
     else:
@@ -707,7 +846,7 @@ def test_a_refusal_that_shows_generation_or_names_another_cause_earns_no_second_
     with pytest.raises(Exception):
         _send(rows, stream="frame" in case or "stream" in case,
               max_tokens=100_000 if "budget" in case else 64)
-    assert len(posts) == 1 and not local_role_order._verdicts
+    assert len(posts) == 1 and not local_role_order._records
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -724,22 +863,21 @@ def test_a_second_send_that_began_its_answer_surfaces_its_own_failure(tmp_path, 
         500, json={"error": {"code": 500, "message": "template failed"}}) if n == 1 else _sse(chunk))
     with pytest.raises(Exception) as caught:
         _send(rows, asynchronous=asynchronous, stream=True)
-    assert len(posts) == 2 and not local_role_order._verdicts
+    assert len(posts) == 2 and not local_role_order._records
     assert (getattr(caught.value, "stream_receipt", None) or {}).get("model_output_received") is True
     assert classify_llm_exception(caught.value).retry_same_request is False
 
 
 @pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
 def test_a_5xx_teaches_the_route_only_when_it_meets_it_again(tmp_path, monkeypatch, install_http, data_root, lane):  # noqa: F811
-    """A 4xx refusal before generation answered by the alternating copy is a verdict at once; a 5xx or a stream's
-    error frame is no proof alone (Ollama and llama.cpp answer 500 for a runner's crash too): its call is sent the
-    alternating copy, so the round is not lost, but only the same answer met again within the verdict's term makes
-    the verdict. An accepting route after one transient 500 is sent the ordinary copy again on its next call; a
-    template that refuses with 500 costs one cheap refusal per verdict term."""
+    """A 4xx refusal before generation answered by the alternating copy confirms the record at once; a 5xx or a
+    stream's error frame is no proof alone (Ollama and llama.cpp answer 500 for a runner's crash too): its call is
+    sent the alternating copy, so the round is not lost, and the record stays provisional until a second such pair
+    confirms it. An accepting route after one transient 500 is sent the ordinary copy again on its next call (whose
+    success deletes the record); a template that refuses with 500 costs two cheap refusals per record term."""
     rows = _first_request(tmp_path, monkeypatch)
     for strict in (False, True):
-        local_role_order._verdicts.clear()
-        local_role_order._marks.clear()
+        local_role_order._records.clear()
         if lane == "/v1":
             server = _V1(ALTERNATE, 500) if strict else None
             posts = server.answers if strict else _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(
@@ -763,7 +901,7 @@ def test_a_5xx_teaches_the_route_only_when_it_meets_it_again(tmp_path, monkeypat
             _send(rows)
             sent.append(len(posts) - before)
         assert sent == ([2, 2, 1] if strict else [2, 1]), (lane, strict, sent)
-        assert bool(local_role_order._verdicts) is strict
+        assert bool(local_role_order._records) is strict
 
 
 def test_calls_sharing_one_bound_share_its_one_repair(install_http, monkeypatch, data_root):  # noqa: F811
@@ -816,47 +954,6 @@ def test_the_role_order_repair_keeps_a_wire_repair_already_made(tmp_path, monkey
     assert learned[0] == ["tools.cache_control"] and len(seen) == 4 and seen[-1] == (False, False)
 
 
-def test_native_ollama_offers_no_repair_on_a_go_template(monkeypatch, install_http, data_root):  # noqa: F811
-    """Ollama states the template it chose (``/api/show`` ``template_source``): a Go template joins turns itself, so
-    only the GGUF-template path is offered the alternating copy; a refused Go-template request goes out as before."""
-    server = OllamaHTTP(reply=lambda body: httpx.Response(500, json={"error": "runtime failure"}),
-                        template_source="go_template")
-    install_http(server)
-    _compatible_target(monkeypatch, OLLAMA)
-    with pytest.raises(Exception):
-        _send([{"role": "user", "content": "task"}])
-    assert len(server.posts) == 1 and not local_role_order._verdicts
-
-
-def test_a_rebuilt_ollama_tag_does_not_inherit_the_old_builds_verdict(monkeypatch, install_http, data_root):  # noqa: F811
-    """The native route's key names the build Ollama serves (the model digest of its record): a strict build's verdict
-    stays with it, and the accepting build pulled under the same tag is sent the ordinary copy."""
-    digest = ["old"]
-
-    def reply(body):
-        if digest[0] == "old" and _users(body) > 1:
-            return httpx.Response(400, json={"error": "conversation roles must alternate"})
-        return completed()
-
-    class Rebuilt(OllamaHTTP):
-        def __call__(self, request):
-            answer = super().__call__(request)
-            if request.url.path == "/api/ps":
-                document = answer.json()
-                document["models"][0]["digest"] = "sha256:" + digest[0]
-                return httpx.Response(200, json=document)
-            return answer
-
-    server = Rebuilt(reply=reply, template_source="gguf_chat_template")
-    install_http(server)
-    _compatible_target(monkeypatch, OLLAMA)
-    _send([{"role": "user", "content": "task"}])
-    assert len(server.posts) == 2 and local_role_order._verdicts
-    digest[0] = "new"
-    _send([{"role": "user", "content": "task"}])
-    assert len(server.posts) == 3 and _users(server.posts[-1]) == 2
-
-
 def test_the_built_in_model_chooses_by_the_counts_of_one_instance(monkeypatch, data_root):  # noqa: F811
     """Both counts and the verdict bind to the one serving instance they were made on: when the process answering the
     count changes between them, the new one's ordinary copy is counted before choosing, and an accepting new process
@@ -893,7 +990,7 @@ def test_the_built_in_model_chooses_by_the_counts_of_one_instance(monkeypatch, d
         with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)), \
                 sc.main_send_scope(POLICY, []):
             client._chat_local([{"role": "user", "content": "hello"}], None, max_tokens=64, tool_choice="auto")
-    assert not local_role_order._verdicts and [users for _pid, users in answers] == [2, 2]
+    assert not local_role_order._records and [users for _pid, users in answers] == [2, 2]
 
 
 @pytest.mark.parametrize("lane", ["/v1", "native Ollama", "built-in"])
@@ -1043,4 +1140,4 @@ def test_the_repair_and_its_verdict_reach_the_async_lanes(tmp_path, monkeypatch,
     for _call in range(2):
         _message, usage = _send(rows, asynchronous=True)
         assert isinstance(usage["wire_layout"][ALTERNATING_TURNS_KEY], dict)
-    assert [status for _body, _shown, status in answers] == [400, 200, 200] and local_role_order._verdicts
+    assert [status for _body, _shown, status in answers] == [400, 200, 200] and local_role_order._records

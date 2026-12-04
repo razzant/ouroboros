@@ -6,32 +6,34 @@ roles must alternate" when Main sends two user turns in a row (its task, then th
 right after tool results, and the server refuses the request before generation (400 or 500). Accepting templates
 take the ordinary copy, which keeps its bytes. Nothing here reads a model's name or an error's prose (BIBLE P5): a
 refusal before generation of a copy with that shape earns the same call ONE more send of the copy whose turns
-alternate (``llm_messages.alternating_turns``), the host's own repair (``llm_attempt.grant_host_repair_send``); its
-success is a verdict this process keeps for the route a bounded time (``alternating_route``), so the route's later
-calls, their counts and their estimates build that copy at once. A second refusal teaches nothing and the first
-error goes out as it would have, unless the alternating copy is past the window or its send began its answer
-(``role_order_unlearned``). The built-in model decides before sending, by its exact counts of both copies
-(``llm_local``). Council S4, three rounds, 5 of 5 (01.12.2026); its first review wave on #4770 (03.12.2026).
+alternate (``llm_messages.alternating_turns``), the host's own repair (``llm_attempt.grant_host_repair_send``). A
+second refusal teaches nothing and the first error goes out as it would have, unless the alternating copy is past
+the window or its send began its answer (``role_order_unlearned``). The built-in model decides before sending, by
+its exact counts of both copies (``llm_local``).
+
+One small record per route remembers a success of the alternating copy, so a strict route's next calls send that
+copy first (``alternating_route``, read by the three senders alone, never by an estimate or the history): its key is
+the handler, the address and the route's exact model; its value ``(expiry, confirmed)``, ten minutes from the
+confirmation, never renewed by use. A typed 4xx answered by the alternating copy, or the built-in model's two exact
+counts, confirm at once; a 5xx or a stream's error frame (a runner's crash answers so too) leaves a provisional record,
+read only where no repair send can follow (a one-send scope), and a second such pair confirms it. An accepted
+ordinary send whose turns the alternation would change deletes it (``ordinary_accepted``). Council S4, five seats,
+two rounds, 5 of 5 (04.12.2026).
 """
 
 from __future__ import annotations
 
 import time
-from collections import OrderedDict
 from threading import Lock
 from typing import Any, Dict, NoReturn, Optional, Tuple
 
 from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, alternating_turns
 from ouroboros.send_clock import alternating_layout
 
-# The verdict lives as long as ``llm_ollama``'s "not Ollama" one, from the success that proved it and never renewed
-# by use: a strict model swapped for an accepting one behind the same address is sent the ordinary copy again then.
-_VERDICT_TTL_SEC = 600.0
-_verdicts: "OrderedDict[Tuple[str, str, str, str], float]" = OrderedDict()  # route identity -> monotonic expiry
-# A route whose 5xx or stream error frame the alternating copy answered once (``remember_alternating``): alone no
-# proof, since Ollama and llama.cpp answer 500 for a runner's crash too; met again within a verdict's term, the verdict.
-_marks: "OrderedDict[Tuple[str, str, str, str], float]" = OrderedDict()
-_verdicts_lock = Lock()
+_TERM_SEC = 600.0  # as ``llm_ollama``'s "not Ollama" verdict: a model swapped behind one address and name is sent
+# the ordinary copy again at the latest one term after the confirmation
+_records: Dict[Tuple[str, str, str], Tuple[float, bool]] = {}  # (handler, address, model) -> (expiry, confirmed)
+_records_lock = Lock()
 # No refusal of the template: auth, payment, a missing route or method, a proxy, a timeout, a conflict, a size, a
 # media type, a rate limit, a server that implements no such request, a gateway.
 _NOT_TEMPLATE_REFUSALS = frozenset({401, 402, 403, 404, 405, 407, 408, 409, 413, 415, 425, 429, 501, 502, 503, 504})
@@ -43,56 +45,57 @@ _OTHER_CAUSE_TYPES = frozenset({"rate_limit_error", "rate_limit_exceeded", "insu
                                 "not_found_error", "overloaded_error", "timeout_error"})
 
 
-def _identity(target: Dict[str, Any]) -> Tuple[str, str, str, str]:
-    """``(provider, endpoint, resolved model, serving instance)``; a part the target does not know is ``""``. The
-    instance is the serving process (``window_instance_id``) or, on native Ollama, the build its record names (the
-    model digest), so a tag rebuilt under the same name inherits no verdict."""
+def _key(target: Dict[str, Any], handler: str) -> Optional[Tuple[str, str, str]]:
+    """``(handler, normalized address, the route's exact model)``, each part named, else no key and no record."""
     from ouroboros.request_wire_contract import normalize_endpoint
 
     address = target.get("local_dispatch_base_url") or target.get("base_url")
-    record = target.get("ollama_record") if isinstance(target.get("ollama_record"), dict) else {}
-    return (str(target.get("provider") or "").strip().lower(), normalize_endpoint(address) if address else "",
-            str(target.get("resolved_model") or ""), str(target.get("window_instance_id") or record.get("digest") or ""))
+    key = (handler, normalize_endpoint(address) if address else "", str(target.get("resolved_model") or ""))
+    return key if all(key) else None
 
 
-def _same(known: Tuple[str, ...], asked: Tuple[str, ...]) -> bool:
-    """One route, read by the parts both name (an estimate that names fewer parts reads the route by those)."""
-    return known[0] == asked[0] and all(not a or not b or a == b for a, b in zip(known[1:], asked[1:]))
+def _record(key: Optional[Tuple[str, str, str]]) -> Optional[bool]:
+    """The live record's ``confirmed`` (an expired one goes), else None."""
+    with _records_lock:
+        expiry, confirmed = _records.get(key, (0.0, False))
+        if expiry <= time.monotonic():
+            _records.pop(key, None)
+            return None
+        return confirmed
 
 
-def alternating_route(target: Dict[str, Any]) -> bool:
-    """Whether this route's server refused the ordinary copy's turn order and took the alternating copy, within
-    the verdict's lifetime."""
-    asked, now = _identity(target), time.monotonic()
-    with _verdicts_lock:
-        return any(expiry > now and _same(known, asked) for known, expiry in _verdicts.items())
+def alternating_route(target: Dict[str, Any], handler: str) -> bool:
+    """Whether this call's first copy is the alternating one: a confirmed record, or a provisional one where no repair
+    send can follow (``transport_custody.single_physical_send_active``)."""
+    from ouroboros.transport_custody import single_physical_send_active
+
+    confirmed = _record(_key(target, handler))
+    return bool(confirmed) or confirmed is not None and single_physical_send_active()
 
 
-def _keep(store: "OrderedDict[Tuple[str, str, str, str], float]", key: Tuple[str, str, str, str], now: float) -> None:
-    store[key] = now + _VERDICT_TTL_SEC
-    store.move_to_end(key)
-    while len(store) > 128:
-        store.popitem(last=False)
-
-
-def remember_alternating(target: Dict[str, Any], refusal: Optional[BaseException] = None) -> None:
-    """Keep the verdict of a success of the alternating copy for this route; another instance's goes. ``refusal``:
-    the one that copy answered. A 4xx is the template's at once (as is a count the formatter refused: None); a 5xx or
-    a stream's error frame makes the verdict only when this route met one before within a verdict's term (a mark),
-    so an accepting route after one crashed runner is sent the ordinary copy again on its next call, and a template
-    that refuses with 500 costs one cheap refusal per verdict term."""
+def remember_alternating(target: Dict[str, Any], handler: str, refusal: Optional[BaseException] = None) -> None:
+    """A success of the alternating copy after ``refusal`` (None: the built-in model's two counts): a typed 4xx
+    confirms at once; a 5xx or a stream's error frame leaves a provisional record, or confirms one already there."""
     from ouroboros.llm_stream import ProviderStreamError
 
-    known, now = _identity(target), time.monotonic()
-    status = _status(refusal) if refusal is not None else None
+    key, status = _key(target, handler), _status(refusal)
     definite = refusal is None or not isinstance(refusal, ProviderStreamError) and type(status) is int and status < 500
-    with _verdicts_lock:
-        if not definite and not (_marks.pop(known, 0.0) > now):
-            _keep(_marks, known, now)
-            return
-        for other in [key for key in _verdicts if key[:3] == known[:3]]:
-            _verdicts.pop(other)
-        _keep(_verdicts, known, now)
+    if key is not None:
+        confirmed = definite or _record(key) is not None
+        with _records_lock:
+            _records[key] = (time.monotonic() + _TERM_SEC, confirmed)
+
+
+def ordinary_accepted(target: Dict[str, Any], handler: str, sent: Any, response: Any) -> None:
+    """An accepted ordinary send (``response`` no error body, no error finish) of turns the alternation would
+    change: the server takes them, so the route's record goes. A copy already alternating proves nothing."""
+    from ouroboros._usage_response import _plain, _response_failed
+
+    rows = sent.get("messages") if isinstance(sent, dict) else None
+    if (_records and not alternating_layout(target) and isinstance(rows, list) and not _response_failed(_plain(response))
+            and alternating_turns(rows)[0] is not rows and (key := _key(target, handler)) is not None):
+        with _records_lock:
+            _records.pop(key, None)
 
 
 def _status(error: Any) -> Any:
@@ -199,7 +202,7 @@ def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any
     """The alternating copy for the one more send ``role_order_refused`` grants, its fact on the per-call target,
     else None. Built from the refused send's registered wire source with the repairs already applied to it kept
     (``request_wire_recovery.rebind_registered_source``), else from the ladder's ``candidate``; joined at the stage
-    a verdict's send joins it (the send copy's rows), its line stamped as on a copy just built (``fresh_source``: the
+    a recorded route's send joins it (the send copy's rows), its line stamped as on a copy just built (``fresh_source``: the
     person's quote of a line stays text), which the send then refreshes."""
     from ouroboros.request_wire_recovery import rebind_registered_source
     from ouroboros.send_clock import split_clock_note, stamp_clock_note
@@ -221,7 +224,7 @@ def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any
 
 
 def role_order_unlearned(target: Dict[str, Any], first: BaseException, second: BaseException) -> NoReturn:
-    """The alternating copy's send failed: no verdict, the target keeps no alternating fact. The first refusal goes
+    """The alternating copy's send failed: no record, the target keeps no alternating fact. The first refusal goes
     out as it would have, the second as its cause, only when the second is a refusal confirmed before generation;
     a second that states a size (the copy the template takes, or its reply, is past the window: ``_states_size``)
     goes out itself, the one fact a smaller request can answer, and so does one whose send began its answer, was
@@ -248,8 +251,8 @@ def body_refusal(response: Any, error: Dict[str, Any]) -> BaseException:
 
 
 def alternating_sent(target: Dict[str, Any], refusal: BaseException, execute: Any) -> Any:
-    """``execute()``'s send of the alternating copy, once: its success is the route's verdict (``refusal`` decides
-    when: ``remember_alternating``); its failure goes out as ``role_order_unlearned`` says. An accounting refusal
+    """``execute()``'s send of the alternating copy, once: its success is the route's record on native Ollama (``refusal``
+    decides which: ``remember_alternating``); its failure goes out as ``role_order_unlearned`` says. An accounting refusal
     (no send, a precondition) is its own."""
     from ouroboros.usage_accounting import UsageAccountingError
 
@@ -259,7 +262,7 @@ def alternating_sent(target: Dict[str, Any], refusal: BaseException, execute: An
         raise
     except Exception as second:
         role_order_unlearned(target, refusal, second)
-    remember_alternating(target, refusal)
+    remember_alternating(target, "ollama/chat", refusal)
     return response
 
 
@@ -273,5 +276,5 @@ async def alternating_sent_async(target: Dict[str, Any], refusal: BaseException,
         raise
     except Exception as second:
         role_order_unlearned(target, refusal, second)
-    remember_alternating(target, refusal)
+    remember_alternating(target, "ollama/chat", refusal)
     return response

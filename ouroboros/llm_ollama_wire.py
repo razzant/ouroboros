@@ -189,9 +189,20 @@ def image_context(payload, urls):
     return {**payload, "messages": rows}
 
 
+GGUF_TEMPLATE = "gguf_chat_template"  # the record's ``template_source`` on the one path a turn order is refused
+
+
+def names_go_template(target):
+    """Whether the route's record names a template source other than a GGUF's Jinja one (a Go template joins turns
+    itself): no repair and no record read there. An unnamed source (Ollama before ``/api/show`` named it, or a
+    record saved before) is no such name."""
+    source = (target.get("ollama_record") or {}).get("template_source")
+    return source is not None and source != GGUF_TEMPLATE
+
+
 def native_copy(target, messages, image_urls=None, alternating=None):
     """``(projected messages, native rows)`` this lane sends for ``messages``: the local system projection (its
-    insertion fact on ``target``'s ``wire_layout``), each row native and, where the route's verdict asks (or
+    insertion fact on ``target``'s ``wire_layout``), each row native and, where the route's record asks (or
     ``alternating``), each image paired with the text before it and the turns alternating, the fact beside
     (``local_role_order``)."""
     from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, alternating_turns, project_local_system_prefix
@@ -201,7 +212,8 @@ def native_copy(target, messages, image_urls=None, alternating=None):
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's notice
     if moved:  # the per-call target carries the shape into usage (``llm_ollama._result``)
         target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
-    strict = alternating_route(target) if alternating is None else alternating
+    strict = alternating if alternating is not None else not names_go_template(target) and alternating_route(
+        target, "ollama/chat")
     rows = native_messages(messages, image_urls, notice=notice, paired=strict)
     if strict:
         rows, fact = alternating_turns(rows)
@@ -212,7 +224,7 @@ def native_copy(target, messages, image_urls=None, alternating=None):
 def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                 *, stream, response_format, window, image_urls=None, alternating=None):
     """``alternating``: send the copy a strict template accepts (a Jinja template Ollama took from a GGUF refused the
-    ordinary one, ``local_role_order``); None asks the route's verdict. Go templates join turns themselves."""
+    ordinary one, ``local_role_order``); None asks the route's record. Go templates join turns themselves."""
     from ouroboros.llm_attempt import bound_reply_allowance
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
     messages, rows = native_copy(target, messages, image_urls, alternating)

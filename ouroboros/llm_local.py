@@ -23,7 +23,7 @@ from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, DISPLAY_KEY, alternating_turns, normalize_replayed_tool_call_arguments,
     project_local_system_prefix,
 )
-from ouroboros.local_role_order import alternating_route, remember_alternating
+from ouroboros.local_role_order import alternating_route, ordinary_accepted, remember_alternating
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -205,7 +205,7 @@ class _LocalLaneMixin:
         candidate's serving facts are bound to that endpoint: a count from a manager
         listening elsewhere stays uncertain rather than describing another server.
         ``alternating``: the folded copy whose turns a strict template accepts
-        (``llm_messages.alternating_turns``); None asks this instance's verdict."""
+        (``llm_messages.alternating_turns``); None asks the route's record (``local_role_order``)."""
         messages, moved, notice = project_local_system_prefix(self._normalize_system_message_placement(messages))  # before the count
         clean_messages = normalize_replayed_tool_call_arguments(
             self._strip_openrouter_roundtrip_metadata(
@@ -256,7 +256,7 @@ class _LocalLaneMixin:
         if base_url:
             target["local_dispatch_base_url"] = str(base_url)
         layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
-        if alternating_route(target) if alternating is None else alternating:
+        if alternating_route(target, "local") if alternating is None else alternating:
             kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages)
         if layout:
             target["wire_layout"] = layout
@@ -290,6 +290,8 @@ class _LocalLaneMixin:
         evidence = (measure_input(candidate, expected_port=endpoint_port)
                     if callable(measure_input) and endpoint_port is not None
                     else measure_input(candidate) if callable(measure_input) else None)
+        if isinstance(evidence, dict) and evidence.get("process_id"):  # the process that really answered this count
+            target["local_count_process_id"] = str(evidence["process_id"])
         if not (isinstance(evidence, dict) and evidence.get("supported")):
             target["local_input_unmeasured"] = str(evidence.get("reason") or "") if isinstance(evidence, dict) else ""
             return candidate
@@ -331,6 +333,9 @@ class _LocalLaneMixin:
             carry_template_effort(payload, reasoning_effort)
             return target, payload
 
+        def counted_by(counted):
+            return counted.get("local_count_process_id") or counted.get("window_instance_id")
+
         target, payload = prepared()
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with measurement_slot(target, wait=queued) as admitted:
@@ -344,17 +349,17 @@ class _LocalLaneMixin:
                 strict_target, strict = prepared(alternating=True)
                 strict = self._finalize_local_candidate(strict_target, stamp_clock_note(strict, alternating=True,
                                                                                          fresh_source=True))
-                if strict_target.get("window_instance_id") != target.get("window_instance_id"):
-                    # Another process answered the second count: both counts and the verdict bind to one
+                if counted_by(strict_target) != counted_by(target):
+                    # Another process answered the second count: both counts and the record bind to one
                     # instance, so its own ordinary copy is counted before the choice.
-                    target, payload = prepared()
+                    target, payload = prepared(alternating=False)
                     candidate = self._finalize_local_candidate(
                         target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True))
-                    if strict_target.get("window_instance_id") != target.get("window_instance_id") or not str(
+                    if counted_by(strict_target) != counted_by(target) or not str(
                             target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed"):
                         return target, candidate
                 if strict_target.get("local_input_measurement"):
-                    remember_alternating(strict_target)
+                    remember_alternating(strict_target, "local")
                     return strict_target, strict
             return target, candidate
 
@@ -452,5 +457,6 @@ class _LocalLaneMixin:
             usage["response_finish_reason"] = finish_reason.strip()[:64]
         from ouroboros.llm_attempt import attach_processing_receipt
 
+        ordinary_accepted(local_target, "local", candidate, resp_dict)  # after a real generation, never a count
         attach_processing_receipt(local_target, usage)
         return msg, usage

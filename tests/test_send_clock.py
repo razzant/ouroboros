@@ -613,7 +613,7 @@ def test_the_forced_final_prices_the_alternating_copy_its_route_sends(monkeypatc
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_kw: {})
     install_http(LlamaCppHTTP())
     target = _compatible_target(monkeypatch, "http://127.0.0.1:18080/v1")
-    local_role_order.remember_alternating(target)
+    local_role_order.remember_alternating(target, "/v1")
     captured = {}
 
     def execute(request, send, before_dispatch):
@@ -638,7 +638,7 @@ def test_the_forced_final_prices_the_alternating_copy_its_route_sends(monkeypatc
             except _Captured:
                 pass
     finally:
-        local_role_order._verdicts.clear()
+        local_role_order._records.clear()
     actual = captured["request"]
     assert actual.candidate_raw_sha256 != admitted.candidate_raw_sha256
     assert actual.candidate_clock_free_sha256 == admitted.candidate_clock_free_sha256 is not None

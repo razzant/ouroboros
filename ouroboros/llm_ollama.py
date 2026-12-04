@@ -30,9 +30,9 @@ from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.llm_ollama_policy import load_version, record_window, thinking_mode_from_show
 from ouroboros.llm_ollama_policy import native_target_key as _identity
 from ouroboros.llm_ollama_wire import (  # noqa: F401 - error classes are this module's public names
-    OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, native_error_body, payload_for)
+    OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, names_go_template, native_error_body, payload_for)
 from ouroboros.llm_stream import ProviderStreamError
-from ouroboros.local_role_order import alternating_sent, alternating_sent_async, role_order_refused
+from ouroboros.local_role_order import alternating_sent, alternating_sent_async, ordinary_accepted, role_order_refused
 from ouroboros.server_window import _positive, ollama_load, ollama_model_maximum, private_host, server_root
 
 
@@ -52,7 +52,6 @@ _identity_lock = Lock()
 _REJECTION_TTL_SEC = 600.0
 _REPLACED = {"protocol": "openai-compatible", "replaced": "ollama"}
 _SHOW_FIELDS = {"details": dict, "model_info": dict, "capabilities": list, "modelfile": str, "template": str}
-_GGUF_TEMPLATE = "gguf_chat_template"  # the record's ``template_source`` on the one path a turn order is refused
 #: The ``/v1`` verdict a read left for the one physical send that follows it (``limit_compatible_send``).
 _VERDICT = "route_verdict"
 #: The accounting wait generation at preparation; a later wait entry expires the verdict.
@@ -268,7 +267,7 @@ def _metadata(target, path, body=None):
 
 def _model_record(shown, digest, version):
     """``template_source``: the template Ollama chose (``/api/show``): only a GGUF's Jinja one may refuse a turn
-    order (``_GGUF_TEMPLATE``); a Go template joins turns itself."""
+    order (``llm_ollama_wire.GGUF_TEMPLATE``); a Go template joins turns itself."""
     from ouroboros.utils import utc_now_iso
     source = {"template_source": shown["template_source"]} if isinstance((shown or {}).get("template_source"), str) else {}
     return {"protocol": "ollama", "version": version, "source": "/api/version+/api/ps+/api/show",
@@ -617,7 +616,7 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
     return _prepare(target, messages, tools, effort, max_tokens, "auto", None, stream, None, window)[1]
 
 
-def _result(response, target):
+def _result(response, target, payload):
     from ouroboros.llm_attempt import attach_processing_receipt
     from ouroboros.llm_local import split_message_reasoning
     split_message_reasoning(response["choices"][0]["message"])
@@ -633,6 +632,7 @@ def _result(response, target):
     if isinstance(target.get("wire_layout"), dict):
         usage["wire_layout"] = dict(target["wire_layout"])
     attach_processing_receipt(target, usage)
+    ordinary_accepted(target, "ollama/chat", payload, response)  # a strict route's record ends (``local_role_order``)
     return response["choices"][0]["message"], usage
 
 
@@ -871,8 +871,7 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
         try:
             response = execute()
         except Exception as error:  # a Jinja template from a GGUF may refuse the turn order (``local_role_order``)
-            if (target.get("ollama_record") or {}).get("template_source") != _GGUF_TEMPLATE or not role_order_refused(
-                    target, payload, error):
+            if names_go_template(target) or not role_order_refused(target, payload, error):
                 raise
             payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                         temperature, stream, response_format, window, alternating=True)
@@ -882,7 +881,7 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             close_after_model_send(client)
         except httpx.RequestError:
             log.debug("Ollama client close failed after the send ended", exc_info=True)
-    return _result(response, target)
+    return _result(response, target, payload)
 
 
 async def chat_ollama_async(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature=None, *,
@@ -944,8 +943,7 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
         try:
             response = await execute()
         except Exception as error:  # as ``chat_ollama``
-            if (target.get("ollama_record") or {}).get("template_source") != _GGUF_TEMPLATE or not role_order_refused(
-                    target, payload, error):
+            if names_go_template(target) or not role_order_refused(target, payload, error):
                 raise
             payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                         temperature, stream, response_format, window, alternating=True)
@@ -955,4 +953,4 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
             await aclose_after_model_send(client)
         except httpx.RequestError:
             log.debug("Ollama client close failed after the send ended", exc_info=True)
-    return _result(response, target)
+    return _result(response, target, payload)

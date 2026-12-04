@@ -22,7 +22,9 @@ from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import _plain, failed_chat_completion_shows_work, provider_body_error, refusal_failure_payload
 from ouroboros.llm_ollama import limit_compatible_send
-from ouroboros.local_role_order import body_refusal, remember_alternating, role_order_retry, role_order_unlearned
+from ouroboros.local_role_order import (
+    body_refusal, ordinary_accepted, remember_alternating, role_order_retry, role_order_unlearned,
+)
 
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -550,6 +552,7 @@ class _RecoveryLadderMixin:
                 # Only a generated answer means the model read this send; a body error read nothing.
                 note_replay_omission(replayed and _response_body_error(self, result) is None
                                      and not self._has_replayed_reasoning_metadata(candidate.get("messages") or []))
+                ordinary_accepted(target, "/v1", candidate, result)  # a strict route's record ends (``local_role_order``)
                 return result
             except UsageAccountingError as exc:
                 # Admission failure cannot leave its disclosure for a later call.
@@ -619,7 +622,7 @@ class _RecoveryLadderMixin:
                             # an error body answering the alternating copy is its refusal in another form
                             role_order_unlearned(target, role_order, body_refusal(current_response, refused))
                         if role_send:
-                            remember_alternating(target, role_order)
+                            remember_alternating(target, "/v1", role_order)
                 if current_failure is not None:
                     raise current_failure
                 return current_response
@@ -760,6 +763,7 @@ class _RecoveryLadderMixin:
                 # Only a generated answer means the model read this send; a body error read nothing.
                 note_replay_omission(replayed and _response_body_error(self, result) is None
                                      and not self._has_replayed_reasoning_metadata(candidate.get("messages") or []))
+                ordinary_accepted(target, "/v1", candidate, result)  # a strict route's record ends (``local_role_order``)
                 return result
             except UsageAccountingError as exc:
                 # Sync-driver parity: central UAE discard (triad r4).
@@ -828,7 +832,7 @@ class _RecoveryLadderMixin:
                             # an error body answering the alternating copy is its refusal in another form
                             role_order_unlearned(target, role_order, body_refusal(current_response, refused))
                         if role_send:
-                            remember_alternating(target, role_order)
+                            remember_alternating(target, "/v1", role_order)
                 if current_failure is not None:
                     raise current_failure
                 return current_response

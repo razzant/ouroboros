@@ -381,7 +381,7 @@ class _OpenAICompatibleLaneMixin:
                             _msg["reasoning_content"] = ""
             from ouroboros.local_role_order import alternating_route
 
-            if local and alternating_route(target):  # a strict template's turn order (``local_role_order``), joined
+            if local and alternating_route(target, "/v1"):  # a strict template's turn order (``local_role_order``), joined
                 # on these rows as its first repair joins them, so a turn already answered keeps its bytes
                 clean_messages, fact = alternating_turns(clean_messages)
                 target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
