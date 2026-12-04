@@ -728,7 +728,8 @@ def test_an_owner_that_never_leaves_the_lock_keeps_the_child_unconfirmed_at_the_
     """Fail-closed at the end of the wait: another owner holds the handle's witness lock and never leaves (before the
     stop's confirming read, or before its retirement). The stop waits for that lock once, for what its deadline still
     allows and not past it; then the tree is unknown: named, kept in the registry, its witness still held, nothing
-    settled, never an exit."""
+    settled, never an exit. Nobody else waits for that owner: the late probe, a stop without a deadline (Panic's
+    settle pass) and Panic's request are refused at once, and the first two name the child."""
     child = _ended_child(registry)
     witness = _Witness(monkeypatch, child, step_in_after=0 if owner.startswith("inside") else 1)
     budget = 0.5
@@ -744,6 +745,12 @@ def test_an_owner_that_never_leaves_the_lock_keeps_the_child_unconfirmed_at_the_
         [waited] = [wait for wait in witness.waits if wait]
         assert 0 < waited <= budget, "its one wait was what the deadline still allowed, not more"
         assert returned - deadline < 30, "watchdog: nothing kept it past the deadline"
+        asks = len(witness.waits)
+        assert shell_process.unsettled_tracked_children() == report, "the late probe names it"
+        assert shell_process.kill_all_tracked_subprocesses() == report, "so does a stop that has no deadline"
+        [receipt] = shell_process.kill_all_tracked_subprocesses(request_only=True)
+        assert receipt["requested"] is False, "Panic's request is refused, never queued"
+        assert len(witness.waits) >= asks + 3 and not any(witness.waits[asks:]), "each asked, and none of them waited"
     finally:
         witness.leave()
 
