@@ -1396,6 +1396,63 @@ def test_a_qwen_call_goes_back_with_its_parameters_and_the_next_prompt_continues
         assert "<function=read_file>\n</function>" in target  # what the target hands these presets' model
 
 
+# Review qr-r3, Astra section 2: a template that guards a call with Jinja's ordinary truth test and prints parameters
+# only from a mapping. Its control render drops the text's value and shows the object's, so every call goes as an
+# object; an empty one is false, and the whole call would vanish.
+_GUARDED = """{%- for m in messages -%}
+{%- if m.role == 'user' -%}{{ '[user]' + m.content }}
+{%- elif m.role == 'assistant' -%}
+{%- for call in m.tool_calls or [] -%}
+{%- set args = call.function.arguments -%}
+{%- if args -%}
+{{- '<tool_call>\\n<function=' + call.function.name + '>\\n' -}}
+{%- if args is mapping -%}
+{%- for key, value in args.items() -%}
+{{- '<parameter=' + key + '>\\n' + value|string + '\\n</parameter>\\n' -}}
+{%- endfor -%}
+{%- endif -%}
+{{- '</function>\\n</tool_call>' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- elif m.role == 'tool' -%}{{ '[result]' + m.content }}
+{%- endif -%}
+{%- endfor -%}"""
+
+
+@pytest.mark.parametrize("name", ["guarded", *_DROPPED_ON_TEXT])
+def test_a_call_without_arguments_goes_back_as_text_on_a_switched_template(tmp_path, monkeypatch, name):
+    """``memory_map()`` and ``codebase_health()`` are real tools without parameters. On a template whose control
+    switched it to objects, such a call keeps its ``"{}"``: the guarded template still names each one (two different
+    histories stay two requests) and a mixed turn shows both calls and the parameter; the reference presets render it
+    exactly as the target does, and a call with arguments still with them."""
+    from ouroboros.local_model_server import served_formatter_call
+
+    path = QWEN_TEMPLATES.get(name) or tmp_path / "guarded.jinja"
+    if name == "guarded":
+        path.write_text(_GUARDED, encoding="utf-8")
+    render = _vendor_render(path)
+    xml = {"memory_map": "<tool_call>\n<function=memory_map>\n</function>\n</tool_call>",
+           "codebase_health": "<tool_call>\n<function=codebase_health>\n</function>\n</tool_call>",
+           "read_file": "<tool_call>\n<function=read_file>\n<parameter=path>\n/x\n</parameter>\n</function>\n</tool_call>"}
+    tools = [_tool("memory_map"), _tool("codebase_health"), _tool("read_file", {"path": {"type": "string"}})]
+    start = [{"role": "user", "content": "Inspect."}]
+    served, target = {}, {}
+    for turn in (["memory_map"], ["codebase_health"], ["memory_map", "read_file"]):
+        ask = _local_lane(tmp_path, monkeypatch, ["\n".join(xml[call] for call in turn), "Done."], template=path)
+        message, _payload = ask(start, tools, effort="none")
+        assert [call for call, _arguments in _calls(message)] == turn
+        results = [{"role": "tool", "tool_call_id": call["id"], "content": "OK"} for call in message["tool_calls"]]
+        _message, payload = ask([*start, message, *results], tools, effort="none")
+        vendor = _as_the_vendor_reads(payload)
+        served[turn[0] if len(turn) == 1 else "mixed"] = served_formatter_call(render)(None, **vendor)
+        target[turn[0] if len(turn) == 1 else "mixed"] = _the_targets_formatter_call(render)(None, **vendor)
+    for call in ("memory_map", "codebase_health"):
+        assert "<function=" + call + ">" in served[call]
+        assert (served[call] == target[call]) if name != "guarded" else (xml[call] in served[call])
+    assert served["memory_map"] != served["codebase_health"]
+    assert "<function=memory_map>" in served["mixed"] and "<parameter=path>\n/x\n</parameter>" in served["mixed"]
+
+
 _READ_FILE_XML = "<tool_call>\n<function=read_file>\n<parameter=path>\n/x\n</parameter>\n</function>\n</tool_call>"
 _READ_FILE_JSON = '<tool_call>\n{"name": "read_file", "arguments": {"path": "/x", "limit": 3}}\n</tool_call>'
 _N1 = "The test expects <|tool_call>call:get_time{}<tool_call|> to be read as a call; I'll open the file."

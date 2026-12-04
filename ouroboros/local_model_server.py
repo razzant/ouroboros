@@ -69,7 +69,9 @@ def object_tool_arguments(messages: Any, *, read_as_gemma4: bool = False, every:
     Hugging Face chat templates may iterate a call's arguments (``tool_call.arguments|items`` in Qwen3.5 and later);
     on text that fails, so the second round of every tool task would. Text that is not a JSON object stays.
     ``read_as_gemma4`` converts only the calls the built-in Gemma 4 reader read (the ids it issues,
-    ``local_reply_grammar.is_gemma4_call_id``), or with ``every`` all calls, into ``ReplayedArguments``."""
+    ``local_reply_grammar.is_gemma4_call_id``), or with ``every`` all calls, into ``ReplayedArguments``; with
+    ``every`` a call without arguments not read by that reader stays ``"{}"``: ``if arguments`` keeps it, an empty
+    object would hide the whole call."""
     if not isinstance(messages, list):
         return messages
     converted = []
@@ -85,7 +87,7 @@ def object_tool_arguments(messages: Any, *, read_as_gemma4: bool = False, every:
                         parsed = json.loads(arguments)
                     except (ValueError, RecursionError):  # nesting past the decoder's depth stays text
                         parsed = None
-                    if isinstance(parsed, dict):
+                    if isinstance(parsed, dict) and (not every or parsed or is_gemma4_call_id(call.get("id"))):
                         value = ReplayedArguments(parsed, arguments) if read_as_gemma4 else parsed
                         call = {**call, "function": {**function, "arguments": value}}
                 fixed.append(call)
@@ -150,7 +152,7 @@ def served_formatter_call(render):
     """The Jinja formatter call this server makes: messages rendered as given and, only if the template fails on them,
     again with object arguments: a template that prints the text keeps it, one that needs a mapping gets one
     (measurement too). A template that prints a call's arguments only as an object (``_text_drops_arguments``) gets
-    every call first as its object (``ReplayedArguments``), as the text only if it fails on that.
+    every call with arguments first as its object (``ReplayedArguments``), as the text only if it fails on that.
 
     A call the built-in Gemma 4 reader read goes first as its object (``ReplayedArguments``): Gemma 4's template writes
     an object in the notation its model wrote (``call:read_file{path:<|"|>/x<|"|>}``), so the next prompt continues
