@@ -1361,6 +1361,7 @@ def build_context_fit_plan(
     governance = {form: _governance_blocks(env, core, mode=form) for form in ("max", "low")}
     from ouroboros.capability_evidence import evidence_model_route, window_evidence
     from ouroboros.memory_view import start_room, view_role
+    from ouroboros.model_slots import served_work_role
     from ouroboros.tool_policy import select_tool_schemas
     from ouroboros.tools.tool_discovery import restore_text_schema_source
     from ouroboros.window_learning import fresh_route_tool_frames
@@ -1400,6 +1401,7 @@ def build_context_fit_plan(
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
         """What the start walk reads of one route answer: reserves, the window record, the density and the request's shape."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
+        forms.model_role = served_work_role(meta, str(route.get("model_role") or "main"))  # its counts' switch (r31)
         provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
         api = resolved_api_surface(route)
         priced = {}

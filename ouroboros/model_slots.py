@@ -345,6 +345,15 @@ def send_processing_preference(task_metadata: object, model: str, use_local: boo
         route=lambda: route_binding(str(model or ""), bool(use_local), role, overrides=overrides))
 
 
+def served_work_role(task_metadata: object, role: str) -> str:
+    """The role whose work a send of ``role`` serves: a fallback row's (``fallback:N``) is the work's own binding (a
+    legacy record's: Main), any other is itself; the built-in lane's template switch follows it (``llm_local``)."""
+    if not str(role or "").startswith("fallback:"):
+        return str(role or "")
+    admitted = task_model_binding({"task_metadata": task_metadata})[0]
+    return "main" if admitted.startswith("fallback:") else admitted
+
+
 def send_processing_options(task_metadata: object, model: str, use_local: bool, role: str, *,
                             overrides: dict | None = None) -> dict:
     """Request options for one send. The API condition is checked on the exact target, not one resolved earlier.
@@ -356,8 +365,7 @@ def send_processing_options(task_metadata: object, model: str, use_local: bool, 
     tier = send_processing_preference(task_metadata, model, use_local, role, overrides=overrides)
     options = {"processing_preference": tier}
     if str(role or "").startswith("fallback:"):
-        admitted = task_model_binding({"task_metadata": task_metadata})[0]
-        options["work_role"] = "main" if admitted.startswith("fallback:") else admitted  # a legacy record's: Main
+        options["work_role"] = served_work_role(task_metadata, role)
     if tier == "ultrafast" and isinstance(task_metadata, dict):
         carrier = processing_snapshot(task_metadata.get(PROCESSING_KEY)) or {}
         if carrier.get("connection"):

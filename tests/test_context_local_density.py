@@ -634,6 +634,37 @@ def test_an_estimate_refusing_the_minimum_nano_view_by_a_little_leaves_it_to_one
     assert "[Exact task input source]" not in _flat(plan.messages_for("nano"))
 
 
+@pytest.mark.parametrize("role,switch,start", [("subagent:reader", {}, "whole"),
+                                               ("main", {"enable_thinking": True}, "pointer")])
+def test_a_local_start_is_counted_with_the_template_switch_of_the_work_it_sends(
+        routes, monkeypatch, tmp_path, role, switch, start):
+    """Astra r30: since the merge of #4711 both planning counts rendered Main's switch (``enable_thinking``) for every
+    start, while a configured local API subagent's send at effort medium hands its template ``{}`` (``llm_local``). On
+    her test template, whose reasoning line adds 2 048 tokens, the planner counted 73 009 where the send's own arguments
+    give 70 963, and the work the development branch sends whole went out as its pointer (on the stock Gemma 4
+    template: 71 807 admitted where the sender's arguments give 71 809). Both counts take the role of the work sent."""
+    from ouroboros.local_model_server import template_arguments
+
+    _local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    counted, density = [], (usable + 100) / view
+    under, asked = _dense_first(counted, density, density * 0.98), []
+
+    def tokens(payload):  # the test template: the reasoning line costs 2 048 tokens
+        asked.append(template_arguments(payload))
+        return under(payload) + (2_048 if asked[-1].get("enable_thinking") else 0)
+
+    _instance(monkeypatch, _exact(tokens))
+    evidence = SimpleNamespace(route_fp=_local, status="confirmed", stale=False, window_tokens=80_000,
+                               source="published_server_arguments", source_id="local")
+    route = {"model": MODEL, "provider": "local", "use_local": True, "model_role": role}
+    plan = build_context_fit_plan(env, core, task, preferred_mode="nano", route_resolver=lambda *_a, **_kw: (
+        dict(route), evidence), tool_schemas=[], reasoning_effort="medium")
+    assert len(asked) == 2 and all(arguments == switch for arguments in asked)  # the cold sample and the view
+    shown = plan.projection("nano").user_content_json
+    assert ("whole" if shown is None else "pointer" if "[Exact task input source]" in shown else "other") == start
+
+
 def _walks(monkeypatch):
     """Each fit walk's ``refuse_by_estimate``: False is the minimum view walked again for its exact count."""
     walked, walk = [], context_fit._view_projections
