@@ -28,6 +28,7 @@ from ouroboros.llm import LLMClient
 from ouroboros.llm_attempt import _attempt_request, _canonical_candidate_bytes
 from ouroboros.loop_llm_call import call_llm_with_retry
 from tests.test_processing_transport import transport  # noqa: F401 - fixture
+from tests._ollama import install_http  # noqa: F401 - fixture
 
 MOSCOW = sc.SendClockPolicy(zone="Europe/Moscow")
 T = dt.datetime(2026, 9, 26, 14, 23, 5, tzinfo=dt.timezone.utc)
@@ -594,6 +595,53 @@ def test_the_forced_final_admits_the_fresh_clocked_send_without_drift(monkeypatc
     assert predicate(changed) is False  # a genuinely different candidate still drifts
 
 
+
+def test_the_forced_final_prices_the_alternating_copy_its_route_sends(monkeypatch, tmp_path, ticking,
+                                                                     install_http):  # noqa: F811
+    """After the person's own server refused the ordinary turn order (``local_role_order``), the forced final's
+    lookahead and its fresh send are one alternating candidate apart from the line: the lookahead stamps the line
+    where that copy puts it, so the admission reads the same clock-free identity."""
+    from ouroboros import llm as llm_module, local_role_order, task_pacing
+    from ouroboros import loop_forced_finalization as forced
+    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY
+    from tests._ollama import LlamaCppHTTP, _compatible_target
+    from tests.test_tree_cost_ceiling import _patch_execute_candidate
+    from tests.test_wrapup_real_send_parity import _Captured, _MESSAGES, _TOOLS
+
+    model = "openai-compatible::mock-model"
+    monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", True, raising=False)
+    monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_kw: {})
+    install_http(LlamaCppHTTP())
+    target = _compatible_target(monkeypatch, "http://127.0.0.1:18080/v1")
+    monkeypatch.setattr(local_role_order, "_records", {})  # this test's own record store
+    local_role_order.remember_alternating(target, "/v1")
+    captured = {}
+
+    def execute(request, send, before_dispatch):
+        captured["request"] = request
+        raise _Captured()
+
+    _patch_execute_candidate(monkeypatch, llm_module, execute)
+    client = LLMClient(api_key="unused")
+    (tmp_path / "logs").mkdir()
+    built = dict(target)
+    client._build_remote_candidate(built, copy.deepcopy(_MESSAGES), "high", 64, "auto", None, _TOOLS,
+                                   skip_capability_fetch=True)
+    assert ALTERNATING_TURNS_KEY in built["wire_layout"]
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="forced", root_task_id="forced")):
+        with sc.MainSendClock(MOSCOW).bound():
+            admitted = task_pacing.prospective_wrapup_attempt_request(
+                llm=client, messages=_MESSAGES, model=model, reasoning_effort="high", tools=_TOOLS)
+        try:
+            call_llm_with_retry(client, _MESSAGES, model, _TOOLS, "high", 1, tmp_path / "logs", "forced", 1,
+                                queue.Queue(), {}, initial_messages=_MESSAGES, send_clock_policy=MOSCOW)
+        except _Captured:
+            pass
+    actual = captured["request"]
+    assert actual.candidate_raw_sha256 != admitted.candidate_raw_sha256
+    assert actual.candidate_clock_free_sha256 == admitted.candidate_clock_free_sha256 is not None
+    assert _forced_predicate(forced, admitted)(actual) is True
+
 def _tokenizer_sees_digits(monkeypatch):
     """Equal width is not equal tokens: this estimator charges 1000 more for one minute's digits.
 
@@ -852,3 +900,63 @@ def test_clock_refresh_keeps_the_bound_projection_after_catalog_changes(ticking)
         assert sc.split_clock_note(first) == (clock.notes[0], original)
         assert sc.split_clock_note(second) == (clock.notes[1], original)
     assert reads == [{"probe"}]
+
+
+# --- the copy a strict chat template accepts (``local_role_order``) ------------------------
+
+
+def test_an_alternating_copy_carries_its_line_in_its_last_user_turn(ticking):
+    """On the copy whose turns alternate (``llm_messages.alternating_turns``) the line joins the last user turn after
+    the separator (a string's end, a list's two last parts) or follows a tool round after a one-space bridge, as the
+    next request's projection of its canonical row puts it. It is read back there, the clock-free copy being the same
+    projection without it, replaced rather than stacked, and the attempt's clock-free identity is that copy's; an
+    ordinary reader does not take a joined line for its own, and a builder's fresh copy keeps the person's quote of
+    one (``fresh_source``)."""
+    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, TURN_BRIDGE, TURN_SEPARATOR, alternating_turns
+
+    call = {"id": "a1b2c3d4e", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}
+    task = {"role": "user", "content": "task"}
+    cases = {"string": [task], "parts": [{"role": "user", "content": [{"type": "text", "text": "look"}, image]}],
+             "tool round": [task, {"role": "assistant", "content": "", "tool_calls": [call]},
+                            {"role": "tool", "tool_call_id": "a1b2c3d4e", "content": "file body"}],
+             "answer": [task, {"role": "assistant", "content": "done"}]}
+    target = {"provider": "openai-compatible", "usage_model": "m", "wire_layout": {ALTERNATING_TURNS_KEY: {}}}
+    with sc.MainSendClock(MOSCOW).bound() as clock:
+        for case, rows in cases.items():
+            payload = {"model": "m", "messages": rows}
+            stamped = sc.stamp_clock_note(payload, alternating=True)
+            note, tail = clock.notes[-1], stamped["messages"][-1]
+            assert stamped["messages"] == alternating_turns([*rows, {"role": "user", "content": note}])[0], case
+            assert {"string": tail == {"role": "user", "content": "task" + TURN_SEPARATOR + note},
+                    "parts": tail["content"][-2:] == [{"type": "text", "text": TURN_SEPARATOR}, {"type": "text", "text": note}],
+                    "tool round": stamped["messages"][-2:] == [TURN_BRIDGE, {"role": "user", "content": note}],
+                    "answer": stamped["messages"] == [*rows, {"role": "user", "content": note}]}[case], case
+            assert sc.split_clock_note(stamped, alternating=True) == (note, payload), case
+            again = sc.stamp_clock_note(stamped, alternating=True)
+            assert note not in json.dumps(again, ensure_ascii=False) and len(again["messages"]) == len(stamped["messages"])
+            request = _attempt_request(target, again)
+            assert request.candidate_clock_free_sha256 == _digest(payload), case
+            assert clock.by_candidate[request.candidate_raw_sha256] == clock.notes[-1], case
+        joined = sc.stamp_clock_note({"model": "m", "messages": [task]}, alternating=True)
+        assert sc.split_clock_note(joined) == (None, joined)  # an ordinary copy's line is a row of its own
+        quoted = {"model": "m", "messages": [{"role": "user", "content": "task" + TURN_SEPARATOR + clock.notes[-1]}]}
+        restamped = sc.stamp_clock_note(quoted, alternating=True, fresh_source=True)["messages"][0]["content"]
+        assert restamped == quoted["messages"][0]["content"] + TURN_SEPARATOR + clock.notes[-1]
+
+
+def test_the_answered_line_of_an_alternating_copy_is_where_the_next_request_puts_its_row(ticking):
+    """The line the answered send carried becomes its own typed canonical row (``main_send_scope``, through the
+    ledger in ``tests/test_llm_local_role_order.py``); the next request's alternating copy joins that row to the same
+    user turn, so it starts with the answered copy."""
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.llm_messages import alternating_turns
+
+    canonical = [{"role": "system", "content": "policy"}, {"role": "user", "content": "go"}]
+    with sc.MainSendClock(MOSCOW).bound() as clock:
+        sent = sc.stamp_clock_note({"messages": alternating_turns(canonical)[0]}, alternating=True)["messages"]
+    following = [*canonical, bound_host_row(sc.CLOCK_ROW_NAME, clock.notes[0]),
+                 {"role": "assistant", "content": "", "tool_calls": [
+                     {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": "c1", "content": "file body"}]
+    assert alternating_turns(following)[0][:len(sent)] == sent

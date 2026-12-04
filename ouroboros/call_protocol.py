@@ -41,6 +41,10 @@ CALL_STATES = (STATE_PREPARING, STATE_CONNECTING, STATE_LIVE, STATE_RECONNECTING
 # went in), the engine is answering, or neither. The page's Thinking and Speaking follow it.
 TURN_AWAITING, TURN_ANSWERING, TURN_IDLE = "awaiting", "answering", "idle"
 CALL_TURNS = (TURN_AWAITING, TURN_ANSWERING, TURN_IDLE)
+# What the engine sees of a peer's Show while the upload is slow: a reduced picture, paused pictures,
+# or the whole picture again. The page shows one quiet line while it is not ok.
+VIDEO_REDUCED, VIDEO_PAUSED, VIDEO_OK = "reduced", "paused", "ok"
+CALL_VIDEO_STATUSES = (VIDEO_REDUCED, VIDEO_PAUSED, VIDEO_OK)
 # The one next step a surface offers beside a closed call's reason.
 
 # Binary frame: fixed 16-byte header + PCM16LE mono or JPEG/PNG payload.
@@ -126,9 +130,11 @@ def decode_frame(data: bytes) -> AudioFrame | VideoFrame:
 #   {"type": "activity", "activity": "working"|"idle", "label": str}   # a tool batch runs
 #   {"type": "turn", "turn": "awaiting"|"answering"|"idle"}  # where the turn is (CALL_TURNS)
 #   {"type": "caption", "speaker": "owner"|"ouroboros", "text": str, "final": bool, "item_id": str}
+#   {"type": "video", "status": "reduced"|"paused"|"ok", "kind": "screen"|"camera"|""}
+#        what a slow upload leaves of the shared picture (CALL_VIDEO_STATUSES); kind is empty when unknown
 #   {"type": "flush", "epoch": int}                           # stop playback of older epochs now
 PEER_MESSAGE_TYPES = ("hello", "mute", "played", "context", "participant", "share", "bye")
-SERVER_MESSAGE_TYPES = ("state", "activity", "turn", "caption", "flush")
+SERVER_MESSAGE_TYPES = ("state", "activity", "turn", "caption", "flush", "video")
 # One peer control's limit at the socket door, in UTF-8 bytes. Server messages are
 # never cut to it: a caption's text arrives in full, whether a delta the peer appends
 # or (``replace``/``final``) text that replaces its item.
@@ -279,6 +285,11 @@ class CallHub:
 
     def send_turn(self, turn: str) -> None:
         """Where the turn is (``CALL_TURNS``); a joining surface receives the latest."""
+        raise NotImplementedError
+
+    def send_video(self, status: str, kind: str = "") -> None:
+        """What a slow upload leaves of the shared picture (``CALL_VIDEO_STATUSES``); a joining surface
+        receives the latest unless it is ok."""
         raise NotImplementedError
 
     def send_caption(self, speaker: str, text: str, final: bool, item_id: str = "", *, replace: bool = False) -> None:

@@ -168,12 +168,15 @@ def main_send_scope(policy: Optional[SendClockPolicy],
         canonical.append(bound_host_row(CLOCK_ROW_NAME, note))  # typed host state; the wire copy drops the keys
 
 
-def _tail_note(messages: List[Any], notes: List[str]) -> Tuple[Optional[str], List[Any]]:
-    """``(this call's line at the tail or None, a copy of messages without it)``."""
+def _tail_note(messages: List[Any], notes: List[str], alternating: bool = False) -> Tuple[Optional[str], List[Any]]:
+    """``(this call's line at the tail or None, a copy of messages without it)``; ``alternating``: the copy a strict
+    template accepts (``_joined_tail_note``)."""
     rest = list(messages or [])
     last = rest[-1] if rest and notes else None
     if not isinstance(last, dict) or str(last.get("role") or "") != "user":
         return None, rest
+    if alternating:
+        return _joined_tail_note(rest, notes)
     content = last.get("content")
     if isinstance(content, str) and content in notes:
         return content, rest[:-1]
@@ -185,6 +188,39 @@ def _tail_note(messages: List[Any], notes: List[str]) -> Tuple[Optional[str], Li
     return None, rest
 
 
+def _joined_tail_note(rest: List[Any], notes: List[str]) -> Tuple[Optional[str], List[Any]]:
+    """The line in an alternating copy, where ``stamp_clock_note`` joined it to the last user turn: that turn's whole
+    content (with the bridge before it when the line alone needed one), or its suffix after the separator (a string's
+    end, a list's last two parts). The copy without it is the one whose stamping gives these rows back exactly."""
+    from ouroboros.llm_messages import TURN_BRIDGE, TURN_SEPARATOR, alternating_turns
+
+    last = rest[-1]
+    content = last.get("content")
+    for note in reversed(notes):
+        if content == note:
+            twins = [rest[:-2], rest[:-1]] if len(rest) > 1 and rest[-2] == TURN_BRIDGE else [rest[:-1]]
+        elif isinstance(content, str) and content.endswith(TURN_SEPARATOR + note):
+            twins = [[*rest[:-1], {**last, "content": content[:-len(TURN_SEPARATOR + note)]}]]
+        elif isinstance(content, list) and content[-2:] == [{"type": "text", "text": TURN_SEPARATOR},
+                                                             {"type": "text", "text": note}]:
+            twins = [[*rest[:-1], {**last, "content": content[:-2]}]]
+        else:
+            continue
+        for twin in twins:
+            if alternating_turns([*twin, {"role": "user", "content": note}])[0] == rest:
+                return note, twin
+    return None, rest
+
+
+def alternating_layout(target: Any) -> bool:
+    """Whether the per-call ``target``'s copy is the one whose turns alternate (its ``wire_layout`` fact,
+    ``llm_messages.alternating_turns``): this call's line then takes its place there (``stamp_clock_note``)."""
+    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY
+
+    layout = target.get("wire_layout") if isinstance(target, dict) else None
+    return isinstance(layout, dict) and isinstance(layout.get(ALTERNATING_TURNS_KEY), dict)
+
+
 def _rows_key(payload: Any) -> str:
     """Where a physical body keeps its conversation: ``messages`` (Chat, Messages) or Responses ``input``."""
     if isinstance(payload, dict) and not isinstance(payload.get("messages"), list) and isinstance(payload.get("input"), list):
@@ -192,15 +228,31 @@ def _rows_key(payload: Any) -> str:
     return "messages"
 
 
-def split_clock_note(payload: Any) -> Tuple[Optional[str], Any]:
-    """``(line, payload without it)`` for a line this call stamped, else ``(None, payload)``."""
+def split_clock_note(payload: Any, *, alternating: bool = False) -> Tuple[Optional[str], Any]:
+    """``(line, payload without it)`` for a line this call stamped, else ``(None, payload)``; ``alternating`` as
+    ``stamp_clock_note`` takes it."""
     scope = _SCOPE.get()
     key = _rows_key(payload)
     messages = payload.get(key) if isinstance(payload, dict) else None
     if scope is None or not isinstance(messages, list):
         return None, payload
-    note, rest = _tail_note(messages, scope.notes)
+    note, rest = _tail_note(messages, scope.notes, alternating)
     return (None, payload) if note is None else (note, {**payload, key: rest})
+
+
+def alternating_form(payload: Any, target: Any) -> Any:
+    """``payload`` with its rows in the turn order a strict template accepts when ``target`` is a local route, else
+    (or when they already alternate) ``payload`` itself: there the ordinary copy and the alternating one
+    (``local_role_order``) are one source's two exact forms, both admitted by the forced final
+    (``AttemptRequest.alternate_clock_free_sha256``)."""
+    from ouroboros.llm_messages import alternating_turns
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    rows = payload.get("messages") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not isinstance(target, dict) or not local_server_route(target):
+        return payload
+    turns = alternating_turns(rows)[0]
+    return payload if turns is rows else {**payload, "messages": turns}
 
 
 def record_candidate(raw_sha256: Optional[str], note: Optional[str]) -> None:
@@ -210,32 +262,43 @@ def record_candidate(raw_sha256: Optional[str], note: Optional[str]) -> None:
         scope.by_candidate[str(raw_sha256)] = note
 
 
-def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False,
-                     same_line_as: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternating: bool = False,
+                     fresh_source: bool = False, same_line_as: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Return ``payload`` ending with a fresh clock line; no policy, no change.
 
     ``blocks`` is the Anthropic Messages shape: the line joins a trailing user
     turn as a text block, exactly as that provider's builder coalesces the
-    canonical line on the next request. A pending line is replaced, never stacked;
-    previously consumed lines belong to earlier scopes and remain history. The
-    input payload is not mutated. A bound wire twin can take the very same
-    line from its stamped source without taking a second clock sample.
+    canonical line on the next request. ``alternating`` is the copy a strict chat
+    template accepts (``llm_messages.alternating_turns``, the per-call layout fact):
+    the copy of these rows with the line as a user turn of its own, so it joins a
+    last user turn after the separator, or follows a tool round after a bridge, as
+    the next request's projection of its canonical row puts it. A pending line is
+    replaced, never stacked; previously consumed lines belong to earlier scopes and
+    remain history. ``fresh_source``: a copy its builder has just made from the
+    messages, which hold no line of this scope, so nothing is taken from its last
+    row (the person's quote of a line stays). The input payload is not mutated.
+    A bound wire twin can take the very same line from its stamped source without
+    taking a second clock sample (``same_line_as``, read in the same layout).
     """
     scope = _SCOPE.get()
     key = _rows_key(payload)
     messages = payload.get(key) if isinstance(payload, dict) else None
     if scope is None or scope.policy is None or not isinstance(messages, list):
         return payload
-    _found, rest = _tail_note(messages, scope.notes)
+    _found, rest = (None, list(messages)) if fresh_source else _tail_note(messages, scope.notes, alternating)
     if same_line_as is None:
         note = render_clock_note(scope.policy, _now())
         scope.notes.append(note)
     else:
-        note, _ = split_clock_note(same_line_as)
+        note, _ = split_clock_note(same_line_as, alternating=alternating)
         if note is None:
             return payload
     last = rest[-1] if rest else None
-    if (blocks and isinstance(last, dict) and str(last.get("role") or "") == "user"
+    if alternating:
+        from ouroboros.llm_messages import alternating_turns
+
+        rest = alternating_turns([*rest, {"role": "user", "content": note}])[0]
+    elif (blocks and isinstance(last, dict) and str(last.get("role") or "") == "user"
             and isinstance(last.get("content"), list)):
         rest[-1] = {**last, "content": [*last["content"], {"type": "text", "text": note}]}
     else:

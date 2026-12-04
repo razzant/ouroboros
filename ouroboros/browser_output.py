@@ -23,9 +23,20 @@ _task_output: contextvars.ContextVar = contextvars.ContextVar("ouroboros_driver_
 _thread_output = threading.local()
 
 
+def transport_module():
+    """The module whose ``PipeTransport.connect`` reads ``_get_stderr_fileno`` (and
+    ``compute_driver_executable``) as its own globals at the spawn: ``playwright._impl.transport``
+    from Playwright 1.65, ``playwright._impl._transport`` before it."""
+    try:
+        from playwright._impl import transport
+    except ImportError:
+        from playwright._impl import _transport as transport
+    return transport
+
+
 def _adapt_getter() -> None:
     """Concurrent installs are equivalent wrappers of the same original getter; no lock survives into a fork."""
-    from playwright._impl import _transport
+    _transport = transport_module()
 
     original = _transport._get_stderr_fileno
     if getattr(original, "_ouroboros_diagnostics", False):

@@ -50,9 +50,8 @@ def _queue():
     return queue
 
 
-# Per-thread depth of the held transactions, keyed by the TABLE's resolved lock
-# path. Thread-local, so it needs no mutex of its own; the cross-thread ordering
-# is the queue lock the transaction takes first.
+# Per-thread holds keyed by the table's resolved lock path. Both transaction
+# forms share the same sidecar; only the mixed form needs Q, taken first.
 _SCHEDULE_TX_STATE = threading.local()
 _AUTOMATIC = contextvars.ContextVar("schedule_automatic_acquisitions", default=False)
 _SCHEDULE_LOCK_SUFFIX = ".lock"
@@ -148,56 +147,57 @@ def automatic() -> bool:
 
 
 @contextlib.contextmanager
-def schedule_transaction(drive_root: pathlib.Path | None = None):
-    """Serialize a whole schedule read/modify/write across threads and processes.
+def _schedule_phase(phase: str, **outcome):
+    measure = getattr(_queue()._queue_lock, "measure_schedule_phase", None)
+    with measure(phase, **outcome) if measure is not None else contextlib.nullcontext():
+        yield
 
-    The transaction takes BOTH locks ITSELF — the queue lock first, the table's
-    sidecar file lock second — so no caller can compose the pair in the other
-    order. Asking callers to order them was the bug: ``schedule_followup`` wraps
-    its pending read and its write in one transaction, then ``upsert_scheduled_task``
-    reached for the queue lock INSIDE that hold, against the scheduler tick's
-    queue-then-table order. Owning the order here is what makes every caller
-    provably consistent instead of individually audited.
 
-    Reentrancy is keyed by the TABLE, not by a bare depth counter: a nested
-    transaction on the same file rides the held file lock, while one addressing a
-    different drive root still takes its own — a depth-only guard would let the
-    second root's write run unserialized behind the first root's lock.
+@contextlib.contextmanager
+def schedule_table_transaction(drive_root: pathlib.Path | None = None, *, timeout_sec: float | None = None):
+    """Serialize the durable table without acquiring the live queue lock.
+
+    A nested edit of the same table rides the existing sidecar hold (including
+    under a mixed transaction); a different root still acquires its own lock.
     """
     from ouroboros.store import acquisition_budget
 
-    root = pathlib.Path(drive_root or _queue().DRIVE_ROOT)
-    lock_path = _scheduled_tasks_path(root).with_name(
-        _scheduled_tasks_path(root).name + _SCHEDULE_LOCK_SUFFIX)
+    table = _scheduled_tasks_path(drive_root)
+    lock_path = table.with_name(table.name + _SCHEDULE_LOCK_SUFFIX)
     key = _schedule_lock_key(lock_path)
     held = getattr(_SCHEDULE_TX_STATE, "held", None)
     if held is None:
-        held = {}
-        _SCHEDULE_TX_STATE.held = held
-    if held.get(key):
-        held[key] += 1
-        try:
-            yield
-        finally:
-            held[key] -= 1
+        _SCHEDULE_TX_STATE.held = held = set()
+    if key in held:
+        yield
         return
-    with _queue()._queue_lock:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        outcome: Dict[str, Any] = {}
-        timeout = 0.0 if automatic() else _SCHEDULE_LOCK_TIMEOUT_SEC
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    outcome: Dict[str, Any] = {}
+    timeout = (0.0 if automatic() else _SCHEDULE_LOCK_TIMEOUT_SEC) if timeout_sec is None else timeout_sec
+    with _schedule_phase("sidecar_acquire"):
         fd = acquire_exclusive_file_lock(
             lock_path, timeout_sec=timeout, stale_sec=_SCHEDULE_LOCK_STALE_SEC,
             owner_aware_stale=True, outcome=outcome)
         if fd is None:
             raise ScheduleLockTimeout(f"Could not acquire schedule lock {lock_path} within {timeout:g}s",
                                       reason=outcome.get("reason", "unknown"))
-        held[key] = 1
-        try:
-            with acquisition_budget(0) if automatic() else contextlib.nullcontext():
-                yield
-        finally:
-            held.pop(key, None)
-            release_exclusive_file_lock(lock_path, fd)
+    held.add(key)
+    try:
+        with acquisition_budget(0) if automatic() else contextlib.nullcontext():
+            yield
+    finally:
+        held.remove(key)
+        release_exclusive_file_lock(lock_path, fd)
+
+
+@contextlib.contextmanager
+def schedule_transaction(drive_root: pathlib.Path | None = None, *, timeout_sec: float | None = None):
+    """Keep queue admission/dispatch decisions under Q then the table, never the reverse."""
+    lock = _queue()._queue_lock
+    if getattr(_SCHEDULE_TX_STATE, "held", None) and not lock._is_owned():
+        raise RuntimeError("A schedule table transaction cannot acquire the queue lock")
+    with lock, schedule_table_transaction(drive_root, timeout_sec=timeout_sec):
+        yield
 
 
 def list_scheduled_tasks(drive_root: pathlib.Path | None = None) -> Dict[str, Any]:
@@ -212,6 +212,7 @@ def list_scheduled_tasks(drive_root: pathlib.Path | None = None) -> Dict[str, An
     return data
 
 
+@_schedule_phase("table_read")
 def load_schedule_store(drive_root: pathlib.Path | None = None) -> Dict[str, Any]:
     """The same table, read under the rule a WRITER and an OWNER SURFACE need.
 
@@ -471,6 +472,7 @@ def schedule_activity_projection(data: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+@_schedule_phase("table_write")
 def _write_scheduled_tasks(data: Dict[str, Any], drive_root: pathlib.Path | None = None) -> None:
     # Author the stamp at the write seam (CPL4-C7): reads default it, but a
     # document that only ever gains its version in memory leaves the durable
@@ -975,12 +977,13 @@ def check_scheduled_tasks(*, stop: Callable[[], bool] | None = None) -> None:
             for before, audit in removals:
                 if not _audit_schedule_mutation(phase="outcome", result="removed", before=before, **audit):
                     log.error("schedule %s removed but its audit outcome is incomplete", before.get("id"))
-            _queue().persist_queue_snapshot(reason="scheduled_tasks")
         # Still under the table lock: no other writer can land between this pass's decision
         # (and its own write) and the identity it records, so any later write wakes a pass.
         from supervisor.schedule_time import note_pass, table_identity
 
         note_pass(root, data, table_identity(_scheduled_tasks_path(root)), cutoff, now_utc)
+    if changed:
+        _queue().persist_queue_snapshot(reason="scheduled_tasks")  # a refresh, not the admission barrier below
     notes.deliver(due_notes, root)
     occurrences.retain_deferred(data.get("tasks") or [])
     prepared = []

@@ -87,6 +87,14 @@
  * @property {'settings'|'retry'=} action
  */
 /**
+ * What a slow upload leaves of a peer's shared picture: reduced, paused, or whole again (a joining surface
+ * receives the latest unless it is ok). `kind` is empty when unknown.
+ * @typedef {Object} CallVideo
+ * @property {'video'} type
+ * @property {'reduced'|'paused'|'ok'} status
+ * @property {'screen'|'camera'|''} kind
+ */
+/**
  * Where the call's turn is: an answer awaited, the engine answering, or neither (a joining surface
  * receives the latest).
  * @typedef {Object} CallTurn

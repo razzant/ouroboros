@@ -652,10 +652,12 @@ def _after_local_notice(row, notice):
     return {**row, 'content': [*([{**content[0], 'text': after[2:]}] if part == 'lead' else []), *content[1:]]}
 
 
-def _indexed_contributions(candidate, notice=None):
+def _indexed_contributions(candidate, notice=None, joined=()):
     """Each physical item's carriers by key, and ``opened``: where the item a local notice's insertion fact ``notice``
     names holds that notice, ``(index, key, path)`` of the task's own part after it. That item is host text: its bytes
-    locate no row, and its rest only the row the host opened (``verified_contributions``), never one reading alike."""
+    locate no row, and its rest only the row the host opened (``verified_contributions``), never one reading alike.
+    An item at a place a strict template's copy made (``joined``: a joined turn, a bridge, its clock line's) carries
+    no row whole, whatever its bytes read like."""
     from collections import defaultdict
 
     field = 'messages' if 'messages' in candidate else 'input'
@@ -668,9 +670,9 @@ def _indexed_contributions(candidate, notice=None):
         if not isinstance(row, dict):
             continue
         if isinstance(notice, dict) and i == notice.get('message') and _holds_local_notice(row, notice):
-            if (after := _after_local_notice(row, notice)) is not None and (key := _carry(after)):
+            if i not in joined and (after := _after_local_notice(row, notice)) is not None and (key := _carry(after)):
                 opened = (i, key, f'$.{field}[{i}]')
-        elif key := _carry(row):
+        elif i not in joined and (key := _carry(row)):
             index[key].append(f'$.{field}[{i}]')
         content = row.get('content')
         if isinstance(content, list):  # the host's own notice part takes none of the task's parts (Astra r7)
@@ -728,14 +730,15 @@ def _schema_occurrences(tools):
     return rows
 
 
-def verified_contributions(candidate, captured, *, notice=None):
+def verified_contributions(candidate, captured, *, notice=None, joined=None):
     """A logical producer observation and a verified prepared location are independent. ``notice``: as
     ``verified_layout`` takes it; the task's own part after the notice in the item it names locates only the row the
-    host opened, the one at that index, and only when no other item carries it."""
+    host opened, the one at that index, and only when no other item carries it. ``joined``: the places a strict
+    template's copy made (``AttemptRequest.joined_turns``), where no row is located even when the bytes match."""
     from collections import Counter
 
     rows, tools, total, notes, origins, image_forms = captured
-    physical, inspected, omitted, opened = _indexed_contributions(candidate, notice)
+    physical, inspected, omitted, opened = _indexed_contributions(candidate, notice, frozenset(joined or ()))
     keys = [_carry(row) if isinstance(row, dict) else None for row in rows]
     counts = Counter(key for key in keys if key is not None)
     entries = []
