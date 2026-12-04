@@ -80,7 +80,10 @@ def test_a_dismissed_toast_leaves_and_the_one_below_glides_into_its_place(toast_
     if reduce:
         assert sum(1 for step in steps if step < -0.5) <= 1, ('at once with reduced motion', steps)
     else:
-        assert max(-step for step in steps) < travel * 0.6, ('no one-frame jump into the place', steps)
+        # A glide is seen on its way: samples strictly inside the travel. A jump has none, however few frames the
+        # runner painted. One sampled step alone says nothing: a runner that drops frames joins several (#4656).
+        inside = [top for top in tops if tops[-1] + 1 < top < tops[0] - 1]
+        assert len(inside) >= 2, ('no jump into the place: the way there is seen', steps)
         assert sum(1 for step in steps if step < -0.5) >= 3, ('it glides over several frames', steps)
 
 
