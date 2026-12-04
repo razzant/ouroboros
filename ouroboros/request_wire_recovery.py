@@ -556,7 +556,7 @@ def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating
     invocation rejoins never enter this preparation seam. ``alternating``: the
     line's place in the copy a strict template accepts (``send_clock.stamp_clock_note``).
     """
-    from ouroboros.send_clock import adopt_stamp, split_clock_note, stamp_clock_note
+    from ouroboros.send_clock import split_clock_note, stamp_clock_note
 
     digest, shape = physical_candidate_sha256(payload), {"blocks": api_surface == "messages", "alternating": alternating}
     registered = _registered(digest)
@@ -567,9 +567,11 @@ def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating
         return payload  # no Main policy, or the clock sample is byte-identical
     refreshed = _rebind(registered, source)
     physical = refreshed.physical_payload()
-    adopt_stamp(physical, source)
-    note, clock_free = split_clock_note(physical)
-    if note != split_clock_note(source)[0] or clock_free != split_clock_note(payload)[1]:
+    # The clock-free SOURCES are compared, and the physical copy's line: two physical forms may differ by a field
+    # repair alone (a one-part list read back as a string), never by what the clock changed.
+    note, (stamped, base) = split_clock_note(physical, alternating=alternating)[0], split_clock_note(
+        source, alternating=alternating)
+    if note != stamped or base != split_clock_note(registered.source_payload, alternating=alternating)[1]:
         raise ValueError("clock refresh changed unrelated physical input")
     register_wire_candidate(refreshed, source_payload=source, target=registered.target)
     return physical
@@ -663,9 +665,6 @@ def prepare_wire_payload_for_send(
         return detached
     register_wire_candidate(candidate, source_payload=detached, target=target,
                             logical_payload=logical_payload)
-    from ouroboros.send_clock import adopt_stamp
-
-    adopt_stamp(candidate.physical_payload(), detached)  # the wire form carries its source's clock line
     return candidate.physical_payload()
 
 

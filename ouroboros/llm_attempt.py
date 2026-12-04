@@ -608,13 +608,13 @@ def _attempt_request(
     context = _canonical_candidate_bytes({
         key: payload[key] for key in CANDIDATE_CONTEXT_KEYS if key in payload
     })
-    from ouroboros.send_clock import one_turn_order, record_candidate, split_clock_note
+    from ouroboros.send_clock import alternating_layout, one_turn_order, record_candidate, split_clock_note
     from ouroboros.vision_routing import note_candidate_images, payload_image_digests
 
     # The same bytes carry the Main clock line; its clock-free twin identifies
     # the candidate across two samples (the forced-final admission predicate),
     # in either turn order a local server may be sent (``local_role_order``).
-    clock_note, clock_free = split_clock_note(payload)
+    clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target))
     raw_sha256 = hashlib.sha256(raw).hexdigest()
     record_candidate(raw_sha256, clock_note)
     if image_context is None:
