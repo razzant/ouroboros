@@ -381,7 +381,8 @@ class LLMClient(
                     model_operation_observer=model_operation_observer,
                     model_account_override=model_account_override,
                     model_turn_state=turn_state_for_route(model_turn_state, target.get("provider")),
-                    **({"stream": True} if stream else {}), **({"tools_optional": True} if tools_optional else {}),
+                    **({"stream": True} if stream else {}),
+                    **({"tools_optional": tools_optional} if tools_optional else {}),  # a reader stays one
                 )
             usage["ledger_attempt_ids"] = list(attempt_ids)
             return _one_shot_result((message, usage), tools)

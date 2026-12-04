@@ -535,7 +535,7 @@ class _ProviderRoutingMixin:
                 return chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                                    no_proxy=no_proxy, timeout=timeout, stream=stream, response_format=response_format,
                                    model_role=model_role, window=configured_window(target),
-                                   **({"tools_optional": True} if tools_optional else {}))
+                                   **({"tools_optional": tools_optional} if tools_optional else {}))
             except OllamaProgramChanged:
                 pass  # the confirmed replacement serves this request on /v1 below
 

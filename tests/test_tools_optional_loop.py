@@ -50,7 +50,8 @@ class _Routes:
 
     def chat(self, **kwargs):
         model = kwargs["model"]
-        self.sent.append((model, copy.deepcopy(kwargs.get("tools")), kwargs.get("tools_optional", False)))
+        leave = kwargs.get("tools_optional", False)  # the loop hands the wire its reader: record what it reads now
+        self.sent.append((model, copy.deepcopy(kwargs.get("tools")), leave() if callable(leave) else leave))
         if model == self.ollama:
             return chat(messages=copy.deepcopy(kwargs["messages"]), tools=kwargs.get("tools"),
                         tools_optional=kwargs.get("tools_optional", False))
@@ -422,3 +423,76 @@ def test_every_physical_attempt_reads_the_leave_for_the_routes_that_remain(main_
     assert [status for _, status in cards] == [202] * len(cards) and cards
     assert server.posts and all(post.get("tools") for post in server.posts), [len(p.get("tools") or []) for p in server.posts]
     assert "Answer from the configured fallback." in out and len(gateway.uploads[-1][0].get("tools", [])) > 0
+
+
+@pytest.mark.parametrize("moment", ["the server's slot wait", "the inner alternating copy"])
+def test_the_leave_is_read_where_the_wire_request_is_built(main_call, monkeypatch, install_http, moment):  # noqa: F811
+    """Astra (S5 r4, 1 and 2): the only Fallback cools down when the round is prepared and its cooldown ends while the
+    tool-less native Ollama send waits for the server's one slot, or between #4770's ordinary copy (a 500) and its
+    alternating copy. The request built after that moment carries the catalogue, as on the development branch, Ollama
+    refuses it and the Fallback answers the round with its tools."""
+    import time
+    from contextlib import contextmanager
+    from ouroboros import fallback_cooldown as cd, loop_llm_call, model_concurrency as mc
+    from tests._native_model_testing import _loop_tools, _run_denial_loop, result
+    from tests._shared import saved_settings
+
+    ctx, gateway, owner, events, _decide, _ = main_call
+    other, native, slot = ctx.active_model, "openai-compatible::mock-model", moment.endswith("slot wait")
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL=native, OUROBOROS_MODEL_FALLBACKS=other,
+                   OPENAI_COMPATIBLE_BASE_URL="http://127.0.0.1:11434/v1", OPENAI_COMPATIBLE_API_KEY="test-only",
+                   OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_CONTEXT_MODE="max", MCP_ENABLED="false",
+                   OUROBOROS_MODEL_MAX_CONCURRENCY="1", OUROBOROS_FALLBACK_COOLDOWN_SEC="30",
+                   OUROBOROS_FALLBACK_COOLDOWN_ENABLED="true")
+    tools = _loop_tools(ctx, owner)
+    tools._ctx.task_model_override, tools._ctx.task_metadata = native, {"model_role": "main"}
+    tools._ctx.model_wait_context, tools._ctx.is_direct_chat, owner.worker_slot_held = owner, True, False
+    clock, seen = [time.time()], []
+
+    def reply(body):
+        if not slot and not seen:
+            clock[0] += 2
+            seen.append(cd.is_cooling_down(other))
+            return httpx.Response(500, json={"error": "read manifest: input/output error"})
+        return _refusing(body)
+    server = install_http(_Ollama(["completion"], reply=reply, template_source="gguf_chat_template"))
+    good = result()
+    good["message"] = {"role": "assistant", "content": "Fallback did the work."}
+    gateway.results, gateway.dispatch = [good, good], ["response_received", "response_received"]
+    monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **kw: 0.0)
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_: 0)
+    monkeypatch.setattr(cd, "time", SimpleNamespace(time=lambda: clock[0]))
+    cd.reset_for_tests()
+    cd.mark_cooldown(other)
+    clock[0] += cd._cooldown_sec() - 1
+    if slot:  # another holder takes the one slot; it is released, and the cooldown ends, while this send queues
+        real_slot, real_note, holder = mc.model_call_slot, mc._Waiter.note, []
+
+        def note(self, admitted=False):
+            if self.queued and not admitted and holder:
+                clock[0] += 2
+                seen.append(cd.is_cooling_down(other))
+                holder.pop().__exit__(None, None, None)
+            return real_note(self, admitted)
+
+        @contextmanager
+        def occupied(*args, **kw):
+            if "11434" in str((kw.get("route") or {}).get("base_url", "")) or args[0] == native:
+                if not seen and not holder:
+                    holder.append(real_slot(*args, **kw))
+                    holder[0].__enter__()
+            try:
+                with real_slot(*args, **kw) as granted:
+                    yield granted
+            finally:
+                if holder:
+                    holder.pop().__exit__(None, None, None)
+        monkeypatch.setattr(mc._Waiter, "note", note)
+        monkeypatch.setattr(mc, "model_call_slot", occupied)
+    try:
+        out, _usage, _trace = _run_denial_loop(ctx, tools, events)
+    finally:
+        cd.reset_for_tests()
+    assert seen == [False], seen
+    assert server.posts[-1].get("tools"), [len(p.get("tools") or []) for p in server.posts]
+    assert "Fallback did the work." in out and len(gateway.uploads[-1][0].get("tools", [])) > 0

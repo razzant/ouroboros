@@ -625,7 +625,7 @@ def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
     image_urls = []
     payload = payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream=stream,
                           response_format=response_format, window=window, image_urls=image_urls, alternating=alternating,
-                          tools_optional=tools_optional)
+                          tools_optional=_leave(tools_optional))  # each copy reads the caller's leave as it is built
     payload = stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True)  # a fresh copy
     payload = _finalized_physical_candidate(target, payload, "ollama/chat")
     target = {**target, "requested_reasoning_effort": reasoning_effort}
@@ -798,7 +798,11 @@ def _restate_consent(target, resolve):
         target.pop(guard.CONSENT_FIELD, None)
 
 
-def _native_send(target, send, no_proxy, requested, window, previous_load):
+def _leave(reader):  # the caller's leave (``tools_optional``): a bool, or the loop's reader called now
+    return reader() if callable(reader) else bool(reader)
+
+
+def _native_send(target, send, no_proxy, requested, window, previous_load, leave=True):
     from ouroboros.model_concurrency import limit_physical_send
     thinking, withheld = target.get("ollama_thinking_mode"), "tools_withheld" in (target.get("wire_layout") or {})
 
@@ -806,7 +810,8 @@ def _native_send(target, send, no_proxy, requested, window, previous_load):
         with httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
             selected, loaded = _drive(_load_window(target, requested, leave=withheld), _metadata_reader(client, target))
         if (selected != window or target.get("ollama_thinking_mode") != thinking
-                or withheld and target.get("ollama_tools") is True or not window and previous_load != loaded):
+                or withheld and (target.get("ollama_tools") is True or not _leave(leave))  # the leave after the wait
+                or not window and previous_load != loaded):
             raise OllamaRouteUnsettledError("The model load changed while waiting; prepared request not sent")
 
     return limit_physical_send(target, send, after_wait=confirm)
@@ -928,8 +933,8 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             return _completed(reply.assembled, payload, loaded, _load_statement(target, current))
 
         def execute():
-            return _execute_candidate(request, _native_send(target, send, no_proxy, requested, window, previous_load),
-                                      _candidate_before_dispatch(payload, request))
+            sender = _native_send(target, send, no_proxy, requested, window, previous_load, tools_optional)
+            return _execute_candidate(request, sender, _candidate_before_dispatch(payload, request))
 
         try:
             response = execute()
