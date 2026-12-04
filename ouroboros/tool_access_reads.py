@@ -157,8 +157,12 @@ def admit_child_start_folder(ctx: Any, value: Any, params: dict) -> str:
     if str(params.get("write_surface") or "").strip().lower() == "genesis":
         raise ValueError("workspace_root cannot select a starting folder for genesis, which creates its own empty project; "
                          "omit workspace_root")
-    folder = readonly_start_folder(value)
-    write_root = str(params.get("write_root") or "").strip()
+    from ouroboros.workspace_executor import executor_ref_from_ctx
+    from ouroboros.workspace_executor_paths import map_executor_backend_folder
+
+    executor = executor_ref_from_ctx(ctx)
+    folder = readonly_start_folder(map_executor_backend_folder(executor, value))
+    write_root = map_executor_backend_folder(executor, params.get("write_root") or "")
     if (str(params.get("write_surface") or "").strip().lower() == "external_workspace" and write_root
             and pathlib.Path(write_root).expanduser().resolve(strict=False) != pathlib.Path(folder)):
         raise ValueError("workspace_root and write_root name different folders; omit one of them or pass the same folder")

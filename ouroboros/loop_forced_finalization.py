@@ -727,7 +727,7 @@ def _finalize_forced_services(
         return
     _loop()._finalize_task_services(_loop()._LoopExitContext(
         tools=tools,
-        drive_root=ctx.drive_root,
+        drive_root=getattr(ctx, "drive_root", None),
         task_id=ctx.task_id,
         event_queue=ctx.event_queue,
         drive_logs=ctx.drive_logs,
