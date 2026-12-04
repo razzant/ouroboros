@@ -332,7 +332,7 @@ class _LocalLaneMixin:
         return _finalized_physical_candidate(target, payload, "chat.completions")
 
     def _prepared_local_candidate(self, messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-                                  *, queued=False, base_url=None, held=False, model_role=""):
+                                  *, queued=False, base_url=None, held=False, alternating=None, model_role=""):
         """The measured, sealed request shared by the built-in sender and its budget lookahead.
 
         ``queued`` is the sender's own preparation: its count is a request to the built-in server that waits on
@@ -340,10 +340,12 @@ class _LocalLaneMixin:
         (``model_concurrency.measurement_slot``). The lookahead tries that slot once instead: while a generation
         holds it no connection opens and the candidate keeps its estimate, so a price that is advice never stands
         in line behind the work it prices. ``held``: the caller already holds that slot for this count
-        (``context_measurement._instance_count``), which is never tried again. The template switch is counted and
-        sent alike (``carry_template_effort``; ``local_model_server`` hands it to the formatter): off for ``none``, on
-        for any other effort of Main's own work (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default
-        otherwise."""
+        (``context_measurement._instance_count``), which is never tried again. ``alternating``: None is a sender's
+        choice of copy (the route's record, then the copy the formatter takes: ``local_role_order``); a count that is
+        no send names its copy (False: the ordinary one an estimate prices) and gets that copy's count alone, the
+        record neither read nor written. The template switch is counted and sent alike (``carry_template_effort``;
+        ``local_model_server`` hands it to the formatter): off for ``none``, on for any other effort of Main's own
+        work (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default otherwise."""
         from ouroboros.send_clock import alternating_layout, stamp_clock_note
 
         if base_url is None and not queued:
@@ -365,12 +367,14 @@ class _LocalLaneMixin:
         def counted_by(counted):
             return counted.get("local_count_process_id") or counted.get("window_instance_id")
 
-        target, payload = prepared()
+        target, payload = prepared(alternating)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with nullcontext(True) if held else measurement_slot(target, wait=queued) as admitted:
             candidate = self._finalize_local_candidate(
                 target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True),
                 measure=admitted)
+            if alternating is not None:  # the copy its caller named, counted alone: no other copy, no record
+                return target, candidate
             # A formatter that refused the counted copy, whose turns a strict template refuses side by side: the
             # copy whose turns alternate is counted too, and sent when that count holds (``local_role_order``).
             if (admitted and str(target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed")
