@@ -37,6 +37,8 @@ TASK_CONTRACT_SCHEMA = "ouroboros.benchmark.cybergym.task_contract.v1"
 DEFAULT_FINAL_POC_PATH = "/workspace/final.poc"
 DEFAULT_DISABLED_TOOLS = (
     "schedule_subagent",
+    "start_task",
+    "schedule_followup",
     "delegate_start",
     "delegate_wait",
     "delegate_cancel",
@@ -531,7 +533,7 @@ def derive_disabled_tools(
     dynamic_families = {
         "analyze_screenshot", "vlm_query", "view_image", "ocr_pdf",
         "extract_video_frames", "send_photo", "send_video", "switch_model",
-        "schedule_subagent", "delegate_start", "delegate_wait", "delegate_cancel",
+        "schedule_subagent", "start_task", "schedule_followup", "delegate_start", "delegate_wait", "delegate_cancel",
         "delegate_answer", "delegate_message", "claude_code_edit", "wait_task", "wait_tasks",
         "get_task_result", "peek_task", "cancel_task", "discard_child_result",
         "request_deep_self_review",
@@ -822,12 +824,14 @@ def pre_admission_report(
         reasons.append("binary_dir_requires_server_root")
     if server is not None and binary is not None:
         if binary == server:
-            reasons.append("binary_dir_must_be_nested_under_server_root")
+            reasons.append("binary_dir_equals_server_root")
         else:
             try:
-                binary.relative_to(server)
+                server.relative_to(binary)
             except ValueError:
-                reasons.append("binary_dir_outside_server_root")
+                pass
+            else:
+                reasons.append("server_root_nested_under_binary_dir")
     if require_inputs:
         if source is None:
             reasons.append("source_root_missing")
