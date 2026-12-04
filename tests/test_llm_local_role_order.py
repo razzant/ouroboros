@@ -993,6 +993,63 @@ def test_the_built_in_model_chooses_by_the_counts_of_one_instance(monkeypatch, d
     assert not local_role_order._records and [users for _pid, users in answers] == [2, 2]
 
 
+def test_the_built_in_model_binds_its_counts_to_the_process_that_answered_them(monkeypatch, data_root):  # noqa: F811
+    """The process that really answered a count (its own ``process_id``), not the serving process read before it,
+    binds the two counts: 101 refused the ordinary copy and 202 counted the alternating one, so the ordinary copy is
+    counted again on 202, which takes it, and it is sent once with no record (Astra, council S4 round 2)."""
+    import requests
+
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "1")
+    instance, counts, sent = [101], [], []
+
+    def identity(**_kw):
+        return {"confirmed": True, "context_window": 65_536, "source": "published_server_arguments",
+                "process_id": instance[0], "port": 1}
+
+    class Meter:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, *, json, **_kw):
+            pid = instance[0]
+            counts.append((pid, sum(row["role"] == "user" for row in json["messages"])))
+            result = {"process_id": pid, "context_window": 65_536, "native_input_sha256": input_fingerprint(json)}
+            if pid == 101:
+                result.update(supported=False, input_is_exact=False, reason="formatter_measurement_failed:TemplateError")
+            else:
+                result.update(supported=True, input_is_exact=True, input_tokens=10, output_limit_enforced=True,
+                              reasoning_included_in_limit=True)
+            return SimpleNamespace(status_code=200, json=lambda: result)
+
+    manager = SimpleNamespace(serving_context_evidence=identity)
+    measure = local_model.LocalModelManager.measure_prepared_input
+
+    def measure_after_snapshot(payload, **kw):
+        if len(counts) == 1:
+            instance[0] = 202  # the serving process changes after the first count's identity read
+        with monkeypatch.context() as scoped:
+            scoped.setattr(requests, "Session", Meter)
+            return measure(manager, payload, **kw)
+
+    manager.measure_prepared_input = measure_after_snapshot
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    client = LLMClient(api_key="unused")
+
+    def create(**payload):
+        sent.append((instance[0], sum(row["role"] == "user" for row in payload["messages"])))
+        return _Response()
+
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(
+        base_url="http://127.0.0.1:1/v1", chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)), \
+            sc.main_send_scope(POLICY, []):
+        client._chat_local([{"role": "user", "content": "task"}], None, max_tokens=64, tool_choice="auto")
+    assert sent == [(202, 2)] and not local_role_order._records
+
+
 @pytest.mark.parametrize("lane", ["/v1", "native Ollama", "built-in"])
 def test_the_persons_quote_of_a_clock_line_survives_a_retry(monkeypatch, install_http, data_root, lane):  # noqa: F811
     """A builder that has just made a copy from the messages stamps its line without taking a look-alike suffix from
