@@ -262,7 +262,7 @@ def record_candidate(raw_sha256: Optional[str], note: Optional[str]) -> None:
 
 
 def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternating: bool = False,
-                     fresh_source: bool = False) -> Dict[str, Any]:
+                     fresh_source: bool = False, same_line_as: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Return ``payload`` ending with a fresh clock line; no policy, no change.
 
     ``blocks`` is the Anthropic Messages shape: the line joins a trailing user
@@ -276,6 +276,8 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternati
     remain history. ``fresh_source``: a copy its builder has just made from the
     messages, which hold no line of this scope, so nothing is taken from its last
     row (the person's quote of a line stays). The input payload is not mutated.
+    A bound wire twin can take the very same line from its stamped source without
+    taking a second clock sample (``same_line_as``, read in the same layout).
     """
     scope = _SCOPE.get()
     key = _rows_key(payload)
@@ -283,8 +285,13 @@ def stamp_clock_note(payload: Dict[str, Any], *, blocks: bool = False, alternati
     if scope is None or scope.policy is None or not isinstance(messages, list):
         return payload
     _found, rest = (None, list(messages)) if fresh_source else _tail_note(messages, scope.notes, alternating)
-    note = render_clock_note(scope.policy, _now())
-    scope.notes.append(note)
+    if same_line_as is None:
+        note = render_clock_note(scope.policy, _now())
+        scope.notes.append(note)
+    else:
+        note, _ = split_clock_note(same_line_as, alternating=alternating)
+        if note is None:
+            return payload
     last = rest[-1] if rest else None
     if alternating:
         from ouroboros.llm_messages import alternating_turns

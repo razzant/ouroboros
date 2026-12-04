@@ -67,13 +67,14 @@ class PhysicalAttemptContext:
     bible_source: InitVar[Optional[Tuple[str, str, int, str]]] = None
     assembly_witnesses: InitVar[tuple] = ()
     contribution_input: InitVar[Optional[tuple]] = None
+    planned_api_surface: InitVar[str] = ""  # the direct OpenAI fit, not a transport override or ledger field
 
     def __post_init__(self, base_prompt_source: Optional[Tuple[str, str, int, str]], first_contact_scope: str,
                       first_contact_dispatch: Optional[Tuple[int, str]],
                       first_contact_plan: Optional[Tuple[str, bool]], window_boundary_tokens: Optional[int],
                       window_record: Optional[WindowRecord], dispatch_account: str,
                       bible_source: Optional[Tuple[str, str, int, str]],
-                      assembly_witnesses: tuple, contribution_input: Optional[tuple]) -> None:
+                      assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str) -> None:
         # Only a witness is kept on the instance: without one, ``vars`` holds just the record's fields, and ``replace``
         # reads the class's None back (it reads every InitVar with ``getattr``).
         if base_prompt_source is not None:
@@ -95,6 +96,8 @@ class PhysicalAttemptContext:
             object.__setattr__(self, "assembly_witnesses", assembly_witnesses)
         if contribution_input is not None:
             object.__setattr__(self, "contribution_input", contribution_input)
+        if planned_api_surface:
+            object.__setattr__(self, "planned_api_surface", planned_api_surface)
 
 
 def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str) -> Optional[PhysicalAttemptContext]:

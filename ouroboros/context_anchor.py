@@ -64,6 +64,10 @@ class InputAnchor:
         prepared = int(transcript_tokens) + self.estimate_tokens - (self.transcript_tokens or self.estimate_tokens)
         return self.density, max(0, prepared)
 
+    def measure_prepared(self, prepared_tokens: int) -> int:
+        """Price a prepared estimate without reversing an already rounded physical count."""
+        return self.measure(prepared_tokens + (self.transcript_tokens or self.estimate_tokens) - self.estimate_tokens)
+
 
 def _anchor_model_key(plan: Any) -> str:
     from ouroboros.provider_models import normalize_model_identity

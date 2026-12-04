@@ -1,7 +1,7 @@
 """The owned llama-cpp-python server: an input-measurement route, a replayed tool call rendered with object
-arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does), a request's
-own template arguments handed to the template (``TemplateArgumentsCarrier``), and the environment its managed launch
-starts with (last-position logits only)."""
+arguments when a model's chat template fails on the JSON text the OpenAI wire carries (Qwen3.8's does), and always for
+a call the built-in Gemma 4 reader read, a request's own template arguments handed to the template
+(``TemplateArgumentsCarrier``), and the environment its managed launch starts with (last-position logits only)."""
 
 import contextlib
 import contextvars
@@ -11,6 +11,12 @@ import json
 import os
 from collections.abc import Mapping
 from typing import Any
+
+from ouroboros.local_reply_grammar import gemma4_tail, is_gemma4_call_id
+
+LOCAL_WIRE_MODEL = "local-model"
+LOCAL_WIRE_API_KEY = "local"  # The built-in client's placeholder, not a discovered credential.
+MEASURE_CHAT_PATH = "/extras/measure_chat"
 
 # The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
 _TEMPLATE_ARGUMENTS: contextvars.ContextVar = contextvars.ContextVar("ouroboros_template_arguments", default={})
@@ -40,11 +46,29 @@ def input_fingerprint(payload: dict) -> str:
 
 
 
-def object_tool_arguments(messages: Any) -> Any:
+class ReplayedArguments(dict):
+    """A replayed call's arguments as the object their JSON text encodes, printing as that text: a template that
+    iterates, indexes, tests or ``tojson``-encodes them gets the mapping, one that interpolates them
+    (``{{ function.arguments }}``) prints the JSON the OpenAI wire carried, and dot access reaches the mapping's keys
+    (``{{ function.arguments.text }}`` an argument named ``text``): the text sits in a private slot."""
+
+    __slots__ = ("__text",)
+
+    def __init__(self, mapping: dict, text: str):
+        super().__init__(mapping)
+        self.__text = text
+
+    def __str__(self) -> str:
+        return self.__text
+
+
+def object_tool_arguments(messages: Any, *, read_as_gemma4: bool = False) -> Any:
     """Messages whose replayed tool-call arguments are objects instead of the JSON text the OpenAI wire carries.
 
     Hugging Face chat templates may iterate a call's arguments (``tool_call.arguments|items`` in Qwen3.5 and later);
-    on text that fails, so the second round of every tool task would. Text that is not a JSON object stays."""
+    on text that fails, so the second round of every tool task would. Text that is not a JSON object stays.
+    ``read_as_gemma4`` converts only the calls the built-in Gemma 4 reader read (the ids it issues,
+    ``local_reply_grammar.is_gemma4_call_id``), into ``ReplayedArguments``."""
     if not isinstance(messages, list):
         return messages
     converted = []
@@ -55,13 +79,14 @@ def object_tool_arguments(messages: Any) -> Any:
             for call in calls:
                 function = call.get("function") if isinstance(call, dict) else None
                 arguments = function.get("arguments") if isinstance(function, dict) else None
-                if isinstance(arguments, str):
+                if isinstance(arguments, str) and (not read_as_gemma4 or is_gemma4_call_id(call.get("id"))):
                     try:
                         parsed = json.loads(arguments)
                     except (ValueError, RecursionError):  # nesting past the decoder's depth stays text
                         parsed = None
                     if isinstance(parsed, dict):
-                        call = {**call, "function": {**function, "arguments": parsed}}
+                        value = ReplayedArguments(parsed, arguments) if read_as_gemma4 else parsed
+                        call = {**call, "function": {**function, "arguments": value}}
                 fixed.append(call)
             message = {**message, "tool_calls": fixed}
         converted.append(message)
@@ -92,8 +117,20 @@ def formatter_with_request_arguments(chat_formatter):
 def served_formatter_call(render):
     """The Jinja formatter call this server makes: messages rendered as given and, only if the template fails on them,
     again with object arguments: a template that prints the text keeps it, one that needs a mapping gets one
-    (measurement too)."""
+    (measurement too).
+
+    A call the built-in Gemma 4 reader read goes first as its object (``ReplayedArguments``): Gemma 4's template writes
+    an object in the notation its model wrote (``call:read_file{path:<|"|>/x<|"|>}``), so the next prompt continues
+    the last, and the JSON text in one it never wrote (``call:read_file{"path": "/x"}``). The reader admits only keys
+    that template prints back as themselves (``local_reply_grammar``). A template that cannot take the object gets
+    such a call as text, as every other call."""
     def call(self, *, messages, **kwargs):
+        read = object_tool_arguments(messages, read_as_gemma4=True)
+        if read != messages:
+            try:
+                return render(self, messages=read, **kwargs)
+            except Exception:
+                pass  # the text below, as for every other call
         try:
             return render(self, messages=messages, **kwargs)
         except Exception:
@@ -190,6 +227,12 @@ def install_served_formatter_call() -> None:
         handler_with_request_arguments._ouroboros_served_call = True
         llama_chat_format.chat_formatter_to_chat_completion_handler = handler_with_request_arguments
 
+def _chat_handler(model, chat_format):
+    # Match Llama.create_chat_completion's handler precedence without calling it.
+    return (model.chat_handler or model._chat_handlers.get(model.chat_format)
+            or chat_format.get_chat_completion_handler(model.chat_format))
+
+
 def measure_chat_input(model: Any, payload: dict) -> dict:
     """Render through the selected provider formatter without running inference.
 
@@ -205,8 +248,7 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
               "native_input_sha256": input_fingerprint(payload),
               "output_limit_enforced": False, "reasoning_included_in_limit": None,
               "reason": "selected_formatter_not_measurable"}
-    handler = (model.chat_handler or model._chat_handlers.get(model.chat_format)
-               or llama_chat_format.get_chat_completion_handler(model.chat_format))
+    handler = _chat_handler(model, llama_chat_format)
     generic = llama_chat_format.chat_formatter_to_chat_completion_handler(lambda **kwargs: None)
     if getattr(handler, "__code__", None) is not generic.__code__:
         return result
@@ -223,6 +265,9 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
         return {**result, "reason": f"formatter_measurement_failed:{type(error).__name__}"}
     return {**result, "supported": True, "input_is_exact": True, "input_tokens": len(tokens),
             "output_limit_enforced": True, "reasoning_included_in_limit": True, "reason": None,
+            # Whether the prompt ended as Gemma 4's own templates end one, and how (``local_reply_grammar``): a fixed
+            # tail of template markers, never the prompt's own text.
+            "gemma4_tail": gemma4_tail(formatted.prompt),
             "tokenizer_template_provenance": {
                 "source": "serving_llama_formatter", "library_version": llama_cpp.__version__,
                 "chat_format": str(model.chat_format or ""),
@@ -231,8 +276,48 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
             }}
 
 
+def loaded_chat_status(proxy: Any) -> str:
+    """Observe the loaded selection on the audited llama-cpp-python 0.3.19 and 0.3.38.
+
+    An exact request alias wins; an unmatched name chooses the first configured
+    default even with several aliases. Calling the proxy could load a different
+    model. This is readiness metadata, not an inference test.
+    """
+    import llama_cpp
+
+    if getattr(llama_cpp, "__version__", None) not in ("0.3.19", "0.3.38") or proxy is None:
+        return "unavailable"
+    try:
+        selected = LOCAL_WIRE_MODEL if LOCAL_WIRE_MODEL in proxy else proxy._default_model_alias
+        model = proxy._current_model
+        if not isinstance(selected, str) or not selected:
+            return "unavailable"
+        if model is None or proxy._current_model_alias != selected:
+            return "selected_model_not_loaded"
+        vocab_only, embeddings = model.model_params.vocab_only, model.context_params.embeddings
+        native, context = model._model.model, model._ctx.ctx
+        if type(vocab_only) is not bool or type(embeddings) is not bool or not native or not context:
+            return "unavailable"
+        if vocab_only:
+            return "no_weights"
+        decoder = llama_cpp.llama_model_has_decoder(native)
+        if decoder is False:
+            return "no_decoder"
+        pooling = llama_cpp.llama_pooling_type(context)
+        if type(pooling) is not int:
+            return "unavailable"
+        if embeddings or pooling != llama_cpp.LLAMA_POOLING_TYPE_NONE:
+            return "embedding_or_pooling_mode"  # No positive chat evidence; not a claim that dual use is impossible.
+        if decoder is True and callable(_chat_handler(model, llama_cpp.llama_chat_format)):
+            return "ready"
+    except (AttributeError, RuntimeError, TypeError, ValueError, KeyError):
+        pass  # The loaded objects did not supply the audited metadata contract.
+    return "unavailable"
+
+
 def with_measurement_route(app):
     """Reuse the server's authentication, model proxy and inference exclusion lock."""
+    from anyio import WouldBlock
     from fastapi import Depends
     from llama_cpp.server import app as server_app
     from llama_cpp.server.types import CreateChatCompletionRequest
@@ -243,7 +328,22 @@ def with_measurement_route(app):
         async with server_app.llama_inner_lock:
             yield server_app._llama_proxy
 
-    @app.post("/extras/measure_chat", dependencies=[Depends(server_app.authenticate)])
+    @app.get(MEASURE_CHAT_PATH, dependencies=[Depends(server_app.authenticate)], include_in_schema=False)
+    async def readiness():
+        # Never wait behind a live stream or take the outer lock that asks it to stop.
+        lock = server_app.llama_inner_lock
+        try:
+            lock.acquire_nowait()
+        except WouldBlock:
+            status = "unavailable"
+        else:
+            try:
+                status = loaded_chat_status(server_app._llama_proxy)
+            finally:
+                lock.release()
+        return {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": status}
+
+    @app.post(MEASURE_CHAT_PATH, dependencies=[Depends(server_app.authenticate)])
     async def measure(body: CreateChatCompletionRequest, proxy=Depends(measurement_model)):
         # The vendor model drops the template's own arguments; the count takes them as the carrier bound them.
         counted = {**body.model_dump(), "chat_template_kwargs": _TEMPLATE_ARGUMENTS.get()}

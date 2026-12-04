@@ -173,7 +173,7 @@ ouroboros/ — agent core and shared runtime (§6)
   owner_wait.py — cognition serialization, native waits, acknowledged restart handoffs (§5)
   model_sleep.py, model_detach.py, sleep_custody.py, native_task_wait.py — warm/cold sleep, same-id `continue_in_background`, cold-park custody, native task wait (body acceptance) (§6)
   task_carrier.py — attempt origin (`kind`), carrier (`lane`, `executor`) (§5)
-  budget_pause.py, tool_custody.py — exact pause/Resume; invocation futures, durable residuals (§6)
+  budget_pause.py, tool_custody.py, work_stop_view.py — exact pause/Resume; invocation futures, durable residuals; closed public stop/refusal projections (§6)
   owner_pause.py, control_actor.py — whole-tree Pause fence/launch gate/review episode; mind-control attribution (§6 Owner Pause)
   external_runs.py — task's delegated runs under one stop policy (§6 Owner Pause)
   review_pause.py, review_waiting.py, ouroboros/tools/review_collection.py — review custody, wakes, cursors; collection by reference (§6)
@@ -265,7 +265,8 @@ ouroboros/ — agent core and shared runtime (§6)
   chronicle_lead.py — lead instruction and tool-description delivery evidence (§6)
   capability_evidence.py, response_limits.py, density_probe.py — sourced window/density/max-response evidence (windows grant no review authority), cold-start density probe (§6 Prompt size, density and windows)
   reference_books.py — ordered book reader/validator; worktree balance vs cached merge-base (unknown if unavailable, nonblocking; DEVELOPMENT "Documentation contract")
-  local_model_server.py — owned server: input measurement, tool-argument retry, a request's template arguments, child env
+  local_model_server.py — owned server: input measurement (with the Gemma 4 tail its prompt ends with), tool-argument retry (the Gemma 4 reader's calls as objects), a request's template arguments, child env
+  local_reply_grammar.py — the built-in model's Gemma 4 calls and thought, read from a reply that starts in that grammar (where counted, only and wholly behind a prompt that ended as Gemma 4's template ends one), for its lane and Setup's Test
   context_compaction.py, context_source_view.py, context_renewal.py, context_health.py, arrival_notes.py — atomic compaction (transactional apply), source recovery, same-task renewal, health (own delegated obligations full, foreign work one exact-source pointer), dated arrival notes (§6 Context fitting)
   headless.py, history_retention.py — child-drive isolation, adoption, patches, memory export, typed `sensitive_blocked` (§10)
   task_custody.py — sole child-drive deletion owner (`settle_child_drive`), custody lock (§6 Headless finalization)
@@ -492,7 +493,7 @@ ouroboros/ — agent core and shared runtime (§6)
     reply_preparation.py — active awaited replies (no store/scheduler/public census; §6)
     main_decisions.py — Main questions/controls, gaps explicit (§3)
     work_status.py, work_projection.py, work_contracts.py — room/work status in `/api/state` (§3)
-    tasks.py — headless task API (`stop_policy`: §5; CLI / Headless Boundary)
+    tasks.py, task_list_projection.py — headless task API (`stop_policy`: §5; CLI / Headless Boundary) and compact `/api/tasks` list/queue projections
     task_archive.py, task_reviews.py — confined ZIP/files; review pages/sources (§6)
     task_events.py — SSE: GET ranks, POST v2 cursors (§3)
     task_hurry.py, task_pause.py, task_continue.py, task_owner_keep.py — POST hurry, Pause, Continue, owner-keep (§6)
@@ -584,7 +585,7 @@ ouroboros/ — agent core and shared runtime (§6)
     verify.py — independent `verify` via pre-exec guards, not a process tool by design (§6 Tool capability and execution)
     services.py, kept_service_outputs.py — background services, outside-stop capture (§9)
     git_pr.py — five non-core PR tools
-    github.py, github_read.py, github_write.py — `github_read`/`github_write`/`pr_merge` (Project-bound `gh` unless read names `repo`, unprobed credentials)
+    github.py, github_read.py, github_write.py — `github_read`/`github_write`/`pr_merge` (Project-bound `gh` unless the call names `repo`, unprobed credentials)
     github_checks.py — checks rollup, source gaps, one deadline
     github_workflows.py, github_pr_write.py — workflow run/log/artifact reads; PR create/update
     plan_review_references.py — read-only references (no plan authority)

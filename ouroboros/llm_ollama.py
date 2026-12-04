@@ -626,9 +626,11 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
 
 
 def _result(response, target, payload):
+    from ouroboros._usage_response import preserve_round_finish
     from ouroboros.llm_attempt import attach_processing_receipt
     from ouroboros.llm_local import split_message_reasoning
-    split_message_reasoning(response["choices"][0]["message"])
+    msg = response["choices"][0]["message"]
+    split_message_reasoning(msg)
     usage = dict(response["usage"])
     usage.update(response_finish_reason=response["choices"][0]["finish_reason"],
                  cached_tokens=usage.get("prompt_tokens_details", {}).get("cached_tokens"),
@@ -641,8 +643,9 @@ def _result(response, target, payload):
     if isinstance(target.get("wire_layout"), dict):
         usage["wire_layout"] = dict(target["wire_layout"])
     attach_processing_receipt(target, usage)
+    preserve_round_finish(usage, msg, value=response.get("done_reason"), present="done_reason" in response)
     ordinary_accepted(target, "ollama/chat", payload, response)  # a strict route's record ends (``local_role_order``)
-    return response["choices"][0]["message"], usage
+    return msg, usage
 
 
 def _metadata_reader(client, target):

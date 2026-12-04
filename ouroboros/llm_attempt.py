@@ -234,15 +234,24 @@ def body_error_facts(error: Dict[str, Any], transient: bool) -> Dict[str, Any]:
     answer = provider_answer({"error": error})
     size = size_refusal(answer, answer.status)
     transient = transient and not size
+    cited_param = cited_size_refusal(answer)
     facts = answer.facts(size[2:] if size else ("", ""), basis=size[0] if size else "",
-                         untyped=not size and not transient and not cited_size_refusal(answer)
+                         untyped=not size and not transient and not cited_param
                                  and answer.status in SIZE_REFUSAL_STATUSES)
     from ouroboros.size_refusal import answer_fact
     numbers = answer_fact(answer, answer.status)  # an excluded quotation keeps a numberless fact, as ``stamp``
     if numbers is not None:
         facts["size"] = numbers.to_json()
+    from ouroboros.llm_substitution import request_parameter_refusal
+    from ouroboros.request_wire_recovery import output_limit_evidence
+
+    code, field = request_parameter_refusal(error) if not size and not transient else ("", "")
+    if cited_param and not size and not transient and not code:
+        code = "invalid_parameter"
     sentence = facts.get("sentence", "")
     return {"code": error.get("code"), "type": error.get("type"), "message": sentence[:300],
+            **({"request_parameter_code": code} if code else {}),
+            **({"refused_output_limit": output_limit_evidence(field, last_physical_attempt_capture())} if field else {}),
             # A cut sentence says so: the owner's quote must not read this prefix as whole.
             **({"message_truncated": True} if len(sentence) > 300 else {}),
             "kind": ("rate_limit" if transient and str(error.get("code")) == "429"
@@ -463,7 +472,7 @@ def effort_request_facts(target: Dict[str, Any], payload: Dict[str, Any]) -> Dic
         fields["output_config.effort"] = copy.deepcopy(output["effort"])
     extra = payload.get("extra_body")
     extra = extra if isinstance(extra, dict) else {}
-    for key in ("reasoning", "thinking", "chat_template_kwargs"):  # the last: a local template's switch for none
+    for key in ("reasoning", "thinking", "chat_template_kwargs"):  # the last: a local template's switch (none's off)
         if key in extra:
             fields[f"extra_body.{key}"] = copy.deepcopy(extra[key])
     options = payload.get("options")

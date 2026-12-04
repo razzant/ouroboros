@@ -20,7 +20,7 @@ from typing import Any
 
 from ouroboros import _usage_wait, config, context_fit
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS
-from ouroboros._usage_response import model_operation_usage as _usage, provider_cost_value
+from ouroboros._usage_response import model_operation_usage as _usage, preserve_round_finish, provider_cost_value
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
 from ouroboros.deadline_utils import llm_transport_timeout_sec
@@ -178,6 +178,8 @@ class ClaudexorModelError(RuntimeError):
             for key, label in fields
             if isinstance(value := context.get(key), str) and value.strip()
         ]
+        if vendor_type := diagnostic_vendor_type(self):
+            details.insert(0, f"{DIAGNOSTIC_VENDOR_TYPES[vendor_type]} diagnostic type={vendor_type}")
         # Details lead so a shortened Logs preview still names the refusal.
         return sanitize_tool_result_for_log("; ".join([", ".join(details), str(self)]) if details else str(self))
 
@@ -225,6 +227,42 @@ def presence_refusal_unstarted(error: Exception, round_idx: int) -> bool:
     return (round_idx == 1 and isinstance(error, ClaudexorModelNotDispatched)
             and getattr(error, "presence_all_operations_not_started", False) is True
             and isinstance(capture, PhysicalAttemptCapture) and capture.state == "released")
+
+
+# Only ordinary members of harness-codex's response-diagnostics.ts vendorCodes (#3547).
+# cyber_policy has its own refusal projection; unknown diagnostic strings can contain private text.
+DIAGNOSTIC_VENDOR_TYPES = {
+    "invalid_request": "The provider rejected the request format.",
+    "invalid_request_error": "The provider rejected the request format.",
+    "invalid_encrypted_content": "The provider rejected the encrypted content.",
+    "invalid_value": "The provider rejected a value in the request.",
+    "unsupported_parameter": "The provider does not support a requested parameter.",
+    "invalid_token": "The provider rejected the access token.",
+    "insufficient_quota": "The provider reported insufficient quota.",
+    "quota_exceeded": "The provider reported that the quota was exceeded.",
+    "usage_limit_reached": "The provider reported that its usage limit was reached.",
+    "string_above_max_length": "The provider reported that a string exceeded its length limit.",
+    "context_length_exceeded": "The provider reported that the request exceeded the context window.",
+    "rate_limit_error": "The provider reported a rate limit.",
+    "rate_limit_exceeded": "The provider reported a rate limit.",
+    "model_not_found": "The provider could not find the requested model.",
+    "model_not_supported": "The provider does not support the requested model.",
+    "model_unavailable": "The provider reported that the requested model was unavailable.",
+    "resource_unavailable": "The provider reported that a requested resource was unavailable.",
+    "request_timeout": "The provider reported that the request timed out.",
+    "server_error": "The provider reported a server error.",
+    "server_overloaded": "The provider reported server overload.",
+}
+
+
+def diagnostic_vendor_type(error: object) -> str:
+    """A received error's ``diagnosticVendorType`` when it is a documented one (``DIAGNOSTIC_VENDOR_TYPES``), else ""."""
+    problem = getattr(error, "problem", None)
+    context = problem.get("context") if isinstance(problem, dict) else None
+    value = context.get("diagnosticVendorType") if isinstance(context, dict) else None
+    return (value if isinstance(value, str) and value in DIAGNOSTIC_VENDOR_TYPES
+            and isinstance(error, ClaudexorModelError) and error.code != "model_outcome_unknown"
+            and not error.content_policy_denial else "")
 
 
 CODEX_CONTENT_POLICY_VENDOR_CODE = "cyber_policy"  # engine-owned typed vendor code
@@ -969,10 +1007,13 @@ class _ModelInvocation:
             error.usage = usage
             raise error
         if result.get("outcome") == "incomplete":
-            usage["response_finish_reason"] = (
-                "length" if ((result.get("problem") or {}).get("context") or {}).get("reason") == "max_output_tokens"
-                else "incomplete"
-            )
+            problem = result.get("problem")
+            context = problem.get("context") if isinstance(problem, dict) else None
+            present = isinstance(context, dict) and "reason" in context
+            reason = context.get("reason") if present else None
+            # Preserve the existing admission label; only round telemetry reads the separate engine observation.
+            usage["response_finish_reason"] = "length" if reason == "max_output_tokens" else "incomplete"
+            preserve_round_finish(usage, message, present=present, value=reason)
         elif (result.get("outcome") == "completed" and result.get("nativeContinuation") is None
               and "nativeContinuation" not in message):
             # The engine proved this reply complete and no native continuation (message or turn) carries it: only

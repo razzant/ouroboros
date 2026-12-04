@@ -498,6 +498,42 @@ def test_a_same_route_refusal_is_not_asked_a_second_time():
                                     "_last_llm_failure": {"provider_code": None}}, deadline_exhausted=False) == ("", False)
 
 
+_RECEIVED = {"attempt_custody_state": "settled", "attempt_end_known": True}
+_FIELD = {"failure_code": "bad_request", "provider_code": "unsupported_parameter", "status_code": 400, **_RECEIVED}
+_SERVER = {"failure_code": "provider_transient", "provider_code": "server_error", "status_code": 503, **_RECEIVED}
+
+
+@pytest.mark.parametrize(("usage", "barred"), [
+    pytest.param({"_last_llm_failure": _FIELD}, True, id="acting-route-refused-a-field"),
+    pytest.param({"_acting_route_failure": _FIELD, "_last_llm_failure": _SERVER}, True, id="field-then-fallback-server-error"),
+    pytest.param({"_acting_route_failure": _SERVER, "_last_llm_failure": _FIELD}, False, id="server-error-then-fallback-field"),
+    pytest.param({"_last_llm_failure": {**_FIELD, "provider_code": "400"}}, False, id="bare-400-names-no-field"),
+    pytest.param({"_last_llm_failure": {**_FIELD, "failure_code": "context_overflow"}}, False, id="size-has-its-rails"),
+    pytest.param({"_last_llm_failure": {**_FIELD, "attempt_custody_state": "released", "attempt_end_known": False}},
+                 False, id="unsent-is-no-refusal"),
+    pytest.param({"terminal_provider_cause": "bad_request"}, False, id="a-display-label-decides-nothing"),
+])
+def test_a_refused_request_field_bars_only_a_resend_to_the_route_that_refused_it(usage, barred):
+    """#3546: a further send goes to the acting route, so only that route's own received refusal of a request field
+    (typed code) makes the summary call another send of the refused request; a configured fallback's refusal, a bare
+    400, a size refusal, an unsent attempt or a display label leave the rail to its other causes. A field the wire
+    ladder repairs never reaches this row (``test_provider_terminal_notice``'s wire repair)."""
+    assert provider_no_call_source(usage, deadline_exhausted=False) == (
+        ("same_route_refusal_no_resend", False) if barred else ("", False))
+
+
+def test_unsent_fallback_does_not_hide_a_comparable_acting_output_refusal():
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
+
+    acting = {**_FIELD, "llm_call_id": "own", "physical_attempt_id": "attempt", "provider_code": "invalid_value"}
+    usage = {"_acting_route_failure": dict(acting), FALLBACK_PRESEND_SIZE_KEY: {"failure": dict(acting)}}
+    assert provider_no_call_source(usage, False, compare_output_limit=True)[0] == "same_route_refusal_no_resend"
+    usage["_acting_route_failure"]["refused_output_limit"] = {
+        "attempt_id": "attempt", "field": "max_tokens", "binding": ["route"], "value": 4096}
+    assert provider_no_call_source(usage, False, compare_output_limit=False)[0] == "same_route_refusal_no_resend"
+    assert provider_no_call_source(usage, False, compare_output_limit=True) == ("", False)
+
+
 def test_the_owner_row_names_what_happened_once_per_task_and_model():
     notes = []
     usage = {"_model_substitutions": [

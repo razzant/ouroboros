@@ -5,6 +5,7 @@ it (``held_sentence``). Read-only; the clock's snapshot carries the result as ``
 
 from datetime import datetime, timezone
 import logging
+import pathlib
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -244,3 +245,71 @@ def _start_of(own: dict) -> dict:
         return {"started_at": datetime.fromtimestamp(value, tz=timezone.utc).isoformat()}
     except (OverflowError, OSError, ValueError):
         return {}
+
+
+def own_clock_spending_stop(tool_ctx: Any, rail: str, scope: str = "", *, cost_ceiling: Any = None) -> bool:
+    """Whether an own-clock consciousness wake ends as ``Stopped`` on a spending limit instead of parking.
+
+    Applies ONLY to the wake root itself on Total budget or rolling-24h consciousness allowance.
+    Owner Pause, Restart, Panic, technical/authority pauses, model sleep, delegated children,
+    lifted producer allowances, and lowered/standalone per-task cost caps keep parking as before (Q3=A).
+    """
+    from ouroboros.budget_pause import RAIL_DISPATCH_REFUSED, RAIL_GLOBAL_EXHAUSTED, RAIL_GRACEFUL_CEILING
+    from ouroboros.consciousness_authority import is_own_clock_wake
+    from ouroboros.task_pacing import COST_BASIS_POLICY_UNVERIFIED
+
+    if tool_ctx is None:
+        return False
+    metadata = getattr(tool_ctx, "task_metadata", None)
+    if not is_own_clock_wake(metadata):
+        return False
+    task_id = str(getattr(tool_ctx, "task_id", "") or "")
+    root_id = str(getattr(tool_ctx, "root_task_id", "") or (metadata.get("root_task_id") if isinstance(metadata, dict) else "") or "")
+    if root_id and task_id and root_id != task_id:
+        return False
+    if rail == RAIL_GLOBAL_EXHAUSTED or (rail == RAIL_DISPATCH_REFUSED and scope == "global"):
+        return True
+    if not isinstance(metadata, dict) or isinstance(metadata.get("producer_allowance_lifted"), dict):
+        return False
+    ceiling = cost_ceiling if cost_ceiling is not None else getattr(tool_ctx, "_cost_ceiling", None)
+    if ceiling is not None and str(getattr(ceiling, "basis", None) or "").startswith(COST_BASIS_POLICY_UNVERIFIED):
+        return False
+    effective = metadata
+    budget_root = getattr(tool_ctx, "budget_drive_root", None) or getattr(tool_ctx, "drive_root", None)
+    if budget_root is None:
+        try:
+            from ouroboros.usage_accounting import current_usage_scope
+            scope_obj = current_usage_scope()
+            budget_root = getattr(scope_obj, "drive_root", None) if scope_obj is not None else None
+        except Exception:
+            budget_root = None
+    if budget_root and task_id:
+        try:
+            from ouroboros.consciousness_allowance import wake_ceiling_metadata
+            from ouroboros.task_results import load_task_result
+            loaded = load_task_result(pathlib.Path(budget_root), task_id, strict=True)
+            if isinstance(loaded, dict):
+                effective = wake_ceiling_metadata(loaded) or metadata
+        except Exception:
+            log.debug("Could not read renewed ceiling metadata for wake %s; keeping pause", task_id, exc_info=True)
+            return False
+    source = str(effective.get("root_cost_ceiling_source") or "")
+    if rail not in {RAIL_GRACEFUL_CEILING, RAIL_DISPATCH_REFUSED} or source not in {"allowance", "both"}:
+        return False
+    # A hard per-task cap lowered below the rolling allowance keeps its owner Resume door (Astra B2).
+    if ceiling is not None:
+        cap = getattr(ceiling, "root_cap_usd", None)
+        allow = getattr(ceiling, "ceiling_usd", None)
+        if isinstance(cap, (int, float)) and cap > 0 and isinstance(allow, (int, float)) and cap < allow:
+            return False
+    if rail == RAIL_DISPATCH_REFUSED and scope == "root":
+        # A physical root-scope ledger refusal only fires on root_limit_usd (per-task cap), not on producer allowance.
+        return False
+    return True
+
+
+def is_budget_stopped_wake(row: Any) -> bool:
+    """True when an own-clock wake ended cleanly on a spending limit without parking in ``budget_pause``."""
+    return (isinstance(row, dict)
+            and str(row.get("reason_code") or "") == "budget_exhausted"
+            and str(row.get("status") or "") in {"cancelled", "failed"})

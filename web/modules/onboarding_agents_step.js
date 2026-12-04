@@ -3,7 +3,7 @@
 // draft compilation is read-only and completion is one atomic transaction.
 
 import { apiClient } from './api_client.js';
-import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, familyLabel } from './claudexor_status_store.js';
+import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, engineUnanswered, familyLabel } from './claudexor_status_store.js';
 import { LOGIN_CARD_FULL, SIGN_IN_SCOPE_NOTE, createLoginCardController } from './harness_login_cards.js';
 import { BOOTSTRAP_HARNESSES, familyStatus } from './harness_accounts.js';
 import { harnessIdentityMarkup } from './harness_presentation.js';
@@ -25,9 +25,8 @@ const REVIEW_CAPABLE_AGENT_HARNESSES = new Set(['claude', 'codex', 'cursor']);
 const LOGIN_RELEASE_RETRIES = 2;
 const LOGIN_RELEASE_RETRY_MS = 600;
 
-// A preview the engine did not answer (`ouroboros/gateway/onboarding.py` resolve_install_preset) judged no model draft:
+// A preview the engine did not answer (the store's `engineUnanswered`) judged no model draft:
 // it stands for a draft edited while it was out, and only a status change or Retry asks again.
-const ENGINE_UNANSWERED = new Set(['daemon_unavailable', 'daemon_timeout']);
 
 // The three rungs, in the owner's own logic. `tone` is the one-word verdict the
 // eye lands on first; `title` is the action; `body` is the honest consequence.
@@ -770,9 +769,9 @@ export function createAgentsStep({
             const failure = { code: error?.body?.code || '', canSkip: Boolean(error?.body?.can_skip),
                 detail: String(error?.body?.detail || error?.message || error) };
             // A refusal that settles after a model edit is dropped and the edited draft asked again, unless the engine did
-            // not answer: that one stands for the edited draft too (ENGINE_UNANSWERED), and nothing is asked on its account.
+            // not answer: that one stands for the edited draft too (engineUnanswered), and nothing is asked on its account.
             const standing = generation !== state.previewGeneration;
-            if (standing && (state.previewRetryAfter !== generation || !ENGINE_UNANSWERED.has(failure.code))) return false;
+            if (standing && (state.previewRetryAfter !== generation || !engineUnanswered(failure.code))) return false;
             if (standing) state.previewRetryAfter = null;
             state.previewFailure = failure;
             subagents.setPreviewFailure(error);

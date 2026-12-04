@@ -51,7 +51,8 @@ from ouroboros.utils import sanitize_tool_result_for_log
 from ouroboros.config import runtime_setting
 from ouroboros._usage_response import (
     _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total, malformed_token_counts,
-    normalize_go_price, observed_processing_mode, response_reported_price, text_token_counts,
+    normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
+    sdk_choice_has_finish_reason, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, AssembledResponse
@@ -619,6 +620,9 @@ class _OpenAICompatibleLaneMixin:
         cost, cost_invalid, cost_basis = response_reported_price(
             resp_dict, dict(resp_dict.get("usage") or {}), getattr(wire_completion, "total_cost_usd", None))
         if responses_route(target):
+            # Only an explicit incomplete_details.reason is a reported ending; completed Chat labels are synthesized.
+            details = resp_dict.get("incomplete_details") if resp_dict.get("status") == "incomplete" else None
+            reported = details if isinstance(details, dict) else {}
             resp_dict, responses_facts = completion_view(resp_dict)
         usage = dict(resp_dict.get("usage") or {})
         for host_key in REPLY_FACT_KEYS:  # host-owned terminal facts: a provider usage extension never sets them
@@ -677,15 +681,16 @@ class _OpenAICompatibleLaneMixin:
         choices = resp_dict.get("choices") or [{}]
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
         msg = dict(first_choice.get("message") or {})
-        # ``finish_reason`` belongs to the response choice, not the assistant
-        # message. Preserve it as an observational usage fact so diagnostics can
-        # distinguish a provider-selected stop/length from an absent marker. Do
-        # not put it into canonical history: strict providers reject response-only
-        # fields when that history is replayed.
+        # Keep the existing reader unchanged. Round telemetry uses the original choice, before bounding.
+        finish_reason = first_choice.get("finish_reason")
         if "finish_reason" in first_choice:
-            usage["response_finish_reason"] = _bounded_response_metadata_label(
-                first_choice.get("finish_reason"),
-            )
+            usage["response_finish_reason"] = _bounded_response_metadata_label(finish_reason)
+        if responses_facts is not None:
+            preserve_round_finish(usage, msg, value=reported.get("reason"), present="reason" in reported)
+        else:
+            preserve_round_finish(usage, msg, value=finish_reason, present="finish_reason" in first_choice and (
+                wire_completion is None or isinstance(wire_completion, AssembledResponse)
+                or sdk_choice_has_finish_reason(wire_completion, finish_reason)))
         # The first finish stays every reader's. A real stream's receipt may name this choice's output limit stated
         # after it (``llm_stream``: Chat only); that label rides beside it for ordinary call admission alone.
         later = (usage.get("stream_receipt") or {}).get("later_output_limits") or {}

@@ -783,6 +783,7 @@ class _ProviderRoutingMixin:
 
     def _get_local_client(self):
         from ouroboros.local_model import local_dispatch_port
+        from ouroboros.local_model_server import LOCAL_WIRE_API_KEY
 
         port = local_dispatch_port()
         single_send = single_physical_send_active()
@@ -794,7 +795,7 @@ class _ProviderRoutingMixin:
 
         kwargs: Dict[str, Any] = {
             "base_url": f"http://127.0.0.1:{port}/v1",
-            "api_key": "local",
+            "api_key": LOCAL_WIRE_API_KEY,
             "max_retries": 0,
         }
         if single_send:

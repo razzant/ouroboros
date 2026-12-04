@@ -445,7 +445,6 @@ class Reply:
         reason = self.final.get("done_reason")
         if reason not in ("stop", "length"):
             raise OllamaIntegrityError(f"Ollama chat has no valid finish reason: {reason!r}")
-        if reason == "stop" and self.calls:
-            reason = "tool_calls"
-        return {"model": self.final.get("model"), "choices": [{"message": message, "finish_reason": reason}],
-                "usage": self.usage}
+        finish = "tool_calls" if reason == "stop" and self.calls else reason
+        return {"model": self.final.get("model"), "choices": [{"message": message, "finish_reason": finish}],
+                "done_reason": reason, "usage": self.usage}

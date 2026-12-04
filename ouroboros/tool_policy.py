@@ -149,10 +149,14 @@ def initial_tool_schemas(
                 if schema["function"]["name"] == "finish_task"]
     on_demand = getattr(registry, "on_demand_schema_names", frozenset)()
     requested = set(_schema_names(schema_names))
-    return [schema for schema in select_tool_schemas(registry.schemas(), context_mode=context_mode,
+    rows = [schema for schema in select_tool_schemas(registry.schemas(), context_mode=context_mode,
                                                      schema_names=schema_names, standing=standing,
                                                      observation_slot=getattr(registry, '_ctx', None)).schemas
             if schema["function"]["name"] not in on_demand or schema["function"]["name"] in requested]
+    if standing and getattr(ctx, "_schema_reference_registry", None) is registry:
+        from ouroboros.tools.tool_discovery import mark_text_schemas
+        rows = mark_text_schemas(registry, rows)
+    return rows
 
 
 def fit_tool_schemas_to_limit(
@@ -216,25 +220,76 @@ def tool_purpose(schema: Mapping[str, Any]) -> tuple[str, bool]:
     return sentence[:PURPOSE_CHARS], len(sentence) > PURPOSE_CHARS
 
 
-def route_tool_limit_notice(model: str, limit: int, total: int, left_out: Sequence[str], *,
-                            selectors: Iterable[str], schemas: Sequence[Dict[str, Any]]) -> str:
-    """The fact an actor reads when its route could not carry all of its loaded schemas.
+def route_omitted_names(ctx: Any) -> set[str]:
+    """Names a route displaced, not schemas or grants."""
+    return set(getattr(ctx, "_route_left_out_tool_names", ()) or ())
 
-    Each left-out name comes with its purpose (``tool_purpose``) read from ``schemas``, the list the
-    fit was made from, in the fit's own order, so one cut always reads the same; an MCP server's text
-    is quoted as data. It names only the ``selectors`` this actor can use in the fitted request
-    (``usable_selectors``). Without the loader (``enable_tools``) it promises no load: it says their
-    schemas cannot be loaded here (a usable list still shows them), and names a resident MCP gateway
-    as the way to the MCP ones this task is permitted to call.
+
+def route_omitted_purposes(ctx: Any) -> Mapping[str, str]:
+    """The short guidance actually shown for the current omissions, when known."""
+    return getattr(ctx, "_route_left_out_tool_purposes", None) or {}
+
+
+def adopt_route_omissions(ctx: Any, names: Iterable[str], *, purposes: Mapping[str, str] | None = None) -> None:
+    """Replace the adopted omissions; only a notice can update the remembered guidance."""
+    pending = set(names)
+    shown = {**route_omitted_purposes(ctx), **(purposes or {})}
+    for field, value in (("_route_left_out_tool_names", pending),
+                         ("_route_left_out_tool_purposes", {n: shown[n] for n in pending if n in shown})):
+        if value:
+            setattr(ctx, field, value)
+        elif hasattr(ctx, field):
+            delattr(ctx, field)
+
+
+def route_tool_omission_purposes(left_out: Sequence[str], schemas: Sequence[Dict[str, Any]]) -> dict[str, str]:
+    """The purpose used by both the notice and its live adoption record."""
+    names = set(left_out)
+    result = {}
+    for schema in schemas:
+        if (name := schema["function"]["name"]) in names:
+            purpose, cut = tool_purpose(schema)
+            result[name] = purpose + ("…" if cut else "")
+    return result
+
+
+def remember_nano_selection(ctx: Any, schemas: Sequence[Dict[str, Any]]) -> None:
+    """An accepted replacement is the actor's new choice, even when its list didn't change.
+
+    Standing schemas come back by mode, not by intent. Preserve the set the loader is bound to.
+    A deliberately dropped extra is no longer waiting for a slot on a roomier route.
     """
-    purposes = {str(schema["function"]["name"]): tool_purpose(schema) for schema in schemas}
+    loaded = getattr(ctx, "_actor_loaded_tool_names", None)
+    if loaded is None:
+        return
+    standing = NANO_RESIDENT_SCHEMA_NAMES if nano_standing(ctx) else NANO_SCHEMA_META_NAMES
+    chosen = {s["function"]["name"] for s in schemas} - standing
+    dropped = loaded - chosen
+    loaded.clear()
+    loaded.update(chosen)
+    adopt_route_omissions(ctx, route_omitted_names(ctx) - dropped)
+
+
+def omitted_purpose_rows(names: Sequence[str], purposes: Mapping[str, str]) -> list[str]:
+    """Render only the named rows; MCP descriptions are quoted server data on every surface."""
     rows = []
-    for name in left_out:
-        purpose, cut = purposes.get(name, ("", False))
-        purpose += "…" if cut else ""
+    for name in names:
+        purpose = purposes.get(name, "")
         if purpose and tool_namespace(name).startswith("mcp_"):
             purpose = repr(purpose)
         rows.append(f"- {name}: {purpose}" if purpose else f"- {name}")
+    return rows
+
+
+def route_tool_omission_details(left_out: Sequence[str], *, selectors: Iterable[str],
+                                schemas: Sequence[Dict[str, Any]], purposes: Mapping[str, str] | None = None) -> str:
+    """Both the fit notice and the loader receipt describe the same omissions and usable selectors.
+
+    ``schemas`` is the pre-fit list. Use the fit's order and quote MCP descriptions as data.
+    """
+    names = set(left_out)
+    purposes = route_tool_omission_purposes(left_out, schemas) if purposes is None else purposes
+    rows = omitted_purpose_rows(left_out, purposes)
     selectors = frozenset(selectors)
     listing = "list_available_tools marks them not loaded" if "list_available_tools" in selectors else ""
     if "enable_tools" in selectors:
@@ -242,15 +297,23 @@ def route_tool_limit_notice(model: str, limit: int, total: int, left_out: Sequen
                 + "enable_tools loads one if it fits (possibly displacing another), or shows an MCP schema "
                   "for a resident text gateway without taking a slot.")
     else:
-        gateway = MCP_GATEWAY_TOOL_NAME in {schema["function"]["name"] for schema in schemas} - set(left_out)
+        gateway = MCP_GATEWAY_TOOL_NAME in {schema["function"]["name"] for schema in schemas} - names
         mcp = gateway and any(tool_namespace(name).startswith("mcp_") for name in left_out)
         tail = ("This task has no schema loader, so their schemas cannot be loaded here"
                 + (f" ({listing})" if listing else "")
                 + (f"; {MCP_GATEWAY_TOOL_NAME} reaches the MCP ones this task is permitted to call" if mcp else "")
                 + ".")
+    return "\n".join([*rows, tail])
+
+
+def route_tool_limit_notice(model: str, limit: int, total: int, left_out: Sequence[str], *,
+                            selectors: Iterable[str], schemas: Sequence[Dict[str, Any]],
+                            purposes: Mapping[str, str] | None = None) -> str:
+    """Report a physical limit and name only discovery controls this fitted request can use."""
     return ("[SYSTEM NOTICE]\n"
             f"The route {model} accepts at most {limit} tool schemas in one request; this task had "
-            f"{total} loaded. Not loaded for now:\n" + "\n".join(rows) + "\n" + tail)
+            f"{total} loaded. Not loaded for now:\n"
+            + route_tool_omission_details(left_out, selectors=selectors, schemas=schemas, purposes=purposes))
 
 
 def compact_tool_catalog(

@@ -3,6 +3,7 @@ import copy
 import json
 import httpx
 import pytest
+from ouroboros._usage_response import finish_reason_field
 from tests._ollama import (
     MESSAGES, TARGET, TOOLS, completed, OllamaHTTP,
     chat, install_http as install_http,
@@ -84,8 +85,9 @@ def test_full_prompt_count_is_not_reduced_by_cached_tokens(install_http, tmp_pat
 @pytest.mark.parametrize("stream", [False, True])
 def test_generation_boundary_is_length_not_successful_stop(install_http, stream):
     install_http(OllamaHTTP(completed(done_reason="length", prompt_eval_count=79_818, eval_count=310)))
-    _, usage = chat(stream=stream, max_tokens=512)
+    message, usage = chat(stream=stream, max_tokens=512)
     assert usage["response_finish_reason"] == "length"
+    assert finish_reason_field(usage, message) == {"finish_reason": "length"}
     assert usage["completion_tokens"] == 310
 
 
@@ -97,7 +99,9 @@ def test_stream_preserves_two_calls_and_keeps_thinking_out_of_content(install_ht
               {"message": {"role": "assistant", "content": "Checking.", "tool_calls": [calls[1]]}, "done": False},
               completed(message={"role": "assistant", "content": ""}, prompt_eval_count=314, eval_count=50)]
     server = install_http(OllamaHTTP(chunks))
-    message, _ = chat(stream=True, tools=TOOLS)
+    message, usage = chat(stream=True, tools=TOOLS)
+    assert usage["response_finish_reason"] == "tool_calls"
+    assert finish_reason_field(usage, message) == {"finish_reason": "stop"}
     assert message["content"] == "Checking."
     assert message["reasoning"] == "Read both values."
     assert len(message["tool_calls"]) == 2

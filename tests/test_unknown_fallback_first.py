@@ -690,8 +690,9 @@ def test_the_salvage_decision_belongs_to_the_acting_route(data_root, tmp_path, m
     llm = _RouteLLM(data_root, **{PRIMARY: [lambda: _model_refusal(capability if primary_refused else other)],
                                   "fb/one": [lambda: _model_refusal(other if primary_refused else capability)]})
     text, _usage, _trace, _registry = _run(tmp_path, llm, direct=True)
-    assert [model for model, _messages in llm.sent] == [PRIMARY, "fb/one"] + ([] if primary_refused else [PRIMARY])
-    if not primary_refused:
+    salvage = not primary_refused and other == "invalid_request"  # a generic request rejection identifies no field
+    assert [model for model, _messages in llm.sent] == [PRIMARY, "fb/one"] + ([PRIMARY] if salvage else [])
+    if salvage:
         assert "answer from " + PRIMARY in text
 
 

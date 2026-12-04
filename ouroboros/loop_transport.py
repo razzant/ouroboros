@@ -61,7 +61,11 @@ from ouroboros.config import (
 )
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY, _TRANSIENT_BACKOFF_CAP_SEC
-from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_WORDS, codex_content_policy_denial, daemon_not_delivered
+from ouroboros.llm_claudexor import (
+    CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_WORDS, DIAGNOSTIC_VENDOR_TYPES, codex_content_policy_denial, daemon_not_delivered,
+)
+from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
+from ouroboros.primary_route_observation import recorded_stream_403
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
 from ouroboros.owner_mailbox import OwnerMailboxPeek
@@ -203,7 +207,7 @@ def append_unknown_recovery_input(messages: list, accumulated_usage: dict, previ
 
 def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools: Any,
                                messages: list, accumulated_usage: dict, drive_logs: Any,
-                               task_id: str, model: str, emit_progress: Callable) -> bool:
+                               task_id: str, model: str, emit_progress: Callable, use_local: Optional[bool] = None) -> bool:
     """Grant one NEW attempt only after upstream recovery, retaining old custody."""
     from ouroboros.deadline_utils import dispatch_window_remaining_sec
     from ouroboros.llm import LLMClient
@@ -221,12 +225,14 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
     from ouroboros.model_slots import task_model_binding
     from ouroboros.model_wait import current_model_wait
     ctx, waiter = tools._ctx, current_model_wait()
+    if use_local is None:
+        use_local = bool(getattr(ctx, "active_use_local", False))
     if transport_repeat_stop_requested(ctx) or (waiter is not None and waiter.control_reason()):
         return False
     role, account = task_model_binding({"model_role": getattr(ctx, "model_role", ""),
         "task_metadata": getattr(ctx, "task_metadata", {})},
         context_fit_plan=getattr(ctx, "context_fit_plan", None), overrides=waiter.overrides if waiter else None)
-    observed = upstream_transport_reachable(llm, model, timeout=timeout, model_role=role,
+    observed = upstream_transport_reachable(llm, model, use_local=use_local, timeout=timeout, model_role=role,
         account_override=account, observed_after=episode.started_at,
         expected_route=(episode.outcome_custody.get("route")
                         if episode.outcome_custody.get("model", model) == model
@@ -248,8 +254,9 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
     emit_network_wait_event(drive_logs, task_id=task_id, phase="recovered",
         elapsed_sec=episode.waited_sec, redials=episode.redials, model=model,
         detail="new_attempt_after_unknown_outcome", outcome_custody=previous)
+    payment = "the new built-in local attempt has no provider charge" if use_local else "another charge is possible"
     emit_progress("🌐 Connection restored — continuing from saved work in a new attempt. "
-                  "The prior result and unreported cost remain unknown; another charge is possible.", incident=None)
+                  f"The prior result and unreported cost remain unknown; {payment}.", incident=None)
     return True
 
 
@@ -837,17 +844,30 @@ def _unknown_wait_note(unknown: bool, waited_sec: float, interactive: bool) -> s
 
 
 def provider_terminal_fallback_text(accumulated_usage: Dict[str, Any], *, round_idx: Any = None, **facts: Any) -> str:
-    """The terminal text, then every failure of the ending round ``round_idx`` whose calls met a provider content refusal,
-    each by its own kind (``round_failure_words``): such a refusal is never called an outage, an outage keeps its words."""
-    from ouroboros.primary_route_observation import round_failure_words
+    from ouroboros.primary_route_observation import round_display_failure, round_failure_words
 
-    return (_provider_terminal_text(accumulated_usage, round_idx=round_idx, **facts)
-            + round_failure_words(accumulated_usage, round_idx))
+    failure = round_display_failure(accumulated_usage, round_idx)
+    frame = stream_403_display_kind(failure)
+    unknown = display_outcome_unknown(accumulated_usage, failure)
+    if not facts.get("control_reason") and not unknown and frame:
+        return "⚠️ " + reported_failure_words(frame)
+    text = _provider_terminal_text(accumulated_usage, failure=failure, unknown=unknown, round_idx=round_idx, **facts)
+    if unknown:
+        if frame == "unattributed_403" and not facts.get("control_reason"):
+            text += " " + reported_failure_words(frame)
+        return text
+    return text + round_failure_words(accumulated_usage, round_idx)
+
+
+def display_outcome_unknown(usage: dict, failure: dict) -> bool:
+    from ouroboros.transport_custody import round_provider_outcome_unknown
+
+    return round_provider_outcome_unknown(usage) or failure.get("failure_code") == "provider_outcome_unknown"
 
 
 def _provider_terminal_text(
     accumulated_usage: Dict[str, Any],
-    *,
+    *, failure: dict, unknown: bool,
     is_context_overflow: bool,
     is_transport_wait: bool,
     waited_sec: float,
@@ -855,27 +875,18 @@ def _provider_terminal_text(
     is_deadline_exhausted: bool,
     control_reason: str = "", wait_cause: str = "", round_idx: Any = None,
 ) -> str:
-    """Owner-facing terminal text when provider death left nothing to salvage.
+    """Render the caller's resolved verdict and the selected attempt's evidence.
 
-    ``is_context_overflow`` and ``is_transport_wait`` are the caller's resolved
-    verdict, never re-derived here: ``_provider_unavailable_result`` decides the
-    terminal precedence (a round record, then the latched wait cause, then the
-    overflow salvage) and passes at most one of the two flags true.
-    ``interactive`` is the episode's wait-class fact — a direct-chat or Presence
-    turn is "this turn", never "the task" — and ``waited_sec`` its wait
-    fact (0.0 when the binding window was already spent before the first wait
-    iteration, so that terminal never claims a wait). The waited-out wording
-    deliberately avoids the supervisor's lifecycle term INTERRUPTED
-    (STATUS_INTERRUPTED means pre-requeue, not terminal). ``round_idx``: the ending
-    round, whose own latest size refusal its size facts name (``context_view_facts``).
+    The caller decides precedence and passes at most one of the size and transport flags. A zero wait spent
+    no wait iteration; ``interactive`` names this turn, not a managed task. Never say INTERRUPTED: the
+    supervisor uses it for pre-requeue, not a terminal. ``round_idx`` scopes the size facts and their quote.
     """
     from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, refusal_frame_facts, request_window_fact
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-    from ouroboros.transport_custody import legacy_transport_round, round_provider_outcome_unknown
+    from ouroboros.transport_custody import legacy_transport_round
     from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
 
-    unknown = round_provider_outcome_unknown(accumulated_usage)
-    legacy = legacy_transport_round(accumulated_usage) is not None
+    saved_unknown_round = legacy_transport_round(accumulated_usage) is not None
     if control_reason in {REASON_OWNER_REQUESTED_FINALIZATION, REASON_OWNER_STOPPED_DIRECT_TURN}:
         action = "Stop" if control_reason == REASON_OWNER_STOPPED_DIRECT_TURN else "Wrap up"
         waited = f" The wait ended after {waited_sec / 60.0:.1f} min;" if waited_sec else ""
@@ -885,41 +896,54 @@ def _provider_terminal_text(
                    else "the provider had not returned a usable answer")
         return (f"⚠️ The owner requested {action} while {subject}."
                 f"{waited} No new summary request was sent. Any files written so far are preserved."
-                + (provider_recovery_hint(accumulated_usage) if unknown else ""))
-    if wait_cause in PRIMARY_REFUSAL_KINDS and not unknown:
+                + (provider_recovery_hint(accumulated_usage, kind="provider_outcome_unknown") if unknown else ""))
+    if wait_cause in PRIMARY_REFUSAL_KINDS and not unknown and not _unsent_call(failure):
         return ("⚠️ The primary provider kept refusing requests until its selected wait ended. "
                 "Completed work and the original attempt-cost records are preserved.\n"
                 f"Wait: {waited_sec / 60.0:.1f} min. No new summary request was sent.")
+    unscoped = round_idx is None and not failure and not accumulated_usage.get("llm_call_refs")
     if is_context_overflow:
         facts = refusal_frame_facts(accumulated_usage, round_idx)
+        stamp = accumulated_usage if unscoped else provider_stamp(accumulated_usage, failure)
         return (
             "⚠️ Context-size recovery ended without a fitting request; no further provider call was made. "
             f"{f'Current facts ({facts}). ' if facts else ''}The exact transcript and any files written so far are preserved."
-            + request_window_fact(accumulated_usage, overflow=True, round_idx=round_idx) + _provider_quote(accumulated_usage)
+            + request_window_fact(accumulated_usage, overflow=True, round_idx=round_idx) + _provider_quote(stamp)
+            + (provider_recovery_hint(accumulated_usage, kind="provider_outcome_unknown") + UNKNOWN_ATTEMPT_COST_NOTE if unknown else "")
         )
+    if (not unknown and not is_deadline_exhausted and _unsent_call(failure)
+            and (round_idx is not None or failure.get("presend_guidance")) and (not is_transport_wait or wait_cause in PRIMARY_REFUSAL_KINDS)
+            and not (is_transport_wait and (capacity_refusal(accumulated_usage) or engine_unanswered(accumulated_usage)))):
+        default = "The local model connection failed before dispatch." if failure.get("use_local") else "The host could not send it."
+        problem = "The model request did not start generation. " + _PRESEND_WORDS.get(failure.get("failure_code"), default)
+        reset = failure.get("reset_at")
+        when = f" The engine reported a reset time of {reset}." if parse_deadline_ts(reset) else ""
+        return ("⚠️ " + (failure.get("presend_guidance") or problem) + when
+                + " Any files written so far are preserved in the workspace. " + _DIAGNOSTIC_POINTER
+                + request_window_fact(accumulated_usage, round_idx=round_idx))
     if is_transport_wait:
         if unknown:
             # A wait duration does not prove a redial, nor a numeric price bound.
             return (
-                ("⚠️ The saved round has no confirmed provider outcome." if legacy
+                ("⚠️ The saved round has no confirmed provider outcome." if saved_unknown_round
                  else "⚠️ The dispatched attempt has no confirmed provider outcome.")
                 + f"{_unknown_wait_note(True, waited_sec, interactive)}"
                 " Inspect the preserved facts before starting another run."
-                f"{provider_recovery_hint(accumulated_usage)}{UNKNOWN_ATTEMPT_COST_NOTE}"
+                f"{provider_recovery_hint(accumulated_usage, kind='provider_outcome_unknown')}{UNKNOWN_ATTEMPT_COST_NOTE}"
                 + request_window_fact(accumulated_usage, round_idx=round_idx, earlier_only=True)
             )
         # A released attempt proves only that the request never reached the provider: a broken
         # connect, an incomplete upload or an engine refusal before dispatch, never a provider reply.
-        code = str(accumulated_usage.get("_last_llm_provider_code") or "")
+        stamp = accumulated_usage.get("_last_llm_provider_code") if unscoped else failure.get("provider_code")
+        code = "403" if recorded_stream_403(failure) else stamp
         subject = "this turn" if interactive else "the task"
         kept = "" if interactive else " Any files written so far are preserved in the workspace."
+        waited = f" after {waited_sec / 60.0:.1f} min of waiting" if waited_sec > 0 else ""
         if capacity_refusal(accumulated_usage):  # the install's own limit stayed full, not a provider outage
-            waited = f" after {waited_sec / 60.0:.1f} min of waiting" if waited_sec > 0 else ""
             text = ("⚠️ Local model capacity stayed unavailable: no slot under Requests at once per model freed for "
                     f"the last request, so it was not sent, and {subject} ended{waited} without completing.")
         elif engine_unanswered(accumulated_usage):  # the own daemon stayed silent before create: the model did not fail
             # The last request's facts only: an earlier round may have walked, or adopted another route, before.
-            waited = f" after {waited_sec / 60.0:.1f} min of waiting" if waited_sec > 0 else ""
             text = ("⚠️ The local Claudexor engine did not answer: the last request was not sent ($0 for it), and "
                     f"{subject} ended{waited} without completing.")
         elif waited_sec > 0:
@@ -933,44 +957,54 @@ def _provider_terminal_text(
     if is_deadline_exhausted:
         text = "⚠️ The owner deadline ended primary model work; any files written so far are preserved."
         if unknown:
-            text += provider_recovery_hint(accumulated_usage) + UNKNOWN_ATTEMPT_COST_NOTE
+            text += provider_recovery_hint(accumulated_usage, kind="provider_outcome_unknown") + UNKNOWN_ATTEMPT_COST_NOTE
         return text + request_window_fact(accumulated_usage, round_idx=round_idx, earlier_only=True)
-    if legacy:
+    if saved_unknown_round:
         return ("⚠️ The saved round ended without a usable response."
-                + provider_failure_hint(accumulated_usage) + provider_recovery_hint(accumulated_usage)
+                + provider_recovery_hint(accumulated_usage, kind="provider_outcome_unknown")
                 + UNKNOWN_ATTEMPT_COST_NOTE + request_window_fact(accumulated_usage, round_idx=round_idx))
-    withheld = accumulated_usage.get("_last_llm_route_withheld")
     displaced = accumulated_usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
-    if withheld and not unknown and not displaced.get("reached"):  # no received alternative to report
-        return f"⚠️ {withheld} Any files written so far are preserved in the workspace."
     held = displaced.get("withheld")
     held = f"\n{held}" if held and not any(skip.get("words") == held for skip in displaced.get("skipped", ())) else ""
     if not unknown and not accumulated_usage.get("resource_refusal"):
-        if refusal := received_server_refusal(accumulated_usage):
+        if refusal := server_refusal_cause(failure):
             problem = _SERVER_PROBLEM_WORDS.get(refusal, "returned a server error")
+            words = reported_failure_words(reported_failure_cause(failure))
+            diagnosis = words or f"The model provider {problem}."
+            detail = provider_failure_hint(accumulated_usage, failure=failure).strip().removeprefix(words).strip() if words else ""
+            detail = "\n" + detail if detail else ""
             skipped = ""
             if displaced and displaced.get("trailing_skip", True):
                 last = (displaced.get("skipped") or [{"size": True}])[-1]
                 why = " because the request did not fit its context window" if last.get("size") else ""
                 skipped = f" The last alternative was not sent{why}."
-            failure = deciding_failure(accumulated_usage)
             pending = ""
             if failure.get("reported_stream_timeout"):
                 nouns = "outcome" if failure.get("attempt_custody_state") == "settled" else "outcome and cost"
                 verb = "is" if nouns == "outcome" else "are"
                 pending = f" The request's {nouns} {verb} unconfirmed."
-            return (f"⚠️ The model provider {problem}.{pending}{skipped} Any files written so far are preserved."
-                    + request_window_fact(accumulated_usage, round_idx=round_idx) + held + "\n" + _DIAGNOSTIC_POINTER)
-        if failure := displaced.get("reached") or displaced.get("failure"):
+            return (f"⚠️ {diagnosis}{pending}{skipped} Any files written so far are preserved."
+                    + request_window_fact(accumulated_usage, round_idx=round_idx) + held + detail + "\n" + _DIAGNOSTIC_POINTER)
+        if failure and displaced:
             kind = "rate_limit" if failure.get("status_code") == 429 else failure.get("failure_code") or "provider_error"
-            return (f"⚠️ A model request ended with {_failure_words(kind)}. Any files written so far are preserved."
+            diagnosis = (provider_failure_hint(accumulated_usage, failure=failure).strip() if reported_failure_cause(failure)
+                         else f"A model request ended with {_failure_words(kind)}.")
+            return (f"⚠️ {diagnosis} Any files written so far are preserved."
                     + request_window_fact(accumulated_usage, round_idx=round_idx) + held)
-    released = accumulated_usage.get("_last_llm_attempt_custody") == "released" and not unknown
+    custody = failure.get("attempt_custody_state")
+    if not custody and unscoped:
+        custody = accumulated_usage.get("_last_llm_attempt_custody")
+    released = custody == "released" and not unknown
+    recovery = (provider_recovery_hint(accumulated_usage, kind="provider_outcome_unknown") if unknown else
+                provider_recovery_hint(accumulated_usage, kind=failure.get("failure_code"))
+                if (failure or unscoped) and not reported_failure_cause(failure) else "")
+    hint = "" if unknown else provider_failure_hint(accumulated_usage, failure=None if unscoped else failure)
     return (
-        ("⚠️ The model request did not start generation." if released else "⚠️ The model provider returned no usable response.")
+        ("⚠️ The model request did not start generation." if released else
+         "⚠️ The model request ended without a usable response." if (not failure and not unscoped) or unknown else
+         "⚠️ The model provider returned no usable response.")
         + f"{_unknown_wait_note(unknown, waited_sec, interactive)}"
-        f"{provider_failure_hint(accumulated_usage)}"
-        f"{provider_recovery_hint(accumulated_usage)}"
+        f"{hint}{recovery}"
         f"{UNKNOWN_ATTEMPT_COST_NOTE if unknown else ''} "
         "Any files written so far are preserved in the workspace."
         + request_window_fact(accumulated_usage, round_idx=round_idx)
@@ -991,15 +1025,26 @@ _FAILURE_KIND_WORDS = {
     "provider_policy_refusal": "a refusal before any provider was reached (a connection that is unavailable, or a policy)",
     "provider_outcome_unknown": "an attempt with no known outcome",
     "provider_transient": "a temporary provider failure",
+    "server_error": "a server error", "server_is_overloaded": "a server overload", "server_timeout": "a server timeout",
     "provider_incomplete_response": "an incomplete response",
     "llm_empty_response": "an empty response",
     "llm_output_exhausted": "a reply that reached its length limit before any visible output",
     "content_filter": "the provider's content filter stopping this request (no content returned)",
+    "stream_content_policy_stop": "a content filter stop reported by the provider",
+    "access_refused": "a refusal of access by the provider",
+    "unattributed_403": "HTTP 403 reported on a stream not tied to this request",
     CODEX_CONTENT_POLICY_DENIED: CODEX_CONTENT_POLICY_WORDS,
     "provider_body_error": "an error in the provider's response",
     "provider_error": "a provider error",
     "model_substituted": "an answer from a model other than the requested one",
     "deadline_exhausted": "the owner deadline running out before dispatch",
+}
+# Pre-send facts name a host or engine decision, not an upstream response.
+_PRESEND_WORDS = {
+    "subscription_window_exhausted": "The engine reported a spent subscription window before dispatch.",
+    "auth_error": "The host could not authorize the connection before dispatch.",
+    "provider_policy_refusal": "The route was unavailable for this request before dispatch.",
+    "transport_unavailable": "The request did not reach the provider.",
 }
 # Logs may retain only a bounded stream-error excerpt, not the whole provider sentence.
 _DIAGNOSTIC_POINTER = "The task's Logs keep the host's record of this failure."
@@ -1015,10 +1060,13 @@ def owner_provider_answer(failure: Any, classification: Any = None) -> Dict[str,
     An HTTP 200 body error brings the record its transport seam read from the whole object (``answer``). Exception
     repr belongs to ``llm_api_error`` and ``_last_llm_error`` diagnostics, not owner text. Claudexor's composed
     display (stage/cause/engine/capability facts) and private body are excluded; only its
-    ``owner_provider_fields`` speak. ``_provider_quote`` bounds the owner's quote.
+    ``owner_provider_fields`` speak. ``_provider_quote`` bounds the owner's quote. A numeric 403 stream frame (#4284)
+    stamps no words: its text and fields may carry the refused request, and only its display kind speaks.
     """
     from ouroboros._usage_response import provider_answer
 
+    if isinstance(failure, ProviderStreamError) and failure.numeric_stream_403:
+        return {}
     if isinstance(failure, dict) and isinstance(failure.get("answer"), dict):
         return failure["answer"]
     return provider_answer(failure).facts(
@@ -1032,8 +1080,8 @@ def owner_provider_message(failure: Any) -> str:
 
 
 def owner_provider_fields(failure: Any) -> Dict[str, str]:
-    """Typed Claudexor provider code/parameter, or {} (also for an unknown outcome)."""
-    from ouroboros.llm_claudexor import ClaudexorModelError
+    """Typed Claudexor provider code/parameter and a documented diagnostic type, or {} (also for an unknown outcome)."""
+    from ouroboros.llm_claudexor import ClaudexorModelError, diagnostic_vendor_type
     from ouroboros.utils import sanitize_tool_result_for_log
 
     if (not isinstance(failure, ClaudexorModelError) or failure.code == "model_outcome_unknown"
@@ -1041,26 +1089,65 @@ def owner_provider_fields(failure: Any) -> Dict[str, str]:
         return {}
     context = failure.problem.get("context")
     context = context if isinstance(context, dict) else {}
-    return {label: " ".join(sanitize_tool_result_for_log(value).split())
-            for key, label in (("vendorCode", "code"), ("parameter", "parameter"))
-            if isinstance(value := context.get(key), str) and value.strip()}
+    return {**{label: " ".join(sanitize_tool_result_for_log(value).split())
+               for key, label in (("vendorCode", "code"), ("parameter", "parameter"))
+               if isinstance(value := context.get(key), str) and value.strip()},
+            **({"diagnostic type": vendor_type} if (vendor_type := diagnostic_vendor_type(failure)) else {})}
+
+
+def reported_failure_cause(failure: dict) -> str:
+    """Display evidence on this call. HTTP 403 alone establishes only refusal of access."""
+    frame = stream_403_display_kind(failure)
+    if frame == "unattributed_403":
+        return frame
+    if failure.get("failure_code") == "provider_outcome_unknown":
+        return ""
+    if frame:
+        return frame
+    if _unsent_call(failure) or not received_terminal_failure(failure):
+        return ""
+    vendor = failure.get("diagnostic_vendor_type")
+    if isinstance(vendor, str) and vendor in DIAGNOSTIC_VENDOR_TYPES:
+        return "diagnostic:" + vendor
+    if (failure.get("failure_code") == "auth_error" and failure.get("status_code") == 403
+            and not failure.get("reported_stream_timeout")
+            and failure.get("provider_code") in (None, "", "403", "forbidden")):
+        return "access_refused"
+    return ""
+
+
+def reported_failure_words(cause: str) -> str:
+    if cause.startswith("diagnostic:"):
+        return DIAGNOSTIC_VENDOR_TYPES.get(cause.removeprefix("diagnostic:"), "")
+    return STREAM_403_WORDS.get(cause, "")
+
+
+def provider_stamp(usage: dict, failure: dict) -> dict:
+    """Only a provider answer stamped for the same call may accompany its typed facts."""
+    if recorded_stream_403(failure):
+        return {}
+    if "provider_display" in failure:
+        return failure["provider_display"]
+    return usage if failure.get("llm_call_id") and failure["llm_call_id"] == usage.get("_last_llm_provider_call_id") else {}
 
 
 def stamp_owner_provider_message(accumulated_usage: Dict[str, Any], failure: Any, classification: Any = None) -> None:
-    """Replace/clear this call's provider answer: its quoted sentence, the record that sentence came from
-    (speaker, recognition basis, each party's words), typed fields and producer-cut marker.
-
-    ``loop_llm_call`` stamps each failure so older words cannot speak for it. Every later reader (the owner line,
-    the window record, the sizing of a pass, the continuing request's facts) reads this one stamp.
-    """
+    """Replace this call's quoted words, typed fields and their source."""
     answer = owner_provider_answer(failure, classification)
     cut = isinstance(failure, dict) and failure.get("message_truncated") is True and "answer" not in failure
-    for key, value in (("_last_llm_provider_message", answer.get("sentence")), ("_last_llm_provider_answer", answer),
+    row = accumulated_usage.get("_last_llm_failure")
+    call_id = row.get("llm_call_id") if isinstance(row, dict) else None
+    stamp = {}
+    for key, value in (("_last_llm_provider_call_id", call_id), ("_last_llm_provider_message", answer.get("sentence")), ("_last_llm_provider_answer", answer),
                        ("_last_llm_provider_message_cut", cut),
                        ("_last_llm_provider_fields", owner_provider_fields(failure))):
         accumulated_usage.pop(key, None)
         if value:
             accumulated_usage[key] = value
+            if key != "_last_llm_provider_call_id":
+                stamp[key] = value
+    if isinstance(row, dict) and (stamp or "provider_display" in row):
+        row["provider_display"] = stamp
 
 
 def _failure_words(kind: str) -> str:
@@ -1089,6 +1176,14 @@ def deciding_failure(usage: Dict[str, Any]) -> dict:
 
     projection = usage.get(FALLBACK_PRESEND_SIZE_KEY) or {}
     return projection.get("reached") or projection.get("failure") or usage.get("_last_llm_failure") or {}
+
+
+def stream_403_display_kind(failure: dict) -> str:
+    """Only a host-stamped frame can name a content stop."""
+    kind = failure.get("stream_403_display_kind")
+    if failure.get("failure_code") == "provider_outcome_unknown" and kind != "unattributed_403":
+        return ""
+    return kind if isinstance(kind, str) and kind in STREAM_403_WORDS else ""
 
 
 _SERVER_PROBLEM_WORDS = {"server_is_overloaded": "reported overload", "server_timeout": "reported a server timeout"}
@@ -1140,7 +1235,7 @@ def fallback_trial_evidence(usage, before_size, first_ref, before_capture, captu
             rail = all(row.get("attempt_custody_state") == "released" or row.get("size_refused_before_dispatch") for row in trial)
             return rail, {"size": size}, {}
         if fresh and _unsent_call(failure):
-            guidance = usage.get("_last_llm_route_withheld") or failure.get("presend_guidance")
+            guidance = failure.get("presend_guidance")
             words = guidance or f"The route ended with {_failure_words(failure.get('failure_code'))} before dispatch. {_DIAGNOSTIC_POINTER}"
             restore = keep_request_refusal and failure.get("provider_not_dispatched") is True
             return restore, {"words": words}, {}
@@ -1171,22 +1266,33 @@ def received_server_refusal(usage: Dict[str, Any]) -> str:
     return server_refusal_cause(deciding_failure(usage))
 
 
-def provider_failure_hint(accumulated_usage: Dict[str, Any]) -> str:
-    """Quote only the stamped provider sentence; disclose shortening with a Logs pointer.
-
-    Without a sentence, attribute typed provider fields beside the host's class and
-    Logs pointer. Exception repr and composed engine text stay in Logs/task details.
-    """
-    if quote := _provider_quote(accumulated_usage):
-        return quote
-    kind = str(accumulated_usage.get("_last_llm_error_kind") or "").strip()
-    if not kind and not str(accumulated_usage.get("_last_llm_error") or "").strip():
+def provider_failure_hint(accumulated_usage: Dict[str, Any], *, failure: dict | None = None) -> str:
+    """The selected call's own words or typed fields. Provider repr stays in Logs."""
+    if failure == {}:
         return ""
-    words = _failure_words(kind)
-    fields = accumulated_usage.get("_last_llm_provider_fields")
-    fields = fields if isinstance(fields, dict) else {}
+    standalone = failure is None and not accumulated_usage.get("_last_llm_failure") and not accumulated_usage.get("llm_call_refs")
+    if failure is None:
+        failure = accumulated_usage.get("_last_llm_failure") or {}
+    cause = reported_failure_cause(failure)
+    words = reported_failure_words(cause)
+    if stream_403_display_kind(failure):
+        return " " + words
+    stamp = accumulated_usage if standalone else provider_stamp(accumulated_usage, failure)
+    quote = _provider_quote(stamp)
+    fields = stamp.get("_last_llm_provider_fields") or {}
     named = [f'{label} "{fields[key]}"' for key, label in (("code", "error code"), ("parameter", "parameter"))
              if isinstance(fields.get(key), str) and fields[key].strip()]
+    if cause == "access_refused":  # ordinary HTTP can still carry its own sanitized reason
+        return quote or " " + words
+    if words:
+        extra = " Reported " + ", ".join(named) + "." if named else ""
+        return " " + words + quote + extra
+    if quote:
+        return quote
+    kind = failure.get("failure_code") or accumulated_usage.get("_last_llm_error_kind")
+    if not kind and not accumulated_usage.get("_last_llm_error"):
+        return ""
+    words = _failure_words(kind)
     if named:  # the provider's own typed fields; its body, if any, stays private
         return (f" The provider reported {' and '.join(named)} but no sentence the host can quote; "
                 f"the host classified the failure as {words}. {_DIAGNOSTIC_POINTER}")
@@ -1206,23 +1312,26 @@ def fallback_reason_text(accumulated_usage: Dict[str, Any], model: str, use_loca
     an earlier route's sentence: only this call's own failure row makes them this route's (``entry``: the kind the walk
     entered on is the acting route's own even without a row, its sentence still not). ``fresh=False``: the call left
     the row it found (a gate that sent nothing), which stays the earlier attempt's under the same model name too."""
-    kind = str(accumulated_usage.get("_last_llm_error_kind") or "").strip()
     own = _failure_is_own(accumulated_usage, model, fresh)
+    failure = accumulated_usage["_last_llm_failure"] if own else {}
+    kind = failure.get("failure_code") or (accumulated_usage.get("_last_llm_error_kind") if own or entry else "")
     route = f" on {model}{' (local)' if use_local else ''}" if named else ""
+    if reported_failure_cause(failure):
+        return f"{route}." + provider_failure_hint(accumulated_usage, failure=failure)
     after = {"auth_error": "; sign-in is still needed there",
              "provider_outcome_unknown": "; the earlier attempt’s outcome and cost stay unknown"}.get(kind, "")
     cause = (f" after {_failure_words(kind)}{route}{after}" if kind and (own or entry)
              else f" after no usable answer{route}" if named else "; no cause of its own is known here")
-    return f"{cause}.{_provider_quote(accumulated_usage) if own else ''}"
+    return f"{cause}.{_provider_quote(provider_stamp(accumulated_usage, failure)) if own else ''}"
 
 
 def fallback_last_attempt_words(accumulated_usage: Dict[str, Any], model: str, *, fresh: bool = True) -> str:
     """The walk's end row after its last attempt's route: that attempt's own result alone. An outcome the host does not
     know stays that attempt's own, true whether its operation is still readable (fenced) or not: no ending and no
     earlier attempt (``fallback_reason_text`` keeps ``the earlier attempt`` for the next attempt's row)."""
-    if _failure_is_own(accumulated_usage, model, fresh) and str(
-            accumulated_usage.get("_last_llm_error_kind") or "").strip() == "provider_outcome_unknown":
-        return f", has no known outcome; its outcome and cost stay unknown.{_provider_quote(accumulated_usage)}"
+    failure = accumulated_usage.get("_last_llm_failure") or {}
+    if _failure_is_own(accumulated_usage, model, fresh) and failure.get("failure_code") == "provider_outcome_unknown":
+        return f", has no known outcome; its outcome and cost stay unknown.{_provider_quote(provider_stamp(accumulated_usage, failure))}"
     return f", ended without a usable reply{fallback_reason_text(accumulated_usage, model, named=False, fresh=fresh)}"
 
 
@@ -1299,9 +1408,8 @@ def take_route_facts(usage: Dict[str, Any], accumulated_usage: Dict[str, Any]) -
 
 
 def note_withheld_route(accumulated_usage: Dict[str, Any], route_caution: tuple) -> None:
-    """The last failure's own words when the host withheld the send (``llm_ollama_guard``, ``credential_refusal``): the
-    turn's terminal text says them instead of the provider-failure frame (``_provider_terminal_text``); a later failure
-    replaces or clears them, an answer clears them (``take_route_facts``)."""
+    """Remember the latest route caution for the fallback walk; a failure replaces it and an answer clears it.
+    The terminal reads only its selected unsent attempt's own guidance, never this unbound pointer."""
     accumulated_usage.pop("_last_llm_route_withheld", None)
     if route_caution[1] and route_caution[0]:
         accumulated_usage["_last_llm_route_withheld"] = route_caution[0]
@@ -1334,9 +1442,9 @@ def emit_route_notice(accumulated_usage: Dict[str, Any], emit_progress: Optional
         accumulated_usage.pop("_route_cautions_pending", None)
 
 
-def provider_recovery_hint(accumulated_usage: Dict[str, Any]) -> str:
+def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | None = None) -> str:
     """Explain whether retrying later is likely to help."""
-    kind = str(accumulated_usage.get("_last_llm_error_kind") or "").strip()
+    kind = kind if kind is not None else str(accumulated_usage.get("_last_llm_error_kind") or "").strip()
     if isinstance(accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
         return (" An earlier request in this saved round may have been sent and has no terminal provider outcome. "
                 "The saved record does not establish how many requests were sent or what they cost. "
@@ -1358,6 +1466,8 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any]) -> str:
         reset = str(accumulated_usage.get("_last_llm_reset_at") or "")
         return (" No configured account could serve this request; quota exhaustion was not established."
                 + (f" The engine reported a reset time of {reset}; availability remains unconfirmed." if reset else ""))
+    if reported_failure_cause(accumulated_usage.get("_last_llm_failure") or {}) in STREAM_403_WORDS:
+        return ""
     if kind == "subscription_window_exhausted":
         reset_at = str(accumulated_usage.get("_last_llm_reset_at") or "").strip()
         when = f" It resets at {reset_at}." if reset_at else ""
