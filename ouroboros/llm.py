@@ -596,13 +596,25 @@ class LLMClient(
             suffix = ""
 
         def _extract(tag: str, s: str) -> str:
-            pattern = re.compile(
-                r"<" + re.escape(tag) + r">(.*?)</" + re.escape(tag) + r">",
-                re.DOTALL | re.IGNORECASE,
-            )
-            inner_texts = pattern.findall(s)
-            reasoning_parts.extend(p.strip() for p in inner_texts if p.strip())
-            return pattern.sub("", s)
+            open_re = re.compile(r"<" + re.escape(tag) + r">", re.IGNORECASE)
+            close_re = re.compile(r"</" + re.escape(tag) + r">", re.IGNORECASE)
+            om = open_re.search(s)
+            if om is None:
+                return s
+            out: list[str] = []
+            pos = 0
+            while om is not None:
+                cm = close_re.search(s, om.end())
+                if cm is None:
+                    return s if pos == 0 else "".join(out) + s[pos:]
+                out.append(s[pos : om.start()])
+                inner = s[om.end() : cm.start()].strip()
+                if inner:
+                    reasoning_parts.append(inner)
+                pos = cm.end()
+                om = open_re.search(s, pos)
+            out.append(s[pos:])
+            return "".join(out)
 
         cleaned_prefix = _extract("think", prefix)
         cleaned_prefix = _extract("reasoning", cleaned_prefix)
