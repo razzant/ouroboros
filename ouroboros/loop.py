@@ -808,8 +808,8 @@ def run_llm_loop(
                 free_redial = True
                 continue
             from ouroboros.context_renewal import renew_after_refusal
-            if msg is None and (renew_after_refusal(limit_ctx, tools) or model_call is not None and project_start_input(model_call, last=True)):  # owner Q1=A: the same task in a fresh view
-                context_fit_plan = ctx.context_fit_plan  # or, last, an unread start's exact pointer: the view walked for it (a renewal keeps its plan)
+            if msg is None and (renew_after_refusal(limit_ctx, tools) or (free_redial := model_call is not None and project_start_input(model_call, last=True))):  # owner Q1=A: the same task in a fresh view
+                context_fit_plan = ctx.context_fit_plan  # or, last and redialled in this same round, an unread start's exact pointer: the view walked for it (a renewal keeps its plan)
                 continue
             if msg is None:
                 # Exact actor routes skip generic substitution and fail as infrastructure.

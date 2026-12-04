@@ -547,10 +547,11 @@ def project_start_input(ctx: Any, last: bool = False) -> bool:
     beside a view its start admitted or planned without the round's own lines (``_send_pointer_start``), with the view the
     start walks for that pointer (``exact_input_delivery``, #1527): delivered like a wake's source
     (``loop_model_call._project_wake_input``), then the passes, its reply following that view
-    (``loop_model_call._recover_context_overflow``); or, ``last``, for the next round, where this round's own size
-    refusal would end it with nothing sent (``loop.run_llm_loop``). The round's call context ``ctx`` is changed in place."""
+    (``loop_model_call._recover_context_overflow``); or, ``last``, where this round's own size refusal would end it
+    with nothing sent, for the loop's redial of the same round, its passes open again (``loop.run_llm_loop``). The
+    round's call context ``ctx`` is changed in place."""
     from ouroboros import loop
-    from ouroboros.loop_model_call import CONTEXT_REFUSAL_ROUND_KEY, _adopt_view_facts
+    from ouroboros.loop_model_call import CONTEXT_REFUSAL_ROUND_KEY, _adopt_view_facts, _context_fit_round_id
     from ouroboros.transcript_prefix import rewrite_view
     from ouroboros.usage_accounting import invalidate_task_cache_splits
 
@@ -578,6 +579,9 @@ def project_start_input(ctx: Any, last: bool = False) -> bool:
     ctx.tools._ctx.messages = ctx.messages
     loop._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
         "checkpoint_kind": "task_input_by_source", "round": ctx.round_idx, "after_overflow": True})
+    if last:  # the same round is dialled again (r38): each of its passes may run once more, on this new view
+        done = loop._context_overflow_retries(ctx.tools._ctx)
+        done.difference_update({key for key in done if key[0] == _context_fit_round_id(ctx)})
     return True
 
 
