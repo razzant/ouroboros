@@ -679,13 +679,13 @@ def _fallback_route_follows(ctx: _RoundModelCallContext, *, refused: bool = Fals
     refused request still walks."""
     from ouroboros.model_wait import current_model_wait
 
-    tool_ctx = getattr(ctx.tools, "_ctx", None)
+    tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     if (bool(getattr(tool_ctx, "exact_model_route", False)) or not refused and getattr(tool_ctx, "route_wait_on_primary", False)
-            or isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
+            or isinstance((getattr(ctx, "accumulated_usage", None) or {}).get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
         return False
     return _route_follows(_route_candidates(
-        tool_ctx, ctx.active_model, ctx.active_use_local,
-        str(getattr(ctx.context_fit_plan, "model_role", "") or ctx.model_role or "") if role is None else role,
+        tool_ctx, getattr(ctx, "active_model", ""), bool(getattr(ctx, "active_use_local", False)), role if role is not None
+        else str(getattr(getattr(ctx, "context_fit_plan", None), "model_role", "") or getattr(ctx, "model_role", "") or ""),
         current_model_wait()))
 
 
