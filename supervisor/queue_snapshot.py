@@ -168,7 +168,7 @@ _PENDING_FIELDS = (
     'reasoning_effort', 'effort_level', 'effort_requested', 'effort_source',
     'capability_delta', 'task_group_id', 'task_group', 'subagent_envelope',
     'configured_subagent', 'memory_mode', 'drive_root', 'parent_cognitive_route',
-    'subagent_availability', 'child_drive_root', 'budget_drive_root', 'task_constraint',
+    'subagent_availability', 'child_drive_root', 'budget_drive_root', 'task_constraint', 'executor_ref',
     'predecessor_authority_source', 'metadata', 'origin_message_ref', 'origin_message_text', 'admission_author',
     '_skip_post_task_synthesis',
     'image_source_ref', 'image_mime', 'image_caption',

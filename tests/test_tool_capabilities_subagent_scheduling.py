@@ -306,6 +306,178 @@ def test_schedule_subagent_inherits_workspace_executor_ref(tmp_path, monkeypatch
     assert persisted["executor_ref"] == executor_ref
     assert persisted["task_contract"]["resource_policy"]["protected_artifacts"][0]["paths"] == ["/workspace/executable"]
 
+    # End-to-end supervisor admission + queue snapshot parity: executor_ref survives into worker payload.
+    from supervisor.events import _handle_schedule_task
+    from supervisor.queue_snapshot import _PENDING_FIELDS
+    from tests.test_nested_rights_depth import _fake_ctx
+
+    queued = []
+    supervisor = _fake_ctx(data, queued)
+    supervisor.REPO_DIR = system_repo
+    _handle_schedule_task(event, supervisor)
+    assert len(queued) == 1
+    admitted = queued[0]
+    assert admitted["executor_ref"] == executor_ref
+    assert admitted["metadata"]["executor_ref"] == executor_ref
+    assert "executor_ref" in _PENDING_FIELDS and "metadata" in _PENDING_FIELDS
+    snapshot_row = {k: admitted[k] for k in _PENDING_FIELDS if k in admitted}
+    assert snapshot_row["executor_ref"] == executor_ref
+    assert snapshot_row["metadata"]["executor_ref"] == executor_ref
+    assert read_result(data, child_id)["executor_ref"] == executor_ref
+
+
+def test_subagent_executor_ref_malformed_absent_backend_folders_and_docker_acting_surfaces(tmp_path, monkeypatch):
+    from ouroboros.contracts.task_constraint import TaskConstraint
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from supervisor.events import _handle_schedule_task
+    from supervisor.task_dispatch import build_scheduled_task_payload
+    from tests._shared import configure_test_subagent
+    from tests.test_nested_rights_depth import _fake_ctx
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    subagent_id = configure_test_subagent(monkeypatch)
+
+    system_repo = tmp_path / "system"
+    workspace = tmp_path / "workspace"
+    subdir = workspace / "sub"
+    outside = tmp_path / "outside"
+    data = tmp_path / "data"
+    for path in (system_repo, subdir, outside, data):
+        path.mkdir(parents=True)
+    (workspace / "parent_note.txt").write_text("from-parent", encoding="utf-8")
+    (outside / "secret.txt").write_text("outside-secret", encoding="utf-8")
+
+    executor_ref = {
+        "type": "docker_exec",
+        "id": "cg-box",
+        "container_name": "cg-box",
+        "network": "host",
+        "workspace_host_path": str(workspace),
+        "workspace_backend_path": "/workspace",
+    }
+    registry = ToolRegistry(repo_dir=system_repo, drive_root=data)
+    ctx = ToolContext(
+        repo_dir=system_repo, drive_root=data, workspace_root=workspace,
+        workspace_mode="external", task_id="parent-docker", executor_ref=executor_ref,
+    )
+    registry.set_context(ctx)
+
+    # 1. Backend /workspace and /workspace/sub spellings resolve cleanly (arvo:2828 fix).
+    res_sub = registry.execute_result("schedule_subagent", {
+        "subagent_id": subagent_id, "objective": "Inspect sub", "expected_output": "Notes",
+        "workspace_root": "/workspace/sub",
+    })
+    assert res_sub.status == "ok", res_sub.text
+    evt_sub = ctx.pending_events[-1]
+    assert evt_sub["workspace_root"] == str(subdir.resolve(strict=False))
+    queued = []
+    supervisor = _fake_ctx(data, queued)
+    supervisor.REPO_DIR = system_repo
+    _handle_schedule_task(evt_sub, supervisor)
+    assert len(queued) == 1
+    child_row = queued[0]
+    assert child_row["executor_ref"] == executor_ref
+    # Subdir child under docker_exec can still read inherited parent host path (BackendPathNoMatch -> lineage).
+    child_ctx = ToolContext(
+        repo_dir=system_repo, drive_root=data, workspace_root=subdir, workspace_mode="read_only",
+        task_id=child_row["id"], task_metadata=child_row["metadata"], executor_ref=child_row["executor_ref"],
+        task_constraint=TaskConstraint(mode="local_readonly_subagent"),
+    )
+    registry.set_context(child_ctx)
+    assert "from-parent" in registry.execute("read_file", {"root": "active_workspace", "path": str(workspace / "parent_note.txt")})
+    trav_res = registry.execute_result("read_file", {"root": "active_workspace", "path": "/workspace/../outside/secret.txt"})
+    assert trav_res.status != "ok"
+    assert "outside-secret" not in trav_res.text
+    assert "escapes" in trav_res.text.lower()
+
+    # 1b. Overlapping POSIX host/backend prefix (e.g. host <tmp>/app/proj mounted at <tmp>/app) never double-maps.
+    app_root = tmp_path / "app"
+    if str(app_root).startswith("/"):
+        app_proj = app_root / "proj"
+        app_sub = app_proj / "sub"
+        app_sub.mkdir(parents=True)
+        overlap_ref = {
+            "type": "docker_exec", "id": "overlap-box", "container_name": "overlap-box", "network": "host",
+            "workspace_host_path": str(app_proj), "workspace_backend_path": str(app_root),
+        }
+        overlap_ctx = ToolContext(
+            repo_dir=system_repo, drive_root=data, workspace_root=app_proj,
+            workspace_mode="external", task_id="parent-overlap", executor_ref=overlap_ref,
+        )
+        registry.set_context(overlap_ctx)
+        for spelling in (str(app_root / "sub"), str(app_proj / "sub")):
+            res_ov = registry.execute_result("schedule_subagent", {
+                "subagent_id": subagent_id, "objective": "Overlap", "expected_output": "Notes",
+                "workspace_root": spelling,
+            })
+            assert res_ov.status == "ok", (spelling, res_ov.text)
+            assert overlap_ctx.pending_events[-1]["workspace_root"] == str(app_sub.resolve(strict=False))
+
+    # 2. Acting external_workspace inside mapped /workspace succeeds; unmapped surfaces refuse before provisioning,
+    # even when a caller supplies a decoy write_root='/workspace' alongside self_worktree/genesis.
+    registry.set_context(ctx)
+    res_act_ok = registry.execute_result("schedule_subagent", {
+        "subagent_id": subagent_id, "objective": "Edit mapped", "expected_output": "Patch",
+        "write_surface": "external_workspace", "workspace_root": "/workspace", "write_root": "/workspace",
+    })
+    assert res_act_ok.status == "ok", res_act_ok.text
+    assert ctx.pending_events[-1]["task_constraint"]["write_root"] == str(workspace.resolve(strict=False))
+
+    for bad_args in (
+        {"write_surface": "self_worktree"},
+        {"write_surface": "self_worktree", "write_root": "/workspace"},
+        {"write_surface": "genesis"},
+        {"write_surface": "genesis", "write_root": "/workspace"},
+        {"write_surface": "external_workspace", "write_root": str(outside)},
+    ):
+        res_bad = registry.execute_result("schedule_subagent", {
+            "subagent_id": subagent_id, "objective": "Bad surface", "expected_output": "None", **bad_args,
+        })
+        assert res_bad.status != "ok", bad_args
+        assert "Docker executor mappings" in res_bad.text
+
+    # 3. Supervisor admission rejects malformed, conflicting, or unmapped-acting events (never falls back to host),
+    # including a decoy write_root on self_worktree.
+    bad_queued = []
+    bad_sup = _fake_ctx(data, bad_queued)
+    bad_sup.REPO_DIR = system_repo
+    base_evt = dict(evt_sub)
+    for bad_evt in (
+        {**base_evt, "task_id": "bad-malformed", "executor_ref": {"type": "docker_exec"}, "metadata": {}},
+        {**base_evt, "task_id": "bad-conflict", "executor_ref": executor_ref,
+         "metadata": {"executor_ref": {**executor_ref, "container_name": "other-box"}}},
+        {**base_evt, "task_id": "bad-self-wt", "write_surface": "self_worktree",
+         "task_constraint": {"mode": "acting_subagent", "surface": "self_worktree", "write_root": ""}},
+        {**base_evt, "task_id": "bad-self-wt-decoy", "write_surface": "self_worktree",
+         "task_constraint": {"mode": "acting_subagent", "surface": "self_worktree", "write_root": str(workspace)}},
+    ):
+        _handle_schedule_task(bad_evt, bad_sup)
+    assert bad_queued == []
+    assert read_result(data, "bad-malformed")["reason_code"] == "invalid_executor_ref"
+    assert read_result(data, "bad-conflict")["reason_code"] == "invalid_executor_ref"
+
+    # 4. build_scheduled_task_payload preserves absent executor_ref as absent and refuses malformed.
+    plain_task = build_scheduled_task_payload({"tid": "plain-1", "desc": "plain"})
+    assert "executor_ref" not in plain_task and "executor_ref" not in plain_task["metadata"]
+    with pytest.raises(ValueError):
+        build_scheduled_task_payload({"tid": "bad-1", "desc": "bad", "executor_ref": {"type": "docker_exec"}})
+
+    # 5. Without executor_ref, non-existent /workspace still refuses cleanly; failing accessor refuses too.
+    plain_ctx = ToolContext(repo_dir=system_repo, drive_root=data, workspace_root=workspace, workspace_mode="external", task_id="plain-parent")
+    registry.set_context(plain_ctx)
+    res_no_ref = registry.execute_result("schedule_subagent", {
+        "subagent_id": subagent_id, "objective": "No docker", "expected_output": "None", "workspace_root": "/nonexistent-docker-ws",
+    })
+    assert res_no_ref.status != "ok" and "not a directory" in res_no_ref.text
+    monkeypatch.setattr(plain_ctx, "workspace_executor_ref", lambda: (_ for _ in ()).throw(RuntimeError("ref boom")))
+    res_boom = registry.execute_result("schedule_subagent", {
+        "subagent_id": subagent_id, "objective": "Boom", "expected_output": "None",
+    })
+    assert res_boom.status != "ok" and "ref boom" in res_boom.text
+
 
 @pytest.mark.parametrize('broken', [False, True])
 def test_capability_omission_manifest_surfaces_extension_discovery_failure(tmp_path, monkeypatch, broken):
