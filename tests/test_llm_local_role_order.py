@@ -1584,3 +1584,28 @@ def test_counted_reasoning_or_a_declared_cost_is_output_and_earns_no_second_send
         with pytest.raises(Exception) as refused:
             _send(rows)
         assert len(posts) == 1 and _status_of(refused.value) == 500 and not local_role_order._records
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_an_answer_that_finished_with_an_error_is_no_success_of_the_alternating_copy(
+        tmp_path, monkeypatch, install_http, data_root, asynchronous):  # noqa: F811
+    """An HTTP 200 answering the alternating copy whose choice finished with ``error`` (no top-level error object) is
+    no success (``_usage_response.failed_chat_completion``, as Main reads it): no record, and since it carries partial
+    output it goes out as the second send's failure with that send's receipt and no same-request repeat; the route's
+    next call is sent the ordinary copy (Astra, r3 A3, ``edge-head-final.log:7``, ``followup.log:4``)."""
+    from ouroboros.loop_llm_call import classify_llm_exception
+    from tests.test_physical_candidate_capture import _final_rows
+
+    rows = _first_request(tmp_path, monkeypatch)
+    partial = _chat_completion("partial result").json()
+    partial["choices"][0]["finish_reason"] = "error"
+    posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(400, json=ROLES) if n == 1 else
+                        httpx.Response(200, json=partial) if n == 2 else None)
+    with ua.usage_scope(_scope(data_root)), pytest.raises(Exception) as caught:
+        _send(rows, asynchronous=asynchronous)
+    attempts = [row["attempt_id"] for row in _final_rows(data_root)]
+    assert len(posts) == len(attempts) == 2 and not local_role_order._records
+    assert caught.value.physical_attempt_capture.attempt_id == attempts[1]
+    assert classify_llm_exception(caught.value).retry_same_request is False
+    _send(rows, asynchronous=asynchronous)
+    assert len(posts) == 3 and _users(posts[2]) == _users(posts[0])
