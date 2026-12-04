@@ -2393,9 +2393,11 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
     from types import ModuleType
 
     import openai
-    from jinja2 import Environment, TemplateError
 
     from ouroboros import local_model_server, loop_llm_call
+
+    class TemplateError(Exception):
+        """The formatter's own exception, as a Jinja template raises one."""
 
     def adapter(chat_formatter):  # the closure shape of llama-cpp-python's generic handler
         def handler(**kwargs):
@@ -2407,12 +2409,12 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
     package.__version__, package.llama_chat_format = "fixture", form
     monkeypatch.setitem(sys.modules, "llama_cpp", package)
     monkeypatch.setitem(sys.modules, form.__name__, form)
-    pressure, template = [True], Environment().from_string("{{ tools|tojson }} {{ messages|tojson }}")
+    pressure = [True]
 
     def formatter(**kwargs):
         if failing.startswith("the template") and any(row.get("role") == "tool" for row in kwargs["messages"]):
             raise TemplateError("Only user, system and assistant roles are supported!")
-        return SimpleNamespace(prompt=template.render(**kwargs), added_special=True)
+        return SimpleNamespace(prompt=json.dumps([kwargs.get("tools"), kwargs["messages"]]), added_special=True)
 
     def tokenize(_text, **_kw):
         if pressure[0] and failing.startswith("the tokenizer"):
