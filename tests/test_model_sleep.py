@@ -319,11 +319,135 @@ def test_a_cold_sleep_parks_exactly_and_only_its_own_readiness_wakes_it(tmp_path
     _mail(tmp_path, "sleeper", "unrelated", sender="someone-else")
     assert wake_ready_sleepers(queue) == []
     _mail(tmp_path, "sleeper", "done", sender="peer-a")
-    outcome = wake_ready_sleepers(queue)
+    # A published sleep can become ready as its writer finishes the confirmation.
+    parked["_park_confirmation"] = {"source": "worker_event", "grant_id": "", "ts": row["paused_at"]}
+    outcome = wake_ready_sleepers(queue, only="sleeper")
     assert outcome[0]["ok"] is True and outcome[0]["ready"]["reason"] == "mail:peer-a"
     handoff = workers.PENDING[0]["_budget_pause_resume"]
     assert handoff["selected_by"] == "sleep_wake"
+    assert "_park_confirmation" not in parked
     assert budget_pause_row(tmp_path, "sleeper")["sleep_ready"]["reason"] == "mail:peer-a"
+
+
+def test_a_ready_cold_sleep_wakes_with_unrecorded_park_activity(tmp_path, monkeypatch):
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.task_results import load_task_result
+    from ouroboros.utils import iter_jsonl_objects
+    from supervisor import park_confirmation, queue_publication, restart_retention
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
+    _result(tmp_path, "peer-a")
+    with monkeypatch.context() as fault:
+        fault.setattr(park_confirmation, "_append_activity", lambda *_a: False)
+        pause = _cold_park(tmp_path, monkeypatch, workers, barrier=q.publish_queue_snapshot, senders=["peer-a"])
+        _mail(tmp_path, "sleeper", "done", sender="peer-a")
+        assert wake_ready_sleepers(q, only="sleeper")[0]["ok"]
+    (task,) = q.PENDING
+    assert task["_budget_pause_resume"] and "_park_confirmation" not in task
+    # The release uses a provisional snapshot until the grant commits.
+    # Both that snapshot and the confirmed one carry Activity separately.
+    saved = load_queue_document(tmp_path, fresh=True)
+    (receipt,) = saved["park_activity"]
+    assert receipt["event"]["pause_id"] == pause["pause_id"]
+    card = load_task_result(tmp_path, "sleeper", strict=True)
+    assert restart_retention.publish_pending_parks(q, "park_debt_retry", final=True)
+    assert load_task_result(tmp_path, "sleeper", strict=True) == card
+    assert not queue_publication.pending_park_activity()
+    assert [e for e in iter_jsonl_objects(tmp_path / "logs" / "events.jsonl")
+            if e.get("event_id") == receipt["event"]["event_id"]] == [receipt["event"]]
+
+
+def test_a_wake_between_the_park_cas_and_its_receipt_keeps_the_parks_one_event(tmp_path, monkeypatch):
+    """A cold sleep can be ready the moment its park's CAS lands: the wake reads it confirmed and retires the ticket
+    before the writer stages the park's receipt. The grant inherits that receipt, so the park keeps its one event."""
+    from ouroboros.budget_pause import budget_pause_row
+    from ouroboros.utils import iter_jsonl_objects
+    from supervisor import park_confirmation, queue_publication, restart_retention
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
+    _result(tmp_path, "peer-a")
+    address, woken = park_confirmation.address_task_event, {}
+
+    def wake_before_the_receipt(running, drive_root, event):
+        if running and drive_root is not None and "outcomes" not in woken:  # the writer, after its CAS
+            woken["outcomes"] = None
+            assert budget_pause_row(tmp_path, "sleeper")["state"] == "paused"
+            _mail(tmp_path, "sleeper", "done", sender="peer-a")
+            woken["outcomes"] = wake_ready_sleepers(q, only="sleeper")
+        return address(running, drive_root, event)
+
+    monkeypatch.setattr(park_confirmation, "address_task_event", wake_before_the_receipt)
+    pause = _cold_park(tmp_path, monkeypatch, workers, barrier=q.publish_queue_snapshot, senders=["peer-a"])
+    (outcome,) = woken["outcomes"]
+    assert outcome["ok"], outcome
+    (task,) = q.PENDING
+    assert task["_budget_pause_resume"]["grant_id"] == outcome["grant_id"]
+    assert "_park_confirmation" not in task and "_budget_pause" not in task
+    (receipt,) = queue_publication.pending_park_activity()  # the grant carried the writer's debt
+    assert restart_retention.publish_pending_parks(q, "park_debt_retry", final=True)
+    parked = [e for e in iter_jsonl_objects(tmp_path / "logs" / "events.jsonl")
+              if e.get("type") == "budget_scope_paused" and e.get("pause_id") == pause["pause_id"]]
+    assert parked == [receipt["event"]] and parked[0]["park_state"] == "paused" and parked[0]["chat_id"] == 0
+
+
+def test_a_crash_after_a_wake_grant_recovers_the_parks_one_event_under_its_own_grant(tmp_path, monkeypatch):
+    """The wake's provisional snapshot saves the park's source-only ticket beside the grant its event names (none)
+    and the Activity still owed; the process ends right after the grant's CAS. Boot revokes that grant: recovery
+    writes the park's one event, never a second one attributed to the revoked grant."""
+    from ouroboros import budget_pause
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.utils import iter_jsonl_objects
+    from supervisor import park_confirmation, queue_publication
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    class Crash(BaseException):
+        pass
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
+    _result(tmp_path, "peer-a")
+    record = budget_pause.set_budget_pause
+
+    def card_unavailable(*_args, **_kwargs):
+        raise OSError("the card store refused its write")
+
+    def grant_then_crash(root, tid, row, **kwargs):
+        written = record(root, tid, row, **kwargs)
+        if row.get("state") == budget_pause.STATE_RESUME_GRANTED:
+            raise Crash()  # the grant is durable; its own publication never happens
+        return written
+
+    with monkeypatch.context() as fault:
+        fault.setattr(park_confirmation, "_append_activity", lambda *_a: False)
+        fault.setattr(park_confirmation, "write_task_result", card_unavailable)
+        pause = _cold_park(tmp_path, monkeypatch, workers, barrier=q.publish_queue_snapshot, senders=["peer-a"])
+        (task,) = q.PENDING
+        assert task["_park_confirmation"]["source"] == "worker_event"  # confirmed; its card and event still owed
+        assert budget_pause.budget_pause_row(tmp_path, "sleeper")["state"] == "paused"
+        _mail(tmp_path, "sleeper", "done", sender="peer-a")
+        fault.setattr(budget_pause, "set_budget_pause", grant_then_crash)
+        with pytest.raises(Crash):
+            wake_ready_sleepers(q, only="sleeper")
+    grant_id = budget_pause.budget_pause_row(tmp_path, "sleeper")["grant"]["grant_id"]
+    saved = load_queue_document(tmp_path, fresh=True)
+    (row,) = saved["pending"]
+    assert (row["task"]["_park_confirmation"], row["task"]["_park_confirmation_grant"]) == ("worker_event", "")
+    assert row["task"]["_budget_pause_resume"]["grant_id"] == grant_id
+    (receipt,) = saved["park_activity"]
+    q.PENDING.clear()
+    queue_publication.reset()  # the next process: its restore revokes the undispatched grant
+    assert q.restore_pending_from_snapshot() == 1
+    after = budget_pause.budget_pause_row(tmp_path, "sleeper")
+    assert after["state"] == "paused" and after["grant"]["revoked_at"] and after["paused_confirmed_at"]
+    parked = [e for e in iter_jsonl_objects(tmp_path / "logs" / "events.jsonl")
+              if e.get("type") == "budget_scope_paused" and e.get("pause_id") == pause["pause_id"]]
+    assert parked == [receipt["event"]], parked
+    assert not queue_publication.pending_park_activity()
+    assert not {"_park_confirmation", "_park_confirmation_grant"} & set(q.PENDING[0])
 
 
 def test_readiness_is_recorded_but_never_overrides_an_owner_pause_or_a_restart_hold(tmp_path, monkeypatch):

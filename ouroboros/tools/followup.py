@@ -648,7 +648,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
             return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
                 f"ERROR: FOLLOWUP_EFFORT_INVALID: {exc}. Nothing was scheduled.")))
     from ouroboros.tool_access import canonical_data_root
-    from supervisor.queue import schedule_transaction
+    from supervisor.queue import schedule_table_transaction
 
     try:
         drive_root = canonical_data_root(ctx)
@@ -684,7 +684,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
     from supervisor.queue import ScheduleStoreUnreadable
 
     try:
-        with schedule_transaction(drive_root):
+        with schedule_table_transaction(drive_root):
             if notify:
                 return _register_note(ctx, task_id, drive_root, objective, trigger, cron, timezone,
                                       timezone_note, origin, relation, name=str(params.get("name") or "").strip(),
