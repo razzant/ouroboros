@@ -701,27 +701,39 @@ def test_a_restored_fallback_focus_is_counted_with_the_work_role_its_send_resolv
     assert plan.projection("nano").user_content_json is None  # the whole task, as the development branch sends it
 
 
-@pytest.mark.parametrize("saved", ["before_call_tool", "current", "ordinary_start"])
-def test_a_restored_start_whose_tools_the_restore_migrates_counts_no_cold_sample_of_its_old_set(
-        routes, monkeypatch, tmp_path, saved):
+@pytest.mark.parametrize("saved", ["before_call_tool", "current", "ordinary_start", "no_notes_enabled",
+                                   "no_notes_current"])
+def test_a_restored_start_counts_only_the_tool_set_its_send_carries(routes, monkeypatch, tmp_path, saved):
     """Astra r33: a focus saved before ``call_tool`` existed (#4818) and restored here. The plan counted its cold sample
     with the checkpoint's 12 schemas, while the restore adopts the current catalog before the send
-    (``continuation_tools._gateway_due``, ``reconcile_restored_tools``): 13 go out. The record (87 183 counted, 87 352
-    sent on her Gemma 4 probe) made a second focus read a density no request had, and it got the pointer where the
-    development branch sends the whole task. A restore that migrates its catalog counts no sample (her "skip" control);
-    one whose saved list needs no migration, and an ordinary start, still count theirs, for themselves alone."""
+    (``continuation_tools._gateway_due``, ``reconcile_restored_tools``): 13 go out. Astra r34: a restore without held
+    notes never saw its checkpoint's schemas (``held_notes.restored_capture`` carried them only beside notes), so a
+    focus that had enabled a tool counted 13 schemas where its send carries 14 (87 120 against 87 325 Gemma tokens).
+    The count is deferred on a migration or on any difference from the checkpoint's saved set, notes or none; a
+    restore whose saved set is the one counted, and an ordinary start, still count theirs. Whatever a start counts
+    is its own (council 04.12): no row reaches the next focus, which plans as the development branch does (here,
+    its slot busy: cold, the whole task)."""
+    from ouroboros import model_concurrency
+    from ouroboros.held_notes import restored_capture
     from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
     from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolRegistry
 
     local, _remote, _foreign = routes
     env, core, task, _lines = _seeded(tmp_path)
-    registry = ToolRegistry(env.repo_dir, env.drive_root)
+    fresh, registry = core, ToolRegistry(env.repo_dir, env.drive_root)
     current = initial_tool_schemas(registry, context_mode="nano")
-    assert TOOL_GATEWAY_NAME in {schema["function"]["name"] for schema in current}
+    names = {schema["function"]["name"] for schema in current}
+    assert TOOL_GATEWAY_NAME in names
     old = [schema for schema in current if schema["function"]["name"] != TOOL_GATEWAY_NAME]
-    if saved != "ordinary_start":
-        core = replace(core, held_note_resume={"tool_schemas": old if saved == "before_call_tool" else current})
+    enabled = current + [next(schema for schema in registry.schemas() if schema["function"]["name"] not in names
+                              and not schema["function"]["name"].startswith("mcp_"))]  # an ``enable_tools`` choice
+    checkpoint = {"before_call_tool": old, "current": current, "no_notes_enabled": enabled,
+                  "no_notes_current": current}.get(saved)
+    if checkpoint is not None:  # as ``agent`` restores it: notes carry the saved set into the plan, none do not
+        resume = restored_capture({"tool_schemas": checkpoint})
+        core = replace(core, held_note_resume=resume if saved.startswith("no_notes") else
+                       {**resume, "tool_schemas": checkpoint})
     counted = []
     _instance(monkeypatch, _exact(lambda _payload: counted.append(1) or 30_000))
     evidence = SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=80_000,
@@ -730,8 +742,15 @@ def test_a_restored_start_whose_tools_the_restore_migrates_counts_no_cold_sample
                                   route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "local",
                                                                       "use_local": True}, evidence),
                                   tool_registry=registry if saved != "ordinary_start" else None)
-    assert (bool(counted), plan.cold_sample is None) == ((False, True) if saved == "before_call_tool" else (True, False))
+    deferred = saved in {"before_call_tool", "no_notes_enabled"}
+    assert (bool(counted), plan.cold_sample is None) == (not deferred, deferred)
     assert not _start_witnesses(tmp_path)
+    monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 1)
+    queue = model_concurrency.built_in_route()
+    with model_concurrency.model_call_slot(queue["usage_model"], True, route=queue):  # the next focus, slot busy
+        following = _start(env, fresh, dict(task, id="next-focus"), local)()
+    assert following.projection("nano").calibration_ratio == 1.0 and following.cold_sample is None
+    assert following.projection("nano").user_content_json is None
 
 
 def test_a_cold_start_sends_at_the_density_it_planned_with_no_row_before_its_send(routes, monkeypatch, tmp_path):

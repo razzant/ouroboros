@@ -144,6 +144,7 @@ def restored_capture(state: Mapping) -> dict:
         if observed.get("memory_mode") == "low":
             rows = (observed.get("memory_facts") or {}).get("host_sections_addressed") or ()
             capture["book_maps"] = [row for row in rows if row.get("section_id") in BOOK_MAPS]
+    capture["checkpoint_tool_schemas"] = state.get("tool_schemas")  # what a cold count compares, notes or none (r34)
     if capture["entries"]:
         return {**capture, "messages": state.get("messages"), "tool_schemas": state.get("tool_schemas")}
     return capture
