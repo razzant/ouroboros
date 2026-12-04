@@ -1940,8 +1940,9 @@ def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(rout
         if not switched:
             switched.append(call.tools._ctx)
             call.tools._ctx.primary_route = {"model": MODEL, "use_local": True, "role": "main"}
+            assert call.context_fit_plan.cold_sample  # the rebind itself drops it for another route (r36b)
             call.context_fit_plan, call.active_context_mode = loop._rebind_context_fit_plan(
-                replace(call.context_fit_plan, cold_sample=None), call.tools, call.messages, model="other-local-fixture",
+                call.context_fit_plan, call.tools, call.messages, model="other-local-fixture",
                 use_local=True, tool_schemas=call.tool_schemas, start_mode=call.active_context_mode)
             call.active_model = call.tools._ctx.active_model = "other-local-fixture"
         return call_round(call)
@@ -1983,16 +1984,18 @@ def test_the_send_time_pointer_serves_only_an_unread_ordinary_local_owner_nano_s
     from ouroboros.context_input_selection import exact_start_unread, project_start_input
     from ouroboros.transcript_prefix import note_prefix_answer
 
-    local, _remote, _foreign = routes
+    local, _remote, foreign = routes
     env, core, task, _lines = _seeded(tmp_path, mark_lines=200, shape=_own_wake() if case == "own-wake" else None)
     uncounted = {"supported": False, "input_is_exact": False, "reason": "measurement_unavailable"}
     _instance(monkeypatch, (lambda _payload, **_kw: uncounted) if case == "no-count" else
               _exact(_uniform([]), window=80_000), window=80_000)
     plan = _start(env, core, task, local, mode=case if case in ("low", "max") else "nano")()
-    assert (plan.cold_sample is None) == (case in ("own-wake", "no-count")) and plan.provider == "local"
+    # r36b: only an ordinary start in the owner's Nano mode takes a count; a Low or Max start plans without one
+    assert (plan.cold_sample is None) == (case in ("own-wake", "no-count", "low", "max")) and plan.provider == "local"
     assert (plan.view_kind == "own_wake") == (case == "own-wake") and plan.projection("nano").user_content_json is None
-    if case == "count-dropped":
-        plan = replace(plan, cold_sample=None)
+    if case == "count-dropped":  # as a rebind to another route drops it (r36b: the count is its own request's alone)
+        plan = replace(plan, cold_sample=context_fit.own_count(plan.cold_sample, foreign, plan.start_reasoning_effort))
+        assert plan.cold_sample is None
     if case == "cloud-route":
         plan = replace(plan, provider="openai")
     if case == "required-handbook":
