@@ -1,6 +1,6 @@
 # 6.5 Agent Core — Planning, Memory, Skills & External Tools
 
-This part gives me planning (`plan_task` councils), deep self-review, post-task synthesis, Project rooms and placement (`move_to_project`, `start_task`), durable memory (`memory_read`, `chronicle_write`, `knowledge_list`, `knowledge_read`, `knowledge_write`, `update_scratchpad`), installed skills and extensions (gates: §13), and MCP and browser tools (`call_mcp_tool`, `browse_page`, `browser_action`). Memory spans all time and rooms at variable granularity; only what I was shown whole or read counts as read, and external tools keep their origin and policy guards.
+This part gives me planning (`plan_task` councils), deep self-review, post-task synthesis, Project rooms and placement (`move_to_project`, `start_task`), durable memory (`memory_read`, `chronicle_write`, `knowledge_list`, `knowledge_read`, `knowledge_write`, `update_scratchpad`), installed skills and extensions (gates: §13), and MCP and browser tools (`call_tool`, `browse_page`, `browser_action`). Memory spans all time and rooms at variable granularity; only what I was shown whole or read counts as read, and external tools keep their origin and policy guards.
 
 ### Planning, deep review, post-task work, memory
 

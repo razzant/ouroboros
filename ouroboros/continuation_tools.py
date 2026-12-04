@@ -109,9 +109,9 @@ def frozen_tools_intact(tools, frozen, messages, mode, limit):
 
 
 def _gateway_due(tools: Any, frozen: list, mode: str) -> bool:
-    """A list saved before the MCP gateway existed lacks it while a fresh start in ``mode`` carries it: adopting
-    the current list once (with its notice) costs one tools change instead of one per later MCP load."""
-    from ouroboros.tool_capabilities import MCP_GATEWAY_TOOL_NAME as gateway
+    """A list saved before ``call_tool`` existed lacks it while a fresh start in ``mode`` carries it: adopting
+    the current standing list once (with its notice) avoids dragging legacy full-catalog tool lists."""
+    from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME as gateway
 
     return gateway not in _by_name(frozen) and gateway in _by_name(initial_tool_schemas(tools, context_mode=mode))
 
@@ -145,14 +145,26 @@ class RestoredTools:
 
 def reconcile_restored_tools(tools: Any, state: dict, messages: list, mode: str, *, saved_mode, model, limit, held) -> RestoredTools:
     """Price one permitted catalog and its exact notices without adopting either."""
+    from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
+
     ctx, frozen = tools._ctx, state["tool_schemas"]
     old, history = _by_name(frozen), history_tool_names(messages)
     loaded = getattr(ctx, "_actor_loaded_tool_names", set())
-    retained = set(old) if mode != "nano" or saved_mode == "nano" else set()
-    if mode != "nano":
+    migrating_to_door = (TOOL_GATEWAY_NAME not in old
+                         and TOOL_GATEWAY_NAME in _by_name(initial_tool_schemas(tools, context_mode=mode)))
+    retained = set() if migrating_to_door else (set(old) if mode != "nano" or saved_mode == "nano" else set())
+    if mode != "nano" and not migrating_to_door:
         retained |= route_omitted_names(ctx)
     candidate = initial_tool_schemas(tools, context_mode=mode, schema_names=sorted(loaded | history | retained))
-    legacy = set(old) if mode == saved_mode and "actor_loaded_tool_names" not in state else set()
+    # Retain only exact historical wire rows whose name is now alias-hidden (e.g. legacy ``call_mcp_tool``)
+    # so migration adopts the new standing list + ``call_tool`` without dragging the entire pre-upgrade catalog
+    # and while keeping the existing transcript representable on custom Chat routes.
+    present_names = _by_name(candidate)
+    for hist_name in sorted((history & old.keys()) - present_names.keys()):
+        if migrating_to_door or hist_name == "call_mcp_tool":
+            candidate.append(old[hist_name])
+    legacy = (set() if migrating_to_door
+              else set(old) if mode == saved_mode and "actor_loaded_tool_names" not in state else set())
     fitted = fit_route_schemas(tools, messages, candidate, model, limit, loaded=loaded | legacy, history=history,
                                refreshed_full=mode != "nano")
     current = _by_name(fitted.schemas)

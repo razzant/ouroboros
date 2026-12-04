@@ -910,7 +910,7 @@ def _manuals_readable(ctx: Any, task: Any = None) -> bool:
     return _actor_reads(ctx, task, "system_repo", BOOK_ENTRYPOINTS["architecture"])
 
 
-def _connections(tool_registry: Any, task: Dict[str, Any]) -> Tuple[str, str]:
+def _connections(tool_registry: Any, task: Dict[str, Any], voice: bool = False) -> Tuple[str, str]:
     """This actor's connections map (``tool_connections``): Low/Max form, then Nano form."""
     if tool_registry is None:
         return "", ""
@@ -919,7 +919,7 @@ def _connections(tool_registry: Any, task: Dict[str, Any]) -> Tuple[str, str]:
     try:
         from ouroboros.tool_connections import connection_views
 
-        return connection_views(tool_registry, helper=helper)
+        return connection_views(tool_registry, helper=helper, voice=voice)
     except Exception as exc:
         log.warning("Failed to build the connections map", exc_info=True)
         text = (f"## Connections\n\nThe connections map could not be built ({type(exc).__name__}; its cause is in "
@@ -1390,7 +1390,7 @@ def build_context_fit_plan(
         ctx._schema_reference_registry = tool_registry
         tool_schemas = mark_text_schemas(tool_registry, tool_schemas)
     preferred = str(preferred_mode or get_context_mode() or "max")
-    connections = _connections(tool_registry, task)
+    connections = _connections(tool_registry, task, nano_base is not None)
     canonical_root, context_memory = _canonical_memory(env, memory, task)
     timed("start_bound", context_start_bound.refuse_before_capture, task, ctx,
           spec=lambda: _view_spec(task, canonical_root, ctx),
