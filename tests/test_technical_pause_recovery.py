@@ -481,7 +481,7 @@ def test_tree_accounting_unavailable_technical_recovery_keeps_monetary_stop(tmp_
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 10.0)
     monkeypatch.setenv("TOTAL_BUDGET", "100")
     root_id = "wake-resumed-tech"
-    meta = wake_task_metadata("act", "test", root_cost_ceiling_usd=2.0, root_cost_ceiling_source="per_task_cap")
+    meta = wake_task_metadata("act", "test", root_cost_ceiling_usd=2.0, root_cost_ceiling_source="allowance")
     group = {"billing_group_id": root_id, "billing_group_limit_usd": 10.0,
              "billing_group_limit_source": "initial_task_admission"}
     task, row = _parked(tmp_path, monkeypatch, task_id=root_id, root_task_id=root_id, extra={"metadata": meta})

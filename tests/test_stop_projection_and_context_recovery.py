@@ -219,6 +219,19 @@ def test_own_clock_spending_stop_policy_and_observation_cursor_preservation(tmp_
     assert own_clock_spending_stop(cap_only_ctx, bp.RAIL_GRACEFUL_CEILING, "root") is False
     assert own_clock_spending_stop(cap_only_ctx, bp.RAIL_GLOBAL_EXHAUSTED, "global") is True
     assert own_clock_spending_stop(user_ctx, bp.RAIL_GLOBAL_EXHAUSTED, "global") is False
+    # An allowance wake resumed under a renewed per_task_cap keeps parking (effective renewed source governs).
+    from ouroboros.consciousness_allowance import RESUMED_ALLOWANCE_KEY
+    write_task_result(tmp_path, "w-renewed-cap", "running", metadata=own_meta,
+                      **{RESUMED_ALLOWANCE_KEY: {"additional_usd": 2.0, "ceiling_usd": 4.0, "source": "per_task_cap"}})
+    renewed_ctx = SimpleNamespace(task_id="w-renewed-cap", root_task_id="w-renewed-cap",
+                                  drive_root=tmp_path, task_metadata=own_meta)
+    assert own_clock_spending_stop(renewed_ctx, bp.RAIL_GRACEFUL_CEILING, "root") is False
+    # Policy-unverified ceiling fails closed (parks instead of stopping).
+    from ouroboros.task_pacing import COST_BASIS_POLICY_UNVERIFIED
+    assert own_clock_spending_stop(
+        own_ctx, bp.RAIL_GRACEFUL_CEILING, "root",
+        cost_ceiling=SimpleNamespace(root_cap_usd=None, ceiling_usd=2.0, basis=COST_BASIS_POLICY_UNVERIFIED),
+    ) is False
 
     # End-to-end production pipeline: derive_loop_outcome -> _durable_terminal_status -> _store_task_result -> _settle_wake.
     from ouroboros.agent_task_pipeline import _durable_terminal_status

@@ -257,13 +257,15 @@ def _run_cross_model_fallback_chain(
                 skipped.append({**skip, "route": asked, "model": fallback_model})
             else:
                 reached = candidate_failure
+                if candidate_failure:
+                    announce()  # one-shot fallback when a stub transport bypasses physical_fit_predicate
             kept = kept if skip and "words" in skip else turn_reason(accumulated_usage)  # an asked route's reason
             if withheld := accumulated_usage.get("_last_llm_route_withheld"):
                 deciding = deciding and {**deciding, "withheld": withheld}
             elif fresh and not restore_cause and (deciding is not None or restorable_provider_failure(failure_facts(accumulated_usage))):
                 deciding = round_cause()
-        if msg is not None or not skip:
-            announce()  # one-shot fallback when a stub transport bypasses physical_fit_predicate
+        else:
+            announce()  # one-shot fallback when a stub transport answered without calling physical_fit_predicate
         previous_model, previous_use_local = candidate_call.active_model, candidate_call.active_use_local
         if deferred is None and msg is None and not recovering_output:
             # A later bad request cannot erase the first actual resource refusal.
