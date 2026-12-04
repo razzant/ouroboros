@@ -1043,7 +1043,8 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     _loop()._retire_main_reasoning(ctx)
     append_context_facts(ctx)
     disposition = _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)
-    kwargs.update(tools=ctx.tool_schemas, max_tokens=int(  # wait kwargs carried the previous candidate's schemas and ask
+    kwargs.pop("tools_optional", None)  # the send's leave follows the route taken; a walk's candidate keeps its rest
+    kwargs.update(tools=ctx.tool_schemas, **({"tools_optional": True} if catalogue_optional(ctx) else {}), max_tokens=int(  # wait kwargs carried the previous candidate's schemas and ask
         max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS))
     from ouroboros.send_clock import MainSendClock
     from ouroboros.loop_llm_call import _main_schema_reader, _prepare_main_messages

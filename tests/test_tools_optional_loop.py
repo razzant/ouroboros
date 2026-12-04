@@ -19,6 +19,7 @@ from ouroboros import capability_evidence as ce, local_role_order, task_pacing, 
 from ouroboros.llm_ollama_policy import native_target_key
 from tests._ollama import TARGET, TOOLS, chat, completed
 from tests._ollama import install_http as install_http  # noqa: F401 - fixture
+from tests._native_model_testing import live_wait, main_call, setup  # noqa: F401 - fixtures
 from tests.test_llm_local_role_order import _offline_and_unlearned  # noqa: F401 - autouse: no pricing, no verdicts
 from tests.test_local_template_tools import _Ollama
 from tests.test_unknown_fallback_first import PRIMARY, _run, data_root as _data_root
@@ -316,3 +317,37 @@ def test_both_admissible_digests_of_an_image_lookahead_are_of_the_request_the_wi
                        request.alternate_clock_free_sha256) for leave, request in priced.items()}
     assert all(all(pair) and pair[0] != pair[1] for pair in digests.values()), "two forms each"
     assert not set(digests[True]) & set(digests[False]), "neither form of the sent request is the catalogue's copy"
+
+
+@pytest.mark.parametrize("fallbacks", ["the previous Main", "the new Main"])
+def test_a_wait_card_switch_prepares_the_sends_own_leave_for_the_route_taken(main_call, monkeypatch, install_http,  # noqa: F811
+                                                                              fallbacks):
+    """Astra (S5 r2, 1): a wait card's Switch to a tool-less native Ollama model while the previous Main remains an
+    available Fallback: the prepared send keeps its catalogue, Ollama refuses it and the round can walk, as today;
+    where the Fallback list is only the new Main, the prepared send goes without it and the model converses."""
+    from ouroboros import loop, loop_model_call
+    from ouroboros.loop_model_call import _reprepare_waiting_main
+    from ouroboros.loop_routes import catalogue_optional
+    from tests._shared import saved_settings
+
+    ctx, _gateway, controller, *_ = main_call
+    old, new = ctx.active_model, "openai-compatible::mock-model"
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS=old if fallbacks == "the previous Main" else new)
+    ctx.tool_schemas[:] = ctx.tools.schemas()
+    old_leave = catalogue_optional(ctx)
+    controller.overrides["main"] = {"model": new, "use_local": False}
+    with ua.bind_physical_attempt_context(loop._physical_context_for_fit(
+            loop._measure_round_main_fit(ctx, automatic_pass_used=False))):
+        prepared = _reprepare_waiting_main(ctx, {"model": new, "use_local": False, "model_role": "main",
+            "messages": copy.deepcopy(ctx.messages), "tools": copy.deepcopy(ctx.tool_schemas),
+            **({"tools_optional": True} if old_leave else {})})
+    walks = loop_model_call._fallback_route_follows(ctx, refused=True)
+    remote = install_http(_Ollama(["completion"], reply=_refusing))
+    sent = prepared.kwargs
+    try:
+        chat(messages=copy.deepcopy(sent["messages"]), tools=sent["tools"], tools_optional=sent.get("tools_optional", False))
+        outcome = "answer"
+    except httpx.HTTPStatusError as exc:
+        outcome = exc.response.status_code
+    assert walks is (fallbacks == "the previous Main") and sent["tools"]
+    assert bool(remote.posts[-1].get("tools")) is walks and outcome == (400 if walks else "answer")
