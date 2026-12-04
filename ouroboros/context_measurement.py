@@ -290,7 +290,8 @@ def _instance_count(rows, schemas=None, *, effort: str = "") -> int:
     def count(sent, schemas) -> int:
         with calibration(), MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
             target, _candidate = LLMClient()._prepared_local_candidate(sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto",
-                                                                       None, effort, held=True, base_url=queue["base_url"])
+                                                                       None, effort, held=True, base_url=queue["base_url"],
+                                                                       model_role="main")  # Main's switch, as sent
         measured = target.get("local_input_measurement") or {}
         return int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
 

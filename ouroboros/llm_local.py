@@ -23,9 +23,11 @@ from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 from ouroboros.context_budget import LocalContextTooLargeError  # the typed overflow lives with the overflow vocabulary
 from ouroboros.llm_messages import DISPLAY_KEY, normalize_replayed_tool_call_arguments, project_local_system_prefix
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
+from ouroboros.local_reply_grammar import read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
     _candidate_before_dispatch,
+    _exact_local_measurement,
     _execute_candidate,
     _finalized_physical_candidate,
     is_size_refusal,
@@ -57,14 +59,35 @@ def local_context_limits(max_tokens: int, evidence: Optional[Dict[str, Any]] = N
     return ctx_len, local_max
 
 
-def carry_template_effort(payload: Dict[str, Any], effort: Optional[str]) -> None:
-    """Add ``none``'s switch for a local chat template beside any effort field: Qwen-family templates reason unless
-    ``enable_thinking`` is false, and vLLM and SGLang hear it only in ``chat_template_kwargs`` (llama.cpp reads both;
-    the built-in server hands that field to its formatter, ``local_model_server``). Every other effort keeps the
-    template's own default. A server refusing the field loses it once
-    (``request_wire_contract.NESTED_TEMPLATE_FIELD``)."""
-    if str(effort or "").strip().lower() == "none":
-        payload.setdefault("extra_body", {})["chat_template_kwargs"] = {"enable_thinking": False}
+# The model roles whose calls are Main's own work (``model_slots``: Main's slot; ``route_choice.LEAD_ROLE``: this work's
+# model); a fallback row of that work arrives under it (``work_role``, ``model_slots.send_processing_options``). Main
+# on the built-in model reasons; every other call keeps its template's default.
+MAIN_WORK_ROLES = frozenset({"main", "lead"})
+
+
+def carry_template_effort(payload: Dict[str, Any], effort: Optional[str], *, keeps_reasoning: bool = False) -> None:
+    """Add a local chat template's reasoning switch beside any effort field. ``none`` sends ``enable_thinking: false``:
+    Qwen-family templates reason unless told not to, and vLLM and SGLang hear it only in ``chat_template_kwargs``
+    (llama.cpp reads both; a server refusing the field loses it once, ``request_wire_contract.NESTED_TEMPLATE_FIELD``).
+    Any other effort keeps the template's own default.
+
+    ``keeps_reasoning`` is Main's own work on the built-in server (``MAIN_WORK_ROLES``; ``local_model_server`` hands
+    the field to its formatter): there every effort but ``none`` sends true, as llama.cpp's own server tells a template
+    that reads it (b12421 ``tools/server/server-context.cpp`` 1704-1716, ``common/chat.cpp`` 1077). The GGUF's template
+    may default to off, so Main would never reason: Gemma 4's (``enable_thinking | default(false)``) and the shipped
+    Qwen3.5-9B preset's (unsloth, revision 3885219b: only an explicit true opens ``<think>``). Service calls (Safety,
+    memory drafts, naming, translation) keep the template's default."""
+    off = str(effort or "").strip().lower() == "none"
+    if off or keeps_reasoning:
+        payload.setdefault("extra_body", {})["chat_template_kwargs"] = {"enable_thinking": not off}
+
+
+def counted_gemma4_tail(target: Dict[str, Any], payload: Dict[str, Any]) -> Optional[str]:
+    """What the exact count of ``payload`` says its rendered prompt ended with (``local_reply_grammar.gemma4_tail``:
+    one of Gemma 4's tails, or "" for another template's prompt), or None where no exact count of it exists (another
+    server, a server process started before this field, a count that failed or measured another input)."""
+    tail = _exact_local_measurement(target, payload).get("gemma4_tail")
+    return tail if isinstance(tail, str) else None
 
 
 def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
@@ -297,7 +320,7 @@ class _LocalLaneMixin:
         return _finalized_physical_candidate(target, payload, "chat.completions")
 
     def _prepared_local_candidate(self, messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-                                  *, queued=False, base_url=None, held=False):
+                                  *, queued=False, base_url=None, held=False, model_role=""):
         """The measured, sealed request shared by the built-in sender and its budget lookahead.
 
         ``queued`` is the sender's own preparation: its count is a request to the built-in server that waits on
@@ -305,9 +328,10 @@ class _LocalLaneMixin:
         (``model_concurrency.measurement_slot``). The lookahead tries that slot once instead: while a generation
         holds it no connection opens and the candidate keeps its estimate, so a price that is advice never stands
         in line behind the work it prices. ``held``: the caller already holds that slot for this count
-        (``context_measurement._instance_count``), which is never tried again. Effort ``none`` carries its template
-        switch, counted and sent alike (``carry_template_effort``; ``local_model_server`` hands it to the formatter);
-        any other effort keeps the template's own default."""
+        (``context_measurement._instance_count``), which is never tried again. The template switch is counted and
+        sent alike (``carry_template_effort``; ``local_model_server`` hands it to the formatter): off for ``none``, on
+        for any other effort of Main's own work (``model_role`` in ``MAIN_WORK_ROLES``), the template's own default
+        otherwise."""
         from ouroboros.send_clock import stamp_clock_note
 
         if base_url is None and not queued:
@@ -322,7 +346,7 @@ class _LocalLaneMixin:
                                                       processing_preference=processing_preference,
                                                       base_url=base_url)
         target["requested_reasoning_effort"] = reasoning_effort
-        carry_template_effort(payload, reasoning_effort)
+        carry_template_effort(payload, reasoning_effort, keeps_reasoning=model_role in MAIN_WORK_ROLES)
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with nullcontext(True) if held else measurement_slot(target, wait=queued) as admitted:
             return target, self._finalize_local_candidate(target, stamp_clock_note(payload), measure=admitted)
@@ -332,6 +356,7 @@ class _LocalLaneMixin:
         max_tokens: int, tool_choice: str, timeout: Optional[float] = None,
         processing_preference: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        model_role: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Send exactly the previously prepared complete local candidate."""
         client = self._get_local_client()
@@ -341,7 +366,7 @@ class _LocalLaneMixin:
         client_base_url = getattr(client, "base_url", None)
         local_target, candidate = self._prepared_local_candidate(
             messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
-            queued=True, base_url=str(client_base_url) if client_base_url else None)
+            queued=True, base_url=str(client_base_url) if client_base_url else None, model_role=model_role)
         # The SDK timeout is transport-only and is narrowed again after the slot wait.
         transport_timeout = float(timeout) if timeout and timeout > 0 else getattr(client, "timeout", None)
         clean_tools = candidate.get("tools")
@@ -390,13 +415,20 @@ class _LocalLaneMixin:
         choices = resp_dict.get("choices") or [{}]
         msg = (choices[0] if choices else {}).get("message") or {}
 
-        if not msg.get("tool_calls") and msg.get("content") and clean_tools:
+        # A Gemma 4 reply is read whole (``local_reply_grammar``): behind a prompt its exact count says ended as Gemma
+        # 4's own templates end one, by that reader alone (no call admitted: text), or, without such a count, by its
+        # first marker. Any other reply as before.
+        tail = counted_gemma4_tail(local_target, candidate)
+        gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=candidate.get("tool_choice"))
+        if gemma4 is not None:
+            msg = gemma4
+        elif not msg.get("tool_calls") and msg.get("content") and clean_tools:
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
             allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}
             msg = self._parse_tool_calls_from_content(msg, allowed_tool_names, schemas)
         msg = stamp_display(dict(msg))
-        if not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
+        if gemma4 is None and not msg.get("tool_calls") and msg.get("content") and not msg.get("reasoning_content"):
             # A plain answer's leading reasoning is the model's own, not the reply: keep it beside the answer. An empty
             # reasoning block goes too, so its bare tags never reach the owner.
             content = str(msg["content"])

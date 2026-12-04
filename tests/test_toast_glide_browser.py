@@ -1375,8 +1375,10 @@ def test_a_link_pressed_in_a_modal_answers_in_that_modal(toast_ui, tmp_path):
     dialog = page.locator('dialog[open]')
     copied = 'Link copied — open it in your browser.'
 
-    def press_link(label):
-        dialog.get_by_role('link', name=label).first.click()
+    def press_link(label, *, link=None):
+        if link is None:
+            link = dialog.get_by_role('link', name=label).first
+        link.click()
         seen = _inside(page)
         facts[label] = seen
         assert (seen['text'], seen['page'], seen['closeHit']) == (copied, [], True), facts
@@ -1420,9 +1422,15 @@ def test_a_link_pressed_in_a_modal_answers_in_that_modal(toast_ui, tmp_path):
                 author_repo: 'https://github.com/example/demo', category: [] } });
         }""")
         dialog.wait_for()
-        link = dialog.get_by_role('link', name='example/demo', exact=True)
-        link.locator('span[aria-hidden="true"] svg[data-glyph="fluent"]').wait_for(state='visible')
-        press_link('example/demo')
+        # The same repository is linked in the sheet's heading and its body. Inspect and press the body link.
+        author_repo = dialog.locator('.skills-sheet-section').filter(
+            has=page.get_by_role('heading', name='Author’s repository', exact=True),
+        )
+        link = author_repo.get_by_role('link', name='example/demo', exact=True)
+        assert link.count() == 1, 'one link in the author’s repository section'
+        link.locator('span.external-link-mark[aria-hidden="true"] > svg[data-glyph="fluent"]').wait_for(state='visible')
+        assert link.locator('svg').count() == 1, 'one SVG on the selected link'
+        press_link('example/demo', link=link)
         press_link('its notes')
         assert page.evaluate('window.__watches.size') == 1
         # Closed with a notice still showing, it leaves with the sheet at once, not at its own time in a detached tree.

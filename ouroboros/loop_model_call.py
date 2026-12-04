@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import math
 import pathlib
 import queue
+import sys
 import time
 
 from dataclasses import asdict, dataclass, replace
@@ -239,7 +240,8 @@ def _run_cross_model_fallback_chain(
             emit_progress, f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}{previous}",
             task_id=task_id, round_idx=round_idx, model=fallback_model)
         setattr(candidate_call, "_on_presend_admit", announce)
-        if candidate_call.context_fit_plan is None or _loop()._call_round_model is not _call_round_model:
+        if (candidate_call.context_fit_plan is None
+                or getattr(sys.modules.get("ouroboros.loop"), "_call_round_model", _call_round_model) is not _call_round_model):
             announce()
         tried.append(fallback_model)
         failure_before, meta_before = accumulated_usage.get("_last_llm_failure"), accumulated_usage.get("_last_llm_call_meta")
@@ -257,11 +259,15 @@ def _run_cross_model_fallback_chain(
                 skipped.append({**skip, "route": asked, "model": fallback_model})
             else:
                 reached = candidate_failure
+                if candidate_failure:
+                    announce()  # one-shot fallback when a stub transport bypasses physical_fit_predicate
             kept = kept if skip and "words" in skip else turn_reason(accumulated_usage)  # an asked route's reason
             if withheld := accumulated_usage.get("_last_llm_route_withheld"):
                 deciding = deciding and {**deciding, "withheld": withheld}
             elif fresh and not restore_cause and (deciding is not None or restorable_provider_failure(failure_facts(accumulated_usage))):
                 deciding = round_cause()
+        else:
+            announce()  # one-shot fallback when a stub transport answered without calling physical_fit_predicate
         previous_model, previous_use_local = candidate_call.active_model, candidate_call.active_use_local
         if deferred is None and msg is None and not recovering_output:
             # A later bad request cannot erase the first actual resource refusal.

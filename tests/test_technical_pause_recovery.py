@@ -486,7 +486,7 @@ def test_tree_accounting_unavailable_technical_recovery_keeps_monetary_stop(tmp_
              "billing_group_limit_source": "initial_task_admission"}
     task, row = _parked(tmp_path, monkeypatch, task_id=root_id, root_task_id=root_id, extra={"metadata": meta})
     write_task_result(tmp_path, root_id, "running", root_task_id=root_id, metadata=meta, billing_group=group,
-                      **{RESUMED_ALLOWANCE_KEY: {"additional_usd": 2.0, "ceiling_usd": 4.0, "source": "allowance"}})
+                      **{RESUMED_ALLOWANCE_KEY: {"additional_usd": 2.0, "ceiling_usd": 4.0, "source": "per_task_cap"}})
     row.update(reason="authority", scope="task", rail=bp.RAIL_BILLING_AUTHORITY,
                cause="tree_accounting_unavailable", state="paused", auto_resume=True,
                resume_policy="authority_readable")
