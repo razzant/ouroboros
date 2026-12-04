@@ -159,7 +159,7 @@ def list_available_tools(
         )
         rows.append({**source, "loaded": row["residency"] == "loaded",
                      "description": text if whole else row["description"],
-                     "description_truncated": False})
+                     "description_truncated": False if whole else bool(row.get("description_truncated"))})
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for row in rows:
         groups.setdefault(tool_namespace(row["name"]), []).append(row)
@@ -399,12 +399,13 @@ def enable_tools(
     wanted, servers, hidden, not_found, partial = _load_set(registry, names)
     parts, left_out, limit, unfit = [], (), None, False
     present, shown = {schema["function"]["name"] for schema in resident or ()}, {}
-    if gateway and TOOL_GATEWAY_NAME in present:
+    callable_doors = _callable_schema_names(registry, set(GATEWAY_TOOL_NAMES)) if gateway else set()
+    if gateway and TOOL_GATEWAY_NAME in present and TOOL_GATEWAY_NAME in callable_doors:
         if wanted:
             shown = dict(wanted)
             wanted = {}
             parts.append(_gateway_schemas(shown, servers, door=TOOL_GATEWAY_NAME, present=present))
-    elif gateway and GATEWAY_TOOL in present:
+    elif gateway and GATEWAY_TOOL in present and GATEWAY_TOOL in callable_doors:
         from ouroboros.mcp_client import is_mcp_tool_name
 
         shown = {name: schema for name, schema in wanted.items() if is_mcp_tool_name(name) and name not in present}

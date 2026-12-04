@@ -313,13 +313,16 @@ def test_a_route_that_cannot_carry_every_schema_sends_memory_and_work_and_names_
     for chosen in ({"protect": (called,)}, {"first": (called,)}, {"keep": (called,)}):
         kept_called, _ = fit_tool_schemas_to_limit(catalog, 128, **chosen)
         assert called in _names(kept_called), chosen
+    from ouroboros.tool_policy import route_tool_omission_purposes
+
     notice = route_tool_limit_notice(OPENAI_MAIN, 128, len(catalog), left_out, selectors=META_TOOL_NAMES,
                                      schemas=catalog)
-    by_name = {schema["function"]["name"]: schema for schema in catalog}
+    expected_purposes = route_tool_omission_purposes(left_out, catalog)
     for name in left_out:
-        purpose, cut = tool_purpose(by_name[name])
-        assert not cut
-        assert f"\n- {name}: {purpose}\n" in notice
+        assert f"\n- {name}: {expected_purposes[name]}\n" in notice
+        # Displaced pinned extensions preserve full multi-sentence constraints (4B).
+        if name.startswith("ext_"):
+            assert "Its details." in expected_purposes[name]
     assert notice == route_tool_limit_notice(OPENAI_MAIN, 128, len(catalog), left_out,
                                              selectors=META_TOOL_NAMES, schemas=list(reversed(catalog)))
     # tool_purpose extracts the whole first sentence without chopping at 120 chars.

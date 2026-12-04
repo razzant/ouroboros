@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
-import { handleStandingToggle, parseStandingTools, toggleSkillStanding } from '../modules/skill_standing_tools.js';
+import { applyStandingSnapshot, handleStandingToggle, parseStandingTools, toggleSkillStanding } from '../modules/skill_standing_tools.js';
 import { world } from './helpers/settings_dom.js';
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -131,6 +131,7 @@ test('toggleSkillStanding persists canonical ext token via FIFO queue, handles s
         name: 'alpha', type: 'extension', enabled: true, review_status: 'pass',
         tool_count: 2, schemas_at_start: false, standing_pin_token: 'ext_5_alpha',
     };
+    const pageSnapshot = { rawSkills: [skillObj] };
     host.innerHTML = renderInstalledSkillCard(skillObj, new Set(), new Set(), {}, {});
     const card = host.content.firstElementChild;
     const toggle = card.querySelector('.skills-standing-toggle');
@@ -138,16 +139,22 @@ test('toggleSkillStanding persists canonical ext token via FIFO queue, handles s
     let pendingDuringOnSaved = null;
     const toasts = [];
     await handleStandingToggle(toggle, {
-        onSaved: ({ wantsStanding }) => {
+        onSaved: (res) => {
             pendingDuringOnSaved = toggle.dataset.skillPending;
-            skillObj.schemas_at_start = wantsStanding;
-            patchInstalledSkillEnrichment(card, skillObj, new Set(), new Set(), {}, {});
+            applyStandingSnapshot(pageSnapshot, res);
+            patchInstalledSkillEnrichment(card, pageSnapshot.rawSkills[0], new Set(), new Set(), {}, {});
         },
         showToast: (msg, tone) => toasts.push([msg, tone]),
     });
     assert.equal(pendingDuringOnSaved, undefined);
+    assert.equal(pageSnapshot.rawSkills[0].schemas_at_start, true);
     assert.equal(toggle.disabled, false);
     assert.match(card.querySelector('.skills-detail-note').textContent, /Loaded in Low and Max/);
+
+    // 2b. Unpinning a skill whose name collides with a built-in preserves the owner's bare built-in pin.
+    currentValue = 'commit_reviewed, ext_15_commit_reviewed';
+    await toggleSkillStanding('commit_reviewed', false, { pinToken: 'ext_15_commit_reviewed', nameCollides: true });
+    assert.equal(currentValue, 'commit_reviewed');
 
     // 3. 409 changed_elsewhere surfaces the real shared wording, reverts switch, and triggers onConflict refresh.
     nextMode = 'conflict';

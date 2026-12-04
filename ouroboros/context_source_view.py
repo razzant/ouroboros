@@ -266,6 +266,10 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
                  else f"<arguments {len(arguments)} chars, sha256 {compaction._sha256(arguments)[:16]}>")
         result_row = results.get(call_id, {})
         record = read_tool_result_record(result_row)
+        raw_rec = result_row.get("_tool_result_record") if isinstance(result_row, Mapping) else None
+        executed = str(raw_rec.get("tool") or "").strip() if isinstance(raw_rec, Mapping) else ""
+        display_name = (f"{executed} (requested {fn_name})"
+                        if executed and fn_name and executed != fn_name else (executed or fn_name or "?"))
         result = result_row.get("content")
         result_text = compaction._plain_text(result)
         result_chars = len(result_text) if result_text is not None else len(compaction._canonical_json(result))
@@ -278,7 +282,7 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
             detail += f"; invocation {record['invocation']['invocation_id']}"
         if record.get("source_ref"):
             detail += f"; source {compaction._canonical_json(record['source_ref'])}"
-        lines.append(f"- {fn_name or '?'} {shown} -> result {result_chars} chars{detail}")
+        lines.append(f"- {display_name} {shown} -> result {result_chars} chars{detail}")
         status = str(record["facts"].get("status") or "unknown")
         if record["state"] == "recorded" and status not in ("ok", "unknown") and result_text:
             texts.append((len(lines), f"  {status} result, verbatim:\n{result_text}"))

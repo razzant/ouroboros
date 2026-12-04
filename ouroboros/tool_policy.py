@@ -89,11 +89,40 @@ def skill_standing_pin_token(skill_name: str) -> str:
         return ""
 
 
+_KNOWN_BUILTIN_NAMES_CACHE: frozenset[str] | None = None
+
+
+def known_builtin_names() -> frozenset[str]:
+    """Cached set of registered built-in tool names (same D04 domain, zero I/O after first call)."""
+    global _KNOWN_BUILTIN_NAMES_CACHE
+    if _KNOWN_BUILTIN_NAMES_CACHE is None:
+        import importlib
+        import pkgutil
+        import sys
+        import ouroboros.tools as tools_pkg
+        from ouroboros.tools.registry_core import ToolRegistry
+
+        names: set[str] = set()
+        modules = (ToolRegistry._FROZEN_TOOL_MODULES if getattr(sys, "frozen", False)
+                   else [m for _, m, _ in pkgutil.iter_modules(tools_pkg.__path__)
+                         if not m.startswith("_") and m != "registry"])
+        for modname in modules:
+            try:
+                mod = importlib.import_module(f"ouroboros.tools.{modname}")
+                if hasattr(mod, "get_tools"):
+                    for entry in mod.get_tools():
+                        names.add(str(entry.name))
+            except Exception:
+                continue
+        _KNOWN_BUILTIN_NAMES_CACHE = frozenset(names)
+    return _KNOWN_BUILTIN_NAMES_CACHE
+
+
 def skill_schemas_at_start(
     skill_name: str,
     *,
     configured: Iterable[str] | None = None,
-    builtin_names: Iterable[str] = (),
+    builtin_names: Iterable[str] | None = None,
 ) -> bool:
     """Whether ``OUROBOROS_STANDING_TOOLS`` currently pins ``skill_name``'s extension schemas from task start."""
     name = str(skill_name or "").strip()
@@ -107,7 +136,8 @@ def skill_schemas_at_start(
         return True
     if name not in entries:
         return False
-    reserved = {BUILTIN_NAMESPACE} | set(builtin_names)
+    builtins = known_builtin_names() if builtin_names is None else set(builtin_names)
+    reserved = {BUILTIN_NAMESPACE} | builtins
     return name not in reserved and not name.startswith(("mcp_", "ext_"))
 
 
@@ -348,6 +378,7 @@ def usable_selectors(registry: Any, resident: Iterable[Dict[str, Any]] | None = 
 
 
 _PURPOSE_SAFETY_CHARS = 600
+_OMISSION_EXT_SAFETY_CHARS = 2_000
 
 
 def tool_purpose(schema: Mapping[str, Any]) -> tuple[str, bool]:
@@ -390,11 +421,23 @@ def adopt_route_omissions(ctx: Any, names: Iterable[str], *, purposes: Mapping[s
 
 
 def route_tool_omission_purposes(left_out: Sequence[str], schemas: Sequence[Dict[str, Any]]) -> dict[str, str]:
-    """The purpose used by both the notice and its live adoption record."""
+    """The purpose used by both the notice and its live adoption record.
+
+    Displaced pinned extension tools (``ext_*``, whose Block B row is names-only when pinned) keep their full
+    multi-sentence description up to ``_OMISSION_EXT_SAFETY_CHARS`` so 128-cap overflow never drops authored
+    constraints (4B); built-in and MCP omissions keep ``tool_purpose`` (first whole sentence)."""
     names = set(left_out)
     result = {}
     for schema in schemas:
         if (name := schema["function"]["name"]) in names:
+            if tool_namespace(name).startswith("ext_"):
+                raw = " ".join(str((schema.get("function") or {}).get("description") or "").split())
+                if raw:
+                    if len(raw) > _OMISSION_EXT_SAFETY_CHARS:
+                        result[name] = raw[:_OMISSION_EXT_SAFETY_CHARS].rstrip() + "…"
+                    else:
+                        result[name] = raw
+                    continue
             purpose, cut = tool_purpose(schema)
             result[name] = purpose + ("…" if cut else "")
     return result

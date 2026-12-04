@@ -29,29 +29,22 @@ export function parseStandingTools(raw) {
     return out;
 }
 
-export async function readStandingSkills({ signal } = {}) {
-    try {
-        const doc = await readSettings(signal ? { signal } : {});
-        return new Set(parseStandingTools(doc?.OUROBOROS_STANDING_TOOLS));
-    } catch {
-        return null;
-    }
-}
-
 function _enqueueStandingWrite(fn) {
     const next = _writeChain.then(fn, fn);
     _writeChain = next.catch(() => {});
     return next;
 }
 
-export function toggleSkillStanding(skillName, wantsStanding, { pinToken = '' } = {}) {
+export function toggleSkillStanding(skillName, wantsStanding, { pinToken = '', nameCollides = false } = {}) {
     const name = String(skillName || '').trim();
     const token = String(pinToken || '').trim() || name;
     if (!name) return Promise.resolve({ ok: false, set: null, outcome: null });
     return _enqueueStandingWrite(async () => {
         const doc = await readSettings();
         const current = parseStandingTools(doc?.OUROBOROS_STANDING_TOOLS);
-        const aliases = new Set([token, name].filter(Boolean));
+        // Never remove a bare skill name that collides with a built-in tool or reserved namespace:
+        // that bare entry belongs to the owner's built-in pin, not this skill.
+        const aliases = new Set(nameCollides ? [token] : [token, name].filter(Boolean));
         const without = current.filter((item) => !aliases.has(item));
         const next = wantsStanding ? [...without, token] : without;
         const row = rowById('OUROBOROS_STANDING_TOOLS');
@@ -71,7 +64,9 @@ export function toggleSkillStanding(skillName, wantsStanding, { pinToken = '' } 
 }
 
 export function applyStandingSnapshot(snapshot, { name, wantsStanding }) {
-    for (const row of snapshot?.skills || []) {
+    const rows = Array.isArray(snapshot?.rawSkills) ? snapshot.rawSkills
+        : Array.isArray(snapshot?.skills) ? snapshot.skills : [];
+    for (const row of rows) {
         if (row.name === name) row.schemas_at_start = wantsStanding;
     }
 }
@@ -80,6 +75,7 @@ export async function handleStandingToggle(target, { onSaved, onConflict, showTo
     const name = target?.dataset?.skill;
     if (!name) return;
     const pinToken = target?.dataset?.standingToken || '';
+    const nameCollides = target?.dataset?.standingCollides === 'true';
     const wantsStanding = Boolean(target.checked);
     target.disabled = true;
     target.setAttribute('aria-busy', 'true');
@@ -87,7 +83,7 @@ export async function handleStandingToggle(target, { onSaved, onConflict, showTo
     let res = null;
     let failed = null;
     try {
-        res = await toggleSkillStanding(name, wantsStanding, { pinToken });
+        res = await toggleSkillStanding(name, wantsStanding, { pinToken, nameCollides });
         target.setAttribute('aria-checked', wantsStanding ? 'true' : 'false');
     } catch (err) {
         failed = err;

@@ -755,8 +755,9 @@ function standingToolsRow(skill, standingSkills) {
     const safeName = escapeHtml(skill.name);
     const safeToken = escapeHtml(token);
     const tokenAttr = safeToken ? ` data-standing-token="${safeToken}"` : '';
+    const collidesAttr = skill.standing_name_collides ? ' data-standing-collides="true"' : '';
     const note = !known ? 'Reading…' : pinned ? 'Loaded in Low and Max (next task)' : 'On demand via call_tool';
-    return `<div class="skills-detail-row" data-skill-standing-row><span class="skills-detail-label">Schemas from task start</span><span class="skills-detail-value"><label class="ui-switch"><input type="checkbox" class="skills-standing-toggle" role="switch" data-skill="${safeName}"${tokenAttr} ${pinned ? 'checked' : ''} ${known ? '' : 'disabled'} aria-checked="${pinned ? 'true' : 'false'}" aria-label="Schemas from task start for ${safeName}"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label> <span class="skills-detail-note">${note}</span></span></div>`;
+    return `<div class="skills-detail-row" data-skill-standing-row><span class="skills-detail-label">Schemas from task start</span><span class="skills-detail-value"><label class="ui-switch"><input type="checkbox" class="skills-standing-toggle" role="switch" data-skill="${safeName}"${tokenAttr}${collidesAttr} ${pinned ? 'checked' : ''} ${known ? '' : 'disabled'} aria-checked="${pinned ? 'true' : 'false'}" aria-label="Schemas from task start for ${safeName}"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label> <span class="skills-detail-note">${note}</span></span></div>`;
 }
 
 function publicationSection(skill) {

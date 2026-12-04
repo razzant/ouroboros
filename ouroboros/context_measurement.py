@@ -277,7 +277,8 @@ def counterfactual_start_shape(plan):
 
     schemas = json.loads(plan.start_tool_schemas_json)
     api_surface = getattr(plan, "route_api_surface", "")
-    shape = {"ratio": float(plan.max_projection.calibration_ratio), "tool_schemas": schemas, "api_surface": api_surface}
+    shape = {"ratio": float(plan.max_projection.calibration_ratio), "tool_schemas": schemas, "api_surface": api_surface,
+             "standing_pins": getattr(plan, "start_standing_pins", None)}
     price = getattr(plan, "start_tool_price", None)
     same = price is not None and price.matches(plan)
     if price is None or price.references is not None:
@@ -311,7 +312,8 @@ def counterfactual_start_shape(plan):
 
 
 def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, tool_frames,
-                   window_record, window_tokens, admitted, preferred, output_reserve, working_reserve_tokens):
+                   window_record, window_tokens, admitted, preferred, output_reserve, working_reserve_tokens,
+                   standing_pins=None):
     """Resolve per-frame tools and admissible window before pricing any memory; alternative tools stay lazy."""
     from ouroboros.context_budget import context_mode_limits
     from ouroboros.tool_policy import passthrough_tool_schemas, select_tool_schemas
@@ -326,7 +328,7 @@ def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, 
         if alternative is not None:
             return passthrough_tool_schemas(alternative() if callable(alternative) else alternative)
         return select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=names,
-                                   standing=resident or nano_base is None)
+                                   standing=resident or nano_base is None, standing_pins=standing_pins)
 
     @cache
     def limits(mode):
