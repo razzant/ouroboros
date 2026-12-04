@@ -1755,7 +1755,7 @@ def test_two_local_routes_refuse_and_then_one_pointer_keeps_my_humans_words(rout
 
 
 @pytest.mark.parametrize("case", ["its-own-count", "count-dropped", "no-count", "own-wake", "read", "low", "max",
-                                  "cloud-route"])
+                                  "cloud-route", "required-handbook"])
 def test_the_send_time_pointer_serves_only_an_unread_ordinary_local_owner_nano_start(routes, monkeypatch, tmp_path,
                                                                                      case):
     """The other direction of r36 and r36a, at the doors themselves (``exact_start_unread``, ``project_start_input``).
@@ -1765,7 +1765,9 @@ def test_the_send_time_pointer_serves_only_an_unread_ordinary_local_owner_nano_s
     server could not count (Astra pr1q-r2: the right to the last pointer is kept apart from any density). It stays
     shut, as before, for an own wake's start, for a start whose input a reply has read, for a Low or Max start (the
     pointer is owner-Nano's: ``rescued_start`` gives no other mode one, and their passes fold the frame first) and for
-    a plan rebound to a cloud route."""
+    a plan rebound to a cloud route; and for a start whose task directly requires the development handbook, which no
+    step pays for (owner 1.11): the start-time rescue names such a start instead of moving its work, and so does the
+    send (``tests/test_required_development_book.py`` pins its two requests and no third)."""
     from ouroboros.context_input_selection import exact_start_unread, project_start_input
     from ouroboros.transcript_prefix import note_prefix_answer
 
@@ -1781,6 +1783,9 @@ def test_the_send_time_pointer_serves_only_an_unread_ordinary_local_owner_nano_s
         plan = replace(plan, cold_sample=None)
     if case == "cloud-route":
         plan = replace(plan, provider="openai")
+    if case == "required-handbook":
+        plan = replace(plan, core=replace(plan.core, development_required=True, development_md="# Handbook\n\nIts practice."))
+        assert plan.core.required_book_tokens() > 0
     call = _unsent_round(env, task, plan, monkeypatch)
     if case == "read":  # an empty reply at its output limit: it read the input, and left no row
         note_prefix_answer(call.accumulated_usage, {"prompt_tokens": 30_000, "completion_tokens": 8_192}, MODEL, True)

@@ -447,10 +447,10 @@ SENT_POINTER_KEY = "input_pointer_at_send"
 def _send_pointer_start(plan: Any, facts: Any, last: bool) -> bool:
     """Whether a size-refused send may move this start's unread input behind its exact pointer: its view holds the
     exact receipt (``EXACT_VIEW_KEY``), before the memory passes; or, ``last`` and after them, it is an ordinary local
-    owner-Nano start, never an own wake's, whatever priced its plan: admitted whole by estimate it holds no receipt
-    (Astra r35), a pass may still fit its task whole (r36a), and its own count is no condition (Astra pr1q-r2)."""
-    return isinstance(facts, dict) and bool(facts.get(EXACT_VIEW_KEY) if not last else (
-        plan.provider, plan.preferred_mode) == ("local", "nano") and plan.view_kind != "own_wake")
+    owner-Nano start (never an own wake's, nor one whose task directly requires the handbook: ``rescued_start``),
+    with no receipt (Astra r35) and with or without a count of its own (pr1q-r2); a pass may still fit it whole (r36a)."""
+    return isinstance(facts, dict) and bool(facts.get(EXACT_VIEW_KEY) if not last else getattr(plan, "provider", "") == "local"
+        and plan.preferred_mode == "nano" and plan.view_kind != "own_wake" and not plan.core.required_book_tokens())
 
 
 def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any], last: bool) -> Any:
@@ -461,7 +461,7 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
     for that pointer)``: the view the start-time rescue sends (``rescued_start``), the room the work leaves going back
     to memory (BIBLE P1: an outline only where the window needs the room), marked ``SENT_POINTER_KEY``; the plan as it
     is (the view its count admitted, r12) when even that walk is refused, or fails. ``None`` otherwise, or when the
-    source cannot be retained (``task_input_pointer``). ``last`` walks nothing: the view the passes left goes as it is."""
+    source cannot be retained (``task_input_pointer``)."""
     from dataclasses import replace
 
     from ouroboros.context_fit import MinimumViewUnfit, _request_tokens
@@ -476,7 +476,7 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
     if pointer is None:
         return None
     try:
-        contents, walked = ({}, "") if last else start_view(plan, pointer)  # last: the round's smallest request
+        contents, walked = ({}, "") if last else start_view(plan, pointer)  # last: no walk, the passes' view: the smallest request
     except Exception as error:  # a walk that failed ends no round (Opus r13, N1): the pointer goes out all the same
         if not isinstance(error, MinimumViewUnfit):
             log.warning("The send-time pointer's walk failed; the view its count admitted stays", exc_info=True)
