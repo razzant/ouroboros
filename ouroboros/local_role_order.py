@@ -120,16 +120,18 @@ def _states_size(error: BaseException) -> bool:
 def _output(body: Any) -> bool:
     """Whether a received body (an answer, an error body, a stream's frame) carries the model's output: text, a call
     or reasoning (``choices``, ``output``, ``content``, native Ollama's ``message``), a count of output above zero
-    (completion or output tokens, native Ollama's ``eval_count``, reasoning by ``reported_reasoning_tokens``), a
+    (completion or output tokens, native Ollama's ``eval_count``, reasoning at the top level or in either details
+    mapping), a
     declared cost (one total, a BYOK part, or positive prices that disagree: ``_refusal_price``). Never usage that
     counts input alone: a template refuses after the server counted the prompt."""
-    from ouroboros._usage_response import _refusal_price, reported_reasoning_tokens
+    from ouroboros._usage_response import _OUTPUT_TOKEN_DETAIL_FIELDS, _refusal_price
 
     if not isinstance(body, dict):
         return False
     usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
     counts = [usage.get("completion_tokens"), usage.get("output_tokens"), body.get("eval_count"),
-              reported_reasoning_tokens(usage)]
+              *(source.get("reasoning_tokens") for source in (usage, *map(usage.get, _OUTPUT_TOKEN_DETAIL_FIELDS))
+                if isinstance(source, dict))]
     price = _refusal_price(usage, body.get("total_cost_usd"))
     said = [choice.get("message") or choice.get("delta") for choice in body.get("choices") or () if isinstance(choice, dict)]
     return (any(type(count) in (int, float) and count > 0 for count in counts) or bool(body.get("output") or body.get("content"))

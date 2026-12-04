@@ -1564,15 +1564,18 @@ def test_a_tool_mark_repair_then_the_turn_order_on_four_calls(tmp_path, monkeypa
 @pytest.mark.parametrize("usage,repaired", [
     ({"prompt_tokens": 10, "completion_tokens": 0, "reasoning_tokens": 4}, False),
     ({"prompt_tokens": 10, "completion_tokens": 0, "completion_tokens_details": {"reasoning_tokens": 4}}, False),
+    ({"reasoning_tokens": 0, "completion_tokens_details": {"reasoning_tokens": 4}}, False),
+    ({"completion_tokens_details": {"reasoning_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 4}}, False),
     ({"is_byok": True, "cost_details": {"upstream_inference_cost": 0.19}}, False),
     ({"cost": 0.19, "total_cost_usd": 0.23}, False),
     ({"prompt_tokens": 10, "completion_tokens": 0}, True),
-], ids=["reasoning tokens", "reasoning in its details", "an upstream BYOK price", "two prices that disagree",
+], ids=["reasoning tokens", "reasoning in its details", "a zero above a positive detail",
+        "a zero detail beside a positive one", "an upstream BYOK price", "two prices that disagree",
         "input alone"])
 def test_counted_reasoning_or_a_declared_cost_is_output_and_earns_no_second_send(
         tmp_path, monkeypatch, install_http, data_root, usage, repaired):  # noqa: F811
-    """A refused first answer whose usage counts reasoning (top level or in its details,
-    ``_usage_response.reported_reasoning_tokens``), an upstream BYOK price, or two positive prices that disagree
+    """A refused first answer whose usage counts reasoning (any positive count, top level or in either details
+    mapping, whichever a report would show: Astra, r4 section 2, ``errors-head.log:4``), an upstream BYOK price, or two positive prices that disagree
     (``_usage_response._refusal_price``) shows the model worked: no second send, as the target sends once; usage that
     counts input alone still gets the repair (Astra, r3 A1, ``edge-head-final.log:4``)."""
     rows = _first_request(tmp_path, monkeypatch)
