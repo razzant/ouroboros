@@ -752,6 +752,22 @@ def test_the_generations_stop_completes_when_its_retirement_met_the_childs_start
         witness.leave()
 
 
+@POSIX_WITNESS
+def test_a_retirement_without_a_deadline_refused_at_its_release_keeps_the_handle(registry, monkeypatch):
+    """A caller that brings no deadline (a starter, an idle or late probe, Panic's settle pass) has no time to wait
+    for the handle's other owner. Its release, refused, ends there: nothing consumed, nothing settled, the handle
+    still registered for the next reader, never retired on the word of a lock it did not get."""
+    child = _ended_child(registry)
+    witness = _Witness(monkeypatch, child, step_in_after=1)  # inside right after the retirement's own sample
+    try:
+        assert shell_process.retire_tracked(child) is False, "refused at its release and with no time to wait: kept"
+        assert child in shell_process._active_subprocesses and child._ouroboros_group_held is True
+        assert not vars(child).get("_ouroboros_tree_settled")
+        assert witness.reads == [False] and witness.waits == [0.0], "one sample, one ask without waiting"
+    finally:
+        witness.leave()
+
+
 _NEVER_LEAVES = {"inside before the stop reads": (0, [None]), "steps in once the stop confirmed": (1, [False, None]),
                  "steps in at the stop's release": (2, [False, False, None])}
 
