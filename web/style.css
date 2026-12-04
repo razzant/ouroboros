@@ -3518,7 +3518,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     padding-block: var(--space-2);
     color: var(--text-meta);
     font-size: var(--type-meta);
-    line-height: inherit;
+    line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
 .chat-episode-history > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
@@ -9208,7 +9208,8 @@ figure.widget-media {
     gap: 6px;
     color: var(--text-secondary);
     font-size: var(--type-meta);
-    line-height: inherit;
+    /* One line inside a card whose words wrap at the scale: the label keeps the leading it had there before. */
+    line-height: normal;
 }
 
 .widget-kanban-move select { min-width: 0; max-width: 112px; }
@@ -9235,7 +9236,7 @@ figure.widget-media {
 .widget-code-label {
     color: var(--text-meta);
     font-size: 12px;
-    line-height: inherit;
+    line-height: var(--line-meta);
     margin-bottom: 6px;
 }
 
