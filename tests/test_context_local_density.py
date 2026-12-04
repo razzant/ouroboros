@@ -836,15 +836,19 @@ def test_a_restored_start_takes_no_cold_count_and_the_next_focus_gets_its_whole_
     assert following.projection("nano").user_content_json is None
 
 
+@pytest.mark.parametrize("marked", [True, False], ids=["marked-at-the-build", "adopted-by-the-restore"])
 def test_a_restore_without_held_notes_counts_no_fresh_round_and_prices_its_saved_dialogue_as_the_development_branch(
-        routes, monkeypatch, tmp_path):
+        routes, monkeypatch, tmp_path, marked):
     """Neon r35: a multi-turn task restored without held notes on a cold local route. ``held_notes.restored_capture``
     hands the plan no saved dialogue beside no notes, so the cold sample counted a fresh "system + user" round that
     is never sent (147 518 Gemma tokens, 2.04 a token of estimate: a dense memory), and that density then priced the
     saved dialogue, mostly ASCII tool output: 52 353 estimated tokens read as 107 042 against a limit of 71 808, a
     false ``send_target_miss`` with nothing sent, where the dialogue counts 57 149 and the development branch sends it
     on its cold estimate. A restored start asks no count (r36b): the restore's rebind and its first round price the
-    saved dialogue as the development branch does, on the cold estimate, and the round's fit says send."""
+    saved dialogue as the development branch does, on the cold estimate, and the round's fit says send. The same
+    holds for a plan built without the continuation's mark, as a fresh start that took its count (a saved state that
+    did not load at the build, ``agent._load_start_continuation``): the restore that adopts it drops that count
+    (``context_fit.restored_start``, run by every carrier's ``owner_wait.rebind_restored_route`` before its rebinds)."""
     from ouroboros.held_notes import restored_capture
 
     local, _remote, _foreign = routes
@@ -857,9 +861,10 @@ def test_a_restore_without_held_notes_counts_no_fresh_round_and_prices_its_saved
              {"role": "tool", "tool_call_id": "tc1", "content": output},
              {"role": "assistant", "content": "Waiting for my human's word."},
              {"role": "user", "content": "Please proceed with the ASCII result."}]
-    core = replace(core, held_note_resume=restored_capture(  # as ``agent`` restores it: no notes, so no dialogue either
-        {"messages": saved, "tool_schemas": [], "held_note_sections": []}))
-    assert "messages" not in core.held_note_resume
+    if marked:  # as ``agent`` restores it: no notes, so no dialogue either
+        core = replace(core, held_note_resume=restored_capture(
+            {"messages": saved, "tool_schemas": [], "held_note_sections": []}))
+        assert "messages" not in core.held_note_resume
     counted = []
     _instance(monkeypatch, _exact(_cyrillic_whole(counted), window=80_000), window=80_000)
     evidence = SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=80_000,
@@ -870,6 +875,8 @@ def test_a_restore_without_held_notes_counts_no_fresh_round_and_prices_its_saved
 
     monkeypatch.setattr(context, "_context_fit_route", route)
     plan = build_context_fit_plan(env, core, task, preferred_mode="nano", route_resolver=route, tool_schemas=[])
+    assert (plan.cold_sample is None) == marked  # unmarked, the build is a fresh start's and takes its count
+    plan = context_fit.restored_start(plan, None)  # the restore's first step, before its rebinds
     rows = [plan.messages_for("nano")[0], *saved[1:]]  # the restored loop's transcript under the plan's view
     tools = SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage={}))
     rebound, mode = loop._rebind_context_fit_plan(plan, tools, rows, model=MODEL, use_local=True, tool_schemas=[],
@@ -883,7 +890,8 @@ def test_a_restore_without_held_notes_counts_no_fresh_round_and_prices_its_saved
     # c700135f: one count of a 2-message round, 1.656 a token of estimate, send_target_miss, a predicted capacity miss
     assert ([len(payload["messages"]) for payload in counted], plan.cold_sample, rebound.cold_sample,
             rebound.projection(mode).calibration_ratio, measured.measurement_basis, measured.measurement_density,
-            fit.action, fit.predicted_capacity_miss) == ([], None, None, 1.0, "cold_estimate", 1.0, "send", False)
+            fit.action, fit.predicted_capacity_miss) == ([] if marked else [2], None, None, 1.0, "cold_estimate", 1.0,
+                                                         "send", False)
     assert measured.estimated_input_tokens == measured.raw_input_tokens and not _start_witnesses(tmp_path)
 
 

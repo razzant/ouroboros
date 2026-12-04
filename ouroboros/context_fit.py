@@ -1252,9 +1252,9 @@ def carried_start(carried: Any) -> Tuple[str, str]:
 
 
 def restored_start(plan: Any, carried: Any) -> Any:
-    """``plan`` holding a continuation's carried start (``carried_start``): a cold restore's new fit is this process's
-    capture, never the task's start, so an uncarried one stays unknown through every later checkpoint and rebind."""
-    return replace(plan, start=carried_start(carried)) if isinstance(plan, ContextFitPlan) else plan
+    """``plan`` holding a continuation's carried start (``carried_start``) and no cold count: a cold restore's new fit is this
+    process's capture, never the task's start, so an uncarried one stays unknown through every later checkpoint and rebind."""
+    return replace(plan, start=carried_start(carried), cold_sample=None) if isinstance(plan, ContextFitPlan) else plan
 
 
 def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, limits, tool_frames=None):
