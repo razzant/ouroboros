@@ -23,9 +23,8 @@ OWN_SERVER = {"OUROBOROS_MODEL": "openai-compatible::fixture-model", "OPENAI_COM
 SEEN = "2026-12-03T10:00:00+00:00"
 NOTES = {
     "rebuilt request": ([{"fact": "turns", "path": "server", "seen": SEEN}],
-                        "The chat template here refuses the ordinary request from Ouroboros, so Ouroboros rebuilds each "
-                        "request in a form it accepts (seen 3 Dec). Serving the model's official chat template, or a newer "
-                        "build of this model where one exists, removes the rebuild."),
+                        "Ouroboros rebuilt a request this template refused (seen 3 Dec). A template that accepts the "
+                        "ordinary turn order can avoid this extra request."),
     "no tools": ([{"fact": "tools", "path": "server", "seen": SEEN, "source": "refusal"}],
                  "A tool call and its result were refused in every form Ouroboros can send (seen 3 Dec). Usually the chat "
                  "template has no tool support, so here the model can only converse. For tools, use a model or build "

@@ -89,11 +89,10 @@ _CAUTIONS = {
 }
 #: Added once to the words of a catalogue withheld from a send that carries earlier tool calls or results.
 _HISTORY = " This template may skip earlier tool calls and their results."
-#: The turn's words after the server's own sentence when that refusal was typed (``loop_transport``).
-TOOL_EXCHANGE_WORDS = (" The server refused this conversation once it carried a tool call and its result, in both forms "
-                       "Ouroboros can send; usually that means the model's chat template has no tool support. Ouroboros "
-                       "can only converse with this model here: it cannot use tools such as memory notes, files or "
-                       "tasks. For tools, use a model or build whose chat template supports them.")
+#: The turn's words after the server's own sentence when that refusal was typed (``loop_transport``): only what was
+#: seen, since a template with working tools also refuses an exchange it cannot read (a tool-call id of another length).
+TOOL_EXCHANGE_WORDS = (" This server refused the conversation with its previous tool exchange. Its chat template may be "
+                       "unable to read these messages.")
 log = logging.getLogger(__name__)
 
 

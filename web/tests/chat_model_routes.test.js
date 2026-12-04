@@ -290,10 +290,11 @@ test('the line about a route\'s chat template says the fact, its date and only t
     const said = (route_notes) => { const element = { textContent: 'stale', dataset: {} }; routeNoteInto(element, { route_notes }); return element; };
     const seen = '2026-12-03T10:00:00+00:00';
     const rebuilt = (path) => said([{ fact: 'turns', path, seen }]).textContent;
-    assert.match(rebuilt('server'), /^The chat template here refuses the ordinary request from Ouroboros, .*\(seen 3 Dec\)\. Serving the model's official chat template/);
-    assert.match(rebuilt('ollama'), /\(seen 3 Dec\)\. A newer build of this model in Ollama, where one exists, removes the rebuild\.$/);
-    assert.match(rebuilt('built_in'), /\(seen 3 Dec\)\. Another file of this model with a newer chat template, where one exists, removes the rebuild\.$/);
-    assert.ok(!rebuilt('ollama').includes('official chat template') && !rebuilt('built_in').includes('official chat template'));
+    // What was seen and what a template could avoid, never a promised result of changing it (S5 r2, Astra 12).
+    for (const path of ['server', 'ollama', 'built_in']) {
+        assert.equal(rebuilt(path), 'Ouroboros rebuilt a request this template refused (seen 3 Dec). A template that '
+            + 'accepts the ordinary turn order can avoid this extra request.');
+    }
     const tools = said([{ fact: 'tools', path: 'ollama', seen, source: 'refusal' }]);
     // The observation first, then what it usually means, then the step (council S5, round 1).
     assert.match(tools.textContent, /^A tool call and its result were refused in every form Ouroboros can send \(seen 3 Dec\)\. Usually the chat template has no tool support, so here the model can only converse\. For tools on this route, choose an Ollama model or tag that lists tool support\.$/);

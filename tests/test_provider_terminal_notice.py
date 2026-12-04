@@ -991,8 +991,8 @@ def test_stream_403_reaches_stored_result_and_card(tmp_path, monkeypatch, marked
 
 def test_a_local_template_that_refused_the_tool_exchange_ends_the_turn_in_its_words():
     """A refusal ``local_role_order`` typed (both copies refused while they carried a tool call and its result): after
-    the server's own quoted sentence, the host's words say what was observed, the cause it usually means and the step
-    that exists; any other rejected request keeps the generic sentence."""
+    the server's own quoted sentence, the host's words say only what was observed (a template with working tools also
+    refuses an exchange it cannot read); any other rejected request keeps the generic sentence."""
     import httpx
     import openai
 
@@ -1013,6 +1013,7 @@ def test_a_local_template_that_refused_the_tool_exchange_ends_the_turn_in_its_wo
     text = provider_terminal_fallback_text(usage, **flags)
     assert text.startswith("⚠️ The model provider returned no usable response.")
     assert text.index(said) < text.index(TOOL_EXCHANGE_WORDS.strip()) and "rejected as invalid" not in text
-    assert "usually" in TOOL_EXCHANGE_WORDS and "use a model or build whose chat template supports them" in text
+    assert TOOL_EXCHANGE_WORDS == (" This server refused the conversation with its previous tool exchange. Its chat "
+                                   "template may be unable to read these messages.") and "only converse" not in text
     other = provider_terminal_fallback_text({**usage, "_last_llm_provider_code": "invalid_request_error"}, **flags)
     assert TOOL_EXCHANGE_WORDS.strip() not in other and "rejected as invalid for this route" in other
