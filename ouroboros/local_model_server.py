@@ -296,8 +296,10 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
         with _bound_template_arguments(template_arguments(payload)):  # the one channel generation's formatter reads too
             formatted = formatter(**{key: payload.get(key) for key in
                 ("messages", "functions", "function_call", "tools", "tool_choice")})
-    except Exception as error:  # the formatter's own refusal: the stage names it (``llm_local``), never the words
-        return {**result, "reason": f"formatter_measurement_failed:{type(error).__name__}"}
+    except ValueError as error:  # the template's own ``raise_exception`` (llama-cpp-python's type): its refusal
+        return {**result, "reason": f"formatter_measurement_failed:{type(error).__name__}"}  # by type, never words
+    except Exception as error:  # a memory or engine failure while rendering: no refusal, the send's ordinary handling
+        return {**result, "reason": f"render_measurement_failed:{type(error).__name__}"}
     try:
         tokens = model.tokenize(formatted.prompt.encode("utf-8"),
                                 add_bos=not formatted.added_special, special=True)

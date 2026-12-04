@@ -2382,12 +2382,13 @@ def test_a_turn_ended_by_a_refused_tool_exchange_quotes_the_server_and_then_expl
             assert said in text and words in text and text.index(said) < text.index(words), text
 
 
-@pytest.mark.parametrize("failing", ["the tokenizer, for a while", "the template, in both copies"])
+@pytest.mark.parametrize("failing", ["the tokenizer, for a while", "the render, for a while", "the template, in both copies"])
 def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path, monkeypatch, data_root,
                                                                        failing):  # noqa: F811
-    """Astra (S5 r2, 5), through the real ``measure_chat_input``: a tokenizer that fails on both counts and the first
-    send and then accepts keeps a send error's ordinary handling (``[500, 200]`` and the answer, as the development
-    branch); a template that refuses both renderings is the formatter's own refusal and is typed at once."""
+    """Astra (S5 r2, 5; r3, 3.2), through the real ``measure_chat_input``: a tokenizer, or the render itself, failing
+    for a while (a ``MemoryError`` on both counts and the first send) keeps a send error's ordinary handling
+    (``[500, 200]`` and the answer, as the development branch); a template that refuses both renderings with its own
+    ``raise_exception`` (a ``ValueError`` in llama-cpp-python's formatter) is the refusal and is typed at once."""
     import queue
     import sys
     from types import ModuleType
@@ -2395,9 +2396,6 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
     import openai
 
     from ouroboros import local_model_server, loop_llm_call
-
-    class TemplateError(Exception):
-        """The formatter's own exception, as a Jinja template raises one."""
 
     def adapter(chat_formatter):  # the closure shape of llama-cpp-python's generic handler
         def handler(**kwargs):
@@ -2413,7 +2411,9 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
 
     def formatter(**kwargs):
         if failing.startswith("the template") and any(row.get("role") == "tool" for row in kwargs["messages"]):
-            raise TemplateError("Only user, system and assistant roles are supported!")
+            raise ValueError("Only user, system and assistant roles are supported!")  # the template's raise_exception
+        if pressure[0] and failing.startswith("the render"):
+            raise MemoryError("temporary allocation failure while joining the rendered prompt")
         return SimpleNamespace(prompt=json.dumps([kwargs.get("tools"), kwargs["messages"]]), added_special=True)
 
     def tokenize(_text, **_kw):
@@ -2435,14 +2435,14 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
     def create(**payload):
         try:
             tokenize(formatter(messages=payload["messages"], tools=payload.get("tools")).prompt)
-        except (MemoryError, TemplateError) as error:
+        except (MemoryError, ValueError) as error:
             pressure[0] = False
             posts.append(500)
             response = httpx.Response(500, json={"error": {"code": 500, "message": str(error), "type": "server_error"}},
                                       request=httpx.Request("POST", "http://127.0.0.1:1/v1/chat/completions"))
             raise openai.InternalServerError(str(error), response=response, body=response.json()) from None
         posts.append(200)
-        return _Response(text="tokenizer recovered")
+        return _Response(text="recovered")
 
     client = LLMClient(api_key="unused")
     monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(
@@ -2454,8 +2454,8 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
         message, _cost = loop_llm_call.call_llm_with_retry(
             client, rows, "local-model", TOOLS, "high", 3, tmp_path / "logs", "t", 1, queue.Queue(), usage,
             use_local=True, send_clock_policy=POLICY, physical_context=_nano(65536), attempt_cap=2)
-    if failing.startswith("the tokenizer"):
-        assert posts == [500, 200] and message["content"] == "tokenizer recovered"
+    if failing.endswith("for a while"):
+        assert posts == [500, 200] and message["content"] == "recovered"
     else:
         assert posts == [500] and message is None and usage["_last_llm_provider_code"] == "tool_exchange_refused"
 
@@ -2620,3 +2620,4 @@ def test_an_identical_fresh_fact_takes_no_lock_and_keeps_its_date(data_root, mon
         ce._save(data_root, data)
     local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "server"})
     assert len(taken) == 3 and local_role_order.route_notes(route)[0]["seen"] > older
+
