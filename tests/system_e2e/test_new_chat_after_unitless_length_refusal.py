@@ -50,16 +50,18 @@ whole books gone from every request; mock tokens):
   razzant/ouroboros#4818 left Max with its standing tool seed (45 schemas on this stand), which took about 34,000
   mock tokens off every form; the old line (292,000) then sat above A1's whole carrier and 6,497 from A2's send. The
   memory carrier's own legal smaller form brings the request under the line; the Body Map stays whole.
-* ``none`` (N) = 100,000, below every measured form including the books rung, the Body Map at its parts (159,085 /
-  165,408 / 174,508, i.e. 59,000+ above): nothing legal passes, so nothing may be dropped to pass. Every room still
-  sends, is refused and ends its turn ``failed`` (``agent_task_pipeline._durable_terminal_status``: the host's
-  terminal for a size refusal no recovery undid).
+* ``none`` (N) = 100,000, below every measured form including the books rung, the Body Map at its parts (122,865 /
+  130,540 / 139,541 for A2 / A1 / B1, re-measured 4 Dec 2026 after razzant/ouroboros#4818's smaller standing tool
+  seed; 22,800+ above, down from 59,000+ before it, still more than twice ``CLEARANCE``): nothing legal passes, so
+  nothing may be dropped to pass. Every room still sends, is refused and ends its turn ``failed``
+  (``agent_task_pipeline._durable_terminal_status``: the host's terminal for a size refusal no recovery undid).
 
 A third line, ``maps`` (M), stood here while whole books rode Max: it sat between the smaller Max form and the books'
 chapter maps, a rung that gave 250,000+ mock tokens. The books rung now gives the Body Map's own step, measured at
-7,838 mock tokens (173,246 -> 165,408), which is under ``CLEARANCE`` and under the spread this stand measures between
-two rooms' sends of one run (A1 against B1: 9,100 at that rung), so no fixed line can sit between those two forms for
-both rooms. What M witnessed is kept where sizes are exact, in the real in-process episode of
+11,288 mock tokens for A1 (141,828 -> 130,540; 4 Dec 2026, after #4818), which is under the 20,000 a line needs to
+keep ``CLEARANCE`` on both sides, and B1's form at that rung (139,541; A1 against B1: 9,001) falls inside A1's step,
+so no fixed line can sit between those two forms for both rooms. What M witnessed is kept where sizes are exact,
+in the real in-process episode of
 ``tests/test_context_refusal_passes.py::test_first_contact_preference_reaches_the_next_real_chat_request[maps]``: the
 books rung is the first accepted request of the walk, and the next fresh chat starts in Low, temporarily, for the
 window, with the Map at its parts, every telling and the same tools. N's walk below shows the same ladder on the
