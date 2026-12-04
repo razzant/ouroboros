@@ -644,6 +644,30 @@ def test_a_new_manifests_statement_is_dated_the_day_it_was_read(install_http, mo
     assert record["shown_at"] == yesterday and note["seen"] != yesterday and note["seen"][:10] == utils.utc_now_iso()[:10]
 
 
+
+def test_a_tag_removed_and_restored_converses_again(install_http, monkeypatch, data_root):  # noqa: F811
+    """Astra (S5 r3, 3.7): a tool-less tag converses, is removed (Ollama's own 404 for the model, while ``/api/ps``
+    still names the old runner), and is restored: the 404 keeps the confirmed window and leaves the tools statement due
+    for its next read, so the restored tag is read again and converses, as in r2."""
+    server, removed = _Ollama(["completion"]), []
+
+    def transport(request):
+        if removed and request.url.path in ("/api/show", "/api/chat"):
+            return httpx.Response(404, json={"error": "model 'mock-model' not found"})
+        return server(request)
+    install_http(transport)
+    _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    removed.append(True)
+    with pytest.raises(Exception):  # the tag is gone: Ollama's 404 ends the send
+        _send(tools_optional=True)
+    record = next(iter((ce._read(ce.canonical_evidence_root()).get("native_protocols") or {}).values()))
+    assert record.get("maximum") and "tools" not in record, record
+    removed.clear()
+    _send(tools_optional=True)
+    assert "tools" not in server.posts[-1]
+
+
 # The built-in model: one control render, the catalogue always sent.
 
 def _rendering(data_root, monkeypatch, render):  # noqa: F811
