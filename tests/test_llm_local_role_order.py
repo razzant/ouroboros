@@ -2017,6 +2017,59 @@ def test_a_positive_output_count_in_an_earlier_frame_is_a_started_answer(
         "provider_outcome_unknown", False)
 
 
+@pytest.mark.parametrize("case", ["a count, then the stream ends", "a count, a zero count, then the stream ends",
+                                  "text, then the stream ends", "a count, then a string error"])
+def test_a_stream_ending_after_only_an_output_count_keeps_mains_recovery(
+        monkeypatch, install_http, data_root, tmp_path, case):  # noqa: F811
+    """A stream that ends with no ``done:true`` and no error frame after only a positive ``eval_count`` received
+    output (its receipt says so and the same request is not repeated) but holds no partial reply to keep: Main's
+    transport recovery still checks the route and asks anew, and the task gets its answer, as on the development
+    branch. Text before the break, or a server's own error frame after the count, retains the started answer as
+    before (Astra, r6 section 2, ``test_astra_r6_recovery.py:21``, ``recovery-final-tree.log:4``)."""
+    from ouroboros import loop_llm_call as loop, loop_transport as transport
+    from ouroboros.loop import run_llm_loop
+    from ouroboros.tools.registry import ToolRegistry
+    from tests.test_loop_transport_wait import _loop_kwargs
+
+    empty = {"role": "assistant", "content": "", "thinking": "", "tool_calls": []}
+    prior = ({"done": False, "message": {**empty, "content": "Part"}} if "text" in case else
+             {"done": False, "message": empty, "prompt_eval_count": 11, "eval_count": 4})
+    zero = [{"done": False, "message": empty, "eval_count": 0}] if "zero" in case else []
+    error = [{"error": "runner interrupted"}] if "error" in case else []
+    frames = b"".join(json.dumps(frame).encode() + b"\n" for frame in [prior, *zero, *error])
+    first, recovers = [0], "count" in case and "error" not in case
+
+    def reply(_body):
+        if len(server.posts) == first[0] + 1:
+            return httpx.Response(200, content=frames, headers={"content-type": "application/x-ndjson"})
+        return completed(message={"role": "assistant", "content": "recovered"})
+
+    server = OllamaHTTP(reply=reply, template_source="gguf_chat_template")
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    rows = [{"role": "system", "content": "Policy"}, {"role": "user", "content": "Task"}]
+    with ua.usage_scope(_scope(data_root)):
+        with pytest.raises(Exception) as caught:
+            _send(rows, stream=True)
+        verdict = loop.classify_llm_exception(caught.value)
+        assert (getattr(caught.value, "stream_receipt", {}) or {}).get("model_output_received") is True
+        assert bool(getattr(caught.value, "retain_partial_reply", False)) is not recovers
+        assert (verdict.kind, verdict.retry_same_request, len(server.posts)) == ("provider_outcome_unknown", False, 1)
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
+    monkeypatch.setattr(transport, "interruptible_wait_sleep", lambda seconds, wake: False)
+    monkeypatch.setattr(transport, "upstream_transport_reachable",
+                        lambda *args, **kwargs: {"kind": "upstream_http", "status_code": 200})
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(client, "default_model", lambda: "openai-compatible::mock-model")
+    options = _loop_kwargs(tmp_path, ToolRegistry(repo_dir=data_root, drive_root=data_root), [], llm=client)
+    options["messages"] = copy.deepcopy(rows)
+    first[0] = len(server.posts)
+    with ua.usage_scope(_scope(data_root)):
+        result, _usage, _trace = run_llm_loop(**options)
+    assert (result == "recovered", len(server.posts) - first[0]) == ((True, 2) if recovers else (False, 1))
+
+
 @pytest.mark.parametrize("change", ["none", "the alternating copy's joined turns"])
 @pytest.mark.parametrize("actor", ["main", "child"])
 def test_a_named_go_template_admits_one_form_in_the_forced_final(monkeypatch, tmp_path, install_http, data_root,

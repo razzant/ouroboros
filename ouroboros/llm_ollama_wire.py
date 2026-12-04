@@ -328,7 +328,8 @@ class Reply:
                 raise  # the transport or HTTP refusal owns the outcome before a reply body
             if isinstance(exc, asyncio.CancelledError) and self._settle_buffered_terminal(raw, start, facts):
                 raise  # the paid answer is settled and retained; the cancellation still reaches its caller
-            received = any(self.text) or any(self.thinking) or bool(self.calls) or self.counted
+            has_partial = any(self.text) or any(self.thinking) or bool(self.calls)
+            received = has_partial or self.counted
             unfinished = self.final is None and bool(raw[start:].strip()) and not isinstance(exc, ProviderStreamError)
             error = exc
             if self.final is not None and isinstance(exc, OllamaIntegrityError):
@@ -336,7 +337,10 @@ class Reply:
             elif self.final is None and (isinstance(exc, httpx.RequestError)
                     or received and isinstance(exc, (OllamaIntegrityError, ProviderStreamError))):
                 error = IncompleteProviderStream("Ollama stream ended before a valid terminal frame")
-            if (received or unfinished) and isinstance(error, IncompleteProviderStream):
+            # A count alone began the answer (the receipt) but leaves nothing to keep: only the server's own error
+            # after it ends the call as a started answer; a silent end leaves the caller's transport recovery open.
+            counted_error = self.counted and isinstance(exc, (OllamaIntegrityError, ProviderStreamError))
+            if (has_partial or unfinished or counted_error) and isinstance(error, IncompleteProviderStream):
                 error.retain_partial_reply = True
             partial = {"content": "".join(self.text), "thinking": "".join(self.thinking), "tool_calls": self.calls}
             retain_stream(raw, partial, {**facts, "complete": self.final is not None,
