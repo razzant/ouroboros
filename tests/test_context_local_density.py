@@ -665,6 +665,44 @@ def test_a_local_start_is_counted_with_the_template_switch_of_the_work_it_sends(
     assert ("whole" if shown is None else "pointer" if "[Exact task input source]" in shown else "other") == start
 
 
+def test_a_restored_fallback_focus_is_counted_with_the_work_role_its_send_resolves(routes, monkeypatch, tmp_path):
+    """Astra r31: a Consciousness focus restored on a local ``fallback:0`` row. The queue record holds its facts under
+    ``metadata``; the continuation's route question carries the work's metadata (``owner_wait._continuation_fit_route``),
+    and the send resolves the fallback row's work role from that same object (``ToolContext.task_metadata`` through
+    ``send_processing_options``): ``consciousness``, no reasoning switch. r31 resolved the plan's role from the record's
+    absent ``task_metadata`` (``main``): the count rendered Main's switch, 71 807 admitted where the send gives 71 809
+    on the stock Gemma 4 template, and a later focus got the pointer where the target sends the whole task."""
+    from ouroboros.context_fit import RouteQuestion
+    from ouroboros.llm_local import MAIN_WORK_ROLES, carry_template_effort
+    from ouroboros.local_model_server import template_arguments
+    from ouroboros.model_slots import send_processing_options
+
+    local, _remote, _foreign = routes
+    env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
+    task = {**task, "metadata": {**(task.get("metadata") or {}), "model_role": "consciousness"}}  # an ordinary record
+    counted, density = [], (usable + 100) / view
+    under, asked = _dense_first(counted, density, density * 0.98), []
+
+    def tokens(payload):  # the test template: the reasoning line costs 2 048 tokens
+        asked.append(template_arguments(payload))
+        return under(payload) + (2_048 if asked[-1].get("enable_thinking") else 0)
+
+    _instance(monkeypatch, _exact(tokens))
+    evidence = SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=80_000,
+                               source="published_server_arguments", source_id="local")
+    sent_metadata = dict(task["metadata"])  # the restored loop's ToolContext.task_metadata, its preview's copy
+    question = RouteQuestion(task, lambda asked, **_kw: ({"model": MODEL, "provider": "local", "use_local": True,
+                                                          "model_role": asked["model_role"]}, evidence),
+                             route_fields={"model_role": "fallback:0", "task_metadata": sent_metadata})
+    plan = build_context_fit_plan(env, core, task, preferred_mode="nano", tool_schemas=[], reasoning_effort="medium",
+                                  route_resolver=question)
+    work = send_processing_options(sent_metadata, MODEL, True, "fallback:0")["work_role"]
+    payload = {}
+    carry_template_effort(payload, "medium", keeps_reasoning=work in MAIN_WORK_ROLES)
+    assert work == "consciousness" and len(asked) == 2 and all(args == template_arguments(payload) for args in asked)
+    assert plan.projection("nano").user_content_json is None  # the whole task, as the development branch sends it
+
+
 def _walks(monkeypatch):
     """Each fit walk's ``refuse_by_estimate``: False is the minimum view walked again for its exact count."""
     walked, walk = [], context_fit._view_projections

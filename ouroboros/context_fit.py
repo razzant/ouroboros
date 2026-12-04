@@ -1377,6 +1377,10 @@ def build_context_fit_plan(
         tool_schemas = restore_text_schema_source(tool_schemas, saved_schemas)
         nano_base = tuple(schema["function"]["name"] for schema in tool_schemas)
     rows, memory_chars = _whole_request(core, governance, preferred, current_messages)
+    # The work's metadata its send reads (``ToolContext.task_metadata``): a continuation's route question carries it
+    # (``owner_wait._continuation_fit_route``), an ordinary start's loop copies the record's ``metadata`` (Astra r31).
+    asked = {**task, **getattr(route_resolver, "route_fields", {})}
+    sent_meta = asked.get("task_metadata", asked.get("metadata"))  # as the route's binding reads it
     forms = SimpleNamespace(core=core, preferred=preferred, effort=reasoning_effort,  # this start's, a cold local count's too
                             rows=lambda mode, texts: _whole_request(core, governance, mode, current_messages, texts)[0],
                             schemas=lambda mode: list(select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=nano_base, standing=nano_base is None).schemas))
@@ -1401,7 +1405,7 @@ def build_context_fit_plan(
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
         """What the start walk reads of one route answer: reserves, the window record, the density and the request's shape."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
-        forms.model_role = served_work_role(meta, str(route.get("model_role") or "main"))  # its counts' switch (r31)
+        forms.model_role = served_work_role(sent_meta, str(route.get("model_role") or "main"))  # its counts' switch
         provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
         api = resolved_api_surface(route)
         priced = {}
