@@ -288,7 +288,9 @@ def subscription_ui():
                               "stale": None, "pending": 0, "refused": 0}, "updated_at": "", "memory_error": "",
                     "generator": {"state": "idle", "error": "", "updated_at": "", "applied": 0, "language": "", "in_flight": 0}}
         elif path == "/api/state":
-            body = {"supervisor_ready": True, "active_chat_activities": [], "projects": []}
+            # The core always answers `sha` (gateway/state_publication.py); "" is its unversioned fact. Without it, the
+            # reconnect after this stub socket's silence (ws.js watchdog, 45 s) reloads the page as `sha-unknown`.
+            body = {"sha": "", "supervisor_ready": True, "active_chat_activities": [], "projects": []}
         elif path == "/api/projects":
             body = {"projects": []}
         elif path == "/api/chat/history":

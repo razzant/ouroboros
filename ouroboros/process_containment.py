@@ -299,6 +299,54 @@ def settled_remains(read, held: dict, killed: bool):
     return remains
 
 
+def seconds_left(deadline) -> float:
+    """What a monotonic ``deadline`` still allows; nothing without one, so a caller that has none never waits."""
+    return 0.0 if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def awaited_remains(read, deadline):
+    """``read(wait)`` for the ordinary stop, which confirms until its own ``deadline`` and adds no other wait.
+
+    ``wait`` is what that deadline still allows, and the read spends it in one place: on the handle's witness lock,
+    while the child's own starter retires the same handle (every other caller is refused there at once, and that
+    refusal looks like a lost witness). The wait ends at the starter's release, so a retirement that commits just
+    before the deadline is met; a poll would sleep through it. A tree that says live is read again every 50 ms (its
+    killed members' exits), the last time at the deadline; a POSIX membership census that cannot be read answers
+    live, conservatively, and is polled like one. An unknown is never asked again: a birth that could not be read, an
+    unreadable identity or a reaped leader is not contention, and a lock still held when the wait ran out is an
+    unknown too. Only a measured False reads as ended."""
+    remains = read(seconds_left(deadline))
+    while remains is True and seconds_left(deadline) > 0:
+        time.sleep(min(0.05, seconds_left(deadline)))
+        remains = read(seconds_left(deadline))
+    return remains
+
+
+def consumed_on_a_fresh_sample(sample, consume, await_owner, held: dict, deadline) -> bool:
+    """Retire a held witness only on the sample ``sample()`` just gave, never on one carried across a wait.
+
+    ``sample()`` reads the tree (False: measured empty; a batch's reader answers from the batch's census).
+    ``consume(busy)`` asks, without waiting, to release the witness as a measured retirement, and tells ``busy`` when
+    it was refused by the handle's lock alone. Only that refusal is another owner on the handle: the sample is
+    dropped, ``await_owner`` waits for that owner inside what ``deadline``
+    still allows (the ordinary stop's own; nothing for a caller without one), and the tree is measured again, because
+    a group read empty before the wait can hold a running member after it. A release refused inside the lock (an
+    identity or a system call that failed) is no contention and is not asked again. Once the deadline has come no new
+    sample is taken: only a measured retirement the other owner committed meanwhile still counts.
+    True once the witness is consumed, or gone; False otherwise: the handle stays unsettled and named."""
+    while True:
+        if sample() is not False:
+            return False
+        busy: list = []
+        if not held.get("_ouroboros_group_held") or consume(busy) or not held.get("_ouroboros_group_held"):
+            return True
+        if not busy or seconds_left(deadline) <= 0:
+            return False
+        await_owner(seconds_left(deadline))
+        if seconds_left(deadline) <= 0:
+            return held.get("_ouroboros_group_held") is None
+
+
 def _unattributed_candidate(pid: int, since_ticks: int) -> bool:
     """Select plausible unreadable strangers for disclosure, never membership.
 
