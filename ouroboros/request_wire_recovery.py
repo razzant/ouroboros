@@ -574,27 +574,55 @@ def _prepare_durable_candidate(
     )
 
 
-def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str) -> Dict[str, Any]:
+def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: bool = False) -> Dict[str, Any]:
     """Refresh a NEW physical candidate without losing its canonical recovery source.
 
     Recognition precedes stamping: a projected custom-tool payload is not the
     source from which its effort/dialect actions were derived. Stamp the bound
     physical body and source with the same line. Same invocation rejoins never
-    enter this preparation seam.
+    enter this preparation seam. ``alternating``: the line's place in the copy a
+    strict template accepts (``send_clock.stamp_clock_note``).
     """
     from ouroboros.send_clock import stamp_clock_note
 
-    digest = physical_candidate_sha256(payload)
-    registered = next((item for item in reversed(_WIRE_CALL_STATE.get().registered)
-                       if item.candidate.candidate_sha256 == digest), None)
+    registered = _registered(physical_candidate_sha256(payload))
     if registered is None:
-        return stamp_clock_note(payload, blocks=api_surface == "messages")
+        return stamp_clock_note(payload, blocks=api_surface == "messages", alternating=alternating)
     refreshed, source = rebind_clock_candidate(registered.candidate, target=registered.target,
-                                               source_payload=registered.source_payload)
+                                               source_payload=registered.source_payload, alternating=alternating)
     if refreshed is registered.candidate:
         return payload  # no Main policy, or the clock sample is byte-identical
     register_wire_candidate(refreshed, source_payload=source, target=registered.target)
     return refreshed.physical_payload()
+
+
+def _registered(digest: str) -> Optional[_RegisteredCandidate]:
+    return next((item for item in reversed(_WIRE_CALL_STATE.get().registered)
+                 if item.candidate.candidate_sha256 == digest), None)
+
+
+def _rebind(registered: _RegisteredCandidate, source: Mapping[str, Any]) -> WireCandidateManifest:
+    """``registered``'s wire form bound again from ``source``: its candidate spec and the actions already applied."""
+    prior = registered.candidate
+    return bind_wire_candidate(
+        target=registered.target, api_surface=prior.source_profile.api_surface,
+        source_payload=source, candidate_spec=prior.candidate_spec,
+        requested_effort=prior.requested_effort, ladder_ordinal=prior.ladder_ordinal,
+        applied_actions=prior.applied_actions,
+    )
+
+
+def rebind_registered_source(payload: Mapping[str, Any], transform: Any) -> Optional[Dict[str, Any]]:
+    """The registered wire form of ``payload`` bound again from ``transform(its source)``, the repairs already applied
+    to it kept (``applied_actions``: a learned one is learned again on success), registered; None for a payload no
+    registration holds (a carrierless send). A strict template's turn order (``local_role_order``) is repaired here."""
+    registered = _registered(physical_candidate_sha256(payload))
+    if registered is None:
+        return None
+    source = transform(copy.deepcopy(dict(registered.source_payload)))
+    rebound = _rebind(registered, source)
+    register_wire_candidate(rebound, source_payload=source, target=registered.target)
+    return rebound.physical_payload()
 
 
 def prepare_wire_payload_for_send(

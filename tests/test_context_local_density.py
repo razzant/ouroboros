@@ -2359,3 +2359,90 @@ def test_a_cold_counts_work_stays_in_the_build_receipt_as_calibration(routes, mo
     for verb in ("request_serializations", "view_renders"):
         assert work[verb] + work[f"calibration.{verb}"] == operations[verb]
     assert context_health._host_work_line([{"type": "context_memory_view", "code": _running_code(), "work": work}]) == ""
+
+
+def _alternates(rows):
+    """Whether ``rows`` pass a strict chat template's check (Mistral Small 3.2's class, ``local_role_order``): among
+    user turns and answers without calls, each follows a turn of the other role, from a user turn."""
+    turns = [row["role"] for row in rows
+             if row["role"] == "user" or row["role"] == "assistant" and not row.get("tool_calls")]
+    return all(role == ("user", "assistant")[index % 2] for index, role in enumerate(turns))
+
+
+def _strict(tokens, taken):
+    """A built-in server whose formatter applies such a template: a count of turns it refuses fails in the formatter,
+    as llama-cpp-python's does. ``taken``: for every count asked, whether the formatter took its turns."""
+    exact = _exact(tokens, window=80_000)
+
+    def measure(payload, **_kw):
+        taken.append(_alternates(payload["messages"]))
+        return exact(payload) if taken[-1] else {"supported": False, "input_is_exact": False, "input_tokens": None,
+                                                 "reason": "formatter_measurement_failed:TemplateError"}
+    return measure
+
+
+@pytest.mark.parametrize("template,record,quoted", [
+    ("strict", False, True), ("strict", True, True), ("strict", False, False), ("accepting", False, True),
+], ids=["strict", "strict-with-a-record", "strict-one-user-turn", "accepting"])
+def test_a_cold_count_is_no_sender_on_a_strict_templates_route(routes, monkeypatch, tmp_path, template, record, quoted):
+    """The seam with #4770 (``local_role_order``; its council S4: a strict route's record is read by the three senders
+    alone, never by an estimate, and an estimate prices the ordinary copy). The cold count and the built-in sender
+    prepare their request in one function (``_prepared_local_candidate``), so a count taken with the sender's default
+    read the record, and where the formatter refused the ordinary copy it counted the alternating one and wrote the
+    record itself. The count names the ordinary copy instead. A start whose request holds two user turns side by side
+    (``quoted``: a quoted source after its task), which a strict template refuses: its count fails quietly, with a
+    confirmed record too, reads no record and changes none, and the start plans on the cold estimate, as the
+    development branch does. A start of one user turn is counted on a strict template as well (a count carries no
+    clock line). The send of each start then goes as #4770 pins it: the ordinary copy refused, the alternating one
+    counted and sent, the route confirmed by that send; with a record the alternating copy first and the record not
+    renewed. On an accepting template the ordinary copy is counted, its turns apart, and sent; no record anywhere."""
+    from ouroboros import llm_local, local_role_order, model_concurrency
+    from ouroboros.context_budget import REPLY_CITATION_KIND, bound_host_row
+
+    local, _remote, _foreign = routes
+    monkeypatch.setattr(local_role_order, "_records", {})  # this test's own: no other test's route reaches it
+    env, core, task, _lines = _seeded(tmp_path)
+    source = bound_host_row(REPLY_CITATION_KIND, "A program's earlier answer, which the person replied to.")
+    core = replace(core, supplementary_messages_json=json.dumps([source] if quoted else [], ensure_ascii=False,
+                                                                sort_keys=True))
+    counted, taken, touched = [], [], []
+    tokens = _uniform(counted, 1.2)
+    _instance(monkeypatch, _strict(tokens, taken) if template == "strict" else _exact(tokens, window=80_000),
+              window=80_000)
+    for name in ("alternating_route", "remember_alternating"):  # the sender's reading and writing of the record
+        monkeypatch.setattr(llm_local, name, lambda *args, _name=name, _real=getattr(llm_local, name): (
+            touched.append(_name), _real(*args))[1])
+    route = {"local_dispatch_base_url": model_concurrency.built_in_route()["base_url"], "resolved_model": "local-model"}
+    if record:
+        local_role_order.remember_alternating(route, "local")  # an earlier send confirmed the route
+    held = dict(local_role_order._records)
+
+    plan = _start(env, core, task, local)()
+    assert not touched and local_role_order._records == held  # the count read no record and changed none
+    assert not _start_witnesses(tmp_path)
+    if template == "strict" and quoted:  # one count asked, the ordinary copy's: refused, and the start is cold
+        assert taken == [False] and not counted and plan.cold_sample is None
+        assert plan.projection("nano").calibration_ratio == 1.0
+        # Neon r35 ("seam A"): planning wrote no record before any send, and no count of the alternating copy
+        # was divided by the ordinary rows' characters
+        assert bool(local_role_order._records) is record
+    else:  # the ordinary copy counted, its user turns apart, and the start planned at its density
+        [sample] = counted
+        assert taken == ([True] if template == "strict" else [])
+        assert [row["role"] for row in sample["messages"]] == ["system", "user"] + (["user"] if quoted else [])
+        assert plan.projection("nano").calibration_ratio == pytest.approx(plan.cold_sample[3])
+        assert plan.cold_sample[3] == pytest.approx(1.2, rel=0.01)
+
+    taken.clear()
+    message, _passes, sent, _call = _first_round(env, task, plan, monkeypatch)  # that start's send
+    assert len(sent) == 1 and message["content"] == "Reply." and "alternating_route" in touched  # a sender reads it
+    assert _alternates(sent[0]["messages"]) is (template == "strict")
+    assert (source["content"] in _flat(sent[0]["messages"])) is quoted
+    if template == "accepting":
+        assert "remember_alternating" not in touched and not local_role_order._records
+    elif record:  # the record's copy first, never refused; the record neither renewed nor rewritten
+        assert taken == [True] and "remember_alternating" not in touched and local_role_order._records == held
+    else:  # the ordinary copy refused, the alternating one counted and sent, the route confirmed by this send
+        assert taken == [False, True] and touched[-1] == "remember_alternating"
+        [(key, (_expiry, confirmed))] = local_role_order._records.items()
+        assert key == local_role_order._key(route, "local") and confirmed is True

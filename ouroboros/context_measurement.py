@@ -304,7 +304,10 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main")
     does, at the start's ``effort``, so effort ``none``'s template switch is counted as it is sent (Astra r14: 71 808
     planned, 71 810 sent on Qwen's template), and as the ``role`` of the work it sends (``model_slots.served_work_role``;
     Astra r30: a local subagent counted with Main's switch): the lane's estimates of it stand in the build's work
-    receipt as calibration (``context_timing.calibration``)."""
+    receipt as calibration (``context_timing.calibration``). The candidate is the ordinary copy, by name
+    (``alternating=False``): an estimate prices that copy and is no sender, so it neither reads nor writes a strict
+    route's record (``local_role_order``: the three senders alone, council S4), and turns a strict template refuses
+    leave no count."""
     import contextvars
 
     from ouroboros.context_budget import LocalContextTooLargeError
@@ -315,9 +318,9 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main")
 
     def count(sent, schemas) -> int:
         with calibration(), MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
-            target, _candidate = LLMClient()._prepared_local_candidate(sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto",
-                                                                       None, effort, held=True, base_url=queue["base_url"],
-                                                                       model_role=role)  # the work's switch, as sent
+            target, _candidate = LLMClient()._prepared_local_candidate(
+                sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto", None, effort, held=True, base_url=queue["base_url"],
+                alternating=False, model_role=role)  # the ordinary copy by name; the work's switch, as sent
         measured = target.get("local_input_measurement") or {}
         return int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
 

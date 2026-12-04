@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -168,18 +170,252 @@ def _pin(root: Path) -> Path:
     return folder / pin.executable
 
 
-def test_without_a_browser_it_says_so_and_starts_nothing(tmp_path, monkeypatch):
+FAKE_SDK = '''
+import contextlib, os, pathlib, subprocess, sys, time
+from types import SimpleNamespace
+OWN = pathlib.Path(__file__).parent / "driver" / "package" / ".local-browsers"
+
+@contextlib.contextmanager
+def sync_playwright():
+    %s
+    path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    root = OWN if path == "0" else pathlib.Path(path or "unset")
+    yield SimpleNamespace(webkit=SimpleNamespace(executable_path=str(root / %r)))
+'''
+EXACT = "webkit-2388/Playwright.exe"
+
+
+def _sdk(tmp_path, monkeypatch, exact=EXACT, at_start="pass"):
+    """A Playwright the stand's interpreter imports: it names ``exact`` under its root and starts no driver.
+
+    The tool's own process never starts one. Returns the SDK's own browsers root and the user's default cache."""
+    from ouroboros.tools import browser
+
+    package = tmp_path / "site" / "playwright"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "sync_api.py").write_text(FAKE_SDK % (at_start, exact), encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(package.parent))
+    monkeypatch.setenv("PLAYWRIGHT_NODEJS_PATH", "/chosen/node")  # so no lookup depends on this machine's pinned Node
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(__file__=str(package / "__init__.py")))
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.setattr(plugin, "_helper_python", lambda: sys.executable)
+    monkeypatch.setattr(browser, "_playwright_managed_path", None)
+    monkeypatch.setattr(browser, "_default_browsers_cache", lambda: tmp_path / "default")
+    monkeypatch.setattr(browser, "_embedded_windows_browsers_root", lambda: None)  # never a packaged test Python's own
+    monkeypatch.setattr(browser, "_sdk_webkit_executable", lambda: pytest.fail("a driver outside the watched child"))
+    monkeypatch.setattr(browser, "_install_beside_calls", lambda *a, **k: pytest.fail("unexpected install"))
+    return package / "driver" / "package" / ".local-browsers", tmp_path / "default"
+
+
+def _put(root: Path, build: str) -> Path:
+    (root / build).parent.mkdir(parents=True)
+    (root / build).touch()
+    return root
+
+
+@pytest.mark.parametrize("exact", [EXACT, "webkit_mac14-arm64_special-2251/pw_run.sh"])
+def test_ui_look_hands_the_child_only_a_root_with_exact_webkit(tmp_path, monkeypatch, exact):
+    own, default = _sdk(tmp_path, monkeypatch, exact)
+    _put(own, "webkit-2336/" + Path(exact).name)
+    data, explicit = tmp_path / "data", tmp_path / "explicit"
+
+    def found():
+        rows, missing, env = plugin.engine_rows(["webkit"], {}, data)
+        assert rows == ([{"engine": "webkit"}] if env else []) and len(missing) == (not env)
+        return env.get("PLAYWRIGHT_BROWSERS_PATH") or missing[0]["why"]
+
+    assert f"build {Path(exact).parts[0]} is not installed" in found() and not data.exists()
+    _put(default, exact)
+    assert found() == str(default)
+    cache = _put(data / "playwright-browsers", exact)
+    assert found() == str(cache)
+    assert "PLAYWRIGHT_BROWSERS_PATH" not in os.environ  # only the children get a setting
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(explicit))
+    _put(explicit, "webkit-2336/" + Path(exact).name)
+    assert found() == str(cache), "an explicit directory without this build does not hide one the child can use"
+    _put(explicit, exact)
+    _put(own, exact)
+    assert found() == str(explicit), "an explicit directory with this build comes first"
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+    assert found() == str(own)
+
+
+@pytest.mark.parametrize("at_start,seconds,why", [
+    ("raise RuntimeError('the driver broke')", 30, "could not name its WebKit build, so none was looked for: RuntimeError: the driver broke"),
+    ("os._exit(3)", 30, "could not name its WebKit build, so none was looked for: exit 3"),
+    ("time.sleep(60)", 0.2, "did not name its WebKit build within 0 s"),
+], ids=["error", "exit", "slow"])
+def test_a_webkit_lookup_that_fails_is_never_called_an_absent_build(tmp_path, monkeypatch, at_start, seconds, why):
+    own, _default = _sdk(tmp_path, monkeypatch, at_start=at_start)
+    _put(own, EXACT)
+    rows, missing, env = plugin.engine_rows(["webkit"], {}, tmp_path / "data", seconds)
+    assert (rows, env) == ([], {}) and why in missing[0]["why"] and "not installed" not in missing[0]["why"]
+
+
+@pytest.mark.parametrize("pin,chosen,driver", [
+    ("unreadable", "", None),
+    ("not prepared", "", None),
+    ("unreadable", "/chosen/node", "/chosen/node"),
+    ("prepared", "", "/managed/node"),
+    ("no archive", "", "the SDK's own"),
+], ids=["unreadable", "unprepared", "chosen", "prepared", "no-archive"])
+def test_the_webkit_lookup_takes_the_sdks_own_node_only_where_the_pin_has_none(tmp_path, monkeypatch, pin, chosen, driver):
+    from ouroboros import claudexor_runtime, node_runtime, platform_layer
+
+    ran = tmp_path / "ran"  # written by the lookup's child: the Node its driver would start on
+    own, _default = _sdk(tmp_path, monkeypatch, at_start=(
+        f"pathlib.Path({str(ran)!r}).write_text(os.environ.get('PLAYWRIGHT_NODEJS_PATH', \"the SDK's own\"))"))
+    _put(own, EXACT)
+    monkeypatch.delenv("PLAYWRIGHT_NODEJS_PATH")
+    if chosen:
+        monkeypatch.setenv("PLAYWRIGHT_NODEJS_PATH", chosen)
+    if pin == "unreadable":
+        (tmp_path / "pin.json").write_text("{not json", encoding="utf-8")
+        load = claudexor_runtime.load_runtime_pin
+        monkeypatch.setattr(claudexor_runtime, "load_runtime_pin", lambda: load(tmp_path / "pin.json"))
+    # Windows on Arm and 32-bit Windows have no pinned archive, so they keep the SDK's Node
+    monkeypatch.setattr(platform_layer, "node_distribution_platform", lambda: "" if pin == "no archive" else "linux-x64")
+    manager = claudexor_runtime.ClaudexorRuntimeManager()  # the real owner of the pin; no Node file, no process
+    monkeypatch.setattr(manager, "_resolve_node", lambda *_a, **_k: "/managed/node" if pin == "prepared" else "")
+    monkeypatch.setattr(claudexor_runtime, "get_runtime_manager", lambda: manager)
+    for probe in ("select_playwright_node", "node_runtime_health"):
+        monkeypatch.setattr(node_runtime, probe, lambda *_a, **_k: pytest.fail("a Node probe in the tool's own process"))
+
+    rows, missing, env = plugin.engine_rows(["webkit"], {}, tmp_path / "data")
+
+    if driver:
+        assert (rows, missing, env) == ([{"engine": "webkit"}], [], {"PLAYWRIGHT_BROWSERS_PATH": str(own)})
+        assert ran.read_text() == driver
+    else:
+        assert (rows, env) == ([], {}) and not ran.exists(), "no child starts"
+        why = missing[0]["why"]
+        assert "no reviewed Node" in why and "not installed" not in why
+        assert ("runtime_pin_invalid" if pin == "unreadable" else "is not prepared yet") in why
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_stop_during_the_webkit_lookup_ends_its_whole_tree_and_the_call(tmp_path, monkeypatch, unreadable):
+    import time
+
+    ticks = tmp_path / "ticks"
+    beat = f"import time\nwhile True:\n    open({str(ticks)!r}, 'ab').write(b'.'); time.sleep(0.05)"
+    _sdk(tmp_path, monkeypatch, at_start=f"subprocess.Popen([sys.executable, '-c', {beat!r}]); time.sleep(60)")
+    monkeypatch.setattr(plugin.Look, "_run_child", lambda *a: pytest.fail("the stand starts after Stop"))
+
+    def stop_state():  # Stop comes once the lookup's own child is alive
+        if not ticks.exists():
+            return {"status": "continue"}
+        if unreadable:
+            raise RuntimeError("the stop store is locked")
+        return {"status": "stop", "reason": "cancelled"}
+
+    ctx = SimpleNamespace(task_id="t", task_metadata={}, repo_dir=REPO, drive_root=tmp_path / "data")
+    answer = json.loads(plugin.Look(_api(tmp_path, stop_state)).run(ctx, engines=["webkit"]))
+    assert (answer["ok"], answer["reason"]) == (False, "stop_unreadable" if unreadable else "stopped"), answer
+    size = ticks.stat().st_size
+    time.sleep(0.5)
+    assert ticks.stat().st_size == size, "the lookup's child outlived it"
+    assert not (tmp_path / "data" / "uploads").exists()
+
+
+def test_the_webkit_lookup_is_part_of_the_looks_time(tmp_path, monkeypatch):
+    own, _default = _sdk(tmp_path, monkeypatch, at_start="time.sleep(1.5)")
+    _put(own, EXACT)
+    given = []
+    monkeypatch.setattr(plugin.Look, "_run_child", lambda self, stand, spec, report, env, seconds: given.append(
+        (spec["budget_sec"], seconds, env)) or {"exit": 0, "ended": "", "log": ""})
+    ctx = SimpleNamespace(task_id="t", task_metadata={}, repo_dir=REPO, drive_root=tmp_path / "data")
+    assert json.loads(plugin.Look(_api(tmp_path)).run(ctx, engines=["webkit"], budget_sec=60))["reason"] == "no_report"
+    (budget_sec, seconds, env), = given
+    assert budget_sec == seconds <= 58.5 and env == {"PLAYWRIGHT_BROWSERS_PATH": str(own)}
+
+
+@pytest.mark.parametrize("took,work_left,state,refused", [
+    (59, 3600, "continue", "under the stand's own minimum"),  # one second: the stand would still run ten
+    (50, 3600, "continue", ""),                               # exactly the stand's minimum, and it gets just that
+    (60, 3600, "continue", "under the stand's own minimum"),  # nothing is left
+    (75, 3600, "continue", "under the stand's own minimum"),  # a stalled disk: less than nothing
+    (5, 60, "continue", "too little for a look"),          # the machine slept: only the work's deadline went on
+    (5, 3600, "stop", "cancelled"),
+], ids=["second-left", "ten-left", "nothing-left", "overrun", "work-deadline", "stop"])
+def test_the_stand_starts_only_with_the_time_finding_a_browser_left(tmp_path, monkeypatch, took, work_left, state, refused):
+    import time
+
+    from ouroboros import deadline_utils
+
+    facts, given = {"now": 0.0, "work": 3600.0, "status": "continue", "reason": "cancelled"}, []
+    monkeypatch.setattr(plugin, "time", SimpleNamespace(monotonic=lambda: facts["now"], time=time.time,
+                                                        strftime=time.strftime, localtime=time.localtime))
+    monkeypatch.setattr(deadline_utils, "has_deadline", lambda _ctx: True)
+    monkeypatch.setattr(deadline_utils, "deadline_remaining_sec", lambda _ctx: facts["work"])
+    monkeypatch.setattr(plugin, "engine_rows", lambda *_: facts.update(now=took, work=work_left, status=state) or (
+        [{"engine": "webkit"}], [], {}))
+    monkeypatch.setattr(plugin.Look, "_run_child", lambda self, stand, spec, report, env, seconds: given.append(
+        (spec["budget_sec"], seconds)) or {"exit": 0, "ended": "", "log": ""})
+    ctx = SimpleNamespace(task_id="t", task_metadata={}, repo_dir=REPO, drive_root=tmp_path / "data")
+
+    answer = json.loads(plugin.Look(_api(tmp_path, lambda: facts)).run(ctx, budget_sec=60))
+
+    if refused:
+        assert (answer["reason"], given) == ("stopped" if state == "stop" else "no_time", []) and refused in answer["message"]
+        assert not (tmp_path / "data").exists(), "no file is made for a stand that does not start"
+    else:
+        assert (answer["reason"], given) == ("no_report", [(60.0 - took, 60.0 - took)])
+
+
+@pytest.mark.parametrize("work_left,stand_sec", [(115, 25), (99, 9)])
+def test_once_a_browser_is_found_the_works_time_need_only_cover_the_stand(tmp_path, monkeypatch, work_left, stand_sec):
+    """Before the lookup the work must leave a whole look's minimum; after it, only the stand's own: 25 s left of the
+    work's time (beyond the grace) still start the stand with 25, 9 s do not."""
+    import time
+
+    from ouroboros import deadline_utils, task_pacing
+
+    facts, given = {"now": 0.0, "work": 3600.0, "status": "continue"}, []
+    monkeypatch.setattr(plugin, "time", SimpleNamespace(monotonic=lambda: facts["now"], time=time.time,
+                                                        strftime=time.strftime, localtime=time.localtime))
+    monkeypatch.setattr(deadline_utils, "has_deadline", lambda _ctx: True)
+    monkeypatch.setattr(deadline_utils, "deadline_remaining_sec", lambda _ctx: facts["work"])
+    monkeypatch.setattr(task_pacing, "effective_finalization_reserve_sec", lambda _ctx: 0.0)
+    monkeypatch.setattr(plugin, "engine_rows", lambda *_: facts.update(now=5, work=work_left) or ([{"engine": "webkit"}], [], {}))
+    monkeypatch.setattr(plugin.Look, "_run_child", lambda self, stand, spec, report, env, seconds: given.append(
+        (spec["budget_sec"], seconds)) or {"exit": 0, "ended": "", "log": ""})
+    ctx = SimpleNamespace(task_id="t", task_metadata={}, repo_dir=REPO, drive_root=tmp_path / "data")
+
+    answer = json.loads(plugin.Look(_api(tmp_path, lambda: facts)).run(ctx, budget_sec=60))
+
+    if stand_sec >= plugin.STAND_MIN_SEC:
+        assert (answer["reason"], given) == ("no_report", [(float(stand_sec), float(stand_sec))])
+    else:
+        assert (answer["reason"], given) == ("no_time", []) and "too little for a look" in answer["message"]
+
+
+def test_the_stand_looks_for_its_own_minimum_whatever_budget_it_is_given(tmp_path, monkeypatch):
+    """Why the tool never starts the stand with less than STAND_MIN_SEC: the stand would take that long anyway."""
+    deadlines = []
+    monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace(__file__=str(tmp_path / "__init__.py")))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace())  # importable; no browser starts
+    monkeypatch.setattr(stand, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(stand, "_look_once", lambda report, plan, engine, viewport, theme, known, deadline, spec, save: (
+        deadlines.append(deadline) or "measured"))
+    for budget_sec in (1, plugin.STAND_MIN_SEC + 5):
+        stand.look({"url": "http://127.0.0.1:9", "places": ["chat"], "viewports": [dict(plugin.DESK)], "themes": ["dark"],
+                    "engines": [{"engine": "webkit"}], "budget_sec": budget_sec}, tmp_path / "report.json")
+    assert deadlines == [100.0 + plugin.STAND_MIN_SEC, 100.0 + plugin.STAND_MIN_SEC + 5]
+
+
+def test_without_a_browser_it_says_so_and_starts_no_stand(tmp_path, monkeypatch):
+    _sdk(tmp_path, monkeypatch)
     browsers = tmp_path / "browsers"
     (browsers / "chromium-1234" / "chrome-mac").mkdir(parents=True)  # Playwright's own Chromium never counts
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(browsers))
-    monkeypatch.setattr(plugin.subprocess, "Popen", lambda *a, **k: pytest.fail("no browser, so no child"))
+    monkeypatch.setattr(plugin.Look, "_run_child", lambda *a: pytest.fail("no browser, so no stand child"))
     ctx = SimpleNamespace(task_id="t1", task_metadata={}, repo_dir=REPO, drive_root=tmp_path / "data")
-    api = SimpleNamespace(get_runtime_info=lambda: {"data_dir": str(tmp_path / "data"), "server_port": 9,
-                                                    "skill_dir": str(SEEDS / "ui_look")},  # ui_design beside it
-                          get_stop_state=lambda: {"status": "continue"})
-    answer = json.loads(plugin.Look(api).run(ctx))
-    assert (answer["ok"], answer["reason"]) == (False, "no_browser")
+    answer = json.loads(plugin.Look(_api(tmp_path)).run(ctx))  # ui_design beside this skill
+    assert (answer["ok"], answer["reason"]) == (False, "no_browser") and "the stand was not started" in answer["message"]
     assert {row["engine"] for row in answer["engines"]} == {"chromium", "webkit"}
+    assert all("is not installed" in row["why"] for row in answer["engines"]), answer["engines"]
     assert not (tmp_path / "data" / "uploads").exists()
 
     from ouroboros.tools.browser import CHROMIUM_LAUNCH_ARGS
@@ -223,7 +459,7 @@ def test_the_tool_runs_the_stand_child_and_stop_ends_it_keeping_what_it_measured
     fake.write_text(FAKE_STAND, encoding="utf-8")
     monkeypatch.setattr(plugin, "stand_path", lambda skill_dir="": fake)
     monkeypatch.setattr(plugin, "_helper_python", lambda: sys.executable)
-    monkeypatch.setattr(plugin, "engine_rows", lambda asked, fact, data: (
+    monkeypatch.setattr(plugin, "engine_rows", lambda *_: (
         [{"engine": "chromium", "executable_path": "/pinned/chrome-headless-shell", "sandbox": True}], [], {}))
     data, polls, draft = tmp_path / "data", [], tmp_path / "draft" / "web"
     draft.mkdir(parents=True)
@@ -285,7 +521,7 @@ def test_the_look_fits_the_work_deadline_and_an_unreadable_stop_starts_nothing(t
     seconds, refusal = plugin.budget(SimpleNamespace(task_metadata=at(55)), 480)
     assert seconds < plugin.BUDGET_MIN_SEC and "too little for a look" in refusal
     monkeypatch.setattr(plugin.subprocess, "Popen", lambda *a, **k: pytest.fail("nothing may start"))
-    monkeypatch.setattr(plugin, "engine_rows", lambda asked, fact, data: ([{"engine": "webkit"}], [], {}))
+    _sdk(tmp_path, monkeypatch)  # the engines are looked up for real: the WebKit lookup is a child too
     late = SimpleNamespace(task_id="t", task_metadata=at(55), repo_dir=REPO, drive_root=tmp_path / "data")
     assert json.loads(plugin.Look(_api(tmp_path)).run(late))["reason"] == "no_time"
 
@@ -344,6 +580,67 @@ def test_the_draft_answers_for_its_whole_interface_and_the_pinned_build_gets_its
     pinned._launch()
     assert launched == [{"headless": True, "executable_path": "/pinned/chrome-headless-shell", "chromium_sandbox": True,
                          "args": ["--use-gl=angle"]}]
+
+
+DRIVEN_SDK = '''
+import json, os, pathlib, sys
+from types import SimpleNamespace
+PACKAGE = pathlib.Path(__file__).parent
+
+class Engine:
+    def __init__(self, name, build):
+        named = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+        root = PACKAGE / "driver/package/.local-browsers" if named == "0" else pathlib.Path(named or PACKAGE.parents[1] / "default")
+        self.name, self.executable_path = name, str(root / build)
+
+    def launch(self, executable_path=None):
+        started = pathlib.Path(executable_path or self.executable_path)
+        if not started.is_file():
+            raise RuntimeError(f"Executable doesn't exist at {started}")
+        core = [name for name in sys.modules if name.split(".")[0] == "ouroboros"]
+        print(json.dumps([self.name, str(started), executable_path is not None, core]))
+        raise SystemExit   # what would start is known: no browser runs
+
+def sync_playwright():
+    engines = {"webkit": Engine("webkit", %r), "chromium": Engine("chromium", %r)}
+    return SimpleNamespace(start=lambda: SimpleNamespace(stop=lambda: None, **engines))
+'''
+CHROMIUM, LINUX, UBUNTU20, MAC14 = ("chromium-1/chrome", "webkit-2388/pw_run.sh", "webkit_ubuntu20.04_x64_special-2092/pw_run.sh",
+                                    "webkit_mac14_arm64_special-2251/pw_run.sh")
+
+
+@pytest.mark.parametrize("wanted,named,kept,started", [
+    (LINUX, "", {"app": [LINUX]}, ("app", LINUX)),
+    (UBUNTU20, "", {"app": [LINUX, UBUNTU20]}, ("app", UBUNTU20)),
+    (LINUX, "", {"app": [MAC14], "default": [LINUX]}, ("default", LINUX)),
+    (LINUX, "", {"app": [LINUX], "default": [LINUX]}, ("default", LINUX)),
+    (LINUX, "", {"app": [MAC14, UBUNTU20]}, ("default", CHROMIUM)),
+    (LINUX, "operator", {"app": [LINUX], "default": [LINUX], "operator": [LINUX]}, ("operator", LINUX)),
+    (LINUX, "operator", {"app": [LINUX], "default": [LINUX]}, ("operator", CHROMIUM)),
+    (LINUX, "0", {"app": [LINUX], "default": [LINUX]}, ("app", LINUX)),
+], ids=["the-apps", "the-apps-for-this-host", "default-beside-another-hosts", "default-first", "only-other-hosts", "operators",
+        "operators-without-it", "operators-zero"])
+def test_a_direct_stand_starts_the_webkit_its_sdk_names_for_this_host(tmp_path, wanted, named, kept, started):
+    """`python live_stand.py capture …` as documented, with nothing of the core: the folder the operator names, else the
+    SDK's default, else the app's beside the SDK; in each, only the build the running SDK names for this host counts."""
+    package = tmp_path / "site" / "playwright"
+    roots = {"app": package / "driver" / "package" / ".local-browsers", "default": tmp_path / "default", "operator": tmp_path / "operator"}
+    _put(roots["app"], "ouroboros-cft-150.0.0.0-linux64/chrome-headless-shell")   # the app's Chromium, earlier than the pin
+    for root in roots:
+        for build in kept.get(root, []) + ([CHROMIUM] if root != "app" else []):
+            _put(roots[root], build)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "sync_api.py").write_text(DRIVEN_SDK % (wanted, CHROMIUM), encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if key != "PLAYWRIGHT_BROWSERS_PATH"}
+    env.update({"PYTHONPATH": str(package.parent)}, **({"PLAYWRIGHT_BROWSERS_PATH": str(roots.get(named, named))} if named else {}))
+    run = subprocess.run([sys.executable, str(STAND), "capture", "--out", str(tmp_path / "out"), "--url", "http://127.0.0.1:9"],
+                         env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert run.returncode == 0, run.stderr
+    *said, last = run.stdout.splitlines()
+    root, build = started
+    engine = "chromium" if build == CHROMIUM else "webkit"
+    assert json.loads(last) == [engine, str(roots[root] / build), root == "app" and not named, []]
+    assert [line.split(" (")[0] for line in said] == ["[live_stand] webkit unavailable"] * (engine == "chromium")
 
 
 def test_a_frame_that_cannot_be_captioned_and_a_failed_snippet_are_named(tmp_path):

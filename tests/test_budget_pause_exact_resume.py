@@ -25,11 +25,14 @@ from tests.worker_pool_support import affirm_ready
 
 # --------------------------------------------------------------------------- supervisor: park
 
-@pytest.mark.parametrize("reason,rail,code", [("budget", "global_exhausted", "budget_paused"),
-    ("owner", "owner_pause", "owner_paused"), ("sleep", "model_sleep", "model_sleeping")])
-def test_exact_pause_event_parks_same_task_id_and_confirms_row(tmp_path, monkeypatch, reason, rail, code):
+@pytest.mark.parametrize("reason,rail,code,stale_hold", [
+    ("budget", "global_exhausted", "budget_paused", False), ("owner", "owner_pause", "owner_paused", False),
+    ("sleep", "model_sleep", "model_sleeping", False),
+    pytest.param("budget", "global_exhausted", "budget_paused", True, id="stale-restart-card"),
+])
+def test_exact_pause_event_parks_same_task_id_and_confirms_row(tmp_path, monkeypatch, reason, rail, code, stale_hold):
     from ouroboros import budget_pause
-    from ouroboros.task_results import load_task_result
+    from ouroboros.task_results import load_task_result, write_task_result
     from supervisor.events import _handle_budget_pause
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
@@ -43,6 +46,10 @@ def test_exact_pause_event_parks_same_task_id_and_confirms_row(tmp_path, monkeyp
     workers.WORKERS[0] = worker
     persisted, pushed = [], []
     sctx = _supervisor_ctx(tmp_path, workers, queue, persisted, pushed)
+    if stale_hold:
+        # The running result still displays the previous hold; the task is no longer held.
+        write_task_result(tmp_path, ctx.task_id, "running",
+                          resource_limit={"status": "budget_hold", "reason": "owner_restart"})
 
     event = budget_pause.pause_event(task, pause)
     assert event["resource_limit"]["exact_continuation"] is True
@@ -59,7 +66,8 @@ def test_exact_pause_event_parks_same_task_id_and_confirms_row(tmp_path, monkeyp
     assert not {"owner_visible", "toast_once"}.intersection(pushed[0])
     result = load_task_result(tmp_path, ctx.task_id)
     assert result["reason_code"] == code
-    assert result["cost_final"] is False
+    assert result["status"] == "scheduled" and result["cost_final"] is False
+    assert result["resource_limit"] == marker and pushed[0].get("status") != "budget_hold"
     if reason == "sleep":
         assert pushed[0]["pause_reason"] == "sleep" and pushed[0]["rail"] == "model_sleep"
         assert "sleeping" in result["result"] and "selected wake condition" in result["result"]
@@ -84,7 +92,8 @@ def test_late_park_confirmation_never_regresses_a_live_grant(tmp_path, monkeypat
     """
     from ouroboros import budget_pause
     from ouroboros.task_results import load_task_result
-    from supervisor.events import _handle_budget_pause
+    from ouroboros.utils import iter_jsonl_objects, set_log_sink
+    from supervisor.events import _handle_budget_pause, make_server_log_sink
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     ctx, _limit, pause = _pause(tmp_path, monkeypatch, task_id="late-1")
@@ -107,7 +116,11 @@ def test_late_park_confirmation_never_regresses_a_live_grant(tmp_path, monkeypat
         return True
 
     sctx.persist_queue_snapshot = _snapshot_then_grant
-    _handle_budget_pause({**budget_pause.pause_event(task, pause), "worker_id": 0}, sctx)
+    set_log_sink(make_server_log_sink(sctx.bridge, tmp_path, running=workers.RUNNING))
+    try:
+        _handle_budget_pause({**budget_pause.pause_event(task, pause), "worker_id": 0}, sctx)
+    finally:
+        set_log_sink(None)
 
     # The park itself still happened: the SAME task id is parked, never dropped.
     assert workers.RUNNING == {} and workers.PENDING[0]["id"] == "late-1"
@@ -115,9 +128,11 @@ def test_late_park_confirmation_never_regresses_a_live_grant(tmp_path, monkeypat
     assert after["state"] == budget_pause.STATE_RESUME_GRANTED
     assert after["grant"]["grant_id"] == "g-live"  # the live grant is intact
     assert "paused_confirmed_at" not in after
-    assert pushed[-1]["type"] == "budget_pause_park_superseded"
-    assert not {"owner_visible", "toast_once"}.intersection(pushed[-1])
-    assert pushed[-1]["park_state"] == budget_pause.STATE_RESUME_GRANTED
+    (frame,) = [event for event in pushed if event["type"] == "budget_pause_park_superseded"]
+    assert not {"owner_visible", "toast_once"}.intersection(frame)
+    assert frame["park_state"] == budget_pause.STATE_RESUME_GRANTED
+    assert [event for event in iter_jsonl_objects(tmp_path / "logs" / "events.jsonl")
+            if event.get("type") == frame["type"]] == [frame]
     # The owner-facing status projection belongs to the newer writer, not to us.
     assert load_task_result(tmp_path, "late-1", strict=True).get("reason_code") != "budget_paused"
 

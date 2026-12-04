@@ -826,7 +826,7 @@ def prospective_wrapup_attempt_request(
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.request_wire_recovery import request_wire_call_scope
     from ouroboros.pricing import infer_provider_from_model
-    from ouroboros.send_clock import stamp_clock_note
+    from ouroboros.send_clock import alternating_layout, stamp_clock_note
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
     from ouroboros.tools.tool_discovery import schema_reader_for
@@ -904,7 +904,7 @@ def prospective_wrapup_attempt_request(
         llm._normalize_payload_cache_ttl(target, candidate)
         anthropic = target.get("provider") == "anthropic"
         candidate = _finalized_physical_candidate(
-            target, stamp_clock_note(candidate, blocks=anthropic),
+            target, stamp_clock_note(candidate, blocks=anthropic, alternating=alternating_layout(target)),
             _wire_surface(target),
         )
         llm._pop_thread_disclosure("_cache_breakpoint_tls")
@@ -994,6 +994,10 @@ def forced_candidate_predicate(admitted_request: Any, admission: Optional[Dict[s
         return (getattr(request, "candidate_clock_free_sha256", None)
                 or getattr(request, "candidate_raw_sha256", None))
 
+    # a local route: the other turn order's exact form too (``llm_attempt``; ``llm_ollama.prospective_request``)
+    allowed = {content(admitted_request),
+               getattr(admitted_request, "alternate_clock_free_sha256", None) or content(admitted_request)}
+
     def candidate_predicate(actual: Any) -> bool:
         """Final admission of the FRESH request the host measured, priced and sealed, before a byte leaves.
 
@@ -1007,7 +1011,7 @@ def forced_candidate_predicate(admitted_request: Any, admission: Optional[Dict[s
         refused as unaffordable — not drift, never resent unpredicated.
         """
         if (any(getattr(actual, key, None) != getattr(admitted_request, key, None) for key in ("model", "provider"))
-                or content(actual) != content(admitted_request)):
+                or content(actual) not in allowed):
             return False
         if admission is not None and wrapup_reservation_fits(request=actual, **admission) is False:
             raise ForcedCandidateUnaffordable(

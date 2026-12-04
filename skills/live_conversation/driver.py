@@ -273,7 +273,7 @@ class _Call:
         previous = self.last_session
         if self.resume:
             self.inputs.retire(resumed=True)  # the new clock starts only once the resume succeeds
-        self.session = self.last_session = session
+        self.session = self.last_session = self.attention.session = session
         self.language_policy = getattr(session, "languages_take_effect", None)  # read between connections too
         if getattr(session, "recognition_held", None) is not None:  # its engine could not take the list it opened with
             hold_instead(self.host.state, self.host.state.get("recognition", ()), session.recognition_held)
@@ -305,8 +305,7 @@ class _Call:
             self.deferred_tool_outputs.clear()  # completed effects are in this adopted fresh prefix
             self.pending_context_rows.clear()
             if self.host.model.vision:
-                self.attention.seen.clear()  # pixels are transport state; blind frame facts are already in the fit
-                self.attention.include_images(getattr(self.host, "fitted_frame_rows", lambda: ())())
+                self.attention.refit(getattr(self.host, "fitted_frame_rows", lambda: ())())
             self.refit_offers()
         # Words drained around a cancelled worker, owed like any request. A fresh fit holds them. A native resume continues
         # a conversation that never saw them, so they take the worker's lane, ahead of their pointer.
@@ -1036,6 +1035,7 @@ class _Call:
             finally:
                 for _ in calls:
                     self.tool_queue.task_done()
+                self.attention.awaited = None  # a look's claim ends with its batch, written or handed to a fit
                 self.tools_running = self.language_switch = False
                 self.hub.send_activity("idle")
 
@@ -1393,11 +1393,7 @@ class _Call:
                     self.inputs.audio(event, self.input_rate)
                     await self.session.send(Audio(event.pcm, self.input_rate))
                 elif isinstance(event, cp.PeerVideo):
-                    self.attention.frame(event)
-                    if self.attention.mode == "stream":
-                        # A blind stream retains its latest source but offers no turn per frame.
-                        if self.host.model.vision:
-                            await self.attention.deliver(self.session)
+                    await self.attention.framed(event, self.session)
                 elif isinstance(event, cp.PeerJoined):
                     self.peer_info[event.peer.peer_id] = event.peer
                     if event.peer.role == cp.PEER_MEETING:
@@ -1430,6 +1426,9 @@ class _Call:
                 if time.monotonic() >= drain_until:
                     drain_busy = True
                     break
+            for fact in await self.attention.tend(self.session):  # what a slow upload did to a shared picture
+                await self.tell(fact)
+                self.delivery_due.set()
             if not self.renewing and (self.pending_offers or self.attention.revisit_due()) and self.quiet():
                 if self.attention.revisit_due():
                     self.attention.revisit_at = None  # one shot, even if the offer must await a refit

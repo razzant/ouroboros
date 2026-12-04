@@ -12,6 +12,7 @@ bus ends the generation (``workers.EventBusLost``). Direct chat keeps its own la
 
 from __future__ import annotations
 
+import functools
 import logging
 import pathlib
 import time
@@ -264,13 +265,15 @@ def recover_confirmed_dead_worker(job: dict) -> None:
             return
     w, task_id, task = job["worker"], job["task_id"], job["task"]
     root = pathlib.Path(job["drive_root"])
-    _pool()._reconcile_confirmed_dead_review_owner(int(getattr(w.proc, "pid", 0) or 0))
+    retry_prepared = "_prepared_scheduled_crash_retry" in job
+    if not retry_prepared:
+        _pool()._reconcile_confirmed_dead_review_owner(int(getattr(w.proc, "pid", 0) or 0))
     if task_id and not task:  # no row of its own: a moved Presence turn's carrier died holding its park (#2566)
         from ouroboros.presence_carrier import settle_ended_turn
         settle_ended_turn(task_id)  # its Host waiter, already answered from the queue's custody, settles now
     from ouroboros.conversation_lease import owner_conversation_key
 
-    if task_id and isinstance(task, dict) and (task.get("_presence_turn") or owner_conversation_key(task)):
+    if not retry_prepared and task_id and isinstance(task, dict) and (task.get("_presence_turn") or owner_conversation_key(task)):
         try:  # the dead carrier was a Presence author or an owner turn's reader: its intake fact dies with it
             from ouroboros.conversation_lease import close_author_intake
 
@@ -278,11 +281,12 @@ def recover_confirmed_dead_worker(job: dict) -> None:
         except Exception:
             log.debug("author intake of %s not closed after its carrier died", task_id, exc_info=True)
     if task_id and task:
-        try:
-            from ouroboros.tools.services import archive_task_service_logs
-            archive_task_service_logs(root, task_id, task)
-        except Exception:
-            log.debug("Failed to archive service logs for task %s", task_id, exc_info=True)
+        if not retry_prepared:
+            try:
+                from ouroboros.tools.services import archive_task_service_logs
+                archive_task_service_logs(root, task_id, task)
+            except Exception:
+                log.debug("Failed to archive service logs for task %s", task_id, exc_info=True)
         prepared = prepare_terminal_task_files(root, task)
         try:
             current = load_task_result(root, task_id, strict=True)
@@ -294,7 +298,8 @@ def recover_confirmed_dead_worker(job: dict) -> None:
         with _queue_lock:
             if not _dead_job_is_current(job):
                 return
-            _retire_dead_model_consumers(job)
+            if not retry_prepared:
+                _retire_dead_model_consumers(job)
         if ready:
             _finish_self_finalized_task(
                 queue, _pool(), task, task_id, str(task.get("type") or ""),
@@ -552,10 +557,9 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
             raise TerminalFileRecoveryPending("consumed Resume working source could not be frozen") from exc
     replay_unsafe = (not getattr(w, "active_capacity", True)
                      or has_owner_wait_checkpoint(meta, attempt) or budget_pausing)
-    # Reconstruct cost/rounds from the usage ledger for any
-    # abnormal-termination rollup below (worker died pre-finalize,
-    # so the event would otherwise carry zeros).
-    r_cost_fields = _pool().reconstruct_task_cost(task_id, fields=True)
+    # Reconstruct cost/rounds from the usage ledger once, only for a rollup or interruption written below (the
+    # worker died pre-finalize, so the event would otherwise carry zeros): a prepared retry's passes write neither.
+    r_cost_fields = functools.cache(lambda: _pool().reconstruct_task_cost(task_id, fields=True))
     with _queue_lock:
         if not _dead_job_is_current(job):
             return
@@ -599,7 +603,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
                 # The host reconciled a running attempt whose executor ended without its own terminal: a
                 # Presence turn reads this as a settled loss (unknown outcome, retained), never a recorded answer.
                 status_reconciled_from=STATUS_RUNNING,
-                **r_cost_fields, **execution_close(task, meta),  # the dead attempt's #939 clock
+                **r_cost_fields(), **execution_close(task, meta),  # the dead attempt's #939 clock
             )
         except Exception as exc:
             raise TerminalFileRecoveryPending("crash terminal result could not be stored") from exc
@@ -637,7 +641,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
                 result="Evolution worker died after the campaign was stopped; not retried.",
                 reason_code="evolution_stopped_no_retry",
                 outcome_axes=terminal_outcome_axes(lifecycle=STATUS_CANCELLED, execution="cancelled", reason_code="evolution_stopped_no_retry", review_trigger="worker_terminal"),
-                **r_cost_fields,
+                **r_cost_fields(),
             )
         except Exception as exc:
             raise TerminalFileRecoveryPending("stopped evolution result could not be stored") from exc
@@ -645,61 +649,73 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
         from ouroboros.delegate_recovery import reconcile_unrecoverable_task
         reconcile_unrecoverable_task(root, task_id)
     else:
-        prior_task, task = task, dict(task)
-        task["_attempt"] = attempt + 1
-        # The existing same-ID retry continues the saved work, not the original prompt.
-        from ouroboros.working_checkpoint import attach_recovery
-        if working:
-            from ouroboros.work_stop import retain_consumed_selection
-            retain_consumed_selection(task, spent_pause)
-            task.pop("_budget_pause_resume", None)
-            task.pop("_budget_pause", None)
-            task["_working_recovery"] = working
-        else:
-            attach_recovery(pathlib.Path(task.get("budget_drive_root") or root), task,
-                            source_task_id=task_id, from_attempt=attempt, cause="worker_crash", prior_task=prior_task)
-        from ouroboros.model_wait import fold_running_clock, stamp_execution_handoff
+        prepared_retry = job.get("_prepared_scheduled_crash_retry")
+        if prepared_retry is None:
+            prior_task, task = task, dict(task)
+            task["_attempt"] = attempt + 1
+            # The existing same-ID retry continues the saved work, not the original prompt.
+            from ouroboros.working_checkpoint import attach_recovery
+            if working:
+                from ouroboros.work_stop import retain_consumed_selection
+                retain_consumed_selection(task, spent_pause)
+                task.pop("_budget_pause_resume", None)
+                task.pop("_budget_pause", None)
+                task["_working_recovery"] = working
+            else:
+                attach_recovery(pathlib.Path(task.get("budget_drive_root") or root), task,
+                                source_task_id=task_id, from_attempt=attempt, cause="worker_crash", prior_task=prior_task)
+            if not task.get("_budget_pause"):
+                from supervisor.park_confirmation import retire_park_ticket
+                retire_park_ticket(task)
+            from ouroboros.model_wait import fold_running_clock, stamp_execution_handoff
 
-        fold_running_clock(task, meta)  # confirmed waits newer than the checkpoint (#939)
-        stamp_execution_handoff(task, meta)
-        from ouroboros.delegate_recovery import prepare_worker_crash_handoff
-        recovery_handoff = prepare_worker_crash_handoff(
-            root, task, old_attempt=attempt, new_attempt=attempt + 1,
-            worker_id=wid,
-            exitcode=exitcode if isinstance(exitcode, int) else None,
-        )
-        from ouroboros.task_results import STATUS_INTERRUPTED, write_task_result
-        if crash_signal is not None:
-            # A signal death reserves no handoff: the dead attempt's open delegated runs end as an abrupt loss
-            # (their owner attempt is gone), the retried attempt continues through continue_from. The verdict
-            # passed is the status this caller writes next; review panels' runs stay theirs (#1006).
+            fold_running_clock(task, meta)  # confirmed waits newer than the checkpoint (#939)
+            stamp_execution_handoff(task, meta)
+            from ouroboros.delegate_recovery import prepare_worker_crash_handoff
+            recovery_handoff = prepare_worker_crash_handoff(
+                root, task, old_attempt=attempt, new_attempt=attempt + 1,
+                worker_id=wid,
+                exitcode=exitcode if isinstance(exitcode, int) else None,
+            )
+            from ouroboros.task_results import STATUS_INTERRUPTED, write_task_result
+            if crash_signal is not None:
+                # A signal death reserves no handoff: the dead attempt's open delegated runs end as an abrupt loss
+                # (their owner attempt is gone), the retried attempt continues through continue_from. The verdict
+                # passed is the status this caller writes next; review panels' runs stay theirs (#1006).
+                try:
+                    from ouroboros.delegate_custody_reconcile import attach_only_gateway, reconcile_task_runs
+                    reconcile_task_runs(root, task_id, gateway_factory=attach_only_gateway,
+                                        deliberate_terminal=STATUS_INTERRUPTED)
+                except Exception:
+                    log.warning("Signal death of %s: its delegated runs were not released; the sweep re-judges them",
+                                task_id, exc_info=True)
             try:
-                from ouroboros.delegate_custody_reconcile import attach_only_gateway, reconcile_task_runs
-                reconcile_task_runs(root, task_id, gateway_factory=attach_only_gateway,
-                                    deliberate_terminal=STATUS_INTERRUPTED)
+                write_task_result(
+                    root, task_id, STATUS_INTERRUPTED,
+                    result=(f"Worker process died mid-task (attempt {attempt}"
+                            f"{f', signal {crash_signal}' if crash_signal else ''}). Retrying."),
+                    **r_cost_fields(),
+                )
             except Exception:
-                log.warning("Signal death of %s: its delegated runs were not released; the sweep re-judges them",
-                            task_id, exc_info=True)
-        try:
-            write_task_result(
-                root, task_id, STATUS_INTERRUPTED,
-                result=(f"Worker process died mid-task (attempt {attempt}"
-                        f"{f', signal {crash_signal}' if crash_signal else ''}). Retrying."),
-                **r_cost_fields,
-            )
-        except Exception:
-            log.debug("Failed to write interrupted status for %s", task_id, exc_info=True)
-        try:
-            from ouroboros.owner_hurry import retry_reset
+                log.debug("Failed to write interrupted status for %s", task_id, exc_info=True)
+            try:
+                from ouroboros.owner_hurry import retry_reset
 
-            retry_reset(
-                queue._task_drive_for_task(task, task_id),
-                root, task_id,
-                reason="worker_crash_requeue",
-            )
-        except Exception:
-            log.debug("Crash-requeue retry reset failed for %s", task_id, exc_info=True)
-        admitted = _readmit_crash_retry(job, queue, task, attempt)
+                retry_reset(
+                    queue._task_drive_for_task(task, task_id),
+                    root, task_id,
+                    reason="worker_crash_requeue",
+                )
+            except Exception:
+                log.debug("Crash-requeue retry reset failed for %s", task_id, exc_info=True)
+        else:
+            task, recovery_handoff = prepared_retry
+        try:
+            admitted = _readmit_crash_retry(job, queue, task, attempt)
+        except TerminalFileRecoveryPending:
+            # The reaper retains this exact job, not a second executor or a dispatch grant.
+            job["_prepared_scheduled_crash_retry"] = (task, recovery_handoff)
+            raise
         if admitted is None:
             return
         if isinstance(admitted, dict) and admitted.get("lane") == "conversation":
@@ -737,7 +753,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
                         reason_code=reason_code,
                         review_trigger="worker_terminal",
                     ),
-                    **r_cost_fields, **execution_close(task, meta),  # the dead attempt's #939 clock
+                    **r_cost_fields(), **execution_close(task, meta),  # the dead attempt's #939 clock
                 )
             except Exception:
                 log.debug(
@@ -750,7 +766,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
                 task_id,
                 "failed",
                 reason_code=reason_code,
-                cost_fields=r_cost_fields,
+                cost_fields=r_cost_fields(),
             )
     with _queue_lock:
         owned = _dead_job_is_current(job)
@@ -761,7 +777,7 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any) -> None:
         # Drain must not mistake it for a worker still preparing its files.
         _pool()._emit_task_done_terminal(
             task, task_id, terminal_event[0],
-            reason_code=terminal_event[1], cost_fields=r_cost_fields,
+            reason_code=terminal_event[1], cost_fields=r_cost_fields(),
         )
 
 
@@ -774,20 +790,34 @@ def _readmit_crash_retry(job: dict, queue: Any, task: dict, attempt: int) -> Opt
     """
     from contextlib import nullcontext
     from supervisor.conversation_lane import conversation_row, readmit_after_crash
+    from supervisor.queue_schedules import automatic_acquisitions
     from supervisor.queue_transitions import clear_acceptance_fence_for_attempt
+    from supervisor.task_reaper import TerminalFileRecoveryPending
 
     w, task_id, meta = job["worker"], job["task_id"], job["meta"]
     lane_turn = conversation_row(meta)
-    with (nullcontext() if lane_turn else queue.prepared_root_billing(task)), _queue_lock:
+    metadata = task.get("metadata")
+    scheduled = not lane_turn and isinstance(metadata, dict) and bool(metadata.get("schedule_id"))
+    # enqueue_task stamps metadata in place; keep the prepared retry intact for a second admission probe.
+    candidate = {**task, "metadata": dict(metadata)} if scheduled else task
+    with (nullcontext() if lane_turn else queue.prepared_root_billing(candidate)), _queue_lock:
         if not _dead_job_is_current(job):
             return None
-        # #1183: the dead attempt's own active fence must not refuse its retry
-        # (an unknown pid proves no exact owner, so its fence stays).
+        # #1183: the dead attempt's own active fence must not refuse its retry.
+        # An unknown pid proves no exact owner, so its fence stays.
         if isinstance(getattr(w.proc, "pid", None), int):
             clear_acceptance_fence_for_attempt(task_id, task_attempt=attempt, pid=w.proc.pid)
         _pool().RUNNING.pop(task_id)
         try:
-            return readmit_after_crash(task, meta) if lane_turn else queue.enqueue_task(task, front=True)
+            if lane_turn:
+                return readmit_after_crash(task, meta)
+            with automatic_acquisitions() if scheduled else nullcontext():
+                admitted = queue.enqueue_task(candidate, front=True)
+            if (scheduled and isinstance(admitted, dict) and admitted.get("_admission_blocked")
+                    and admitted.get("_admission_contention") is True
+                    and admitted.get("_admission_never_admitted") is True):
+                raise TerminalFileRecoveryPending("scheduled crash retry admission contended")
+            return admitted
         except Exception:
             _pool().RUNNING[task_id] = meta
             raise
