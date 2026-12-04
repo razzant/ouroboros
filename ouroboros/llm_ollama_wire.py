@@ -274,7 +274,7 @@ class Reply:
     def __init__(self):
         self.text, self.thinking, self.calls = [], [], []
         self.final = self.usage = None
-        self.counted = False  # an error frame's own positive eval_count
+        self.counted = False  # a positive eval_count in any frame of this request
         self.assembled = None  # the settled reply; set only with its retained receipt
 
     @contextmanager
@@ -390,17 +390,18 @@ class Reply:
             raise OllamaIntegrityError("Ollama response frame must be a JSON object")
         if self.final is not None:
             raise OllamaIntegrityError("Ollama sent data after its terminal frame")
+        count = frame.get("eval_count")  # a positive output count in any frame began the answer, until the request ends
+        self.counted = self.counted or (type(count) is int and count > 0)
         if frame.get("error"):
             normalized = native_error_body(frame)
             if normalized is frame:  # the frame's own fields stay (its output, an error object's code)
                 inner = frame["error"] if isinstance(frame["error"], dict) else {}
                 normalized = {**frame, "error": {"message": str(frame["error"]), "type": "ollama_stream_error", **inner}}
-            said, count = frame.get("message"), frame.get("eval_count")
+            said = frame.get("message")
             if isinstance(said, dict):  # output in this frame began the answer, as an earlier frame's does (``received``)
                 self.text.append(said.get("content") if isinstance(said.get("content"), str) else "")
                 self.thinking.append(said.get("thinking") if isinstance(said.get("thinking"), str) else "")
                 self.calls.extend(said.get("tool_calls") if isinstance(said.get("tool_calls"), list) else [])
-            self.counted = type(count) is int and count > 0
             error = ProviderStreamError(normalized)
             error.adapter_typed_body = True  # its code and type are this adapter's reading of the frame's words
             raise error

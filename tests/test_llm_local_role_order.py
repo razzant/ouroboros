@@ -1961,3 +1961,57 @@ def test_a_native_error_frame_that_carries_output_is_a_started_answer_mains_loop
     assert message is None and len(server.posts) == 1 + on_repair, len(server.posts)
     assert (usage.get("_last_llm_error_kind"), usage.get("_last_llm_retry_same_request")) == (
         "provider_outcome_unknown", False)
+
+
+@pytest.mark.parametrize("case", ["a count, then a 500 frame", "a count, then a string error",
+                                  "a count, a zero count, then the error", "input only, then the error"])
+def test_a_positive_output_count_in_an_earlier_frame_is_a_started_answer(
+        monkeypatch, install_http, data_root, tmp_path, case):  # noqa: F811
+    """A frame with ``done=false`` and a positive ``eval_count`` but no text, thinking or tool call began the answer:
+    a later separate error frame (a nested 500, a plain string error, or a zero count in between) still ends the call
+    as a started answer, one POST with no same-request repeat and no record written, at the adapter and in Main's
+    loop under one physical attempt; a frame that counted only input keeps its repair (Astra, r5 section 2,
+    ``test_astra_r5_frames.py:17``, ``frames-head.log:14``, ``following-head.log:4``)."""
+    import queue
+
+    from ouroboros import loop_llm_call as loop
+    from tests.test_wrapup_real_send_parity import _TOOLS
+
+    empty = {"role": "assistant", "content": "", "thinking": "", "tool_calls": []}
+    prior = {"done": False, "message": empty, "prompt_eval_count": 11, "eval_count": 0 if "input" in case else 4}
+    zero = [{"done": False, "message": empty, "eval_count": 0}] if "zero" in case else []
+    error = {"error": "runner interrupted"} if "string" in case else {"error": {"code": 500, "message": "interrupted"}}
+    frames = b"".join(json.dumps(frame).encode() + b"\n" for frame in [prior, *zero, error])
+    first = [0]
+
+    def reply(_body):
+        if len(server.posts) == first[0] + 1:
+            return httpx.Response(200, content=frames, headers={"content-type": "application/x-ndjson"})
+        return completed(message={"role": "assistant", "content": "replacement"})
+
+    server = OllamaHTTP(reply=reply, template_source="gguf_chat_template")
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    monkeypatch.setattr(loop, "_retry_backoff_sec", lambda *_args: 0)
+    rows = [{"role": "system", "content": "Policy"}, {"role": "user", "content": "Task"}]
+    (tmp_path / "logs").mkdir()
+    usage = {}
+    with ua.usage_scope(_scope(data_root)):
+        if "input" in case:
+            assert _send(rows, stream=True)[0]["content"] == "replacement" and len(server.posts) == 2
+            return
+        with pytest.raises(Exception) as caught:
+            _send(rows, stream=True)
+        verdict = loop.classify_llm_exception(caught.value)
+        assert (getattr(caught.value, "stream_receipt", {}) or {}).get("model_output_received") is True
+        assert (verdict.kind, verdict.retry_same_request, len(server.posts)) == ("provider_outcome_unknown", False, 1)
+        assert not local_role_order._records
+        first[0] = len(server.posts)
+        with ua.physical_attempt_limit(1):
+            message, _cost = loop.call_llm_with_retry(
+                LLMClient(api_key="unused"), copy.deepcopy(rows), "openai-compatible::mock-model", _TOOLS, "high", 2,
+                tmp_path / "logs", "review", 1, queue.Queue(), usage, initial_messages=copy.deepcopy(rows),
+                send_clock_policy=sc.SendClockPolicy())
+    assert message is None and len(server.posts) == first[0] + 1 and not local_role_order._records
+    assert (usage.get("_last_llm_error_kind"), usage.get("_last_llm_retry_same_request")) == (
+        "provider_outcome_unknown", False)
