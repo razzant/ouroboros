@@ -247,7 +247,13 @@ MEASURED_DELIVERY = [
     (150, 220, 100_000, "diff"),
     (150, 275, 100_000, "diff"),     # the last size that holds all the inline share selected (that target: 305, then
                                      # refused; ca7009c149c1: 280; d94d2b0788: 281; 1e8e05a7d8: 277)
-    (150, 276, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused
+    (150, 277, 100_000, "diff"),     # two lines more: the design bible gives way to its principles, nothing is refused.
+                                     # The boundary sits within one line of 276/277 and moves with any inlined text
+                                     # (the 06-1 preamble lost 4 characters; the docs/ARCHITECTURE.md title loses
+                                     # "-alpha.0", 8 more, at the release cut): 276 now holds the whole section, so the
+                                     # control is 277. 275 (whole) and 277 (principles) were measured on both the
+                                     # development and the release title, as were 582/583, 282/283 and the history
+                                     # windows below.
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
     (150, 582, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
@@ -264,7 +270,7 @@ _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
     (150, 275): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 276): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 277): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
     (150, 582): _RULES,
 }
