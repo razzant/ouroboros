@@ -629,3 +629,28 @@ def test_a_file_whose_bytes_equal_its_clean_form_goes_under_the_same_attributes(
     (Path(handle.path) / "lf.txt").write_bytes(b"one\ntwo\n")
     assert _capture(copies, handle)["status"] == "ready_with_changes"
     assert _prune(copies)["removed"] == 1
+
+
+@pytest.mark.parametrize(("written", "removed"), [(b"hi\r\n", 1), (b"hi\r\nthere\r\n", 0)], ids=["baseline", "edited"])
+def test_a_tracked_file_standing_as_its_baseline_goes_though_its_clean_form_differs(copies, written, removed):
+    """A blob committed with CRLF under ``text eol=lf`` (what ``write_text`` lays on Windows): once Git reads the
+    file's content it sees the clean form, so the capture records a CRLF->LF rewrite of a file standing exactly as
+    its baseline. Those bytes are the baseline's: nothing of the copy's own. Other bytes match neither and stay."""
+    repo = copies[1]
+    (repo / "a.txt").write_bytes(b"hi\r\n")
+    _git(repo, "commit", "-q", "--allow-empty", "-am", "crlf")
+    seen = (repo / "a.txt").stat()
+    os.utime(repo / "a.txt", ns=(seen.st_atime_ns - 10**10, seen.st_mtime_ns - 10**10))
+    _git(repo, "update-index", "-q", "--refresh")  # stat-clean, as a world's copy stands: the snapshot keeps the blob
+    (repo / ".gitattributes").write_text("*.txt text eol=lf\n", encoding="utf-8")
+    handle = _copy(copies)
+    path = Path(handle.path)
+    (path / "a.txt").write_bytes(written)
+    seen = (path / "a.txt").stat()
+    os.utime(path / "a.txt", ns=(seen.st_atime_ns, seen.st_mtime_ns + 10**9))  # the stat cache misses: Git reads it
+    (path / "lf.txt").write_bytes(b"one\ntwo\n")
+    manifest = _capture(copies, handle)
+    assert manifest["status"] == "ready_with_changes" and "a.txt" in manifest["diffstat"]
+    assert _prune(copies)["removed"] == removed and path.exists() == (not removed)
+    if not removed:
+        assert (path / "a.txt").read_bytes() == written

@@ -345,8 +345,8 @@ def _unsaved_paths(path: pathlib.Path, row: Dict[str, Any], work: Dict[str, Any]
 
 def _unsaved(path: pathlib.Path, row: Dict[str, Any], unique: List[str], base: str, data_dir: Optional[Any],
              unheld: Optional[List[str]] = None) -> List[str]:
-    """The unique paths whose bytes and mode equal neither their verified file result nor the saved patch
-    replayed onto the base in a private index. A capture of file results alone has no patch to replay.
+    """The unique paths whose bytes and mode equal neither their verified file result, nor the saved patch
+    replayed onto the base in a private index, nor the base itself. A capture of file results alone has no patch to replay.
     ``unheld`` receives those no capture speaks for: every one without a usable manifest, else those it holds no
     entry for (a damaged patch adds none)."""
     from ouroboros import subagent_worktrees as sw
@@ -376,10 +376,12 @@ def _unsaved(path: pathlib.Path, row: Dict[str, Any], unique: List[str], base: s
                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(pathlib.Path(common) / "objects")}
         (pathlib.Path(scratch) / "objects").mkdir()
         sw._git_env(path, "read-tree", base, env=env)
+        baseline = _index_entries(sw._git_env(path, "ls-files", "-s", "-z", env=env).stdout)
+        saved = baseline
         if patch is not None:
             sw._git_env(path, "apply", "--cached", "--whitespace=nowarn", str(patch), env=env)
-        saved = _index_entries(sw._git_env(path, "ls-files", "-s", "-z", env=env).stdout)
-        return [*differing, *_paths_differing(path, unique, saved, env, unheld)]
+            saved = _index_entries(sw._git_env(path, "ls-files", "-s", "-z", env=env).stdout)
+        return [*differing, *_paths_differing(path, unique, saved, env, unheld, baseline)]
 
 
 def _index_entries(raw: bytes) -> Dict[str, Tuple[str, str]]:
@@ -393,42 +395,50 @@ def _index_entries(raw: bytes) -> Dict[str, Tuple[str, str]]:
 
 
 def _paths_differing(path: pathlib.Path, unique: List[str], saved: Dict[str, Tuple[str, str]], env: Dict[str, str],
-                     unheld: Optional[List[str]] = None) -> List[str]:
-    """The paths that do not stand as their saved entry: gone where the patch holds none is equal; a folder or
+                     unheld: Optional[List[str]] = None,
+                     baseline: Optional[Dict[str, Tuple[str, str]]] = None) -> List[str]:
+    """The paths that stand neither as their saved entry nor as their ``baseline`` entry (the base alone: a path
+    exactly as the baseline holds it is nothing beyond it, whatever a capture recorded for it, such as Git's
+    clean-filtered view of a CRLF blob under ``text eol=lf``). Gone where either holds none is equal; a folder or
     special file differs (no blob can hold it). Raw bytes, no clean filter: a file whose filesystem bytes differ
-    from its Git form is not what the patch restores. A path the patch does not hold needs no hashing: it differs
+    from its Git form is not what the patch restores. A path neither holds needs no hashing: it differs
     (and goes to ``unheld``). One process hashes every regular file."""
     from ouroboros import subagent_worktrees as sw
 
+    baseline = saved if baseline is None else baseline
     differing: List[str] = []
-    regular: List[str] = []
+    regular: List[Tuple[str, set]] = []
     for rel in unique:
-        target, entry = path / rel, saved.get(rel)
+        target = path / rel
+        held = {entry for entry in (saved.get(rel), baseline.get(rel)) if entry is not None}
         try:
             info = target.lstat()
         except FileNotFoundError:
-            if entry is not None:
+            if rel in saved and rel in baseline:
                 differing.append(rel)
             continue
-        if entry is None:
+        if not held:
             differing.append(rel)
             if unheld is not None:
                 unheld.append(rel)
         elif stat.S_ISLNK(info.st_mode):
-            if entry != (_SYMLINK, sw._git_env(path, "hash-object", "--no-filters", "--stdin", env=env,
-                                               input_bytes=os.fsencode(os.readlink(target))).stdout.decode().strip()):
+            if (_SYMLINK, sw._git_env(path, "hash-object", "--no-filters", "--stdin", env=env,
+                                      input_bytes=os.fsencode(os.readlink(target))).stdout.decode().strip()) not in held:
                 differing.append(rel)
-        elif not stat.S_ISREG(info.st_mode) or entry[0] != (_EXECUTABLE if info.st_mode & stat.S_IXUSR else _REGULAR):
-            differing.append(rel)
         else:
-            regular.append(rel)
+            mode = _EXECUTABLE if info.st_mode & stat.S_IXUSR else _REGULAR
+            oids = {oid for entry_mode, oid in held if entry_mode == mode}
+            if not stat.S_ISREG(info.st_mode) or not oids:
+                differing.append(rel)
+            else:
+                regular.append((rel, oids))
     if not regular:
         return differing
     hashed = sw._git_env(path, "hash-object", "--no-filters", "--stdin-paths", env=env,
-                         input_bytes=b"".join(_quoted(rel) + b"\n" for rel in regular)).stdout.decode().split()
+                         input_bytes=b"".join(_quoted(rel) + b"\n" for rel, _ in regular)).stdout.decode().split()
     if len(hashed) != len(regular):
         raise ValueError("git hashed another number of files than it was given")
-    return [*differing, *(rel for rel, oid in zip(regular, hashed) if oid != saved[rel][1])]
+    return [*differing, *(rel for (rel, oids), oid in zip(regular, hashed) if oid not in oids)]
 
 
 def _quoted(rel: str) -> bytes:
