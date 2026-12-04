@@ -160,21 +160,25 @@ def largest_parts_text(pairs):
 
 
 def memory_facts(plan, mode, messages=()):
-    """Captured memory facts of an integrating focus, absent from visible facts rows:
+    """Captured memory facts, absent from visible facts rows. A delegated child or nanny is told only what its read of
+    my other conversations lacks (``registry_fact``); an integrating focus, its measures, marks and waiting classes:
     on the owner's Max with a known window, the build's Max room (``memory_floor.measure_text``: the gate's need, the
     ordinary need, the measure by whose part it is) and how that build settled, a lowered one with its cause, in the
     build's own mode (its start's Low or Nano: a later route may take it lower; else the current mode).
     A cold restore builds a new capture; the task's historical ``plan.start`` is separate and may be unknown.
     my memory: the story with its pages no part or account holds yet (how many, their tokens, the rooms holding
     most of them) and the rooms' lines; what this view shows only by address and, beside it, the held note heads
-    that stand whole where the window took that from memory (``held_heads_fact``); marks and waiting classes
+    that stand whole where the window took that from memory (``held_heads_fact``); my other conversations read
+    without the Project registry (``registry_fact``); marks and waiting classes
     with their count, oldest date, list reader and closure act. Where the gate priced a shortest telling, what it is
     made of by kind (``start_facts``) rides the measure.
     Counted from the captured snapshot and its receipt; measures only, no advice and no
     threshold. Without a Max room fact (the owner's Low or Nano, an unknown window) it names the memory alone."""
     snapshot = memory_snapshot(plan)
-    if snapshot is None or snapshot.spec.role in DELEGATED_FOCUS_ROLES:
+    if snapshot is None:
         return ""
+    if snapshot.spec.role in DELEGATED_FOCUS_ROLES:
+        return _unseen(registry_fact(snapshot).removeprefix("; "), messages)
     receipt = plan.projection(mode).memory_facts or {}
     room, blocks, pages = receipt.get("max_room"), receipt.get("blocks") or {}, floor.unfolded_pages(snapshot)
     composition = start_facts(plan, snapshot, receipt)
@@ -198,9 +202,27 @@ def memory_facts(plan, mode, messages=()):
         line += f"; first send chose {form} after a refusal on its planned connection; that refusal stated no window"
     shown = floor.addressed_text((receipt.get("floor") or {}).get("steps") or {})
     line += (resident_fact(plan, snapshot, receipt) + (f"; shown only by address: {shown}" if shown else "")
-             + held_heads_fact(plan, receipt) + f"; marks in view {len(snapshot.marks)}" + waiting_text(snapshot.waiting))
+             + held_heads_fact(plan, receipt) + registry_fact(snapshot) + f"; marks in view {len(snapshot.marks)}"
+             + waiting_text(snapshot.waiting))
+    return _unseen(line, messages)
+
+
+def _unseen(line, messages):
+    """``line``, or "" when a facts row in view already carries it."""
     return "" if any(message.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME
                      and f" | {line} | " in f" | {message.get('content') or ''} | " for message in messages) else line
+
+
+def registry_fact(snapshot):
+    """What my other conversations may lack when this capture read them without the Project registry
+    (``store_status["project_registry"]``): a running work bound only to its Project is not placed by it
+    (``memory_room_activity.running_by_room``) and a closed Project's closure notice is not linked to its closure
+    (``memory_sealing.linked_rows``). A fact of the capture, never a waiting class; "" when the registry was read or
+    this view reads no other conversations."""
+    error = snapshot.store_status.get("project_registry")
+    return (f"; my other conversations were read without the Project registry ({error}): a running work bound only "
+            "to a Project may be missing or misplaced there, and a closed Project's closure notice may show as an open "
+            "row") if error else ""
 
 
 def held_heads_fact(plan, receipt):

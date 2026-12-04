@@ -60,10 +60,11 @@ def test_the_words_join_the_stored_definition_under_the_write_itself(tmp_path):
     """The patch owner reads the carried words inside its own transaction: words a concurrent writer stored
     after the editing run looked are kept, never overwritten by that run's older view."""
     from supervisor import queue as schedules
-    from supervisor.schedule_lifecycle import _write_scheduled_tasks, patch_scheduled_task, schedule_transaction
+    from supervisor.queue_schedules import schedule_table_transaction
+    from supervisor.schedule_lifecycle import _write_scheduled_tasks, patch_scheduled_task
 
     ctx, record = _scheduled(tmp_path)
-    with schedule_transaction(ctx.drive_root):
+    with schedule_table_transaction(ctx.drive_root):
         data = schedules.load_schedule_store(ctx.drive_root)
         data["tasks"][0]["task"]["metadata"]["owner_corpus"].append(
             {"source": "owner_mailbox", "content": "Stored meanwhile.", "msg_id": "meanwhile"})

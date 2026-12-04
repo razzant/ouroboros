@@ -269,6 +269,7 @@ def test_dispatch_keeps_leaf_separate_and_discloses_recorded_choice(monkeypatch)
     assert dispatch.effort == "high"
     note = dispatch_executor_note(dispatch.executor_resolution, dispatch.lane, cognitive_route=task["parent_cognitive_route"])
     assert "chosen by the delegator (cognition)" in note and "switch_model" in note
+    assert "You keep your inherited authority, and children inside the vendor session stay opaque." in note
     assert "metered rounds" not in note
     # Validation happens before any fresh leaf health request.
     task["parent_cognitive_route"].pop("processing_preference")

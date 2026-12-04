@@ -461,12 +461,10 @@ def test_escalate_invalid_payload_is_typed(tmp_path):
 def test_escalate_in_all_three_tool_profiles():
     from ouroboros.tool_capabilities import (
         ACTING_SUBAGENT_TOOL_NAMES,
-        CORE_TOOL_NAMES,
         LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
     )
 
-    for names in (CORE_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
-                  ACTING_SUBAGENT_TOOL_NAMES):
+    for names in (LOCAL_READONLY_SUBAGENT_TOOL_NAMES, ACTING_SUBAGENT_TOOL_NAMES):
         assert "escalate" in names
 
 

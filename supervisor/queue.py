@@ -1007,6 +1007,7 @@ from supervisor.queue_schedules import (  # noqa: E402, F401 -- intentional publ
     schedule_activity_projection,
     schedule_tool_projection,
     schedule_lifecycle_status,
+    schedule_table_transaction,
     schedule_transaction,
 )
 from supervisor.schedule_lifecycle import (  # noqa: E402, F401 -- intentional public re-exports

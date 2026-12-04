@@ -91,18 +91,14 @@ def test_get_tools_exports():
     assert "confirm" in schema["parameters"]["properties"]
 
 
-def test_rollback_in_core_tool_names():
-    from ouroboros.tool_capabilities import CORE_TOOL_NAMES
-    assert "vcs_rollback" in CORE_TOOL_NAMES
-
-
-def test_rollback_in_initial_tool_schemas():
-    """rollback_to_target must be visible in the runtime initial_tool_schemas path."""
+def test_rollback_in_catalog_and_callable_via_door():
+    """vcs_rollback is registered, visible in the catalog, and reachable via call_tool."""
     import pathlib, tempfile
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tool_policy import initial_tool_schemas
     with tempfile.TemporaryDirectory() as d:
         reg = ToolRegistry(repo_dir=pathlib.Path(d), drive_root=pathlib.Path(d))
-        schemas = initial_tool_schemas(reg)
-        names = {s["function"]["name"] for s in schemas}
-        assert "vcs_rollback" in names
+        all_names = {s["function"]["name"] for s in reg.schemas()}
+        standing_names = {s["function"]["name"] for s in initial_tool_schemas(reg)}
+        assert "vcs_rollback" in all_names
+        assert "call_tool" in standing_names

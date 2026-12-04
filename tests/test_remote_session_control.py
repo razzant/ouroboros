@@ -1504,3 +1504,23 @@ def test_an_owed_stop_whose_row_did_not_land_keeps_the_boots_input_and_its_retry
     refused.clear()
     assert remote_stops.record_owed_stops(data) == {"runs": 2, "starts": 1}
     assert remote_stops.owed(current.run(data, "run-b")) and remote_stops.owed(start())
+
+
+def test_a_listing_says_whether_the_stop_ledger_was_read(monkeypatch):
+    """An unreadable stop ledger lists no removed computer: the listing says it was not read, so a page never takes it
+    for "no stop owed" (R21: a transient custody failure once cleared a known Emergency Stop line and its poll)."""
+    from ouroboros import remote_stops
+    from ouroboros.gateway import engine_connections
+
+    monkeypatch.setenv("OUROBOROS_ENGINE_CONNECTIONS", "[]")
+    monkeypatch.setattr(engine_connections, "_live_records", lambda: [])
+    monkeypatch.setattr(remote_stops, "owed_stop_counts", lambda _root: {"gone-box": {"runs": 0, "starts": 1}})
+    read = engine_connections._listing()
+    assert read["stop_ledger_read"] is True
+    assert [row["name"] for row in read["connections"] if row.get("removed")] == ["gone-box"]
+
+    def unreadable(_root):
+        raise OSError("custody locked")
+    monkeypatch.setattr(remote_stops, "owed_stop_counts", unreadable)
+    unread = engine_connections._listing()
+    assert unread["stop_ledger_read"] is False and unread["connections"] == [], unread

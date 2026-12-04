@@ -69,7 +69,7 @@ def test_get_edit_post_keeps_each_field_s_supplier_and_the_row_s_own_words(door,
     _post(door)
     [row] = _rows(tmp_path)
     kept = [{"source": "owner_mailbox", "content": "Weekdays only.", "msg_id": "m1"}]
-    with schedule_lifecycle.schedule_transaction(tmp_path):  # words a task's edit carried into the row
+    with queue_schedules.schedule_table_transaction(tmp_path):  # words a task's edit carried into the row
         data = queue_schedules.load_schedule_store(tmp_path)
         data["tasks"][0]["task"]["metadata"]["owner_corpus"] = copy.deepcopy(kept)
         queue_schedules._write_scheduled_tasks(data, tmp_path)

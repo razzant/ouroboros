@@ -306,6 +306,7 @@ def view_notes(messages: list, *, own: bool = False) -> list:
 def _body_source(messages: list, unit) -> str:
     """What a removed unit was, as inspect names its kind; a tool unit adds each call's name and argument head."""
     from ouroboros.context_compaction import _BODY_ARGUMENT_CHARS, unit_kind
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
     kind = unit_kind(messages, unit)
     if kind != "tool":
@@ -313,9 +314,9 @@ def _body_source(messages: list, unit) -> str:
     calls = []
     for call in messages[unit.start].get("tool_calls") or ():
         function = call.get("function") if isinstance(call.get("function"), dict) else {}
-        arguments = str(function.get("arguments") or "")
-        calls.append(f"{function.get('name') or '?'} " + (arguments if len(arguments) <= _BODY_ARGUMENT_CHARS
-                                                           else arguments[:_BODY_ARGUMENT_CHARS] + "…"))
+        fn_name, _inner, arguments = unwrap_tool_call_function(function)
+        calls.append(f"{fn_name or '?'} " + (arguments if len(arguments) <= _BODY_ARGUMENT_CHARS
+                                            else arguments[:_BODY_ARGUMENT_CHARS] + "…"))
     return "tool " + "; ".join(call.rstrip() for call in calls)
 
 

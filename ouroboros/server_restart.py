@@ -228,13 +228,12 @@ def _perform_owner_restart(ctx: Any, reply=None) -> tuple[bool, str]:
     try:
         pause_admission()
         from ouroboros.delegate_recovery import prepare_owner_restart
-        from supervisor.queue_schedules import schedule_transaction
-        with schedule_transaction(DATA_DIR):
+        from supervisor.followup_policy import record_restart, restart_schedule_transaction
+        with restart_schedule_transaction(DATA_DIR):
             transaction = prepare_owner_restart(DATA_DIR)
             _LAST_RETURN_TX["id"] = transaction["transaction_id"]
             _OWNER_STOP_BEGAN.set()
             try:
-                from supervisor.followup_policy import record_restart
                 record_restart(DATA_DIR, new=True)
             except Exception:
                 log.exception("Restart episode awaits boot persistence")

@@ -165,6 +165,7 @@ class EngineConnectionsResponse(TypedDict):
     """``GET /api/engine-connections``: no host is contacted."""
 
     connections: List[EngineConnectionRow]
+    stop_ledger_read: bool  # false: the stops Emergency Stop owes were not read, so this answer settles none of them
     sessions: List[RemoteSessionFacts]
     panic: List[RemotePanicLine]
     places: List[RemoteRunPlace]  # one per asked run (``runs``), its session (an ended one's too) in ``sessions``

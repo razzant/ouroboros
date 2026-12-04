@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 log = logging.getLogger(__name__)
 
 NOTE_KIND = "notify"
+_UNCONFIRMED = "delivery not confirmed"
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
@@ -65,13 +66,16 @@ def consume(record: Dict[str, Any], due_at: str, now: datetime.datetime) -> Tupl
         except Exception as exc:
             return None, record_last_error(record, f"{type(exc).__name__}: {exc}")
         record["next_run_at"] = successor.isoformat()
-    record.update(last_run_at=now.isoformat(), last_error="")
+    # Consuming and confirming delivery are separate writes. A crash or a busy
+    # editor must not turn an unknown outcome into a successful display.
+    record.update(last_run_at=now.isoformat(), last_error=_UNCONFIRMED)
     # The signature names who wrote the words: the mind's own follow-up is Ouroboros;
     # a row from any other source keeps that source rather than borrowing the voice.
     source = str(record.get("source") or "")
     return {"id": str(record.get("id") or ""), "text": text, "set_at": str(notification.get("set_at") or ""),
             "author": "Ouroboros" if source == "task_followup" else (source or "unknown source"),
-            "scheduled_for": str(due_at or ""), "timezone": str(record.get("timezone") or "")}, True
+            "scheduled_for": str(due_at or ""), "timezone": str(record.get("timezone") or ""),
+            "consumed_at": record["last_run_at"]}, True
 
 
 def _clock(moment: datetime.datetime) -> str:
@@ -116,7 +120,7 @@ def deliver(notes: List[Dict[str, Any]], drive_root: Any) -> None:
     from ouroboros.utils import utc_now_iso
     from supervisor.message_bus import send_with_budget
 
-    chat_id, unconfirmed = owner_chat_id(drive_root), []
+    chat_id, confirmed = owner_chat_id(drive_root), {}
     for note in notes:
         delivered_at = utc_now_iso()
         try:
@@ -128,23 +132,30 @@ def deliver(notes: List[Dict[str, Any]], drive_root: Any) -> None:
             )
         except Exception:
             log.warning("Note %s was consumed but its delivery is not confirmed; not retried", note["id"], exc_info=True)
-            unconfirmed.append(note["id"])
-    if unconfirmed:
-        _record_unconfirmed(set(unconfirmed), drive_root)
+        else:
+            confirmed[note["id"]] = note["consumed_at"]
+    if confirmed:
+        _record_confirmed(confirmed, drive_root)
 
 
-def _record_unconfirmed(ids: set, drive_root: Any) -> None:
-    from supervisor.queue_schedules import _write_scheduled_tasks, load_schedule_store, schedule_transaction
-    from supervisor.schedule_time import record_last_error
+def _record_confirmed(occurrences: dict[str, str], drive_root: Any) -> None:
+    from supervisor.queue_schedules import (
+        _SCHEDULE_LOCK_TIMEOUT_SEC, _write_scheduled_tasks, load_schedule_store, schedule_table_transaction,
+    )
 
     try:
-        with schedule_transaction(drive_root):
+        # No queue lock here. A normal bounded wait is safe even for an
+        # automatic caller; retrying speech is never part of this operation.
+        with schedule_table_transaction(drive_root, timeout_sec=_SCHEDULE_LOCK_TIMEOUT_SEC):
             data = load_schedule_store(drive_root)
             changed = False
             for row in data.get("tasks") or []:
-                if str(row.get("id") or "") in ids:
-                    changed = record_last_error(row, "delivery not confirmed") or changed
+                consumed_at = occurrences.get(str(row.get("id") or ""))
+                if (consumed_at and is_note(row) and row.get("last_run_at") == consumed_at
+                        and row.get("last_error") == _UNCONFIRMED):
+                    row["last_error"] = ""
+                    changed = True
             if changed:
                 _write_scheduled_tasks(data, drive_root)
     except Exception:
-        log.warning("Unconfirmed note delivery %s could not be recorded on its row", sorted(ids), exc_info=True)
+        log.warning("Note delivery confirmation could not be recorded for %s", sorted(occurrences), exc_info=True)

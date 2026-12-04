@@ -100,12 +100,15 @@ def test_the_pause_door_and_the_exact_pause_take_a_moved_text_turn_only(root):
     assert seen["moved"]["ok"] is True and seen["fence"] is True
 
 
-def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_carrier_slot(root, monkeypatch,
-                                                                                     executions):
+@pytest.mark.parametrize("card_unavailable", [False, True])
+def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_carrier_slot(
+        root, monkeypatch, executions, card_unavailable):
     from ouroboros import budget_pause as bp
     from ouroboros.presence_events import PresenceTurnError
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.task_results import load_task_result
     from ouroboros.task_store import patch_document
-    from supervisor import queue as q, workers
+    from supervisor import park_confirmation, queue as q, restart_retention, workers
     from supervisor.events import _handle_budget_pause
 
     seed, built = _seed_and_built(root)
@@ -119,8 +122,21 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
         "initial": {"status": "continuing", "outcome": "deferred", "text": "", "output_ref": "", "work_ref": ""},
         "continuation_version": 1, "event_identity": built["metadata"]["presence_event_identity"]}})
     registry, execution, released = executions(tid)
+    # The normal publisher is available, but must not race the next carrier frame.
+    monkeypatch.setattr("supervisor.queue_publication.writer_alive", lambda: True)
     event = {key: value for key, value in bp.pause_event(built, pause).items() if key != "worker_id"}  # the carrier's
-    _handle_budget_pause(event, _supervisor_ctx(root, workers, q, [], []))
+    sup = _supervisor_ctx(root, workers, q, [], [])
+    sup.publish_queue_snapshot = q.publish_queue_snapshot
+    observed = []
+
+    def unavailable_card(*args, **kwargs):
+        observed.append(kwargs.get("reason_code"))
+        raise OSError("the card store refused its write")
+
+    with monkeypatch.context() as fault:
+        if card_unavailable:
+            fault.setattr(park_confirmation, "write_task_result", unavailable_card)
+        _handle_budget_pause(event, sup)
     parked = next(task for task in workers.PENDING if task["id"] == tid)
     # The queue keeps the turn's own built record: its contract and ceiling, its folder as the explicit resource,
     # its source room; never the lane seed or its admission facts. Custody moved; the carrier keeps its slot.
@@ -138,6 +154,103 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
     assert execution.initial.result(timeout=1).status == "continuing"
     assert released == [] and tid in registry.live()
     assert seed["id"] == tid
+    assert any(row["id"] == tid for row in load_queue_document(root, fresh=True)["pending"])
+    if card_unavailable:
+        assert observed == ["budget_paused"] and "_park_confirmation" in parked
+        assert restart_retention.publish_pending_parks(q, "park_retry")
+    assert load_task_result(root, tid)["status"] == "scheduled"
+    assert "_park_confirmation" not in parked
+
+
+def test_a_resume_right_after_the_park_snapshot_still_answers_the_moved_turns_waiter(root, monkeypatch, executions):
+    """The owner can Resume as soon as the park's snapshot lands, before the handler finishes that park: the certified
+    custody answered its waiting transport with the saved continuing envelope all the same, whatever was selected."""
+    from ouroboros import budget_pause as bp
+    from ouroboros.control_actor import owner_door
+    from ouroboros.task_store import patch_document
+    from supervisor import queue as q, workers
+    from supervisor.events import _handle_budget_pause
+
+    _seed, built = _seed_and_built(root)
+    tid = built["id"]
+    built.update(workspace_root=str(root / "place-folder"), workspace_mode="external")
+    _admit_lane_row(built)
+    _ctx, _limit, pause = _pause(root, monkeypatch, task_id=tid)
+    bp.end_dispatch_fence(tid)
+    patch_document(root, tid, lambda current: {**current, "metadata": built["metadata"], "presence_continuation": {
+        "initial": {"status": "continuing", "outcome": "deferred", "text": "", "output_ref": "", "work_ref": ""},
+        "continuation_version": 1, "event_identity": built["metadata"]["presence_event_identity"]}})
+    registry, execution, released = executions(tid)
+    monkeypatch.setattr("supervisor.queue_publication.writer_alive", lambda: True)
+    event = {key: value for key, value in bp.pause_event(built, pause).items() if key != "worker_id"}
+    sup = _supervisor_ctx(root, workers, q, [], [])
+    resumed = []
+
+    def publish_then_resume(reason=""):
+        persisted = q.publish_queue_snapshot(reason=reason)
+        if reason == "budget_pause_exact_continuation" and not resumed:
+            with owner_door("api_task_resume"):  # the gateway, between the park's barrier and its finish
+                resumed.append(q.resume_budget_paused_task(tid))
+        return persisted
+
+    sup.publish_queue_snapshot = publish_then_resume
+    _handle_budget_pause(event, sup)
+    (receipt,) = resumed
+    assert receipt["ok"], receipt
+    parked = next(task for task in workers.PENDING if task["id"] == tid)
+    assert parked["_budget_pause_resume"]["grant_id"] == receipt["grant_id"] and "_park_confirmation" not in parked
+    assert execution.initial.result(timeout=1).status == "continuing"
+    assert released == [] and tid in registry.live()
+    # The grant superseded the park before its confirmation: the park's one addressed notice rides the grant.
+    from ouroboros.utils import iter_jsonl_objects
+    from supervisor.restart_retention import publish_pending_parks
+
+    assert publish_pending_parks(q, "park_debt_retry", final=True)
+    (notice,) = [row for row in iter_jsonl_objects(q.DRIVE_ROOT / "logs" / "events.jsonl")
+                 if row.get("pause_id") == pause["pause_id"]
+                 and row.get("type") in {"budget_scope_paused", "budget_pause_park_superseded"}]
+    assert (notice["type"], notice["park_state"], notice["root_task_id"]) == (
+        "budget_pause_park_superseded", bp.STATE_RESUME_GRANTED, parked["root_task_id"])
+    assert not bp.budget_pause_row(root, tid).get("paused_confirmed_at")
+
+
+def test_a_stop_that_takes_the_moved_turn_before_its_snapshot_leaves_the_waiter_unanswered(
+        root, monkeypatch, executions):
+    """The barrier succeeds, but the capture it wrote no longer held the parked turn: a concurrent Stop removed it
+    first. That write is not the queue's custody of this ticket, so the waiting transport hears nothing from it."""
+    from ouroboros import budget_pause as bp
+    from ouroboros.task_store import patch_document
+    from supervisor import queue as q, workers
+    from supervisor.events import _handle_budget_pause
+
+    _seed, built = _seed_and_built(root)
+    tid = built["id"]
+    built.update(workspace_root=str(root / "place-folder"), workspace_mode="external")
+    _admit_lane_row(built)
+    _ctx, _limit, pause = _pause(root, monkeypatch, task_id=tid)
+    bp.end_dispatch_fence(tid)
+    patch_document(root, tid, lambda current: {**current, "metadata": built["metadata"], "presence_continuation": {
+        "initial": {"status": "continuing", "outcome": "deferred", "text": "", "output_ref": "", "work_ref": ""},
+        "continuation_version": 1, "event_identity": built["metadata"]["presence_event_identity"]}})
+    registry, execution, released = executions(tid)
+    monkeypatch.setattr("supervisor.queue_publication.writer_alive", lambda: True)
+    event = {key: value for key, value in bp.pause_event(built, pause).items() if key != "worker_id"}
+    sup = _supervisor_ctx(root, workers, q, [], [])
+    stopped = []
+
+    def stop_then_publish(reason=""):
+        if reason == "budget_pause_exact_continuation" and not stopped:
+            with q._queue_lock:  # what the Stop door's capture of a queued row does, under Q
+                stopped.append(next(task for task in workers.PENDING if task["id"] == tid))
+                workers.PENDING.remove(stopped[0])
+        return q.publish_queue_snapshot(reason=reason)
+
+    sup.publish_queue_snapshot = stop_then_publish
+    _handle_budget_pause(event, sup)
+    (taken,) = stopped
+    assert taken["_park_confirmation"].certified is False
+    assert not execution.initial.done()
+    assert tid in registry.live() and released == []
 
 
 def test_a_settlement_frame_acts_on_its_senders_own_slot_and_row_only(root, executions):

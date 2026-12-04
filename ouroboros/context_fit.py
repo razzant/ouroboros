@@ -159,6 +159,7 @@ class ContextFitPlan:
 
     requested_load_window: Optional[int] = None  # the selected physical load, including Auto (0)
     route_api_surface: str = ""
+    start_standing_pins: Optional[Tuple[str, ...]] = None  # install pins captured at start time
 
     def start_schema_names(self, mode: str) -> Optional[Tuple[str, ...]]:
         """The schema names the start priced, selected for ``mode`` as the start selected them (a live call's own
@@ -170,7 +171,7 @@ class ContextFitPlan:
             return frame[0] if frame is not None else None
         start, base = json.loads(self.start_tool_schemas_json or "null"), self.start_nano_base
         return None if start is None else select_tool_schemas(
-            start, context_mode=mode, schema_names=base, standing=base is None).chosen
+            start, context_mode=mode, schema_names=base, standing=base is None, standing_pins=self.start_standing_pins).chosen
 
     def reproject_for_route(self, *, window_tokens: int, known_window: bool, ratio: float, output_reserve: int,
                             tool_schemas: Optional[List[Dict[str, Any]]], start_mode: Optional[str] = None,
@@ -925,7 +926,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                       nano_base: Optional[Tuple[str, ...]] = None, start_saving: int = 0,
                       running_limit: Optional[int] = None, books_must_save: bool = False, books_rung: bool = False,
                       nano_tools: _Schemas = None, low_tools: _Schemas = None, tool_frames: _ToolFrames = None,
-                      unsent_start: bool = False, tellings_only: bool = False, schema_reference=None) -> Tuple[Dict[str, Tuple[List[Dict[str, Any]], Dict, str]], str]:
+                      unsent_start: bool = False, tellings_only: bool = False, schema_reference=None, standing_pins: Optional[Tuple[str, ...]] = None) -> Tuple[Dict[str, Tuple[List[Dict[str, Any]], Dict, str]], str]:
     """Select the frame once, choose memory in one walk. Unsent Map forms share the selected memory, not another budget.
 
     Required DEVELOPMENT joins the ordinary fit last; wire admission still charges it. ``retain`` overrides the
@@ -954,7 +955,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     saved_rows = {row["section_id"]: row for row in saved.get("receipts", ())}
     tools_for, limits = _frame_choices(tool_schemas, resident=resident, nano_base=nano_base, low_tools=low_tools,
         nano_tools=nano_tools, tool_frames=tool_frames, window_record=window_record, window_tokens=window_tokens,
-        admitted=admitted, preferred=preferred, output_reserve=output_reserve, working_reserve_tokens=working_reserve_tokens)
+        admitted=admitted, preferred=preferred, output_reserve=output_reserve, working_reserve_tokens=working_reserve_tokens, standing_pins=standing_pins)
     sections = {m: (*core.semi_stable_sections, *core.dynamic_sections, *core.dynamic_head_sections,
                     *(governance[shape[m]][0] if not isinstance(governance[shape[m]][0], str) else ())) for m in form}
     can_yield_maps = ((kept is None and not cold_resume) or start_work or unsent_start) and _integrating(core, snapshot.spec.role if snapshot else None)
@@ -1363,7 +1364,7 @@ def build_context_fit_plan(
     governance = {form: _governance_blocks(env, core, mode=form) for form in ("max", "low")}
     from ouroboros.capability_evidence import evidence_model_route, window_evidence
     from ouroboros.memory_view import start_room, view_role
-    from ouroboros.tool_policy import select_tool_schemas
+    from ouroboros.tool_policy import configured_standing_tools, select_tool_schemas
     from ouroboros.tools.tool_discovery import restore_text_schema_source
     from ouroboros.window_learning import fresh_route_tool_frames
     view_task = {**task, "metadata": task.get("metadata") or meta}
@@ -1591,8 +1592,7 @@ def build_context_fit_plan(
         requested_load_window=window_record.load,  # the load its record was resolved for, never another scope's
         core=core, start_tool_schemas_json=json.dumps(tool_schemas, ensure_ascii=False, sort_keys=True),
         start_tool_price=StartToolPrice.observed(route, state.api_surface, state.priced, observer, schema_reads),
-        start_nano_base=nano_base,
-        start_reasoning_effort=reasoning_effort,
+        start_nano_base=nano_base, start_standing_pins=configured_standing_tools(), start_reasoning_effort=reasoning_effort,
         start=started(contents, initial_mode), first_contact=first_contact,
         first_contact_normal=normal_start,
     )

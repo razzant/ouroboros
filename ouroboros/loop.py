@@ -829,7 +829,7 @@ def run_llm_loop(
             output_recovery.latch_final_marker(limit_ctx, msg)  # a commentary or a cut is never the answer to fall back on
             # Every metered response counts as nanny progress; its delegate verb requests
             # anchor here, before the batch's saves or a park (a cold tail replays none).
-            _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls)
+            _note_nanny_delegate_activity(tools._ctx, round_idx, accumulated_usage, tool_calls, tools=tools)
             if not tool_calls:
                 if ctx._recovered_tool_draft and _last_assistant_text([{"role": "assistant", **msg}]):
                     ctx._recovered_tool_draft = None  # newer prose supersedes the tool-round draft

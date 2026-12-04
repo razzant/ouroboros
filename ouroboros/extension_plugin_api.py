@@ -521,6 +521,7 @@ class PluginAPIImpl:
                 ):
                     return await handler(*args, **kwargs)
 
+            _async_wrapped._ouroboros_runtime_wrapper = True
             return _async_wrapped
 
         @functools.wraps(handler)
@@ -532,6 +533,7 @@ class PluginAPIImpl:
             with isolated_site_dirs_scope(self._skill_dir, enabled=self._dependency_site_dirs_enabled):
                 return handler(*args, **kwargs)
 
+        _wrapped._ouroboros_runtime_wrapper = True
         return _wrapped
 
     def _stage_surface_locked(

@@ -77,6 +77,7 @@ def test_consumed_g1_selection_after_recovery(
 
     meta = workers.RUNNING["held"]
     dead_attempt = meta["attempt"]
+    meta["task"]["_park_confirmation"] = "worker_event"  # a pre-existing receipt on the spent carrier
     assert (dead_attempt != exact["task_attempt"]) is return_first
     saved = wc.read_working(host.root, "held", dead_attempt)[1]
     assert saved["working"]["boundary"] == ("post_batch" if return_first else "resumed")
@@ -99,6 +100,7 @@ def test_consumed_g1_selection_after_recovery(
     retry = next(t for t in host.pending if t["id"] == "held")
     assert retry["_attempt"] == dead_attempt + 1
     assert retry["_working_recovery"]["cause"] == "worker_crash"
+    assert "_park_confirmation" not in retry
     assert "_budget_pause_resume" not in retry
     assert bp.budget_pause_row(host.root, "held")["grant"] == exact["grant"]
     assert owner_pause.read_fence(host.root, "held")["fence_id"] == pause["fence_id"]

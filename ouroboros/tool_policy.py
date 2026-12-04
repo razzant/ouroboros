@@ -1,12 +1,16 @@
 """Task-local schema residency over the registry's permitted capability envelope.
 
-Low/Max start complete except MCP servers the owner did not pin: their call schemas load
-on demand (``enable_tools``) while the connections map (``tool_connections``) keeps
-their tools known. Nano selects canonical schemas while retaining the existing
-discovery/reclaim transport. A route whose provider caps the schemas in one request
-leaves the overflow unloaded (``fit_tool_schemas_to_limit``).
-Residency never grants execution authority.
-The tool namespaces and the bounded catalog/name-miss renderings live here too.
+Low and Max share one standing built-in seed (``STANDARD_STANDING_SEED``) plus any
+install-pinned MCP servers (``schemas_at_start``) and ``OUROBOROS_STANDING_TOOLS``
+entries. All other permitted built-ins, live extension skills and unpinned MCP
+servers stay callable from round one through ``call_tool`` while the Block B map
+(``tool_connections``) keeps them visible and ``enable_tools`` returns full
+schemas in text without changing the request's ``tools`` array.
+Nano holds the compact standing seed (``NANO_STANDING_SEED``). Voice calls keep
+their native staged schema loading (``standing=False``). A route whose provider
+caps the schemas in one request leaves the overflow unloaded
+(``fit_tool_schemas_to_limit``). Residency never grants execution authority.
+The tool namespaces and the catalog/name-miss renderings live here too.
 """
 
 from __future__ import annotations
@@ -17,23 +21,186 @@ from typing import Any, Dict, Iterable, List, Mapping, Protocol, Sequence
 
 from ouroboros.loop_completion_schema import SCHEDULE_DOOR
 from ouroboros.tool_capabilities import (
-    CORE_TOOL_NAMES, MCP_GATEWAY_TOOL_NAME, META_TOOL_NAMES, ROUTE_TAIL_TOOL_NAMES, completion_control_call,
+    GATEWAY_TOOL_NAMES, MCP_GATEWAY_TOOL_NAME, META_TOOL_NAMES, NANO_STANDING_SEED,
+    STANDARD_STANDING_SEED, TOOL_GATEWAY_NAME, completion_control_call,
 )
 from ouroboros.contracts.task_contract import canonical_tool_name
 
 
 NANO_SCHEMA_META_NAMES = META_TOOL_NAMES | frozenset({"compact_context"})
 # Nano's standing work set: resident from a turn's first request to its last, each where this actor's
-# registry permits it, so finishing, reading memory and files, editing and a command never change the schema
-# prefix a local server caches. ``memory_read`` belongs to it: a Nano memory view is mostly its addresses.
-# ``enable_tools`` adds to it and never drops it; sending to the owner and the scratchpad load on demand.
+# registry permits it, so finishing, calling any catalog tool through ``call_tool``, reading memory and
+# files, editing and a command never change the schema prefix a local server caches.
 # ``presence_finish`` is the completion door only a pre-upgrade Presence registry still publishes.
-# Its estimate (8 141 on 16.11.2026) stays at most NANO_RESIDENT_SCHEMA_TOKENS (tests/test_nano_tool_policy.py).
-NANO_RESIDENT_SCHEMA_NAMES = NANO_SCHEMA_META_NAMES | frozenset({
-    "finish_task", SCHEDULE_DOOR, "read_file", "list_files", "search_code", "write_file", "edit_text",
-    "run_command", "memory_read", "knowledge_read",
-})
-NANO_RESIDENT_SCHEMA_TOKENS = 8_300
+NANO_STANDING_SET = frozenset(NANO_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
+STANDARD_STANDING_SET = frozenset(STANDARD_STANDING_SEED) | frozenset({SCHEDULE_DOOR})
+NANO_RESIDENT_SCHEMA_NAMES = NANO_STANDING_SET
+NANO_RESIDENT_SCHEMA_TOKENS = 8_600
+STANDARD_STANDING_SCHEMA_TOKENS = 37_500
+
+
+def parse_standing_tools(raw: Any) -> tuple[str, ...]:
+    """Parse ``OUROBOROS_STANDING_TOOLS`` (comma-separated string, JSON array, or iterable) into ordered unique names."""
+    if raw is None:
+        return ()
+    items: list[Any]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ()
+        if text.startswith("["):
+            import json
+            try:
+                decoded = json.loads(text)
+            except ValueError:
+                decoded = None
+            if isinstance(decoded, list):
+                items = decoded
+            else:
+                items = [part for chunk in text.splitlines() for part in chunk.split(",")]
+        else:
+            items = [part for chunk in text.splitlines() for part in chunk.split(",")]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = list(raw)
+    else:
+        return ()
+    result: list[str] = []
+    for item in items:
+        name = str(item or "").strip()
+        if name and name not in result:
+            result.append(name)
+    return tuple(result)
+
+
+def configured_standing_tools() -> tuple[str, ...]:
+    """The install-level standing tool/skill pins from ``OUROBOROS_STANDING_TOOLS``."""
+    from ouroboros.config import runtime_setting
+
+    return parse_standing_tools(runtime_setting("OUROBOROS_STANDING_TOOLS", ""))
+
+
+def skill_standing_pin_token(skill_name: str) -> str:
+    """Canonical unambiguous ``OUROBOROS_STANDING_TOOLS`` token for one extension skill (``ext_<slug>``)."""
+    from ouroboros.extension_surface_names import extension_name_prefix
+
+    try:
+        return extension_name_prefix(str(skill_name or "").strip())[:-1]
+    except Exception:
+        return ""
+
+
+_KNOWN_BUILTIN_NAMES_CACHE: frozenset[str] | None = None
+
+
+def known_builtin_names() -> frozenset[str]:
+    """Cached set of registered built-in tool names (same D04 domain, zero I/O after first call)."""
+    global _KNOWN_BUILTIN_NAMES_CACHE
+    if _KNOWN_BUILTIN_NAMES_CACHE is None:
+        import importlib
+        import pkgutil
+        import sys
+        import ouroboros.tools as tools_pkg
+        from ouroboros.tools.registry_core import ToolRegistry
+
+        names: set[str] = set()
+        modules = (ToolRegistry._FROZEN_TOOL_MODULES if getattr(sys, "frozen", False)
+                   else [m for _, m, _ in pkgutil.iter_modules(tools_pkg.__path__)
+                         if not m.startswith("_") and m != "registry"])
+        for modname in modules:
+            try:
+                mod = importlib.import_module(f"ouroboros.tools.{modname}")
+                if hasattr(mod, "get_tools"):
+                    for entry in mod.get_tools():
+                        names.add(str(entry.name))
+            except Exception:
+                continue
+        _KNOWN_BUILTIN_NAMES_CACHE = frozenset(names)
+    return _KNOWN_BUILTIN_NAMES_CACHE
+
+
+def skill_name_is_reserved_pin(
+    skill_name: str,
+    *,
+    builtin_names: Iterable[str] | None = None,
+) -> bool:
+    """True when bare ``skill_name`` in ``OUROBOROS_STANDING_TOOLS`` would address a built-in tool or
+    reserved namespace (``builtin``, ``mcp_*``, ``ext_*``) rather than this skill's extension tools."""
+    name = str(skill_name or "").strip()
+    if not name:
+        return False
+    builtins = known_builtin_names() if builtin_names is None else set(builtin_names)
+    return name in ({BUILTIN_NAMESPACE} | builtins) or name.startswith(("mcp_", "ext_"))
+
+
+def skill_schemas_at_start(
+    skill_name: str,
+    *,
+    configured: Iterable[str] | None = None,
+    builtin_names: Iterable[str] | None = None,
+) -> bool:
+    """Whether ``OUROBOROS_STANDING_TOOLS`` currently pins ``skill_name``'s extension schemas from task start."""
+    name = str(skill_name or "").strip()
+    if not name:
+        return False
+    entries = set(parse_standing_tools(list(configured)) if configured is not None else configured_standing_tools())
+    if not entries:
+        return False
+    token = skill_standing_pin_token(name)
+    if token and token in entries:
+        return True
+    if name not in entries:
+        return False
+    return not skill_name_is_reserved_pin(name, builtin_names=builtin_names)
+
+
+def pinned_standing_names(
+    canonical_schemas: Sequence[Dict[str, Any]],
+    configured: Iterable[str] | None = None,
+) -> set[str]:
+    """Resolve install-level standing pins (exact tool name, skill name, extension prefix, or ``mcp_<server>``)
+    purely against ``canonical_schemas``."""
+    entries = parse_standing_tools(list(configured)) if configured is not None else configured_standing_tools()
+    if not entries:
+        return set()
+    from ouroboros.extension_surface_names import extension_name_prefix
+
+    available = {str(schema["function"]["name"]) for schema in canonical_schemas}
+    by_ns: Dict[str, List[str]] = {}
+    for name in available:
+        by_ns.setdefault(tool_namespace(name), []).append(name)
+    pinned: set[str] = set()
+    for entry in entries:
+        if entry in available:
+            pinned.add(entry)
+            continue
+        canonical = canonical_tool_name(entry)
+        if canonical in available:
+            pinned.add(canonical)
+            continue
+        if entry in by_ns:
+            pinned.update(by_ns[entry])
+            continue
+        try:
+            skill_ns = extension_name_prefix(entry)[:-1]
+        except Exception:
+            skill_ns = ""
+        if skill_ns and skill_ns in by_ns:
+            pinned.update(by_ns[skill_ns])
+    return pinned
+
+
+def passthrough_tool_schemas(
+    schemas: Sequence[Dict[str, Any]], *, observation_slot: Any = None,
+) -> ToolSchemaSelection:
+    """Wrap an already-selected schema list without re-filtering it."""
+    originals = tuple(schemas)
+    copied = tuple(deepcopy(schema) for schema in originals)
+    if observation_slot is not None:
+        from ouroboros.context_assembly_trace import carry_schema_origins
+
+        carry_schema_origins(observation_slot, originals, copied)
+    chosen = tuple(schema["function"]["name"] for schema in copied)
+    return ToolSchemaSelection(copied, chosen, {}, (), ())
 
 
 def nano_standing(ctx: Any) -> bool:
@@ -99,18 +266,33 @@ def select_tool_schemas(
     canonical_schemas: Sequence[Dict[str, Any]], *, context_mode: str = "max",
     schema_names: Iterable[str] | None = None,
     unavailable_reasons: Mapping[str, str] | None = None, standing: bool = True, observation_slot: Any = None,
+    standing_pins: Iterable[str] | None = None,
 ) -> ToolSchemaSelection:
     """Select from one permitted snapshot in canonical order, optionally carrying host witnesses off wire.
 
-    ``standing=False`` keeps only the selectors (a live call's own base: its feature names its tools)."""
+    In Nano, ``standing=True`` selects ``NANO_STANDING_SET`` plus ``schema_names``; ``standing=False`` keeps
+    only ``NANO_SCHEMA_META_NAMES`` plus ``schema_names`` (a live call's own base).
+    In Low/Max, ``standing=True`` with ``call_tool`` available selects ``STANDARD_STANDING_SET`` plus
+    ``OUROBOROS_STANDING_TOOLS`` pins, pinned MCP servers and ``schema_names``; when ``call_tool`` is absent
+    (e.g. a frozen Presence ceiling, disabled door, or voice ``standing=False``), all permitted schemas stay."""
     available = {schema["function"]["name"] for schema in canonical_schemas}
     requested = _schema_names(
         canonical_tool_name(name) if canonical_tool_name(name) in available else name
         for name in _schema_names(schema_names)
     )
-    selected = set(requested) | (NANO_RESIDENT_SCHEMA_NAMES if standing else NANO_SCHEMA_META_NAMES)
-    originals = tuple(schema for schema in canonical_schemas
-                      if context_mode != "nano" or schema["function"]["name"] in selected)
+    if context_mode == "nano":
+        selected = set(requested) | (NANO_STANDING_SET if standing else NANO_SCHEMA_META_NAMES)
+        if standing and TOOL_GATEWAY_NAME not in available and MCP_GATEWAY_TOOL_NAME in available:
+            selected.add(MCP_GATEWAY_TOOL_NAME)
+        originals = tuple(schema for schema in canonical_schemas if schema["function"]["name"] in selected)
+    elif standing and TOOL_GATEWAY_NAME in available:
+        pins = pinned_standing_names(canonical_schemas, configured=standing_pins)
+        selected = set(requested) | STANDARD_STANDING_SET | pins
+        originals = tuple(schema for schema in canonical_schemas
+                          if schema["function"]["name"] in selected
+                          or tool_namespace(schema["function"]["name"]).startswith("mcp_"))
+    else:
+        originals = tuple(canonical_schemas)
     schemas = tuple(deepcopy(schema) for schema in originals)
     if observation_slot is not None:
         from ouroboros.context_assembly_trace import carry_schema_origins
@@ -130,16 +312,15 @@ def initial_tool_schemas(
     registry: ToolSchemaProvider, context_mode: str = "max",
     schema_names: Iterable[str] | None = None, *, standing: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Return full Low/Max or selected Nano schemas from the current registry.
+    """Return standing Low/Max or Nano schemas from the current registry.
 
-    Visibility is selected by the registry context: ordinary top-level tasks
-    expose all available first-party built-ins plus live extension schemas and the
-    MCP schemas listed so far (the read never waits for an MCP listing);
-    delegated-child, repair, credential, resource, and contract
-    filters narrow independently. A parent suggestion is an initial Nano view,
-    not an allowlist; the actor can request any other permitted schema later.
-    In every mode the tools of an unpinned MCP server start without schemas
-    (``on_demand_schema_names``) unless named in ``schema_names``.
+    Visibility is selected by the registry context; delegated-child, repair,
+    credential, resource, and contract filters narrow independently. In Low/Max
+    with ``call_tool`` available, tasks start with ``STANDARD_STANDING_SET``,
+    pinned MCP servers (``schemas_at_start``), and ``OUROBOROS_STANDING_TOOLS``
+    pins; unpinned MCP servers, live skill extensions, and cold built-ins stay
+    callable through ``call_tool`` and mapped in Block B. Voice calls pass
+    ``standing=False`` and keep native staged schemas.
     """
     ctx = getattr(registry, "_ctx", None)
     if getattr(ctx, "_late_report_ref", ""):
@@ -147,12 +328,16 @@ def initial_tool_schemas(
             return []
         return [_local_finish_schema(schema) for schema in registry.schemas()
                 if schema["function"]["name"] == "finish_task"]
+    canonical = registry.schemas()
     on_demand = getattr(registry, "on_demand_schema_names", frozenset)()
     requested = set(_schema_names(schema_names))
-    rows = [schema for schema in select_tool_schemas(registry.schemas(), context_mode=context_mode,
+    pins = pinned_standing_names(canonical) if (standing and context_mode != "nano") else set()
+    rows = [schema for schema in select_tool_schemas(canonical, context_mode=context_mode,
                                                      schema_names=schema_names, standing=standing,
-                                                     observation_slot=getattr(registry, '_ctx', None)).schemas
-            if schema["function"]["name"] not in on_demand or schema["function"]["name"] in requested]
+                                                     observation_slot=ctx).schemas
+            if schema["function"]["name"] not in on_demand
+            or schema["function"]["name"] in requested
+            or schema["function"]["name"] in pins]
     if standing and getattr(ctx, "_schema_reference_registry", None) is registry:
         from ouroboros.tools.tool_discovery import mark_text_schemas
         rows = mark_text_schemas(registry, rows)
@@ -165,22 +350,26 @@ def fit_tool_schemas_to_limit(
 ) -> tuple[List[Dict[str, Any]], tuple[str, ...]]:
     """Fit one request's schemas under a route's physical ceiling: ``(kept, left_out)``.
 
-    Under the ceiling (or without one) the list is unchanged. Above it, core and meta
-    schemas, the completion door (an older schedule's adapter too) and the MCP gateway stay first,
-    then ``protect`` (names this task's history already called),
-    then ``first`` (the load being made now), then ``keep`` (names the actor loaded on
-    purpose before), then the rest in their own order, and ``ROUTE_TAIL_TOOL_NAMES`` last
-    (the rule beside ``CORE_TOOL_NAMES``); the tail beyond the ceiling is left out. The
-    kept schemas retain their order. Omitted names stay callable; ``enable_tools``, where
-    available, shows or loads their schemas.
+    Under the ceiling (or without one) the list is unchanged. Above it, priority order is:
+    0: protocol floor, selectors, gateway doors and ``NANO_STANDING_SET``;
+    1: ``protect`` (names this task's history already called, keeping wire history replayable);
+    2: ``STANDARD_STANDING_SET``;
+    3: ``first`` (the load being made now);
+    4: ``keep`` (names explicitly loaded before);
+    5: everything else (install pins and extra schemas in their own order).
+    Kept schemas retain their original order. Omitted names stay callable via ``call_tool``.
     """
     if limit is None or len(schemas) <= limit:
         return list(schemas), ()
     keep, first, protect = frozenset(keep), frozenset(first), frozenset(protect)
     names = [str(schema["function"]["name"]) for schema in schemas]
-    rank = [0 if name in CORE_TOOL_NAMES or name in META_TOOL_NAMES or name == MCP_GATEWAY_TOOL_NAME
-            or completion_control_call(name) else 1 if name in protect
-            else 2 if name in first else 3 if name in keep else 5 if name in ROUTE_TAIL_TOOL_NAMES else 4
+    rank = [0 if name in NANO_STANDING_SET or name in META_TOOL_NAMES or name in GATEWAY_TOOL_NAMES
+            or completion_control_call(name)
+            else 1 if name in protect
+            else 2 if name in STANDARD_STANDING_SET
+            else 3 if name in first
+            else 4 if name in keep
+            else 5
             for name in names]
     kept = set(sorted(range(len(names)), key=lambda index: (rank[index], index))[:max(0, limit)])
     return ([schema for index, schema in enumerate(schemas) if index in kept],
@@ -200,24 +389,25 @@ def usable_selectors(registry: Any, resident: Iterable[Dict[str, Any]] | None = 
     return frozenset(names)
 
 
-# A short purpose is presentation, never policy: the full description stays in the schema.
-PURPOSE_CHARS = 120
+_PURPOSE_SAFETY_CHARS = 600
+_OMISSION_EXT_SAFETY_CHARS = 2_000
 
 
 def tool_purpose(schema: Mapping[str, Any]) -> tuple[str, bool]:
-    """A tool's short purpose as its own author wrote it, and whether it was cut: the first sentence of its
-    description (of the server's own one inside the host frame for an MCP tool, ``mcp_schema.server_description``;
-    '' without one), at most ``PURPOSE_CHARS``. The one reading for the catalog rows and the route notice."""
+    """A tool's first whole sentence as its own author wrote it, with a physical safety bound against
+    pathological non-sentence blobs. Reads the server's own description inside the host frame for an MCP tool."""
     from ouroboros.mcp_schema import server_description
+    from ouroboros.text_sentences import first_whole_sentence
 
     function = schema.get("function") or {}
     text = str(function.get("description") or "")
     if tool_namespace(str(function.get("name") or "")).startswith("mcp_"):
         text = server_description(text)
     text = " ".join(text.split())
-    head, stop, _rest = text.partition(". ")
-    sentence = head + "." if stop else text
-    return sentence[:PURPOSE_CHARS], len(sentence) > PURPOSE_CHARS
+    sentence = first_whole_sentence(text)
+    if len(sentence) > _PURPOSE_SAFETY_CHARS:
+        return sentence[:_PURPOSE_SAFETY_CHARS].rstrip(), True
+    return sentence, False
 
 
 def route_omitted_names(ctx: Any) -> set[str]:
@@ -243,11 +433,23 @@ def adopt_route_omissions(ctx: Any, names: Iterable[str], *, purposes: Mapping[s
 
 
 def route_tool_omission_purposes(left_out: Sequence[str], schemas: Sequence[Dict[str, Any]]) -> dict[str, str]:
-    """The purpose used by both the notice and its live adoption record."""
+    """The purpose used by both the notice and its live adoption record.
+
+    Displaced pinned extension tools (``ext_*``, whose Block B row is names-only when pinned) keep their full
+    multi-sentence description up to ``_OMISSION_EXT_SAFETY_CHARS`` so 128-cap overflow never drops authored
+    constraints (4B); built-in and MCP omissions keep ``tool_purpose`` (first whole sentence)."""
     names = set(left_out)
     result = {}
     for schema in schemas:
         if (name := schema["function"]["name"]) in names:
+            if tool_namespace(name).startswith("ext_"):
+                raw = " ".join(str((schema.get("function") or {}).get("description") or "").split())
+                if raw:
+                    if len(raw) > _OMISSION_EXT_SAFETY_CHARS:
+                        result[name] = raw[:_OMISSION_EXT_SAFETY_CHARS].rstrip() + "…"
+                    else:
+                        result[name] = raw
+                    continue
             purpose, cut = tool_purpose(schema)
             result[name] = purpose + ("…" if cut else "")
     return result
@@ -291,18 +493,22 @@ def route_tool_omission_details(left_out: Sequence[str], *, selectors: Iterable[
     purposes = route_tool_omission_purposes(left_out, schemas) if purposes is None else purposes
     rows = omitted_purpose_rows(left_out, purposes)
     selectors = frozenset(selectors)
+    kept_names = {schema["function"]["name"] for schema in schemas} - names
+    universal = TOOL_GATEWAY_NAME in kept_names
+    mcp_door = MCP_GATEWAY_TOOL_NAME in kept_names
     listing = "list_available_tools marks them not loaded" if "list_available_tools" in selectors else ""
     if "enable_tools" in selectors:
-        tail = ("They stay callable: " + (listing + ", and " if listing else "")
-                + "enable_tools loads one if it fits (possibly displacing another), or shows an MCP schema "
-                  "for a resident text gateway without taking a slot.")
+        via = (f"enable_tools shows a full schema for {TOOL_GATEWAY_NAME} without taking a slot."
+               if universal else
+               "enable_tools loads one if it fits (possibly displacing another), or shows an MCP schema "
+               "for a resident text gateway without taking a slot.")
+        tail = "They stay callable: " + (listing + ", and " if listing else "") + via
     else:
-        gateway = MCP_GATEWAY_TOOL_NAME in {schema["function"]["name"] for schema in schemas} - names
-        mcp = gateway and any(tool_namespace(name).startswith("mcp_") for name in left_out)
+        mcp = mcp_door and any(tool_namespace(name).startswith("mcp_") for name in left_out)
+        reach = (f"; {TOOL_GATEWAY_NAME} reaches any permitted tool" if universal
+                 else f"; {MCP_GATEWAY_TOOL_NAME} reaches the MCP ones this task is permitted to call" if mcp else "")
         tail = ("This task has no schema loader, so their schemas cannot be loaded here"
-                + (f" ({listing})" if listing else "")
-                + (f"; {MCP_GATEWAY_TOOL_NAME} reaches the MCP ones this task is permitted to call" if mcp else "")
-                + ".")
+                + (f" ({listing})" if listing else "") + reach + ".")
     return "\n".join([*rows, tail])
 
 
