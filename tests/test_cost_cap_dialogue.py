@@ -116,8 +116,13 @@ def test_moved_work_keeps_its_exact_opening_decision(data_root, listed_rooms, su
 
 @pytest.mark.parametrize("mode", ["low", "max", "nano"])
 def test_cost_cap_is_discoverable_and_callable(data_root, listed_rooms, supervisor, monkeypatch, mode):
+    """A text loop's binding (``gateway=True``, as ``run_llm_loop`` binds it): since #4818 the tool is outside the
+    standing seed in every mode, listed cold, its schema readable in text, and called from round one through
+    ``call_tool`` via the loop's own gateway seam. The voice binding (``gateway=False``) keeps its staged schema
+    loading; its home test is tests/test_tool_connections.py (the voice-style binding cases)."""
     from ouroboros.loop import _setup_dynamic_tools
     from ouroboros.tool_policy import initial_tool_schemas
+    from ouroboros.tools.tool_discovery import resolve_gateway_call
 
     _work(data_root, "work-a", chat_id=listed_rooms["work-a"]["chat_id"])
     ctx = _decision_context(data_root, data_root, monkeypatch)
@@ -125,23 +130,34 @@ def test_cost_cap_is_discoverable_and_callable(data_root, listed_rooms, supervis
     registry.set_context(ctx)
     name = "set_task_cost_cap"
     schemas = initial_tool_schemas(registry, context_mode=mode)
-    _setup_dynamic_tools(registry, schemas, [])
+    _setup_dynamic_tools(registry, schemas, [], context_mode=mode, gateway=True)
     catalog = registry.execute("list_available_tools", {"namespace": "builtin"})
-    if mode == "nano":
-        assert f"- {name} [not loaded]" in catalog
-        before = list(schemas)
-        assert "Call schemas loaded" in registry.execute("enable_tools", {"tools": name})
-        assert schemas == [*before, registry.get_schema_by_name(name)]
-    else:
-        assert f"- {name} [loaded]" in catalog
-        assert schemas == registry.schemas()
+    names = [schema["function"]["name"] for schema in schemas]
+    assert f"- {name} [not loaded]" in catalog and name not in names and "call_tool" in names
+    # enable_tools answers with the schema in text and leaves the request's tool list as it was.
+    before = list(schemas)
+    loaded = registry.execute("enable_tools", {"tools": name})
+    assert loaded.startswith(f"✅ Call schemas for call_tool(name, arguments): {name}.") and f"## {name}" in loaded, loaded
+    assert "The request's tools array was not changed." in loaded and schemas == before
     parameters = registry.get_schema_by_name(name)["function"]["parameters"]
     assert parameters["properties"]["instructions_sha256"]["type"] == "string"
     assert "instructions_sha256" not in parameters["required"]
+    # The loop's dispatch seam: the call_tool envelope resolves to the tool's own call, which runs as that tool.
+    arguments = {"task_id": "work-a", "limit_usd": 15, "reason": "Owner's choice"}
+    envelope = {"id": "choose-cap", "type": "function",
+                "function": {"name": "call_tool", "arguments": json.dumps({"name": name, "arguments": arguments})}}
+    resolved = resolve_gateway_call(envelope, tools=registry)
+    assert resolved.get("via") == "call_tool" and resolved["function"]["name"] == name, resolved
+    assert json.loads(resolved["function"]["arguments"]) == arguments
     with invocation_scope({"tool_call_id": "choose-cap"}):
-        result = registry.execute_result(name, {"task_id": "work-a", "limit_usd": 15, "reason": "Owner's choice"})
+        result = registry.execute_result(resolved["function"]["name"], json.loads(resolved["function"]["arguments"]))
     assert json.loads(result.text)["ok"], result.text
     assert _stored(data_root)["limit_usd"] == 15
+    # Safety read the call as the tool's own, once, with the exact work as its subject.
+    [call] = supervisor.calls
+    assert f"Tool: {name}" in call["user_prompt"] and "Tool: call_tool" not in call["user_prompt"]
+    subject = _bundle(call["user_prompt"])["subject"]
+    assert subject["tool"] == name and subject["physical_target"]["chat_id"] == listed_rooms["work-a"]["chat_id"], subject
 
 
 def test_old_observe_metadata_keeps_cap_read_only(data_root, listed_rooms, supervisor, monkeypatch):
