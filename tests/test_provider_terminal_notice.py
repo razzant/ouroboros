@@ -642,7 +642,7 @@ def test_a_stamped_refusal_is_one_incident_on_the_card_and_in_the_chat(cause, co
     """#3547/#4284: a received refusal's stamped cause is one incident: its own code, and the card's provider line is
     the chat incident's phrase; only an unstamped ending keeps the outage default. Display projection only: a
     structured cause with no provider body, network or payload."""
-    from ouroboros.task_finalization import _PROVIDER_INCIDENTS, provider_incident_line
+    from ouroboros.task_finalization import _provider_incident, provider_incident_line
 
     final_result = {"terminal_provider_cause": cause, "terminal_origin": "model_final",
                     "terminal_provider_notice": "⚠️ The model provider returned no usable response."}
@@ -651,7 +651,7 @@ def test_a_stamped_refusal_is_one_incident_on_the_card_and_in_the_chat(cause, co
     assert send_provider_death_notice(chat, 7, "shape", final_result)
     assert send_provider_death_notice(chat, 7, "shape", {**final_result, "terminal_provider_cause": ""})
     (said_code, said), (default_code, default) = sent
-    assert (said_code, said) == (code, provider_incident_line(final_result)) == _PROVIDER_INCIDENTS[cause]
+    assert (said_code, said) == (code, provider_incident_line(final_result)) == _provider_incident(cause)
     assert default_code == "provider_outage" and "outage" in default and "outage" not in said
     assert not any(advice in said.casefold() for advice in ("sign in", "sign-in", "log in", "login"))
 

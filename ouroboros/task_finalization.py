@@ -32,7 +32,6 @@ import pathlib
 import stat
 from typing import Any, Dict, List
 
-from ouroboros.llm_stream import STREAM_403_WORDS
 from ouroboros.utils import json_dumps_utf8, path_for_prose, sanitize_tool_result_for_log, truncate_review_artifact
 from ouroboros.observability import stamp_finalization_enqueue
 
@@ -183,9 +182,6 @@ _PROVIDER_INCIDENTS = {
     "server_is_overloaded": ("provider_overloaded", "This task stopped after the model provider reported overload"),
     "server_error": ("provider_server_error", "This task stopped after the model provider returned a server error"),
     "server_timeout": ("provider_server_timeout", "This task stopped after the model provider reported a server timeout"),
-    "content_filter": ("provider_content_refusal", STREAM_403_WORDS["content_filter"]),
-    "access_refused": ("provider_access_refused", STREAM_403_WORDS["access_refused"]),
-    "unattributed_403": ("provider_outcome_unknown", STREAM_403_WORDS["unattributed_403"]),
     "provider_outcome_unknown": ("provider_outcome_unknown", "The request has no confirmed provider outcome."),
     "request_not_sent": ("model_request_not_sent", "The model request did not start generation"),
     "bad_request": ("provider_request_refused", "The request was rejected as invalid for this route"),
@@ -195,6 +191,10 @@ _PROVIDER_INCIDENTS = {
     "rate_limit": ("provider_rate_limited", "The model provider limited the request rate"),
     "auth_error": ("provider_auth_refused", "Authentication or authorization was refused by the provider"),
 }
+#: A stream 403's incidents say the stream reader's own words (``llm_stream.STREAM_403_WORDS``), read when told so that
+#: a reader of finished work (the recall door) loads no model module.
+_STREAM_403_CAUSES = {"content_filter": "provider_content_refusal", "access_refused": "provider_access_refused",
+                      "unattributed_403": "provider_outcome_unknown"}
 _SERVER_CAUSES = ("server_is_overloaded", "server_error", "server_timeout")
 _OUTAGE = ("provider_outage", "A model-provider outage stopped this task")
 _DIAGNOSTIC_INCIDENTS = {
@@ -206,6 +206,9 @@ _DIAGNOSTIC_INCIDENTS = {
 
 
 def _provider_incident(cause: str) -> tuple[str, str]:
+    if cause in _STREAM_403_CAUSES:
+        from ouroboros.llm_stream import STREAM_403_WORDS
+        return _STREAM_403_CAUSES[cause], STREAM_403_WORDS[cause]
     if cause.startswith("diagnostic:"):
         from ouroboros.loop_transport import reported_failure_words
         if words := reported_failure_words(cause):

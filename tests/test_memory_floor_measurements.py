@@ -364,9 +364,11 @@ def test_the_slack_alone_never_outlines_the_knowledge_index(tmp_path, monkeypatc
         route_resolver=lambda *a, **kw: ({"provider": "test", "model": "synthetic"}, evidence))
     initial = plan.projection(plan.initial_mode)
     assert not initial.memory_facts.get("host_sections_addressed")
+    # The reply reserve this plan holds and no required book: the fields the retry's bound reads once a Main clock row
+    # is pending (#4818), as the real measurement of this view states them.
     fit = SimpleNamespace(measurement=SimpleNamespace(capacity_total_tokens=100000, measurement_density=1.0,
         reprojection_input_tokens=None, estimated_input_tokens=initial.calibrated_tokens,
-        capacity_deficit_tokens=0, route_fp="probe"))
+        capacity_deficit_tokens=0, route_fp="probe", response_reserve_tokens=2000, required_book_tokens=0))
     ctx = SimpleNamespace(context_fit_plan=plan, active_context_mode=plan.initial_mode,
         tools=SimpleNamespace(_ctx=SimpleNamespace()), tool_schemas=[], accumulated_usage={},
         messages=[initial.system_message(), {"role": "user", "content": "Continue."}],
