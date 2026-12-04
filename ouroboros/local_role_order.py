@@ -561,9 +561,7 @@ def note_props(target: Dict[str, Any], doc: Any) -> None:
     served = {**target, "ollama_record": None}  # llama.cpp, also where it replaced a native Ollama just now
     route = _route_of(served)
     tools, identity = props_tools(doc, wanted_ids(str(route.get("model") or target.get("resolved_model") or "")))
-    if tools is not None:  # a statement of now (a queue wait reads it again) replaces the words of an earlier one
-        target.pop("template_caution", None)
-    if tools is False:
+    if tools is False:  # the admission dropped an earlier read's words (``llm_ollama._admit``)
         _keep_fact(served, "tools", {"source": SERVER, "identity": identity})
         target["template_caution"] = template_caution(SERVER, served, identity)
     elif identity and (held := _facts(fact_key(route)).get("tools") or {}).get("source") == SERVER and (

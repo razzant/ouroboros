@@ -168,6 +168,35 @@ def test_a_statement_read_again_after_the_queue_wait_replaces_the_one_to_be_told
     assert paths.count(("GET", "/props")) >= 2 and posts[0]["tools"] and "route_caution" not in usage
 
 
+@pytest.mark.parametrize("after", ["another file and build", "LM Studio"])
+def test_a_statement_read_before_the_queue_wait_says_nothing_of_the_server_after_it(install_http, monkeypatch,
+                                                                                   data_root, after):  # noqa: F811
+    """Astra (S5 r2, 4): the read before the wait states no tools; after it the address serves another file and build
+    whose old-format document states nothing, or LM Studio: the answered send carries no "conversation only" words
+    of the earlier read, and no read is added."""
+    changed, paths = [], []
+    old_format = {**_props(tools=True), "model_path": "/models/two.gguf", "build_info": "older",
+                  "chat_template_caps": {"supports_tools": True, "supports_tool_calls": True}}
+
+    def server(request):
+        paths.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            return _chat_completion("ok")
+        if request.url.path == "/props" and (not changed or after != "LM Studio"):
+            return httpx.Response(200, json=old_format if changed else _props())
+        if request.url.path == "/api/v0/models" and changed:
+            return httpx.Response(200, json={"data": [{"id": "mock-model", "state": "loaded",
+                                                       "max_context_length": 8192}]})
+        return httpx.Response(404, json={"error": {"code": 404, "message": "File Not Found", "type": "not_found_error"}})
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    _queued(monkeypatch, lambda: changed.append(True))
+    usage = _send()
+    assert ("POST", "/v1/chat/completions") in paths and "route_caution" not in usage
+    assert paths.count(("GET", "/props")) == 2
+
+
 def test_a_forced_finals_lookahead_keeps_no_fact_and_the_admitted_send_does(install_http, monkeypatch,
                                                                              data_root):  # noqa: F811
     """Astra (S5 r1, 10): pricing a forced final's copy reads the same admission as its send but writes no dated fact

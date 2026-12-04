@@ -370,6 +370,7 @@ def _admit(target):
     elsewhere it needs the connection's admission and carries a caution (``llm_ollama_guard.unidentified``).
     A ``/v1`` verdict decides only the physical send that follows this read (``limit_compatible_send``)."""
     target.pop(_VERDICT, None)
+    target.pop("template_caution", None)  # a statement of this read only (``note_props``), as a queue wait reads again
     found = yield from _discover(target)
     if found is None:
         raise OllamaRouteUnsettledError("Conflicting Ollama metadata; model request not sent")
