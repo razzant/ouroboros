@@ -311,14 +311,34 @@ def awaited_remains(read, deadline):
     while the child's own starter retires the same handle (every other caller is refused there at once, and that
     refusal looks like a lost witness). The wait ends at the starter's release, so a retirement that commits just
     before the deadline is met; a poll would sleep through it. A tree that says live is read again every 50 ms (its
-    killed members' exits), the last time at the deadline. An unknown is never asked again: a birth that could not be
-    read, an unreadable identity or a reaped leader is not contention, and a lock still held when the wait ran out is
-    an unknown too. Only a measured False reads as ended."""
+    killed members' exits), the last time at the deadline; a POSIX membership census that cannot be read answers
+    live, conservatively, and is polled like one. An unknown is never asked again: a birth that could not be read, an
+    unreadable identity or a reaped leader is not contention, and a lock still held when the wait ran out is an
+    unknown too. Only a measured False reads as ended."""
     remains = read(seconds_left(deadline))
     while remains is True and seconds_left(deadline) > 0:
         time.sleep(min(0.05, seconds_left(deadline)))
         remains = read(seconds_left(deadline))
     return remains
+
+
+def consumed_on_a_fresh_sample(sample, consume, await_owner, held: dict, deadline) -> bool:
+    """Retire a held witness only on a membership sample taken that moment, never on one carried across a wait.
+
+    ``sample()`` reads the tree (False: measured empty). ``consume()`` asks, without waiting, to release the witness as
+    a measured retirement. A refusal means another owner is on the handle: the sample is dropped, ``await_owner`` waits
+    for that owner inside what ``deadline`` still allows (the ordinary stop's own; nothing for a caller without one),
+    and the tree is measured again, because a group read empty before the wait can hold a running member after it.
+    True once the witness is consumed, or gone; False while the tree is not measured empty or the other owner has not
+    left in time: the handle stays unsettled and named."""
+    while True:
+        if sample() is not False:
+            return False
+        if not held.get("_ouroboros_group_held") or consume() or not held.get("_ouroboros_group_held"):
+            return True
+        if seconds_left(deadline) <= 0:
+            return False
+        await_owner(seconds_left(deadline))
 
 
 def _unattributed_candidate(pid: int, since_ticks: int) -> bool:
