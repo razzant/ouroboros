@@ -182,12 +182,14 @@ def _forms(text, *, preferred="nano"):
 
 
 def _start_witnesses(root):
-    return [pair for entry in ce._read(root).get("token_density", {}).values() for pair in entry.get("pairs") or ()
-            if pair.get("source") == "local_start_count"]
+    """Every density row other starts read (a cold count files none: council 04.12, only a send's own count)."""
+    return [pair for entry in ce._read(root).get("token_density", {}).values() for pair in entry.get("pairs") or ()]
 
 
 def test_a_cold_local_start_counts_its_request_once_and_plans_at_that_density(routes, monkeypatch, tmp_path):
-    """chars/4 under-counts Cyrillic: the instance's exact count of the uncut request sizes the start, once."""
+    """chars/4 under-counts Cyrillic: the instance's exact count of the uncut request sizes the start, once, as its
+    own fact: no row another start reads, the start's first round prices its send at the same density, and a second
+    start before any send counts its own request (council 04.12, V1: the cost of a count per cold start)."""
     local, _remote, _foreign = routes
     counted = []
 
@@ -198,12 +200,12 @@ def test_a_cold_local_start_counts_its_request_once_and_plans_at_that_density(ro
     _instance(monkeypatch, _exact(tokens))
     plan = _cold_plan(tmp_path, local)
     first = plan()
-    [witness] = _start_witnesses(tmp_path)
-    density = witness["prompt_tokens"] / (witness["prompt_chars"] / 4)
-    assert len(counted) == 1 and witness["route_fp"] == local and witness["view_kind"] == first.view_kind
+    route_fp, view_kind, _size, density = first.cold_sample
+    assert len(counted) == 1 and route_fp == local and view_kind == first.view_kind and not _start_witnesses(tmp_path)
     assert 1.8 < density < 2.2 and first.projection("nano").calibration_ratio == pytest.approx(density)
-    second = plan()  # the route is warm now: its witness sizes the next start without asking again
-    assert len(counted) == 1 and second.projection("nano").calibration_ratio == pytest.approx(density)
+    second = plan()  # nothing filed before a send: the next start counts its own request
+    assert len(counted) == 2 and second.projection("nano").calibration_ratio == pytest.approx(density)
+    assert not _start_witnesses(tmp_path)
     ctx = SimpleNamespace(context_fit_plan=second, active_context_mode="nano", active_model=MODEL,
                           messages=second.messages_for("nano"), tool_schemas=[], active_effort="", accumulated_usage={},
                           tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage={})),
@@ -249,10 +251,10 @@ def test_an_uncut_request_over_the_window_is_still_counted(routes, monkeypatch, 
     with ua.bind_physical_attempt_context(nano):
         with pytest.raises(LocalContextTooLargeError):  # the same candidate a send would refuse before any dispatch
             LLMClient()._prepared_local_candidate(rows, [], 65_536, "auto", None, "")
-        assert context_measurement.cold_start_witness(tmp_path, local, MODEL, "owner_turn",
-                                                      ({"provider": "local"}, forms, 80_000), (chars + 3) // 4) == "local-model"
-    [witness] = _start_witnesses(tmp_path)
-    assert witness["prompt_tokens"] == 90_000 and witness["prompt_chars"] == (chars + 3) // 4 * 4
+        sample = context_measurement.cold_start_witness(tmp_path, local, MODEL, "owner_turn",
+                                                        ({"provider": "local"}, forms, 80_000), (chars + 3) // 4)
+    assert sample == (local, "owner_turn", (chars + 3) // 4, pytest.approx(90_000 / ((chars + 3) // 4)))
+    assert sample == forms.cold_sample and not _start_witnesses(tmp_path)  # this start's, filed nowhere
 
 
 @pytest.mark.parametrize("memory", [{"mark_lines": 150}, {"mark_lines": 600}, {"notes": 20},
@@ -288,7 +290,7 @@ def test_a_witness_too_small_for_what_the_start_sends_leaves_it_to_a_count(route
     assert plan.view_kind == "owner_turn" and len(counted) == 1
     assert plan.projection("nano").calibration_ratio == pytest.approx(1.5, rel=0.01)
     assert _start(env, core, task, local)().projection("nano").calibration_ratio == pytest.approx(1.5, rel=0.01)
-    assert len(counted) == 1  # warm at that size now
+    assert len(counted) == 2  # the next start counts its own: the first one's count was never filed
 
 
 def test_a_warm_route_is_neither_counted_again_nor_overwritten(routes, monkeypatch, tmp_path):
@@ -311,7 +313,7 @@ def test_a_warm_route_is_neither_counted_again_nor_overwritten(routes, monkeypat
 @pytest.mark.parametrize("older", [False, True], ids=["cold", "older-smaller-witness"])
 def test_a_cold_max_start_counts_the_lower_frame_it_can_send(routes, monkeypatch, tmp_path, older):
     """On 80k a Max book does not fit: the count is of the Low frame the walk sends, never the book. A smaller
-    witness of the same density, which the write throttle used to take for this size, keeps no newer one out."""
+    witness of the same density, too small to compare with what the start sends, spares no count."""
     local, _remote, _foreign = routes
     book = "## Fixture Max book\n\n" + "An unsendable chapter. " * 70_000
     sections = context_fit.reference_doc_sections
@@ -333,8 +335,7 @@ def test_a_cold_max_start_counts_the_lower_frame_it_can_send(routes, monkeypatch
     env, core, task, _lines = _seeded(tmp_path)
     if older:  # its size is learned on another route first: smaller than half the sendable, within twice the sample
         first = ce.route_fingerprint(provider="local", base_url="http://127.0.0.1:2/v1", model=MODEL)
-        _start(env, core, task, first, mode="max")()
-        [sample] = [pair["prompt_chars"] // 4 for pair in _start_witnesses(tmp_path) if pair["route_fp"] == first]
+        sample = _start(env, core, task, first, mode="max")().cold_sample[2]
         size = (sample // 2 + asked[0] // 2) // 2 + 1
         assert sample // 2 < size < asked[0] / 2
         ce.record_token_density(tmp_path, "local-model", prompt_chars=size * 4, prompt_tokens=int(size * 1.5),
@@ -348,8 +349,8 @@ def test_a_cold_max_start_counts_the_lower_frame_it_can_send(routes, monkeypatch
 
 @pytest.mark.parametrize("configured", ["google/gemini-4-hydrogen", "claudexor::codex=gpt-6.2-astra"])
 def test_local_main_never_writes_the_configured_models_density(routes, monkeypatch, tmp_path, configured):
-    """A local route keeps the configured cloud model's name; its count is the built-in lane's own witness, so
-    that model's Main and review densities stay what they were."""
+    """A local route keeps the configured cloud model's name; its count is its start's own, filed nowhere, so that
+    model's Main and review densities stay what they were."""
     from ouroboros.provider_models import normalize_model_identity
 
     local, _remote, _foreign = routes
@@ -358,7 +359,7 @@ def test_local_main_never_writes_the_configured_models_density(routes, monkeypat
     env, core, task, _lines = _seeded(tmp_path)
     plan = _start(env, core, task, local, model=configured)()
     assert len(counted) == 1 and plan.projection("nano").calibration_ratio == pytest.approx(1.5, rel=0.01)
-    assert set(ce._read(tmp_path)["token_density"]) == {"local-model"}
+    assert not ce._read(tmp_path).get("token_density")
     assert ce.resolve_review_token_density(tmp_path, configured)[1] == "cold_conservative"
     engine = ce.route_fingerprint(provider="claudexor", base_url="", model=configured)
     assert ce.resolve_main_token_density(tmp_path, engine, normalize_model_identity(configured),
@@ -418,9 +419,9 @@ def test_a_request_too_small_to_be_recorded_is_never_counted(routes, monkeypatch
     _instance(monkeypatch, _exact(_uniform(asked)))
     forms = _forms("x" * chars)
     sendable = context.estimate_context_prompt_tokens(forms.rows("nano", ("", "")), [], provider="local")
-    context_measurement.cold_start_witness(tmp_path, local, MODEL, "owner_turn",
-                                           ({"provider": "local"}, forms, 71_808), sendable)
-    assert len(asked) == counts and len(_start_witnesses(tmp_path)) == counts
+    sample = context_measurement.cold_start_witness(tmp_path, local, MODEL, "owner_turn",
+                                                    ({"provider": "local"}, forms, 71_808), sendable)
+    assert len(asked) == counts and (sample is not None) == bool(counts) and not _start_witnesses(tmp_path)
 
 
 def test_a_cold_count_leaves_no_priced_helper_candidate(routes, monkeypatch, tmp_path):
@@ -551,28 +552,25 @@ def test_local_light_calls_size_by_the_local_routes_measured_density(routes, mon
     assert fact["kind"] == "context_overflow" and fact["measurement_density"] == pytest.approx(density)
 
 
-def test_a_cold_start_count_keeps_the_first_settled_send_beside_it(routes, tmp_path):
-    """A cold start's count of its uncut request throttles only another such count: the first settled send's own
-    witness is kept beside it and sizes the next start (r4: a second Qwen start at the promised memory was refused
-    before dispatch again, its sent 1.342 throttled as no drift from the cold 1.316)."""
+def test_the_first_settled_send_files_the_density_the_next_start_reads(routes, tmp_path):
+    """r4, under the council's V1 (04.12): a cold start's count is never filed, so nothing but a send's own count
+    throttles a send's. The first settled send's witness is kept and sizes the next start (r4: a second Qwen start at
+    the promised memory was refused before dispatch again, its sent 1.342 throttled as no drift from a filed cold
+    1.316); a later send of no drift is throttled by the first send's row."""
     local, _remote, _foreign = routes
-    COLD = "local_start_count"  # ``context_measurement.cold_start_witness``'s source
 
-    def record(chars, tokens, source):
-        ce.record_token_density(tmp_path, "local-model", prompt_chars=chars, prompt_tokens=tokens, source=source,
-                                route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn",
-                                covers=67_101 if source == COLD else None)
+    def record(chars, tokens):
+        ce.record_token_density(tmp_path, "local-model", prompt_chars=chars, prompt_tokens=tokens,
+                                route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
 
     def sources():
-        return sorted(pair["source"] for pair in ce._read(tmp_path)["token_density"]["local-model"]["pairs"])
+        return [pair["source"] for pair in _start_witnesses(tmp_path)]
 
-    record(268_404, 88_304, COLD)
-    record(268_404, 88_390, COLD)  # another cold count within the tolerance: throttled as before
-    assert sources() == [COLD]
-    record(209_008, 70_105, "dispatch_usage")  # 1.342 against 1.316: inside the 5 % tolerance, a size within 2x
-    assert sources() == ["dispatch_usage", COLD]
-    record(209_008, 70_160, "dispatch_usage")  # a later send of no drift is throttled by the send
-    assert sources() == ["dispatch_usage", COLD]
+    assert sources() == []  # the cold counts of starts before it (1.316 at 268 404 chars) filed nothing
+    record(209_008, 70_105)  # 1.342
+    assert sources() == ["dispatch_usage"]
+    record(209_008, 70_160)  # a later send of no drift is throttled by the send
+    assert sources() == ["dispatch_usage"]
     ratio, basis = ce.resolve_main_token_density(tmp_path, local, "local-model", estimate_tokens=52_252,
                                                  view_kind="owner_turn")
     assert basis == "fresh_route_usage" and ratio == pytest.approx(70_105 / 52_252)
@@ -704,14 +702,14 @@ def test_a_restored_fallback_focus_is_counted_with_the_work_role_its_send_resolv
 
 
 @pytest.mark.parametrize("saved", ["before_call_tool", "current", "ordinary_start"])
-def test_a_restored_start_whose_tools_the_restore_migrates_files_no_cold_sample_of_its_old_set(
+def test_a_restored_start_whose_tools_the_restore_migrates_counts_no_cold_sample_of_its_old_set(
         routes, monkeypatch, tmp_path, saved):
     """Astra r33: a focus saved before ``call_tool`` existed (#4818) and restored here. The plan counted its cold sample
     with the checkpoint's 12 schemas, while the restore adopts the current catalog before the send
     (``continuation_tools._gateway_due``, ``reconcile_restored_tools``): 13 go out. The record (87 183 counted, 87 352
     sent on her Gemma 4 probe) made a second focus read a density no request had, and it got the pointer where the
-    development branch sends the whole task. A restore that migrates its catalog files no sample (her "skip" control);
-    one whose saved list needs no migration, and an ordinary start, still count and file theirs."""
+    development branch sends the whole task. A restore that migrates its catalog counts no sample (her "skip" control);
+    one whose saved list needs no migration, and an ordinary start, still count theirs, for themselves alone."""
     from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
     from ouroboros.tool_policy import initial_tool_schemas
     from ouroboros.tools.registry import ToolRegistry
@@ -728,13 +726,35 @@ def test_a_restored_start_whose_tools_the_restore_migrates_files_no_cold_sample_
     _instance(monkeypatch, _exact(lambda _payload: counted.append(1) or 30_000))
     evidence = SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=80_000,
                                source="published_server_arguments", source_id="local")
-    build_context_fit_plan(env, core, task, preferred_mode="nano", tool_schemas=current,
-                           route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "local", "use_local": True},
-                                                              evidence),
-                           tool_registry=registry if saved != "ordinary_start" else None)
-    filed = [row for bucket in ce._read(ce.canonical_evidence_root()).get("token_density", {}).values()
-             for row in bucket.get("pairs", ()) if row.get("source") == ce.LOCAL_START_SOURCE]
-    assert (bool(counted), len(filed)) == ((False, 0) if saved == "before_call_tool" else (True, 1))
+    plan = build_context_fit_plan(env, core, task, preferred_mode="nano", tool_schemas=current,
+                                  route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "local",
+                                                                      "use_local": True}, evidence),
+                                  tool_registry=registry if saved != "ordinary_start" else None)
+    assert (bool(counted), plan.cold_sample is None) == ((False, True) if saved == "before_call_tool" else (True, False))
+    assert not _start_witnesses(tmp_path)
+
+
+def test_a_cold_start_sends_at_the_density_it_planned_with_no_row_before_its_send(routes, monkeypatch, tmp_path):
+    """Council 04.12 (V1, Opus's condition 1, his ``test_zz_rebind_small``): the start's own count travels with its
+    plan to its first send, so the round prices the request at the density the plan chose (1.4495 three times, as
+    the shared row gave it), never the cold 1.0 the store holds before any send; nothing is filed before it."""
+    local, _remote, _foreign = routes
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=0, work=12_000)
+    _instance(monkeypatch, _exact(_uniform([], 1.45), window=80_000), window=80_000)
+    plan = _start(env, core, task, local)()
+    planned = plan.projection("nano").calibration_ratio
+    assert plan.cold_sample[0] == local and planned == pytest.approx(plan.cold_sample[3])
+    seen, real = [], context_measurement.start_density
+
+    def spy(*args, **kwargs):
+        rows = len(_start_witnesses(tmp_path))
+        seen.append((*real(*args, **kwargs), rows))
+        return seen[-1][:2]
+
+    monkeypatch.setattr(context_measurement, "start_density", spy)
+    message, _passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1 and message["content"] == "Reply." and seen and seen[0][2] == 0
+    assert all(density == pytest.approx(planned) and basis == "fresh_route_usage" for density, basis, _rows in seen)
 
 
 def _walks(monkeypatch):
@@ -1014,7 +1034,8 @@ def test_a_cold_own_wake_counts_no_sample_and_sends_its_whole_input_as_the_devel
     assert json.loads(core.user_content_json) in _flat(sent[0]["messages"])  # the whole input, in the sent request
     assert not [kind for kind in passes if "by_source" in kind]
     assert (sent[0]["max_tokens"] == 8_192) == wake  # the reserve after the round's passes; else the count's room
-    assert len(_start_witnesses(tmp_path)) == (0 if wake else 1)
+    assert (plan.cold_sample is None) == wake  # an ordinary start's count is its own; a wake takes none
+    assert {row["source"] for row in _start_witnesses(tmp_path)} <= {"dispatch_usage"}  # only a send files
     assert (plan.projection("nano").calibration_ratio == 1.0) == wake
 
 
@@ -1035,8 +1056,8 @@ def test_a_cold_own_wake_under_a_configured_claude_name_prices_its_start_as_the_
     assert len(sent) == 1 and message["content"] == "Reply."
     if wake:  # the readable pointer with the reply #4662's round leaves it, as on the development branch
         assert "[Exact task input source]" in _flat(sent[0]["messages"]) and sent[0]["max_tokens"] == 20_000
-    [sample] = _start_witnesses(tmp_path) or [None]
-    density = sample and sample["prompt_tokens"] / (sample["prompt_chars"] / 4)
+    sample = plan.cold_sample
+    density = sample and sample[3]
     assert (sample is None) == wake  # an ordinary start's cold count prices it; a wake's start takes none
     assert plan.projection("nano").calibration_ratio == pytest.approx(4 / 2.7 if wake else density)
 
@@ -1075,9 +1096,9 @@ def test_an_accepted_wakes_density_crosses_its_routes_new_spelling_as_on_the_dev
     filed = {key for key, entry in ce._read(tmp_path)["token_density"].items()
              if any(pair.get("source") == "dispatch_usage" and pair.get("route_fp") == old for pair in entry["pairs"])}
     assert filed == {ASTRA if wake else "local-model"}  # the configured name's bucket, or the lane's
-    counted = [pair for pair in _start_witnesses(tmp_path) if pair["route_fp"] == new]
-    assert len(counted) == (not wake)  # an ordinary start under the new spelling counts its own request
-    own = counted[0]["prompt_tokens"] / (counted[0]["prompt_chars"] / 4) if counted else None
+    assert (plan.cold_sample is not None) == (not wake)  # an ordinary start under the new spelling counts its own
+    assert plan.cold_sample is None or plan.cold_sample[0] == new
+    own = plan.cold_sample and plan.cold_sample[3]
     accepted = round(estimate * density) / estimate  # the settled request's own density, before the update
     assert plan.projection("nano").calibration_ratio == pytest.approx(accepted if wake else own)
 
@@ -1300,6 +1321,9 @@ def test_a_view_its_count_admitted_whose_send_is_refused_goes_out_with_the_exact
     _instance(monkeypatch, measure, window=80_000)
     plan = _start(env, core, task, local)()
     assert plan.projection("nano").user_content_json is None and len(counted) == 2  # admitted whole by its count
+    _route, view_kind, size, density = plan.cold_sample  # a send at that density warms the next start (council V1)
+    ce.record_token_density(tmp_path, "local-model", prompt_chars=size * 4, prompt_tokens=round(size * density),
+                            route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind=view_kind)
     _instance(monkeypatch, _exact(lambda _payload: usable + 500, window=80_000), window=80_000)
     rescued = _start(env, core, task, local)().projection("nano")  # the same start, its count over: its own pointer
     assert rescued.user_content_json.startswith('"[Exact task input source]')

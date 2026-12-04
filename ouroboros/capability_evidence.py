@@ -537,8 +537,7 @@ MAIN_DENSITY_BASIS = "bounded_proxy_v2"
 COLD_START_TOKEN_DENSITY = 1.65
 MEASURED_DENSITY_SAFETY_FACTOR = 1.05
 
-_DENSITY_MEMO: Dict[str, Tuple[float, str, int, str]] = {}
-LOCAL_START_SOURCE = "local_start_count"  # a cold start's count (``cold_start_witness``) throttles only another one
+_DENSITY_MEMO: Dict[str, Tuple[float, str, int]] = {}
 
 
 def _density_observation_seq(pair: Dict[str, Any]) -> int:
@@ -580,7 +579,6 @@ def record_token_density(
     route_fp: str = "",
     basis: str = "raw",
     view_kind: str = "",
-    covers: Optional[int] = None,
 ) -> None:
     """Persist one timestamped raw witness, best-effort and write-throttled.
 
@@ -588,8 +586,6 @@ def record_token_density(
     pre-fix rows), the retired "bounded_proxy" or ``MAIN_DENSITY_BASIS`` (the
     fit estimator's own count, system included). The row carries it so two
     bases can never be silently mixed again by a later "unification".
-    ``covers``: the estimate this witness is taken for; a newer one the resolver
-    could not compare with it (``resolve_main_token_density``) throttles nothing.
     """
     fp = str(fingerprint or "").strip()
     route = str(route_fp or "").strip()
@@ -603,15 +599,11 @@ def record_token_density(
     # upgraded store (final-lane finding, probe-reproduced).
     memo_key = f"{drive_root}\0{fp}\0{route}\0{basis}\0{view_kind}"
     memo = _DENSITY_MEMO.get(memo_key)
-
-    def throttled(known, observed_at, chars, witness_source):  # the newest witness, memoized or stored, keeps this out
-        return (_age_seconds(observed_at) < _TOKEN_DENSITY_FRESH_SEC
-                and abs(density - known) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known
-                and int(prompt_chars) / 2 <= chars <= int(prompt_chars) * 2
-                and (covers is None or covers / 2 <= chars / 4 <= covers * 2)
-                and (witness_source != LOCAL_START_SOURCE or source == LOCAL_START_SOURCE))
-
-    if memo and throttled(*memo):
+    if (
+        memo and _age_seconds(memo[1]) < _TOKEN_DENSITY_FRESH_SEC
+        and abs(density - memo[0]) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * memo[0]
+        and int(prompt_chars) / 2 <= memo[2] <= int(prompt_chars) * 2
+    ):
         return
     try:
         with _store_transaction(drive_root):
@@ -635,11 +627,16 @@ def record_token_density(
                 key=lambda item: (*_density_recency_key(item[1]), item[0]),
                 default=(0, None),
             )[1]
-            witness = newest and (_density_of(newest.get("prompt_chars"), newest.get("prompt_tokens")),
-                                  str(newest.get("observed_at") or ""), int(newest["prompt_chars"]),
-                                  str(newest.get("source") or ""))
-            if witness and throttled(*witness):
-                _DENSITY_MEMO[memo_key] = witness
+            known = _density_of(
+                (newest or {}).get("prompt_chars"), (newest or {}).get("prompt_tokens"),
+            )
+            if (
+                newest is not None
+                and _age_seconds(str(newest.get("observed_at") or "")) < _TOKEN_DENSITY_FRESH_SEC
+                and abs(density - known) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known
+                and int(prompt_chars) / 2 <= int(newest["prompt_chars"]) <= int(prompt_chars) * 2
+            ):
+                _DENSITY_MEMO[memo_key] = (known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]))
                 return
             observed_at = utc_now_iso()
             observation_seq = max(
@@ -676,7 +673,7 @@ def record_token_density(
             ][:_TOKEN_DENSITY_MAX_PAIRS - 1]
             store[fp] = {"pairs": [*other_views, densest, *newest_rest]}
             if _save(drive_root, data):
-                _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars), str(source or ""))
+                _DENSITY_MEMO[memo_key] = (density, observed_at, int(prompt_chars))
     except Exception:
         log.debug("record_token_density failed", exc_info=True)
 

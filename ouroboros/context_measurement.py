@@ -183,19 +183,21 @@ def local_route_fps(store: Dict[str, Any], model_id: Any) -> frozenset:
 
 
 def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, local: Any = None,
-                       sendable: Optional[int] = None) -> str:
-    """The witness bucket a start resolves ``route_fp`` in, after a cold local start's one count of what it sends.
+                       sendable: Optional[int] = None) -> Optional[Tuple[str, str, int, float]]:
+    """A cold local start's private count of what it sends: ``(route_fp, view_kind, size, density)``, or None.
 
     ``local`` is a start's ``(route, forms, usable)``: ``forms.rows(mode, texts)`` renders its uncut request in a
     mode (``texts``: the story and room the memory view stands in, one-letter markers without), ``forms.schemas(mode)``
     its tools, ``forms.core`` its capture, ``forms.preferred`` and ``forms.effort`` its mode and effort, ``forms.registry``
-    its tool registry (a restore whose saved tools it migrates, ``continuation_tools._gateway_due``, counts none); ``sendable``
-    the size the start's density then multiplies. A local route's density is the built-in lane's own, never the
-    configured cloud model's. With no fresh witness at that size the instance counts, once and without generating
-    (a busy slot or a server that cannot count leaves the start cold, as before), the frame the walk will send: the
-    preferred mode, or the next lower one whose request without memory the window holds, with its story and room up
-    to ``sendable`` (chars/4 under-counts Cyrillic, code and JSON; owner 15.11 and 28.11: the minimum Nano view is
-    priced by an exact count on this computer). The count becomes the route's ordinary witness at that size. Nothing
+    its tool registry (a restore whose saved tools it migrates, ``continuation_tools._gateway_due``, counts none); ``sendable`` the size the start's density then multiplies. A
+    local route's density is the built-in lane's own, never the configured cloud model's. With no fresh witness at
+    that size the instance counts, once and without generating (a busy slot or a server that cannot count leaves the
+    start cold, as before), the frame the walk will send: the preferred mode, or the next lower one whose request
+    without memory the window holds, with its story and room up to ``sendable`` (chars/4 under-counts Cyrillic, code
+    and JSON; owner 15.11 and 28.11: the minimum Nano view is priced by an exact count on this computer). The count is
+    this start's own fact, kept on ``forms.cold_sample`` and carried by its plan to its first send (``start_density``);
+    no other start reads it (council 04.12, four of four: r31-r34 found a count of a request the send did not carry
+    reaching a second start through the shared store). Only a send's own count is filed (``context_anchor``). Nothing
     is asked for a request with images (the server counts their placeholders), for one too small to be recorded or
     too small for the resolver to compare with ``sendable``, or while the server's slot is busy or an owner's
     limit of zero or less leaves no queue to wait in. The sample it renders and counts is advice beside the build,
@@ -205,33 +207,44 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     owner 02.12; Astra r19: a sample's density priced the wake's whole request of another make-up)."""
     route, forms, usable = local or ({}, None, None)
     if str((route or {}).get("provider") or "") != "local" or view_kind in TARGET_DENSITY_VIEWS:
-        return density_model((route or {}).get("provider"), model, view_kind)
+        return None
     try:
         with calibration():
-            _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)
+            return _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)
     except Exception:  # a count is advice: the start keeps its estimate
-        pass
-    return LOCAL_DENSITY_MODEL
+        return None
 
 
-def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable) -> None:
-    from ouroboros.capability_evidence import (
-        _TOKEN_DENSITY_MIN_CHARS, LOCAL_START_SOURCE, MAIN_DENSITY_BASIS, record_token_density,
-        resolve_main_token_density,
-    )
+def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind: Any, size: Optional[int],
+                  sample: Any = None) -> Tuple[float, str]:
+    """A start's density at ``size``: the newest comparable witness its bucket (``density_model``) holds, else its own
+    private count (``cold_start_witness``) of this route and view at a comparable size, else that bucket's cold estimate,
+    never another route's measurement."""
+    from ouroboros.capability_evidence import resolve_main_token_density
+
+    resolved = resolve_main_token_density(root, route_fp, density_model(provider, model, view_kind),
+                                          estimate_tokens=size, view_kind=view_kind)
+    if resolved[1] != "cold_estimate":
+        return resolved
+    if sample and tuple(sample[:2]) == (route_fp, view_kind) and size and size / 2 <= sample[2] <= size * 2:
+        return float(sample[3]), "fresh_route_usage"
+    return resolved
+
+
+def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable):
+    from ouroboros.capability_evidence import _TOKEN_DENSITY_MIN_CHARS, _density_of
 
     if not route_fp or forms is None or not sendable or sendable * 4 < _TOKEN_DENSITY_MIN_CHARS:
-        return  # an observation this small is never recorded, so every start would ask again
+        return None  # an observation this small is never recorded, so every start would ask again
     from ouroboros.continuation_tools import _gateway_due
 
     registry = getattr(forms, "registry", None)  # a planning start's (``build_context_fit_plan``)
     saved = None if registry is None else (forms.core.held_note_resume or {}).get("tool_schemas")
     if saved is not None and _gateway_due(registry, saved, forms.preferred):
-        return  # Astra r33: the restore adopts the current catalog before its send; the saved set is never sent
-    resolved = resolve_main_token_density(root, route_fp, LOCAL_DENSITY_MODEL, estimate_tokens=sendable,
-                                          view_kind=view_kind)
-    if resolved[1] != "cold_estimate":
-        return  # warm at the size the start consumes
+        return None  # Astra r33: the restore adopts the current catalog before its send; the saved set is never sent
+    known = getattr(forms, "cold_sample", None)
+    if start_density(root, route_fp, "local", "", view_kind, sendable, known)[1] != "cold_estimate":
+        return known  # warm at the size the start consumes
     shown = []
 
     def sample():  # rendered once the slot is held (Astra r13): a busy server's start renders no story or room for it
@@ -240,15 +253,16 @@ def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable) -> Non
         if rows is None or messages_carry_native_images(rows) or chars < _TOKEN_DENSITY_MIN_CHARS:
             return None
         if not sendable / 2 <= (chars + 3) // 4 <= sendable * 2:
-            return None  # a witness the resolver could not compare at ``sendable`` would be asked for on every start
+            return None  # a count the resolver could not compare at ``sendable`` would be asked for on every start
         return rows, schemas
 
     exact = _instance_count(sample, None, effort=forms.effort,  # its schemas are the sample's, rendered with it
                             role=getattr(forms, "model_role", "main"))
-    if exact > 0:  # ``covers``: an older witness of another size keeps no newer one out
-        record_token_density(root, LOCAL_DENSITY_MODEL, prompt_chars=(shown[0][2] + 3) // 4 * 4, prompt_tokens=exact,
-                             source=LOCAL_START_SOURCE, route_fp=route_fp, basis=MAIN_DENSITY_BASIS,
-                             view_kind=view_kind, covers=int(sendable))
+    size = (shown[0][2] + 3) // 4 if exact > 0 else 0
+    if exact > 0 and (density := _density_of(size * 4, exact)) > 0:
+        forms.cold_sample = (route_fp, view_kind, size, density)
+        return forms.cold_sample
+    return None
 
 
 def _cold_start_sample(forms, usable, sendable):
@@ -764,7 +778,7 @@ def measure_main_fit(
     whole candidate; the reclaim goal, the reply and tool delivery are sized without a directly required
     handbook (``required_book_addition``), which only the capacity deficit charges, beside that reply.
     """
-    from ouroboros.capability_evidence import canonical_evidence_root, is_known, resolve_main_token_density
+    from ouroboros.capability_evidence import canonical_evidence_root, is_known
     from ouroboros.context_budget import (
         OWNER_LOW_TARGET_TOKENS, OWNER_NANO_TARGET_TOKENS, context_mode_limits, main_reply_ceiling, main_reply_may_grow,
         reply_allowance_tokens,
@@ -777,9 +791,8 @@ def measure_main_fit(
     density, basis = ((1.0, "cold_estimate") if plan.window_basis == "estimator" else
                       (float(refused_density), "refused_input") if refused_density else
                      (float(anchor.density), "fresh_route_usage") if anchor is not None else
-                      resolve_main_token_density(canonical_evidence_root(), plan.route_fp,
-                                                 density_model(plan.provider, plan.model, plan.view_kind),
-                                                 estimate_tokens=raw_input, view_kind=plan.view_kind))
+                      start_density(canonical_evidence_root(), plan.route_fp, plan.provider, plan.model,  # its own count
+                                    plan.view_kind, raw_input, getattr(plan, "cold_sample", None)))
     # The anchor carries its accepted U: a send's image preparation stays counted, never priced twice.
     price = anchor.measure if anchored else lambda raw: math.ceil(raw * density)
     estimated_input = price(raw_input)
