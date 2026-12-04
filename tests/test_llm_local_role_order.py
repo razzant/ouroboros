@@ -877,6 +877,105 @@ def test_a_refusal_that_shows_generation_or_names_another_cause_earns_no_second_
     assert len(posts) == 1 and not local_role_order._records
 
 
+@pytest.mark.parametrize("second", ["no code", "a code that is a word", "code 200", "four output tokens"])
+def test_an_error_body_without_a_status_lets_the_first_refusal_out_unless_it_carries_output(
+        tmp_path, monkeypatch, install_http, data_root, second):  # noqa: F811
+    """An HTTP 200 answering the alternating copy whose error body names no integer status is that copy's refusal in
+    another form: the first refusal goes out with its own receipt. The same body with output goes out itself, with
+    the receipt of the send that produced it and typed as no same-request retry (Astra, r2 C7)."""
+    import openai
+
+    from ouroboros.loop_llm_call import classify_llm_exception
+    from tests.test_physical_candidate_capture import _final_rows
+
+    rows = _first_request(tmp_path, monkeypatch)
+    error = {"type": "invalid_request_error", "message": "second refusal",
+             **({"a code that is a word": {"code": "invalid_request_error"}, "code 200": {"code": 200}}.get(second, {}))}
+    body = {"error": error, **({"usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24}}
+                               if second == "four output tokens" else {})}
+    posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(400, json=ROLES) if n == 1 else
+                        httpx.Response(200, json=body))
+    with ua.usage_scope(_scope(data_root)), pytest.raises(Exception) as caught:
+        _send(rows)
+    attempts = [row["attempt_id"] for row in _final_rows(data_root)]
+    capture = getattr(caught.value, "physical_attempt_capture", None)
+    assert len(posts) == len(attempts) == 2 and not local_role_order._records
+    if second == "four output tokens":
+        assert "second refusal" in str(caught.value) and capture.attempt_id == attempts[1]
+        assert classify_llm_exception(caught.value).retry_same_request is False
+    else:
+        assert isinstance(caught.value, openai.BadRequestError) and "roles must alternate" in str(caught.value)
+        assert capture.attempt_id == attempts[0] and "second refusal" in str(caught.value.__cause__)
+
+
+@pytest.mark.parametrize("case", ["error.param is a path", "a 429 inside an HTTP 400", "a 503 status_code inside"])
+def test_structured_error_fields_name_their_cause_and_never_raise_their_own_error(
+        tmp_path, monkeypatch, install_http, data_root, case):  # noqa: F811
+    """``error.param`` that is not a string is no reply budget and raises no ``TypeError``: the refusal is a template's
+    and gets its repair; an integer ``code`` or ``status_code`` inside the error object that names another cause (a
+    rate limit, an unavailable server) earns no second send (Astra, r2 major 6)."""
+    import openai
+
+    rows = _first_request(tmp_path, monkeypatch)
+    error = {"error.param is a path": {"code": 400, "type": "invalid_request_error", "param": ["messages", 1, "role"],
+                                       "message": "stub"},
+             "a 429 inside an HTTP 400": {"code": 429, "message": "stub"},
+             "a 503 status_code inside": {"status_code": 503, "message": "stub"}}[case]
+    posts = _strict_v1(install_http, monkeypatch, lambda n: (400, {"error": error}))
+    with pytest.raises(openai.APIStatusError) as refused:
+        _send(rows)
+    assert len(posts) == (2 if case.startswith("error.param") else 1) and _status_of(refused.value) == 400
+
+
+def test_a_refusal_whose_usage_counts_only_the_prompt_gets_its_repair(tmp_path, monkeypatch, install_http,
+                                                                      data_root):  # noqa: F811
+    """A strict template's refusal whose usage counts the prompt and no output (llama.cpp answers so: prompt_tokens
+    100, completion_tokens 0) showed no generation: the alternating copy is sent and the template prints the system
+    text and the person's words (Astra, r2 M5, Mistral Small 3.2's template)."""
+    error, render = _renderer(STRICT)
+    rows = [{"role": "system", "content": "SYSTEM-R2"}, {"role": "user", "content": "OWNER-R2"}]
+    shown = []
+
+    def answer(n):
+        try:
+            shown.append(render(posts[n - 1]["messages"], posts[n - 1].get("tools")))
+        except error as refusal:
+            return httpx.Response(400, json={"error": {"code": 400, "type": "invalid_request_error",
+                                                       "message": str(refusal)},
+                                             "usage": {"prompt_tokens": 100, "completion_tokens": 0,
+                                                       "total_tokens": 100}})
+        return None
+
+    posts = _v1_replies(install_http, monkeypatch, answer)
+    message, _usage = _send(rows)
+    assert len(posts) == 2 and message["content"] == "ok"
+    assert "SYSTEM-R2" in shown[0] and "OWNER-R2" in shown[0]
+
+
+@pytest.mark.parametrize("facts", ["content", "thinking", "a call", "eval_count", "prompt_eval_count alone"])
+def test_native_ollamas_own_output_facts_in_an_error_body_are_generation(monkeypatch, install_http, data_root,
+                                                                         tmp_path, facts):  # noqa: F811
+    """Native Ollama names its output in its own fields: a non-empty ``message.content``, ``thinking`` or
+    ``tool_calls``, or a positive ``eval_count`` in an error body show the answer began, so no second send; a body
+    that counts only the prompt (``prompt_eval_count``) gets the repair (Astra, r2 C3)."""
+    rows = _first_request(tmp_path, monkeypatch)
+    said = {"content": {"message": {"role": "assistant", "content": "partial"}},
+            "thinking": {"message": {"role": "assistant", "content": "", "thinking": "so"}},
+            "a call": {"message": {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "get_value", "arguments": {}}}]}},
+            "eval_count": {"eval_count": 4}, "prompt_eval_count alone": {"prompt_eval_count": 25}}[facts]
+    server = OllamaHTTP(template_source="gguf_chat_template", reply=lambda body: completed() if len(server.posts) > 1
+                        else httpx.Response(500, json={"error": "runtime failure", **said}))
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    if facts == "prompt_eval_count alone":
+        _send(rows)
+    else:
+        with pytest.raises(Exception):
+            _send(rows)
+    assert len(server.posts) == (2 if facts == "prompt_eval_count alone" else 1)
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_a_second_send_that_began_its_answer_surfaces_its_own_failure(tmp_path, monkeypatch, install_http, data_root,
                                                                       asynchronous):  # noqa: F811

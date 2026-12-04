@@ -111,21 +111,41 @@ def _states_size(error: BaseException) -> bool:
     return is_size_refusal(error, any_status=True) or size_refusal.from_exception(error) is not None
 
 
+def _output(body: Any) -> bool:
+    """Whether a received body (an answer, an error body, a stream's frame) carries the model's output: text, a call
+    or reasoning (``choices``, ``output``, ``content``, native Ollama's ``message``), a count of output above zero
+    (completion, output or reasoning tokens, native Ollama's ``eval_count``), a declared cost. Never usage that counts
+    input alone: a template refuses after the server counted the prompt."""
+    from ouroboros._usage_response import _refusal_price
+
+    if not isinstance(body, dict):
+        return False
+    usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+    details = [usage.get(key) for key in ("completion_tokens_details", "output_tokens_details")]
+    counts = [usage.get("completion_tokens"), usage.get("output_tokens"), body.get("eval_count"),
+              *(detail.get("reasoning_tokens") for detail in details if isinstance(detail, dict))]
+    said = [choice.get("message") or choice.get("delta") for choice in body.get("choices") or () if isinstance(choice, dict)]
+    return (any(type(count) in (int, float) and count > 0 for count in counts) or bool(body.get("output") or body.get("content"))
+            or any(isinstance(row, dict) and any(value for key, value in row.items() if key != "role")
+                   for row in (*said, body.get("message"))) or bool(_refusal_price(usage, body.get("total_cost_usd")).total))
+
+
 def _generated(error: BaseException) -> bool:
-    """Whether the refused attempt shows generation, read as ``_usage_response.refusal_conflicts`` reads work: the
-    receipt's output facts, the stream's frames before its error (their usage), the received body (its usage, an
-    answer, a call). Not that check's billing rules: a template refusal's capture is unresolved, and a stream frame
-    names a code its HTTP 200 does not, so they would hold every template refusal for work."""
-    from ouroboros._usage_response import _reply_shows_work, refusal_body_conflicts, refusal_failure_payload
+    """Whether the refused attempt shows generation: the receipt's output facts, the stream's frames before its error,
+    the received body or its error object (``_output``). Not ``_usage_response.refusal_conflicts``'s billing rules:
+    a template refusal's capture is unresolved, its usage counts the prompt, and a stream frame names a code its HTTP
+    200 does not, so they would hold every template refusal for work."""
+    from ouroboros._usage_response import refusal_failure_payload
 
     receipt = getattr(error, "stream_receipt", None)
     receipt = receipt if isinstance(receipt, dict) else {}
     if receipt.get("model_output_received") or receipt.get("refusal_prior_work") or receipt.get("generation_conflict"):
         return True
     prior = getattr(error, "stream_prior_usage", None)
+    body = refusal_failure_payload(error)
+    inner = body.get("error") if isinstance(body, dict) else None
     frames = prior if prior is not None else ({"usage": getattr(error, "stream_usage", None)},)
-    return refusal_body_conflicts(refusal_failure_payload(error)) or any(
-        _reply_shows_work(frame) for frame in frames if isinstance(frame, dict))
+    return any(_output(frame) for frame in (body, inner, *frames))
 
 
 def _framed(error: BaseException) -> bool:
@@ -147,19 +167,22 @@ def _refused_without_output(error: BaseException) -> bool:
     framed = _framed(error)
     if getattr(error, "stream_incomplete", False) and not framed:
         return False
-    status = _status(error)
-    return type(status) is int and (framed or 400 <= status < 600)
+    status = _status(error)  # an HTTP 200 whose body is an error (``body_refusal``) may name no status
+    return type(status) is int and (framed or 400 <= status < 600) or getattr(error, "response_body_error", False)
 
 
 def _other_cause(error: BaseException) -> bool:
-    """Whether the error's structured fields name a cause the turn order is not: the reply budget (``error.param``)
-    or a typed limit of the account or server (``error.type``/``code``), in an HTTP 200 stream frame too."""
+    """Whether the error's structured fields name a cause the turn order is not: the reply budget (``error.param``),
+    a typed limit of the account or server (``error.type``/``code``), or an inner status no template refusal has
+    (``code``/``status_code``, a 429 inside an HTTP 400), in an HTTP 200 stream frame too."""
     from ouroboros._usage_response import refusal_failure_payload
 
     body = refusal_failure_payload(error)
     inner = body.get("error", body) if isinstance(body, dict) else None
-    return isinstance(inner, dict) and (inner.get("param") in _REPLY_BUDGET_PARAMS or any(
-        isinstance(inner.get(key), str) and inner[key] in _OTHER_CAUSE_TYPES for key in ("type", "code")))
+    return isinstance(inner, dict) and (
+        isinstance(inner.get("param"), str) and inner["param"] in _REPLY_BUDGET_PARAMS
+        or any(isinstance(inner.get(key), str) and inner[key] in _OTHER_CAUSE_TYPES for key in ("type", "code"))
+        or any(type(inner.get(key)) is int and inner[key] in _NOT_TEMPLATE_REFUSALS for key in ("code", "status_code")))
 
 
 def refused_before_generation(error: BaseException) -> bool:
@@ -246,12 +269,16 @@ def role_order_unlearned(target: Dict[str, Any], first: BaseException, second: B
 
 def body_refusal(response: Any, error: Dict[str, Any]) -> BaseException:
     """An HTTP 200 whose body is an error (``error``, the provider body error) as the exception a refusal is, for
-    ``role_order_unlearned``: the alternating copy's second refusal in another form."""
+    ``role_order_unlearned``: the alternating copy's second refusal in another form, with that send's own receipt.
+    A body that carries output goes out itself (``_generated``), typed as a verdict no same-request retry repeats."""
     from ouroboros._usage_response import _plain
+    from ouroboros.usage_accounting import last_physical_attempt_capture
 
     refused = RuntimeError(str(error.get("message") or "The server answered with an error"))
     refused.status_code, refused.body = error.get("status_code", error.get("code")), _plain(response)
     refused.response, refused.response_body_error = response, True
+    refused.physical_attempt_capture = last_physical_attempt_capture()  # the second send's, settled with this body
+    refused.stream_rejected = _generated(refused)  # ``loop_llm_call.classify_llm_exception``: no same-request repeat
     return refused
 
 
