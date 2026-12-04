@@ -521,7 +521,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
         version = {'live_conversation': '0.1.51', 'grok_realtime': '0.1.20', 'gemini_live': '0.1.25', 'openai_realtime': '0.1.15',
-                   'unix_computer_use': '0.9.3'}.get(name, '0.1.1')
+                   'unix_computer_use': '0.9.4'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
         assert compute_content_hash(installed) != previous_hash
@@ -534,7 +534,9 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             paths += ["live.py"]
         elif name == "unix_computer_use":
             # The input program, capture mixin, and the native helpers loaded by path.
-            paths += ["input_events.js", "paste_chord.js", "remote.py", "capture.py", "macos_capture.py", "macos_native.py"]
+            paths += ["input_events.js", "paste_chord.js", "remote.py", "capture.py", "macos_capture.py", "macos_native.py",
+                      "window_session_server.py", "macos_stream.py", "macos_window_input.py", "macos_route.py",
+                      "macos_cursor.py"]
         for path in paths:
             assert (installed / path).read_bytes() == (repo / "skills" / name / path).read_bytes()
     assert all((state / path).read_bytes() == value for path, value in retained.items())

@@ -1,26 +1,9 @@
-"""MCP stdio server: one capture-only ScreenCaptureKit session of one exact macOS window, for the calling task.
+"""Task-owned MCP stdio server for one exact macOS window.
 
-Declared in SKILL.md (``optional_mcp_servers``, ``task_session: true``, ``runtime: agent_python``) and connected by the owner
-through Connect tools. The host starts one process for a task loop's first call, as
-``<agent python> -I -B window_session_server.py``, keeps it for that loop's later calls and ends it with the loop
-(``ouroboros/mcp_task_session.py``); no other lifetime exists here. Listing tools and starting touch nothing
-native: PyObjC and ScreenCaptureKit are reached by ``begin`` alone, and off macOS 14+ every ``begin`` is a typed
-refusal. While a session is held, every jobless moment between calls gives it one bounded window-server look
-(``idle_check``) — and proven destruction its single native stop — so a destroyed window's capture does not
-outlive the last call; with no session held an idle moment does nothing and touches nothing native.
-
-Tools (``macos_stream.WindowSessions`` holds their contract): ``begin`` selects one window once and starts its
-stream, ``frame`` returns the latest complete image as MCP ``ImageContent`` beside one JSON object of facts,
-``release`` ends the session. A result is an error result exactly when its facts say ``ok`` is not true. Images are
-capture-only: no observation id, no display mapping, nothing an input tool may use.
-
-Threads. ScreenCaptureKit is used from the process's main thread, the thread the one-shot helper was proved on, so
-the main thread runs the tools one at a time (``MainThread``), services its run loop while one of them waits and
-spends its jobless moments on the session's idle look. The MCP protocol runs on a second thread and hands each call
-over. When the host closes stdin the protocol ends; the main thread then asks the stream to stop within a bound and
-the process exits without interpreter teardown, also when that stop or anything before it raised. An idle look
-already under way — bounded by one stop budget — finishes before the close is taken, so the exit can lag by that
-bound; a killed process ends its stream too: the stream belongs to the process.
+The skill's Connect declaration binds the installed entry to the agent's Python under -I -B.
+Discovery touches no Apple frameworks. The protocol thread admits jobs while the main
+thread owns ScreenCaptureKit, AppKit and every effect. EOF closes admission before queued
+jobs can post. Shutdown hides the cursor and gives native capture one bounded stop.
 """
 
 from __future__ import annotations
@@ -28,6 +11,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -48,7 +32,9 @@ INSTRUCTIONS = (
     "nothing restarts by itself. When the window is confirmed gone, this session serves no more images and "
     "asks macOS to stop capture. The window_gone and stream_stopped refusals carry "
     "cleanup: confirmed is true only from a native answer or the stream's own end, and an unconfirmed stop is "
-    "release's to retry. The images carry no input coordinates: act through element_act or a mapped screenshot."
+    "release's to retry. Capture-only images carry no input coordinates. Only begin(input=true) can enable "
+    "addressed left clicks when a receiver-qualified route is available. Use the click_frame and pixel coordinates "
+    "from the latest served PNG. Dispatch alone does not confirm an effect. Observe after an uncertain dispatch."
 )
 _WINDOW = {"type": ["integer", "string"], "description": "Positive integer window_id or exact title string, as window_list prints them"}
 TOOLS: tuple[dict[str, Any], ...] = (
@@ -58,7 +44,9 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "while a session is held, when the window is not exactly one, or without the Screen Recording "
                     "grant (nothing is asked). Returns facts, no image.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["app", "window"],
-                     "properties": {"app": {"type": "string"}, "window": _WINDOW}}},
+                     "properties": {"app": {"type": "string"}, "window": _WINDOW,
+                                    "input": {"type": "boolean", "default": False,
+                                              "description": "Opt in to addressed left click if qualified."}}}},
     {"name": "frame",
      "description": "The session's latest complete image with its facts (seq, frame_age_ms, stream.last_report). With "
                     "after_seq, only a newer image is sent; wait_ms (at most 10000) waits for one. No image when the "
@@ -66,6 +54,11 @@ TOOLS: tuple[dict[str, Any], ...] = (
      "inputSchema": {"type": "object", "additionalProperties": False,
                      "properties": {"after_seq": {"type": "integer", "minimum": 0},
                                     "wait_ms": {"type": "integer", "minimum": 0, "default": 0}}}},
+    {"name": "click",
+     "description": "Send one addressed left click only in an input-enabled session. Use click_frame and "
+                    "top-left pixel coordinates in its served PNG. Observe the window to confirm an effect.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["click_frame", "x", "y"],
+                     "properties": {"click_frame": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}}}},
     {"name": "release",
      "description": "End the window session and its stream; safe to call without one. If the stop is not confirmed, "
                     "call it again: no other session can begin until it is.",
@@ -84,12 +77,15 @@ def load_stream() -> Any:
     return module
 
 
-def dispatch(sessions: Any, name: str, arguments: Any) -> tuple[dict[str, Any], bytes | None]:
+def dispatch(sessions: Any, name: str, arguments: Any, cancelled: Callable[[], bool] = lambda: False) -> tuple[dict[str, Any], bytes | None]:
     """One tool call on the main thread -> (facts, png or None); nothing raised leaves here."""
     if name not in {tool["name"] for tool in TOOLS}:
         return {"ok": False, "reason": "unknown_tool", "error": f"no tool {name!r}"}, None
     try:
-        return getattr(sessions, name)(arguments if arguments is not None else {})
+        args = arguments if arguments is not None else {}
+        if name in ("click", "frame"):
+            return getattr(sessions, name)(args, cancelled)
+        return getattr(sessions, name)(args)
     except Exception as exc:  # noqa: BLE001 - the model reads the failure; the server and its session stay
         return {"ok": False, "reason": "server_error", "error": f"{type(exc).__name__}: {exc}"}, None
 
@@ -102,18 +98,26 @@ class MainThread:
     flight. Jobs always take precedence over the next idle moment, and an ``idle`` that raises is reported on
     stderr and ends neither the loop nor the process."""
 
-    def __init__(self, idle: Callable[[], None] | None = None, idle_s: float = 0.0) -> None:
+    def __init__(self, idle: Callable[[], None] | None = None, idle_s: float | Callable[[], float] = 0.0) -> None:
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._idle, self._idle_s = idle, idle_s
+        self.closing = threading.Event()
+        self._admission = threading.Lock()
 
     def call(self, work: Callable[[], Any]) -> Any:
         """Run ``work`` on the main thread and return its result (from any other thread)."""
         future: concurrent.futures.Future = concurrent.futures.Future()
-        self._jobs.put((work, future))
+        with self._admission:
+            if self.closing.is_set():
+                return _cancelled()
+            self._jobs.put((work, future))
         return future.result()
 
     def close(self) -> None:
-        self._jobs.put(None)
+        with self._admission:
+            if not self.closing.is_set():
+                self.closing.set()
+                self._jobs.put(None)
 
     def run(self) -> None:
         """Serve calls until ``close``; a waiting main thread costs nothing."""
@@ -123,7 +127,7 @@ class MainThread:
                 return
             work, future = job
             try:
-                future.set_result(work())
+                future.set_result(_cancelled() if self.closing.is_set() else work())
             except BaseException as exc:  # noqa: BLE001 - the caller is waiting on this future
                 future.set_exception(exc)
                 if not isinstance(exc, Exception):
@@ -132,10 +136,11 @@ class MainThread:
     def _next_job(self) -> Any:
         """The next job, or ``None`` at ``close``; a jobless moment runs the idle look, if one is set."""
         while True:
-            if self._idle is None or self._idle_s <= 0:
+            idle_s = self._idle_s() if callable(self._idle_s) else self._idle_s
+            if self._idle is None or idle_s <= 0:
                 return self._jobs.get()
             try:
-                return self._jobs.get(timeout=self._idle_s)
+                return self._jobs.get(timeout=idle_s)
             except queue.Empty:
                 try:
                     self._idle()
@@ -143,8 +148,13 @@ class MainThread:
                     traceback.print_exc()
 
 
-def build_server(call: Callable[[str, Any], tuple[dict[str, Any], bytes | None]]) -> Any:
-    """The MCP server whose tools answer through ``call(name, arguments) -> (facts, png)``."""
+def _cancelled():
+    return {"ok": False, "reason": "cancelled", "dispatch": "not_sent",
+            "error": "The call ended before input was sent."}, None
+
+
+def build_server(call: Callable[[str, Any, threading.Event], tuple[dict[str, Any], bytes | None]]) -> Any:
+    """The MCP server whose tools answer through the main thread with a per-request cancellation signal."""
     import anyio
     import mcp.types as types
     from mcp.server.lowlevel import Server
@@ -157,7 +167,11 @@ def build_server(call: Callable[[str, Any], tuple[dict[str, Any], bytes | None]]
 
     @server.call_tool(validate_input=False)  # WindowSessions validates: one owner, typed refusals
     async def call_tool(name: str, arguments: Any) -> Any:
-        facts, png = await anyio.to_thread.run_sync(call, name, arguments)
+        cancelled = threading.Event()
+        try:
+            facts, png = await anyio.to_thread.run_sync(call, name, arguments, cancelled, abandon_on_cancel=True)
+        finally:
+            cancelled.set()
         content: list[Any] = [types.TextContent(type="text", text=json.dumps(facts, ensure_ascii=False))]
         if png is not None and facts.get("image") is True:
             content.append(types.ImageContent(type="image", mimeType="image/png",
@@ -167,15 +181,27 @@ def build_server(call: Callable[[str, Any], tuple[dict[str, Any], bytes | None]]
     return server
 
 
-def serve(call: Callable[[str, Any], tuple[dict[str, Any], bytes | None]]) -> None:
+def serve(call: Callable, close: Callable[[], None]) -> None:
     """Speak MCP over this process's stdio until the host closes stdin."""
     import anyio
     from mcp.server.stdio import stdio_server
 
     server = build_server(call)
 
+    def stdin_line():
+        line = stdin.readline()
+        if not line:  # Signal from the reading thread, before MCP waits for any handlers.
+            close()
+        return line
+
+    async def stdin_lines():
+        while line := await anyio.to_thread.run_sync(stdin_line):
+            yield line
+
+    stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
+
     async def run() -> None:
-        async with stdio_server() as (read, write):
+        async with stdio_server(stdin=stdin_lines()) as (read, write):
             await server.run(read, write, server.create_initialization_options())
 
     anyio.run(run)
@@ -186,23 +212,32 @@ def main() -> int:
 
     sessions = load_stream().WindowSessions()
     # getattr: a stand-in stream module without idle_check keeps working, with no idle looks
-    main_thread = MainThread(idle=getattr(sessions, "idle_check", None), idle_s=IDLE_CHECK_S)
+    main_thread = MainThread(idle=getattr(sessions, "idle_check", None),
+                             idle_s=getattr(sessions, "idle_interval", IDLE_CHECK_S))
     failed: list[bool] = []
+
+    def call(name, arguments, cancelled):
+        def stopped():
+            return cancelled.is_set() or main_thread.closing.is_set()
+
+        return main_thread.call(lambda: _cancelled() if stopped() else dispatch(sessions, name, arguments, stopped))
 
     def protocol() -> None:
         try:
-            serve(lambda name, arguments: main_thread.call(lambda: dispatch(sessions, name, arguments)))
+            serve(call, main_thread.close)
         except BaseException:  # noqa: BLE001 - reported, then the process ends as on a closed stdin
             failed.append(True)
             traceback.print_exc()
         finally:
             main_thread.close()
 
-    threading.Thread(target=protocol, name="mcp-protocol", daemon=True).start()
+    protocol_thread = threading.Thread(target=protocol, name="mcp-protocol", daemon=True)
+    protocol_thread.start()
     try:
         main_thread.run()
     finally:
         sessions.shutdown()
+    protocol_thread.join(timeout=0.1)
     return 1 if failed else 0
 
 

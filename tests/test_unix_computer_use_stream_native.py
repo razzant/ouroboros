@@ -50,6 +50,7 @@ desktop_only = pytest.mark.skipif(not OPT_IN, reason="needs an announced macOS d
 # Names published by window_session_server.py and checked against the installed catalog.
 BEGIN = "begin"
 FRAME = "frame"
+CLICK = "click"
 RELEASE = "release"
 
 FIXTURE = r'''
@@ -306,7 +307,7 @@ def connected_skill(drive, seed_repo, settings, monkeypatch, record_property):
             assert installed["ok"]
             copied = drive / "skills" / "native" / SKILL
             entry = copied.resolve() / "window_session_server.py"
-            source = REPO / "skills" / SKILL
+            source = seed_repo / "skills" / SKILL
             files = [p.relative_to(source) for p in source.rglob("*")
                      if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"]
             assert files and all((copied / p).read_bytes() == (source / p).read_bytes() for p in files)
@@ -366,7 +367,8 @@ def connected_skill(drive, seed_repo, settings, monkeypatch, record_property):
                 wait_for(process.gone)
             record_property("discovery_processes", len(observed))
             record_property("discovery_tool_calls", len(calls))
-            for name, required in ((BEGIN, {"app", "window"}), (FRAME, {"after_seq", "wait_ms"}), (RELEASE, set())):
+            for name, required in ((BEGIN, {"app", "window"}), (FRAME, {"after_seq", "wait_ms"}),
+                                   (CLICK, {"click_frame", "x", "y"}), (RELEASE, set())):
                 qualified = tool(name)
                 assert manager.resolve_tool_name(qualified).status == "callable"
                 assert required <= set(manager.get_tool(qualified)["schema"]["properties"])
@@ -573,7 +575,7 @@ def test_active_capture_loses_stdin(tmp_path, record_property):
             server.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                        "clientInfo": {"name": "window-qa", "version": "1"}})
             server.send("notifications/initialized", notify=True)
-            assert [row["name"] for row in server.send("tools/list")["tools"]] == [BEGIN, FRAME, RELEASE]
+            assert [row["name"] for row in server.send("tools/list")["tools"]] == [BEGIN, FRAME, CLICK, RELEASE]
             producer = capture_server(os.getpid(), REPO / "skills" / SKILL / "window_session_server.py")
             assert producer.pid == server.proc.pid and not pyobjc_mapped(producer)
             _, started = server.tool(BEGIN, {"app": f"pid:{target.pid}", "window": target.title})

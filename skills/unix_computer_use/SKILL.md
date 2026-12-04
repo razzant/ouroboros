@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.9.3
+version: 0.9.4
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -24,7 +24,7 @@ optional_mcp_servers: [{"id": "mac_window_session", "title": "Local Mac window c
 when_to_use: The user asks Ouroboros to inspect a desktop, take a screenshot, act in a named application (click/type/press keys there), drag, or operate a local/explicitly configured remote GUI under human or benchmark supervision.
 model_experience:
   what_model_sees: Desktop tools include bounded AX reads (hierarchy, separate title/description/value/url with a chosen text_limit), local macOS element_act press/set_value without activation or pointer input (optionally followed by a read of the same window in the same call), explicit foreground input, screenshot observation IDs, capture-only images of one exact local macOS window, capabilities and connections. Screenshots auto-attach as images; receipts separate action dispatch, readback, the read after the action and front observations. After the owner connects the window server, `mcp_mac_window_session__begin(app, window)` starts a capture-only stream of that window on the local Mac for this task. `frame` returns the latest MCP image with its sequence and ages. `release` stops the stream.
-  token_effect: When loaded, all 25 tool schemas total about 16K characters; Nano can load tools on demand. Results are compact JSON without dropped fields. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with returned entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review, increasing the material sent to the selected reviewers. The connected window session adds three MCP tool schemas (about 1.4K characters) and its server instructions; each delivered frame is one image of at most 1280x800 with a small JSON object, and `frame(after_seq=...)` sends no image when nothing newer exists.
+  token_effect: When loaded, all 25 tool schemas total about 16K characters; Nano can load tools on demand. Results are compact JSON without dropped fields. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with returned entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review, increasing the material sent to the selected reviewers. The connected window session adds four MCP tool schemas and its server instructions; each delivered frame is one image of at most 1280x800 with a small JSON object, and `frame(after_seq=...)` sends no image when nothing newer exists.
 ---
 
 # Unix Computer Use
@@ -172,7 +172,7 @@ that capture is over. A missing window or image is not confirmation. `release` f
 session slot, retrying an unconfirmed stop. `window.on_screen: false` by itself means neither
 closure nor destruction. A Close button may only hide a window that macOS can still capture.
 
-The images are capture-only, like `screenshot(window=)`: one window's pixels, no
+By default the stream images are capture-only, like `screenshot(window=)`: one window's pixels, no
 `observation_id`, no display mapping (`mapped_input_available: false`), and no input
 tool may use their coordinates; act through `element_act` or a mapped `screenshot`.
 The observer does not retarget input tools. It requires macOS 14+ and the ordinary Screen
@@ -182,6 +182,18 @@ Recording grant. `begin` checks without prompting; without the grant it returns
 with its own indicator; an owner who ends the capture there is reported as
 `user_stopped`. The server holds only the latest frame; each image a task asked for
 is kept by the host with that call's result.
+
+The experimental `begin(app, window, input=true)` requires a receiver-qualified route
+and an existing macOS post-event grant. Without a qualified route, `begin`
+returns `input_unqualified`. An eligible `frame` carries `click_frame` and
+`click_content_rect` within that exact PNG. `click(click_frame, x, y)` takes
+pixels from its top-left and dispatches one left click to the held window.
+Request a fresh frame when the image was dropped or replaced in a tool response.
+If the window was moved or resized, release it and begin again. A dispatch receipt
+does not confirm an effect. Observe the window after an uncertain dispatch before
+acting again. A short-lived Ouroboros marker appears at the mapped click point,
+passes clicks through, and sits just above the target. The window stream captures
+the selected window alone. The input API is limited to left click.
 
 ## Choosing a control path
 

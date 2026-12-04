@@ -34,7 +34,10 @@ ClawHub lands atomically with file hashes: direct review precedes `ensure_skill_
 
 ### Desktop actions and result views
 
-`skills/unix_computer_use/`: macOS quiet AX/exposure/same-window `until_text`, capture-only ScreenCaptureKit exact-window `macos_capture.py`/`macos_stream.py` and local/SSH `paste_chord.js`/`input_events.js` (full targets/grants/receipts: `SKILL.md`).
+`skills/unix_computer_use/`: macOS quiet AX/exposure/same-window `until_text`, ScreenCaptureKit exact-window `macos_capture.py`/`macos_stream.py` (capture-only by default) and local/SSH `paste_chord.js`/`input_events.js` (full targets/grants/receipts: `SKILL.md`). An explicit input-enabled task stream needs a receiver-qualified
+route. `macos_window_input.py` binds one addressed left click to a served PNG, process birth, live window geometry
+and the stream's mapping epoch. `macos_cursor.py` provides a short-lived nonactivating marker, owned by that same
+server. MCP transport closure cancels queued input. A returned down can finish its matching up for the same process.
 
 Composition/`PRODUCER_RESULT_SOURCE_JSON` vs `FULL_RESULT_SOURCE_JSON`: `tools/tool_result.py`, `loop_tool_execution.py`.
 
