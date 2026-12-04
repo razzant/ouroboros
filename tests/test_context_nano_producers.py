@@ -118,7 +118,10 @@ def test_roster_advice_stays_whole_and_skill_legend_factors_exact_repeats(tmp_pa
         # The compact form keeps each skill's purpose and trigger (owner 2.11.2026), tools stay the full form's.
         assert text.count('(behavior, v1, advisory): Skill capability description.') == 8
         assert text.count('  Trigger: When requested.') == 8
-    assert 'ext_skill_0_tool_0' in skills.full_text and 'ext_skill_0_tool_0' not in skills.operative_view
+    # #4818: the tool names live in Connections (Block B); block C's full form keeps a count pointer per skill.
+    pointer = '  Tools: 3 registered tools (listed in Connections)'
+    assert skills.full_text.count(pointer) == 8 and pointer not in skills.operative_view
+    assert all('ext_skill_0_tool_0' not in text for text in (skills.full_text, skills.operative_view))
 
 
 def test_runtime_unrecognized_shapes_remain_whole():
