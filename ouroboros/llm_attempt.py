@@ -1037,12 +1037,9 @@ class _PayloadCachePolicyMixin:
         self._cache_breakpoint_tls.pending = note
         # Report the strongest APPLIED TTL — the value that flows into usage metadata
         # (llm_usage/llm_round events) and prices the write tier. Readers consume this
-        # recorded fact; nothing re-derives an "effective TTL" from the route.
-        if any(str(b["cache_control"].get("ttl") or "") == "1h" for b in breakpoints):
-            return "1h"
-        if any(str(b["cache_control"].get("ttl") or "") == "5m" for b in breakpoints):
-            return "5m"
-        return "default" if breakpoints else None
+        # recorded fact; nothing re-derives an "effective TTL" from the route. Read from
+        # the marks the wire carries, never a gone tool result's stand-in (``_with_gone_tool_marks``).
+        return _applied_payload_cache_ttl(payload)
 
     def _stage_reasoning_pin_disclosure(self, candidate: Dict[str, Any]) -> None:
         """Stage the pin fact on send SUCCESS so it describes the TERMINAL sent

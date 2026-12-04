@@ -283,6 +283,62 @@ def test_the_persons_own_server_keeps_the_hour_a_joined_system_mark_asked_for(ev
                     ("list", ["5m", "5m"], "5m"), ("str", ["5m", "5m"], "5m")], seen
 
 
+def _normalized(messages, base_url):
+    """``(payload, reported ttl)`` of ``messages`` built for ``base_url`` and finalized at send time."""
+    client, target = LLMClient(api_key="unused"), {**_target(), "base_url": base_url}
+    kwargs = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 64, "auto", None,
+                                         copy.deepcopy(TOOLS), skip_capability_fetch=True)
+    return kwargs, client._normalize_payload_cache_ttl(target, kwargs)
+
+
+_MARK, _CALL = {"type": "ephemeral"}, {"id": "c1", "type": "function", "function": {"name": "zeta_tool", "arguments": "{}"}}
+_SYSTEM3 = {"role": "system", "content": [{"type": "text", "text": f"block {index}", "cache_control": dict(_MARK)}
+                                          for index in range(3)]}
+
+
+@pytest.mark.parametrize("base_url", ["https://gateway.example/v1", "http://127.0.0.1:18080/v1"],
+                         ids=["public", "own server"])
+@pytest.mark.parametrize("case", ["four marked parts before an hour-marked result",
+                                  "three system marks, a marked part, a marked result",
+                                  "three system marks, an hour-marked result, a marked tail"])
+def test_a_tool_results_gone_mark_keeps_its_own_slot_after_the_marks_the_wire_carries(evidence_root, monkeypatch,
+                                                                                      case, base_url):
+    """The person's own server is sent tool results as strings (#4691), so their marks leave the wire; each keeps its
+    slot after the marks the send copy carries before it, a marked text part of a user row included, as the list form
+    put it: four marked parts stay as they were (the target, 06e99c41); a marked part keeps its mark under the cap
+    beside three joined system marks; and the reported hour is the wire's own, never the gone mark's stand-in
+    (Astra M4, Neon R2-5 C1 and C2)."""
+    from ouroboros.llm_attempt import _applied_payload_cache_ttl
+
+    monkeypatch.setenv("OUROBOROS_PROMPT_CACHE_TTL", "default")
+    hour = {**_MARK, "ttl": "1h"}
+    turn = [{"role": "assistant", "content": "", "tool_calls": [_CALL]}]
+    messages = {
+        "four marked parts before an hour-marked result": [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": [{"type": "text", "text": f"part {i}", "cache_control": dict(_MARK)}
+                                         for i in range(4)]},
+            *turn, {"role": "tool", "tool_call_id": "c1", "content": "42", "cache_control": hour}],
+        "three system marks, a marked part, a marked result": [
+            _SYSTEM3, {"role": "user", "content": [{"type": "text", "text": "inline", "cache_control": dict(_MARK)}]},
+            *turn, {"role": "tool", "tool_call_id": "c1", "content": "42", "cache_control": dict(_MARK)}],
+        "three system marks, an hour-marked result, a marked tail": [
+            _SYSTEM3, {"role": "user", "content": "u1"}, *turn,
+            {"role": "tool", "tool_call_id": "c1", "content": "42", "cache_control": hour},
+            {"role": "user", "content": "tail", "cache_control": dict(_MARK)}],
+    }[case]
+    kwargs, ttl = _normalized(messages, base_url)
+    own = base_url.startswith("http://127")
+    assert ttl == _applied_payload_cache_ttl(kwargs)
+    if case.startswith("four"):
+        assert [part.get("cache_control") for part in kwargs["messages"][1]["content"]] == [_MARK] * 4
+    elif case.endswith("a marked result"):
+        user = next(row for row in kwargs["messages"] if row["role"] == "user")
+        assert user["content"][0].get("cache_control") == _MARK
+    else:
+        assert ttl == (None if own else "1h")
+
+
 def test_the_persons_own_server_keeps_the_first_blocks_key_across_review_rounds(evidence_root):
     """The person's own server is sent the system message as one string, and the affinity key still names its first
     block (``_prompt_cache_identity``, the block read back by its recorded range): two rounds of one review, whose

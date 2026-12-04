@@ -193,18 +193,22 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
 
 def _tool_cache_marks(messages: List[Dict[str, Any]]) -> List[list]:
     """The marks a local server's tool results no longer carry (#4691), each ``[n, mark]``: the mark of a result with
-    text (an empty one carried none in its list form either) after ``n`` marks the send copy renders on user rows,
-    so the send-time finalizer counts it in its own slot with its own hour (``LLMClient._normalize_payload_cache_ttl``)."""
+    text (an empty one carried none in its list form either) after ``n`` marks the send copy renders before it (a user
+    row's own mark, a block's mark on content that is not empty text, as ``_payload_cache_breakpoints`` reads the
+    wire), so the send-time finalizer counts it in its own slot with its own hour (``LLMClient._normalize_payload_cache_ttl``)."""
     from ouroboros.tool_result_record import logical_tool_result_text
 
     gone, rendered = [], 0
-    for message in messages:
-        mark = message.get("cache_control") if isinstance(message, dict) else None
+    for message in (m for m in messages if isinstance(m, dict)):
+        mark, content = message.get("cache_control"), message.get("content")
         if isinstance(mark, dict) and message.get("role") == "tool":
-            if (logical_tool_result_text(message.get("content")) or "").strip():
+            if (logical_tool_result_text(content) or "").strip():
                 gone.append([rendered, dict(mark)])
-        elif isinstance(mark, dict) and message.get("role") == "user":
-            rendered += 1
+        elif message.get("role") != "tool":
+            rendered += int(isinstance(mark, dict) and message.get("role") == "user") + sum(
+                isinstance(block, dict) and isinstance(block.get("cache_control"), dict)
+                and not (block.get("type") == "text" and not str(block.get("text") or "").strip())
+                for block in (content if isinstance(content, list) else ()))
     return gone
 
 

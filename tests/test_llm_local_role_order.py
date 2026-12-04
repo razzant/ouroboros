@@ -775,6 +775,34 @@ def test_a_one_send_scope_sends_once_and_its_refusal_is_the_servers(tmp_path, mo
     assert not isinstance(refused.value, ua.UsageAccountingError) and _status_of(refused.value) == 400
 
 
+def test_a_gateway_that_refuses_a_schema_mark_answers_a_one_send_scope(tmp_path, monkeypatch, install_http,
+                                                                       data_root):  # noqa: F811
+    """A private gateway that refuses ``tools.cache_control`` answered the list form of these rows with one POST (three
+    system marks and a marked tool result fill the four slots, so no schema is marked); its string form (#4691) keeps
+    the result's slot, so a one-send scope is still answered by one POST, never a schema mark it refuses (Astra,
+    council S4 r1, ``forced-cache.log``)."""
+    from tests.test_compatible_cache_hints import TOOL_MARKER
+    from ouroboros.transport_custody import single_physical_send
+
+    posts = []
+
+    def server(request):
+        if request.method != "POST" or not request.url.path.endswith("/chat/completions"):
+            return LlamaCppHTTP()(request)
+        posts.append(any("cache_control" in tool for tool in json.loads(request.content)["tools"]))
+        return httpx.Response(400, json=TOOL_MARKER) if posts[-1] else _chat_completion("ok")
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    mark = {"type": "ephemeral"}
+    rows = [{"role": "system", "content": [{"type": "text", "text": str(i), "cache_control": dict(mark)} for i in range(3)]},
+            {"role": "user", "content": "task"}, {"role": "assistant", "content": "", "tool_calls": [CALLS[0]]},
+            {"role": "tool", "tool_call_id": CALLS[0]["id"], "content": "42", "cache_control": dict(mark)}]
+    with ua.usage_scope(_scope(data_root)), single_physical_send(lambda _reservation: None):
+        message, _usage = _send(rows)
+    assert posts == [False] and message["content"] == "ok"
+
+
 def test_the_built_in_model_in_a_one_send_scope_sends_once_the_copy_its_counts_admit(tmp_path, monkeypatch, data_root):  # noqa: F811
     """The built-in model chooses before it sends, by its exact counts, so a one-send scope changes nothing there: one
     send, of the copy its formatter counts (the alternating one on a strict template)."""
