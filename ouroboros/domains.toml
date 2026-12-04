@@ -985,6 +985,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/control_scheduling.py" = "D07"
 "ouroboros/tools/control_subagent_spec.py" = "D07"
 "ouroboros/tools/control_task_results.py" = "D07"
+"ouroboros/child_result_handoff.py" = "D07"
 "ouroboros/tools/task_result_views.py" = "D07"
 "ouroboros/tools/control_events.py" = "D08"
 "ouroboros/tools/control_routing.py" = "D08"

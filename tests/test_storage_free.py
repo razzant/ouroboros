@@ -153,7 +153,9 @@ def _lay_storage_free_repo(folder: Path) -> None:
     repo = git_repository(folder / "repo", unborn=True)
     world_git(repo, "config", "user.email", "t@t")
     world_git(repo, "config", "user.name", "t")
-    (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+    # Bytes, so the blob is LF on every system: a text write gives CRLF on Windows, and under a later
+    # ``text eol=lf`` Git then reads this untouched file as changed (the Windows-only flake of #4501).
+    (repo / "a.txt").write_bytes(b"hi\n")
     world_git(repo, "add", "a.txt")
     world_git(repo, "commit", "-qm", "init")
 

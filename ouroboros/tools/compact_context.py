@@ -248,6 +248,9 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
             if isinstance(atoms, dict) and atoms:
                 exposed = exposed_context_units_from_atoms(observed, atoms)
                 basis = str(manifest.get("exposure_atoms_basis") or "prepared_atoms")
+                from ouroboros.child_result_handoff import observe_answered_request
+
+                observe_answered_request(ctx, atoms, attempt_id=physical_capture.attempt_id)
             else:
                 payload = read_blob_ref(Path(root), manifest["full_payload_ref"], task_id=ctx.task_id)
                 physical_messages = physical_message_rows(payload)
