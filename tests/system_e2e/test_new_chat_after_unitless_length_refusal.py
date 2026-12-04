@@ -44,20 +44,24 @@ negative control and stage R included.
 TWO FIXED LINES, each placed from what this stand measured on the wire with the resident Body Map (26 Nov 2026, the
 whole books gone from every request; mock tokens):
 
-* ``enough`` (E) = 292,000, with the refused first sends measured at 311,211 (A1) and 326,074 (B1) above it and the
-  accepted forms at 273,483 (the hinted first send: 13 of 20 bodies, all 20 leads, the Body Map whole) and
-  173,251 / 187,424 (the cold walk) under it: 18,000+ mock tokens of room on both sides. The memory carrier's own
-  legal smaller form brings the request under the line; the Body Map stays whole.
-* ``none`` (N) = 100,000, below every measured form including the books rung, the Body Map at its parts (159,085 /
-  165,408 / 174,508, i.e. 59,000+ above): nothing legal passes, so nothing may be dropped to pass. Every room still
-  sends, is refused and ends its turn ``failed`` (``agent_task_pipeline._durable_terminal_status``: the host's
-  terminal for a size refusal no recovery undid).
+* ``enough`` (E) = 262,000, with the refused first sends measured at 276,965 (A1) and 291,673 (B1) above it and the
+  accepted forms at 246,047 (the hinted first send: 14 of 20 bodies, all 20 leads, the Body Map whole) and
+  141,718 / 156,209 (the cold walk) under it: 14,900+ mock tokens of room on both sides. Re-priced 4 Dec 2026:
+  razzant/ouroboros#4818 left Max with its standing tool seed (45 schemas on this stand), which took about 34,000
+  mock tokens off every form; the old line (292,000) then sat above A1's whole carrier and 6,497 from A2's send. The
+  memory carrier's own legal smaller form brings the request under the line; the Body Map stays whole.
+* ``none`` (N) = 100,000, below every measured form including the books rung, the Body Map at its parts (122,865 /
+  130,540 / 139,541 for A2 / A1 / B1, re-measured 4 Dec 2026 after razzant/ouroboros#4818's smaller standing tool
+  seed; 22,800+ above, down from 59,000+ before it, still more than twice ``CLEARANCE``): nothing legal passes, so
+  nothing may be dropped to pass. Every room still sends, is refused and ends its turn ``failed``
+  (``agent_task_pipeline._durable_terminal_status``: the host's terminal for a size refusal no recovery undid).
 
 A third line, ``maps`` (M), stood here while whole books rode Max: it sat between the smaller Max form and the books'
 chapter maps, a rung that gave 250,000+ mock tokens. The books rung now gives the Body Map's own step, measured at
-7,838 mock tokens (173,246 -> 165,408), which is under ``CLEARANCE`` and under the spread this stand measures between
-two rooms' sends of one run (A1 against B1: 9,100 at that rung), so no fixed line can sit between those two forms for
-both rooms. What M witnessed is kept where sizes are exact, in the real in-process episode of
+11,288 mock tokens for A1 (141,828 -> 130,540; 4 Dec 2026, after #4818), which is under the 20,000 a line needs to
+keep ``CLEARANCE`` on both sides, and B1's form at that rung (139,541; A1 against B1: 9,001) falls inside A1's step,
+so no fixed line can sit between those two forms for both rooms. What M witnessed is kept where sizes are exact,
+in the real in-process episode of
 ``tests/test_context_refusal_passes.py::test_first_contact_preference_reaches_the_next_real_chat_request[maps]``: the
 books rung is the first accepted request of the walk, and the next fresh chat starts in Low, temporarily, for the
 window, with the Map at its parts, every telling and the same tools. N's walk below shows the same ladder on the
@@ -199,9 +203,9 @@ LEAD_UNIT = "Room {room} closed its arc: the work it shipped is told here, one f
 BODY_FILLER = "What this room settled, and why it matters to the rest of the work. "  # as tests/_stand.lay_rooms
 STORY_ROOMS, STORY_TOKENS = 20, 100_000  # synthetic story: its weight is what the memory carrier can give back
 #: Fixed lines, priced from the measured forms quoted in the module docstring, one and the same number for baseline
-#: and candidate. E stands 18,000+ mock tokens from the nearest measured form on each side (the hinted first send
-#: 273,483 below, A1's refused first send 311,211 above); CLEARANCE says by name if a line comes to sit on a form.
-THRESHOLD = {"enough": 292_000, "none": 100_000}
+#: and candidate. E stands 14,900+ mock tokens from the nearest measured form on each side (the hinted first send
+#: 246,047 below, A1's refused first send 276,965 above); CLEARANCE says by name if a line comes to sit on a form.
+THRESHOLD = {"enough": 262_000, "none": 100_000}
 CLEARANCE = 10_000  # no turn's request may sit inside this of its scenario's line; asserted from this run's sizes
 #: Stage R's line: the size this account's own route last put on the wire, plus the spread the same stand measured
 #: between two new chats' first sends in ONE run (558,651 against 574,354: 15,703 mock tokens) taken twice over, so

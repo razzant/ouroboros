@@ -135,8 +135,10 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # stop-by-pid/name reaches; cmd already describes argv. Result review adds capture after failure only for
     # outputs the command created or changed. Service-teardown=keep adds the clause that background children of
     # completed service_teardown=keep tasks also outlive the task. This pin covers both contributions' composed descriptions.
+    # Rolled for #4798: run_script gains the Node-only module_format choice ('esm' -> .mjs, 'commonjs' -> .cjs) and
+    # three description sentences; removing exactly those restores 316712582f….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "316712582f58c2ff807b8984a8afeda02b556115c8678f798b2b9ec648af0dbf"
+        "469aa0b1541fcb57bfb90dad302d61b3cdb5b63eede5f83cfc7fc37b2201fce1"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -144,6 +146,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
         schema["parameters"]["properties"]["outputs"]["description"] = (
             "Generated file paths to copy/register into the task artifact store after success."
         )
+    original[1]["parameters"]["properties"].pop("module_format")  # #4798's addition, like env_from_settings
     original[1]["description"] = (
         "Run a short task-scoped temporary script with a declared interpreter. "
         "Use for multi-line diagnostics or harness helpers; generated script files live under the task drive. "

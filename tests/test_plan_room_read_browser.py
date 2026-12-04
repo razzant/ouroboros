@@ -64,6 +64,27 @@ def _call(name, arguments, ordinal):
             "function": {"name": name, "arguments": json.dumps(arguments)}}]}, "tool_calls"
 
 
+def _plan_call(names, arguments, ordinal):
+    """``plan_task`` by its own name where its schema rides the request, else through ``call_tool`` (since #4818 it is
+    on-demand, outside the standing seed, and a model calls it that way)."""
+    if "plan_task" in names:
+        return _call("plan_task", arguments, ordinal)
+    return _call("call_tool", {"name": "plan_task", "arguments": arguments}, ordinal)
+
+
+def _names_plan_task(function):
+    """A history call that ran ``plan_task``: directly, or as a ``call_tool`` envelope naming it."""
+    if function["name"] == "plan_task":
+        return True
+    if function["name"] != "call_tool":
+        return False
+    try:
+        arguments = json.loads(function.get("arguments") or "{}")
+    except ValueError:
+        return False
+    return isinstance(arguments, dict) and arguments.get("name") == "plan_task"
+
+
 def _last_line(result):
     numbers = re.findall(r"^\s*(\d+)\t", result, flags=re.MULTILINE)
     return int(numbers[-1]) if numbers else 0
@@ -108,16 +129,16 @@ class Provider:
 
     def main(self, payload):
         names = [tool["function"]["name"] for tool in payload.get("tools") or []]
-        if "plan_task" not in names:
+        if "plan_task" not in names and "call_tool" not in names:
             return {"role": "assistant", "content": "OK"}, "stop"
         called = {call["id"] for row in payload["messages"] for call in row.get("tool_calls") or []
-                  if call["function"]["name"] == "plan_task"}
+                  if _names_plan_task(call["function"])}
         results = [str(row.get("content") or "") for row in payload["messages"]
                    if row.get("role") == "tool" and row.get("tool_call_id") in called]
         with self.lock:
             self.main_tools, self.plan_results = names, results
         if not results:
-            return _call("plan_task", PLAN, 0)
+            return _plan_call(names, PLAN, 0)
         if len(results) == 1 or ": pending" in results[-1]:
             # Answers arrive in the mailbox; a free read shows them once the host has settled them, so a read that still
             # names a pending seat reads again. The pause only paces those reads; it proves nothing about settlement.
@@ -125,7 +146,7 @@ class Provider:
             while time.monotonic() < deadline and self.answered != set(SEATS):
                 time.sleep(0.5)
             time.sleep(2)
-            return _call("plan_task", {}, len(results))
+            return _plan_call(names, {}, len(results))
         return {"role": "assistant", "content": "The council answered; the plan record has its facts."}, "stop"
 
     def seat(self, seat, payload):
