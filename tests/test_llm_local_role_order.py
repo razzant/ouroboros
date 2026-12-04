@@ -2410,7 +2410,6 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
     import sys
     from types import ModuleType
 
-    import jinja2.sandbox
     import openai
 
     from ouroboros import local_model_server, loop_llm_call
@@ -2427,7 +2426,8 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
     monkeypatch.setitem(sys.modules, form.__name__, form)
     pressure, source = [True], {"the template,": REFUSING, "the ordinary": PAIRED, "a filter's": XMLATTR}.get(
         " ".join(failing.split()[:2]))
-    template = source and jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True).from_string(source)
+    sandbox = source and pytest.importorskip("jinja2.sandbox")  # the Jinja cases only; the two others need none
+    template = source and sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True).from_string(source)
 
     def formatter(**kwargs):
         def raise_exception(message):  # llama_chat_format.py:267, the callback the template itself calls
