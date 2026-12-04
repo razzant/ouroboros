@@ -28,7 +28,7 @@ from ouroboros.llm_messages import (
     ALTERNATING_TURNS_KEY, TURN_BRIDGE, TURN_SEPARATOR, alternating_turns, own_lane_image_marker,
     split_local_system_prefix,
 )
-from ouroboros.local_model_server import input_fingerprint
+from ouroboros.local_model_server import TEMPLATE_REFUSED, input_fingerprint
 from tests._ollama import LlamaCppHTTP, OllamaHTTP, TOOLS, _chat_completion, _compatible_target, completed
 from tests._ollama import install_http as install_http  # noqa: F401 - fixture
 from tests._native_model_testing import live_wait, main_call, setup  # noqa: F401 - fixtures
@@ -2383,17 +2383,34 @@ def test_a_turn_ended_by_a_refused_tool_exchange_quotes_the_server_and_then_expl
             assert said in text and words in text and text.index(said) < text.index(words), text
 
 
-@pytest.mark.parametrize("failing", ["the tokenizer, for a while", "the render, for a while", "the template, in both copies"])
+PAIRED = """{{ bos_token }}{{ tools|tojson }}
+{%- for m in messages if m.role == 'system' %}{{ m.content }}{% endfor -%}
+{%- for pair in messages|rejectattr('role','equalto','system')|batch(2) %}
+Question: {{ (pair|selectattr('role','equalto','user')|first).content }}
+Answer: {% if pair|length == 2 %}{{ (pair|selectattr('role','equalto','assistant')|first).content }}{% endif %}
+{% endfor %}"""  # Astra's (S5 r4, 5): two user turns side by side leave a pair without a question
+XMLATTR = """{%- for t in tools or [] -%}<tool name="{{ t.function.name }}"{{ t.function.parameters.properties|xmlattr }} />
+{%- endfor -%}{% for m in messages %}{{ m.role }} {{ m.content }}{% endfor %}"""  # Astra's (r4, 6): a filter's ValueError
+REFUSING = """{% for m in messages %}{% if m.role == 'tool' %}{{ raise_exception('Only user, system and assistant roles are
+supported!') }}{% endif %}{{ m.role }} {{ m.content }}{% endfor %}"""
+
+
+@pytest.mark.parametrize("failing", ["the tokenizer, for a while", "the render, for a while", "the template, in both copies",
+                                     "the ordinary form, not the alternating one", "a filter's ValueError"])
 def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path, monkeypatch, data_root,
                                                                        failing):  # noqa: F811
-    """Astra (S5 r2, 5; r3, 3.2), through the real ``measure_chat_input``: a tokenizer, or the render itself, failing
-    for a while (a ``MemoryError`` on both counts and the first send) keeps a send error's ordinary handling
-    (``[500, 200]`` and the answer, as the development branch); a template that refuses both renderings with its own
-    ``raise_exception`` (a ``ValueError`` in llama-cpp-python's formatter) is the refusal and is typed at once."""
+    """Astra (S5 r2, 5; r3, 3.2; r4, 5 and 6), through the real ``measure_chat_input`` and real Jinja2 rendered as
+    llama-cpp-python 0.3.38's ``Jinja2ChatFormatter`` renders (its own ``raise_exception`` passed to the template): a
+    tokenizer, or the render itself, failing for a while (a ``MemoryError`` on both counts and the first send) keeps a
+    send error's ordinary handling (``[500, 200]``, as the development branch); an ordinary form the template cannot
+    render whose alternating form renders is sent alternating (#4770, as the development branch); a ``ValueError`` that
+    is not the template's raise (``xmlattr`` on a parameter name with a space) is not typed; a template that calls its
+    own ``raise_exception`` on both renderings is the refusal and is typed at once."""
     import queue
     import sys
     from types import ModuleType
 
+    import jinja2.sandbox
     import openai
 
     from ouroboros import local_model_server, loop_llm_call
@@ -2408,11 +2425,16 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
     package.__version__, package.llama_chat_format = "fixture", form
     monkeypatch.setitem(sys.modules, "llama_cpp", package)
     monkeypatch.setitem(sys.modules, form.__name__, form)
-    pressure = [True]
+    pressure, source = [True], {"the template,": REFUSING, "the ordinary": PAIRED, "a filter's": XMLATTR}.get(
+        " ".join(failing.split()[:2]))
+    template = source and jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True).from_string(source)
 
     def formatter(**kwargs):
-        if failing.startswith("the template") and any(row.get("role") == "tool" for row in kwargs["messages"]):
-            raise ValueError("Only user, system and assistant roles are supported!")  # the template's raise_exception
+        def raise_exception(message):  # llama_chat_format.py:267, the callback the template itself calls
+            raise ValueError(message)
+        if template is not None:
+            return SimpleNamespace(prompt=template.render(messages=kwargs["messages"], tools=kwargs.get("tools"),
+                                                          bos_token="<s>", raise_exception=raise_exception), added_special=True)
         if pressure[0] and failing.startswith("the render"):
             raise MemoryError("temporary allocation failure while joining the rendered prompt")
         return SimpleNamespace(prompt=json.dumps([kwargs.get("tools"), kwargs["messages"]]), added_special=True)
@@ -2436,7 +2458,7 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
     def create(**payload):
         try:
             tokenize(formatter(messages=payload["messages"], tools=payload.get("tools")).prompt)
-        except (MemoryError, ValueError) as error:
+        except Exception as error:  # the server answers any formatter failure with a 500
             pressure[0] = False
             posts.append(500)
             response = httpx.Response(500, json={"error": {"code": 500, "message": str(error), "type": "server_error"}},
@@ -2451,12 +2473,21 @@ def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path
     monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_args: 0)
     (tmp_path / "logs").mkdir()
     usage, rows = {}, [{"role": "system", "content": "System"}, {"role": "user", "content": "First"}, *EXCHANGE]
+    schemas = copy.deepcopy(TOOLS)
+    if failing.startswith("the ordinary"):
+        rows[2:] = [{"role": "user", "content": "Continue"}]
+    if failing.startswith("a filter"):
+        schemas[0]["function"]["parameters"] = {"type": "object", "properties": {"output path": {"type": "string"}}}
     with ua.usage_scope(_scope(data_root)):
         message, _cost = loop_llm_call.call_llm_with_retry(
-            client, rows, "local-model", TOOLS, "high", 3, tmp_path / "logs", "t", 1, queue.Queue(), usage,
+            client, rows, "local-model", schemas, "high", 3, tmp_path / "logs", "t", 1, queue.Queue(), usage,
             use_local=True, send_clock_policy=POLICY, physical_context=_nano(65536), attempt_cap=2)
     if failing.endswith("for a while"):
         assert posts == [500, 200] and message["content"] == "recovered"
+    elif failing.startswith("the ordinary"):
+        assert posts == [200] and message["content"] == "recovered"
+    elif failing.startswith("a filter"):
+        assert posts == [500, 500] and message is None and usage.get("_last_llm_provider_code") != "tool_exchange_refused"
     else:
         assert posts == [500] and message is None and usage["_last_llm_provider_code"] == "tool_exchange_refused"
 
@@ -2480,9 +2511,8 @@ def _built_in_by(data_root, monkeypatch, refuses):  # noqa: F811
                               "source": "published_server_arguments", "port": 1}
 
     def measure(payload, **_kw):
-        if refuses(payload["messages"]):
-            return {"supported": False, "input_is_exact": False, "input_tokens": None,
-                    "reason": "formatter_measurement_failed:TemplateError"}
+        if refuses(payload["messages"]):  # the template's own raise, as ``measure_chat_input`` names it
+            return {"supported": False, "input_is_exact": False, "input_tokens": None, "reason": TEMPLATE_REFUSED}
         return {"supported": True, "input_is_exact": True, "input_tokens": 100, "context_window": 65_536,
                 "process_id": 123, "native_input_sha256": fingerprint(payload), "output_limit_enforced": True,
                 "reasoning_included_in_limit": True}

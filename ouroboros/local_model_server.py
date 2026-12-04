@@ -10,6 +10,7 @@ import hashlib
 import inspect
 import json
 import os
+import traceback
 from collections.abc import Mapping
 from typing import Any
 
@@ -18,6 +19,7 @@ from ouroboros.local_reply_grammar import gemma4_tail, is_gemma4_call_id
 LOCAL_WIRE_MODEL = "local-model"
 LOCAL_WIRE_API_KEY = "local"  # The built-in client's placeholder, not a discovered credential.
 MEASURE_CHAT_PATH = "/extras/measure_chat"
+TEMPLATE_REFUSED = "formatter_measurement_failed:raise_exception"  # ``measure_chat_input``: the template's own raise
 
 # The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
 _TEMPLATE_ARGUMENTS: contextvars.ContextVar = contextvars.ContextVar("ouroboros_template_arguments", default={})
@@ -296,15 +298,12 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
         with _bound_template_arguments(template_arguments(payload)):  # the one channel generation's formatter reads too
             formatted = formatter(**{key: payload.get(key) for key in
                 ("messages", "functions", "function_call", "tools", "tool_choice")})
-    except ValueError as error:  # the template's own ``raise_exception`` (llama-cpp-python's type): its refusal
-        return {**result, "reason": f"formatter_measurement_failed:{type(error).__name__}"}  # by type, never words
-    except Exception as error:  # a memory or engine failure while rendering: no refusal, the send's ordinary handling
-        return {**result, "reason": f"render_measurement_failed:{type(error).__name__}"}
-    try:
         tokens = model.tokenize(formatted.prompt.encode("utf-8"),
                                 add_bos=not formatted.added_special, special=True)
-    except Exception as error:  # a tokenizer or memory failure: no template refusal, the send's ordinary handling
-        return {**result, "reason": f"tokenizer_measurement_failed:{type(error).__name__}"}
+    except Exception as error:  # any failure: the alternating copy is counted too (``llm_local``); the refusal is
+        # only an error raised in the formatter's own ``raise_exception``, the callback the template called (its frame)
+        own = list(traceback.walk_tb(error.__traceback__))[-1][0].f_code.co_name == "raise_exception"  # not by type
+        return {**result, "reason": TEMPLATE_REFUSED if own else f"formatter_measurement_failed:{type(error).__name__}"}
     return {**result, "supported": True, "input_is_exact": True, "input_tokens": len(tokens),
             "output_limit_enforced": True, "reasoning_included_in_limit": True, "reason": None,
             # Whether the prompt ended as Gemma 4's own templates end one, and how (``local_reply_grammar``): a fixed

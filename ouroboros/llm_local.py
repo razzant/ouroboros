@@ -30,6 +30,7 @@ from ouroboros.local_role_order import (
     remember_alternating, template_caution, tool_rows,
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY
+from ouroboros.local_model_server import TEMPLATE_REFUSED
 from ouroboros.local_reply_grammar import read_gemma4_reply
 from ouroboros.llm_attempt import (
     _attempt_request,
@@ -449,8 +450,8 @@ class _LocalLaneMixin:
                     remember_alternating(strict_target, "local")
                     target, candidate = strict_target, strict
                 else:
-                    target["local_counts_refused"] = str(strict_target.get("local_input_unmeasured") or "").startswith(
-                        "formatter_measurement_failed")  # both copies: its send's refusal may be typed (``_chat_local``)
+                    target["local_counts_refused"] = all(  # both copies: the template's own raise (``_chat_local``)
+                        t.get("local_input_unmeasured") == TEMPLATE_REFUSED for t in (target, strict_target))
             if queued and admitted:  # the sender's own count, never the lookahead's
                 _rendered_without_tools(target, candidate)
             return target, candidate
