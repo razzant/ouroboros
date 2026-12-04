@@ -64,6 +64,27 @@ LAYOUT = """async (captions) => {
         { state: {}, visibleKeys: new Set() }, 'components.0');
     const summary = card.querySelector('summary');
     facts.push(fact(summary, summary, '.widget-chart-data > summary'));
+    // A code sample's caption, its author's words (widget_render.js), in a 230 px widget.
+    card.style.width = '230px';
+    card.innerHTML = renderComponent({}, { type: 'code', label: 'Configuration used for the scheduled weekly status report',
+        text: 'report = weekly' }, { state: {}, visibleKeys: new Set() }, 'components.0');
+    const label = card.querySelector('.widget-code-label');
+    facts.push(fact(label, label, '.widget-code-label'));
+    // A continued work's earlier episode: its heading joins name, time, outcome, cause and closing sentence
+    // (task_episodes.js), in a 290 px task card.
+    const { createTaskEpisodes } = await import('/static/modules/task_episodes.js');
+    const work = (id, name) => { const root = document.createElement('div'); root.className = 'chat-live-card';
+        root.dataset.expanded = '1'; root.style.width = '290px';
+        const titleEl = document.createElement('span'), history = document.createElement('div');
+        history.className = 'chat-live-episode-history'; root.append(titleEl, history); holder.append(root);
+        return { groupId: id, root, titleEl, episodeHistoryEl: history, suggestedName: name }; };
+    const first = work('prior', 'Review weekly reports'), next = work('next', 'Continue: Review weekly reports');
+    createTaskEpisodes({ records: new Map([['prior', first], ['next', next]]), reanchor: () => false, activity: () => null })
+        .note(first, { status: 'failed', system_type: 'task_summary', ts: '2026-10-12T19:45:00Z',
+            wake_summary: 'Reviewed the first three reports before the remaining files arrived.', started_at: '2026-10-10T17:00:00Z',
+            terminal_time: { source: 'unknown', occurred_at: null }, continued_by: { state: 'admitted', successor_task_id: 'next' } });
+    const heading = [...holder.querySelectorAll('.chat-episode-history > summary')].at(-1);
+    facts.push(fact(heading, heading, '.chat-episode-history > summary'));
     holder.remove();
     return facts;
 }"""
@@ -88,7 +109,8 @@ def test_wrapping_small_text_takes_the_meta_leading(leading_ui, tmp_path):
     finally:
         save_evidence(tmp_path, f'small-text-leading-{leading_ui["engine"]}', facts)
         page.close()
-    assert [fact['rule'] for fact in facts][-1] == '.widget-chart-data > summary', facts
+    rules = {fact['rule'] for fact in facts}
+    assert {'.widget-chart-data > summary', '.widget-code-label', '.chat-episode-history > summary'} <= rules, facts
     for caption in facts:
         assert caption['size'] == 12 and caption['lines'] >= 2, ('the case: small text that wraps', caption)
         assert caption['leading'].endswith('px') and float(caption['leading'][:-2]) == pytest.approx(12 * 1.35, abs=0.05), (
@@ -135,7 +157,23 @@ FILE_CARD = """async () => { const { createChatMedia } = await import('/static/m
     const note = media.buildDocumentBubble({ role: 'user', source: 'telegram', sender_label: 'Ana', filename: 'Sample.txt',
         file_base64: 'QQ==', mime: 'text/plain', ts: '2026-11-22T12:31:00Z' });
     file.id = 'leading-file'; note.id = 'leading-note';
-    document.querySelector('#chat-messages').append(file, note); }"""
+    document.querySelector('#chat-messages').append(file, note);
+    // A work card's working phase chip, painted by its own renderer (task_phase_chip.js).
+    const { paintTaskPhase, taskActivityPresentation } = await import('/static/modules/task_phase_chip.js');
+    const live = document.createElement('div');
+    live.id = 'leading-work';
+    live.className = 'chat-live-card';
+    live.innerHTML = '<div class="chat-live-head"><span class="chat-live-phase"></span></div>';
+    document.querySelector('#chat-messages').append(live);
+    paintTaskPhase(live.querySelector('.chat-live-phase'), taskActivityPresentation({ phase: 'working' }));
+    // A movable Kanban card from the widget renderer: its words wrap, its "Move to" label is one line.
+    const { renderComponent } = await import('/static/modules/widget_render.js');
+    const board = document.createElement('section');
+    board.id = 'leading-kanban'; board.className = 'widgets-card-body'; board.style.width = '310px';
+    board.innerHTML = renderComponent({}, { type: 'kanban', columns: [{ id: 'a', label: 'In progress' }, { id: 'b', label: 'Done' }],
+        cards: [{ id: '1', column: 'a', label: 'Review new entries before the next planning meeting' }], on_move: { route: 'move' } },
+        { state: {}, pendingActions: new Set(), componentState: {}, visibleKeys: new Set() }, 'components.0');
+    document.querySelector('#chat-messages').append(board); }"""
 # Controls stated `inherit` in their own rule: they keep the leading of where they stand.
 OWN_CONTEXT = {'#chat-status', '#leading-file .chat-file-more', '#leading-file .msg-time', '#leading-note .sender',
                '#files-list .files-entry-meta', '#page-skills .skills-read-more', '.skills-starter-bulk button',
@@ -143,6 +181,14 @@ OWN_CONTEXT = {'#chat-status', '#leading-file .chat-file-more', '#leading-file .
                '#leading-file .chat-file-meta', '.cx-shade .cx-wake-outcome'}
 # Controls with a designed height of their own (the shared control's size token).
 DESIGNED = {'#page-skills .filter-chip', '.btn.btn-sm'}
+# Controls whose leading is a stated value, not their context's: the working phase chip at the scale's (its rule says
+# so where it sets the size), and the Kanban card's one-line "Move to" label at the normal leading it had before its
+# card's words took the scale (an `inherit` there would now hand it the card's).
+STATES = {'#leading-work .chat-live-phase': f'{12 * 1.35:g}px', '#leading-kanban .widget-kanban-move': 'normal'}
+STATED = """(selectors) => Object.fromEntries(selectors.map((s) => { const n = document.querySelector(s);
+    if (!n) return [s, null];
+    const v = getComputedStyle(n).lineHeight;  // WebKit reports 16.200001px for the scale
+    return [s, v.endsWith('px') ? `${Math.round(parseFloat(v) * 100) / 100}px` : v]; }))"""
 
 
 WAKES_PAGE = """<!doctype html><html data-theme="dark" data-layout="docked"><head><meta charset="UTF-8">
@@ -164,10 +210,12 @@ def _controls(page, selectors):
 
 
 def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_path):
-    """A one-line control's box is its one line (plus its own padding and border), or its designed control height,
-    at the leading of its context: a control that grows, shrinks or takes another leading fails here."""
+    """A one-line control stays on one line, at the leading of its context (or the one its rule states), and its
+    content box (its box less its own padding and border) is exactly one line of its text tall, or its whole box is its
+    designed control height: a taller or shorter line box, a forced height or another leading fails here. The padding
+    and border themselves are not checked: they come from rules this check does not judge."""
     engine = leading_ui['engine']
-    facts = {}
+    facts, stated = {}, {}
     page = seed_page(leading_ui, 1230, 838, touch=False)
     catalog = json.loads((WEB / 'tests/fixtures/skills_v4/skill_catalog.json').read_text(encoding='utf-8'))
     catalog['items'][0]['description'] = 'Two readable lines and a longer description the reader can open for details. ' * 8
@@ -184,8 +232,9 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
         page.locator('#page-chat .chat-find-input').fill('reeds')
         page.wait_for_selector('#page-chat .chat-find-count')
         facts.update(_controls(page, ['#chat-status', '#leading-file .chat-file-more', '#leading-file .chat-file-meta',
-                                      '#leading-file .msg-time',
-                                      '#leading-note .sender', '#page-chat .chat-find-count']))
+                                      '#leading-file .msg-time', '#leading-note .sender', '#page-chat .chat-find-count',
+                                      '#leading-work .chat-live-phase', '#leading-kanban .widget-kanban-move > span']))
+        stated.update(page.evaluate(STATED, list(STATES)))
         page.keyboard.press('Escape')
         page.locator('[data-nav-page="files"]').first.click()
         page.wait_for_selector('#files-list .files-entry-meta')
@@ -217,8 +266,10 @@ def test_one_line_controls_keep_their_boxes_where_they_stand(leading_ui, tmp_pat
         page.wait_for_selector('.cx-shade .cx-wake-outcome')
         facts.update(_controls(page, ['.cx-shade .cx-wake-outcome']))
     finally:
-        save_evidence(tmp_path, f'one-line-controls-{engine}', facts)
+        save_evidence(tmp_path, f'one-line-controls-{engine}', {'facts': facts, 'stated': stated})
         page.close()
+    for selector, leading in STATES.items():
+        assert stated.get(selector) == leading, ('the leading it states', selector, stated)
     missing = [selector for selector, fact in facts.items() if fact is None]
     assert not missing, ('the case: each control where its renderer put it', missing, facts)
     for selector, fact in facts.items():
