@@ -1181,6 +1181,81 @@ def test_a_forced_final_admits_the_alternating_copy_without_a_live_verdict(monke
     assert [status for _body, _shown, status in server.answers] == [400, 200] and message is not None
 
 
+_A, _B = {"type": "text", "text": "A"}, {"type": "text", "text": "B"}
+_CAPTION = {"type": "text", "text": "[image: photo1.png; original: /artifacts/photo1.png]"}
+_PHOTO_TURNS = {  # the two sources whose native ordinary rows are one, and the host's own photo forms (``context.py``)
+    "A, B and the image in one turn": [[_A, _B, IMAGE]],
+    "A, then B with the image": [[_A], [_B, IMAGE]],
+    "one photo as context.py builds it": [[{"type": "text", "text": "wrap up"}, _CAPTION, IMAGE]],
+    "two photos as context.py builds it": [[{"type": "text", "text": "wrap up"}, _CAPTION, IMAGE,
+                                            {"type": "text", "text": "[image: photo2.png; original: /artifacts/photo2.png]"},
+                                            IMAGE]],
+    "a photo with its retained original": [[{"type": "text", "text": "wrap up"},
+                                            {"type": "text", "text": "Original: /uploads/views/inline.image"}, IMAGE]],
+}
+
+
+@pytest.mark.parametrize("source,drift", [(source, None) for source in _PHOTO_TURNS] + [
+    ("A, B and the image in one turn", "caption"), ("A, then B with the image", "image bytes"),
+    ("one photo as context.py builds it", "confirmed record")])
+def test_a_forced_final_with_an_image_on_native_ollama_admits_either_turn_order(monkeypatch, tmp_path, install_http,
+                                                                                source, drift):  # noqa: F811
+    """On native Ollama with an image the alternating copy pairs each image with the text before it, so two sources
+    whose ordinary rows are one (one turn A, B, image; two turns A, then B with the image) differ in that copy: the
+    lookahead builds both forms from the source and admits either, so a strict template's refusal is followed by the
+    alternating copy, also for the host's own photo forms. A caption or the image's bytes changed after admission
+    stop before any POST; with a confirmed record both the lookahead and the send build the alternating copy."""
+    import queue
+
+    from ouroboros import loop_forced_finalization as forced, task_pacing
+    from ouroboros.loop_llm_call import call_llm_with_retry
+    from tests.test_send_clock import MOSCOW, _forced_predicate
+    from tests.test_wrapup_real_send_parity import _TOOLS
+
+    server, answers = _native(STRICT, 400)
+    install_http(server)
+    _compatible_target(monkeypatch, OLLAMA)
+    client, model = LLMClient(api_key="unused"), "openai-compatible::mock-model"
+    (tmp_path / "logs").mkdir()
+    rows = [{"role": "system", "content": "policy"}, {"role": "user", "content": "wrap up"},
+            *({"role": "user", "content": copy.deepcopy(parts)} for parts in _PHOTO_TURNS[source])]
+
+    def forced_final():
+        with sc.MainSendClock(MOSCOW).bound():
+            admitted = task_pacing.prospective_wrapup_attempt_request(
+                llm=client, messages=copy.deepcopy(rows), model=model, reasoning_effort="high", tools=_TOOLS)
+        if drift == "caption":
+            rows[-1]["content"][1]["text"] = "OTHER"
+        elif drift == "image bytes":
+            rows[-1]["content"][-1] = {"type": "image_url", "image_url": {"url": "data:image/png;base64,Qg=="}}
+        admit, seen = _forced_predicate(forced, admitted), []
+        try:
+            message, _cost = call_llm_with_retry(
+                client, copy.deepcopy(rows), model, _TOOLS, "high", 1, tmp_path / "logs", "forced", 1, queue.Queue(),
+                {}, initial_messages=copy.deepcopy(rows), send_clock_policy=MOSCOW,
+                candidate_predicate=lambda actual: seen.append(actual) or admit(actual))
+            return admitted, seen, "ok" if message is not None else "no message"
+        except Exception as error:  # noqa: BLE001
+            return admitted, seen, type(error).__name__
+
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="forced", root_task_id="forced")):
+        admitted, seen, outcome = forced_final()
+        if drift in ("caption", "image bytes"):
+            assert outcome == "PhysicalAttemptPreconditionFailed" and not answers
+            return
+        assert outcome == "ok" and [status for _body, _shown, status in answers] == [400, 200]
+        other = getattr(admitted, "alternate_clock_free_sha256", None)
+        assert [request.candidate_clock_free_sha256 for request in seen] == [admitted.candidate_clock_free_sha256, other]
+        assert other not in (None, admitted.candidate_clock_free_sha256)
+        if drift == "confirmed record":
+            assert local_role_order._records
+            admitted, seen, outcome = forced_final()
+    if drift == "confirmed record":  # one send, the alternating copy the lookahead built first
+        assert outcome == "ok" and [status for _body, _shown, status in answers] == [400, 200, 200]
+        assert [request.candidate_clock_free_sha256 for request in seen] == [admitted.candidate_clock_free_sha256]
+        assert _users(answers[2][0]) == _users(answers[1][0]) < _users(answers[0][0])
+
+
 @pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
 def test_the_repair_and_its_verdict_reach_the_async_lanes(tmp_path, monkeypatch, install_http, data_root, lane):  # noqa: F811
     """``chat_async`` repairs as ``chat`` does (``_create_chat_completion_with_retries_async``,

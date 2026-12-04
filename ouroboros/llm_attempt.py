@@ -653,7 +653,8 @@ def _attempt_request(
         provider_receipt_binding=_provider_receipt_binding(target),
         opencode_go=is_go_chat_route(target.get("provider"), target.get("base_url")),
         candidate_clock_free_sha256=(
-            hashlib.sha256(_canonical_candidate_bytes(one_turn_order(clock_free, target))).hexdigest()
+            hashlib.sha256(_canonical_candidate_bytes(
+                clock_free if image_context is not None else one_turn_order(clock_free, target))).hexdigest()
             if clock_note is not None else None
         ),
     )

@@ -613,7 +613,16 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
                                _metadata_reader(client, target))
         except OllamaProgramChanged:
             return None
-    return _prepare(target, messages, tools, effort, max_tokens, "auto", None, stream, None, window)[1]
+    from dataclasses import replace
+    from ouroboros.send_clock import alternating_layout
+    args = messages, tools, effort, max_tokens, "auto", None, stream, None, window
+    request = _prepare(target, *args)[1]
+    if not request.candidate_image_digests or names_go_template(target):
+        return request
+    # With an image both turn orders are this candidate's forms (the alternating copy pairs each image with the text
+    # before it, which the native rows do not tell apart afterwards): the fresh send's identity may be either
+    other = _prepare(dict(target), *args, alternating=not alternating_layout(target))[1]
+    return replace(request, alternate_clock_free_sha256=other.candidate_clock_free_sha256 or other.candidate_raw_sha256)
 
 
 def _result(response, target, payload):

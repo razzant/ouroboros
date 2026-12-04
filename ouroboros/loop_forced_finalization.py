@@ -914,6 +914,9 @@ def _call_forced_model_once(
 
     content = lambda request: (getattr(request, "candidate_clock_free_sha256", None)  # noqa: E731
                                or getattr(request, "candidate_raw_sha256", None))
+    # native Ollama with an image: the other turn order's form too (``llm_ollama.prospective_request``)
+    allowed = {content(admitted_request),
+               getattr(admitted_request, "alternate_clock_free_sha256", None) or content(admitted_request)}
 
     def candidate_predicate(actual: Any) -> bool:
         """Final admission of the FRESH request the host measured, priced and sealed, before a byte leaves.
@@ -928,7 +931,7 @@ def _call_forced_model_once(
         refused as unaffordable — not drift, never resent unpredicated.
         """
         if (any(getattr(actual, key, None) != getattr(admitted_request, key, None) for key in ("model", "provider"))
-                or content(actual) != content(admitted_request)):
+                or content(actual) not in allowed):
             return False
         if admission is not None and task_pacing.wrapup_reservation_fits(request=actual, **admission) is False:
             raise ForcedCandidateUnaffordable(
