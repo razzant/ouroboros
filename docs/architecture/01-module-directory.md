@@ -264,7 +264,7 @@ ouroboros/ — agent core and shared runtime (§6)
   chronicle_lead.py — lead instruction and tool-description delivery evidence (§6)
   capability_evidence.py, response_limits.py, density_probe.py — sourced window/density/max-response evidence (windows grant no review authority), cold-start density probe (§6 Prompt size, density and windows)
   reference_books.py — ordered book reader/validator; worktree balance vs cached merge-base (unknown if unavailable, nonblocking; DEVELOPMENT "Documentation contract")
-  local_model_server.py — owned server: input measurement (with the Gemma 4 tail its prompt ends with), replayed tool arguments as objects first (text where a template refuses them), a request's template arguments, child env
+  local_model_server.py — owned server: input measurement (with the Gemma 4 tail its prompt ends with), tool-argument retry (objects where a template fails on the text or, by one control render, prints none of it; the Gemma 4 reader's calls as objects), a request's template arguments, child env
   local_reply_grammar.py — the built-in model's Gemma 4 calls and thought, read from a reply that starts in that grammar (where counted, only and wholly behind a prompt that ended as Gemma 4's template ends one), for its lane and Setup's Test
   context_compaction.py, context_source_view.py, context_renewal.py, context_health.py, arrival_notes.py — atomic compaction (transactional apply), source recovery, same-task renewal, health (own delegated obligations full, foreign work one exact-source pointer), dated arrival notes (§6 Context fitting)
   headless.py, history_retention.py — child-drive isolation, adoption, patches, memory export, typed `sensitive_blocked` (§10)

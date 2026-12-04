@@ -636,7 +636,8 @@ def vendor_formatter(monkeypatch):
 
     class Formatter:
         def __call__(self, *, messages, **kwargs):
-            rendered.append({key: value for key, value in kwargs.items() if key == "enable_thinking"})
+            if messages is not local_model_server._CONTROL:  # a formatter's one control render is not a request's
+                rendered.append({key: value for key, value in kwargs.items() if key == "enable_thinking"})
             return "prompt"
 
     _package, module = _vendor_modules(monkeypatch, Formatter)
