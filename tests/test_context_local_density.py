@@ -1909,6 +1909,9 @@ def test_a_cold_count_is_no_sender_on_a_strict_templates_route(routes, monkeypat
     if template == "strict" and quoted:  # one count asked, the ordinary copy's: refused, and the start is cold
         assert taken == [False] and not counted and plan.cold_sample is None
         assert plan.projection("nano").calibration_ratio == 1.0
+        # Neon r35 ("seam A"): planning wrote no record before any send, and no count of the alternating copy
+        # was divided by the ordinary rows' characters
+        assert bool(local_role_order._records) is record
     else:  # the ordinary copy counted, its user turns apart, and the start planned at its density
         [sample] = counted
         assert taken == ([True] if template == "strict" else [])
