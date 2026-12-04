@@ -462,13 +462,13 @@ def _rebind_context_fit_plan(
     from ouroboros.context_timing import timed
     from ouroboros.primary_route_observation import held_primary_view
     from ouroboros.capability_evidence import carried_model_route, evidence_model_route
-    from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio,
+    from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio, own_count,
                                        estimate_context_prompt_tokens, main_output_reserve_tokens, resolved_api_surface)
     from ouroboros.context_window import estimator_ratio, native_load_window_binding, resolve_window, route_window_kwargs
 
     role = model_role or getattr(plan, "model_role", "main")
     shown_mode = start_mode or getattr(plan, "initial_mode", None)
-    previous = getattr(plan, "model", ""), getattr(plan, "provider", "")
+    previous = plan  # the plan acting until now: its model and provider, and the only count a rebind carries on
     plan, start_mode = held_primary_view(tools._ctx, plan, start_mode, model=model, use_local=use_local, role=role)
     metadata = getattr(tools._ctx, "task_metadata", {})
     metadata = metadata if isinstance(metadata, dict) else {}
@@ -506,19 +506,19 @@ def _rebind_context_fit_plan(
     mode = start_mode or preferred
     trials = schema_trials or (None if route_is_preference else route_schema_trials(
         tools, messages, tool_schemas, shown_mode or mode, model, use_local, reselect=(not route_is_preference and (
-            (model, shape["provider"]) != previous or bool(shown_mode and shown_mode != mode)))))
+            (model, shape["provider"]) != (previous.model, previous.provider) or bool(shown_mode and shown_mode != mode)))))
     schemas, note = trials(mode).price() if trials else (tool_schemas, [])
     fit_rows = [*messages, *note] if note else messages
     ratio, carried = anchor.density if anchor is not None else _route_calibration_ratio(
         None,  # canonical evidence root (one observation store)
         str(getattr(evidence, "route_fp", "") or ""), str(route.get("model") or model),
         min(estimate_context_prompt_tokens(plan.reproject_transcript(fit_rows, mode), schemas, **shape), window.usable or math.inf),
-        view_kind=plan.view_kind, provider=shape["provider"], sample=getattr(plan, "cold_sample", None)), None  # at the size that can be sent
+        view_kind=plan.view_kind, provider=shape["provider"], sample=previous.cold_sample, effort=shape["reasoning_effort"]), None  # at the size that can be sent
     if anchor is not None and route_window_kwargs(evidence)["window_basis"] != "estimator":  # that stays raw, as in a round
         ratio, carried = anchor.view_terms(estimate_context_prompt_tokens(  # the view sized below, not the one last shown
             plan.reproject_transcript(fit_rows, mode), schemas, **shape))
     rebound = replace(
-        plan,
+        plan, cold_sample=own_count(previous.cold_sample, getattr(evidence, "route_fp", ""), shape["reasoning_effort"]),
         preferred_mode=preferred,
         model=str(route.get("model") or model),
         provider=shape["provider"],

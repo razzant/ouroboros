@@ -28,7 +28,7 @@ from ouroboros.context_measurement import (
     effort_lengthens_request as effort_lengthens_request, estimate_context_prompt_tokens as estimate_context_prompt_tokens,
     messages_carry_native_images as messages_carry_native_images, payload_prompt_rows as payload_prompt_rows,
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
-    _frame_choices as _frame_choices, resolved_api_surface, cold_start_witness, start_density,
+    _frame_choices as _frame_choices, resolved_api_surface, cold_start_witness, start_density, own_count as own_count,
     StartToolPrice, start_schema_observer, counterfactual_start_shape as counterfactual_start_shape,
     UncapturedStartToolShape as UncapturedStartToolShape,
     BOOK_NOTE_KEY, rebind_request_sizes, _physical_context_for_fit as _physical_context_for_fit, density_model as density_model,
@@ -131,7 +131,7 @@ class ContextFitPlan:
     start_tool_schemas_json: Optional[str] = None  # the captured catalog before selecting a mode; None: not captured
     start_tool_price: Optional[StartToolPrice] = None
     start_nano_base: Optional[Tuple[str, ...]] = None  # a live call's own Nano tools, priced by its start
-    cold_sample: Optional[Tuple[str, str, int, float]] = None  # this start's own count (``cold_start_witness``)
+    cold_sample: Optional[Tuple[str, str, int, float, str]] = None  # this start's own count (``cold_start_witness``)
     start_reasoning_effort: str = ""  # effort paired with this frame's provider for next-start pricing; ``start`` keeps history
     # The start fit's own mode and cause (physical, or a first-contact preference): every reprojection and
     # route rebind keeps it while ``initial_mode`` follows the current selection. ("", ""): not a built start;
@@ -502,17 +502,17 @@ def _route_calibration_ratio(
     route_fp: str,
     model: str,
     estimate_tokens: Optional[int] = None,
-    *, view_kind: Optional[str] = "", local: Any = None, provider: str = "", sample: Any = None,
+    *, view_kind: Optional[str] = "", local: Any = None, provider: str = "", sample: Any = None, effort: str = "",
 ) -> float:
     """Fresh comparable-input exact-route/model witness, never an orphan maximum. ``None`` reads the canonical host
-    evidence root (one observation store); ``local``: a start's request forms, whose sent frame a cold local route's
-    instance counts first, for this start alone (``context_measurement.cold_start_witness``); ``sample``: that count."""
+    evidence root (one observation store); ``local``: a start's request forms, whose request a cold local route's
+    instance counts first, for this start alone (``cold_start_witness``); ``sample``: that count, read at ``effort``."""
     try:
         from ouroboros.capability_evidence import canonical_evidence_root
         root = drive_root if drive_root is not None else canonical_evidence_root()
         sample = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens) or sample
         return float(start_density(root, route_fp, (local or ({},))[0].get("provider", provider), model, view_kind,
-                                   estimate_tokens, sample)[0])
+                                   estimate_tokens, sample, effort)[0])
     except Exception:
         log.debug("Fresh route token calibration unavailable", exc_info=True)
         return 1.0
@@ -1416,7 +1416,7 @@ def build_context_fit_plan(
                                          reasoning_effort=reasoning_effort, chars=True, base_url=base_url, api_surface=api, **observe)
         sendable = min(max(1, (sized[key] + memory_chars + 3) // 4), window_record.usable or math.inf)
         ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(None, str(evidence.route_fp or ""),
-            str(route["model"] or ""), sendable, view_kind=view_kind, local=(route, forms, window_record.usable))
+            str(route["model"] or ""), sendable, view_kind=view_kind, local=(route, forms, window_record.usable), effort=reasoning_effort)
         limits = tuple((limit.tokens, limit.kind) if limit else None for limit in (window_record.input, window_record.total))
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,

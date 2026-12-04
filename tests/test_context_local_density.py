@@ -200,8 +200,9 @@ def test_a_cold_local_start_counts_its_request_once_and_plans_at_that_density(ro
     _instance(monkeypatch, _exact(tokens))
     plan = _cold_plan(tmp_path, local)
     first = plan()
-    route_fp, view_kind, _size, density = first.cold_sample
-    assert len(counted) == 1 and route_fp == local and view_kind == first.view_kind and not _start_witnesses(tmp_path)
+    route_fp, view_kind, _size, density, effort = first.cold_sample
+    assert len(counted) == 1 and (route_fp, view_kind, effort) == (local, first.view_kind, first.start_reasoning_effort)
+    assert not _start_witnesses(tmp_path)
     assert 1.8 < density < 2.2 and first.projection("nano").calibration_ratio == pytest.approx(density)
     second = plan()  # nothing filed before a send: the next start counts its own request
     assert len(counted) == 2 and second.projection("nano").calibration_ratio == pytest.approx(density)
@@ -253,7 +254,7 @@ def test_an_uncut_request_over_the_window_is_still_counted(routes, monkeypatch, 
             LLMClient()._prepared_local_candidate(rows, [], 65_536, "auto", None, "")
         sample = context_measurement.cold_start_witness(tmp_path, local, MODEL, "owner_turn",
                                                         ({"provider": "local"}, forms, 80_000), (chars + 3) // 4)
-    assert sample == (local, "owner_turn", (chars + 3) // 4, pytest.approx(90_000 / ((chars + 3) // 4)))
+    assert sample == (local, "owner_turn", (chars + 3) // 4, pytest.approx(90_000 / ((chars + 3) // 4)), forms.effort)
     assert sample == forms.cold_sample and not _start_witnesses(tmp_path)  # this start's, filed nowhere
 
 
@@ -893,9 +894,9 @@ def test_a_cold_start_sends_at_the_density_it_planned_with_no_row_before_its_sen
     local, _remote, _foreign = routes
     env, core, task, _lines = _seeded(tmp_path, mark_lines=0, work=12_000)
     _instance(monkeypatch, _exact(_uniform([], 1.45), window=80_000), window=80_000)
-    plan = _start(env, core, task, local)()
+    plan = _start(env, core, task, local, effort="medium")()
     planned = plan.projection("nano").calibration_ratio
-    assert plan.cold_sample[0] == local and planned == pytest.approx(plan.cold_sample[3])
+    assert plan.cold_sample == (local, "owner_turn", plan.cold_sample[2], pytest.approx(planned), "medium")
     seen, real = [], context_measurement.start_density
 
     def spy(*args, **kwargs):
@@ -904,9 +905,72 @@ def test_a_cold_start_sends_at_the_density_it_planned_with_no_row_before_its_sen
         return seen[-1][:2]
 
     monkeypatch.setattr(context_measurement, "start_density", spy)
-    message, _passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    message, _passes, sent, call = _first_round(env, task, plan, monkeypatch)
     assert len(sent) == 1 and message["content"] == "Reply." and seen and seen[0][2] == 0
     assert all(density == pytest.approx(planned) and basis == "fresh_route_usage" for density, basis, _rows in seen)
+    assert call.active_effort == "medium"  # the same request: its route, and the effort it was counted under
+
+
+@pytest.mark.parametrize("move", ["same-route", "route-round-trip", "held-view-round-trip", "effort-rebind",
+                                  "effort-only"])
+def test_a_cold_count_prices_only_the_request_it_measured(routes, monkeypatch, tmp_path, move):
+    """r36b (four reviewers of four; Neon r35 finding 2, Astra's probe): the private count belongs to the request it
+    measured, a fresh Nano start's on one route at one reasoning effort. A rebind that leaves the route drops it, and
+    a return does not bring it back, neither on the acting plan nor with the view the primary's first departure held
+    (``primary_route_observation.held_primary_view``): the dialogue may have changed on the other route (a round trip
+    with an image added was priced at round 0's 1.782). The effort is part of the sample, since the template renders
+    its reasoning switch (Astra r14): a rebind at another effort drops it for good, and where only the effort changed
+    and no rebind ran (a local request cannot lengthen, ``loop_routes.request_fit_current``; her probe: the send went
+    from medium to none while the plan kept medium and the sample) the round's price refuses it. The ordinary case,
+    the same route at the same effort, carries it through a rebind to its round."""
+    local, _remote, _foreign = routes
+    away_fp = ce.route_fingerprint(provider="openrouter", base_url="", model="openai/gpt-5")
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=0, work=12_000)
+    _instance(monkeypatch, _exact(_uniform([], 1.45), window=80_000), window=80_000)
+    plan = _start(env, core, task, local, effort="medium")()
+    density = plan.cold_sample[3]
+    evidence = {True: SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=80_000,
+                                      source="published_server_arguments", source_id="local"),
+                False: SimpleNamespace(route_fp=away_fp, status="confirmed", stale=False, window_tokens=128_000,
+                                       source="provider", source_id="openrouter")}
+    monkeypatch.setattr(context, "_context_fit_route", lambda asked, **_kw: ({
+        "model": asked["model"], "provider": "local" if asked["use_local_model"] else "openrouter",
+        "use_local": asked["use_local_model"]}, evidence[asked["use_local_model"]]))
+    owner = SimpleNamespace(task_metadata={}, _accumulated_usage={}, active_model=MODEL, active_use_local=True)
+    if move == "held-view-round-trip":  # the task's primary: its first departure holds the view it showed there
+        owner.primary_route = {"model": MODEL, "use_local": True, "role": "main"}
+    tools, messages = SimpleNamespace(_ctx=owner), plan.messages_for("nano")
+
+    def rebind(acting, *, away=False, effort="medium"):
+        model = "openai/gpt-5" if away else MODEL
+        rebound, _mode = loop._rebind_context_fit_plan(acting, tools, messages, model=model, use_local=not away,
+                                                       tool_schemas=[], start_mode="nano", reasoning_effort=effort)
+        owner.active_model, owner.active_use_local = model, not away  # the route acting from here
+        return rebound
+
+    def priced(acting, effort="medium"):  # its round's own price
+        ctx = SimpleNamespace(context_fit_plan=acting, active_context_mode="nano", active_model=acting.model,
+                              messages=messages, tool_schemas=[], active_effort=effort, accumulated_usage={},
+                              tools=tools, task_id=task["id"], round_idx=1)
+        measured = loop._measure_round_main_fit(ctx, automatic_pass_used=False).measurement
+        return measured.measurement_basis, measured.measurement_density
+
+    own, cold = ("fresh_route_usage", pytest.approx(density)), ("cold_estimate", 1.0)
+    assert plan.projection("nano").calibration_ratio == pytest.approx(density) and density > 1.4
+    if move == "same-route":
+        kept = rebind(plan)
+        assert kept.cold_sample == plan.cold_sample and priced(kept) == own
+        assert kept.projection("nano").calibration_ratio == pytest.approx(density)
+    elif move == "effort-only":
+        assert plan.cold_sample[4:] == ("medium",) and priced(plan, "none") == cold and priced(plan) == own
+    else:
+        other = rebind(plan, effort="none") if move == "effort-rebind" else rebind(plan, away=True)
+        if move == "held-view-round-trip":  # the view that left holds the count; the return still carries none
+            assert owner._primary_view[1].cold_sample == plan.cold_sample
+        back = rebind(other)
+        assert other.cold_sample is None and back.cold_sample is None
+        assert (back.route_fp, back.start_reasoning_effort) == (local, "medium")  # the first route and effort again
+        assert back.projection("nano").calibration_ratio == 1.0 and priced(back) == cold
 
 
 @pytest.mark.parametrize("model", [MODEL, "anthropic/claude-opus-5.5"], ids=["local-model", "claude-name"])
@@ -1096,10 +1160,12 @@ def _counted_just_under(counted, witness, usable):
 
 
 def _first_round(env, task, plan, monkeypatch):
-    """The plan's first Main round as the capacity lane runs the product's own (``first_round``): a stub server
-    answers whatever reaches it and generates nothing. Returns its answer, the passes' checkpoints, what was sent and
-    the round's context."""
-    from ouroboros import context_health
+    """The plan's first Main round as the capacity lane runs the product's own (``first_round``), sent at the effort
+    its start was planned for, as a task's own first round is (``agent._prepare_task_context`` plans at the effort
+    ``run_llm_loop`` then sends at; a count is its own request's alone, effort included): a stub server answers
+    whatever reaches it and generates nothing. Returns its answer, the passes' checkpoints, what was sent and the
+    round's context."""
+    from ouroboros import agent_dispatch, context_health
     from ouroboros.llm import LLMClient
     from ouroboros.tools.registry import ToolContext, ToolRegistry
     from scripts.nano_reference_capacity import first_round
@@ -1112,6 +1178,7 @@ def _first_round(env, task, plan, monkeypatch):
     client = SimpleNamespace(base_url="http://127.0.0.1:1/v1", chat=SimpleNamespace(completions=completions))
     monkeypatch.setattr(llm, "_get_local_client", lambda: client)  # the SDK names its server, as a live one does
     monkeypatch.setattr(context_health, "_stray_server_note", lambda *_args: "")
+    monkeypatch.setattr(agent_dispatch, "_initial_effort_for", lambda *_args: plan.start_reasoning_effort)
     registry = ToolRegistry(env.repo_dir, env.drive_root)
     ctx = ToolContext(repo_dir=env.repo_dir, drive_root=env.drive_root, task_id=task["id"], current_chat_id=1,
                       current_task_type="task", task_metadata=dict(task.get("metadata") or {}), is_direct_chat=False)
@@ -1514,7 +1581,7 @@ def test_a_view_its_count_admitted_whose_send_is_refused_goes_out_with_the_exact
     _instance(monkeypatch, measure, window=80_000)
     plan = _start(env, core, task, local)()
     assert plan.projection("nano").user_content_json is None and len(counted) == 2  # admitted whole by its count
-    _route, view_kind, size, density = plan.cold_sample  # a send at that density warms the next start (council V1)
+    _route, view_kind, size, density, _effort = plan.cold_sample  # a send at that density warms the next start (V1)
     ce.record_token_density(tmp_path, "local-model", prompt_chars=size * 4, prompt_tokens=round(size * density),
                             route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind=view_kind)
     _instance(monkeypatch, _exact(lambda _payload: usable + 500, window=80_000), window=80_000)
