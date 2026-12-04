@@ -296,10 +296,13 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
         with _bound_template_arguments(template_arguments(payload)):  # the one channel generation's formatter reads too
             formatted = formatter(**{key: payload.get(key) for key in
                 ("messages", "functions", "function_call", "tools", "tool_choice")})
+    except Exception as error:  # the formatter's own refusal: the stage names it (``llm_local``), never the words
+        return {**result, "reason": f"formatter_measurement_failed:{type(error).__name__}"}
+    try:
         tokens = model.tokenize(formatted.prompt.encode("utf-8"),
                                 add_bos=not formatted.added_special, special=True)
-    except Exception as error:
-        return {**result, "reason": f"formatter_measurement_failed:{type(error).__name__}"}
+    except Exception as error:  # a tokenizer or memory failure: no template refusal, the send's ordinary handling
+        return {**result, "reason": f"tokenizer_measurement_failed:{type(error).__name__}"}
     return {**result, "supported": True, "input_is_exact": True, "input_tokens": len(tokens),
             "output_limit_enforced": True, "reasoning_included_in_limit": True, "reason": None,
             # Whether the prompt ended as Gemma 4's own templates end one, and how (``local_reply_grammar``): a fixed

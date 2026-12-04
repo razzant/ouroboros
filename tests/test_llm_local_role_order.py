@@ -2382,6 +2382,82 @@ def test_a_turn_ended_by_a_refused_tool_exchange_quotes_the_server_and_then_expl
             assert said in text and words in text and text.index(said) < text.index(words), text
 
 
+@pytest.mark.parametrize("failing", ["the tokenizer, for a while", "the template, in both copies"])
+def test_on_the_built_in_model_only_the_formatters_own_refusal_is_typed(tmp_path, monkeypatch, data_root,
+                                                                       failing):  # noqa: F811
+    """Astra (S5 r2, 5), through the real ``measure_chat_input``: a tokenizer that fails on both counts and the first
+    send and then accepts keeps a send error's ordinary handling (``[500, 200]`` and the answer, as the development
+    branch); a template that refuses both renderings is the formatter's own refusal and is typed at once."""
+    import queue
+    import sys
+    from types import ModuleType
+
+    import openai
+    from jinja2 import Environment, TemplateError
+
+    from ouroboros import local_model_server, loop_llm_call
+
+    def adapter(chat_formatter):  # the closure shape of llama-cpp-python's generic handler
+        def handler(**kwargs):
+            return chat_formatter(**kwargs)
+        return handler
+
+    form, package = ModuleType("llama_cpp.llama_chat_format"), ModuleType("llama_cpp")
+    form.chat_formatter_to_chat_completion_handler = adapter
+    package.__version__, package.llama_chat_format = "fixture", form
+    monkeypatch.setitem(sys.modules, "llama_cpp", package)
+    monkeypatch.setitem(sys.modules, form.__name__, form)
+    pressure, template = [True], Environment().from_string("{{ tools|tojson }} {{ messages|tojson }}")
+
+    def formatter(**kwargs):
+        if failing.startswith("the template") and any(row.get("role") == "tool" for row in kwargs["messages"]):
+            raise TemplateError("Only user, system and assistant roles are supported!")
+        return SimpleNamespace(prompt=template.render(**kwargs), added_special=True)
+
+    def tokenize(_text, **_kw):
+        if pressure[0] and failing.startswith("the tokenizer"):
+            raise MemoryError("temporary allocation failure in tokenizer")
+        return [1, 2, 3]
+
+    model = SimpleNamespace(chat_handler=None, chat_format="example", _chat_handlers={"example": adapter(formatter)},
+                            n_ctx=lambda: 65536, tokenize=tokenize)
+    evidence = lambda **_kw: {"context_window": 65536, "confirmed": True, "process_id": 123,  # noqa: E731
+                              "source": "published_server_arguments", "port": 1}
+    monkeypatch.setenv("LOCAL_MODEL_PORT", "1")
+    monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(
+        serving_context_evidence=evidence, serving_artifact=lambda: {"model_path": "/models/fixture.gguf", "port": 1},
+        measure_prepared_input=lambda payload, **_kw: {**local_model_server.measure_chat_input(model, payload),
+                                                       "process_id": 123}))
+    posts = []
+
+    def create(**payload):
+        try:
+            tokenize(formatter(messages=payload["messages"], tools=payload.get("tools")).prompt)
+        except (MemoryError, TemplateError) as error:
+            pressure[0] = False
+            posts.append(500)
+            response = httpx.Response(500, json={"error": {"code": 500, "message": str(error), "type": "server_error"}},
+                                      request=httpx.Request("POST", "http://127.0.0.1:1/v1/chat/completions"))
+            raise openai.InternalServerError(str(error), response=response, body=response.json()) from None
+        posts.append(200)
+        return _Response(text="tokenizer recovered")
+
+    client = LLMClient(api_key="unused")
+    monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(
+        base_url="http://127.0.0.1:1/v1", chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_args: 0)
+    (tmp_path / "logs").mkdir()
+    usage, rows = {}, [{"role": "system", "content": "System"}, {"role": "user", "content": "First"}, *EXCHANGE]
+    with ua.usage_scope(_scope(data_root)):
+        message, _cost = loop_llm_call.call_llm_with_retry(
+            client, rows, "local-model", TOOLS, "high", 3, tmp_path / "logs", "t", 1, queue.Queue(), usage,
+            use_local=True, send_clock_policy=POLICY, physical_context=_nano(65536), attempt_cap=2)
+    if failing.startswith("the tokenizer"):
+        assert posts == [500, 200] and message["content"] == "tokenizer recovered"
+    else:
+        assert posts == [500] and message is None and usage["_last_llm_provider_code"] == "tool_exchange_refused"
+
+
 def _answered(status, body, base_url=V1):
     """The SDK's error for a server's own answer ``status`` with ``body``."""
     import openai
