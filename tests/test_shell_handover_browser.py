@@ -31,7 +31,7 @@ BEAT = """([other, times]) => { window.__beat = new Promise((resolve) => {
     requestAnimationFrame(watch);
     const fades = (el) => (el ? el.getAnimations().filter((a) => a.effect?.getKeyframes().some((k) => 'opacity' in k)) : []);
     const describe = (a) => { const t = a.effect.getTiming();
-        return { duration: t.duration, delay: t.delay, easing: t.easing, fill: t.fill,
+        return { duration: t.duration, delay: t.delay, easing: t.easing, fill: t.fill, state: a.playState, rate: a.playbackRate,
             keyframes: a.effect.getKeyframes().map((k) => Number(k.opacity)) }; };
     window.__coverGone = null;
     const closed = new MutationObserver(async () => {
@@ -92,6 +92,8 @@ def one_fade(beat, name, timing, keyframes):
     assert len(runs) == 1, (f'one opacity fade on {name}', beat['motion'])
     run = runs[0]
     assert {key: run[key] for key in timing} == timing and run['keyframes'] == keyframes, (f'{name} on its beat', run, timing)
+    # Read before the test holds it: the test's own play() below would start a fade the product left paused or sped up.
+    assert (run['state'], run['rate']) == ('running', 1), (f'{name} runs by itself at its own pace', run)
     return run
 
 
