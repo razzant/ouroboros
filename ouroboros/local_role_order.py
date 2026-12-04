@@ -418,7 +418,7 @@ def exchange_refused(target: Dict[str, Any], error: BaseException, sent: Any, se
             and refused_before_generation(error if second is None else second)):
         def settle() -> None:
             if (_facts(fact_key(_route_of(target))).get("tools") or {}).get("source", REFUSAL) == REFUSAL:
-                _keep_fact(target, "tools", {"source": REFUSAL})  # a statement or a measurement is better evidence
+                _keep_fact(target, "tools", {"source": REFUSAL}, over=REFUSAL)  # a statement or a measurement is better
         if second is None or _definite(error) and _definite(second):
             error.tool_exchange_refused = True
             settle()
@@ -482,10 +482,12 @@ def _fresh(held: Any, value: Dict[str, Any]) -> bool:
             and ce._age_seconds(str(held.get("seen") or "")) < ce._CONFIRMED_TTL_SEC / 2)
 
 
-def _keep_fact(target: Dict[str, Any], fact: str, value: Optional[Dict[str, Any]] = None) -> None:
+def _keep_fact(target: Dict[str, Any], fact: str, value: Optional[Dict[str, Any]] = None, *,
+               over: str = "") -> None:
     """Set this route's ``fact`` (``value``, dated and named by its path), or clear it (None); best effort, as an
     observation's write is: a busy or failed store leaves the file as it was, and no send fails here. The same fact
-    seen again while fresh is left as it is (``_fresh``)."""
+    seen again while fresh is left as it is (``_fresh``). ``over``: only over a fact of that source (or none), compared
+    under the store's lock, so a stronger kind of evidence written meanwhile stays."""
     from ouroboros import capability_evidence as ce
     from ouroboros.retention import get_gc_retention_days
     from ouroboros.utils import utc_now_iso
@@ -499,8 +501,10 @@ def _keep_fact(target: Dict[str, Any], fact: str, value: Optional[Dict[str, Any]
         with ce._store_transaction(root):
             data = ce._load(root)
             held = data.get(ROUTE_FACTS) if isinstance(data.get(ROUTE_FACTS), dict) else {}
-            row = {name: item for name, item in (held.get(key) if isinstance(held.get(key), dict) else {}).items()
-                   if name != fact}
+            row = dict(held.get(key)) if isinstance(held.get(key), dict) else {}
+            if over and (row.get(fact) or {}).get("source", over) != over:
+                return
+            row.pop(fact, None)
             if value is not None:
                 row[fact] = {**value, "path": _path(target), "seen": utc_now_iso()}
             rows = {name: other for name, other in held.items() if name != key and isinstance(other, dict) and min(
@@ -591,7 +595,7 @@ def note_accepted(target: Dict[str, Any], sent: Any, response: Any) -> None:
     if "turns" in held and not alternating_layout(target) and alternating_turns(messages)[0] is not messages:
         _keep_fact(target, "turns")
     if (held.get("tools") or {}).get("source") == REFUSAL and sent.get("tools") and tool_rows(messages):
-        _keep_fact(target, "tools")
+        _keep_fact(target, "tools", over=REFUSAL)
 
 
 async def note_accepted_async(target: Dict[str, Any], sent: Any, response: Any) -> None:

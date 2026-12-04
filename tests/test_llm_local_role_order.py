@@ -2460,6 +2460,25 @@ def test_an_answered_tool_exchange_clears_only_a_fact_a_refusal_made(data_root, 
     assert _seen(local_role_order.route_notes(route)) == ([] if source == "refusal" else [("tools", "server", source)])
 
 
+def test_a_weaker_kind_of_evidence_never_erases_a_stronger_one_written_meanwhile(data_root, monkeypatch):  # noqa: F811
+    """Astra (S5 r1, 18): a task decides from its read that an answered exchange clears a ``tools`` fact a refusal
+    made; another writes the server's own statement before that write takes the lock. The statement stays: the source
+    is compared again under the same lock."""
+    route = LOCAL_ROUTE["capability_route"]
+    local_role_order._keep_fact(LOCAL_ROUTE, "tools", {"source": "refusal"})
+    original = local_role_order._keep_fact
+
+    def meanwhile(target, fact, value=None, **only):
+        if fact == "tools" and value is None:
+            original(target, fact, {"source": "server", "identity": "newer-file"})
+        return original(target, fact, value, **only)
+
+    monkeypatch.setattr(local_role_order, "_keep_fact", meanwhile)
+    rows = [{"role": "user", "content": "task"}, *EXCHANGE, {"role": "user", "content": "clock"}]
+    local_role_order.note_accepted(LOCAL_ROUTE, {"messages": rows, "tools": TOOLS}, ANSWERED)
+    assert _seen(local_role_order.route_notes(route)) == [("tools", "server", "server")]
+
+
 def test_an_identical_fresh_fact_takes_no_lock_and_keeps_its_date(data_root, monkeypatch):  # noqa: F811
     """Seeing the same fact again (same kind of server, same source) while its date is fresh writes nothing and takes
     no lock; a changed source, or the same fact past the refresh bound, is written."""
