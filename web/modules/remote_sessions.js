@@ -441,6 +441,7 @@ function readSessions(store, api, { after = 0 } = {}) {
 // changes nothing, and an older answer never replaces a newer one (`adopted`).
 const wholeCount = (value) => Number.isInteger(value) && value >= 0;
 const completeListing = (answer) => Boolean(answer) && answer.stop_ledger_read === true
+    && typeof answer.this_computer === 'string'  // the published shape names this computer: a body without it is short
     && ['connections', 'sessions', 'panic', 'places'].every((key) => Array.isArray(answer[key]))
     // Every row carries what Emergency Stop owes there, both counts whole (engine_connection_contracts): a row short of
     // one is not a zero.

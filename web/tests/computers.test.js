@@ -25,7 +25,7 @@ function wholeListing(api) {
         whole.set(api, { ...api, engineConnections: async (...args) => {
             const body = await api.engineConnections(...args);
             return body && typeof body === 'object'
-                ? { stop_ledger_read: true, connections: [], sessions: [], panic: [], places: [], ...body } : body;
+                ? { stop_ledger_read: true, this_computer: 'MacBook Pro', connections: [], sessions: [], panic: [], places: [], ...body } : body;
         } });
     }
     return whole.get(api);
@@ -688,6 +688,8 @@ function pollStand(t) {
             return short;
         }
         if (now === 'nullcounts') return { ...body(true), connections: [{ ...body(true).connections[0], owed_stops: null }] };
+        if (now === 'noname') { const short = body(false); delete short.this_computer; return short; }  // nothing owed, but short
+        if (now === 'badname') return { ...body(false), this_computer: 7 };
         return body(now === 'owed');
     };
     const named = (now, name) => { const reply = answer(now); if (name) reply.this_computer = name; return reply; };
@@ -822,7 +824,7 @@ test('an owed row short of a count, a 503 and an unread ledger leave the known o
     const main = s.room();
     await s.settle();
     assert.match(main.line(), OWED_LINE);
-    for (const bad of ['nostarts', 'nullcounts', 'fail', 'unread']) {
+    for (const bad of ['nostarts', 'nullcounts', 'noname', 'badname', 'fail', 'unread']) {
         s.reply(bad);
         await s.tick();
         assert.match(main.line(), OWED_LINE, `${bad}: the owed stop is still said, never counted as zero`);
