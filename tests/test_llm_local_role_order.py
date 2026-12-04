@@ -1283,3 +1283,74 @@ def test_a_letter_round_on_a_strict_route_does_not_end_the_task(tmp_path, monkey
         assert posts == [(200, True)] and letter.admitted == 1
     else:
         assert posts == [(status, False), (status, False), (200, False)] and letter.admitted == 1
+
+
+@pytest.mark.parametrize("learned", [False, True], ids=["in one call", "field repair learned before"])
+def test_a_message_mark_repair_and_the_turn_order_repair_meet_under_mains_clock(tmp_path, monkeypatch, install_http,
+                                                                                 data_root, learned):  # noqa: F811
+    """Neon R2-2 (council S4): a server that refuses a message's cache mark and then the turn order. The field
+    repair reads the one-part list back as a string, so two physical forms differ by it alone; the clock refresh
+    compares the clock-free sources, never the physical forms, and every case answers: in one call (the mark, the
+    turn order, then the alternating copy) and with the field repair learned on an earlier call."""
+    from ouroboros import request_wire_contract as wire
+
+    monkeypatch.setattr(wire, "canonical_wire_evidence_root", lambda: tmp_path / "wire")
+    seen = []
+    marked_error = {"error": {"message": "messages[0].content[0].cache_control: Extra inputs are not permitted",
+                              "param": "messages.0.content.0.cache_control"}}
+
+    def server(request):
+        if request.method != "POST" or not request.url.path.endswith("/chat/completions"):
+            return LlamaCppHTTP()(request)
+        body = json.loads(request.content)
+        marked = "cache_control" in json.dumps(body["messages"])
+        seen.append((marked, _users(body)))
+        if marked:
+            return httpx.Response(400, json=marked_error)
+        return httpx.Response(400, json=ROLES) if _users(body) > 1 else _chat_completion("ok")
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    rows = [{"role": "user", "content": [{"type": "text", "text": "task", "cache_control": {"type": "ephemeral"}}]}]
+    if learned:
+        with ua.usage_scope(ua.UsageScope(drive_root=tmp_path / "first", task_id="first")):
+            LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", tools=TOOLS, max_tokens=64,
+                             no_proxy=True)  # no Main clock: the field repair is learned
+        local_role_order._records.clear()
+        seen.clear()
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path / "main", task_id="main")):
+        _send(rows)
+    assert seen[-1] == (False, 1) and (False, 2) in seen, seen
+    assert seen == ([(False, 2), (False, 1)] if learned else [(True, 2), (False, 2), (False, 1)]), seen
+
+
+def test_a_tool_mark_repair_then_the_turn_order_on_four_calls(tmp_path, monkeypatch, install_http, data_root):  # noqa: F811
+    """Fable's scenario (council S4): a strict server that also refuses a tool schema's cache mark. The first call
+    sends three copies (the mark, the turn order, the alternating copy taken) and learns the field repair; the
+    record then makes every later call's first copy the alternating one, sent once without the mark."""
+    from ouroboros import request_wire_contract as wire
+    from tests.test_compatible_cache_hints import TOOL_MARKER, _learned
+
+    monkeypatch.setattr(wire, "canonical_wire_evidence_root", lambda: tmp_path)
+    seen = []
+
+    def server(request):
+        if request.method != "POST" or not request.url.path.endswith("/chat/completions"):
+            return LlamaCppHTTP()(request)
+        body = json.loads(request.content)
+        marked = any("cache_control" in tool for tool in body.get("tools") or [])
+        seen.append((marked, _users(body)))
+        if marked:
+            return httpx.Response(400, json=TOOL_MARKER)
+        return httpx.Response(400, json=ROLES) if _users(body) > 1 else _chat_completion("ok")
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    sends, learned = [], []
+    for _call in range(4):
+        before = len(seen)
+        with ua.usage_scope(ua.UsageScope(drive_root=tmp_path / "task", task_id="probe")):
+            _send([{"role": "user", "content": "task"}])
+        sends.append(len(seen) - before)
+        learned.append(_learned(tmp_path))
+    assert sends == [3, 1, 1, 1] and all(learned) and seen[-1] == (False, 1), (sends, seen)
