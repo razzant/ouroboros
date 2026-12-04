@@ -1499,6 +1499,109 @@ def test_a_pointer_walk_that_fails_sends_the_pointer_in_the_view_its_count_admit
     assert "pointer's walk failed" in caplog.text and "could not be written" in caplog.text
 
 
+def _later_words(monkeypatch, words):
+    """My human's later words waiting in the regular queue: drained into the round before its first send by the
+    product's own drain (``loop_round_limits._drain_incoming_messages``, the round top's). Returns their text."""
+    import queue
+
+    from ouroboros import loop_round_limits
+
+    text = "Owner-revision." + " detail" * words + " End-revision."
+    pending, call_round = queue.Queue(), loop._call_round_model
+    pending.put({"text": text, "source": "web", "client_message_id": "later-owner-words"})
+
+    def drained(call):
+        loop_round_limits._drain_incoming_messages(call.messages, pending, call.drive_root, call.task_id,
+                                                   call.event_queue, set(), owner_ctx=call.tools._ctx)
+        return call_round(call)
+
+    monkeypatch.setattr(loop, "_call_round_model", drained)
+    return text
+
+
+@pytest.mark.parametrize("later", [2_000, 0], ids=["later-words", "no-later-words"])
+def test_a_start_planned_by_its_own_count_whose_send_is_refused_goes_out_with_the_exact_input_pointer(
+        routes, monkeypatch, tmp_path, later):
+    """Astra r35 (her probe ``full_loop.py``, ``structured``): a cold ordinary local owner-Nano start its own count
+    admitted whole, near the window's edge, holds no exact receipt. My human wrote once more before its first send
+    (the regular queue), the send's exact count refused the request for its size, and both doors of the send-time
+    pointer asked for that receipt: the round ended in ``context_overflow`` with nothing sent, the task and the new
+    words unread, where the development branch's cruder estimate chose the pointer at the start (Gemma 80 000: 57 283
+    in, reply 20 000). Such a start now takes the same pointer: the task readable whole from its source, my human's
+    words whole in a row typed as theirs, memory kept, the reply following that view, and still no invented receipt.
+    Without later words the same start's send fits and goes whole: nothing moves."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
+    from ouroboros.context_input_selection import EXACT_VIEW_KEY
+
+    local, _remote, _foreign = routes
+    env, core, task, lines = _seeded(tmp_path, mark_lines=1_650)
+    _instance(monkeypatch, _exact(_uniform([], 1.0), window=80_000), window=80_000)
+    probe = _start(env, core, task, local)()  # prices the frame: the density below lands the view 3 000 under its edge
+    usable, view = probe.window_record.usable, probe.projection("nano").estimated_tokens
+    counted, counts = [], []
+    tokens = _uniform(counted, (usable - 3_000) / view)
+    _instance(monkeypatch, _exact(lambda payload: counts.append(tokens(payload)) or counts[-1], window=80_000),
+              window=80_000)
+    plan = _start(env, core, task, local)()
+    assert plan.cold_sample and len(counted) == 1 and plan.projection("nano").user_content_json is None
+    assert usable - 6_000 < plan.projection("nano").calibrated_tokens <= usable  # whole by its own count, near the edge
+    assert EXACT_VIEW_KEY not in plan.projection("nano").memory_facts
+    said = "[Message from my human]: " + _later_words(monkeypatch, later) if later else None
+    message, passes, sent, call = _first_round(env, task, plan, monkeypatch)
+    # c700135f with later words: nothing sent, the round's error kind (shown on failure) ``context_overflow``
+    assert len(sent) == 1 and message["content"] == "Reply.", call.accumulated_usage.get("_last_llm_error_kind")
+    request, whole = _flat(sent[0]["messages"]), json.loads(core.user_content_json)
+    assert whole in _flat(counted[1]["messages"]) and all(line in request for line in lines)  # memory kept
+    assert EXACT_VIEW_KEY not in call.context_fit_plan.projection("nano").memory_facts  # no receipt is invented
+    if not later:
+        assert counts[1] <= usable and len(counts) == 2 and whole in request and "by_source" not in " ".join(passes)
+        return
+    assert counts[1] > usable and passes[0] == "task_input_by_source"  # refused for its size: the pointer goes first
+    assert not [step for step in passes if step.startswith("context_")]  # and no pass folds memory
+    assert whole not in request and "[Exact task input source]" in request
+    pointer = next(row["content"] for row in sent[0]["messages"] if "[Exact task input source]" in str(row["content"]))
+    source = json.loads(pointer.rsplit("\n", 1)[1])
+    assert read_actor_source_bytes(env.drive_root, task["id"], source) == core.user_content_json.encode()
+    assert [row["content"] for row in sent[0]["messages"] if row["role"] == "user"].count(said) == 1  # whole, on the wire
+    assert [row.get(HOST_CONTEXT_KIND_KEY) for row in call.messages if row.get("content") == said] == [OWNER_WORDS_KIND]
+    assert sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192 and counts[-1] < counts[1]  # the reply follows that view
+
+
+@pytest.mark.parametrize("case", ["its-own-count", "own-wake", "read", "low", "max", "no-count", "cloud-route"])
+def test_the_send_time_pointer_serves_only_an_unread_ordinary_owner_nano_start_with_a_receipt_or_its_own_count(
+        routes, monkeypatch, tmp_path, case):
+    """The other direction of r36, at the doors themselves (``exact_start_unread``, ``project_start_input``): they open
+    for an unread ordinary local owner-Nano start planned by its own count, and stay shut, as before, for an own wake's
+    start (it takes no count; shut even if its plan carried one), for a start whose input a reply has read, for a Low
+    or Max start (the pointer is owner-Nano's: ``rescued_start`` gives no other mode one, and their passes fold the
+    frame first), for a start with neither receipt nor count (a server that cannot count) and for a plan rebound to a
+    cloud route with the count it once took."""
+    from ouroboros.context_input_selection import exact_start_unread, project_start_input
+    from ouroboros.transcript_prefix import note_prefix_answer
+
+    local, _remote, _foreign = routes
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=200, shape=_own_wake() if case == "own-wake" else None)
+    uncounted = {"supported": False, "input_is_exact": False, "reason": "measurement_unavailable"}
+    _instance(monkeypatch, (lambda _payload, **_kw: uncounted) if case == "no-count" else
+              _exact(_uniform([]), window=80_000), window=80_000)
+    plan = _start(env, core, task, local, mode=case if case in ("low", "max") else "nano")()
+    assert (plan.cold_sample is None) == (case in ("own-wake", "no-count")) and plan.provider == "local"
+    assert (plan.view_kind == "own_wake") == (case == "own-wake") and plan.projection("nano").user_content_json is None
+    if case == "own-wake":
+        plan = replace(plan, cold_sample=(plan.route_fp, plan.view_kind, 20_000, 1.5))
+    if case == "cloud-route":
+        plan = replace(plan, provider="openai")
+    call = _unsent_round(env, task, plan, monkeypatch)
+    if case == "read":  # an empty reply at its output limit: it read the input, and left no row
+        note_prefix_answer(call.accumulated_usage, {"prompt_tokens": 30_000, "completion_tokens": 8_192}, MODEL, True)
+    assert exact_start_unread(call) is (case == "its-own-count")
+    assert project_start_input(call) is (case == "its-own-count")
+    shown = next(row for row in call.messages if row["role"] == "user")["content"]
+    assert (shown == json.loads(core.user_content_json)) is (case != "its-own-count")  # every other start keeps it whole
+    assert shown.startswith("[Exact task input source]") is (case == "its-own-count")
+
+
 @pytest.mark.parametrize("finished", [5, 1, 0], ids=["refresh-frees-room", "refresh-frees-too-little", "refresh-frees-nothing"])
 def test_a_refused_exactly_admitted_start_sends_its_refreshed_whole_input_before_its_pointer(routes, monkeypatch, tmp_path,
                                                                                             finished):

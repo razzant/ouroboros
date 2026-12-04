@@ -444,10 +444,18 @@ EXACT_VIEW_KEY = "exact_view_tokens"
 SENT_POINTER_KEY = "input_pointer_at_send"
 
 
+def _send_pointer_start(plan: Any, facts: Any) -> bool:
+    """Whether a size-refused send may move this start's unread input behind its exact pointer: its view holds the
+    exact receipt (``EXACT_VIEW_KEY``), or it is an ordinary local owner-Nano start planned by its own count
+    (``plan.cold_sample``, never an own wake's): admitted whole by estimate, it holds no receipt (Astra r35)."""
+    return isinstance(facts, dict) and bool(facts.get(EXACT_VIEW_KEY) or getattr(plan, "cold_sample", None) and (
+        plan.provider, plan.preferred_mode) == ("local", "nano") and plan.view_kind != "own_wake")
+
+
 def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any]) -> Any:
     """Owner-Nano's exact input pointer for a send its size refused (``project_start_input``), while
-    ``message`` still carries the plan's whole input beside the minimum view a local exact count admitted at the start
-    (its receipt's ``EXACT_VIEW_KEY``): that count left out the round's own lines, so no view of the known window holds
+    ``message`` still carries the whole input of a start ``_send_pointer_start`` names. A receipt's count admitted the
+    minimum view (``EXACT_VIEW_KEY``) and left out the round's own lines, so no view of the known window holds
     the whole input beside them (#1527). ``(the pointer as the first user content, the plan whose view the start walks
     for that pointer)``: the view the start-time rescue sends (``rescued_start``), the room the work leaves going back
     to memory (BIBLE P1: an outline only where the window needs the room), marked ``SENT_POINTER_KEY``; the plan as it
@@ -460,7 +468,7 @@ def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, me
 
     projection = plan.projection(mode) if drive_root and hasattr(plan, "projection") else None
     facts = getattr(projection, "memory_facts", None)
-    if (not isinstance(facts, dict) or not facts.get(EXACT_VIEW_KEY) or projection.user_content_json is not None
+    if (not _send_pointer_start(plan, facts) or projection.user_content_json is not None
             or message.get("content") != json.loads(plan.user_content_json)):
         return None
     pointer = task_input_pointer(SimpleNamespace(drive_root=drive_root), {"id": task_id}, plan.user_content_json)
@@ -523,11 +531,11 @@ def unconsumed_input(messages: List[Dict[str, Any]], plan: Any, usage: Any, slot
 
 def exact_start_unread(ctx: Any) -> bool:
     """Whether ``project_start_input`` may move this round's input: unread, whole, beside a view its start's local
-    exact count admitted. The caller refreshes the Runtime section before moving it (Astra r26)."""
+    exact count admitted or planned (``_send_pointer_start``). The caller refreshes the Runtime section first (r26)."""
     plan = ctx.context_fit_plan
     projection = plan.projection(ctx.active_context_mode) if hasattr(plan, "projection") else None
-    if not (getattr(projection, "memory_facts", None) or {}).get(EXACT_VIEW_KEY):
-        return False  # no receipt (an own wake's start): no history walk
+    if not _send_pointer_start(plan, getattr(projection, "memory_facts", None)):
+        return False  # neither receipt nor its own count (an own wake's start): no history walk
     index = unconsumed_input(ctx.messages, plan, ctx.accumulated_usage, ctx.tools._ctx)
     return (index is not None and projection.user_content_json is None
             and ctx.messages[index].get("content") == json.loads(plan.user_content_json))
@@ -535,7 +543,7 @@ def exact_start_unread(ctx: Any) -> bool:
 
 def project_start_input(ctx: Any) -> bool:
     """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
-    beside the minimum view its start's local exact count admitted without the round's own lines, with the view the
+    beside a view its start's local exact count admitted or planned without the round's own lines, with the view the
     start walks for that pointer (``exact_input_delivery``, #1527): delivered like a wake's source
     (``loop_model_call._project_wake_input``), then the passes, its reply following that view
     (``loop_model_call._recover_context_overflow``). The round's call context ``ctx`` is changed in place."""
