@@ -305,7 +305,7 @@ def test_maintenance_confirms_quiet_membership(registry, monkeypatch, confirmati
     shell_process._active_subprocesses.add(child)
     released = []
 
-    def held(_proc, *, release=False):
+    def held(_proc, *, release=False, **_how):
         if release:
             released.append(_proc.pid)
         return True
@@ -403,13 +403,13 @@ def test_retire_tracked_keeps_unsettled_when_release_fails(registry, monkeypatch
     child._ouroboros_group_held = True
     shell_process._active_subprocesses.add(child)
     monkeypatch.setattr(pc, "process_group_has_live_members", lambda _pgid: False)
-    monkeypatch.setattr(shell_process, "retained_child_group", lambda _proc, *, release=False: not release)
+    monkeypatch.setattr(shell_process, "retained_child_group", lambda _proc, *, release=False, **_how: not release)
     assert not shell_process.retire_tracked(child)
     assert not getattr(child, "_ouroboros_tree_settled", False)
     assert child in shell_process._active_subprocesses
 
     # If release clears _ouroboros_group_held (already reaped out-of-band after empty census), settle cleanly.
-    def cleared_release(proc, *, release=False):
+    def cleared_release(proc, *, release=False, **_how):
         if release:
             proc._ouroboros_group_held = False
             return False

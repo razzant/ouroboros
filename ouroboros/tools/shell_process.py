@@ -529,7 +529,7 @@ class _RetainedPopen(subprocess.Popen):
             return
         super().__del__()
         if getattr(self, "returncode", None) is not None and self._ouroboros_group_held:
-            retained_child_group(self, release=True)
+            retained_child_group(self, release=True)  # unmeasured: it leaves no proof that the tree ended
 
 
 class _ContainedPopen(subprocess.Popen):
@@ -600,7 +600,7 @@ def _tree_remains(proc, *, live_groups: Optional[dict[int, bool]] = None) -> Opt
     if held.get("_ouroboros_pgid"):
         if "_ouroboros_group_held" not in held or not retained_child_group(proc):
             # No witness now: an unknown/reaped/recycled leader, or a read another owner's lock refused, cannot vouch
-            # for this number. A witness its owner consumed (None) was released over a tree that owner measured empty.
+            # for this number. Only a witness consumed by a measured retirement (None) is proof of an empty tree.
             return False if held.get("_ouroboros_group_held", 0) is None else None
         from ouroboros.process_containment import process_group_has_live_members
         if live_groups is not None:
@@ -630,7 +630,7 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, kille
                else settled_remains(lambda: _tree_remains(proc), held, bool(own if killed is None else killed)))
     if remains is not False:
         return False
-    if held.get("_ouroboros_group_held") and not retained_child_group(proc, release=True):
+    if held.get("_ouroboros_group_held") and not retained_child_group(proc, release=True, measured=True):
         if held.get("_ouroboros_group_held"):
             return False  # lock contended or release retryable; keep unsettled
     held["_ouroboros_tree_settled"] = True

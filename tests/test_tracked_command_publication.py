@@ -543,17 +543,19 @@ def test_a_real_producer_published_into_the_stop_is_ended_by_its_starter(registr
     assert joined.get("memory_unconfirmed", {}).get("commands") is None
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the retained POSIX group witness and its lock; a Windows Job has neither")
-@pytest.mark.parametrize("starter", ["reading", "finished", "released", "lost"])
+POSIX_WITNESS = pytest.mark.skipif(os.name == "nt", reason="the retained POSIX group witness and its lock; a Windows Job has neither")
+
+
+@POSIX_WITNESS
+@pytest.mark.parametrize("starter", ["reading", "finished", "lost"])
 def test_the_stop_confirms_a_child_its_starter_is_retiring_and_never_one_whose_witness_is_lost(registry, monkeypatch,
                                                                                               starter):
     """A child's own starter retires it (``retire_tracked``) while the stop confirms the same handle: the order the
     witness above met on Linux (CI 47362783978: ``unconfirmed`` for a child that had ended, seconds before the
     deadline). ``reading``: the starter is inside the handle's witness lock, which no caller waits for, so the stop's
     read is refused; it asks again until its deadline. ``finished``: the same refusal, and the starter's whole
-    retirement ends before the stop weighs it. ``released``: the starter consumed custody and has not yet written its
-    settle mark; the release, made over a tree it measured empty, is the end. ``lost``: the leader was reaped by
-    someone else, nothing vouches for its group: unknown at once, kept and named, never an exit."""
+    retirement ends before the stop weighs it. ``lost``: the leader was reaped by someone else, nothing vouches for
+    its group: unknown at once, kept and named, never an exit."""
     child = shell_process.contained_popen(subprocess.Popen, [sys.executable, "-c", "pass"], **subprocess_new_group_kwargs())
     shell_process._active_subprocesses.add(child)
     read, refused = shell_process._tree_remains, []
@@ -578,9 +580,6 @@ def test_the_stop_confirms_a_child_its_starter_is_retiring_and_never_one_whose_w
             return answer
 
         monkeypatch.setattr(shell_process, "_tree_remains", refused_then_the_starter_finishes)
-    elif starter == "released":
-        assert shell_process.retained_child_group(child, release=True), "the starter's own release, as retire_tracked makes it"
-        assert not vars(child).get("_ouroboros_tree_settled"), "its settle mark is the next statement, not yet run"
     started = time.monotonic()
     report = shell_process.kill_all_tracked_subprocesses(deadline=started + 5)
     assert time.monotonic() - started < 3, "neither a retiring starter nor a lost witness costs the stop its deadline"
@@ -591,6 +590,81 @@ def test_the_stop_confirms_a_child_its_starter_is_retiring_and_never_one_whose_w
         assert report is None, "the child ended and its group was measured empty: the stop confirms it"
         assert child not in shell_process._active_subprocesses and vars(child).get("_ouroboros_tree_settled") is True
         assert refused == ([None] if starter == "finished" else []), "the stop's first read met the starter's lock"
+
+
+def _ended_child(registry):
+    """A real tracked child, published, whose only process has exited and whose group reads empty; the fixture
+    reaps it whatever the test finds."""
+    child = shell_process.contained_popen(subprocess.Popen, [sys.executable, "-c", "pass"], **subprocess_new_group_kwargs())
+    shell_process._active_subprocesses.add(child)
+    registry.started.append(child)
+    assert child.wait(timeout=30) == 0
+    _wait(lambda: shell_process._tree_remains(child) is False, why=lambda: "its one-process group never read empty")
+    return child
+
+
+@POSIX_WITNESS
+def test_a_measured_release_reads_as_the_end_before_its_settle_mark(registry, monkeypatch):
+    """The child's own starter retires it (the real ``retire_tracked``) and stands between its release and its settle
+    mark, the next statement; the stop reads the handle there. The starter released a tree it had just measured empty
+    and said so (``measured``), under the handle's lock, so the consumed witness is itself the proof: the stop
+    confirms the exit, finishes the retirement and names nothing."""
+    child = _ended_child(registry)
+    release, released, go_on, retired = shell_process.retained_child_group, threading.Event(), threading.Event(), []
+
+    def release_then_stand(proc, **how):
+        done = release(proc, **how)
+        if how.get("release") and threading.current_thread() is starter:
+            released.set()
+            go_on.wait(60)
+        return done
+
+    monkeypatch.setattr(shell_process, "retained_child_group", release_then_stand)
+    starter = threading.Thread(target=lambda: retired.append(shell_process.retire_tracked(child)), name="starter", daemon=True)
+    starter.start()
+    try:
+        assert released.wait(60), "the starter never reached its release"
+        assert not vars(child).get("_ouroboros_tree_settled") and child in shell_process._active_subprocesses
+        report = shell_process.kill_all_tracked_subprocesses(deadline=time.monotonic() + 60)
+        assert report is None, "its starter measured the group empty and released it: the stop confirms that exit"
+        assert child._ouroboros_group_held is None, "consumed by a measured retirement, never the False of a lost witness"
+        assert child not in shell_process._active_subprocesses and vars(child).get("_ouroboros_tree_settled") is True
+    finally:
+        go_on.set()
+        starter.join(60)
+    assert retired == [True]
+
+
+_MEMBER = "import pathlib, sys, time\nend = time.monotonic() + 60\nwhile not pathlib.Path(sys.argv[1]).exists() and time.monotonic() < end: time.sleep(0.01)"
+_ROOT_LEAVING_A_MEMBER = ("import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], "
+                          "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid, flush=True)")
+
+
+@POSIX_WITNESS
+def test_a_finalizers_release_is_no_proof_that_the_tree_ended(registry, tmp_path):
+    """A handle's finalizer (``_RetainedPopen.__del__``) consumes an exited leader's status and measures nothing: here
+    one member of its group still runs. That release must not leave what a measured retirement leaves (the None
+    ``_tree_remains`` answers as an ended tree): the tree reads unknown, and the stop keeps and names it. The test
+    harness keeps every Popen a test starts (``tests/_test_folders.note_child``), so the collector never finalizes
+    this handle inside the test: the test calls the finalizer itself, the same code the collector would run."""
+    may_end = tmp_path / "member-may-end"
+    child = shell_process.contained_popen(subprocess.Popen, [sys.executable, "-c", _ROOT_LEAVING_A_MEMBER, _MEMBER, str(may_end)],
+                                          stdout=subprocess.PIPE, **subprocess_new_group_kwargs())
+    member = int(child.stdout.readline())
+    child.stdout.close()
+    try:
+        assert child.wait(timeout=30) == 0 and shell_process._tree_remains(child) is True, "a member of its group still runs"
+        shell_process._active_subprocesses.add(child)
+        child.__del__()
+        assert shell_process._tree_remains(child) is None, "an unmeasured release never reads as an ended tree"
+        report = shell_process.kill_all_tracked_subprocesses(deadline=time.monotonic() + 60)
+        assert report == {"state": "unconfirmed", "pids": [child.pid], "unpublished": 0}
+        assert child in shell_process._active_subprocesses and not vars(child).get("_ouroboros_tree_settled")
+        assert child._ouroboros_group_held is False, "consumed without a measurement: a witness that is gone"
+        assert not wait_test_child_stop(member, timeout_sec=0.1)["child_stopped"], "the member no release measured"
+    finally:
+        may_end.touch()
+        assert wait_test_child_stop(member, timeout_sec=30)["child_stopped"]
 
 
 # The restart exit (``server._check_restart``) takes the stop's census, then ``store_switch.switch_at_restart``

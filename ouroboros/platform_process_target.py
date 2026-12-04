@@ -52,14 +52,17 @@ def observe_child_exit(pid: int, flags: int = 0) -> tuple[int, int]:
     return result.si_pid, (result.si_status << 8 if result.si_code == os.CLD_EXITED else result.si_status)
 
 
-def retained_child_group(proc, *, release: bool = False, kill: bool = False) -> bool:
+def retained_child_group(proc, *, release: bool = False, kill: bool = False, measured: bool = False) -> bool:
     """Use a retained, waitable session leader, never a saved numeric group alone.
 
     Request-only callers never wait for the retirement lock. Only this owner
     consumes status; an unexpected external reap invalidates the witness.
-    A successful kill is a request, and a successful release consumes custody:
-    ``_ouroboros_group_held`` then reads None (ended by its owner, who released
-    only a tree it measured empty), never the False of a witness that was lost.
+    A successful kill is a request, and a successful release consumes custody.
+    ``measured`` is the releasing owner's word that it has just measured the
+    tree empty (``retire_tracked`` alone gives it): only then does the consumed
+    witness read None, the proof of that measurement, which ``_tree_remains``
+    answers as an ended tree. Any other release (a handle's finalizer measures
+    nothing) leaves False, the same as a witness that was lost: unknown.
     """
     from ouroboros import platform_layer as platform
 
@@ -81,7 +84,8 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False) -> 
                 if pid != proc.pid:
                     return False
                 os.waitpid(proc.pid, os.WNOHANG)
-                proc._ouroboros_group_held = None  # consumed, under this lock: a concurrent reader meets no "lost" gap
+                # Consumed, under this lock: a reader beside a measured retirement meets its proof, never a gap.
+                proc._ouroboros_group_held = None if measured else False
             elif kill:
                 return platform.kill_process_group_id(proc.pid)
             return True
