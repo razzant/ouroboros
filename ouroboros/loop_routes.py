@@ -337,14 +337,15 @@ def priced_schemas(ctx: Any, optional: Optional[bool] = None) -> Any:
     """The catalogue a fit estimate prices for this call's send (``context_measurement.measure_main_fit``): none where
     the send may go without it (``catalogue_optional``, or the value a forced rail's options hold) and the route's saved
     native Ollama record states its model takes no tools (``llm_ollama_policy.held_without_tools``), as that send
-    then withholds it; otherwise ``tool_schemas`` as sent. An unresolved route prices its catalogue."""
+    then withholds it; otherwise ``tool_schemas`` as sent. An unresolved route prices its catalogue, and only a route
+    whose record says no tools asks for the call's value."""
     schemas = getattr(ctx, "tool_schemas", None)
-    if not schemas or getattr(ctx, "active_use_local", False) or not (
-            catalogue_optional(ctx) if optional is None else optional):
+    if not schemas or getattr(ctx, "active_use_local", False):
         return schemas
     from ouroboros.llm_ollama_policy import held_without_tools
 
     try:
-        return None if held_without_tools(ctx.llm._resolve_remote_target(ctx.active_model)) else schemas
+        held = held_without_tools(ctx.llm._resolve_remote_target(ctx.active_model))
     except Exception:
         return schemas
+    return None if held and (catalogue_optional(ctx) if optional is None else optional) else schemas
