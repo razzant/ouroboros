@@ -414,12 +414,14 @@ class _LocalLaneMixin:
 
         # A Gemma 4 reply is read whole (``local_reply_grammar``): behind a prompt its exact count says ended as Gemma
         # 4's own templates end one, by that reader alone (no call admitted: text), or, without such a count, by its
-        # first marker. Any other reply as before.
+        # first marker. Any other reply as before, except that a request which forbids tools (``tool_choice`` none, as
+        # llama.cpp's parsers take it) reads no call from the text.
         tail = counted_gemma4_tail(local_target, candidate)
         gemma4 = read_gemma4_reply(msg, clean_tools, tail=tail, tool_choice=candidate.get("tool_choice"))
         if gemma4 is not None:
             msg = gemma4
-        elif not msg.get("tool_calls") and msg.get("content") and clean_tools:
+        elif (not msg.get("tool_calls") and msg.get("content") and clean_tools
+              and candidate.get("tool_choice") != "none"):
             functions = [t.get("function") or {} for t in clean_tools if isinstance(t, dict)]
             allowed_tool_names = {str(f.get("name", "")).strip() for f in functions}
             schemas = {str(f.get("name", "")).strip(): f.get("parameters") for f in functions}

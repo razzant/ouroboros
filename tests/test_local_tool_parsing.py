@@ -781,8 +781,9 @@ def _local_lane(tmp_path, monkeypatch, replies, template=None):
     queue, sent = list(replies), []
 
     class Response:
-        def __init__(self, content):
-            self.body = {"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        def __init__(self, content):  # a reply's text, or the whole message a server returned
+            message = content if isinstance(content, dict) else {"role": "assistant", "content": content}
+            self.body = {"choices": [{"message": message, "finish_reason": "stop"}],
                          "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
 
         def model_dump(self):
@@ -1143,17 +1144,36 @@ def test_a_refused_call_keeps_its_whole_text_with_no_reasoning_read_out_of_it(tm
     assert _calls(called) == [("note", {"text": "line one\n</think>\nline two"})]
 
 
-def test_a_request_that_forbids_tools_gets_a_gemma4_call_as_text(tmp_path, monkeypatch):
-    """``tool_choice`` none, as llama.cpp reads it (b12421 gemma4.cpp:354); a Qwen reply is read as the target reads
-    it, whatever ``tool_choice`` says."""
-    ask = _local_lane(tmp_path, monkeypatch, [GCALL, GCALL, QCALL])
-    for choice, expected in (("none", (GCALL, "", [])), ("auto", ("", "", [("get_time", {})]))):
+@pytest.mark.parametrize("call", [GCALL, QCALL], ids=["gemma4", "qwen"])
+def test_a_request_that_forbids_tools_gets_a_call_written_in_its_text_as_text(tmp_path, monkeypatch, call):
+    """``tool_choice`` none, as llama.cpp reads it (b12421 gemma4.cpp:354), in either grammar (#4806): the reply is the
+    text the model wrote; with tools allowed the same reply is a call."""
+    ask = _local_lane(tmp_path, monkeypatch, [call, call])
+    for choice, expected in (("none", (call, "", [])), ("auto", ("", "", [("get_time", {})]))):
         message, payload = ask([{"role": "user", "content": "Give the notation."}], [_tool("get_time")],
                                tool_choice=choice)
         assert (payload["tool_choice"], _shown(message)) == (choice, expected)
-    message, _payload = ask([{"role": "user", "content": "Give the notation."}], [_tool("get_time")],
-                            tool_choice="none")
-    assert _calls(message) == [("get_time", {})]
+
+
+def test_the_4806_reply_is_a_call_when_tools_are_allowed_and_an_answer_when_they_are_forbidden(tmp_path, monkeypatch):
+    """#4806's own reply: at ``auto`` the target's Qwen reading runs it as a call, as before; at ``none`` it is read as
+    the same reply is read in a request with no tools at all, an answer whose leading reasoning goes beside it, and the
+    call stays its text. A real ``tool_calls`` field the server returns is the server's and stays, whatever the choice."""
+    reply = _INDENTED_EXAMPLES[0]
+    native = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "call_server_0", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}]}
+    ask = _local_lane(tmp_path, monkeypatch, [reply, reply, reply, native, native])
+    rows, tools = [{"role": "user", "content": "Show the notation."}], [_tool("get_time")]
+    allowed, _payload = ask(rows, tools)
+    forbidden, payload = ask(rows, tools, tool_choice="none")
+    answer, _payload = ask(rows)
+    assert _shown(allowed) == ("", "<|channel> Gemma", [("get_time", {})])
+    assert payload["tool_choice"] == "none" and _shown(forbidden) == _shown(answer)
+    assert _calls(forbidden) == [] and forbidden["content"] == reply[reply.index(QCALL):]
+    for choice in ("none", "auto"):
+        message, _payload = ask(rows, tools, tool_choice=choice)
+        assert [call["id"] for call in message["tool_calls"]] == ["call_server_0"] and _calls(message) == [
+            ("get_time", {})]
 
 
 @pytest.mark.parametrize("reply", [
