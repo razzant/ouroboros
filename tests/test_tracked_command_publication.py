@@ -543,6 +543,426 @@ def test_a_real_producer_published_into_the_stop_is_ended_by_its_starter(registr
     assert joined.get("memory_unconfirmed", {}).get("commands") is None
 
 
+POSIX_WITNESS = pytest.mark.skipif(os.name == "nt", reason="the retained POSIX group witness and its lock; a Windows Job has neither")
+
+
+def _ended_child(registry):
+    """A real tracked child, published, whose only process has exited and whose group reads empty; the fixture
+    reaps it whatever the test finds."""
+    child = shell_process.contained_popen(subprocess.Popen, [sys.executable, "-c", "pass"], **subprocess_new_group_kwargs())
+    shell_process._active_subprocesses.add(child)
+    registry.started.append(child)
+    assert child.wait(timeout=30) == 0
+    _wait(lambda: shell_process._tree_remains(child) is False, why=lambda: "its one-process group never read empty")
+    return child
+
+
+class _Witness:
+    """One handle's witness as these tests order it: its lock, with a stand-in for the child's own starter inside,
+    and the reads of its tree that anyone else makes (``reads``).
+
+    Orders are made of events, never of time. ``waits`` holds how each caller asked for the lock while the stand-in
+    was inside: 0.0 for a no-wait ask, which the real lock refuses, else the seconds the caller brought, spent on the
+    real lock. The stand-in leaves only when a caller waits (``stand_in``) or the test is over (``leave``), never
+    because time passed, so a product that does not wait meets the lock held, however long it polls.
+    ``step_in_after`` puts the stand-in inside right after that many reads by others (0: from the start; None:
+    never). Its own real calls pass (it is inside already), so its whole real retirement can be one stay in the lock."""
+
+    def __init__(self, monkeypatch, child, step_in_after=0):
+        self.child, self.lock, self.starter, self.on = child, child._ouroboros_group_lock, None, True
+        self.waits, self.waited, self.reads, self.retired = [], threading.Event(), [], []
+        child._ouroboros_group_lock = self
+        read = shell_process._tree_remains
+
+        def recorded(proc, **how):
+            answer = read(proc, **how)
+            if proc is child and self.on and threading.current_thread() is not self.starter:
+                self.reads.append(answer)
+                if len(self.reads) == step_in_after:
+                    self.lock.acquire()
+            return answer
+
+        monkeypatch.setattr(shell_process, "_tree_remains", recorded)
+        if step_in_after == 0:
+            self.lock.acquire()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if threading.current_thread() is self.starter:
+            return True
+        if self.lock.locked():
+            assert not blocking or timeout >= 0, "a caller asked to wait for the witness lock without any bound"
+            self.waits.append(timeout if blocking else 0.0)
+            if blocking:
+                self.waited.set()
+        return self.lock.acquire(blocking, timeout)
+
+    def release(self):
+        if threading.current_thread() is not self.starter:
+            self.lock.release()
+
+    def stand_in(self, retires):
+        """The stand-in's thread: once a caller waits for the lock it leaves, after its whole real retirement
+        (``retire_tracked``, its answer in ``retired``) when ``retires``."""
+        def run():
+            self.waited.wait()
+            if retires and self.on:
+                self.retired.append(shell_process.retire_tracked(self.child))
+            if self.lock.locked():
+                self.lock.release()
+
+        self.starter = threading.Thread(target=run, name="starter", daemon=True)
+        self.starter.start()
+
+    def leave(self):
+        """Whatever the test found: the stand-in is gone and the handle has its own lock back, free."""
+        self.on = False
+        self.waited.set()
+        if self.starter is not None:
+            self.starter.join(60)
+        if self.lock.locked():
+            self.lock.release()
+        self.child._ouroboros_group_lock = self.lock
+
+
+@POSIX_WITNESS
+@pytest.mark.parametrize("starter", ["leaves", "retires"])
+def test_the_stop_waits_for_a_witness_lock_its_childs_starter_is_inside(registry, monkeypatch, starter):
+    """The child's own starter is inside the handle's witness lock when the stop reads the same handle: the order the
+    witness above met on Linux (CI 47362783978: ``unconfirmed`` for a child that had ended, seconds before the
+    deadline). The stop waits on that lock, inside its own deadline. ``leaves``: the starter was reading and steps
+    out; the stop measures the group itself. ``retires``: the starter's whole measured retirement (the real
+    ``retire_tracked``) completes while the stop waits, and the stop meets the proof that retirement left. Either way
+    the exit is confirmed and the handle has left the registry when the stop returns."""
+    child = _ended_child(registry)
+    witness = _Witness(monkeypatch, child)
+    witness.stand_in(retires=starter == "retires")
+    try:
+        report = shell_process.kill_all_tracked_subprocesses(deadline=time.monotonic() + 60)
+        assert report is None, "the child ended and its group was measured empty: the stop confirms it"
+        assert child not in shell_process._active_subprocesses and vars(child).get("_ouroboros_tree_settled") is True
+        assert witness.waited.is_set() and witness.reads == [False, False], "it waited for the lock, then read the end"
+    finally:
+        witness.leave()
+    assert witness.retired == ([True] if starter == "retires" else [])
+
+
+@POSIX_WITNESS
+def test_a_measured_release_reads_as_the_end_before_its_settle_mark(registry, monkeypatch):
+    """The child's own starter retires it (the real ``retire_tracked``) and stands between its release and its settle
+    mark, the next statement; the stop reads the handle there. The starter released a tree it had just measured empty
+    and said so (``measured``), under the handle's lock, so the consumed witness is itself the proof: the stop
+    confirms the exit, finishes the retirement and names nothing."""
+    child = _ended_child(registry)
+    release, released, go_on, retired = shell_process.retained_child_group, threading.Event(), threading.Event(), []
+
+    def release_then_stand(proc, **how):
+        done = release(proc, **how)
+        if how.get("release") and threading.current_thread() is starter:
+            released.set()
+            go_on.wait()
+        return done
+
+    monkeypatch.setattr(shell_process, "retained_child_group", release_then_stand)
+    starter = threading.Thread(target=lambda: retired.append(shell_process.retire_tracked(child)), name="starter", daemon=True)
+    starter.start()
+    try:
+        assert released.wait(60), "the starter never reached its release"
+        assert not vars(child).get("_ouroboros_tree_settled") and child in shell_process._active_subprocesses
+        report = shell_process.kill_all_tracked_subprocesses(deadline=time.monotonic() + 60)
+        assert report is None, "its starter measured the group empty and released it: the stop confirms that exit"
+        assert child._ouroboros_group_held is None, "consumed by a measured retirement, never the False of a lost witness"
+        assert child not in shell_process._active_subprocesses and vars(child).get("_ouroboros_tree_settled") is True
+    finally:
+        go_on.set()
+        starter.join(60)
+    assert retired == [True]
+
+
+@POSIX_WITNESS
+@pytest.mark.parametrize("starter", ["leaves", "retires"])
+@pytest.mark.parametrize("turn", ["measurement", "release"])
+def test_the_stop_retires_a_child_it_confirmed_while_its_starter_is_inside_the_lock(registry, monkeypatch, turn, starter):
+    """The stop measured the child's group empty, and only then is the child's own starter inside the handle's
+    witness lock: at the ``measurement`` the stop's retirement of that handle makes, or at its ``release``. A
+    retirement refused there used to be ignored: the confirmed child stayed in the registry, and the stop's late
+    no-wait probe (``unsettled_tracked_children``) named it again (review R35, A1). The stop waits there, inside its
+    deadline, as it waits when it confirms: the starter ``leaves``, or ``retires`` the handle itself meanwhile, and
+    the child has left the registry when the stop returns, so the late probe finds nothing."""
+    child = _ended_child(registry)
+    witness = _Witness(monkeypatch, child, step_in_after=1 if turn == "measurement" else 2)
+    witness.stand_in(retires=starter == "retires")
+    try:
+        report = shell_process.kill_all_tracked_subprocesses(deadline=time.monotonic() + 60)
+        assert report is None, "the stop measured the group empty before its starter stepped in: it confirms the exit"
+        assert child not in shell_process._active_subprocesses and vars(child).get("_ouroboros_tree_settled") is True
+        assert shell_process.unsettled_tracked_children() is None, "the late probe finds nothing left to name"
+        # A release the starter's lock refused drops its sample: after the wait the tree is measured once more.
+        assert witness.waited.is_set() and witness.reads == [False, False] + [False] * (turn == "release"), \
+            "its retirement waited for the lock"
+    finally:
+        witness.leave()
+    assert witness.retired == ([True] if starter == "retires" else [])
+
+
+@POSIX_WITNESS
+def test_a_retirement_that_waited_for_the_lock_measures_again_and_keeps_a_group_that_came_alive(registry, monkeypatch):
+    """A membership sample is never carried across a wait (review R36, A1). The stop measured the child's group empty;
+    its release then met the child's starter inside the lock, and while it waited a member of the group came alive
+    (job control can move a process of the session back into its group). Released on the sample taken before the
+    wait, the handle would be dropped and its tree read as ended with a member running. Measured again after the
+    wait, the tree says live: nothing is consumed, the child stays registered and the stop names it."""
+    from ouroboros import process_containment
+
+    child = _ended_child(registry)
+    witness = _Witness(monkeypatch, child, step_in_after=2)
+    census = process_containment.process_group_has_live_members
+    witness.stand_in(retires=False)
+    try:
+        with monkeypatch.context() as during:  # alive from the wait on, and only until the stop has answered
+            during.setattr(process_containment, "process_group_has_live_members",
+                           lambda pgid: True if witness.waited.is_set() else census(pgid))
+            report = shell_process.kill_all_tracked_subprocesses(deadline=time.monotonic() + 60)
+        assert report == {"state": "unconfirmed", "pids": [child.pid], "unpublished": 0}, "a live group keeps its name"
+        assert child in shell_process._active_subprocesses and not vars(child).get("_ouroboros_tree_settled")
+        assert child._ouroboros_group_held is True, "nothing was consumed on the sample taken before the wait"
+        assert witness.reads == [False, False, True] and witness.waits[0] == 0.0, \
+            "the release asked without waiting; after the wait the tree was measured again"
+    finally:
+        witness.leave()
+
+
+@POSIX_WITNESS
+def test_the_generations_stop_completes_when_its_retirement_met_the_childs_starter(registry, monkeypatch):
+    """The same order through the generation's one stop (``owned_shutdown.stop_owned_work``), whose every caller,
+    the first included, also runs the late no-wait probe: the commands owner confirmed the child, its retirement met
+    the child's starter inside the witness lock and waited. The outcome is ``completed`` for the first caller and for
+    one who joins; a restart exit reading it is not refused its switch."""
+    monkeypatch.setattr(owned_shutdown, "_stop_budget_sec", lambda: 60.0)  # a watchdog: no order here is made of time
+    child = _ended_child(registry)
+    owned_shutdown.begin_owned_stop(registry.data)
+    witness = _Witness(monkeypatch, child, step_in_after=1)
+    witness.stand_in(retires=False)
+    try:
+        outcome = owned_shutdown.stop_owned_work(registry.data)
+        assert outcome["memory_unconfirmed"].get("commands") is None and outcome["state"] == "completed", outcome
+        assert child not in shell_process._active_subprocesses and witness.waited.is_set()
+        joined = owned_shutdown.stop_owned_work(registry.data)
+        assert joined["state"] == "completed" and joined["memory_unconfirmed"] == {}, joined
+    finally:
+        witness.leave()
+
+
+@POSIX_WITNESS
+def test_a_retirement_without_a_deadline_refused_at_its_release_keeps_the_handle(registry, monkeypatch):
+    """A caller that brings no deadline (a starter, an idle or late probe, Panic's settle pass) has no time to wait
+    for the handle's other owner. Its release, refused, ends there: nothing consumed, nothing settled, the handle
+    still registered for the next reader, never retired on the word of a lock it did not get."""
+    child = _ended_child(registry)
+    witness = _Witness(monkeypatch, child, step_in_after=1)  # inside right after the retirement's own sample
+    try:
+        assert shell_process.retire_tracked(child) is False, "refused at its release and with no time to wait: kept"
+        assert child in shell_process._active_subprocesses and child._ouroboros_group_held is True
+        assert not vars(child).get("_ouroboros_tree_settled")
+        assert witness.reads == [False] and witness.waits == [0.0], "one sample, one ask without waiting"
+    finally:
+        witness.leave()
+
+
+@POSIX_WITNESS
+def test_a_release_refused_inside_a_free_lock_is_not_asked_again(registry, monkeypatch):
+    """Only the lock's own refusal is another owner on the handle. A release that got the lock and failed there (here
+    the consuming ``waitpid`` is denied) is no contention: one attempt, no wait, and the child is named at once with
+    its witness still held, however much of the deadline is left (review R39: asked again as if contended, it spun
+    until the deadline)."""
+    child = _ended_child(registry)
+    witness = _Witness(monkeypatch, child, step_in_after=None)  # nobody is ever inside its lock
+    real, denied = os.waitpid, []
+
+    def waitpid(pid, flags):
+        if pid == child.pid:
+            denied.append(flags)
+            raise PermissionError(1, "the consuming wait is denied")
+        return real(pid, flags)
+
+    try:
+        with monkeypatch.context() as during:
+            during.setattr(os, "waitpid", waitpid)
+            deadline = time.monotonic() + 30
+            report = shell_process.kill_all_tracked_subprocesses(deadline=deadline)
+            returned = time.monotonic()
+        assert report == {"state": "unconfirmed", "pids": [child.pid], "unpublished": 0}
+        assert child in shell_process._active_subprocesses and child._ouroboros_group_held is True
+        assert not vars(child).get("_ouroboros_tree_settled")
+        assert len(denied) == 1 and witness.reads == [False, False] and witness.waits == [], "one attempt, no wait"
+        assert deadline - returned > 15, "watchdog: it did not spend its deadline asking again"
+    finally:
+        witness.leave()
+
+
+_NEVER_LEAVES = {"inside before the stop reads": (0, [None]), "steps in once the stop confirmed": (1, [False, None]),
+                 "steps in at the stop's release": (2, [False, False])}  # no sample is taken once the deadline came
+
+
+@POSIX_WITNESS
+@pytest.mark.parametrize("owner", list(_NEVER_LEAVES))
+def test_an_owner_that_never_leaves_the_lock_keeps_the_child_unconfirmed_at_the_deadline(registry, monkeypatch, owner):
+    """Fail-closed at the end of the wait: another owner holds the handle's witness lock and never leaves (before the
+    stop's confirming read, before its retirement measures, or at its release, which asks without waiting and, refused,
+    waits for the owner; the deadline comes first, and it measures no more). The stop waits for that lock once, for what its deadline still
+    allows and not past it; then the tree is unknown: named, kept in the registry, its witness still held, nothing
+    settled, never an exit. Nobody else waits for that owner: the late probe, a stop without a deadline (Panic's
+    settle pass) and Panic's request are refused at once, and the first two name the child."""
+    child = _ended_child(registry)
+    step_in_after, reads = _NEVER_LEAVES[owner]
+    witness = _Witness(monkeypatch, child, step_in_after=step_in_after)
+    budget = 0.5
+    try:
+        deadline = time.monotonic() + budget
+        report = shell_process.kill_all_tracked_subprocesses(deadline=deadline)
+        returned = time.monotonic()
+        assert report == {"state": "unconfirmed", "pids": [child.pid], "unpublished": 0}
+        assert child in shell_process._active_subprocesses and child._ouroboros_group_held is True
+        assert not vars(child).get("_ouroboros_tree_settled")
+        assert witness.reads == reads, "an unknown is not asked again"
+        # 50 ms of grace: a lock's timeout can run on another clock than the deadline (the wall clock on macOS)
+        assert returned >= deadline - 0.05, "it waited for the lock until its own deadline, not less"
+        waited = [wait for wait in witness.waits if wait]  # none, should this thread be held up past the deadline
+        assert len(waited) <= 1 and all(0 < wait <= budget for wait in waited), "one wait, never more than was left"
+        assert returned - deadline < 30, "watchdog: nothing kept it past the deadline"
+        asks = len(witness.waits)
+        assert shell_process.unsettled_tracked_children() == report, "the late probe names it"
+        assert shell_process.kill_all_tracked_subprocesses() == report, "so does a stop that has no deadline"
+        [receipt] = shell_process.kill_all_tracked_subprocesses(request_only=True)
+        assert receipt["requested"] is False, "Panic's request is refused, never queued"
+        assert len(witness.waits) >= asks + 3 and not any(witness.waits[asks:]), "each asked, and none of them waited"
+    finally:
+        witness.leave()
+
+
+@POSIX_WITNESS
+@pytest.mark.parametrize("left_by_the_owner, retired", [(None, True), (False, False)], ids=["a measured retirement", "a lost witness"])
+def test_at_the_expired_deadline_only_a_committed_measured_retirement_counts(monkeypatch, left_by_the_owner, retired):
+    """A wait for the handle's other owner that ran the deadline out: no new sample is taken, and only the proof a
+    measured retirement wrote under the lock (None) reads as ended. A witness merely lost meanwhile (False) says nothing
+    about the tree, so the handle is kept (review R42: with a plain falsy check there the lost witness was retired)."""
+    from ouroboros import process_containment
+    held, left, samples = {"_ouroboros_group_held": True}, iter([5.0, 5.0, 0.0]), []
+    monkeypatch.setattr(process_containment, "seconds_left", lambda _deadline: next(left))
+
+    def refused_by_the_lock(busy):
+        busy.append(True)
+        return False
+
+    def the_owner_leaves(_left):
+        held["_ouroboros_group_held"] = left_by_the_owner
+
+    assert process_containment.consumed_on_a_fresh_sample(
+        lambda: samples.append("read") or False, refused_by_the_lock, the_owner_leaves, held, 1.0) is retired
+    assert samples == ["read"], "nothing is measured once the deadline came"
+
+
+@pytest.mark.parametrize("unknown", ["reaped unseen", "reaped after its exit was seen", "birth unread at creation"])
+def test_a_witness_that_cannot_vouch_is_unknown_at_once(registry, monkeypatch, unknown):
+    """Not contention: the leader was reaped by someone else (before its Popen saw the exit, so the witness field is
+    already False; or after, when the field still says held and only the identity read fails), or its birth could not
+    be read when it was created. Nobody is on the handle and nothing will answer later, so the stop reads once and
+    neither waits nor asks again: unknown, kept and named, never an exit. (Polling every unknown beside a held
+    witness field cost the stop its whole grace and could lose the name: review R35, A3.)"""
+    with monkeypatch.context() as at_creation:
+        if unknown.startswith("birth"):
+            at_creation.setattr(shell_process, "process_kernel_birth", lambda pid: None)
+        child = shell_process.contained_popen(subprocess.Popen, [sys.executable, "-c", "pass"], **subprocess_new_group_kwargs())
+    shell_process._active_subprocesses.add(child)
+    try:
+        if unknown == "reaped unseen":
+            os.waitpid(child.pid, 0)  # its exit status is consumed outside its owner
+            assert child.poll() == 0 and child._ouroboros_group_held is False, "the witness is gone, not released"
+        else:
+            assert child.wait(timeout=30) == 0 and child._ouroboros_group_held is True
+            if unknown.startswith("reaped"):
+                os.waitpid(child.pid, 0)
+        witness = _Witness(monkeypatch, child, step_in_after=None)  # nobody is ever inside its lock
+        try:
+            deadline = time.monotonic() + 10
+            report = shell_process.kill_all_tracked_subprocesses(deadline=deadline)
+            assert report == {"state": "unconfirmed", "pids": [child.pid], "unpublished": 0}
+            assert child in shell_process._active_subprocesses, "an unknown tree keeps its name"
+            assert not vars(child).get("_ouroboros_tree_settled") and child._ouroboros_group_held is not None
+            assert witness.reads == [None] and witness.waits == [], "one read; nothing waited for, nothing asked again"
+            assert time.monotonic() < deadline, "watchdog: an unknown costs the stop none of its deadline"
+        finally:
+            witness.leave()
+    finally:
+        if unknown.startswith("birth"):  # its leader is still waitable: with the birth it has, the fixture retires it
+            from ouroboros.process_identity import process_kernel_birth
+
+            child._ouroboros_group_birth = process_kernel_birth(child.pid)
+            registry.started.append(child)
+
+
+def test_the_stops_read_spends_only_what_its_deadline_still_allows(monkeypatch):
+    """``awaited_remains``, the stop's read, under a controlled clock. Each read is handed what the deadline still
+    allows (the time it may spend on a handle's witness lock). A tree that says live is read again every 50 ms; the
+    last sleep is cut at the deadline, and the read made there has nothing left to wait. An unknown is one read and
+    no sleep, and so is any answer without a deadline (Panic's settle pass)."""
+    from ouroboros import process_containment
+
+    clock, reads = SimpleNamespace(now=0.0, sleeps=[]), []
+
+    def sleep(seconds):
+        assert len(clock.sleeps) < 50, "the wait never ends"
+        clock.sleeps.append(round(seconds, 3))
+        clock.now += seconds
+
+    def answering(answer):
+        def read(wait):
+            assert len(reads) < 50, "the read never ends (this clock only moves when it sleeps)"
+            reads.append((round(clock.now, 3), round(wait, 3)))
+            return answer
+
+        return read
+
+    monkeypatch.setattr(process_containment, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    assert process_containment.awaited_remains(answering(True), 0.125) is True
+    assert reads == [(0.0, 0.125), (0.05, 0.075), (0.1, 0.025), (0.125, 0.0)] and clock.sleeps == [0.05, 0.05, 0.025]
+    del reads[:], clock.sleeps[:]
+    assert process_containment.awaited_remains(answering(None), 1.0) is None, "an unknown is never asked again"
+    assert process_containment.awaited_remains(answering(True), None) is True, "no deadline, no wait"
+    assert reads == [(0.125, 0.875), (0.125, 0.0)] and clock.sleeps == []
+
+
+_MEMBER = "import pathlib, sys, time\nend = time.monotonic() + 60\nwhile not pathlib.Path(sys.argv[1]).exists() and time.monotonic() < end: time.sleep(0.01)"
+_ROOT_LEAVING_A_MEMBER = ("import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], "
+                          "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid, flush=True)")
+
+
+@POSIX_WITNESS
+def test_a_finalizers_release_is_no_proof_that_the_tree_ended(registry, tmp_path):
+    """A handle's finalizer (``_RetainedPopen.__del__``) consumes an exited leader's status and measures nothing: here
+    one member of its group still runs. That release must not leave what a measured retirement leaves (the None
+    ``_tree_remains`` answers as an ended tree): the tree reads unknown, and the stop keeps and names it. The test
+    harness keeps every Popen a test starts (``tests/_test_folders.note_child``), so the collector never finalizes
+    this handle inside the test: the test calls the finalizer itself, the same code the collector would run."""
+    may_end = tmp_path / "member-may-end"
+    child = shell_process.contained_popen(subprocess.Popen, [sys.executable, "-c", _ROOT_LEAVING_A_MEMBER, _MEMBER, str(may_end)],
+                                          stdout=subprocess.PIPE, **subprocess_new_group_kwargs())
+    member = int(child.stdout.readline())
+    child.stdout.close()
+    try:
+        assert child.wait(timeout=30) == 0 and shell_process._tree_remains(child) is True, "a member of its group still runs"
+        shell_process._active_subprocesses.add(child)
+        child.__del__()
+        assert shell_process._tree_remains(child) is None, "an unmeasured release never reads as an ended tree"
+        report = shell_process.kill_all_tracked_subprocesses(deadline=time.monotonic() + 10)
+        assert report == {"state": "unconfirmed", "pids": [child.pid], "unpublished": 0}
+        assert child in shell_process._active_subprocesses and not vars(child).get("_ouroboros_tree_settled")
+        assert child._ouroboros_group_held is False, "consumed without a measurement: a witness that is gone"
+        assert not wait_test_child_stop(member, timeout_sec=0.1)["child_stopped"], "the member no release measured"
+    finally:
+        may_end.touch()
+        assert wait_test_child_stop(member, timeout_sec=30)["child_stopped"]
+
+
 # The restart exit (``server._check_restart``) takes the stop's census, then ``store_switch.switch_at_restart``
 # exports, retires the stores and consumes the intent before the door owner's rescue and reset Git start.
 def _restart_exit_census(data):
