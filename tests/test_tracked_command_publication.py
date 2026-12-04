@@ -563,10 +563,10 @@ class _Witness:
 
     Orders are made of events, never of time. ``waits`` holds how each caller asked for the lock while the stand-in
     was inside: 0.0 for a no-wait ask, which the real lock refuses, else the seconds the caller brought, spent on the
-    real lock. The stand-in leaves only when a caller waits (``stand_in``), so a product that does not wait meets the
-    lock held, deterministically. ``step_in_after`` puts the stand-in inside right after that many reads by others
-    (0: from the start; None: never). Its own real calls pass (it is inside already), so its whole real retirement
-    can be one stay in the lock."""
+    real lock. The stand-in leaves only when a caller waits (``stand_in``) or the test is over (``leave``), never
+    because time passed, so a product that does not wait meets the lock held, however long it polls.
+    ``step_in_after`` puts the stand-in inside right after that many reads by others (0: from the start; None:
+    never). Its own real calls pass (it is inside already), so its whole real retirement can be one stay in the lock."""
 
     def __init__(self, monkeypatch, child, step_in_after=0):
         self.child, self.lock, self.starter, self.on = child, child._ouroboros_group_lock, None, True
@@ -603,7 +603,7 @@ class _Witness:
         """The stand-in's thread: once a caller waits for the lock it leaves, after its whole real retirement
         (``retire_tracked``, its answer in ``retired``) when ``retires``."""
         def run():
-            self.waited.wait(60)
+            self.waited.wait()
             if retires and self.on:
                 self.retired.append(shell_process.retire_tracked(self.child))
             if self.lock.locked():
@@ -658,7 +658,7 @@ def test_a_measured_release_reads_as_the_end_before_its_settle_mark(registry, mo
         done = release(proc, **how)
         if how.get("release") and threading.current_thread() is starter:
             released.set()
-            go_on.wait(60)
+            go_on.wait()
         return done
 
     monkeypatch.setattr(shell_process, "retained_child_group", release_then_stand)
