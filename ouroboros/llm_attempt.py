@@ -242,7 +242,7 @@ def body_error_facts(error: Dict[str, Any], transient: bool) -> Dict[str, Any]:
     numbers = answer_fact(answer, answer.status)  # an excluded quotation keeps a numberless fact, as ``stamp``
     if numbers is not None:
         facts["size"] = numbers.to_json()
-    from ouroboros.llm_substitution import request_parameter_refusal
+    from ouroboros.size_refusal import request_parameter_refusal
     from ouroboros.request_wire_recovery import output_limit_evidence
 
     code, field = request_parameter_refusal(error) if not size and not transient else ("", "")
