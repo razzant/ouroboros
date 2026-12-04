@@ -1539,12 +1539,13 @@ def test_the_cold_sample_renders_only_once_its_slot_is_held(routes, monkeypatch,
     assert (len(sampled), bool(counted)) == ((0, False) if busy else (1, True))
 
 
-@pytest.mark.parametrize("effort,switch", [("none", {"enable_thinking": False}), ("high", {}), ("", {})])
+@pytest.mark.parametrize("effort,switch", [("none", {"enable_thinking": False}), ("high", {"enable_thinking": True}),
+                                           ("", {"enable_thinking": True})])
 def test_a_planning_count_prepares_the_template_switch_its_send_carries(routes, monkeypatch, tmp_path, effort, switch):
     """Astra r14: both planning counts prepared their candidate at effort "", while a start at effort ``none`` sends the
     template switch S3 added (``llm_local.carry_template_effort``): on Qwen's template the minimum view counted 71 808,
     its send 71 810 before the round's own lines. The cold witness and the minimum view's count prepare it at the
-    start's effort now; any other effort keeps the template's own default, as its send does."""
+    start's effort and as Main's own work now: any other effort switches reasoning on, as Main's send does (#4711)."""
     from ouroboros.local_model_server import template_arguments
 
     asked = []
