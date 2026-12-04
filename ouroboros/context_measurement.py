@@ -189,10 +189,9 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     Only a fresh ordinary start in the owner's Nano mode takes one (owner 15.11 and 28.11: the minimum Nano view is
     priced by an exact count on this computer; chars/4 under-counts Cyrillic, code and JSON). Every other start plans
     as the development branch does (r36b, four reviewers of four): a Max or Low start (a count of a dense uncut
-    request priced its folded view of another make-up: on 128k Low with 45 tools became Nano with 13), a restored one
-    (``ContextCore.held_note_resume``, the mark of a cold return, held notes or none: it sends its saved dialogue,
-    which a fresh sample cannot measure; 147 518 counted for a dialogue of 57 149, a false ``send_target_miss``) and
-    an own wake (it plans on the density its route has accumulated, else its model's estimate, ``density_model``;
+    request priced, and lowered, a folded view of another make-up), a restored one (``ContextCore.held_note_resume``,
+    the mark of a cold return, held notes or none: it sends its saved dialogue, which a fresh sample cannot measure)
+    and an own wake (it plans on the density its route has accumulated, else its model's estimate, ``density_model``;
     owner 02.12; Astra r19: a sample's density priced the wake's whole request of another make-up).
     ``local`` is a start's ``(route, forms, usable)``: ``forms.rows(mode, texts)`` renders its uncut request in a
     mode (``texts``: the story and room the memory view stands in, one-letter markers without), ``forms.schemas(mode)``
@@ -210,13 +209,12 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     build, whose walk renders the same story and room again by design: its work stands in the build's receipt as
     calibration (``context_timing.calibration``), never read there as work done again (``context_health``)."""
     route, forms, usable = local or ({}, None, None)
-    if str((route or {}).get("provider") or "") != "local" or view_kind in TARGET_DENSITY_VIEWS:
+    # The owner's Nano: the rule of a send's ``owner_nano`` profile (``loop_model_call._main_context_profile``) and of
+    # ``context_fit._wire_room``, ``context_input_selection.rescued_start``, ``memory_floor.counterfactual_starts``.
+    if (str((route or {}).get("provider") or "") != "local" or view_kind in TARGET_DENSITY_VIEWS
+            or forms.preferred != "nano" or forms.core.held_note_resume is not None):
         return None
     try:
-        # The owner's Nano: the rule of a send's ``owner_nano`` profile (``loop_model_call._main_context_profile``) and
-        # of ``context_fit._wire_room``, ``context_input_selection.rescued_start``, ``memory_floor.counterfactual_starts``.
-        if forms.preferred != "nano" or forms.core.held_note_resume is not None:
-            return None
         with calibration():
             return _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)
     except Exception:  # a count is advice: the start keeps its estimate

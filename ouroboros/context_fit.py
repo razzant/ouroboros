@@ -1377,7 +1377,6 @@ def build_context_fit_plan(
         tool_schemas = restore_text_schema_source(tool_schemas, saved_schemas)
         nano_base = tuple(schema["function"]["name"] for schema in tool_schemas)
     rows, memory_chars = _whole_request(core, governance, preferred, current_messages)
-    asked = {**task, **getattr(route_resolver, "route_fields", {})}
     forms = SimpleNamespace(core=core, preferred=preferred, effort=reasoning_effort,  # a cold count's too
                             rows=lambda mode, texts: _whole_request(core, governance, mode, current_messages, texts)[0],
                             schemas=lambda mode: list(select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=nano_base, standing=nano_base is None).schemas))
@@ -1397,12 +1396,12 @@ def build_context_fit_plan(
         except Exception:
             log.debug("Context-fit route evidence unavailable; preserving Max", exc_info=True)
             # A cold start asks about its next send; the original task may name another route.
-            return _failed_route_evidence(asked)
+            return _failed_route_evidence({**task, **getattr(route_resolver, "route_fields", {})})
 
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
         """What the start walk reads of one route answer: reserves, the window record, the density and the request's shape."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
-        forms.model_role = served_work_role(asked.get("task_metadata", asked.get("metadata")), route.get("model_role") or "main")
+        forms.model_role = served_work_role(task.get("task_metadata", task.get("metadata")), route.get("model_role") or "main")
         provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
         api = resolved_api_surface(route)
         priced = {}
