@@ -233,15 +233,14 @@ def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind
     start's own private count where it is that request's (``own_count``), for this view at a comparable size, else the
     cold estimate of the family the route's model names, as the development branch reads it for a local route under
     a cloud name (Astra, council 04.12), never another route's measurement."""
-    from ouroboros.capability_evidence import (_SUBAGENT_TREE_VIEWS, cold_family_density, resolve_main_token_density,
-                                               route_receipts)
+    from ouroboros.capability_evidence import _SUBAGENT_TREE_VIEWS, cold_family_density, resolve_main_token_density, route_receipts
 
-    own = bool(view_kind) and density_model(provider, "", view_kind) == LOCAL_DENSITY_MODEL  # a local Main's first (r39)
+    own = bool(view_kind) and density_model(provider, "", view_kind) == LOCAL_DENSITY_MODEL  # its provider's (r40)
     if own and (mine := route_receipts(root, route_fp, {view_kind}, size)):
-        return mine[0], "fresh_route_usage"
-    parent = own and view_kind in _SUBAGENT_TREE_VIEWS and route_receipts(root, route_fp, {"owner_turn"}, size)  # r40
-    resolved = resolve_main_token_density(root, route_fp, density_model(provider, model, view_kind), estimate_tokens=size,
-                                          view_kind=view_kind, parent_receipt=parent[0] if parent else 0.0)
+        return mine[0], "fresh_route_usage"  # an ordinary local Main's own receipts first (r39)
+    parent = own and view_kind in _SUBAGENT_TREE_VIEWS and route_receipts(root, route_fp, {"owner_turn"}, size)
+    resolved = resolve_main_token_density(root, route_fp, density_model(provider, model, view_kind),
+                                          estimate_tokens=size, view_kind=view_kind, parent_receipt=parent and parent[0])
     if resolved[1] != "cold_estimate":
         return resolved
     if (own := own_count(sample, route_fp, effort)) and own[1] == view_kind and size and size / 2 <= own[2] <= size * 2:
@@ -251,8 +250,7 @@ def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind
 
 def file_route_receipt(data: Dict[str, Any], bucket: str, row: Dict[str, Any]) -> bool:
     """In the lane's write (``record_token_density``, one transaction): drop every local route's own rows past the TTL,
-    then empty routes; file an ordinary local Main's ``row`` under its route, per view its densest and four newest,
-    unless its own newest row of that view and basis makes it a repeat (r40). True when it filed the row."""
+    then empty routes; file an ordinary local Main's ``row`` under its route, per view its densest and four newest."""
     from ouroboros.capability_evidence import (LOCAL_ROUTE_DENSITY, _TOKEN_DENSITY_MAX_PAIRS, _TOKEN_DENSITY_TTL_SEC,
                                                _age_seconds, _density_of, _density_recency_key, _no_drift)
     if bucket != LOCAL_DENSITY_MODEL:
@@ -262,17 +260,20 @@ def file_route_receipt(data: Dict[str, Any], bucket: str, row: Dict[str, Any]) -
              for route, rows in (data.get(LOCAL_ROUTE_DENSITY) or {}).items())
     places = data[LOCAL_ROUTE_DENSITY] = {route: rows for route, rows in fresh if rows}
     route, view = str(row.get("route_fp") or ""), str(row.get("view_kind") or "")
-    rows = [*places.get(route, []), dict(row)]
-    same = [r for r in rows if r.get("view_kind") == view]
-    last = max((r for r in same[:-1] if r.get("basis") == row.get("basis")), key=_density_recency_key, default=None)
-    if not route or not view or view in TARGET_DENSITY_VIEWS or last and _no_drift(_density_of(
-            row["prompt_chars"], row["prompt_tokens"]), row["prompt_chars"], _density_of(
-            last["prompt_chars"], last["prompt_tokens"]), last["observed_at"], last["prompt_chars"]):
-        return False
-    densest = max(same, key=lambda r: (_density_of(r["prompt_chars"], r["prompt_tokens"]), *_density_recency_key(r)))
-    newest = sorted((r for r in same if r is not densest), key=_density_recency_key, reverse=True)
-    places[route] = [*(r for r in rows if r.get("view_kind") != view), densest, *newest[:_TOKEN_DENSITY_MAX_PAIRS - 1]]
-    return True
+    if route and view and view not in TARGET_DENSITY_VIEWS:
+        rows = [*places.get(route, []), dict(row)]
+        same = [r for r in rows if r.get("view_kind") == view]
+        last = max((r for r in same[:-1] if r.get("basis") == row.get("basis")), key=_density_recency_key, default=None)
+        if last and _no_drift(_density_of(row["prompt_chars"], row["prompt_tokens"]), row["prompt_chars"],  # own repeat
+                              _density_of(last["prompt_chars"], last["prompt_tokens"]), last["observed_at"], last["prompt_chars"]):
+            return False
+        densest = max(same, key=lambda r: (_density_of(r["prompt_chars"], r["prompt_tokens"]),
+                                           *_density_recency_key(r)))
+        newest = sorted((r for r in same if r is not densest), key=_density_recency_key, reverse=True)
+        places[route] = [*(r for r in rows if r.get("view_kind") != view), densest,
+                         *newest[:_TOKEN_DENSITY_MAX_PAIRS - 1]]
+        return True
+    return False
 
 
 def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable):

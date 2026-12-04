@@ -608,7 +608,7 @@ def record_token_density(
     memo = _DENSITY_MEMO.get(memo_key)
     from ouroboros.context_measurement import LOCAL_DENSITY_MODEL, file_route_receipt  # its route's own five too (r39)
     if (repeat := bool(memo) and _no_drift(density, prompt_chars, *memo)) and fp != LOCAL_DENSITY_MODEL:
-        return  # the lane's bucket goes on: a route's own place judges its repeat by its own newest row (r40)
+        return
     try:
         with _store_transaction(drive_root):
             data = _load(drive_root)
@@ -634,11 +634,15 @@ def record_token_density(
             known = _density_of(
                 (newest or {}).get("prompt_chars"), (newest or {}).get("prompt_tokens"),
             )
+            if not repeat and newest is not None and _no_drift(density, prompt_chars, known, newest.get("observed_at"),
+                                                               newest["prompt_chars"]):
+                _DENSITY_MEMO[memo_key] = (known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]))
+                repeat = True
             observed_at = utc_now_iso()
             observation_seq = max(
                 (_density_observation_seq(pair) for pair in pairs), default=0,
             ) + 1
-            row = {
+            pairs.append({
                 "prompt_chars": int(prompt_chars or 0),
                 "prompt_tokens": int(prompt_tokens or 0),
                 "observed_at": observed_at,
@@ -647,16 +651,12 @@ def record_token_density(
                 "route_fp": route,
                 "basis": str(basis or "raw"),
                 "view_kind": view_kind,
-            }
-            filed = file_route_receipt(data, fp, row)  # each place judges a repeat by its own newest row (r40)
-            if repeat or newest is not None and _no_drift(density, prompt_chars, known, newest.get("observed_at"),
-                                                          newest["prompt_chars"]):  # the lane's: round 36's decision
-                _DENSITY_MEMO[memo_key] = memo if repeat else (
-                    known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]))
+            })
+            filed = file_route_receipt(data, fp, pairs[-1])  # its route's own five too (r39), by its own repeat (r40)
+            if repeat:  # the lane's bucket decides as round 36
                 if filed:
                     _save(drive_root, data)
                 return
-            pairs.append(row)
             other_views = [pair for pair in pairs if str(pair.get("view_kind") or "") != view_kind]
             indexed_pairs = list(enumerate(pair for pair in pairs if str(pair.get("view_kind") or "") == view_kind))
             densest_index, densest = max(
@@ -773,12 +773,12 @@ def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, 
 
 def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
-    view_kind: Optional[str] = "", parent_receipt: float = 0.0,
+    view_kind: Optional[str] = "", parent_receipt: Any = 0.0,
 ) -> Tuple[float, str]:
     """Newest comparable witness (0.5x..2x raw input) of this exact route and view, else the cold family estimate.
 
     ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8): unclassified legacy rows never calibrate a
-    classified view; ``child``/``nanny`` fall back only to ``owner_turn`` (its route's own ``parent_receipt`` first); ``None`` reads every view of the exact route
+    classified view; ``child``/``nanny`` fall back only to ``owner_turn``; ``None`` reads every view of the exact route
     (a local route's Light calls, which write none of their own). A small helper cannot calibrate a large conversation.
     A Claudexor model's accounts share one engine, serializer and tokenizer, and a witness is written under the account
     that served while a start asks under the one advertised: without an exact-route witness the newest comparable one of
@@ -799,7 +799,7 @@ def resolve_main_token_density(
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
         if view_kind in _SUBAGENT_TREE_VIEWS:
-            if parent_receipt:
+            if parent_receipt:  # its local route's own (``context_measurement.start_density``, r40)
                 return parent_receipt, "fresh_route_usage"
             parent_route, parent_model = (
                 [item for item in pairs if comparable(item)]
