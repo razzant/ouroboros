@@ -617,15 +617,15 @@ def _attempt_request(
     context = _canonical_candidate_bytes({
         key: payload[key] for key in CANDIDATE_CONTEXT_KEYS if key in payload
     })
-    from ouroboros.llm_openai_compatible import local_server_route
     from ouroboros.send_clock import alternating_layout, one_turn_order, record_candidate, split_clock_note
     from ouroboros.vision_routing import note_candidate_images, payload_image_digests
 
     # The same bytes carry the Main clock line; its clock-free twin identifies
     # the candidate across two samples (the forced-final admission predicate),
     # in either turn order a local server may be sent (``local_role_order``),
-    # a child's clockless candidate there too.
+    # a child's clockless candidate there too (``one_turn_order`` hands any other route its payload itself).
     clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target))
+    turn_free = one_turn_order(clock_free, target)
     raw_sha256 = hashlib.sha256(raw).hexdigest()
     record_candidate(raw_sha256, clock_note)
     if image_context is None:
@@ -665,8 +665,8 @@ def _attempt_request(
         opencode_go=is_go_chat_route(target.get("provider"), target.get("base_url")),
         candidate_clock_free_sha256=(
             hashlib.sha256(_canonical_candidate_bytes(
-                clock_free if image_context is not None else one_turn_order(clock_free, target))).hexdigest()
-            if clock_note is not None or local_server_route(target) else None
+                clock_free if image_context is not None else turn_free)).hexdigest()
+            if clock_note is not None or turn_free is not clock_free else None
         ),
     )
 
