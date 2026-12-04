@@ -583,10 +583,12 @@ def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
              window=0, alternating=None):
     from dataclasses import replace
     from ouroboros.llm_attempt import _attempt_request, _finalized_physical_candidate
+    from ouroboros.send_clock import alternating_layout, stamp_clock_note
     image_urls = []
     payload = payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream=stream,
                           response_format=response_format, window=window, image_urls=image_urls, alternating=alternating)
-    payload = _finalized_physical_candidate(target, payload, "ollama/chat", fresh_clock=True)
+    payload = stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True)  # a fresh copy
+    payload = _finalized_physical_candidate(target, payload, "ollama/chat")
     target = {**target, "requested_reasoning_effort": reasoning_effort}
     request = _attempt_request(target, payload, image_context=image_context(payload, image_urls),
                                source="provider_test" if target.get("settings_test") else None)

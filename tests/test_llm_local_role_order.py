@@ -896,26 +896,33 @@ def test_the_built_in_model_chooses_by_the_counts_of_one_instance(monkeypatch, d
     assert not local_role_order._verdicts and [users for _pid, users in answers] == [2, 2]
 
 
-def test_the_persons_quote_of_a_clock_line_survives_a_retry(monkeypatch, install_http, data_root):  # noqa: F811
-    """The host takes its clock line only from the copy it put it in: the person's words that quote a clock line,
-    byte for byte the one the first attempt carried, survive the alternating copy's rebuild, its own line after."""
+@pytest.mark.parametrize("lane", ["/v1", "native Ollama", "built-in"])
+def test_the_persons_quote_of_a_clock_line_survives_a_retry(monkeypatch, install_http, data_root, lane):  # noqa: F811
+    """A builder that has just made a copy from the messages stamps its line without taking a look-alike suffix from
+    the last row (``send_clock.stamp_clock_note``'s ``fresh_source``): the person's words that quote a clock line,
+    byte for byte the one the first attempt carried, survive the alternating copy on every lane, its own line after."""
     import datetime
 
     when = datetime.datetime(2026, 12, 3, 9, 12, 1, tzinfo=datetime.timezone.utc)
-    now = [when]
-    monkeypatch.setattr(sc, "_now", lambda: now[0])
+    ticks = iter(range(1000))
+    monkeypatch.setattr(sc, "_now", lambda: when + datetime.timedelta(seconds=next(ticks)))
     quoted = "Explain this line" + TURN_SEPARATOR + sc.render_clock_note(POLICY, when)
-
-    def reply(n):
-        if n == 1:
-            now[0] += datetime.timedelta(seconds=1)
-            return httpx.Response(400, json=ROLES)
-        return None
-
-    posts = _v1_replies(install_http, monkeypatch, reply)
-    _send([{"role": "user", "content": quoted}])
-    sent = posts[1]["messages"][0]["content"]
-    assert sent.startswith(quoted + TURN_SEPARATOR) and sent.endswith(sc.render_clock_note(POLICY, now[0]))
+    rows = [{"role": "system", "content": "SYS"}, {"role": "user", "content": quoted}]
+    if lane == "built-in":
+        client, answers, _counts = _built_in(data_root, monkeypatch, STRICT)
+        with ua.usage_scope(_scope(data_root)), ua.bind_physical_attempt_context(_nano(65_536)), \
+                sc.main_send_scope(POLICY, []) as clock:
+            client._chat_local(copy.deepcopy(rows), None, max_tokens=64, tool_choice="auto")
+    else:
+        server, answers = (_V1(STRICT, 400), None) if lane == "/v1" else _native(STRICT, 400)
+        answers = server.answers if answers is None else answers
+        install_http(server)
+        _compatible_target(monkeypatch, V1 if lane == "/v1" else OLLAMA)
+        with sc.main_send_scope(POLICY, []) as clock:
+            LLMClient().chat(copy.deepcopy(rows), "openai-compatible::mock-model", max_tokens=64, no_proxy=True)
+    [taken] = [body for body, _shown, status in answers if status == 200]
+    last = [row for row in taken["messages"] if row["role"] == "user"][-1]["content"]
+    assert last == quoted + TURN_SEPARATOR + clock.notes[-1] and clock.notes[-1] != clock.notes[0], lane
 
 
 def test_joined_answers_keep_their_retained_reasoning_in_order(tmp_path, monkeypatch, install_http, data_root):  # noqa: F811

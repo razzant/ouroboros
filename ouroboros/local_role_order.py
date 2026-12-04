@@ -199,9 +199,10 @@ def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any
     """The alternating copy for the one more send ``role_order_refused`` grants, its fact on the per-call target,
     else None. Built from the refused send's registered wire source with the repairs already applied to it kept
     (``request_wire_recovery.rebind_registered_source``), else from the ladder's ``candidate``; joined at the stage
-    a verdict's send joins it (the send copy's rows) and without this call's clock line, which the send stamps."""
+    a verdict's send joins it (the send copy's rows), its line stamped as on a copy just built (``fresh_source``: the
+    person's quote of a line stays text), which the send then refreshes."""
     from ouroboros.request_wire_recovery import rebind_registered_source
-    from ouroboros.send_clock import split_clock_note
+    from ouroboros.send_clock import split_clock_note, stamp_clock_note
 
     if not role_order_refused(target, sent, error):
         return None
@@ -211,7 +212,7 @@ def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any
         clock_free = split_clock_note(payload)[1]
         messages, fact = alternating_turns(list(clock_free.get("messages") or []))
         facts.append(fact)
-        return {**clock_free, "messages": messages}
+        return stamp_clock_note({**clock_free, "messages": messages}, alternating=True, fresh_source=True)
 
     retry = rebind_registered_source(sent, alternate)
     retry = alternate(candidate) if retry is None else retry

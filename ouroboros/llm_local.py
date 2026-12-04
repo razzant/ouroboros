@@ -335,19 +335,21 @@ class _LocalLaneMixin:
         # The clock line is sealed after the wait, and a count the server's one slot declined opens no connection.
         with measurement_slot(target, wait=queued) as admitted:
             candidate = self._finalize_local_candidate(
-                target, stamp_clock_note(payload, alternating=alternating_layout(target)), measure=admitted)
+                target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True),
+                measure=admitted)
             # A formatter that refused the counted copy, whose turns a strict template refuses side by side: the
             # copy whose turns alternate is counted too, and sent when that count holds (``local_role_order``).
             if (admitted and str(target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed")
                     and alternating_turns(candidate["messages"])[0] is not candidate["messages"]):
                 strict_target, strict = prepared(alternating=True)
-                strict = self._finalize_local_candidate(strict_target, stamp_clock_note(strict, alternating=True))
+                strict = self._finalize_local_candidate(strict_target, stamp_clock_note(strict, alternating=True,
+                                                                                         fresh_source=True))
                 if strict_target.get("window_instance_id") != target.get("window_instance_id"):
                     # Another process answered the second count: both counts and the verdict bind to one
                     # instance, so its own ordinary copy is counted before the choice.
                     target, payload = prepared()
                     candidate = self._finalize_local_candidate(
-                        target, stamp_clock_note(payload, alternating=alternating_layout(target)))
+                        target, stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True))
                     if strict_target.get("window_instance_id") != target.get("window_instance_id") or not str(
                             target.get("local_input_unmeasured") or "").startswith("formatter_measurement_failed"):
                         return target, candidate
