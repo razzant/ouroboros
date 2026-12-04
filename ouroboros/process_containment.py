@@ -323,11 +323,12 @@ def awaited_remains(read, deadline):
 
 
 def consumed_on_a_fresh_sample(sample, consume, await_owner, held: dict, deadline) -> bool:
-    """Retire a held witness only on a membership sample taken that moment, never on one carried across a wait.
+    """Retire a held witness only on the sample ``sample()`` just gave, never on one carried across a wait.
 
-    ``sample()`` reads the tree (False: measured empty). ``consume(busy)`` asks, without waiting, to release the witness
-    as a measured retirement, and tells ``busy`` when it was refused by the handle's lock alone. Only that refusal is
-    another owner on the handle: the sample is dropped, ``await_owner`` waits for that owner inside what ``deadline``
+    ``sample()`` reads the tree (False: measured empty; a batch's reader answers from the batch's census).
+    ``consume(busy)`` asks, without waiting, to release the witness as a measured retirement, and tells ``busy`` when
+    it was refused by the handle's lock alone. Only that refusal is another owner on the handle: the sample is
+    dropped, ``await_owner`` waits for that owner inside what ``deadline``
     still allows (the ordinary stop's own; nothing for a caller without one), and the tree is measured again, because
     a group read empty before the wait can hold a running member after it. A release refused inside the lock (an
     identity or a system call that failed) is no contention and is not asked again. Once the deadline has come no new

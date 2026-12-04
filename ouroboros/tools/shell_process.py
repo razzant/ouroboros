@@ -620,6 +620,7 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, kille
     keep this registry alive; stop/idle probes and Linux spawn retries retire
     naturally ended trees. Spawn retries wait for the owner's first attempt,
     so publication bookkeeping can still read the retained leader's identity.
+    ``deadline`` is the ordinary stop's: only inside it does retirement wait for the handle's other owner.
     """
     held = _held(proc)
     if live_groups is None:
@@ -633,7 +634,7 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, kille
     if not consumed_on_a_fresh_sample(
             sample, lambda busy: retained_child_group(proc, release=True, measured=True, busy=busy),
             lambda left: retained_child_group(proc, wait=left), held, deadline):
-        return False  # not measured empty, or the handle's other owner did not leave in time: kept, unsettled
+        return False  # not measured empty, its other owner still there, or its release refused: kept, unsettled
     held["_ouroboros_tree_settled"] = True
     _active_subprocesses.discard(proc)
     return True

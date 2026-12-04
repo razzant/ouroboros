@@ -840,6 +840,27 @@ def test_an_owner_that_never_leaves_the_lock_keeps_the_child_unconfirmed_at_the_
 
 
 @POSIX_WITNESS
+@pytest.mark.parametrize("left_by_the_owner, retired", [(None, True), (False, False)], ids=["a measured retirement", "a lost witness"])
+def test_at_the_expired_deadline_only_a_committed_measured_retirement_counts(monkeypatch, left_by_the_owner, retired):
+    """A wait for the handle's other owner that ran the deadline out: no new sample is taken, and only the proof a
+    measured retirement wrote under the lock (None) reads as ended. A witness merely lost meanwhile (False) says nothing
+    about the tree, so the handle is kept (review R42: with a plain falsy check there the lost witness was retired)."""
+    from ouroboros import process_containment
+    held, left, samples = {"_ouroboros_group_held": True}, iter([5.0, 5.0, 0.0]), []
+    monkeypatch.setattr(process_containment, "seconds_left", lambda _deadline: next(left))
+
+    def refused_by_the_lock(busy):
+        busy.append(True)
+        return False
+
+    def the_owner_leaves(_left):
+        held["_ouroboros_group_held"] = left_by_the_owner
+
+    assert process_containment.consumed_on_a_fresh_sample(
+        lambda: samples.append("read") or False, refused_by_the_lock, the_owner_leaves, held, 1.0) is retired
+    assert samples == ["read"], "nothing is measured once the deadline came"
+
+
 @pytest.mark.parametrize("unknown", ["reaped unseen", "reaped after its exit was seen", "birth unread at creation"])
 def test_a_witness_that_cannot_vouch_is_unknown_at_once(registry, monkeypatch, unknown):
     """Not contention: the leader was reaped by someone else (before its Popen saw the exit, so the witness field is
