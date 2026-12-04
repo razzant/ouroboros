@@ -39,10 +39,12 @@ def _tool(name, args, call, *, on_read=None):
     "summary", "conditional", "changed", "wire_cut",
     "batch_slot", "batch_ready", "batch_wake", "batch_summary", "batch_conditional", "batch_cut", "batch_reread",
     "batch_answer", "batch_answer_conditional", "batch_answer_cut",
+    "batch_compact", "batch_compact_cut",
     "reminder_whole", "reminder_cut", "reminder_changed",
     "retry_get", "retry_get-answer", "retry_slot", "retry_wake", "retry_wait_reread",
     "retry_batch_slot", "retry_batch_wake", "retry_batch_reread", "retry_batch_answer",
     "retry_batch_answer_conditional", "retry_batch_answer_cut", "retry_changed",
+    "retry_batch_compact", "retry_batch_compact_wake",
 ])
 def test_finish_reuses_only_the_whole_child_result_the_model_was_shown(wire_env, monkeypatch, case, gateway):
     root = wire_env
@@ -51,11 +53,13 @@ def test_finish_reuses_only_the_whole_child_result_the_model_was_shown(wire_env,
     case = case.removeprefix("retry_")
     address = "kid-old" if retry else "kid-a"
     batch, repeat = case.startswith("batch_"), case.startswith("reminder_")
+    compact = case.startswith("batch_compact")
+    waking = case in {"wake", "batch_wake", "batch_compact_wake"}
+    batch_cut = case in {"batch_cut", "batch_answer_cut", "batch_compact_cut"}
     if retry:
-        waking = case in {"wake", "batch_wake"}
         _retried(root, address, "kid-a", successor_status="running" if waking else "completed",
                  **({} if waking else {"result": BODY}))
-    elif case in {"wake", "batch_wake"}:
+    elif waking:
         _child(root, "kid-a")
     else:
         _child(root, "kid-a", "completed", result=BODY)
@@ -95,8 +99,9 @@ def test_finish_reuses_only_the_whole_child_result_the_model_was_shown(wire_env,
         batch_views = {"batch_summary": "summary", "batch_answer": "answer",
                        "batch_answer_conditional": "answer", "batch_answer_cut": "answer"}
         name, args = "wait_tasks", {"task_ids": [address, "kid-c"],
-            "view": batch_views.get(case, "full"),
-            "sleep_mode": "warm" if case in {"batch_ready", "batch_wake"} else "in_slot"}
+            "sleep_mode": "warm" if waking or case == "batch_ready" else "in_slot"}
+        if not compact:
+            args["view"] = batch_views.get(case, "full")
         if args["sleep_mode"] == "in_slot":
             args["timeout_sec"] = 5
         if case in {"batch_conditional", "batch_answer_conditional"}:
@@ -118,7 +123,8 @@ def test_finish_reuses_only_the_whole_child_result_the_model_was_shown(wire_env,
         # The model calls the inner reader through the outer gateway envelope: exposure evidence must be
         # the expression the model actually sent, not the resolved inner name/arguments.
         name, args = "call_tool", {"name": name, "arguments": args}
-    if case in {"wire_cut", "answer-wire-cut", "batch_cut", "batch_answer_cut", "reminder_cut"}:
+    wire_cut = batch_cut or case in {"wire_cut", "answer-wire-cut", "reminder_cut"}
+    if wire_cut:
         normalize = WireLLM._normalize_system_message_placement
 
         def projected(messages):
@@ -157,18 +163,23 @@ def test_finish_reuses_only_the_whole_child_result_the_model_was_shown(wire_env,
 
     assert text.startswith("Final answer after the reminder.") and len(llm.sent) == (4 if repeat else 3)
     assert before_answer == [{}]
-    assert bool(parks) == (case in {"wake", "batch_wake"})
+    assert bool(parks) == waking
     second = json.dumps(llm.sent[1]["messages"], ensure_ascii=False)
-    assert ("[BEGIN_TASK_WAIT_OUTPUT]" in second) == (case in {"wake", "batch_wake"})
+    assert ("[BEGIN_TASK_WAIT_OUTPUT]" in second) == waking
     if case in {"conditional", "answer-conditional", "batch_conditional", "batch_answer_conditional"}:
         assert "result_unchanged" in second and BODY not in second
     elif case in {"wait_reread", "batch_reread"}:
         assert NEW in second and BODY not in second
-    elif case in {"wire_cut", "answer-wire-cut", "batch_cut", "batch_answer_cut"}:
+    elif wire_cut and case != "reminder_cut":
         assert "Only a short projection." in second and BODY not in second
     elif case not in {"summary", "batch_summary"} and not repeat:
         assert BODY in second
-    if retry and batch and case not in {"batch_answer_conditional", "batch_answer_cut"}:
+    if retry and compact:
+        key = f'"{address}": '
+        row_text = next(m["content"] for m in llm.sent[1]["messages"] if key in str(m.get("content")))
+        row, _ = json.JSONDecoder().raw_decode(row_text.split(key, 1)[1])
+        assert row["task_id"] == "kid-a" and row["result"] == BODY and "view" not in row
+    elif retry and batch and case not in {"batch_answer_conditional", "batch_answer_cut"}:
         row_text = next(m["content"] for m in llm.sent[1]["messages"]
                         if "effective_task_id" in str(m.get("content")) and m.get("role") != "system")
         assert '"kid-old":' in row_text and '"effective_task_id": "kid-a"' in row_text
@@ -182,8 +193,9 @@ def test_finish_reuses_only_the_whole_child_result_the_model_was_shown(wire_env,
         assert UNREAD in first.split("[SUBAGENT_RESULTS", 1)[1]
 
     reminder = json.dumps(llm.sent[-1]["messages"], ensure_ascii=False).rsplit("[SUBAGENT_RESULTS", 1)[1]
-    seen_a = case in {"get", "get-answer", "slot", "ready", "wake", "wait_reread", "batch_slot", "batch_ready", "batch_wake",
-                      "batch_reread", "batch_answer", "reminder_whole"}
+    seen_a = (compact and not batch_cut) or case in {
+        "get", "get-answer", "slot", "ready", "wake", "wait_reread", "batch_slot", "batch_ready", "batch_wake",
+        "batch_reread", "batch_answer", "reminder_whole"}
     assert "absorb your children's work before finalizing" in reminder
     assert ("New result of the other child." if repeat else UNREAD) in reminder
     assert "## child kid-a" in reminder and "child_result_sha256=" in reminder
@@ -195,7 +207,7 @@ def test_finish_reuses_only_the_whole_child_result_the_model_was_shown(wire_env,
     if batch:
         assert "## child kid-c" in reminder
         c = reminder.split("## child kid-c", 1)[1].split("## child ", 1)[0]
-        assert (ALREADY in c) == (case not in {"batch_summary", "batch_cut", "batch_answer_cut"})
+        assert (ALREADY in c) == (case != "batch_summary" and not batch_cut)
 
 
 @pytest.mark.parametrize("case", ["whole", "later_merge", "cut", "other_model", "wrong_attempt", "unanswered", "no_attempt", "pointer"])
@@ -385,17 +397,60 @@ def test_batch_answer_credit_requires_the_exact_whole_answer():
         "view": "summary", "task_id": "kid-a", "child_result_sha256": "result-sha"}}})) == ()
 
 
+def test_early_compact_batch_marks_only_complete_direct_children(wire_env, monkeypatch):
+    from ouroboros.child_result_handoff import child_pairs_for_text, whole_batch_meta
+    from ouroboros.tools import control_task_results as results
+
+    ctx = ToolRegistry(repo_dir=wire_env, drive_root=wire_env)._ctx
+    ctx.task_id = "parent"
+    direct = {"parent_task_id": "parent", "delegation_role": "subagent", "status": "completed", "result": BODY}
+    tasks = {
+        "kid-old": {**direct, "task_id": "kid-final", "retry_lineage": [
+            {"task_id": "kid-old", "retry_task_id": "kid-final"}]},
+        "kid-omitted": {**direct, "task_id": "kid-omitted"},
+        "kid-clipped": {**direct, "task_id": "kid-clipped"},
+        "kid-empty": {**direct, "task_id": "kid-empty", "result": ""},
+        "kid-running": {**direct, "task_id": "kid-running", "status": "running"},
+        "kid-foreign": {**direct, "task_id": "kid-foreign", "parent_task_id": "another-parent"},
+        "kid-unbound": {**direct, "task_id": "kid-final"},  # matching bytes / ID alone do not prove this alias
+    }
+    compact = results._compact_child_projection
+
+    def clipped(tid, data, known):
+        row = compact(tid, data, known)
+        if tid == "kid-clipped":
+            row["result"] = BODY[:-1]
+        return row
+
+    monkeypatch.setattr(results, "_compact_child_projection", clipped)
+    monkeypatch.setattr(results, "current_costs", lambda rows, _root: list(rows))
+    complete = set()
+    payload = results._batch_wait_payload(ctx, {"tasks": tasks, "early_return": {"reason": "child_attention_beacon"}},
+        list(tasks), {"kid-omitted": _child_result_sha256(tasks["kid-omitted"])}, [], complete=complete)
+    assert payload["early_return"]["reason"] == "child_attention_beacon"
+    assert payload["tasks"]["kid-omitted"]["result_unchanged"] is True
+    assert payload["tasks"]["kid-running"]["result"] == BODY
+    assert payload["tasks"]["kid-clipped"]["result"] == BODY[:-1]
+    assert complete == {"kid-old"}
+    wire = json.dumps(payload)
+    assert child_pairs_for_text(whole_batch_meta(payload, complete), wire) == (
+        f'kid-final:{_child_result_sha256(tasks["kid-old"])}',)
+    assert child_pairs_for_text({}, wire) == ()
+
+
 @pytest.mark.parametrize('clipped', [True, False], ids=['preview-then-reference', 'whole-then-reference'])
-def test_finish_after_an_unchanged_child_reference(wire_env, monkeypatch, clipped):
+@pytest.mark.parametrize('batch', [False, True], ids=['single', 'compact-batch'])
+def test_finish_after_an_unchanged_child_reference(wire_env, monkeypatch, clipped, batch):
     """Vary only the room for the first result. Read again by hash, then finish with a new sibling."""
     from ouroboros import loop_tool_execution as execution
     from ouroboros.tool_result_delivery import project_tool_result_batch
 
     root = wire_env
-    tail = 'A: using the measured circumference gives 11.8 cm.'
+    conclusion = 'A: using the measured circumference gives 11.8 cm.'
     other = 'B: the requested sketch is available.'
     _child(root, 'parent', parent='')
-    _child(root, 'kid-a', 'completed', result='measurement notes\n' * 450 + tail)
+    padding = 'measurement notes\n' * 225
+    _child(root, 'kid-a', 'completed', result=padding + conclusion + '\n' + padding)
     digest = _child_result_sha256(load_effective_task_result(root, 'kid-a'))
     reg = ToolRegistry(repo_dir=root, drive_root=root)
     ctx = reg._ctx
@@ -409,7 +464,7 @@ def test_finish_after_an_unchanged_child_reference(wire_env, monkeypatch, clippe
 
     def bounded(slot, rows, messages, schemas, fit, trace, pending=None):
         if clipped and len(rows) == 1 and rows[0]['tool_call_id'] == 'initial-read':
-            # Use the normal retained-result projector; the simulated limit cuts off the conclusion.
+            # Use the normal retained-result projector; neither end can reach the conclusion.
             views, receipt = project_tool_result_batch(rows, messages, schemas, drive_root=root, task_id='parent',
                 fit_candidate=lambda frame, _schemas: {'accepted': len(frame[-1]['content']) <= 2200})
             assert receipt['status'] == 'projected' and views[0]['result_partial']
@@ -417,8 +472,13 @@ def test_finish_after_an_unchanged_child_reference(wire_env, monkeypatch, clippe
         return deliver(slot, rows, messages, schemas, fit, trace, pending)
 
     monkeypatch.setattr(execution, '_deliver_tool_results', bounded)
-    llm = WireLLM(_tool('get_task_result', {'task_id': 'kid-a'}, 'initial-read'),
-        _tool('get_task_result', {'task_id': 'kid-a', 'known_result_sha256': digest}, 'reference'),
+    if batch:
+        name, args = 'wait_tasks', {'task_ids': ['kid-a'], 'sleep_mode': 'in_slot', 'timeout_sec': 0}
+        known = {'known_result_sha256_by_task': {'kid-a': digest}}
+    else:
+        name, args = 'get_task_result', {'task_id': 'kid-a'}
+        known = {'known_result_sha256': digest}
+    llm = WireLLM(_tool(name, args, 'initial-read'), _tool(name, {**args, **known}, 'reference'),
         _tool('finish_task', {'action': 'finish', 'answer': 'Initial answer.'}, 'finish',
               on_read=lambda: _child(root, 'kid-b', 'completed', result=other)), ok_wire('Final answer.', gen='final'))
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id='parent', root_task_id='parent')):
@@ -431,15 +491,15 @@ def test_finish_after_an_unchanged_child_reference(wire_env, monkeypatch, clippe
         return next(m['content'] for m in llm.sent[n]['messages'] if m.get('tool_call_id') == cid)
 
     initial = tool_text(1, 'initial-read')
-    assert (tail in initial) is not clipped
+    assert (conclusion in initial) is not clipped
     issued = next(c for c in trace['tool_calls'] if c['tool_call_id'] == 'initial-read')
     assert bool(issued.get('result_partial')) == clipped
     reference = tool_text(2, 'reference')
-    assert 'result_unchanged' in reference and digest in reference and tail not in reference
+    assert 'result_unchanged' in reference and digest in reference and conclusion not in reference
     reminders = [m['content'] for m in llm.sent[-1]['messages'] if m.get('role') == 'user'
                  and '[SUBAGENT_RESULTS' in str(m.get('content'))]
     assert reminders and other in reminders[-1], 'the new sibling must be available at Finish'
-    assert (tail in reminders[-1]) == clipped, 'only a whole prior read can suppress the first report'
+    assert (conclusion in reminders[-1]) == clipped, 'only a whole prior read can suppress the first report'
     assert 'kid-a' in reminders[-1] and digest in reminders[-1]
     assert (ALREADY in reminders[-1]) is not clipped
 

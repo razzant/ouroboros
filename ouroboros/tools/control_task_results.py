@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from ouroboros.child_result_handoff import whole_child_id
 from ouroboros.model_sleep import HOLD_NOTE, IN_SLOT_HOLD_NOTE, hold_notice, in_slot_wait, unshown_holds
 from ouroboros.outcomes import normalize_outcome_axes, verification_ledger_view
 from ouroboros.runtime_limits import IDLE_LEASE_MAX_SEC, NESTED_SETTLEMENT_MARGIN_SEC
@@ -505,12 +506,7 @@ def _get_task_result(
             known_result_sha256 == child_result_sha256 and selected_view != "answer"):
         data = current_cost(data, status_drive_root)
     unchanged = _unchanged_result_reference(str(task_id), child_result_sha256, known_result_sha256)
-    from ouroboros.child_result_handoff import effective_child_id
-
-    physical_child = (effective_child_id(data, str(task_id)) if not unchanged and isinstance(result, str)
-                      and result and reader and data.get("parent_task_id") == reader
-                      and data.get("delegation_role") == "subagent"
-                      and str(status).strip().lower() in SETTLED_STATUSES else "")
+    physical_child = whole_child_id(data, str(task_id), reader, body=None if unchanged else result)
     if selected_view and selected_view != "full":
         from ouroboros.tools.task_result_views import render_result_view
 
@@ -1479,6 +1475,7 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
         # truncation. get_task_result and a SETTLED wait_task stay full; an
         # unsettled wait_task returns this same projection.
         public_tasks: Dict[str, Any] = {}
+        reader = str(getattr(ctx, "task_id", "") or "")
         for tid, data in zip(tasks, current_costs(tasks.values(), status_drive_root)):
             if str(tid) in unknown_ids:
                 public_tasks[str(tid)] = {
@@ -1502,8 +1499,11 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
             if view and str(data.get("status") or "").strip().lower() in SETTLED_STATUSES:
                 public_tasks[str(tid)] = _settled_child_view(ctx, str(tid), data, view, known, complete=complete)
                 continue
-            public_tasks[str(tid)] = _compact_child_projection(str(tid), data, known)
-            _reader_stop(public_tasks[str(tid)], data, str(getattr(ctx, "task_id", "") or ""))
+            row = public_tasks[str(tid)] = _compact_child_projection(str(tid), data, known)
+            _reader_stop(row, data, reader)
+            if (complete is not None and (physical := whole_child_id(data, str(tid), reader, body=row.get("result")))
+                    and row.get("task_id") == physical):
+                complete.add(str(tid))
         waited["tasks"] = public_tasks
         waited["tasks_note"] = (
             ("Compact per-child projection. " if not view else

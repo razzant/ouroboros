@@ -58,6 +58,21 @@ def effective_child_id(data, requested_id):
     return ""
 
 
+def _has_settled_body(row: dict) -> bool:
+    from ouroboros.task_status import SETTLED_STATUSES
+
+    body = row.get("result")
+    return isinstance(body, str) and bool(body) and str(row.get("status") or "").strip().lower() in SETTLED_STATUSES
+
+
+def whole_child_id(data: dict, requested_id: str, reader: str, *, body: object) -> str:
+    """Attest an unchanged, nonempty result from the reader's settled direct child."""
+    if (reader and data.get("parent_task_id") == reader and data.get("delegation_role") == "subagent"
+            and _has_settled_body(data) and body == data["result"]):
+        return effective_child_id(data, requested_id)
+    return ""
+
+
 class ChildHandoff(str):
     """A reminder's string ABI, with the renderer's separate list of whole bodies."""
 
@@ -90,12 +105,16 @@ def child_pairs_for_text(meta, text):
             row = tasks[tid]
             if not isinstance(row, dict):
                 return ()
-            physical = row.get("effective_task_id", tid)  # the batch key remains the selected address
+            compact = "view" not in row
+            # The ordinal attests lineage. A compact row's task_id is already physical;
+            # its key in the batch is the requested address, including when it is an alias.
+            physical = row.get("task_id") if compact else row.get("effective_task_id", tid)
             digest = row.get("child_result_sha256")
             if (not isinstance(physical, str) or not physical or not isinstance(digest, str) or not digest
                     or row.get("result_unchanged") is True):
                 continue
-            if row.get("view") == "full" and row.get("task_id") == tid and row.get("handoff"):
+            if (compact and _has_settled_body(row)) or (
+                    row.get("view") == "full" and row.get("task_id") == tid and row.get("handoff")):
                 pairs.append(f"{physical}:{digest}")  # the producer marked this exact full body
             elif (row.get("view") == "answer" and row.get("task_id") == physical
                   and isinstance(row.get("answer"), str) and row["answer"]
