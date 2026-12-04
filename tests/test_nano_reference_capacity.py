@@ -536,13 +536,15 @@ def test_a_start_refused_before_dispatch_is_the_rounds_own_recovery(monkeypatch)
     assert row["memory_parts_missing"] == [] and not row.get("work_moved") and row["work"] > 0  # whole, the fixture's
 
 
-@pytest.mark.parametrize("effort,arguments", [("none", {"enable_thinking": False}), ("medium", {})])
+@pytest.mark.parametrize("effort,arguments", [("none", {"enable_thinking": False}),
+                                              ("medium", {"enable_thinking": True})])
 def test_every_count_renders_the_request_with_its_own_template_arguments(monkeypatch, effort, arguments):
     """r16 (Astra r15): the reference count rendered every request with ``enable_thinking=False`` while the round, at
     the task's effort (medium), sends none: Qwen's count of what it sends came 2 tokens over its server's, and at the
     window's edge the lane refused (71 810) what the product admits (71 808). The start is planned at its round's
     effort, and every count (the server's, its usage, the capture's recount, the decomposition's) renders the request
-    with the template arguments it carries."""
+    with the template arguments it carries (since #4711 Main's own work switches reasoning on at any effort but
+    none)."""
     from ouroboros import agent_dispatch
 
     count, tokens = _counter([])["fixture"]
