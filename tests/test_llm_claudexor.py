@@ -1371,7 +1371,7 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
         sends.append(request.headers["Idempotency-Key"])
         raise httpx.ReadTimeout("Lost daemon reply", request=request)
 
-    def connect(**_kwargs):
+    def connect():
         gateway = object.__new__(ClaudexorGateway)
         gateway._client = httpx.Client(base_url="http://daemon.test", transport=httpx.MockTransport(fail))
         gateway.operations = lambda **_kwargs: []
@@ -1379,7 +1379,11 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
             gateway.upload_model_request = lambda *_args, **_kwargs: REF
         return gateway
 
-    monkeypatch.setattr(transport, "ensure_owned_gateway", connect)
+    # Built before the call. The send window below is 10 ms, and a client's construction (it reads the system's proxy
+    # settings) can outlast it on a slow Windows runner: the attempt then ends before it sends, and is not the one
+    # under test.
+    ready = [connect() for _ in range(4)]
+    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kwargs: ready.pop() if ready else connect())
     monkeypatch.setattr(transport, "llm_transport_timeout_sec", lambda _timeout: 0.01)
     monkeypatch.setattr(transport.time, "sleep", slept.append)
     usage = {}
