@@ -116,20 +116,21 @@ def _states_size(error: BaseException) -> bool:
 def _output(body: Any) -> bool:
     """Whether a received body (an answer, an error body, a stream's frame) carries the model's output: text, a call
     or reasoning (``choices``, ``output``, ``content``, native Ollama's ``message``), a count of output above zero
-    (completion, output or reasoning tokens, native Ollama's ``eval_count``), a declared cost. Never usage that counts
-    input alone: a template refuses after the server counted the prompt."""
-    from ouroboros._usage_response import _refusal_price
+    (completion or output tokens, native Ollama's ``eval_count``, reasoning by ``reported_reasoning_tokens``), a
+    declared cost (one total, a BYOK part, or positive prices that disagree: ``_refusal_price``). Never usage that
+    counts input alone: a template refuses after the server counted the prompt."""
+    from ouroboros._usage_response import _refusal_price, reported_reasoning_tokens
 
     if not isinstance(body, dict):
         return False
     usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
-    details = [usage.get(key) for key in ("completion_tokens_details", "output_tokens_details")]
     counts = [usage.get("completion_tokens"), usage.get("output_tokens"), body.get("eval_count"),
-              *(detail.get("reasoning_tokens") for detail in details if isinstance(detail, dict))]
+              reported_reasoning_tokens(usage)]
+    price = _refusal_price(usage, body.get("total_cost_usd"))
     said = [choice.get("message") or choice.get("delta") for choice in body.get("choices") or () if isinstance(choice, dict)]
     return (any(type(count) in (int, float) and count > 0 for count in counts) or bool(body.get("output") or body.get("content"))
             or any(isinstance(row, dict) and any(value for key, value in row.items() if key != "role")
-                   for row in (*said, body.get("message"))) or bool(_refusal_price(usage, body.get("total_cost_usd")).total))
+                   for row in (*said, body.get("message"))) or bool(price.total or price.disagreement or any(price.byok_parts)))
 
 
 def _generated(error: BaseException) -> bool:

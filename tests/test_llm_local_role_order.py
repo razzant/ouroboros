@@ -1555,3 +1555,32 @@ def test_a_tool_mark_repair_then_the_turn_order_on_four_calls(tmp_path, monkeypa
         sends.append(len(seen) - before)
         learned.append(_learned(tmp_path))
     assert sends == [3, 1, 1, 1] and all(learned) and seen[-1] == (False, 1), (sends, seen)
+
+
+# --- The third review wave on #4770 (r4): Astra's r3 probes and the seats' notes ----------------------------------
+
+
+@pytest.mark.parametrize("usage,repaired", [
+    ({"prompt_tokens": 10, "completion_tokens": 0, "reasoning_tokens": 4}, False),
+    ({"prompt_tokens": 10, "completion_tokens": 0, "completion_tokens_details": {"reasoning_tokens": 4}}, False),
+    ({"is_byok": True, "cost_details": {"upstream_inference_cost": 0.19}}, False),
+    ({"cost": 0.19, "total_cost_usd": 0.23}, False),
+    ({"prompt_tokens": 10, "completion_tokens": 0}, True),
+], ids=["reasoning tokens", "reasoning in its details", "an upstream BYOK price", "two prices that disagree",
+        "input alone"])
+def test_counted_reasoning_or_a_declared_cost_is_output_and_earns_no_second_send(
+        tmp_path, monkeypatch, install_http, data_root, usage, repaired):  # noqa: F811
+    """A refused first answer whose usage counts reasoning (top level or in its details,
+    ``_usage_response.reported_reasoning_tokens``), an upstream BYOK price, or two positive prices that disagree
+    (``_usage_response._refusal_price``) shows the model worked: no second send, as the target sends once; usage that
+    counts input alone still gets the repair (Astra, r3 A1, ``edge-head-final.log:4``)."""
+    rows = _first_request(tmp_path, monkeypatch)
+    posts = _v1_replies(install_http, monkeypatch, lambda n: httpx.Response(
+        500, json={"error": {"code": 500, "message": "worker stopped"}, "usage": usage}) if n == 1 else None)
+    if repaired:
+        message, _usage = _send(rows)
+        assert len(posts) == 2 and message["content"] == "ok"
+    else:
+        with pytest.raises(Exception) as refused:
+            _send(rows)
+        assert len(posts) == 1 and _status_of(refused.value) == 500 and not local_role_order._records
