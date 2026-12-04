@@ -1304,15 +1304,18 @@ def wheel_to(page, selector, *, bottom_edge=False, inset=None):
         return {x: (r.left + r.right) / 2, y, aim, delta, targetY: start - (end - box.scrollTop)};
     }""", [bottom_edge, inset])
     page.mouse.move(view["x"], view["y"])
+    since = page.evaluate("performance.now()")
     page.mouse.wheel(0, view["delta"])
     try:
         wait_at_y(page, selector, view["targetY"])
     except Exception as error:
-        after = button.evaluate("""b => {
+        # The first writes after the wheel name what ended it; the last ones, what holds the box now.
+        after = button.evaluate("""(b, since) => {
             const box = b.closest('[data-settings-page]');
-            return [box?.scrollTop, box?.scrollHeight, box?.clientHeight, performance.now(),
-                    window.__settingsWrites?.slice(-4)];
-        }""")
+            const writes = window.__settingsWrites?.filter(write => write[0] >= since) || [];
+            return [box?.scrollTop, box?.scrollHeight, box?.clientHeight, since, performance.now(),
+                    writes.length > 6 ? [...writes.slice(0, 3), '...', ...writes.slice(-3)] : writes];
+        }""", since)
         raise AssertionError((selector, view, center(button), after)) from error
     point = center(button)
     assert_at(button, point)
