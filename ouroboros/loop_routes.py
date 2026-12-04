@@ -323,22 +323,20 @@ def catalogue_optional(ctx: Any, role: Optional[str] = None) -> bool:
     a model that takes no tools converses instead of failing every message). It is the round's own walk admission
     for a refused request (``loop_model_call._fallback_route_follows`` with ``refused``, as
     ``loop_transport.fallback_chain_allowed`` reads a ``bad_request``); a walk's candidate holds the routes after it
-    (``tools_optional`` set where the walk prepares it); a forced rail's one call (its acting ``role``,
-    ``task_pacing.wrapup_model_options``) reads the round's routes alike. One value per call, kept on ``ctx``: its
-    fit, its send, its priced copy and their retries; read again where the call's route changes on ``ctx`` (a wait
-    card's Switch, a candidate the round adopted) or a rail asks for another role."""
-    route = (getattr(ctx, "active_model", ""), getattr(ctx, "active_use_local", False), role)
-    if getattr(ctx, "tools_optional", None) is None or getattr(ctx, "tools_optional_route", route) != route:
-        from ouroboros.loop_model_call import _fallback_route_follows
+    (``walk_rest``, set where the walk prepares it); a forced rail's one call (its acting ``role``,
+    ``task_pacing.wrapup_model_options``) reads the round's routes alike. Never kept: each physical attempt and the fit
+    or lookahead that prices it read it here, from the route on ``ctx`` and the routes then left for the round."""
+    from ouroboros.loop_model_call import _fallback_route_follows, _route_follows, output_recovery
 
-        ctx.tools_optional = not _fallback_route_follows(ctx, refused=True, role=role)
-        ctx.tools_optional_route = route
-    return ctx.tools_optional
+    rest = getattr(ctx, "walk_rest", None)  # a walk's candidate: the walk's rows after it, tried bindings no route
+    tried = (ctx.accumulated_usage.get(output_recovery.KEY) or {}).get("tried", ()) if rest and getattr(
+        ctx, "output_recovery_fallback", False) else ()
+    return not (_fallback_route_follows(ctx, refused=True, role=role) if rest is None else _route_follows(rest, tried))
 
 
-def priced_schemas(ctx: Any, optional: Optional[bool] = None) -> Any:
+def priced_schemas(ctx: Any, role: Optional[str] = None) -> Any:
     """The catalogue a fit estimate prices for this call's send (``context_measurement.measure_main_fit``): none where
-    the send may go without it (``catalogue_optional``, or the value a forced rail's options hold) and the route's saved
+    the send may go without it (``catalogue_optional``; ``role``: a forced rail's acting role) and the route's saved
     native Ollama record states its model takes no tools (``llm_ollama_policy.held_without_tools``), as that send
     then withholds it; otherwise ``tool_schemas`` as sent. An unresolved route prices its catalogue, and only a route
     whose record says no tools asks for the call's value."""
@@ -351,4 +349,4 @@ def priced_schemas(ctx: Any, optional: Optional[bool] = None) -> Any:
         held = held_without_tools(ctx.llm._resolve_remote_target(ctx.active_model))
     except Exception:
         return schemas
-    return None if held and (catalogue_optional(ctx) if optional is None else optional) else schemas
+    return None if held and catalogue_optional(ctx, role) else schemas

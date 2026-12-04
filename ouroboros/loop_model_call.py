@@ -193,8 +193,7 @@ def _run_cross_model_fallback_chain(
             fallback_is_primary=is_primary, fallback_source=source if is_primary is not None else None,
             fallback_trial=trial, fallback_predecessor=predecessor, fallback_entry_failure=entry_failure,
             fallback_held_override=held_choices.get(role) if is_primary is not None else None,
-            tools_optional=not _route_follows(rest, (accumulated_usage.get(output_recovery.KEY) or {}).get("tried", ())
-                                              if recovering_output else ()))  # as the walk admits them, tried ones not
+            walk_rest=rest)  # ``loop_routes.catalogue_optional`` reads the leave from it at each send
 
     def adopt(call, mode, own_call, *, answered, fresh=True):
         from ouroboros.lead_fact import adopt_fallback, fallback_trial_choice
@@ -657,7 +656,7 @@ class _RoundModelCallContext:
     fallback_predecessor: Optional[dict] = None
     fallback_entry_failure: Optional[dict] = None
     fallback_held_override: Any = None  # pre-card role override; a newer entry identity means this trial switched
-    tools_optional: Optional[bool] = None  # the send may go without its catalogue (``loop_routes.catalogue_optional``)
+    walk_rest: Optional[list] = None  # a walk's rows after this candidate (``loop_routes.catalogue_optional``)
     refused_density: Optional[float] = None  # the size refusal in recovery: its own density, until the recovery sends
     refusal_policy: Optional[Dict[str, int]] = None  # current pass's memory bound and source-view permissions
 
@@ -913,7 +912,7 @@ def _dispatch_round_model(
                 physical_send_claim=ctx.physical_send_claim, response_meta_out=output_recovery.response_facts(ctx.tools._ctx),
                 max_tokens=int(max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS),
                 **({"local_consideration": True} if restricted else {}),
-                **({"tools_optional": True} if catalogue_optional(ctx) else {}),
+                tools_optional=lambda: catalogue_optional(ctx),  # read at each physical attempt
                 **({"letter_send": letter} if letter is not None else {}),
             )
         except PhysicalAttemptPreconditionFailed as exc:

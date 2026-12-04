@@ -150,6 +150,7 @@ def test_a_binding_already_tried_in_the_round_counts_as_no_other_route(data_root
     (``loop_output_exhaustion.fallback_untried``), so the leave reads the rows after the candidate by the same
     admission: a tool-less Ollama model followed only by a tried binding converses instead of being refused."""
     from ouroboros import loop_output_exhaustion as recovery
+    from ouroboros.loop_routes import catalogue_optional
     from ouroboros.model_slots import route_binding
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{OLLAMA_MODEL},fb/already")
@@ -163,7 +164,7 @@ def test_a_binding_already_tried_in_the_round_counts_as_no_other_route(data_root
 
     trial = recovery.trial_call
     monkeypatch.setattr(recovery, "ready_for_fallback", restored)
-    monkeypatch.setattr(recovery, "trial_call", lambda call, leave: seen.append((call.active_model, call.tools_optional))
+    monkeypatch.setattr(recovery, "trial_call", lambda call, leave: seen.append((call.active_model, catalogue_optional(call)))
                         or trial(call, leave))
     text, _usage, _trace, _registry = _run(tmp_path, llm, notes=[])
     assert seen and seen[0] == (OLLAMA_MODEL, True)
@@ -176,43 +177,50 @@ def _ctx(schemas, **fields):
 
 
 def test_the_round_reads_one_value_and_its_fit_prices_what_the_send_sends(install_http, monkeypatch):  # noqa: F811
-    """One value per call (computed once, then read by the fit, the send and its retries); the fit prices no catalogue
-    only where the send may go without it and the route's own native record says no tools. A display fact never does."""
+    """One reading (``catalogue_optional``) for the fit, the send and each retry; the fit prices no catalogue only
+    where the send may go without it and the route's own native record says no tools. A display fact never does."""
     from ouroboros import loop_model_call
     from ouroboros.loop_routes import catalogue_optional, priced_schemas
 
     calls = []
     monkeypatch.setattr(loop_model_call, "_fallback_route_follows", lambda ctx, *, refused, role=None: calls.append(refused) or False)
-    ctx = _ctx(TOOLS, tools_optional=None)
-    assert catalogue_optional(ctx) is True and catalogue_optional(ctx) is True and calls == [True]
-    assert catalogue_optional(_ctx(TOOLS, tools_optional=False)) is False and calls == [True], "a walk's own value"
+    ctx, walked = _ctx(TOOLS), _ctx(TOOLS, walk_rest=[("fb/one", "fallback:1", False, False)])
+    assert catalogue_optional(ctx) is True and catalogue_optional(ctx) is True and calls == [True, True]
+    assert catalogue_optional(walked) is False and calls == [True, True], "a walk's own rows after the candidate"
     assert priced_schemas(ctx) == TOOLS, "no native record says no tools"
     _seed_display_fact()
     assert priced_schemas(ctx) == TOOLS, "a display fact prices nothing away"
     root = ce.canonical_evidence_root()
     ce._store_evidence(root, "native_protocols", native_target_key(dict(TARGET)), {"protocol": "ollama", "tools": False})
-    assert priced_schemas(ctx) is None and priced_schemas(_ctx(TOOLS, tools_optional=False)) == TOOLS
-    assert priced_schemas(_ctx(TOOLS, tools_optional=False), True) is None, "the value a forced rail's options hold"
-    assert priced_schemas(_ctx(TOOLS, tools_optional=True, active_use_local=True)) == TOOLS
-    assert priced_schemas(_ctx([], tools_optional=True)) == []
+    assert priced_schemas(ctx) is None and priced_schemas(walked) == TOOLS
+    assert priced_schemas(ctx, "main") is None, "a forced rail's acting role reads it alike"
+    assert priced_schemas(_ctx(TOOLS, active_use_local=True)) == TOOLS
+    assert priced_schemas(_ctx([])) == []
 
 
-def test_the_cached_leave_follows_a_route_change_inside_the_round(monkeypatch):
-    """Neon and Opus (S5 r1): the value is kept on the context for the call, and read again when the round's active
-    route changes there (a wait card's Switch, a candidate adopted before a forced final) or a rail reads another
-    role; an unchanged route reads the kept value."""
-    from ouroboros import loop_model_call
+def test_the_leave_follows_a_route_change_inside_the_round_and_has_no_second_holder(monkeypatch):
+    """Neon and Opus (S5 r1), Astra (S5 r3): the leave follows the round's active route (a wait card's Switch, a
+    candidate adopted before a forced final) and a rail's role, because nothing keeps it: the context, a send's
+    options and the loop's attempts each ask ``catalogue_optional`` when they send."""
+    import inspect
+
+    from ouroboros import loop_forced_finalization, loop_llm_call, loop_model_call, loop_routes, task_pacing
     from ouroboros.loop_routes import catalogue_optional
 
     follows = {"openai-compatible::mock-model": False, "fb/one": True}
     calls = []
     monkeypatch.setattr(loop_model_call, "_fallback_route_follows", lambda ctx, *, refused, role=None:
                         calls.append(ctx.active_model) or follows[ctx.active_model])
-    ctx = _ctx(TOOLS, tools_optional=None)
-    assert catalogue_optional(ctx) is True and catalogue_optional(ctx) is True and len(calls) == 1
+    ctx = _ctx(TOOLS)
+    assert catalogue_optional(ctx) is True and len(calls) == 1
     ctx.active_model = "fb/one"
     assert catalogue_optional(ctx) is False and calls == ["openai-compatible::mock-model", "fb/one"]
-    assert catalogue_optional(ctx, "main") is False and len(calls) == 3
+    assert catalogue_optional(ctx, "main") is False and len(calls) == 3 and not vars(ctx).keys() - {*vars(_ctx(TOOLS))}
+    assert "tools_optional" not in loop_model_call._RoundModelCallContext.__dataclass_fields__
+    for module in (loop_routes, loop_model_call, loop_llm_call, loop_forced_finalization, task_pacing):
+        source = inspect.getsource(module)
+        assert ".tools_optional" not in source and "tools_optional_route" not in source, module.__name__
+        assert source.count('"tools_optional": True} if catalogue_optional(') <= 1, "only the Switch's own send"
 
 
 @pytest.mark.parametrize("state,walks", [
@@ -232,7 +240,7 @@ def test_the_leave_is_the_walks_own_admission_of_a_refused_request(monkeypatch, 
                            route_wait_on_primary=bool(state.get("route_wait_on_primary")), primary_route=None)
     usage = {RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "r"}} if state.get("restored") else {}
     ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=slot), accumulated_usage=usage, active_model=PRIMARY,
-                          active_use_local=False, context_fit_plan=None, model_role="main", tools_optional=None)
+                          active_use_local=False, context_fit_plan=None, model_role="main")
     admitted = loop_transport.fallback_chain_allowed(slot, "bad_request", None, usage)
     assert catalogue_optional(ctx) is (not walks)
     assert admitted or not walks
@@ -248,12 +256,12 @@ def test_the_forced_rail_its_priced_copy_and_its_send_take_one_leave(install_htt
     ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner), model_role="", active_model="openai-compatible::mock-model",
                           active_use_local=False, accumulated_usage={})
     options = task_pacing.wrapup_model_options(ctx)
-    assert options["tools_optional"] is True
+    assert options["tools_optional"]() is True
     server = install_http(_Ollama(["completion"]))
     _compatible_target(monkeypatch, "http://127.0.0.1:11434/v1")
     priced = {leave: task_pacing.prospective_wrapup_attempt_request(
         llm=LLMClient(), messages=[{"role": "user", "content": "Сколько будет 17 × 23?"}],
-        model="openai-compatible::mock-model", reasoning_effort="high", tools=TOOLS, tools_optional=leave)
+        model="openai-compatible::mock-model", reasoning_effort="high", tools=TOOLS, tools_optional=lambda: leave)
         for leave in (False, True)}
     assert priced[True].candidate_raw_sha256 != priced[False].candidate_raw_sha256
     assert priced[True].prompt_tokens_bounded_estimate < priced[False].prompt_tokens_bounded_estimate
@@ -271,6 +279,7 @@ def test_a_tool_less_forced_final_reads_the_rounds_routes_and_is_admitted_as_sen
     no Fallback promised."""
     from ouroboros import loop_forced_finalization as forced
     from ouroboros.llm import LLMClient
+    from ouroboros.loop_routes import catalogue_optional
     from tests._ollama import _compatible_target
     from tests.test_physical_candidate_capture import _scope
     from tests.test_send_clock import _forced_ctx
@@ -290,7 +299,7 @@ def test_a_tool_less_forced_final_reads_the_rounds_routes_and_is_admitted_as_sen
         answer = forced._send_admitted_forced_candidate(ctx, copy.deepcopy(rows), look, "review")
     assert (answer, ctx.accumulated_usage.get("_last_llm_error_kind")) == (
         ("391", None) if routes == "none" else ("", "bad_request"))
-    assert ctx.tools_optional is (routes == "none") and not getattr(look, "alternate_clock_free_sha256", None)
+    assert catalogue_optional(ctx) is (routes == "none") and not getattr(look, "alternate_clock_free_sha256", None)
     carried = [bool(post.get("tools")) for post in server.posts]
     assert carried == [False] if routes == "none" else carried and all(carried), "as today: every send offers it"
     if routes == "a Fallback":
@@ -312,7 +321,7 @@ def test_both_admissible_digests_of_an_image_lookahead_are_of_the_request_the_wi
             {"role": "user", "content": [{"type": "text", "text": "Original:"}, IMAGE]}]
     priced = {leave: task_pacing.prospective_wrapup_attempt_request(
         llm=LLMClient(), messages=copy.deepcopy(rows), model="openai-compatible::mock-model", reasoning_effort="high",
-        tools=TOOLS, tools_optional=leave) for leave in (False, True)}
+        tools=TOOLS, tools_optional=lambda leave=leave: leave) for leave in (False, True)}
     digests = {leave: (request.candidate_clock_free_sha256 or request.candidate_raw_sha256,  # no clock bound here
                        request.alternate_clock_free_sha256) for leave, request in priced.items()}
     assert all(all(pair) and pair[0] != pair[1] for pair in digests.values()), "two forms each"
@@ -351,3 +360,65 @@ def test_a_wait_card_switch_prepares_the_sends_own_leave_for_the_route_taken(mai
         outcome = exc.response.status_code
     assert walks is (fallbacks == "the previous Main") and sent["tools"]
     assert bool(remote.posts[-1].get("tools")) is walks and outcome == (400 if walks else "answer")
+
+
+@pytest.mark.parametrize("history", ["a repeated Switch, two 503s", "two cards, a 500 on the manifest read"])
+def test_every_physical_attempt_reads_the_leave_for_the_routes_that_remain(main_call, monkeypatch, install_http,  # noqa: F811
+                                                                             history):
+    """Astra (S5 r3, 3.1 and 1b): after a wait card's Switch to a tool-less native Ollama model while the previous Main
+    stays an available Fallback, every later send of the call (a retry after a transient 5xx; a send whose role
+    override already matches, so nothing prepares it again) reads the leave for the route it takes: each Ollama send
+    carries the catalogue, as on the development branch, and the Fallback answers the round."""
+    from ouroboros import loop_llm_call
+    from tests._native_model_testing import ROUTE, _loop_tools, _run_denial_loop, result
+    from tests._shared import saved_settings
+
+    ctx, gateway, owner, events, decide, _ = main_call
+    old, new = ctx.active_model, "openai-compatible::mock-model"
+    two_cards = history.startswith("two cards")
+    if not two_cards:  # exactly the override an earlier Switch to this subscription's Auto account wrote
+        owner.overrides["main"] = {"model": old, "use_local": False, "model_account_override": ""}
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL=old, OUROBOROS_MODEL_FALLBACKS=old,
+                   OPENAI_COMPATIBLE_BASE_URL="http://127.0.0.1:11434/v1", OPENAI_COMPATIBLE_API_KEY="test-only",
+                   OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_CONTEXT_MODE="max", MCP_ENABLED="false")
+    tools = _loop_tools(ctx, owner)
+    tools._ctx.task_metadata, tools._ctx.is_direct_chat, tools._ctx.model_wait_context = {"model_role": "main"}, True, owner
+    owner.worker_slot_held = False
+    failures = (1, 500, "read manifest: input/output error") if two_cards else (2, 503, "the server is temporarily overloaded")
+
+    def reply(body):
+        if len(server.posts) <= failures[0]:
+            return httpx.Response(failures[1], json={"error": failures[2]})
+        return _refusing(body)
+    server = install_http(_Ollama(["completion"], reply=reply))
+    spent = result(outcome="failed", route=ROUTE, problem={"code": "subscription_window_exhausted",
+                                                           "message": "subscription_window_exhausted"})
+    answer, primed = result(), result()
+    answer["message"] = {"role": "assistant", "content": "Answer from the configured fallback."}
+    primed["message"] = {"role": "assistant", "content": "Previous call completed."}
+    gateway.results = [spent, primed, spent, answer, answer] if two_cards else [spent, answer, answer]
+    gateway.dispatch = (["not_started", "response_received"] if two_cards else []) + [
+        "not_started", "response_received", "response_received"]
+    monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **kw: 0.0)
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_: 0)
+    cards = []
+
+    def choose(*_args, **_kwargs):
+        rows = [row for row in events.queue if row.get("type") == "task_model_wait"]
+        if rows and rows[-1]["wait_id"] not in {wait for wait, _ in cards} and len(cards) < (2 if two_cards else 1):
+            chosen = old if two_cards and not cards else new
+            status = decide({"request_id": f"choice-{len(cards)}", "decision_id": "model_wait:task-one:" + rows[-1]["wait_id"],
+                             "revision": rows[-1]["revision"], "action": "switch", "model": chosen,
+                             "credential_profile_id": "", "use_local": False, "persist_role": False}).status_code
+            cards.append((rows[-1]["wait_id"], status))
+        return {}
+    monkeypatch.setattr(ctx.llm, "claudexor_model_catalog", choose)
+    if two_cards:  # an earlier Main call of the same task took the first card
+        with owner.register_reprepare("main", lambda kwargs: kwargs):
+            greeting, _ = ctx.llm.chat(messages=[{"role": "user", "content": "hello"}], model=old, model_role="main",
+                                       tools=None, use_local=False, max_tokens=64)
+        assert greeting["content"] == "Previous call completed."
+    out, _usage, _trace = _run_denial_loop(ctx, tools, events)
+    assert [status for _, status in cards] == [202] * len(cards) and cards
+    assert server.posts and all(post.get("tools") for post in server.posts), [len(p.get("tools") or []) for p in server.posts]
+    assert "Answer from the configured fallback." in out and len(gateway.uploads[-1][0].get("tools", [])) > 0

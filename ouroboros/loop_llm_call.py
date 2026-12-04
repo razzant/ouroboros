@@ -1291,13 +1291,13 @@ def call_llm_with_retry(
     send_clock_policy: Any = None, max_tokens: int = MAIN_LOOP_MAX_TOKENS, configured_api_child: bool = False,
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,  # every send; candidate_predicate is first-attempt-only
     local_consideration: bool = False, letter_send: Any = None,
-    processing_connection: tuple[str, str] | None = None, work_role: str = "", tools_optional: bool = False,
+    processing_connection: tuple[str, str] | None = None, work_role: str = "", tools_optional: Callable = bool,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model with bounded retries and deadline-aware transport.
 
     ``max_tokens`` is the LOGICAL caller ceiling (the strict-shrink retry passes the failed
     attempt's sent allowance); the sent value lives on the physical candidate. ``tools_optional``: every
-    send of this call may go without its catalogue (``loop_routes.catalogue_optional``; ``LLMClient.chat``)."""
+    send asks it whether it may go without its catalogue (``loop_routes.catalogue_optional``; ``LLMClient.chat``)."""
     from ouroboros.model_slots import resolve_processing_preference
     from ouroboros.physical_attempt_context import with_wire_admission
     from ouroboros.transport_custody import LegacyResumeSend, legacy_resume_send, legacy_resume_send_available
@@ -1386,7 +1386,7 @@ def call_llm_with_retry(
                                          bypass_response_cache=response_cache_bypass_requested),
                 **main_deadline_kwargs(deadline_ts, transport_reserve_sec, letter),
                 "use_local": use_local,
-                **({"tools_optional": True} if tools_optional else {}),
+                **({"tools_optional": True} if tools_optional() else {}),
                 "timeout": _main_transport_timeout(model, deadline_ts, reserve_sec=0.0),
             }
             host_step("model_call")  # the round's own facts, fit and send copy, before its first record

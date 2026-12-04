@@ -811,7 +811,7 @@ def prospective_wrapup_attempt_request(
     cache_affinity: Optional[str] = None,
     processing_preference: Optional[str] = None,
     task_id: str = "",
-    processing_connection: tuple[str, str] | None = None, work_role: str = "", tools_optional: bool = False,
+    processing_connection: tuple[str, str] | None = None, work_role: str = "", tools_optional: Any = bool,
 ) -> Any:
     """Build the conservative request facts from the prospective wire payload.
 
@@ -884,7 +884,7 @@ def prospective_wrapup_attempt_request(
                 native = prospective_request(target, llm._normalize_system_message_placement(messages),
                                              tools, reasoning_effort, MAIN_LOOP_MAX_TOKENS,
                                              wire_options["stream"], requested=configured_window(target),
-                                             tools_optional=tools_optional)
+                                             tools_optional=tools_optional())
             except OllamaRouteUnsettledError:
                 # Pricing is not generation: a metadata read that unsettles or withholds the send prices the
                 # wrap-up as an unknown reservation instead of failing it; the send itself re-decides its
@@ -925,9 +925,9 @@ def wrapup_model_options(ctx: Any) -> Dict[str, Any]:
     overrides = waiter.overrides if waiter else None
     role, account = task_model_binding(task, context_fit_plan=getattr(owner, "context_fit_plan", None), overrides=overrides)
     # The forced call goes without the catalogue only where no other configured route could take the round
-    # (``loop_routes.catalogue_optional``, kept on ``ctx``): its send, its priced copy and its fit read one value.
-    from ouroboros.loop_routes import catalogue_optional
-    return {"model_role": role, "model_account_override": account, "tools_optional": catalogue_optional(ctx, role),
+    # (``loop_routes.catalogue_optional``): its send, each retry and its priced copy read it at that moment.
+    from ouroboros.loop_routes import catalogue_optional as leave
+    return {"model_role": role, "model_account_override": account, "tools_optional": lambda: leave(ctx, role),
             "model_turn_state": getattr(owner, "model_turn_state", None),
             **send_processing_options(task["task_metadata"], getattr(ctx, "active_model", ""),
                                       getattr(ctx, "active_use_local", False), role, overrides=overrides)}
