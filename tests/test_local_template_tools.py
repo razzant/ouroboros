@@ -157,6 +157,17 @@ def test_a_llama_cpp_statement_comes_from_the_admission_read_and_is_told_once(in
     assert local_role_order.route_notes(route) == []
 
 
+def test_a_statement_read_again_after_the_queue_wait_replaces_the_one_to_be_told(install_http, monkeypatch,
+                                                                                  data_root):  # noqa: F811
+    """Astra (S5 r1, 8): ``/props`` read before the wait states no tools, read again after it states tools: the
+    answered send carries no caution of the earlier statement."""
+    state = {"doc": _props()}
+    posts, paths = _llama_cpp(install_http, monkeypatch, lambda: state["doc"])
+    _queued(monkeypatch, lambda: state.update(doc=_props(tools=True)))
+    usage = _send()
+    assert paths.count(("GET", "/props")) >= 2 and posts[0]["tools"] and "route_caution" not in usage
+
+
 def test_a_statement_is_never_overwritten_by_a_refusal_and_upgrades_one(data_root):  # noqa: F811
     """A refusal fact is replaced by a server's statement; a later refusal leaves a statement or a measurement held."""
     from tests.test_llm_local_role_order import LOCAL_ROUTE, TOOLLESS, _answered
