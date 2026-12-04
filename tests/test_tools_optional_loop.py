@@ -143,6 +143,32 @@ def test_a_tool_less_candidate_refuses_mid_walk_and_converses_only_as_the_last(d
         assert "tools" not in server.posts[0] and sum(WITHHELD in note for note in notes) == 1
 
 
+def test_a_binding_already_tried_in_the_round_counts_as_no_other_route(data_root, tmp_path, monkeypatch,
+                                                                       install_http):  # noqa: F811
+    """Astra (S5 r1, 3): an output recovery's walk skips a binding this round already tried
+    (``loop_output_exhaustion.fallback_untried``), so the leave reads the rows after the candidate by the same
+    admission: a tool-less Ollama model followed only by a tried binding converses instead of being refused."""
+    from ouroboros import loop_output_exhaustion as recovery
+    from ouroboros.model_slots import route_binding
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{OLLAMA_MODEL},fb/already")
+    server = install_http(_Ollama(["completion"], reply=_refusing))
+    llm = _Routes(data_root, OLLAMA_MODEL, **{PRIMARY: [_refused]})
+    already, ready, seen = list(route_binding("fb/already", False, "fallback:1")), recovery.ready_for_fallback, []
+
+    def restored(usage):  # the round's record as a restored recovery leaves it: that binding already tried
+        usage.setdefault(recovery.KEY, {"stage": "fallback", "owner_revision": 0, "tried": [already], "first": {}})
+        return ready(usage)
+
+    trial = recovery.trial_call
+    monkeypatch.setattr(recovery, "ready_for_fallback", restored)
+    monkeypatch.setattr(recovery, "trial_call", lambda call, leave: seen.append((call.active_model, call.tools_optional))
+                        or trial(call, leave))
+    text, _usage, _trace, _registry = _run(tmp_path, llm, notes=[])
+    assert seen and seen[0] == (OLLAMA_MODEL, True)
+    assert server.posts and "tools" not in server.posts[-1] and text == "391"
+
+
 def _ctx(schemas, **fields):
     return SimpleNamespace(**{"tool_schemas": schemas, "active_use_local": False, "active_model": "openai-compatible::mock-model",
                               "llm": SimpleNamespace(_resolve_remote_target=lambda _model: dict(TARGET)), **fields})

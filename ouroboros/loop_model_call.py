@@ -193,7 +193,8 @@ def _run_cross_model_fallback_chain(
             fallback_is_primary=is_primary, fallback_source=source if is_primary is not None else None,
             fallback_trial=trial, fallback_predecessor=predecessor, fallback_entry_failure=entry_failure,
             fallback_held_override=held_choices.get(role) if is_primary is not None else None,
-            tools_optional=not _route_follows(rest))
+            tools_optional=not _route_follows(rest, (accumulated_usage.get(output_recovery.KEY) or {}).get("tried", ())
+                                              if recovering_output else ()))  # as the walk admits them, tried ones not
 
     def adopt(call, mode, own_call, *, answered, fresh=True):
         from ouroboros.lead_fact import adopt_fallback, fallback_trial_choice
@@ -661,15 +662,15 @@ class _RoundModelCallContext:
     refusal_policy: Optional[Dict[str, int]] = None  # current pass's memory bound and source-view permissions
 
 
-def _route_follows(candidates: List[Tuple[str, str, bool, bool]]) -> bool:
+def _route_follows(candidates: List[Tuple[str, str, bool, bool]], tried: Any = ()) -> bool:
     from ouroboros import fallback_cooldown
     from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait
 
     waiter = current_model_wait()
-    return any(not fallback_cooldown.is_cooling_down(*route_binding(
-        model, use_local, role, overrides=waiter.overrides if waiter else None))
-        for model, role, use_local, _primary in candidates)
+    bindings = [list(route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None))
+                for model, role, use_local, _primary in candidates]
+    return any(binding not in tried and not fallback_cooldown.is_cooling_down(*binding) for binding in bindings)
 
 
 def _fallback_route_follows(ctx: _RoundModelCallContext, *, refused: bool = False, role: Optional[str] = None) -> bool:
