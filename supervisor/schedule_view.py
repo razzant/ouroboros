@@ -50,9 +50,11 @@ def _listed(words: list[str]) -> str:
     return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
 
 
-def _step(field: str) -> int:
-    """N of a ``*/N`` field (N > 1), else 0."""
-    return int(field[2:]) if field.startswith("*/") and field[2:].isdigit() and int(field[2:]) > 1 else 0
+def _step(field: str, period: int) -> int:
+    """N of a ``*/N`` field (N > 1) that divides ``period``, else 0: cron restarts the step every period, so any
+    other N fires at uneven gaps."""
+    n = int(field[2:]) if field.startswith("*/") and field[2:].isdigit() else 0
+    return n if n > 1 and period % n == 0 else 0
 
 
 def cadence_words(expr: str) -> str:
@@ -63,15 +65,15 @@ def cadence_words(expr: str) -> str:
     if len(fields) != 5 or fields[2:4] != ["*", "*"]:
         return ""
     minute, hour, weekday = fields[0], fields[1], fields[4]
-    if _step(minute) and hour == "*" and weekday == "*":
-        return f"Every {_step(minute)} minutes"
+    if _step(minute, 60) and hour == "*" and weekday == "*":
+        return f"Every {_step(minute, 60)} minutes"
     if not minute.isdigit() or int(minute) > 59:
         return ""
     at_minute = f" at :{int(minute):02d}" if int(minute) else ""
     if hour in {"*", "*/1"} and weekday == "*":
         return f"Every hour{at_minute}"
-    if _step(hour) and weekday == "*":
-        return f"Every {_step(hour)} hours{at_minute}"
+    if _step(hour, 24) and weekday == "*":
+        return f"Every {_step(hour, 24)} hours{at_minute}"
     hours = hour.split(",")
     if not all(part.isdigit() and int(part) < 24 for part in hours):
         return ""

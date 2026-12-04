@@ -56,6 +56,7 @@ def test_a_generated_name_is_the_first_line_that_says_something_in_plain_words()
     ("0 11 * * 3,7", "Every Wednesday and Sunday at 11:00"), ("*/15 * * * *", "Every 15 minutes"),
     ("15 */2 * * *", "Every 2 hours at :15"), ("0 */6 * * *", "Every 6 hours"), ("0 * * * *", "Every hour"),
     ("0 9 1 * *", ""), ("0 9 * * 1-5", ""), ("0 25 * * *", ""), ("*/1 * * * *", ""), ("@daily", ""), ("", ""),
+    ("*/45 * * * *", ""), ("*/90 * * * *", ""), ("0 */5 * * *", ""), ("0 */7 * * *", ""),
 ])
 def test_cadence_is_said_in_words_only_for_shapes_it_can_say_whole(expr, words):
     assert cadence_words(expr) == words
