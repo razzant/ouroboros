@@ -1,0 +1,107 @@
+name: Disposable Windows launcher qualification
+
+# A qualification branch, never a release or default-branch workflow. Only the
+# first push creating the exact branch runs the job. The application boots the
+# product parent in a separate checkout, with the controller kept outside it.
+"on":
+  push:
+    branches: ['qual/windows-playwright-launcher-1653']
+
+permissions: {}
+
+concurrency:
+  group: qual-windows-launcher-1653-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: ${{ github.event.created && github.ref == 'refs/heads/qual/windows-playwright-launcher-1653' && github.run_attempt == '1' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          path: fixture
+          persist-credentials: false
+
+      - name: Locate the product parent
+        id: parent
+        shell: pwsh
+        run: |
+          $commit = (git -C fixture rev-parse 'HEAD^').Trim()
+          if ($LASTEXITCODE -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'No product parent' }
+          "commit=$commit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.parent.outputs.commit }}
+          fetch-depth: 1
+          path: product
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Bind the disposable checkout to the candidate and the official seed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git -C product fetch --no-tags --depth=1 origin '+refs/tags/v7.13.2:refs/tags/v7.13.2'
+          if ($LASTEXITCODE) { throw 'Official v7.13.2 tag unavailable' }
+          git -C product switch -C ouroboros HEAD
+          if ($LASTEXITCODE) { throw 'Cannot bind disposable candidate branch' }
+
+      - name: Download and verify the official published Windows shell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'Ouroboros-7.13.2-windows-x64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/razzant/ouroboros/releases/download/v7.13.2/Ouroboros-7.13.2-windows-x64.zip' -OutFile $zip
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne 'd2d6d9bd7065158be8a4f3ca07f054cfcf05dc5e6243e0d6e04f0236077cfd23') {
+            throw "Official Windows archive SHA mismatch: $actual"
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'ob-seed')
+          if (-not (Test-Path (Join-Path $env:RUNNER_TEMP 'ob-seed/Ouroboros/Ouroboros.exe'))) {
+            throw 'Published launcher missing from archive'
+          }
+
+      - name: Prepare the control interpreter only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $control = Join-Path $env:RUNNER_TEMP 'qual-control'
+          python -m venv $control
+          if ($LASTEXITCODE) { throw 'Control venv failed' }
+          $python = Join-Path $control 'Scripts/python.exe'
+          & $python -m pip install --disable-pip-version-check -q -e (Join-Path $env:GITHUB_WORKSPACE 'product') pytest psutil
+          if ($LASTEXITCODE) { throw 'Control dependencies unavailable' }
+          "QUAL_CONTROL_PYTHON=$python" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+
+      - name: Run the stock launcher once against both ordinary browser clicks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $run = Join-Path $env:RUNNER_TEMP 'qual-launcher-run'
+          & $env:QUAL_CONTROL_PYTHON -I -B (Join-Path $env:GITHUB_WORKSPACE 'fixture/scripts/qualify_windows_launcher.py') `
+            --repo (Join-Path $env:GITHUB_WORKSPACE 'product') `
+            --app-exe (Join-Path $env:RUNNER_TEMP 'ob-seed/Ouroboros/Ouroboros.exe') `
+            --run-dir $run `
+            --fixture-dir (Join-Path $env:GITHUB_WORKSPACE 'fixture/scripts') `
+            --fixture-head $env:GITHUB_SHA `
+            --chromium '158.0.8127.107'
+          if ($LASTEXITCODE) { throw 'Launcher qualification failed; read the bounded public receipt first' }
+
+      - name: Upload only the bounded public receipt
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-launcher-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qual-launcher-run/public/launcher-qualification.json
+          if-no-files-found: warn
+          retention-days: 7
