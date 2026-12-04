@@ -334,6 +334,61 @@ def test_a_statement_that_changes_during_the_queue_wait_holds_the_prepared_reque
     assert server.posts == []
 
 
+def _queued(monkeypatch, during):
+    """The physical send waits in the queue; ``during`` runs before the wait's re-read (``after_wait``)."""
+    from ouroboros import model_concurrency
+
+    def after_a_wait(route, send, *, after_wait=None):
+        def dispatch():
+            during()
+            after_wait()
+            return send()
+        return dispatch
+
+    monkeypatch.setattr(model_concurrency, "limit_physical_send", after_a_wait)
+
+
+def test_a_call_without_a_leave_makes_no_extra_read_and_sends_as_today(install_http, monkeypatch,
+                                                                       data_root):  # noqa: F811
+    """The extra ``/api/show`` can change only a call that may go without its catalogue: without that leave a fresh
+    record that says no tools is read as today. A tag pulled to a thinking manifest adds no ``think`` the target would
+    not send; a record kept before tools were read whose save would be busy holds no send; a re-read after the queue
+    wait that fails holds no send."""
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    _send(tools=None)
+    reads = len(server.shows)
+    server.shown.update(capabilities=["completion", "tools", "thinking"],
+                        manifests=[{"digest": "sha256:other", "selected": True}])
+    _send()
+    assert len(server.shows) == reads and server.posts[-1]["tools"] and "think" not in server.posts[-1]
+    root = ce.canonical_evidence_root()
+    with ce._store_transaction(root):
+        data = ce._load(root)
+        for record in data["native_protocols"].values():
+            record.pop("tools"), record.pop("selected")  # a record from before this change
+        ce._save(root, data)
+    saved = ce._store_evidence
+    monkeypatch.setattr(ce, "_store_evidence", lambda root, namespace, *args, **kwargs: namespace != "native_protocols"
+                        and saved(root, namespace, *args, **kwargs))
+    _send(tools=None)
+    _queued(monkeypatch, lambda: setattr(server, "show_status", 503))
+    _send(tools=None)
+    assert len(server.posts) == 4 and len(server.shows) == reads
+
+
+def test_a_failed_re_read_after_the_queue_wait_counts_as_unchanged(install_http, monkeypatch,
+                                                                   data_root):  # noqa: F811
+    """With the leave, the prepared request without its catalogue goes when the wait's re-read fails: no answer of now
+    says otherwise, and holding it would cost a send."""
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, OLLAMA)
+    _send(tools_optional=True)
+    _queued(monkeypatch, lambda: setattr(server, "show_status", 503))
+    _send(tools_optional=True)
+    assert len(server.posts) == 2 and "tools" not in server.posts[-1]
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_tool_call_to_a_withheld_catalogue_is_not_run_and_its_usage_is_kept(install_http, tmp_path,
                                                                              stream):  # noqa: F811

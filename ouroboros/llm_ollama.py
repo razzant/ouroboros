@@ -388,8 +388,9 @@ def _note_check(target, program, **observed):
         guard.note_check(target, program or guard.UNIDENTIFIED, **observed)
 
 
-def _load_window(target, requested, *, sizing_only=False):
-    """Return (bounded num_ctx, observed load). Auto omits num_ctx; a tag can change since discovery."""
+def _load_window(target, requested, *, sizing_only=False, leave=False):
+    """Return (bounded num_ctx, observed load). Auto omits num_ctx; a tag can change since discovery. ``leave``: the
+    call may go without its catalogue (``payload_for``), the only call the extra tools read below can change."""
     from ouroboros.capability_evidence import _CONFIRMED_TTL_SEC
     from ouroboros.context_window import _window_age
     record = target.get("ollama_record") or {}
@@ -409,28 +410,28 @@ def _load_window(target, requested, *, sizing_only=False):
     digest = load.get("digest")
     fresh = bool(record.get("shown_at") and _window_age(record["shown_at"]) < _CONFIRMED_TTL_SEC)
     current = bool(same_version and digest and record.get("digest") == digest and fresh)
-    # A current record that says the model takes no tools, or one kept before tools were read, still gets this tag's
-    # /api/show: a catalogue is withheld only by an answer of now (a tag pulled again selects another manifest while
-    # /api/ps still names the old runner), and a new sign shows at once, not a TTL later. That extra read is best
-    # effort: failed, the record keeps the window and the thinking mode and the tools are unknown, so the catalogue
-    # goes; a read the record itself needs stays a refusal to send.
-    extra = current and record.get("tools", False) is False
+    # With the leave, a current record that says the model takes no tools, or one kept before tools were read, still
+    # gets this tag's /api/show: a catalogue is withheld only by an answer of now (a tag pulled again selects another
+    # manifest while /api/ps still names the old runner). That extra read is best effort: failed or unsaved, the
+    # record keeps the window and the thinking mode and the tools are unknown, so the catalogue goes; a read the
+    # record itself needs stays a refusal to send. Without the leave it is not made: it could change nothing sent.
+    extra = current and leave and record.get("tools", False) is False
     if not current or extra:
         try:
             recognized, shown = yield from _show(target)
-        except OllamaRouteUnsettledError:
-            if not extra:
-                raise
-            recognized = shown = None
-        if not recognized and not extra:
-            raise OllamaRouteUnsettledError("Ollama returned invalid model metadata; request not sent")
-        if recognized:
-            updated = _model_record(shown, digest, version, target["resolved_model"])
-            if record and (any(record.get(key) != updated.get(key) for key in (
+            if not recognized and not extra:
+                raise OllamaRouteUnsettledError("Ollama returned invalid model metadata; request not sent")
+            updated = _model_record(shown, digest, version, target["resolved_model"]) if recognized else None
+            if recognized and record and (any(record.get(key) != updated.get(key) for key in (
                     "version", "digest", "maximum", "thinking_mode", "template_source", "tools", "selected"))
                            or "tools" in updated and "tools" not in record
                            or bool(shown) != bool(record.get("shown_at")) or shown is not None and not fresh):
                 _remember(target, updated)
+        except OllamaRouteUnsettledError:
+            if not extra:
+                raise
+            recognized = None
+        if recognized:
             record = updated
         else:
             record = {**record, "tools": None}  # this send knows nothing of the tools: the catalogue goes
@@ -643,7 +644,7 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
         return None
     with httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
         try:
-            window, _ = _drive(_load_window(target, requested),
+            window, _ = _drive(_load_window(target, requested, leave=tools_optional),
                                _metadata_reader(client, target))
         except OllamaProgramChanged:
             return None
@@ -792,13 +793,13 @@ def _restate_consent(target, resolve):
 
 def _native_send(target, send, no_proxy, requested, window, previous_load):
     from ouroboros.model_concurrency import limit_physical_send
-    thinking, tools = target.get("ollama_thinking_mode"), target.get("ollama_tools")
+    thinking, withheld = target.get("ollama_thinking_mode"), "tools_withheld" in (target.get("wire_layout") or {})
 
-    def confirm():
+    def confirm():  # the tools statement can change only a request it withheld from; a failed re-read is no change
         with httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
-            selected, loaded = _drive(_load_window(target, requested), _metadata_reader(client, target))
-        if (selected != window or target.get("ollama_thinking_mode") != thinking or target.get("ollama_tools") != tools
-                or not window and previous_load != loaded):
+            selected, loaded = _drive(_load_window(target, requested, leave=withheld), _metadata_reader(client, target))
+        if (selected != window or target.get("ollama_thinking_mode") != thinking
+                or withheld and target.get("ollama_tools") is True or not window and previous_load != loaded):
             raise OllamaRouteUnsettledError("The model load changed while waiting; prepared request not sent")
 
     return limit_physical_send(target, send, after_wait=confirm)
@@ -879,7 +880,8 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     client = httpx.Client(**_client_options(target, no_proxy, timeout))
     try:
         requested = window
-        window, previous_load = _drive(_load_window(target, window), _metadata_reader(client, target))
+        window, previous_load = _drive(_load_window(target, window, leave=tools_optional),
+                                       _metadata_reader(client, target))
         payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                     temperature, stream, response_format, window, tools_optional=tools_optional)
         def send():
@@ -949,7 +951,8 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
     client = httpx.AsyncClient(**_client_options(target, no_proxy, timeout))
     try:
         requested = window
-        window, previous_load = await _drive_async(_load_window(target, window), _metadata_reader(client, target))
+        window, previous_load = await _drive_async(_load_window(target, window, leave=tools_optional),
+                                                   _metadata_reader(client, target))
         payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
                                     temperature, stream, response_format, window, tools_optional=tools_optional)
         async def send():
