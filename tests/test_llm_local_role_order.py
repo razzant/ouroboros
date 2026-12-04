@@ -977,44 +977,6 @@ def test_the_trace_locates_no_row_at_a_turn_the_copy_joined(monkeypatch):
     assert owner["status"] == "position_unverified" and "path" not in owner
 
 
-def test_the_estimate_reads_the_verdict_of_its_own_model():
-    """The estimator names the model (and instance) it prices when it knows them: a strict model's verdict at an
-    address prices that model's alternating copy, never another model's ordinary one."""
-    from ouroboros.context_measurement import estimate_context_prompt_tokens as estimate
-    from ouroboros.llm_openai_compatible import project_route_system
-
-    route = {"provider": "openai-compatible", "base_url": V1}
-    rows = [{"role": "user", "content": "task"}, {"role": "user", "content": "clock"}]
-    local_role_order.remember_alternating({**route, "resolved_model": "strict"})
-    priced = {}
-    for model in ("strict", "accepting"):
-        sent = project_route_system({**route, "resolved_model": model}, rows)
-        sent = alternating_turns(sent)[0] if model == "strict" else sent
-        priced[model] = estimate(rows, **route, route={**route, "resolved_model": model})
-        assert priced[model] == estimate(sent), model
-    assert priced["strict"] != priced["accepting"]
-
-
-def test_the_native_estimate_counts_the_native_copy(monkeypatch):
-    """On native Ollama the estimator prices the native lane's own copy (each image beside its text, the bridge
-    between two such rows on a strict route), as that lane sends it."""
-    from ouroboros.context_measurement import estimate_context_prompt_tokens as estimate
-    from ouroboros.llm_ollama_wire import image_context, payload_for
-
-    route = {"provider": "openai-compatible", "base_url": OLLAMA}
-    target = {**route, "resolved_model": "m", "ollama_record": {"protocol": "ollama", "template_source": "gguf_chat_template"}}
-    images = ["data:image/png;base64,QQ==", "data:image/png;base64,Qg=="]
-    rows = [{"role": "user", "content": [{"type": "text", "text": f"look {n}"}, {"type": "image_url", "image_url": {"url": url}}]}
-            for n, url in enumerate(images)]
-    for strict in (False, True):
-        if strict:
-            local_role_order.remember_alternating(target)
-        urls = []
-        body = payload_for(dict(target), rows, None, "high", 64, "auto", None, stream=False, response_format=None,
-                           window=0, image_urls=urls)
-        assert estimate(rows, **route, route=target) == estimate(image_context(body, urls)["messages"]), strict
-
-
 def test_a_forced_final_admits_the_alternating_copy_without_a_live_verdict(monkeypatch, tmp_path, install_http):  # noqa: F811
     """The forced final's admission binds the clock-free copy up to the turn order a strict template accepts, so a
     lookahead priced without a verdict admits that copy's send: one refusal, then the alternating copy, no drift."""

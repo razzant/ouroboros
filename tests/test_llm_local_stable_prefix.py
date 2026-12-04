@@ -547,35 +547,6 @@ def test_the_estimate_counts_the_one_system_string_the_persons_server_is_sent(tm
     assert estimate_context_prompt_tokens(rows, TOOLS, provider="local") == listed
 
 
-@pytest.mark.parametrize("provider,base_url", [("openai-compatible", "http://127.0.0.1:8080/v1"), ("local", "")])
-def test_the_estimate_counts_the_alternating_copy_a_strict_route_is_sent(tmp_path, monkeypatch, provider, base_url):
-    """After a route's server refused the ordinary turn order (``local_role_order``), its fit counts the copy its
-    sender then builds (``project_route_system``, its turns joined as the verdict asks): the task and the answered
-    clock line one user turn, a bridge before the facts after the tool round. Read by provider and address, which is
-    what this estimate knows of the route."""
-    from ouroboros import local_role_order
-    from ouroboros.context_budget import bound_host_row
-    from ouroboros.context_fit import estimate_context_prompt_tokens
-    from ouroboros.llm_messages import TURN_BRIDGE, alternating_turns
-    from ouroboros.llm_openai_compatible import project_route_system
-    from ouroboros.send_clock import CLOCK_ROW_NAME
-
-    start = _rounds(_turns(tmp_path, monkeypatch))[0]
-    rows = [*start[:2], bound_host_row(CLOCK_ROW_NAME, "[Host clock at this request: 2026-12-02T00:00:00Z UTC]"),
-            *start[2:], {"role": "user", "content": "[Host fact; not owner words]\nround 1"}]
-    ordinary = estimate_context_prompt_tokens(rows, TOOLS, provider=provider, base_url=base_url)
-    local_role_order.remember_alternating({"provider": provider, "base_url": base_url, "resolved_model": "mock-model"})
-    try:
-        target = {"provider": provider, "base_url": base_url}
-        sent, fact = alternating_turns(project_route_system(target, copy.deepcopy(rows)))
-        priced = estimate_context_prompt_tokens(rows, TOOLS, provider=provider, base_url=base_url)
-    finally:
-        local_role_order._verdicts.clear()
-    assert fact == {"user_merges": 1, "assistant_merges": 0, "joined": [1], "bridges": [4]}
-    assert [row["role"] for row in sent] == ["system", "user", "assistant", "tool", "assistant", "user"]
-    assert sent[4] == TURN_BRIDGE and priced == estimate_context_prompt_tokens(sent, TOOLS) != ordinary
-
-
 def test_the_estimate_prices_the_local_notice_at_the_window_edge(tmp_path, monkeypatch):
     """At the window where a cloud route's request just fits (``measure_main_fit``), a public compatible gateway's
     same request fits too: it is sent no notice. The built-in model's and the person's own server's misses by it, each

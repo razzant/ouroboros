@@ -25,7 +25,7 @@ from ouroboros.context_measurement import (
     ContextProfile as ContextProfile, MeasurementBasis as MeasurementBasis,
     MainFitMeasurement as MainFitMeasurement, MainFitDisposition as MainFitDisposition,
     measure_main_fit as measure_main_fit, reclaim_low_water_margin as reclaim_low_water_margin,
-    bounded_prompt_tokens_for_payload as bounded_prompt_tokens_for_payload, sends_local_copy, send_shape,
+    bounded_prompt_tokens_for_payload as bounded_prompt_tokens_for_payload, sends_local_copy,
     effort_lengthens_request as effort_lengthens_request, estimate_context_prompt_tokens as estimate_context_prompt_tokens,
     messages_carry_native_images as messages_carry_native_images, payload_prompt_rows as payload_prompt_rows,
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
@@ -1415,11 +1415,11 @@ def build_context_fit_plan(
         """What the start walk reads of one route answer: reserves, the window record, the density and the request's
         shape (its provider where it opens the custom ladder, its address where it is a local server's: the estimator)."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
-        provider, base_url, shape = send_shape(route)  # its provider, address and the copy it is sent as (its layout)
-        if shape not in sized:  # the whole request measured once per send shape, however many answers are framed
-            sized[shape] = estimate_context_prompt_tokens(rows, schemas, provider=provider, route=route.get("_resolved_target"),
-                                                          reasoning_effort=reasoning_effort, chars=True, base_url=base_url)
-        sendable = min(max(1, (sized[shape] + memory_chars + 3) // 4), window_record.usable or math.inf)
+        provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
+        if (provider, base_url) not in sized:  # the whole request measured once per send shape, however many answers are framed
+            sized[provider, base_url] = estimate_context_prompt_tokens(rows, schemas, provider=provider,
+                                                                       reasoning_effort=reasoning_effort, chars=True, base_url=base_url)
+        sendable = min(max(1, (sized[provider, base_url] + memory_chars + 3) // 4), window_record.usable or math.inf)
         ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(
             None, str(evidence.route_fp or ""), str(route["model"] or ""), sendable, view_kind=view_kind)
         limits = tuple((limit.tokens, limit.kind) if limit else None for limit in (window_record.input, window_record.total))
@@ -1431,13 +1431,13 @@ def build_context_fit_plan(
                                        sends_local_copy(provider, base_url), provider == "local"))
 
     def project(state, user_content_json, **options):
-        provider, base_url, shape = send_shape(state.route)
+        provider, base_url = str(state.route.get("provider") or ""), str(state.route.get("base_url") or "")
         try:
             return _view_projections(core, governance, user_content_json,
                 preferred=preferred, tool_schemas=tool_schemas, window_tokens=state.window_record.total_equivalent,
                 known_window=state.known_window, output_reserve=state.output_reserve, window_record=state.window_record,
                 working_reserve_tokens=state.working_reserve, provider=provider, reasoning_effort=reasoning_effort,
-                sized=(rows, schemas, sized[shape]), base_url=base_url, nano_base=nano_base, current_messages=current_messages,
+                sized=(rows, schemas, sized[provider, base_url]), base_url=base_url, nano_base=nano_base, current_messages=current_messages,
                 ratio=state.ratio, work_room_levels=levels, **options)
         except MinimumViewUnfit as unfit:  # the refusal names its serving program and window in effect
             from ouroboros.context_view_facts import refusal_route

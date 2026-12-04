@@ -193,7 +193,7 @@ def native_copy(target, messages, image_urls=None, alternating=None):
     """``(projected messages, native rows)`` this lane sends for ``messages``: the local system projection (its
     insertion fact on ``target``'s ``wire_layout``), each row native and, where the route's verdict asks (or
     ``alternating``), each image paired with the text before it and the turns alternating, the fact beside
-    (``local_role_order``). The estimator prices these very rows (``context_measurement``)."""
+    (``local_role_order``)."""
     from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, alternating_turns, project_local_system_prefix
     from ouroboros.local_role_order import alternating_route
 
