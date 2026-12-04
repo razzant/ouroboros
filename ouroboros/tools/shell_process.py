@@ -630,8 +630,9 @@ def retire_tracked(proc, *, live_groups: Optional[dict[int, bool]] = None, kille
     def sample():  # the batch's snapshot, or this moment's read inside what the ordinary stop's deadline still allows
         return (_tree_remains(proc, live_groups=live_groups) if live_groups is not None else settled_remains(
             lambda: _tree_remains(proc, wait=seconds_left(deadline)), held, bool(own if killed is None else killed)))
-    if not consumed_on_a_fresh_sample(sample, lambda: retained_child_group(proc, release=True, measured=True),
-                                      lambda left: retained_child_group(proc, wait=left), held, deadline):
+    if not consumed_on_a_fresh_sample(
+            sample, lambda busy: retained_child_group(proc, release=True, measured=True, busy=busy),
+            lambda left: retained_child_group(proc, wait=left), held, deadline):
         return False  # not measured empty, or the handle's other owner did not leave in time: kept, unsettled
     held["_ouroboros_tree_settled"] = True
     _active_subprocesses.discard(proc)

@@ -53,7 +53,7 @@ def observe_child_exit(pid: int, flags: int = 0) -> tuple[int, int]:
 
 
 def retained_child_group(proc, *, release: bool = False, kill: bool = False, wait: float = 0.0,
-                         measured: bool = False) -> bool:
+                         measured: bool = False, busy: list | None = None) -> bool:
     """Use a retained, waitable session leader, never a saved numeric group alone.
 
     Nobody waits for the handle's lock unless it brings ``wait`` seconds of its
@@ -68,11 +68,15 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False, wai
     witness read None, the proof of that measurement, which ``_tree_remains``
     answers as an ended tree. Any other release (a handle's finalizer measures
     nothing) leaves False, the same as a witness that was lost: unknown.
+    ``busy`` (a list) is told when the answer False is the lock's alone, another
+    owner being on the handle: every other False was given inside the lock.
     """
     from ouroboros import platform_layer as platform
 
     lock = proc._ouroboros_group_lock
     if not (lock.acquire(timeout=wait) if wait > 0 else lock.acquire(blocking=False)):
+        if busy is not None:
+            busy.append(True)
         return False
     try:
         if not proc._ouroboros_group_held:

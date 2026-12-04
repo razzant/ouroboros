@@ -768,8 +768,39 @@ def test_a_retirement_without_a_deadline_refused_at_its_release_keeps_the_handle
         witness.leave()
 
 
+@POSIX_WITNESS
+def test_a_release_refused_inside_a_free_lock_is_not_asked_again(registry, monkeypatch):
+    """Only the lock's own refusal is another owner on the handle. A release that got the lock and failed there (here
+    the consuming ``waitpid`` is denied) is no contention: one attempt, no wait, and the child is named at once with
+    its witness still held, however much of the deadline is left (review R39: asked again as if contended, it spun
+    until the deadline)."""
+    child = _ended_child(registry)
+    witness = _Witness(monkeypatch, child, step_in_after=None)  # nobody is ever inside its lock
+    real, denied = os.waitpid, []
+
+    def waitpid(pid, flags):
+        if pid == child.pid:
+            denied.append(flags)
+            raise PermissionError(1, "the consuming wait is denied")
+        return real(pid, flags)
+
+    try:
+        with monkeypatch.context() as during:
+            during.setattr(os, "waitpid", waitpid)
+            deadline = time.monotonic() + 30
+            report = shell_process.kill_all_tracked_subprocesses(deadline=deadline)
+            returned = time.monotonic()
+        assert report == {"state": "unconfirmed", "pids": [child.pid], "unpublished": 0}
+        assert child in shell_process._active_subprocesses and child._ouroboros_group_held is True
+        assert not vars(child).get("_ouroboros_tree_settled")
+        assert len(denied) == 1 and witness.reads == [False, False] and witness.waits == [], "one attempt, no wait"
+        assert deadline - returned > 15, "watchdog: it did not spend its deadline asking again"
+    finally:
+        witness.leave()
+
+
 _NEVER_LEAVES = {"inside before the stop reads": (0, [None]), "steps in once the stop confirmed": (1, [False, None]),
-                 "steps in at the stop's release": (2, [False, False, None])}
+                 "steps in at the stop's release": (2, [False, False])}  # no sample is taken once the deadline came
 
 
 @POSIX_WITNESS
@@ -777,7 +808,7 @@ _NEVER_LEAVES = {"inside before the stop reads": (0, [None]), "steps in once the
 def test_an_owner_that_never_leaves_the_lock_keeps_the_child_unconfirmed_at_the_deadline(registry, monkeypatch, owner):
     """Fail-closed at the end of the wait: another owner holds the handle's witness lock and never leaves (before the
     stop's confirming read, before its retirement measures, or at its release, which asks without waiting and, refused,
-    waits for the owner before it would measure again). The stop waits for that lock once, for what its deadline still
+    waits for the owner; the deadline comes first, and it measures no more). The stop waits for that lock once, for what its deadline still
     allows and not past it; then the tree is unknown: named, kept in the registry, its witness still held, nothing
     settled, never an exit. Nobody else waits for that owner: the late probe, a stop without a deadline (Panic's
     settle pass) and Panic's request are refused at once, and the first two name the child."""

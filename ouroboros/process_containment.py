@@ -325,20 +325,25 @@ def awaited_remains(read, deadline):
 def consumed_on_a_fresh_sample(sample, consume, await_owner, held: dict, deadline) -> bool:
     """Retire a held witness only on a membership sample taken that moment, never on one carried across a wait.
 
-    ``sample()`` reads the tree (False: measured empty). ``consume()`` asks, without waiting, to release the witness as
-    a measured retirement. A refusal means another owner is on the handle: the sample is dropped, ``await_owner`` waits
-    for that owner inside what ``deadline`` still allows (the ordinary stop's own; nothing for a caller without one),
-    and the tree is measured again, because a group read empty before the wait can hold a running member after it.
-    True once the witness is consumed, or gone; False while the tree is not measured empty or the other owner has not
-    left in time: the handle stays unsettled and named."""
+    ``sample()`` reads the tree (False: measured empty). ``consume(busy)`` asks, without waiting, to release the witness
+    as a measured retirement, and tells ``busy`` when it was refused by the handle's lock alone. Only that refusal is
+    another owner on the handle: the sample is dropped, ``await_owner`` waits for that owner inside what ``deadline``
+    still allows (the ordinary stop's own; nothing for a caller without one), and the tree is measured again, because
+    a group read empty before the wait can hold a running member after it. A release refused inside the lock (an
+    identity or a system call that failed) is no contention and is not asked again. Once the deadline has come no new
+    sample is taken: only a measured retirement the other owner committed meanwhile still counts.
+    True once the witness is consumed, or gone; False otherwise: the handle stays unsettled and named."""
     while True:
         if sample() is not False:
             return False
-        if not held.get("_ouroboros_group_held") or consume() or not held.get("_ouroboros_group_held"):
+        busy: list = []
+        if not held.get("_ouroboros_group_held") or consume(busy) or not held.get("_ouroboros_group_held"):
             return True
-        if seconds_left(deadline) <= 0:
+        if not busy or seconds_left(deadline) <= 0:
             return False
         await_owner(seconds_left(deadline))
+        if seconds_left(deadline) <= 0:
+            return held.get("_ouroboros_group_held") is None
 
 
 def _unattributed_candidate(pid: int, since_ticks: int) -> bool:
