@@ -20,10 +20,9 @@ request declared and did not forbid, each read to its end, every key one the tem
 Anything else is the reply's text, verbatim: words before, between or after calls, an undeclared tool, a cut call, a
 quoted or indented example, a thought or call in a Markdown code block after a real thought.
 
-History keeps the calls function-shaped, under ids that name this reader (``GEMMA4_CALL_ID``): the built-in server
-hands their arguments to the template as objects, so the next prompt carries them in the notation the model wrote
-(``local_model_server.served_formatter_call``). The thought does not go back: the template renders a past thought only
-after the last user turn, and every loop round ends in a user row (the round's facts).
+History keeps the calls function-shaped: the built-in server hands every replayed call's arguments to the template as
+objects, so the next prompt carries them in the notation the model wrote (``local_model_server.served_formatter_call``).
+The thought does not go back: the template renders a past thought only after the last user turn, and every loop round ends in a user row (the round's facts).
 """
 
 from __future__ import annotations
@@ -64,8 +63,7 @@ GEMMA4_THOUGHT = GEMMA4_OPEN + "thought\n"  # how the template opens a thought (
 # words closed, each with the thought the unsloth copy leaves open there with reasoning on.
 GEMMA4_TAILS = ("<|turn>model\n", "<|turn>model\n<|channel>thought\n<channel|>", "<tool_response|>",
                 "<tool_response|>" + GEMMA4_THOUGHT, "<turn|>\n", "<turn|>\n" + GEMMA4_THOUGHT)
-GEMMA4_CALL_ID = "call_gemma4_"  # the ids this reader gives its calls (``is_gemma4_call_id``)
-_OWN_CALL_ID = re.compile(re.escape(GEMMA4_CALL_ID) + r"[0-9]+")
+GEMMA4_CALL_ID = "call_gemma4_"  # the ids this reader gives its calls
 _LABEL = GEMMA4_OPEN + "thought"
 # Bare openers right before a thought label, which llama.cpp's grammar drops there (gemma4.cpp:344-345; its vector
 # test-chat.cpp:3378 is a reply that starts so).
@@ -84,12 +82,6 @@ def gemma4_tail(prompt: str) -> str:
     server's count reports it (``local_model_server.measure_chat_input``); a tail ending in ``GEMMA4_THOUGHT`` leaves
     the reply inside that thought."""
     return next((tail for tail in GEMMA4_TAILS if prompt.endswith(tail)), "")
-
-
-def is_gemma4_call_id(value: Any) -> bool:
-    """Whether ``value`` is an id this reader issues, ``GEMMA4_CALL_ID`` and the call's index as the whole string; the
-    built-in server renders the arguments of those calls as objects (``local_model_server.object_tool_arguments``)."""
-    return isinstance(value, str) and _OWN_CALL_ID.fullmatch(value) is not None
 
 
 def _joined(*parts: str) -> str:

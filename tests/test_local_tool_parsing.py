@@ -502,7 +502,9 @@ def test_the_wizard_presets_and_the_factory_window_start_a_fresh_install():
 class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
     """The second round of a tool task, and the reasoning shapes both paths must read alike."""
 
-    def test_a_replayed_call_renders_as_an_object_only_when_the_template_needs_one(self):
+    def test_a_replayed_call_renders_as_an_object_first_and_as_text_only_if_the_template_refuses_objects(self):
+        """#4775: every replayed call's arguments reach the template as the object their JSON text encodes, printing
+        as that text; a template that refuses the object (functionary v3.2's takes only text) gets the text."""
         from ouroboros.local_model_server import object_tool_arguments, served_formatter_call
 
         history = [{"role": "user", "content": "read it"},
@@ -518,13 +520,24 @@ class TestReplayedCallsAndReasoningShapes(unittest.TestCase):
             seen.append(arguments)
             return "rendered"
 
-        def printing(_self, *, messages, **kwargs):  # a template that writes the text as it is
+        def printing(_self, *, messages, **kwargs):  # a template that writes the arguments as they are
             seen.append(messages[1]["tool_calls"][0]["function"]["arguments"])
+            return "rendered"
+
+        def text_only(_self, *, messages, **kwargs):  # functionary v3.2's: the arguments must be a string
+            arguments = messages[1]["tool_calls"][0]["function"]["arguments"]
+            if not isinstance(arguments, str):
+                raise TypeError("can only concatenate str")
+            seen.append(arguments)
             return "rendered"
 
         self.assertEqual(served_formatter_call(iterating)(None, messages=history), "rendered")
         self.assertEqual(seen.pop(), {"path": "README.md", "limit": 3})
         self.assertEqual(served_formatter_call(printing)(None, messages=history), "rendered")
+        printed = seen.pop()
+        self.assertEqual((printed, str(printed)),
+                         ({"path": "README.md", "limit": 3}, '{"path": "README.md", "limit": 3}'))
+        self.assertEqual(served_formatter_call(text_only)(None, messages=history), "rendered")
         self.assertEqual(seen.pop(), '{"path": "README.md", "limit": 3}')
         self.assertEqual(history[1]["tool_calls"][0]["function"]["arguments"], '{"path": "README.md", "limit": 3}')
         odd = [history[0], {"role": "assistant", "tool_calls": [{"function": {"name": "x", "arguments": "not json"}}]}]
@@ -1245,10 +1258,10 @@ def test_in_the_loops_shape_the_next_prompt_continues_the_last_and_the_call_foll
     assert message["reasoning"] == "Read a.md first." and "Read a.md first." not in second
 
 
-def test_a_gemma4_calls_replayed_arguments_print_as_their_json_and_name_their_own_keys(tmp_path):
-    """Review gtc-r2, Astra #7 and Opus N5: a template that interpolates a reader's call's arguments prints the JSON the
-    wire carried; one that reads ``arguments.text`` gets the argument named text, or its default, never that JSON.
-    Only the Gemma 4 reader's calls are objects: any other call keeps the text the target hands the template."""
+def test_replayed_arguments_print_as_their_json_and_name_their_own_keys(tmp_path):
+    """Review gtc-r2, Astra #7 and Opus N5: a template that interpolates a replayed call's arguments prints the JSON
+    the wire carried; one that reads ``arguments.text`` gets the argument named text, or its default, never that JSON.
+    Every call is an object (#4775), whichever reader read it."""
     from ouroboros.local_model_server import served_formatter_call
 
     path = tmp_path / "template.jinja"
@@ -1261,22 +1274,85 @@ def test_a_gemma4_calls_replayed_arguments_print_as_their_json_and_name_their_ow
         for call_id, arguments in (("call_gemma4_0", with_text), ("call_gemma4_1", without),
                                    ("call_local_0", with_text))]}]
     rendered = served_formatter_call(_vendor_render(path))(None, messages=rows)
-    assert rendered == f"hello|{with_text};missing|{without};missing|{with_text};"
+    assert rendered == f"hello|{with_text};missing|{without};hello|{with_text};"
+
+
+@pytest.mark.parametrize("call_id", ["call_local_0", "call_gemma4_0", "c0"])
+def test_a_template_that_prints_the_arguments_prints_what_it_printed_before_and_tojson_encodes_them_once(tmp_path,
+                                                                                                        call_id):
+    """#4775. Interpolated (``{{ arguments }}``, ``|string``, ``~``) the object prints the JSON text the wire carried,
+    the target's bytes; ``|tojson`` encoded that text as a JSON string (``"{\\"path\\": …}"``) on the target and
+    encodes the object now (``{"path": …}``), as llama.cpp's server, which hands such a template the object."""
+    from ouroboros.local_model_server import served_formatter_call
+
+    arguments = json.dumps({"path": "заметки/a.md", "flag": True, "none": None})
+    rows = [{"role": "user", "content": "U"}, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": "note", "arguments": arguments}}]}]
+    for body, before, now in (
+            ("{{ a }}|{{ a|string }}|{{ '' ~ a }}", f"{arguments}|{arguments}|{arguments}", None),
+            ("{{ a|tojson }}", json.dumps(arguments, ensure_ascii=False), json.dumps(json.loads(arguments),
+                                                                                     ensure_ascii=False))):
+        path = tmp_path / "template.jinja"
+        path.write_text("{% for m in messages %}{% for c in m.tool_calls or [] %}{% set a = c.function.arguments %}"
+                        + body + "{% endfor %}{% endfor %}", encoding="utf-8")
+        render = _vendor_render(path)
+        if call_id != "call_gemma4_0":  # the target handed the Gemma 4 reader's calls objects already
+            assert _the_targets_formatter_call(render)(None, messages=rows) == before
+        assert served_formatter_call(render)(None, messages=rows) == (now or before)
+
+
+def _object_rows(messages):
+    """``messages`` with every call's JSON-object arguments as plain objects."""
+    return [{**message, "tool_calls": [{**call, "function": {**call["function"], "arguments": json.loads(
+        call["function"]["arguments"])}} for call in message["tool_calls"]]} if message.get("tool_calls")
+        else message for message in messages]
 
 
 def _the_targets_formatter_call(render):
-    """The target's ``local_model_server.served_formatter_call`` (origin/ouroboros 3f6eb1e03), written out: the messages
-    as given, and every call's JSON-object arguments as objects only if the template fails on them."""
+    """The target's ``local_model_server.served_formatter_call`` for a call no Gemma 4 reader read (origin/ouroboros
+    3f6eb1e03 for every call), written out: the messages as given, and every call's JSON-object arguments as objects
+    only if the template fails on them."""
     def call(self, *, messages, **kwargs):
         try:
             return render(self, messages=messages, **kwargs)
         except Exception:
-            objects = [{**message, "tool_calls": [{**call, "function": {**call["function"], "arguments": json.loads(
-                call["function"]["arguments"])}} for call in message["tool_calls"]]} if message.get("tool_calls")
-                else message for message in messages]
-            return render(self, messages=objects, **kwargs)
+            return render(self, messages=_object_rows(messages), **kwargs)
 
     return call
+
+
+# The shipped presets whose templates print a call handed its arguments as text with no parameters at all (#4775).
+_DROPPED_ON_TEXT = ("qwen35-9b", "qwen36-35b-a3b")
+
+
+@pytest.mark.parametrize("name", sorted(QWEN_TEMPLATES))
+def test_a_qwen_call_goes_back_with_its_parameters_and_the_next_prompt_continues_the_last(tmp_path, monkeypatch, name):
+    """#4775. The reference preset ``qwen35-9b`` and ``qwen36-35b-a3b`` print a call whose arguments are text without
+    a single ``<parameter>``: from the second round on the model read its own call as ``read_file()``. Handed the
+    object, every shipped preset's template and the stand's render the call byte for byte as the model wrote it, so the
+    next prompt is the last one and the generation; ``qwen38-27b`` and the stand's, which refused the text and got the
+    object on the retry, render exactly what the target rendered."""
+    from ouroboros.local_model_server import served_formatter_call
+
+    render = _vendor_render(QWEN_TEMPLATES[name])
+    template = served_formatter_call(render)
+    written = ("<tool_call>\n<function=read_file>\n<parameter=path>\n/x\n</parameter>\n<parameter=limit>\n3\n"
+               "</parameter>\n</function>\n</tool_call>")
+    tools = [_tool("read_file", {"path": {"type": "string"}, "limit": {"type": "integer"}})]
+    ask = _local_lane(tmp_path, monkeypatch, [written, "Read."], template=QWEN_TEMPLATES[name])
+    rows = [{"role": "user", "content": "Read /x."}]
+    message, payload = ask(rows, tools, effort="none")
+    first = template(None, **_as_the_vendor_reads(payload))
+    assert _calls(message) == [("read_file", {"path": "/x", "limit": 3})]
+    rows += [message, {"role": "tool", "tool_call_id": message["tool_calls"][0]["id"], "content": "ok"}]
+    _message, payload = ask(rows, tools, effort="none")
+    vendor = _as_the_vendor_reads(payload)
+    second = template(None, **vendor)
+    assert second.startswith(first + written)
+    target = _the_targets_formatter_call(render)(None, **vendor)
+    assert (target == second) is (name not in _DROPPED_ON_TEXT)
+    if name in _DROPPED_ON_TEXT:
+        assert "<function=read_file>\n</function>" in target  # what the target hands these presets' model
 
 
 _READ_FILE_XML = "<tool_call>\n<function=read_file>\n<parameter=path>\n/x\n</parameter>\n</function>\n</tool_call>"
@@ -1324,13 +1400,14 @@ QWEN_CORPUS = [
 @pytest.mark.parametrize("reply,expected", QWEN_CORPUS, ids=[f"reply-{i}" for i in range(len(QWEN_CORPUS))])
 @pytest.mark.parametrize("effort", ["medium", "none"])
 @pytest.mark.parametrize("name", sorted(QWEN_TEMPLATES))
-def test_a_qwen_reply_is_read_and_goes_back_exactly_as_the_target_reads_and_renders_it(tmp_path, monkeypatch, name,
+def test_a_qwen_reply_is_read_as_the_target_reads_it_and_goes_back_with_its_arguments(tmp_path, monkeypatch, name,
                                                                                     effort, reply, expected):
     """The owner's choice for this reader: the shipped presets' parsing does not change by a byte. On each shipped
     preset's template and the stand's, with reasoning on (the prompt opens ``<think>``) and off (it writes the empty
-    one), the reply reads as the target reads it, and the next request, its call replayed, renders byte for byte as
-    the target's formatter call renders it; the one change on that wire is the documented switch Main's own work sends
-    (``enable_thinking`` true at medium)."""
+    one), the reply reads as the target reads it, and the next request, its call replayed, renders as the template
+    renders the call's arguments as objects: byte for byte the target's render on ``qwen38-27b`` and the stand's, the
+    parameters the target dropped on the other two (#4775); the one change on that wire besides is the documented
+    switch Main's own work sends (``enable_thinking`` true at medium)."""
     from ouroboros.local_model_server import served_formatter_call
 
     render = _vendor_render(QWEN_TEMPLATES[name])
@@ -1344,7 +1421,10 @@ def test_a_qwen_reply_is_read_and_goes_back_exactly_as_the_target_reads_and_rend
                                  for call in message.get("tool_calls") or []]
     _next, payload = ask(follow, tools, effort=effort)
     vendor = _as_the_vendor_reads(payload)
-    assert served_formatter_call(render)(None, **vendor) == _the_targets_formatter_call(render)(None, **vendor)
+    rendered = served_formatter_call(render)(None, **vendor)
+    assert rendered == render(None, **{**vendor, "messages": _object_rows(vendor["messages"])})
+    if name not in _DROPPED_ON_TEXT or not expected[3]:
+        assert rendered == _the_targets_formatter_call(render)(None, **vendor)
     assert payload.get("extra_body") == {"chat_template_kwargs": {"enable_thinking": effort != "none"}}
 
 
@@ -1411,26 +1491,23 @@ def test_setups_test_reads_a_gemma4_call_in_the_mode_main_works_in(monkeypatch, 
         assert tool["max_tokens"] == 1024
 
 
-@pytest.mark.parametrize("call_id,own", [
-    ("call_gemma4_0", True), ("call_gemma4_12", True), ("call_gemma4_from_provider", False), ("call_gemma4_", False),
-    ("xcall_gemma4_0", False), ("call_gemma4_0x", False), ("call_gemma4_٣", False), ("call_local_0", False),
-])
-def test_only_the_readers_own_call_ids_replay_as_objects(call_id, own):
-    """Review gtc-r3, Astra: only the id form the Gemma 4 reader issues, ``call_gemma4_<digits>`` as a whole, marks a
-    call it read. Another server's id that merely starts the same way replays as the target replays it: on the shipped
-    Qwen3.5-9B and Qwen3.6-35B-A3B presets the text drops the parameters, as there (#4775)."""
+@pytest.mark.parametrize("call_id", ["call_gemma4_0", "call_gemma4_12", "call_gemma4_from_provider", "call_gemma4_",
+                                     "xcall_gemma4_0", "call_gemma4_0x", "call_gemma4_٣", "call_local_0", None])
+def test_every_replayed_call_goes_to_the_template_as_its_object_whoever_issued_its_id(call_id):
+    """#4775 (review gtc-r3, Astra, on the earlier id rule): no id decides how a call replays. Every call's arguments
+    are the object their JSON text encodes and print as that very text, so on each Qwen template, the shipped
+    Qwen3.5-9B and Qwen3.6-35B-A3B presets' included, the call keeps its parameter."""
     from ouroboros.local_model_server import object_tool_arguments, served_formatter_call
 
     rows = [{"role": "user", "content": "What time is it in UTC?"}, {"role": "assistant", "content": "", "tool_calls": [
         {"id": call_id, "type": "function", "function": {"name": "get_time", "arguments": '{ "zone" : "UTC" }'}}]},
         {"role": "tool", "tool_call_id": call_id, "content": "10:30"}, {"role": "user", "content": "Next."}]
-    converted = object_tool_arguments(rows, read_as_gemma4=True)
-    assert isinstance(converted[1]["tool_calls"][0]["function"]["arguments"], dict) is own
-    if not own:
-        for name, path in sorted(QWEN_TEMPLATES.items()):
-            render = _vendor_render(path)
-            vendor = {"messages": rows, "tools": [_tool("get_time", {"zone": {"type": "string"}})], "enable_thinking": False}
-            assert served_formatter_call(render)(None, **vendor) == _the_targets_formatter_call(render)(None, **vendor), name
+    arguments = object_tool_arguments(rows)[1]["tool_calls"][0]["function"]["arguments"]
+    assert (arguments, str(arguments)) == ({"zone": "UTC"}, '{ "zone" : "UTC" }')
+    vendor = {"messages": rows, "tools": [_tool("get_time", {"zone": {"type": "string"}})], "enable_thinking": False}
+    for name, path in sorted(QWEN_TEMPLATES.items()):
+        assert "<function=get_time>\n<parameter=zone>\nUTC\n</parameter>" in served_formatter_call(
+            _vendor_render(path))(None, **vendor), name
 
 
 @pytest.mark.parametrize("key", ["room ", " room"], ids=["trailing-space", "leading-space"])
