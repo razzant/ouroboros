@@ -236,7 +236,7 @@ def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind
     from ouroboros.capability_evidence import (_SUBAGENT_TREE_VIEWS, cold_family_density, resolve_main_token_density,
                                                route_receipts)
 
-    own = density_model(provider, model, view_kind) == LOCAL_DENSITY_MODEL  # an ordinary local Main's receipts first (r39)
+    own = bool(view_kind) and density_model(provider, "", view_kind) == LOCAL_DENSITY_MODEL  # a local Main's first (r39)
     if own and (mine := route_receipts(root, route_fp, {view_kind}, size)):
         return mine[0], "fresh_route_usage"
     parent = own and view_kind in _SUBAGENT_TREE_VIEWS and route_receipts(root, route_fp, {"owner_turn"}, size)  # r40

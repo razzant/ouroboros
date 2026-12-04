@@ -156,7 +156,7 @@ def _lowest_density(task: Mapping[str, Any], route: Mapping[str, Any], evidence:
     root, route_fp, bucket = canonical_evidence_root(), str(evidence.route_fp or ""), density_model(
         route.get("provider"), route.get("model"), kind)
     low = lowest_main_token_density(root, route_fp, bucket, view_kind=kind)
-    if low is None or bucket != LOCAL_DENSITY_MODEL:
+    if low is None or not kind or density_model(route.get("provider"), "", kind) != LOCAL_DENSITY_MODEL:
         return low
     # Every receipt the full plan can choose (``start_density``): the route's own place too, a child's parent's turn (r40).
     return min([low, *route_receipts(root, route_fp, {kind, "owner_turn"} if kind in _SUBAGENT_TREE_VIEWS else {kind})])

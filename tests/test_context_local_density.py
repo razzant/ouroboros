@@ -1913,6 +1913,25 @@ def test_a_child_on_a_returning_route_inherits_its_parents_receipt_of_that_route
         0.9, "fresh_route_usage")
 
 
+def test_only_a_local_provider_and_a_main_view_use_a_routes_own_place(routes, monkeypatch, tmp_path):
+    """Astra r39 (section 3, residuals): the right to read the place is the provider's, never the literal name
+    ``local-model`` (a cloud Main under that API name files its rows under its own route, which no reader asks: a known
+    limit); Light (no view) and an own wake under the lane's name never ask the place."""
+    from datetime import datetime, timezone
+
+    from ouroboros import context_start_bound
+
+    world = _review_world(monkeypatch, tmp_path, "local-model", datetime(2026, 8, 1, tzinfo=timezone.utc))
+    world.settled("openrouter", "owner_turn", 50_000, 42_500)  # a cloud Main whose API name is "local-model"
+    cloud, asked, read = world.fps["openrouter"], [], ce.route_receipts
+    monkeypatch.setattr(ce, "route_receipts", lambda *args: asked.append(args) or read(*args))
+    for provider, view in (("openrouter", "owner_turn"), ("local", ""), ("local", None), ("local", "own_wake")):
+        context_measurement.start_density(tmp_path, cloud, provider, "local-model", view, 50_000)
+    context_start_bound._lowest_density({}, {"provider": "openrouter", "model": "local-model"},
+                                        SimpleNamespace(route_fp=cloud))
+    assert not asked
+
+
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 
