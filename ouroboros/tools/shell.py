@@ -609,7 +609,7 @@ def _run_script(
     executor_active = _executor_can_run_cwd(ctx, resolved_workdir)
     if executor_active:
         executor = executor_ref_from_ctx(ctx)
-        if executor is not None and executor.kind != "local":
+        if executor is not None and (getattr(executor, "forbids_host_fallback", False) or getattr(executor, "kind", "") != "local"):
             from ouroboros.workspace_executor_paths import ExecutorPathRefused
 
             try:

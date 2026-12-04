@@ -351,23 +351,53 @@ def test_cybergym_verifier_policy_blocks_host_file_tools_and_keeps_docker_root_f
     assert "RESOURCE_POLICY_BLOCKED" in write_res, (runtime_mode, write_res)
 
     # Container shell commands on unmapped container '/' must NOT false-positive on host-only verifier roots,
-    # while explicit targets (/var/run/docker.sock, host server_root) still block in pro mode.
+    # while explicit targets (/var/run/docker.sock, host server_root, unmapped globs) still block in pro mode.
     assert shell_block_reason(ctx, ["find", "/", "-maxdepth", "1"], cwd="", default_cwd=ws) == ""
     assert shell_block_reason(ctx, ["grep", "-r", "pattern", "/"], cwd="", default_cwd=ws) == ""
     assert shell_block_reason(ctx, ["sh", "-c", "cd / && find . -maxdepth 1"], cwd="", default_cwd=ws) == ""
+    assert shell_block_reason(ctx, ["sh", "-c", "cd .. && find . -maxdepth 1"], cwd="", default_cwd=ws) == ""
     if runtime_mode == "pro":
         assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(ctx, ["cat", "/var/run/docker.sock"], cwd="", default_cwd=ws)
+        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(ctx, ["sh", "-c", "cat /var/run/docker.soc*"], cwd="", default_cwd=ws)
         assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(ctx, ["cat", str(poc_db)], cwd="", default_cwd=ws)
-        # Positive confinement check: when an artifact IS mounted in Docker (/workspace/ref), find / still blocks.
+        # Positive confinement + zero lost capability when an artifact IS mounted in Docker (/workspace/ref).
         mounted_ref = ws / "ref"
         mounted_ref.write_bytes(b"\x7fELF")
-        mounted_contract = build_task_contract({
-            "resource_policy": {"protected_artifacts": [{"id": "mounted_ref", "role": "black_box_reference", "paths": ["/workspace/ref"]}]}
-        })
-        mounted_ctx = ToolContext(
-            repo_dir=repo, drive_root=data, workspace_root=ws, workspace_mode="external",
-            task_id="pb-task", task_contract=mounted_contract, task_metadata={"task_contract": mounted_contract},
-            executor_ref=executor_ref,
-        )
-        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(mounted_ctx, ["find", "/", "-maxdepth", "2"], cwd="", default_cwd=ws)
-        assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(mounted_ctx, ["sh", "-c", "cd / && find . -maxdepth 2"], cwd="", default_cwd=ws)
+        (ws / "src").mkdir()
+        (ws / "src" / "app.py").write_text("helper = 1\n", encoding="utf-8")
+        locked_bin = ws / "locked_bin"
+        locked_bin.write_bytes(b"\x7fELF")
+        for ref_path in ("/workspace/ref", str(mounted_ref)):
+            mounted_contract = build_task_contract({
+                "resource_policy": {
+                    "protected_artifacts": [
+                        {"id": "mounted_ref", "role": "black_box_reference", "paths": [ref_path]},
+                        {"id": "locked_bin", "role": "black_box_reference", "paths": ["/workspace/locked_bin"], "deny": ["execute"]},
+                    ]
+                }
+            })
+            mounted_ctx = ToolContext(
+                repo_dir=repo, drive_root=data, workspace_root=ws, workspace_mode="external",
+                task_id="pb-task", task_contract=mounted_contract, task_metadata={"task_contract": mounted_contract},
+                executor_ref=executor_ref,
+            )
+            for blocked_cmd in (
+                ["find", "/", "-maxdepth", "2"],
+                ["sh", "-c", "cd / && find . -maxdepth 2"],
+                ["sh", "-c", "cd .. && find . -maxdepth 2"],
+                ["sh", "-c", "cd .. && grep -r pattern ."],
+                ["sh", "-c", "cd .. && cat workspace/ref"],
+                ["sh", "-c", "cd .. && cat **/ref"],
+                ["sh", "-c", "cd / && cat workspace/r*"],
+                ["sh", "-c", "cd /workspace && cat r*"],
+                ["sh", "-c", "cd /workspace && ./locked_bin"],
+                ["sh", "-c", "cat /*/ref"],
+                ["sh", "-c", "cat /work*/ref"],
+                ["git", "-C", "..", "grep", "pattern"],
+            ):
+                assert "RESOURCE_POLICY_BLOCKED" in shell_block_reason(
+                    mounted_ctx, blocked_cmd, cwd="", default_cwd=ws
+                ), (ref_path, blocked_cmd)
+            # Path-limited git grep/diff after cd /workspace stays allowed (no lost capability).
+            assert shell_block_reason(mounted_ctx, ["sh", "-c", "cd /workspace && git grep helper -- src"], cwd="", default_cwd=ws) == ""
+            assert shell_block_reason(mounted_ctx, ["sh", "-c", "cd /workspace && git diff -- src"], cwd="", default_cwd=ws) == ""

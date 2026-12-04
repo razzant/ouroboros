@@ -282,9 +282,9 @@ def _admit_event_executor_ref(
 
 
 def _resolve_admitted_subagent_constraint(
-    ctx: Any, *, evt: Dict[str, Any], tid: str, requested_constraint: Any,
-    workspace_root: str, workspace_mode: str, parent_id: Any, executor_ref: Dict[str, Any],
-    handle_out: Optional[Dict[str, Any]] = None,
+    ctx: Any, handle_out: Optional[Dict[str, Any]] = None, *, evt: Dict[str, Any], tid: str,
+    requested_constraint: Any, workspace_root: str, workspace_mode: str, parent_id: Any,
+    executor_ref: Dict[str, Any],
 ) -> tuple:
     """Guard Docker executor acting-surface coverage before and after constraint provisioning."""
     from ouroboros.tool_capabilities import LOCAL_READONLY_SUBAGENT_MODE
@@ -294,7 +294,8 @@ def _resolve_admitted_subagent_constraint(
     executor = normalize_executor_ref(executor_ref) if executor_ref else None
     if executor is not None and isinstance(requested_constraint, dict) and requested_constraint.get("mode") == ACTING_SUBAGENT_MODE:
         surface = str(requested_constraint.get("surface") or "").strip().lower()
-        target = str(requested_constraint.get("write_root") or (workspace_root if surface == "external_workspace" else "") or "").strip()
+        target = (str(requested_constraint.get("write_root") or workspace_root or "").strip()
+                  if surface == "external_workspace" else "")
         if refusal := docker_acting_target_refusal(executor, surface=surface, write_root=target):
             return readonly, workspace_root, workspace_mode, f"Subagent rejected: {refusal}"
     constraint, resolved_ws, resolved_mode, reject_detail = _resolve_subagent_constraint(

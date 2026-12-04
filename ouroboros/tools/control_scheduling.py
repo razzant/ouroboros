@@ -726,6 +726,20 @@ def _inherited_workspace_from_active_repo(
     return workspace_root, workspace_mode
 
 
+def _mapped_param_write_root(ctx: Any, params: Dict[str, Any]) -> str:
+    """Map an optional Docker backend write_root spelling for pre-constraint checks."""
+    raw = str(params.get("write_root") or "").strip()
+    if not raw:
+        return ""
+    try:
+        from ouroboros.workspace_executor import executor_ref_from_ctx
+        from ouroboros.workspace_executor_paths import map_executor_backend_folder
+
+        return map_executor_backend_folder(executor_ref_from_ctx(ctx), raw)
+    except Exception:
+        return raw
+
+
 def _child_workspace(ctx, metadata, params):
     """Bind the parent's observed source before selecting the child's start."""
     workspace_root = str(getattr(ctx, "workspace_root", "") or metadata.get("workspace_root") or "").strip()
@@ -907,7 +921,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     if folder_error:
         return folder_error
     try:
-        write_root = str(params.get("write_root") or "").strip() if computer_label else ""
+        write_root = _mapped_param_write_root(ctx, params) if computer_label else ""
         choice = confirm_computer(ctx, configured_subagent, computer_label, door="schedule_subagent", args=params,
                                   geometry=(workspace_root, workspace_mode, str(Path(write_root).resolve()) if write_root else ""))
     except ValueError as exc:
@@ -920,7 +934,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         requested_surface = ""
     from ouroboros.delegate_directory import git_directory_options_refusal
     if requested_surface and (error := git_directory_options_refusal(
-            params.get("write_root") or workspace_root or system_repo_dir_for(ctx),
+            _mapped_param_write_root(ctx, params) or workspace_root or system_repo_dir_for(ctx),
             fields.get("directory_strategy"), fields.get("scope_paths"),
             git_workspace=requested_surface in {"self_worktree", "genesis"})):
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {error}")
@@ -1169,7 +1183,7 @@ def _child_constraint(ctx, params, requested_surface, workspace, metadata, named
             reason="invalid_executor_ref",
         )
     if requested_surface:
-        candidate_root = mapped_write_root or (workspace_root if requested_surface == "external_workspace" else "")
+        candidate_root = (mapped_write_root or workspace_root) if requested_surface == "external_workspace" else ""
         if refusal := docker_acting_target_refusal(executor, surface=requested_surface, write_root=candidate_root):
             return "", "", _publish_scheduling_refusal(
                 ctx, "error", "TOOL_ARG_ERROR",

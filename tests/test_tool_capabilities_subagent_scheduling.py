@@ -388,9 +388,35 @@ def test_subagent_executor_ref_malformed_absent_backend_folders_and_docker_actin
     )
     registry.set_context(child_ctx)
     assert "from-parent" in registry.execute("read_file", {"root": "active_workspace", "path": str(workspace / "parent_note.txt")})
-    assert "outside" in registry.execute("read_file", {"root": "active_workspace", "path": "/workspace/../outside/secret.txt"}).lower() or "escapes" in registry.execute("read_file", {"root": "active_workspace", "path": "/workspace/../outside/secret.txt"}).lower()
+    trav_res = registry.execute_result("read_file", {"root": "active_workspace", "path": "/workspace/../outside/secret.txt"})
+    assert trav_res.status != "ok"
+    assert "outside-secret" not in trav_res.text
+    assert "escapes" in trav_res.text.lower()
 
-    # 2. Acting external_workspace inside mapped /workspace succeeds; unmapped surfaces refuse before provisioning.
+    # 1b. Overlapping host/backend prefix (e.g. host <tmp>/app/proj mounted at <tmp>/app) never double-maps.
+    app_root = tmp_path / "app"
+    app_proj = app_root / "proj"
+    app_sub = app_proj / "sub"
+    app_sub.mkdir(parents=True)
+    overlap_ref = {
+        "type": "docker_exec", "id": "overlap-box", "container_name": "overlap-box", "network": "host",
+        "workspace_host_path": str(app_proj), "workspace_backend_path": str(app_root),
+    }
+    overlap_ctx = ToolContext(
+        repo_dir=system_repo, drive_root=data, workspace_root=app_proj,
+        workspace_mode="external", task_id="parent-overlap", executor_ref=overlap_ref,
+    )
+    registry.set_context(overlap_ctx)
+    for spelling in (str(app_root / "sub"), str(app_proj / "sub")):
+        res_ov = registry.execute_result("schedule_subagent", {
+            "subagent_id": subagent_id, "objective": "Overlap", "expected_output": "Notes",
+            "workspace_root": spelling,
+        })
+        assert res_ov.status == "ok", (spelling, res_ov.text)
+        assert overlap_ctx.pending_events[-1]["workspace_root"] == str(app_sub.resolve(strict=False))
+
+    # 2. Acting external_workspace inside mapped /workspace succeeds; unmapped surfaces refuse before provisioning,
+    # even when a caller supplies a decoy write_root='/workspace' alongside self_worktree/genesis.
     registry.set_context(ctx)
     res_act_ok = registry.execute_result("schedule_subagent", {
         "subagent_id": subagent_id, "objective": "Edit mapped", "expected_output": "Patch",
@@ -401,7 +427,9 @@ def test_subagent_executor_ref_malformed_absent_backend_folders_and_docker_actin
 
     for bad_args in (
         {"write_surface": "self_worktree"},
+        {"write_surface": "self_worktree", "write_root": "/workspace"},
         {"write_surface": "genesis"},
+        {"write_surface": "genesis", "write_root": "/workspace"},
         {"write_surface": "external_workspace", "write_root": str(outside)},
     ):
         res_bad = registry.execute_result("schedule_subagent", {
@@ -410,7 +438,8 @@ def test_subagent_executor_ref_malformed_absent_backend_folders_and_docker_actin
         assert res_bad.status != "ok", bad_args
         assert "Docker executor mappings" in res_bad.text
 
-    # 3. Supervisor admission rejects malformed, conflicting, or unmapped-acting events (never falls back to host).
+    # 3. Supervisor admission rejects malformed, conflicting, or unmapped-acting events (never falls back to host),
+    # including a decoy write_root on self_worktree.
     bad_queued = []
     bad_sup = _fake_ctx(data, bad_queued)
     bad_sup.REPO_DIR = system_repo
@@ -421,6 +450,8 @@ def test_subagent_executor_ref_malformed_absent_backend_folders_and_docker_actin
          "metadata": {"executor_ref": {**executor_ref, "container_name": "other-box"}}},
         {**base_evt, "task_id": "bad-self-wt", "write_surface": "self_worktree",
          "task_constraint": {"mode": "acting_subagent", "surface": "self_worktree", "write_root": ""}},
+        {**base_evt, "task_id": "bad-self-wt-decoy", "write_surface": "self_worktree",
+         "task_constraint": {"mode": "acting_subagent", "surface": "self_worktree", "write_root": str(workspace)}},
     ):
         _handle_schedule_task(bad_evt, bad_sup)
     assert bad_queued == []
