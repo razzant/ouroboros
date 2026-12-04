@@ -1241,9 +1241,10 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     monkeypatch.setattr(owner_wait, "_continuation_fit_route", lambda *_a, **_kw: ({
         "model": "fixture", "use_local_model": False, "model_role": "main", "model_route": {},
         "credential_profile_id": None}, ""))
-    from ouroboros.tool_capabilities import MCP_GATEWAY_TOOL_NAME
+    # The door a list saved before it lacks: since #4818 the universal ``call_tool`` (``_gateway_due``), not call_mcp_tool.
+    from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
 
-    changed = [{"type": "function", "function": {"name": MCP_GATEWAY_TOOL_NAME, "description": "Call an MCP tool.",
+    changed = [{"type": "function", "function": {"name": TOOL_GATEWAY_NAME, "description": "Call a catalog tool.",
                                                   "parameters": {"type": "object"}}},
                {"type": "function", "function": {"name": "read_loaded_source", "description": "source " * 120,
                                                   "parameters": {"type": "object"}}}]
@@ -1282,9 +1283,12 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     assert "A held note. " * 1_500 in payload and "Another held note. " * 1_500 in payload  # both heads, whole
     notices = [row["content"] for row in resumed if "The tool set changed since this task's last request" in str(
         row.get("content"))]
-    assert restoring["tool_schemas"] == current  # the catalog the next send carries
+    # The catalog the next send carries. A list saved before the door moves onto today's standing list and the door
+    # (#4818): the saved on-demand tool leaves the wire and stays callable through ``call_tool``.
+    migrated = [row for row in current if row["function"]["name"] == TOOL_GATEWAY_NAME]
+    assert restoring["tool_schemas"] == (migrated if mismatch == "changed_schema" else current)
     assert (notices == [f"[SYSTEM NOTICE]\nThe tool set changed since this task's last request: +added "
-                        f"{MCP_GATEWAY_TOOL_NAME}; \u2212removed none; ~changed read_loaded_source."]) is (mismatch == "changed_schema")
+                        f"{TOOL_GATEWAY_NAME}; \u2212removed read_loaded_source; ~changed none."]) is (mismatch == "changed_schema")
 
 
 def test_required_handbook_joins_after_the_ordinary_map_frame_has_fit(world):
