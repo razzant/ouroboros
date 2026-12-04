@@ -93,7 +93,7 @@ def _call_consolidation_llm(
     from math import ceil
     from ouroboros.context_window import resolve_window
     from ouroboros.context_budget import SummarizerContextOverflow
-    from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio, density_model,
+    from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio,
                                        estimate_context_prompt_tokens, resolve_context_fit_route)
     from ouroboros.model_wait import current_model_wait
     from ouroboros.provider_models import parse_claudexor_model, provider_for_model
@@ -143,7 +143,7 @@ def _call_consolidation_llm(
                 credentialProfileId=getattr(evidence, "credential_profile_id", "") or options.get("credential_profile_id", ""),
                 accountFingerprint=getattr(evidence, "account_fingerprint", "") or options.get("account_fingerprint", ""),
             )
-        density = _route_calibration_ratio(None, evidence.route_fp, density_model(route["provider"], route["model"]),
+        density = _route_calibration_ratio(None, evidence.route_fp, route["model"], provider=route["provider"],
                                            view_kind=None if route["provider"] == "local" else "")  # its Main views
         def measure(messages: List[Dict[str, Any]]) -> int:
             return ceil(estimate_context_prompt_tokens(

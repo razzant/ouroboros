@@ -805,10 +805,13 @@ def resolve_main_token_density(
             return newest(model_pairs), "fresh_model_usage"
     except Exception:
         pass
-    # Empirical tokenizer classes (audit D8), never a per-model window table.
+    return cold_family_density(model_id), "cold_estimate"
+
+
+def cold_family_density(model_id: Any) -> float:
+    """The cold estimate of the tokenizer family ``model_id`` names (audit D8), never a per-model window table."""
     from ouroboros.provider_models import parse_model_route
-    native = parse_model_route(str(model_id).lower()).model
-    return (4 / 2.7 if "claude" in native else 1.0), "cold_estimate"
+    return 4 / 2.7 if "claude" in parse_model_route(str(model_id).lower()).model else 1.0
 
 
 def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float, str]:

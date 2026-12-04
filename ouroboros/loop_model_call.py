@@ -462,7 +462,7 @@ def _rebind_context_fit_plan(
     from ouroboros.context_timing import timed
     from ouroboros.primary_route_observation import held_primary_view
     from ouroboros.capability_evidence import carried_model_route, evidence_model_route
-    from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio, density_model,
+    from ouroboros.context_fit import (_failed_route_evidence, _route_calibration_ratio,
                                        estimate_context_prompt_tokens, main_output_reserve_tokens, resolved_api_surface)
     from ouroboros.context_window import estimator_ratio, native_load_window_binding, resolve_window, route_window_kwargs
 
@@ -511,10 +511,9 @@ def _rebind_context_fit_plan(
     fit_rows = [*messages, *note] if note else messages
     ratio, carried = anchor.density if anchor is not None else _route_calibration_ratio(
         None,  # canonical evidence root (one observation store)
-        str(getattr(evidence, "route_fp", "") or ""),
-        density_model(route.get("provider"), route.get("model") or model, plan.view_kind),
+        str(getattr(evidence, "route_fp", "") or ""), str(route.get("model") or model),
         min(estimate_context_prompt_tokens(plan.reproject_transcript(fit_rows, mode), schemas, **shape), window.usable or math.inf),
-        view_kind=plan.view_kind, sample=getattr(plan, "cold_sample", None)), None  # at the size that can be sent
+        view_kind=plan.view_kind, provider=shape["provider"], sample=getattr(plan, "cold_sample", None)), None  # at the size that can be sent
     if anchor is not None and route_window_kwargs(evidence)["window_basis"] != "estimator":  # that stays raw, as in a round
         ratio, carried = anchor.view_terms(estimate_context_prompt_tokens(  # the view sized below, not the one last shown
             plan.reproject_transcript(fit_rows, mode), schemas, **shape))

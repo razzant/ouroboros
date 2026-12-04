@@ -219,9 +219,10 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
 def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind: Any, size: Optional[int],
                   sample: Any = None) -> Tuple[float, str]:
     """A start's density at ``size``: the newest comparable witness its bucket (``density_model``) holds, else its own
-    private count (``cold_start_witness``) of this route and view at a comparable size, else that bucket's cold estimate,
-    never another route's measurement."""
-    from ouroboros.capability_evidence import resolve_main_token_density
+    private count (``cold_start_witness``) of this route and view at a comparable size, else the cold estimate of the
+    family the route's model names, as the development branch reads it for a local route under a cloud name (Astra,
+    council 04.12), never another route's measurement."""
+    from ouroboros.capability_evidence import cold_family_density, resolve_main_token_density
 
     resolved = resolve_main_token_density(root, route_fp, density_model(provider, model, view_kind),
                                           estimate_tokens=size, view_kind=view_kind)
@@ -229,7 +230,7 @@ def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind
         return resolved
     if sample and tuple(sample[:2]) == (route_fp, view_kind) and size and size / 2 <= sample[2] <= size * 2:
         return float(sample[3]), "fresh_route_usage"
-    return resolved
+    return cold_family_density(model), "cold_estimate"
 
 
 def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable):

@@ -520,10 +520,13 @@ def test_an_older_local_row_alone_sizes_its_reviews_as_there_never_claudexor_mai
                                          view_kind="owner_turn") == (1.5, "fresh_route_usage")  # its own route's still
 
 
-@pytest.mark.parametrize("measured", [1.5, None], ids=["measured", "cold"])
-def test_local_light_calls_size_by_the_local_routes_measured_density(routes, monkeypatch, tmp_path, measured):
+@pytest.mark.parametrize("measured,model", [(1.5, MODEL), (None, MODEL), (None, "anthropic/claude-opus-5.5")],
+                         ids=["measured", "cold", "cold-claude-name"])
+def test_local_light_calls_size_by_the_local_routes_measured_density(routes, monkeypatch, tmp_path, measured, model):
     """Consolidation and the fallback writer write no witness of their own: on a local route they take its measured
-    density from any of its Main views, else 1.0 and the byte bound a refusal leaves (Opus r1, K5)."""
+    density from any of its Main views, else the cold estimate of the family the route's model names, as the
+    development branch does (1.0, 4 / 2.7 for a Claude name; council 04.12), and the byte bound a refusal leaves
+    (Opus r1, K5)."""
     from ouroboros import consolidator
     from ouroboros import memory_fallback
     from ouroboros.capability_evidence import CapabilityEvidence
@@ -534,15 +537,15 @@ def test_local_light_calls_size_by_the_local_routes_measured_density(routes, mon
     if measured:
         ce.record_token_density(tmp_path, "local-model", prompt_chars=80_000, prompt_tokens=int(20_000 * measured),
                                 route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
-    evidence = CapabilityEvidence(4_000, "confirmed", "published_server_arguments", local, model=MODEL, provider="local")
+    evidence = CapabilityEvidence(4_000, "confirmed", "published_server_arguments", local, model=model, provider="local")
     monkeypatch.setattr(context_fit, "resolve_context_fit_route",
-                        lambda task, *, allow_fetch: ({"model": MODEL, "provider": "local"}, evidence))
-    density, text = measured or 1.0, "Сводка хроники. " * 1_000
-    _limit, measure = memory_fallback._light_fit({"model": MODEL, "use_local": True, "model_account_override": None})
+                        lambda task, *, allow_fetch: ({"model": model, "provider": "local"}, evidence))
+    density, text = measured or (4 / 2.7 if "claude" in model else 1.0), "Сводка хроники. " * 1_000
+    _limit, measure = memory_fallback._light_fit({"model": model, "use_local": True, "model_account_override": None})
     raw = context.estimate_context_prompt_tokens([{"role": "user", "content": text}], None, provider="local",
                                                  reasoning_effort="low")
     assert measure(text) == math.ceil(raw * density)
-    monkeypatch.setattr(consolidator, "_consolidation_route", lambda: (MODEL, True))
+    monkeypatch.setattr(consolidator, "_consolidation_route", lambda: (model, True))
 
     def chat(**_kwargs):
         raise AssertionError("a request over the window is refused before it is sent")
@@ -774,6 +777,40 @@ def test_a_cold_start_sends_at_the_density_it_planned_with_no_row_before_its_sen
     message, _passes, sent, _call = _first_round(env, task, plan, monkeypatch)
     assert len(sent) == 1 and message["content"] == "Reply." and seen and seen[0][2] == 0
     assert all(density == pytest.approx(planned) and basis == "fresh_route_usage" for density, basis, _rows in seen)
+
+
+@pytest.mark.parametrize("model", [MODEL, "anthropic/claude-opus-5.5"], ids=["local-model", "claude-name"])
+@pytest.mark.parametrize("busy", [True, False], ids=["slot-busy", "slot-free"])
+def test_a_second_start_before_the_first_send_plans_as_the_development_branch_does_or_better(
+        routes, monkeypatch, tmp_path, model, busy):
+    """Astra's and Neon's tables (council 04.12): two ordinary local focuses, the second planned before the first
+    sends. The first's count is its own, so the second reads nothing of it. With its slot busy it plans as the
+    development branch does: on the cold estimate of the family its route's configured model names (4 / 2.7 for a
+    Claude name: there the pointer 58 458 / 20 000 went out, a local-lane 1.0 sent nothing; 1.0 for a local name);
+    with its slot free it counts its own request (Neon: one count, the same density as a shared row gave)."""
+    from ouroboros import model_concurrency
+
+    route_fp = ce.route_fingerprint(provider="local", base_url="", model=model)
+    monkeypatch.setattr(model_concurrency, "_chosen_cap", lambda: 1)
+    counted = []
+    _instance(monkeypatch, _exact(_uniform(counted, 1.45), window=80_000), window=80_000)
+    env, core, task, _lines = _seeded(tmp_path, mark_lines=220, work=12_000)
+    first = _start(env, core, task, route_fp, model=model)()
+    before = len(counted)  # its sample, and the minimum view's exact count where the estimate refuses it
+    assert before >= 1 and first.cold_sample[3] == pytest.approx(1.45, rel=0.01)
+    queue = model_concurrency.built_in_route()
+    with model_concurrency.model_call_slot(queue["usage_model"], True, route=queue) if busy else nullcontext():
+        second = _start(env, core, dict(task, id="second-focus"), route_fp, model=model)()
+    assert not _start_witnesses(tmp_path) and (len(counted) == before) == busy
+    family = 4 / 2.7 if "claude" in model else 1.0
+    assert second.projection("nano").calibration_ratio == pytest.approx(family if busy else 1.45, rel=0.01)
+    assert (second.cold_sample is None) == busy
+    ctx = SimpleNamespace(context_fit_plan=second, active_context_mode="nano", active_model=model,
+                          messages=second.messages_for("nano"), tool_schemas=[], active_effort="", accumulated_usage={},
+                          tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage={})),
+                          task_id="second-focus", round_idx=1)
+    measured = loop._measure_round_main_fit(ctx, automatic_pass_used=False).measurement  # its send's own price
+    assert busy is False or measured.measurement_density == pytest.approx(family)  # a free one's: its view's size
 
 
 def _walks(monkeypatch):
