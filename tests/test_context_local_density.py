@@ -1541,7 +1541,7 @@ def test_a_start_asks_at_most_one_exact_count_of_a_refused_view(monkeypatch):
     count that raises leaves the refusal standing (advice), while the view's own error stays the start's."""
     asked = []
 
-    def count(rows, schemas, effort=""):
+    def count(rows, schemas, effort="", role="main"):
         sent = rows()
         asked.extend([sent] if sent is not None else [])
         if sent and sent[0]["content"] == "raises":
@@ -1570,7 +1570,7 @@ def test_a_start_asks_at_most_one_exact_count_of_a_refused_view(monkeypatch):
 def test_a_first_exact_count_admits_its_view_up_to_the_usable_input_and_not_a_token_over(monkeypatch, counted, fits):
     """Opus A2 r12: the first count's own boundary, pinned (a tolerance on it passed every other test); one rule
     answers the first count and its reuse."""
-    monkeypatch.setattr(context_measurement, "_instance_count", lambda rows, _schemas, effort="": counted if rows() else 0)
+    monkeypatch.setattr(context_measurement, "_instance_count", lambda rows, _schemas, effort="", role="main": counted if rows() else 0)
     start, rows = SimpleNamespace(), [{"role": "user", "content": "work"}]
     assert context_measurement.exact_view_fits(lambda: rows, [], 71_808, start) is fits
     assert start.exact_view == (rows, counted)
