@@ -168,6 +168,21 @@ def test_a_statement_read_again_after_the_queue_wait_replaces_the_one_to_be_told
     assert paths.count(("GET", "/props")) >= 2 and posts[0]["tools"] and "route_caution" not in usage
 
 
+def test_a_forced_finals_lookahead_keeps_no_fact_and_the_admitted_send_does(install_http, monkeypatch,
+                                                                             data_root):  # noqa: F811
+    """Astra (S5 r1, 10): pricing a forced final's copy reads the same admission as its send but writes no dated fact
+    (it may never be sent); the real send's admission keeps it."""
+    from ouroboros import task_pacing
+
+    posts, _paths = _llama_cpp(install_http, monkeypatch, _props)
+    task_pacing.prospective_wrapup_attempt_request(llm=LLMClient(), messages=copy.deepcopy(ROWS),
+                                                   model="openai-compatible::mock-model", tools=TOOLS,
+                                                   reasoning_effort="high")
+    assert not posts and local_role_order.route_notes(_saved_route()) == []
+    _send()
+    assert _seen(local_role_order.route_notes(_saved_route())) == [("tools", "server", "server")]
+
+
 def test_a_statement_is_never_overwritten_by_a_refusal_and_upgrades_one(data_root):  # noqa: F811
     """A refusal fact is replaced by a server's statement; a later refusal leaves a statement or a measurement held."""
     from tests.test_llm_local_role_order import LOCAL_ROUTE, TOOLLESS, _answered

@@ -303,12 +303,12 @@ def _show(target):
 def _other_program(target):
     """Another program's own documented metadata names it; an error or a missing path names nothing. What llama.cpp's
     own ``/props`` states of the template's tools is kept for the route on the way (``local_role_order.note_props``):
-    a send's admission reads it anyway, a Settings Test keeps nothing."""
+    a send's admission reads it anyway, a Settings Test or a lookahead keeps nothing."""
     from ouroboros.server_window import PROGRAM_DOCUMENTS
     for name, path, shaped in PROGRAM_DOCUMENTS:
         status, doc = yield from _metadata(target, path)
         if status == 200 and shaped(doc):
-            if name == "llama.cpp" and not target.get("settings_test"):
+            if name == "llama.cpp" and not (target.get("settings_test") or target.get("lookahead")):
                 note_props(target, doc)
             return name
     return ""
@@ -637,8 +637,9 @@ def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
 
 def prospective_request(target, messages, tools, effort, max_tokens, stream, *, requested, tools_optional=False):
     """Price the same native wire the next generation would send (its catalogue withheld alike, ``payload_for``),
-    with no generation or load."""
+    with no generation or load; its admission read keeps no route fact (``_other_program``), the send's own does."""
     from ouroboros.utils import transport_no_proxy
+    target["lookahead"] = True
     no_proxy = transport_no_proxy()
     if not is_ollama(target, no_proxy, before_send=True):
         return None
