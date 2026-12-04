@@ -275,7 +275,7 @@ def execution_binding_fingerprint(execution_root: str, authority_root: str,
 
 def execution_binding_text(execution_root: str, authority_root: str,
                            binding_sha256: str = "", *, evidence_root: str | None = None,
-                           granted_scratch: str = "") -> str:
+                           granted_scratch: str = "", standalone_investigation: bool = False) -> str:
     """The binding names one work-product root, never every process write.
 
     The contract's stable authority/project root remains the integration identity.
@@ -297,13 +297,15 @@ def execution_binding_text(execution_root: str, authority_root: str,
         f"work order remains byte-identical; sha256={digest}): "
         f"the private execution root for this run is {execution}: your work product — every file "
         "and patch change you make — goes only under it, by relative paths or absolute paths under it. "
-        + ("This copy is a linked worktree of the author's repository: its branches, tags, stash and Git config "
+        + ("This is a standalone worktree, not a copy of the author's repository. " if standalone_investigation else
+           "This copy is a linked worktree of the author's repository: its branches, tags, stash and Git config "
            "are the author's, so create no branch or tag, do not stash and change no Git config. Files Git "
            "ignores here, and what Git repositories or submodules inside the copy hold, are not part of what is "
            "captured: `git add -f` an ignored file you must deliver. " if evidence_root is None else "")
-        + disposable_state_instruction(evidence, granted=granted_scratch) + " The stable authority/project root "
-        f"{authority or '(unknown)'} is a read-only identity/reference until the "
-        "parent explicitly integrates the captured result. Do not write, patch, "
+        + disposable_state_instruction(evidence, granted=granted_scratch, investigation=standalone_investigation)
+        + (" The worktree is for evidence only; nothing is applied to the project. " if standalone_investigation else
+           f" The stable authority/project root {authority or '(unknown)'} is a read-only identity/reference until the "
+           "parent explicitly integrates the captured result. ") + "Do not write, patch, "
         "stage, reset, clean, or commit the authority root, another checkout or the operator's "
         "files. Compare only the directory your harness started this run in, physically: another "
         "spelling of it, such as through a symlink, matches, and a later cd changes nothing. If it is "

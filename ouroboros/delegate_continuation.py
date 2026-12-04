@@ -108,6 +108,7 @@ class AdoptedSnapshot(NamedTuple):
     excluded_untracked: tuple = ()  # the snapshot's own exclusions, for the start receipt
     restore: bool = False  # its checkout was released (or left half-made): the hand-over checks it out again
     copy_root: str = ""  # Full root of the predecessor snapshot explicitly adopted for this start.
+    standalone: bool = False  # Keep the original copy's identity when rendering the successor's binding.
 
 
 class ContinuationStart(NamedTuple):
@@ -464,7 +465,7 @@ def _adopted_snapshot(entry: Any, authority: Any) -> Tuple[Optional[AdoptedSnaps
             f"the same tree. {recovery}")
     return AdoptedSnapshot(entry.snapshot_id, entry.baseline_sha, entry.execution_root, entry.run_id,
                            tuple(record.get("excluded_untracked") or ()), not checkout_whole(record),
-                           str(record["path"])), "", ""
+                           str(record["path"]), standalone=record.get("standalone") is True), "", ""
 
 
 def continuation_prompt(facts: Dict[str, Any], caller_text: str, run_binding: str = "", words: str = "") -> str:

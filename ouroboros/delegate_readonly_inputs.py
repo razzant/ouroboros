@@ -30,6 +30,7 @@ import json
 import os
 import pathlib
 import stat
+import subprocess
 import tempfile
 from contextlib import ExitStack
 from dataclasses import replace
@@ -75,6 +76,36 @@ class ReadonlyInputs(NamedTuple):
 
 
 NO_INPUTS = ReadonlyInputs("", "", None, "")
+
+
+def remote_input_snapshot(ctx, drive, gateway, authority, inputs, invocation_id, strategy, scope_paths):
+    """Provision a Git landing area only for this new, host-prepared folderless investigation."""
+    from ouroboros.delegate_shared import _fail
+    from ouroboros.tool_access import folderless_scratch_dir
+    from ouroboros.tools.delegate_integration import _record_baseline_manifest
+    from ouroboros.subagent_worktrees import provision_input_snapshot
+
+    ref = getattr(gateway, "engine_ref", None) or {}
+    if (not inputs.scope_root or authority.mode != "agent" or not authority.investigation
+            or not getattr(gateway, "stages_workspace", False) or ref.get("workspace")
+            or strategy is not None or scope_paths):
+        return None
+    prepared = pathlib.Path(inputs.scope_root)
+    scratch = folderless_scratch_dir(ctx, create=False)
+    if scratch is None or prepared.resolve() != scratch.resolve() / CONTAINER / invocation_id:
+        return None  # not the input owner's local folder for this invocation
+    try:
+        task_id = str(ctx.task_id or "")
+        snapshot = provision_input_snapshot(prepared=prepared, task_id=task_id, snapshot_id=invocation_id)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return None, _fail("delegate_start", "execution_snapshot_failed", str(exc),
+                           definitely_unrun=True, workspace_unprepared=True), inputs
+    _record_baseline_manifest(drive, task_id, invocation_id, snapshot)
+    note = (f"The staged input directory is separate from your empty private worktree: "
+            f"consult {prepared / 'inputs.json'} using the remote path map below. "
+            "Manifest 'local' paths are relative to that directory, not to the worktree.\n")
+    return snapshot, None, inputs._replace(instruction="\n" + note + inputs.selection_note,
+                                           selection_note=note + inputs.selection_note)
 
 
 def input_files_parameter(scope: str) -> Dict[str, Any]:
@@ -801,7 +832,6 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
     compression in the clone."""
     from ouroboros.artifact_storage import compression_supported, is_compressed
     from ouroboros.artifacts import copy_artifact_file
-    from ouroboros.protected_artifacts import block_reason_for_path
     from ouroboros.record_compression import in_scope
     from ouroboros.tool_access import (
         active_tool_profile,
@@ -833,7 +863,9 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                 binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source))
                 if runtime_check(binding.target_path):
                     continue
-                if block_reason_for_path(reader, binding.target_path, "read_bytes", binding):
+                try:
+                    admit_selected_path_policy(reader, binding)
+                except PermissionError:
                     continue
                 local = pathlib.Path("inputs") / label / str(index) / relative
                 clone = (not preserve_compression or not in_scope(data, binding.target_path)
