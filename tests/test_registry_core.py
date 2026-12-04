@@ -572,6 +572,14 @@ def test_binding_failures_cut_over_only_the_exact_native_families(
 
         healed = with_gateway_schema(registry, tool_name, ToolResult(status=status, code=code, text=text)).text
         assert healed.startswith(text + "\n\n") and f"\n## {tool_name}\n" in healed
+        # The appended schema is the registry's admitted entry, read here apart from the appender: the same
+        # parameters object, so its property names and required keys are the ones the registry holds.
+        admitted = registry.get_schema_by_name(tool_name)["function"]["parameters"]
+        block = healed.partition(f"\n## {tool_name}\n")[2]
+        shown = json.loads(next(line for line in block.splitlines() if line.startswith("parameters: "))
+                           .removeprefix("parameters: "))
+        assert admitted["properties"] and set(shown.get("properties") or {}) == set(admitted["properties"]), shown
+        assert shown.get("required") == admitted.get("required") and shown == admitted, shown
         text = healed
     assert row["tool_result"] == ToolResult(status=status, code=code, text=text)
     assert row["result"] == text
