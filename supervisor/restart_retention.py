@@ -319,6 +319,9 @@ def park_saved_pause(task: Dict[str, Any], attempt: int, result_root: Any, *, pa
     parked = dict(task)
     if pause.get("state") == STATE_PAUSING and pause.get("settlement") != "external_writers_running":
         parked["_park_confirmation"] = pause.get("pause_source") or pause_source
+        # A ticket minted now names the grant of the row it observed ("" for none), as a live ticket does: a grant
+        # recorded later never becomes this park's identity (an older source-only ticket still reads the row's).
+        parked["_park_confirmation_grant"] = str(grant.get("grant_id") or "")
     parked["_attempt"] = int(attempt)
     parked.pop("_budget_pause_resume", None)
     parked.pop("_owner_wait_resume", None)
@@ -341,33 +344,29 @@ def park_saved_pause(task: Dict[str, Any], attempt: int, result_root: Any, *, pa
 
 def publish_pending_parks(q, reason, *, final=False):
     """Retry interrupted placements. Their queue marker is a hint. Only the exact durable row can confirm."""
-    from ouroboros.budget_pause import budget_pause_row, set_budget_pause
+    from supervisor.park_confirmation import ParkJournal, finish_exact_park, pending_membership, retry_park_activity
+    from supervisor.queue_publication import pending_park_activity, queue_revision
 
     with q._queue_lock:
+        revision = queue_revision()
         parked = [(task, task["_budget_pause"], task["_park_confirmation"]) for task in q.PENDING
                   if task.get("_park_confirmation") and task.get("_budget_pause")]
-    if not parked and not final:
+    if not (parked or pending_park_activity() or final):
         return False
     persisted = q.publish_queue_snapshot(reason=reason)
     if persisted:
-        for task, marker, source in parked:
-            root = task.get("budget_drive_root") or q.DRIVE_ROOT
-            try:
-                row = budget_pause_row(root, task["id"])
-                if (row.get("state") == "pausing" and row.get("source_ref")
-                        and row.get("settlement") != "external_writers_running"
-                        and row["pause_id"] == (marker.get("checkpoint") or {}).get("pause_id")):
-                    set_budget_pause(root, task["id"], {**row, "state": "paused", "paused_confirmed_at": time.time(),
-                                     "pause_source": row.get("pause_source") or source}, expected_pause_id=row["pause_id"], expected_state="pausing",
-                                     expected_grant_id=str((row.get("grant") or {}).get("grant_id") or ""))
-                    if task.get("_presence_turn"):
-                        from ouroboros.presence_carrier import answer_parked_turn
-                        answer_parked_turn(root, task["id"])
-                with q._queue_lock:
-                    if task.get("_budget_pause") is marker:
-                        task.pop("_park_confirmation", None)
-            except Exception:
-                log.warning("Park of %s remains unconfirmed", task["id"], exc_info=True)
+        published = queue_revision()
+        contains, journal = pending_membership(q), ParkJournal()
+        retry_park_activity(q, journal)
+        for task, marker, ticket in parked:
+            finish_exact_park(q, task, marker, ticket, persisted=True, revision=revision, pending_members=contains,
+                              journal=journal, reason=reason)
+        if final:
+            with q._queue_lock:
+                settled = queue_revision() != published or any(
+                    task.get("_park_confirmation") is not ticket for task, _marker, ticket in parked)
+            if settled:  # the last export keeps what these retries changed, in the same process-ending form
+                persisted = q.publish_queue_snapshot(reason=reason)
     return persisted if final else True
 
 

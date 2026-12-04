@@ -172,9 +172,15 @@ def test_a_restart_whose_flag_cannot_be_written_reopens_admission(owners, restar
     events = []
     monkeypatch.setattr(workspace_preparation, "pause_admission", lambda timeout=None: events.append("pause") or True)
     monkeypatch.setattr(workspace_preparation, "resume_admission", lambda: events.append("resume"))
-    monkeypatch.setattr("supervisor.queue_schedules.schedule_transaction",
-                        lambda _root: (_ for _ in ()).throw(OSError("read-only state")))
+    faults = []
+
+    def read_only(root, **kwargs):
+        faults.append((root, kwargs["timeout_sec"]))
+        raise OSError("read-only state")
+
+    monkeypatch.setattr("supervisor.queue_schedules.schedule_transaction", read_only)
     assert _restart(_ctx(owners.calls), monkeypatch) == []
+    assert faults == [(restart_root, 0.0)]
     assert events == ["pause", "resume"] and "kill" not in [c[0] for c in owners.calls]
 
 

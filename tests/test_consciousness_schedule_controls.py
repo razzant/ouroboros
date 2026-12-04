@@ -177,20 +177,16 @@ def test_schedule_lock_key_uses_platform_case_normalization(monkeypatch):
 
 
 def test_the_transaction_itself_takes_the_queue_lock_before_the_table_lock(tmp_path, monkeypatch):
-    """One owner of the ORDER, so no caller can compose the pair the other way.
-
-    ``schedule_followup`` wraps its pending read and its write in one transaction; if
-    the queue lock were taken inside that hold (by ``upsert_scheduled_task``, as
-    it used to be) it would run table-then-queue against the tick's
-    queue-then-table. The order lives in the transaction so there is nothing per
-    caller left to audit.
-    """
+    """Pure writes take only the sidecar; mixed transactions cannot invert the pair."""
     _bind(monkeypatch, tmp_path)
     order: list[str] = []
     real_file_lock = queue_schedules.acquire_exclusive_file_lock
+    real_file_release = queue_schedules.release_exclusive_file_lock
     monkeypatch.setattr(
         queue_schedules, "acquire_exclusive_file_lock",
         lambda path, **kw: (order.append("table"), real_file_lock(path, **kw))[1])
+    monkeypatch.setattr(queue_schedules, "release_exclusive_file_lock",
+                        lambda path, fd: (real_file_release(path, fd), order.append("release"))[0])
     real_queue_lock = _Queue._queue_lock
 
     class _RecordingLock:
@@ -201,24 +197,34 @@ def test_the_transaction_itself_takes_the_queue_lock_before_the_table_lock(tmp_p
         def __exit__(self, *exc_info):
             return real_queue_lock.__exit__(*exc_info)
 
+        def _is_owned(self):
+            return real_queue_lock._is_owned()
+
     _Queue._queue_lock = _RecordingLock()
     try:
         schedule_lifecycle.upsert_scheduled_task(
             {"id": "cron-1", "name": "cron", "trigger": {"type": "cron", "expr": "0 * * * *"},
              "task": {"type": "task", "text": "run"}}, drive_root=tmp_path)
-        assert order == ["queue", "table"]
+        assert order == ["table", "release"]
         order.clear()
         schedule_lifecycle.mutate_scheduled_task("disable", "cron-1", reason="pause",
                                               actor="agent", drive_root=tmp_path)
-        assert order == ["queue", "table"]
+        assert order == ["table", "release", "queue"]  # only the returned census takes Q
         order.clear()
         # The follow-up shape: an OUTER transaction around a read and a write.
-        with queue_schedules.schedule_transaction(tmp_path):
+        with queue_schedules.schedule_table_transaction(tmp_path):
             queue_schedules.list_scheduled_tasks(tmp_path)
             schedule_lifecycle.upsert_scheduled_task(
                 {"id": "cron-2", "name": "cron", "trigger": {"type": "cron", "expr": "0 * * * *"},
                  "task": {"type": "task", "text": "run"}}, drive_root=tmp_path)
-        assert order == ["queue", "table"]
+            with pytest.raises(RuntimeError, match="cannot acquire the queue lock"):
+                with queue_schedules.schedule_transaction(tmp_path):
+                    pytest.fail("inverted lock order")
+        assert order == ["table", "release"]
+        order.clear()
+        with queue_schedules.schedule_transaction(tmp_path):
+            queue_schedules.load_schedule_store(tmp_path)
+        assert order == ["queue", "table", "release"]
     finally:
         _Queue._queue_lock = real_queue_lock
 
@@ -246,7 +252,7 @@ def test_a_transaction_wrapped_write_and_a_queue_lock_holder_do_not_deadlock(tmp
         try:
             start.wait()
             for index in range(rounds):
-                with queue_schedules.schedule_transaction(tmp_path):
+                with queue_schedules.schedule_table_transaction(tmp_path):
                     queue_schedules.list_scheduled_tasks(tmp_path)
                     schedule_lifecycle.upsert_scheduled_task(_row(f"tool-{index}"), drive_root=tmp_path)
         except BaseException as exc:  # noqa: BLE001 -- reported to the main thread
@@ -256,7 +262,7 @@ def test_a_transaction_wrapped_write_and_a_queue_lock_holder_do_not_deadlock(tmp
         try:
             start.wait()
             for index in range(rounds):
-                with _Queue._queue_lock:
+                with queue_schedules.schedule_transaction(tmp_path):
                     schedule_lifecycle.upsert_scheduled_task(_row(f"tick-{index}"), drive_root=tmp_path)
         except BaseException as exc:  # noqa: BLE001 -- reported to the main thread
             errors.append(exc)
@@ -279,6 +285,7 @@ def test_every_writer_reaches_the_same_transaction_through_the_queue_facade(tmp_
     from supervisor import queue as queue_module
 
     assert queue_module.schedule_transaction is queue_schedules.schedule_transaction
+    assert queue_module.schedule_table_transaction is queue_schedules.schedule_table_transaction
     assert queue_module.SCHEDULE_ACTIONS == queue_schedules.SCHEDULE_ACTIONS
     assert queue_module.ScheduleStoreUnreadable is queue_schedules.ScheduleStoreUnreadable
 

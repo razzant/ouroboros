@@ -1229,9 +1229,8 @@ def auto_resume_after_restart() -> None:
             if publish_queue_snapshot(reason="owner_restart_holds") is not True:  # barrier (LB)
                 log.error("Owner restart holds are not durable; its door is kept.")
                 return
-            from supervisor.queue_schedules import schedule_transaction
-            from supervisor.followup_policy import record_restart
-            with schedule_transaction(root):
+            from supervisor.followup_policy import record_restart, restart_schedule_transaction
+            with restart_schedule_transaction(root):
                 record_restart(root)
                 consume_owner_restart(root, restart)
         identity = panic_input(root)
