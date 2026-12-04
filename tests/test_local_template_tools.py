@@ -233,6 +233,35 @@ def test_a_check_after_the_queue_wait_that_reads_another_llama_cpp_tells_nothing
     assert "route_caution" not in usage and local_role_order.route_notes(_saved_route()) == []
 
 
+def test_native_ollama_found_at_a_llama_cpp_address_retires_its_statement(install_http, monkeypatch,
+                                                                         data_root):  # noqa: F811
+    """Astra (S5 r4, 7): llama.cpp stated its template takes no tools; native Ollama with a tool-capable model now
+    serves the same address. Its sends carry the catalogue and the tool call comes back, and Settings › Models no
+    longer shows llama.cpp's statement: a program found by the direct path removes it as another program's read does."""
+    native, phase = _Ollama(["completion", "tools"]), ["llama.cpp"]
+    native.reply = lambda _body: completed(message={"role": "assistant", "content": "", "tool_calls": [
+        {"function": {"name": "get_value", "arguments": {"name": "x"}}}]})
+
+    def server(request):
+        if phase[0] == "ollama":
+            return native(request)
+        if request.url.path == "/props":
+            return httpx.Response(200, json=_props())
+        if request.url.path == "/v1/chat/completions":
+            return _chat_completion("plain")
+        return httpx.Response(404, json={"error": "not found"})
+
+    install_http(server)
+    _compatible_target(monkeypatch, V1)
+    _send()
+    assert [note["source"] for note in local_role_order.route_notes(_saved_route())] == ["server"]
+    phase[0] = "ollama"
+    for _ in range(2):
+        _send()
+    assert native.posts and all(post.get("tools") for post in native.posts)
+    assert "server" not in [note.get("source") for note in local_role_order.route_notes(_saved_route())]
+
+
 def test_a_forced_finals_lookahead_keeps_no_fact_and_the_admitted_send_does(install_http, monkeypatch,
                                                                              data_root):  # noqa: F811
     """Astra (S5 r1, 10): pricing a forced final's copy reads the same admission as its send but writes no dated fact

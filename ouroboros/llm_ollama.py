@@ -384,9 +384,12 @@ def _admit(target):
 
 
 def _note_check(target, program, **observed):
-    """What this connection's own check identified, for Settings; a Test records none."""
+    """What this connection's own check identified, for Settings; a Test records none. Ollama found by its own read
+    retires another program's statement as ``_other_program`` does (``note_props``); a lookahead keeps nothing."""
     if not target.get("settings_test"):
         guard.note_check(target, program or guard.UNIDENTIFIED, **observed)
+        if program == "ollama" and not target.get("lookahead"):
+            note_props(target, None)
 
 
 def _load_window(target, requested, *, sizing_only=False, leave=False):
