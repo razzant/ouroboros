@@ -50,6 +50,19 @@ def _isolated(monkeypatch) -> None:
     monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", "[]")
 
 
+def _said(answer: httpx.Response) -> str:
+    """What a Host Service answer said and what discovery sees of both skills now: an assertion's own diagnosis
+    (#4864: a whole worker's Host Service once answered unknown_service for a service the fixture's skill declares)."""
+    from ouroboros import service_sign_in_declaration as declaration
+
+    seen = {}
+    for name in (CAL, MAIL):
+        skill = skill_loader.find_skill(config.DATA_DIR, name)
+        seen[name] = None if skill is None else {"dir": str(skill.skill_dir), "load_error": skill.load_error,
+                                                 "services": sorted(declaration.declared(skill))}
+    return f"{answer.status_code} {answer.text} | DATA_DIR={config.DATA_DIR} | discovery={seen}"
+
+
 def test_a_begin_answers_for_the_registration_the_card_showed(world):  # noqa: F811
     provider, owner, _host = world
     client = _save_client(owner)
@@ -255,7 +268,8 @@ def test_a_disconnect_and_a_revoke_answer_for_the_consent_the_card_showed(world)
     grant = service_sign_in._grant(CAL, "google", key)
     doc = oauth_engine.load(grant)
     oauth_engine.save(grant, {**doc, "tokens": {**doc["tokens"], "expires_at": 1}})
-    assert _token(host, CAL).status_code == 200 and provider.counts["refresh"] == 1  # an ordinary token rotation
+    rotated = _token(host, CAL)
+    assert rotated.status_code == 200 and provider.counts["refresh"] == 1, _said(rotated)  # an ordinary token rotation
     assert _service(owner)["accounts"][0]["consent"] == shown
     _sign_in(provider, owner, CAL)  # the same account signs in again elsewhere
     for action in ("disconnect", "revoke"):
@@ -269,7 +283,7 @@ def test_a_token_request_without_a_usable_account_says_which_and_what_to_do_next
     provider, owner, host = world
     _save_client(owner)
     none = _token(host, CAL)
-    assert none.status_code == 404 and none.json()["reason"] == "not_signed_in" and "Extensions" in none.json()["hint"]
+    assert none.status_code == 404 and none.json()["reason"] == "not_signed_in" and "Extensions" in none.json()["hint"], _said(none)
     first = _sign_in(provider, owner, CAL)["account"]
     provider.person = {"sub": "sub-2", "email": "work@example.com"}
     second = _sign_in(provider, owner, CAL)["account"]
@@ -296,7 +310,7 @@ def test_a_skill_naming_an_undeclared_service_is_told_which_and_a_storage_fault_
 
     monkeypatch.setattr(service_sign_in, "_account_files", unreadable)
     broken = _token(host, CAL)
-    assert broken.status_code == 503 and broken.json()["code"] == "SIGN_IN_UNAVAILABLE"  # never a 404 "not signed in"
+    assert broken.status_code == 503 and broken.json()["code"] == "SIGN_IN_UNAVAILABLE", _said(broken)  # never a 404 "not signed in"
 
 
 def test_status_says_what_it_could_not_read(world, monkeypatch):  # noqa: F811
@@ -323,9 +337,9 @@ def test_deleting_a_skill_forgets_its_grants_and_its_own_handover_clients_only(w
     _save_client(owner)
     keys = {skill: _sign_in(provider, owner, skill)["account"]["key"] for skill in (CAL, MAIL)}
     for skill, token in ((CAL, "cal-token"), (MAIL, "mail-token")):
-        sent = host.post("/sign-in/handover", headers={"x-skill-token": token}, json={
-            "service": "google", "grants": [], "clients": [{"client_id": f"{skill}-own", "label_hint": skill}]}).json()
-        assert sent["clients"][0]["result"] == "imported"
+        answer = host.post("/sign-in/handover", headers={"x-skill-token": token}, json={
+            "service": "google", "grants": [], "clients": [{"client_id": f"{skill}-own", "label_hint": skill}]})
+        assert answer.status_code == 200 and answer.json()["clients"][0]["result"] == "imported", _said(answer)
     assert sorted(row["source"] for row in service_sign_in.clients()) == ["handover:calendar", "handover:mail", "owner"]
     result = delete_local_skill(tmp_path, skill_loader.find_skill(tmp_path, CAL), payload_root="skills/external/calendar")
     assert result["ok"] is True and "sign_ins_left" not in result, result
