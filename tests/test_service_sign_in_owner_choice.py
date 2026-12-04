@@ -57,9 +57,12 @@ def _said(answer: httpx.Response) -> str:
 
     seen = {}
     for name in (CAL, MAIL):
-        skill = skill_loader.find_skill(config.DATA_DIR, name)
-        seen[name] = None if skill is None else {"dir": str(skill.skill_dir), "load_error": skill.load_error,
-                                                 "services": sorted(declaration.declared(skill))}
+        try:
+            skill = skill_loader.find_skill(config.DATA_DIR, name)
+            seen[name] = None if skill is None else {"dir": str(skill.skill_dir), "load_error": skill.load_error,
+                                                     "services": sorted(declaration.declared(skill))}
+        except Exception as exc:  # the diagnosis never replaces the failure it describes
+            seen[name] = f"error: {exc!r}"
     return f"{answer.status_code} {answer.text} | DATA_DIR={config.DATA_DIR} | discovery={seen}"
 
 
