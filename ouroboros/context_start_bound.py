@@ -50,7 +50,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 from ouroboros.context_fit import DENSITY_VIEW_KINDS, MinimumViewUnfit, RouteQuestion, _frame_choices, route_window
-from ouroboros.context_measurement import density_model, resolved_api_surface, tool_schema_tokens
+from ouroboros.context_measurement import LOCAL_DENSITY_MODEL, density_model, resolved_api_surface, tool_schema_tokens
 from ouroboros.context_view_facts import _largest_first, refusal_route
 from ouroboros.contracts.task_contract import task_input_sources
 from ouroboros.memory_view import json_chars
@@ -145,15 +145,21 @@ def _route_frame(answer: Any, task: Mapping[str, Any], *, tool_schemas, nano_bas
 
 
 def _lowest_density(task: Mapping[str, Any], route: Mapping[str, Any], evidence: Any) -> Optional[float]:
-    from ouroboros.capability_evidence import canonical_evidence_root, lowest_main_token_density
+    from ouroboros.capability_evidence import (_SUBAGENT_TREE_VIEWS, canonical_evidence_root, lowest_main_token_density,
+                                               route_receipts)
     from ouroboros.memory_view import view_role
 
     # The witness view the fit reads (``context_fit.build_context_fit_plan``).
     meta = task.get("task_metadata") if isinstance(task.get("task_metadata"), dict) else {}
     role = view_role({**task, "metadata": task.get("metadata") or meta})
     kind = DENSITY_VIEW_KINDS.get(role, role)
-    return lowest_main_token_density(canonical_evidence_root(), str(evidence.route_fp or ""),
-                                     density_model(route.get("provider"), route.get("model"), kind), view_kind=kind)
+    root, route_fp, bucket = canonical_evidence_root(), str(evidence.route_fp or ""), density_model(
+        route.get("provider"), route.get("model"), kind)
+    low = lowest_main_token_density(root, route_fp, bucket, view_kind=kind)
+    if low is None or bucket != LOCAL_DENSITY_MODEL:
+        return low
+    # Every receipt the full plan can choose (``start_density``): the route's own place too, a child's parent's turn (r40).
+    return min([low, *route_receipts(root, route_fp, {kind, "owner_turn"} if kind in _SUBAGENT_TREE_VIEWS else {kind})])
 
 
 def _refuses(chars: int, frame: Tuple[int, int, float, int, Any]) -> bool:

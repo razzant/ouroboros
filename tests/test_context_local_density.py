@@ -1809,7 +1809,8 @@ def test_the_lane_named_reviewer_reads_on_her_two_days_what_round_36_reads(route
 def test_only_an_ordinary_local_mains_start_reads_a_routes_own_receipts(routes, monkeypatch, tmp_path):
     """r39: a route's own place is read by its ordinary local Main's start alone. An own wake, the lane-named
     reviewer, consolidation and the memory fallback writer (a local route's Light calls, ``view_kind`` None or "")
-    and the start's lower bound read the lane's bucket and the names' as round 36 does, and find nothing here."""
+    read the lane's bucket and the names' as round 36 does, and find nothing here; the start's lower bound reads both
+    places (r40), capped at 1.0."""
     from datetime import datetime, timezone
 
     from ouroboros.context_fit import _route_calibration_ratio
@@ -1875,6 +1876,20 @@ def test_a_routes_own_place_checks_a_repeat_against_its_own_newest_row(routes, m
     world.at(0, 35)
     world.settled("local", "owner_turn", 50_000, 63_000, name=OPUS)  # a repeat in both places now
     assert len(_places(tmp_path)[route]) == 3 and world.bucket()["pairs"] == shared
+
+
+def test_the_start_bound_reads_every_receipt_the_full_plan_can_choose(routes, monkeypatch, tmp_path):
+    """Astra r39 (2.2; ``case.sh narrative``): the early lower bound priced the returning route at 1.0 without its own
+    receipt (0.669) and refused before the plan (72 359 before the 8 192 reserve at an 80 000 window) where the
+    development branch sends the whole request for 61 182. It now reads the route's own place as the plan does, a
+    child's and a nanny's with their parent's ``owner_turn``; a non-local route never reads it."""
+    from ouroboros import context_start_bound
+
+    _world, route = _returning_route(monkeypatch, tmp_path)
+    evidence = SimpleNamespace(route_fp=route)
+    for task in ({}, {"delegation_role": "subagent"}):
+        assert context_start_bound._lowest_density(task, {"provider": "local", "model": OPUS}, evidence) == (
+            pytest.approx(0.669))
 
 
 def test_a_child_on_a_returning_route_inherits_its_parents_receipt_of_that_route(routes, monkeypatch, tmp_path):
