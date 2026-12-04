@@ -703,6 +703,40 @@ def test_a_restored_fallback_focus_is_counted_with_the_work_role_its_send_resolv
     assert plan.projection("nano").user_content_json is None  # the whole task, as the development branch sends it
 
 
+@pytest.mark.parametrize("saved", ["before_call_tool", "current", "ordinary_start"])
+def test_a_restored_start_whose_tools_the_restore_migrates_files_no_cold_sample_of_its_old_set(
+        routes, monkeypatch, tmp_path, saved):
+    """Astra r33: a focus saved before ``call_tool`` existed (#4818) and restored here. The plan counted its cold sample
+    with the checkpoint's 12 schemas, while the restore adopts the current catalog before the send
+    (``continuation_tools._gateway_due``, ``reconcile_restored_tools``): 13 go out. The record (87 183 counted, 87 352
+    sent on her Gemma 4 probe) made a second focus read a density no request had, and it got the pointer where the
+    development branch sends the whole task. A restore that migrates its catalog files no sample (her "skip" control);
+    one whose saved list needs no migration, and an ordinary start, still count and file theirs."""
+    from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
+    from ouroboros.tool_policy import initial_tool_schemas
+    from ouroboros.tools.registry import ToolRegistry
+
+    local, _remote, _foreign = routes
+    env, core, task, _lines = _seeded(tmp_path)
+    registry = ToolRegistry(env.repo_dir, env.drive_root)
+    current = initial_tool_schemas(registry, context_mode="nano")
+    assert TOOL_GATEWAY_NAME in {schema["function"]["name"] for schema in current}
+    old = [schema for schema in current if schema["function"]["name"] != TOOL_GATEWAY_NAME]
+    if saved != "ordinary_start":
+        core = replace(core, held_note_resume={"tool_schemas": old if saved == "before_call_tool" else current})
+    counted = []
+    _instance(monkeypatch, _exact(lambda _payload: counted.append(1) or 30_000))
+    evidence = SimpleNamespace(route_fp=local, status="confirmed", stale=False, window_tokens=80_000,
+                               source="published_server_arguments", source_id="local")
+    build_context_fit_plan(env, core, task, preferred_mode="nano", tool_schemas=current,
+                           route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "local", "use_local": True},
+                                                              evidence),
+                           tool_registry=registry if saved != "ordinary_start" else None)
+    filed = [row for bucket in ce._read(ce.canonical_evidence_root()).get("token_density", {}).values()
+             for row in bucket.get("pairs", ()) if row.get("source") == ce.LOCAL_START_SOURCE]
+    assert (bool(counted), len(filed)) == ((False, 0) if saved == "before_call_tool" else (True, 1))
+
+
 def _walks(monkeypatch):
     """Each fit walk's ``refuse_by_estimate``: False is the minimum view walked again for its exact count."""
     walked, walk = [], context_fit._view_projections
@@ -1093,7 +1127,7 @@ def _review_world(monkeypatch, tmp_path, model, start, *, local_seat=False):
     return SimpleNamespace(
         at=at, settled=settled, fps=fps,
         admitted=lambda chars: bool(plan_slot_fit([seat], prompt_chars=chars, slot_prompt_chars={"packet": chars})[0]),
-        bucket=lambda: ce._read(tmp_path).get("token_density", {}).get(normalize_model_identity(model), {}))
+        bucket=lambda: ce._read(ce.canonical_evidence_root()).get("token_density", {}).get(normalize_model_identity(model), {}))
 
 
 @pytest.mark.parametrize("scenario", ["r22-wakes", "r23-equal", "r23-lower", "r23-return", "r24-cross"])
