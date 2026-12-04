@@ -58,6 +58,7 @@ HOST_ONLY_MESSAGE_KEYS = frozenset({
     BLOCK_ROLE_KEY, "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_tool_answer", "_call_frame_source", "_call_frame_digest",
+    "_call_frame_original",
     DISPLAY_KEY,
 })
 DELIVERY_MESSAGE_KEYS = frozenset({"_call_frame_source", "_call_frame_digest"})

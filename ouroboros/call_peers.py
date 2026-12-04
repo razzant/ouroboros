@@ -232,6 +232,7 @@ class LiveCallHub(cp.CallHub):
         self._state = {"type": "state", "state": cp.STATE_PREPARING, "reason": "", "engine": spec.engine,
                        "phase": "memory"}
         self._turn = {"type": "turn", "turn": cp.TURN_IDLE}
+        self._video = {"type": "video", "status": cp.VIDEO_OK, "kind": ""}
 
 
     @property
@@ -327,6 +328,8 @@ class LiveCallHub(cp.CallHub):
             self._send(peer, cp.encode_control({"type": "flush", "epoch": self._epoch}))
             if self._turn["turn"] != cp.TURN_IDLE:  # a surface starts idle: only another turn is news
                 self._send(peer, cp.encode_control(self._turn))
+            if self._video["status"] != cp.VIDEO_OK:  # a surface starts with the whole picture
+                self._send(peer, cp.encode_control(self._video))
 
     def leave(self, peer_id: str, reason: str = "") -> None:
         with self._condition:
@@ -612,6 +615,17 @@ class LiveCallHub(cp.CallHub):
             if self._turn["turn"] != turn:
                 self._turn = {"type": "turn", "turn": turn}
                 self._broadcast(self._turn)
+
+    def send_video(self, status: str, kind: str = "") -> None:
+        """What a slow upload leaves of the shared picture: the page says so in one quiet line, and a
+        surface that joins later learns it too. An unchanged status is not news."""
+        if status not in cp.CALL_VIDEO_STATUSES or kind not in ("screen", "camera", ""):
+            raise ValueError("unknown call video status")
+        with self._condition:
+            video = {"type": "video", "status": status, "kind": kind}
+            if self._video != video:
+                self._video = video
+                self._broadcast(video)
 
     def send_caption(self, speaker: str, text: str, final: bool, item_id: str = "", *, replace: bool = False) -> None:
         if speaker not in ("owner", "ouroboros"):
