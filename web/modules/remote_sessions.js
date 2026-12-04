@@ -684,6 +684,7 @@ export function createRemoteSessions({ page, records = new Map(), latest = () =>
                 if (live(session) && session.started_here !== false) store.panicTargets.add(panicTarget(session));
             }
             notify(store);
+            armPoll(store, api);
             setTimeout(() => void readSessions(store, api, { after: before }), 1500);
         };
     }

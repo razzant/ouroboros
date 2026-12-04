@@ -690,6 +690,7 @@ function pollStand(t) {
     } };
     const rooms = [];
     const stand = {
+        win: new EventTarget(),  // the page's window: Panic is said on it (ouro:panic)
         get reads() { return reads; },
         get timers() { return armed.size; },
         reply(next) { kind = next; },
@@ -699,7 +700,7 @@ function pollStand(t) {
         retire() { snapshots.retire(); },
         room(records = new Map()) {
             const { page, note } = roomPage(env);
-            const view = createRemoteSessions({ page, records, latest: snapshots.latest, watch: snapshots.watch, api, win: null });
+            const view = createRemoteSessions({ page, records, latest: snapshots.latest, watch: snapshots.watch, api, win: stand.win });
             rooms.push(view);
             view.update();
             return { view, page, line: () => note.textContent };
@@ -826,6 +827,11 @@ test('an Emergency Stop request or a card run starting to wait undoes earlier "n
     const main = s.room(records);
     await s.settle();
     assert.equal(s.timers, 0);
+    s.win.dispatchEvent(new Event('ouro:panic'));  // Emergency Stop pressed on this page
+    assert.equal(s.timers, 1, 'a Panic request keeps the read until a listing after it settles');
+    await new Promise((resolve) => setTimeout(resolve, 1600));  // its own read, 1.5 s later
+    await s.settle();
+    assert.equal(s.timers, 0, 'settled by a clean listing begun after the request');
     s.reply('fail');  // what is asked next cannot be read
     const { page } = roomPage(setup(t));
     records.set('card', cardWithRuns(page, ['run-1']));
