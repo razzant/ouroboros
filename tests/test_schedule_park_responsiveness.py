@@ -372,11 +372,8 @@ def test_park_journal_indexes_two_tickets_once_and_sees_only_the_new_suffix(tmp_
     assert not journal.contains(path, third) and offsets == [0]
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(third) + "\n")
-    assert journal.contains(path, third)
-    # Windows (hosted run 47340915554) rescanned from 0 here: say which stat field moved after the suffix scan.
-    indexed, current = journal._segments[path][0], ParkJournal._revision(path.stat())
-    assert journal.contains(path, first)
-    assert offsets == [0, end], f"indexed revision {indexed}, path stat before the rescan {current}"
+    assert journal.contains(path, third) and journal.contains(path, first)
+    assert offsets == [0, end]
 
 
 def test_park_journal_revision_is_one_for_a_path_read_and_a_handle_read_on_windows(monkeypatch):
