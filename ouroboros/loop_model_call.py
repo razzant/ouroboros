@@ -672,19 +672,21 @@ def _route_follows(candidates: List[Tuple[str, str, bool, bool]]) -> bool:
         for model, role, use_local, _primary in candidates)
 
 
-def _fallback_route_follows(ctx: _RoundModelCallContext, *, refused: bool = False) -> bool:
+def _fallback_route_follows(ctx: _RoundModelCallContext, *, refused: bool = False, role: Optional[str] = None) -> bool:
     """Whether this round's configured-route walk would still dial a route (``refused``: once the route refuses the
-    request, ``loop_routes.catalogue_optional``). A declared wait on the primary keeps its resource refusal on the
-    primary's own visible wait instead of deferring it to paid alternatives; a refused request still walks."""
+    request, ``loop_routes.catalogue_optional``; ``role``: a forced rail's acting role). A declared wait on the primary
+    keeps its resource refusal on the primary's own visible wait instead of deferring it to paid alternatives; a
+    refused request still walks."""
     from ouroboros.model_wait import current_model_wait
 
-    tool_ctx = ctx.tools._ctx
+    tool_ctx = getattr(ctx.tools, "_ctx", None)
     if (bool(getattr(tool_ctx, "exact_model_route", False)) or not refused and getattr(tool_ctx, "route_wait_on_primary", False)
             or isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
         return False
     return _route_follows(_route_candidates(
         tool_ctx, ctx.active_model, ctx.active_use_local,
-        str(getattr(ctx.context_fit_plan, "model_role", "") or ctx.model_role or ""), current_model_wait()))
+        str(getattr(ctx.context_fit_plan, "model_role", "") or ctx.model_role or "") if role is None else role,
+        current_model_wait()))
 
 
 def _context_fit_round_id(ctx: _RoundModelCallContext) -> str:

@@ -317,23 +317,25 @@ def refit_unsent_api(ctx: Any, disposition: Any) -> Any:
     return _loop()._measure_round_main_fit(ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))
 
 
-def catalogue_optional(ctx: Any) -> bool:
+def catalogue_optional(ctx: Any, role: Optional[str] = None) -> bool:
     """Whether this call's send may go without its tool catalogue (``tools_optional``): only when no other configured
     route could take the round once this route refuses the request (owner, 04.12: what works today keeps working;
     a model that takes no tools converses instead of failing every message). It is the round's own walk admission
     for a refused request (``loop_model_call._fallback_route_follows`` with ``refused``, as
     ``loop_transport.fallback_chain_allowed`` reads a ``bad_request``); a walk's candidate holds the routes after it
-    (``tools_optional`` set where the walk prepares it). One value per call: its fit, its send and their retries."""
+    (``tools_optional`` set where the walk prepares it); a forced rail's one call (its acting ``role``,
+    ``task_pacing.wrapup_model_options``) reads the round's routes alike. One value per call, kept on ``ctx``: its
+    fit, its send, its priced copy and their retries."""
     if getattr(ctx, "tools_optional", None) is None:
         from ouroboros.loop_model_call import _fallback_route_follows
 
-        ctx.tools_optional = not _fallback_route_follows(ctx, refused=True)
+        ctx.tools_optional = not _fallback_route_follows(ctx, refused=True, role=role)
     return ctx.tools_optional
 
 
 def priced_schemas(ctx: Any, optional: Optional[bool] = None) -> Any:
     """The catalogue a fit estimate prices for this call's send (``context_measurement.measure_main_fit``): none where
-    the send may go without it (``catalogue_optional``, or a forced rail's own ``optional``) and the route's saved
+    the send may go without it (``catalogue_optional``, or the value a forced rail's options hold) and the route's saved
     native Ollama record states its model takes no tools (``llm_ollama_policy.held_without_tools``), as that send
     then withholds it; otherwise ``tool_schemas`` as sent. An unresolved route prices its catalogue."""
     schemas = getattr(ctx, "tool_schemas", None)

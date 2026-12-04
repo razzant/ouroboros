@@ -3,7 +3,7 @@
 A native Ollama model that Ollama itself says takes no tools gets its request exactly as before while another
 configured route can take the round: the catalogue goes, Ollama refuses it with a real 400, the Fallback list takes the
 round with the full catalogue, and the chat is told once that the model's turns go there. Only where no other route
-remains (no list, a duplicate of Main, a fixed route, the last candidate of a walk, a forced rail's one call) does the
+remains (no list, a duplicate of Main, a fixed route, the last candidate of a walk; a forced rail reads the same) does the
 send go without the catalogue, so the model converses. The round's send, its fit, the forced rail and its priced copy
 read one value; a display fact never changes a send. Real round loop and Ollama wire; sockets are transport fakes.
 """
@@ -155,7 +155,7 @@ def test_the_round_reads_one_value_and_its_fit_prices_what_the_send_sends(instal
     from ouroboros.loop_routes import catalogue_optional, priced_schemas
 
     calls = []
-    monkeypatch.setattr(loop_model_call, "_fallback_route_follows", lambda ctx, *, refused: calls.append(refused) or False)
+    monkeypatch.setattr(loop_model_call, "_fallback_route_follows", lambda ctx, *, refused, role=None: calls.append(refused) or False)
     ctx = _ctx(TOOLS, tools_optional=None)
     assert catalogue_optional(ctx) is True and catalogue_optional(ctx) is True and calls == [True]
     assert catalogue_optional(_ctx(TOOLS, tools_optional=False)) is False and calls == [True], "a walk's own value"
@@ -165,7 +165,7 @@ def test_the_round_reads_one_value_and_its_fit_prices_what_the_send_sends(instal
     root = ce.canonical_evidence_root()
     ce._store_evidence(root, "native_protocols", native_target_key(dict(TARGET)), {"protocol": "ollama", "tools": False})
     assert priced_schemas(ctx) is None and priced_schemas(_ctx(TOOLS, tools_optional=False)) == TOOLS
-    assert priced_schemas(_ctx(TOOLS, tools_optional=False), True) is None, "a forced rail's own leave"
+    assert priced_schemas(_ctx(TOOLS, tools_optional=False), True) is None, "the value a forced rail's options hold"
     assert priced_schemas(_ctx(TOOLS, tools_optional=True, active_use_local=True)) == TOOLS
     assert priced_schemas(_ctx([], tools_optional=True)) == []
 
@@ -194,14 +194,14 @@ def test_the_leave_is_the_walks_own_admission_of_a_refused_request(monkeypatch, 
 
 
 def test_the_forced_rail_its_priced_copy_and_its_send_take_one_leave(install_http, monkeypatch):  # noqa: F811
-    """A forced rail makes one call no other route takes: its options (the send's and both priced copies') carry the
-    leave, and the copy priced with it is the native request without the catalogue Ollama says the model takes none of."""
+    """A forced rail with no other configured route: its options (the send's and both priced copies') carry the leave,
+    and the copy priced with it is the native request without the catalogue Ollama says the model takes none of."""
     from ouroboros.llm import LLMClient
     from tests._ollama import _compatible_target
 
     owner = SimpleNamespace(task_metadata={}, context_fit_plan=None, model_turn_state=None)
     ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner), model_role="", active_model="openai-compatible::mock-model",
-                          active_use_local=False)
+                          active_use_local=False, accumulated_usage={})
     options = task_pacing.wrapup_model_options(ctx)
     assert options["tools_optional"] is True
     server = install_http(_Ollama(["completion"]))
@@ -213,3 +213,57 @@ def test_the_forced_rail_its_priced_copy_and_its_send_take_one_leave(install_htt
     assert priced[True].candidate_raw_sha256 != priced[False].candidate_raw_sha256
     assert priced[True].prompt_tokens_bounded_estimate < priced[False].prompt_tokens_bounded_estimate
     assert not server.posts, "pricing sends nothing"
+
+
+@pytest.mark.parametrize("routes", ["none", "a Fallback"])
+def test_a_tool_less_forced_final_reads_the_rounds_routes_and_is_admitted_as_sent(data_root, tmp_path, monkeypatch,
+                                                                                install_http, routes):  # noqa: F811
+    """The forced final reads the round's routes as the round does (``catalogue_optional``, one value on its context):
+    with no other configured route its lookahead prices the request without the catalogue, both admissible digests are
+    of that request (``llm_ollama.prospective_request``), and the send is admitted and answered without it; with a
+    Fallback set it goes out as today, with the catalogue, and Ollama refuses it
+    (``bad_request``; the forced call walks no list, so the rail ends as today)."""
+    from ouroboros import loop_forced_finalization as forced
+    from ouroboros.llm import LLMClient
+    from tests._ollama import _compatible_target
+    from tests.test_physical_candidate_capture import _scope
+    from tests.test_send_clock import _forced_ctx
+
+    if routes == "a Fallback":
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    else:
+        monkeypatch.delenv("OUROBOROS_MODEL_FALLBACKS", raising=False)
+    server = install_http(_Ollama(["completion"], reply=_refusing))
+    _compatible_target(monkeypatch, "http://127.0.0.1:11434/v1")
+    rows = [{"role": "system", "content": "Policy"}, {"role": "user", "content": "Finish the report."}]
+    ctx, _loop = _forced_ctx(LLMClient(api_key="unused"), tmp_path, "openai-compatible::mock-model")
+    ctx.drive_logs.mkdir()
+    ctx.drive_root, ctx.messages, ctx.tool_schemas = data_root, copy.deepcopy(rows), TOOLS
+    with ua.usage_scope(_scope(data_root)):
+        look, _prepared = task_pacing.prepared_wrapup_candidate(ctx, copy.deepcopy(rows), allow_server_web_search=False)
+        answer = forced._send_admitted_forced_candidate(ctx, copy.deepcopy(rows), look, "review")
+    assert (answer, ctx.accumulated_usage.get("_last_llm_error_kind")) == (
+        ("391", None) if routes == "none" else ("", "bad_request"))
+    assert ctx.tools_optional is (routes == "none") and not getattr(look, "alternate_clock_free_sha256", None)
+    carried = [bool(post.get("tools")) for post in server.posts]
+    assert carried == [False] if routes == "none" else carried and all(carried), "as today: every send offers it"
+
+
+def test_both_admissible_digests_of_an_image_lookahead_are_of_the_request_the_wire_sends(install_http, monkeypatch):  # noqa: F811
+    """With an image the forced final admits two forms of one source (``alternate_clock_free_sha256``): both are of the
+    request as the leave makes it, so without the catalogue neither digest is the catalogue's copy's."""
+    from ouroboros.llm import LLMClient
+    from tests._ollama import _compatible_target
+    from tests.test_llm_local_role_order import IMAGE
+
+    install_http(_Ollama(["completion", "vision"]))
+    _compatible_target(monkeypatch, "http://127.0.0.1:11434/v1")
+    rows = [{"role": "system", "content": "Policy"}, {"role": "user", "content": "Describe it."},
+            {"role": "user", "content": [{"type": "text", "text": "Original:"}, IMAGE]}]
+    priced = {leave: task_pacing.prospective_wrapup_attempt_request(
+        llm=LLMClient(), messages=copy.deepcopy(rows), model="openai-compatible::mock-model", reasoning_effort="high",
+        tools=TOOLS, tools_optional=leave) for leave in (False, True)}
+    digests = {leave: (request.candidate_clock_free_sha256 or request.candidate_raw_sha256,  # no clock bound here
+                       request.alternate_clock_free_sha256) for leave, request in priced.items()}
+    assert all(all(pair) and pair[0] != pair[1] for pair in digests.values()), "two forms each"
+    assert not set(digests[True]) & set(digests[False]), "neither form of the sent request is the catalogue's copy"

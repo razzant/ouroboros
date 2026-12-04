@@ -924,9 +924,10 @@ def wrapup_model_options(ctx: Any) -> Dict[str, Any]:
     waiter = current_model_wait()
     overrides = waiter.overrides if waiter else None
     role, account = task_model_binding(task, context_fit_plan=getattr(owner, "context_fit_plan", None), overrides=overrides)
-    # A forced rail makes one call that no other route takes: its send may go without the catalogue
-    # (``loop_routes.catalogue_optional``), and its priced copy and fit say the same.
-    return {"model_role": role, "model_account_override": account, "tools_optional": True,
+    # The forced call goes without the catalogue only where no other configured route could take the round
+    # (``loop_routes.catalogue_optional``, kept on ``ctx``): its send, its priced copy and its fit read one value.
+    from ouroboros.loop_routes import catalogue_optional
+    return {"model_role": role, "model_account_override": account, "tools_optional": catalogue_optional(ctx, role),
             "model_turn_state": getattr(owner, "model_turn_state", None),
             **send_processing_options(task["task_metadata"], getattr(ctx, "active_model", ""),
                                       getattr(ctx, "active_use_local", False), role, overrides=overrides)}
