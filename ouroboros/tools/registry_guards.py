@@ -337,8 +337,7 @@ def _disabled_tools(ctx: Any) -> frozenset:
         names.add("preflight_review")
     if "preflight_review" in names:
         names.add("advisory_review")
-    # Exact aliases keep saved restrictions in both directions.
-    for spellings in ({"commit_reviewed", "vcs_commit_reviewed"}, {"ocr_pdf", "extract_pdf_text"}):
+    for spellings in ({"commit_reviewed", "vcs_commit_reviewed"}, {"ocr_pdf", "extract_pdf_text"}, {"call_tool", "call_mcp_tool"}):
         if names & spellings:
             names.update(spellings)
     return frozenset(names)

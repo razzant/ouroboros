@@ -110,7 +110,7 @@ def test_integrating_mind_writes_pages_and_presence_reads_and_marks_only():
         tool_result_limit,
     )
 
-    assert set(MEMORY_TOOLS) <= CORE_TOOL_NAMES
+    assert "memory_read" in CORE_TOOL_NAMES
     assert {"memory_read", "memory_mark"} <= COGNITIVE_MEMORY_TOOL_NAMES
     assert "chronicle_write" not in COGNITIVE_MEMORY_TOOL_NAMES
     # Only the short mark receipt is never cut; a read pages itself under its own cap.

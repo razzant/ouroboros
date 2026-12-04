@@ -314,17 +314,17 @@ def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, 
                    window_record, window_tokens, admitted, preferred, output_reserve, working_reserve_tokens):
     """Resolve per-frame tools and admissible window before pricing any memory; alternative tools stay lazy."""
     from ouroboros.context_budget import context_mode_limits
-    from ouroboros.tool_policy import select_tool_schemas
+    from ouroboros.tool_policy import passthrough_tool_schemas, select_tool_schemas
 
     names = [schema["function"]["name"] for schema in tool_schemas or []] if resident else nano_base
 
     @cache
     def tools_for(mode):
         if tool_frames:
-            return select_tool_schemas(tool_frames(mode)[0], context_mode="low")
+            return passthrough_tool_schemas(tool_frames(mode)[0])
         alternative = nano_tools if mode == "nano" else low_tools if mode == "low" else None
         if alternative is not None:
-            return select_tool_schemas(alternative() if callable(alternative) else alternative, context_mode="low")
+            return passthrough_tool_schemas(alternative() if callable(alternative) else alternative)
         return select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=names,
                                    standing=resident or nano_base is None)
 

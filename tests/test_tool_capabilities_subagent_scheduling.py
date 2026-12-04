@@ -54,9 +54,10 @@ def test_schedule_subagent_in_initial_schemas():
     import pathlib, tempfile
     tmp = pathlib.Path(tempfile.mkdtemp())
     registry = ToolRegistry(repo_dir=tmp, drive_root=tmp)
+    all_names = {s["function"]["name"] for s in registry.schemas()}
     names = {s["function"]["name"] for s in initial_tool_schemas(registry)}
-    assert "schedule_subagent" in names
-    assert {"peek_task", "cancel_task", "discard_child_result"} <= names
+    assert "schedule_subagent" in names and "peek_task" in names
+    assert {"peek_task", "cancel_task", "discard_child_result"} <= all_names
     schedule_schema = next(s for s in initial_tool_schemas(registry) if s["function"]["name"] == "schedule_subagent")
     props = schedule_schema["function"]["parameters"]["properties"]
     assert "required_capabilities" in props
@@ -150,17 +151,18 @@ def test_local_readonly_subagent_initial_schemas_are_allowlisted(tmp_path):
         )
     )
 
+    all_names = {s["function"]["name"] for s in registry.schemas()}
     names = {s["function"]["name"] for s in initial_tool_schemas(registry)}
     # A granted compat alias stays callable but is advertised only through its canonical name.
     aliases = {name for name in LOCAL_READONLY_SUBAGENT_TOOL_NAMES if registry._entries[name].alias_for}
     assert aliases == {"ocr_pdf"}
-    assert LOCAL_READONLY_SUBAGENT_TOOL_NAMES - aliases <= names
-    assert not aliases & names and {registry._entries[name].alias_for for name in aliases} <= names
-    assert "enable_tools" in names  # loads permitted schemas only (#1860)
+    assert LOCAL_READONLY_SUBAGENT_TOOL_NAMES - aliases <= all_names
+    assert not aliases & all_names and {registry._entries[name].alias_for for name in aliases} <= all_names
+    assert "enable_tools" in names and "call_tool" in names  # loads/shows permitted schemas only (#1860, #4736)
     assert "schedule_subagent" in names
-    assert "verify_and_record" not in names
-    assert "write_file" not in names
-    assert "run_command" not in names
+    assert "verify_and_record" not in all_names
+    assert "write_file" not in all_names
+    assert "run_command" not in all_names
     assert "browse_page" in names
     assert "browser_action" in names
     schemas = {s["function"]["name"]: s["function"] for s in initial_tool_schemas(registry)}
@@ -178,7 +180,7 @@ def test_local_readonly_subagent_initial_schemas_are_allowlisted(tmp_path):
     assert "analyze_screenshot" in schemas["browse_page"]["description"]
     assert schemas["browse_page"]["parameters"]["properties"]["engine"]["enum"] == ["chromium", "webkit"]
     assert "device" in schemas["browse_page"]["parameters"]["properties"]
-    assert list_non_core_tools(registry) == []
+    assert {row["name"] for row in list_non_core_tools(registry)} == all_names - names
 
 
 def test_workspace_parent_keeps_the_ordinary_top_level_control_surface(tmp_path, monkeypatch):
@@ -201,7 +203,8 @@ def test_workspace_parent_keeps_the_ordinary_top_level_control_surface(tmp_path,
 
     monkeypatch.setattr(mcp_client, "ensure_configured_from_settings", lambda *args, **kwargs: None)
     monkeypatch.setattr(mcp_client, "get_manager", lambda: type("_M", (), {"list_tools_for_registry": lambda self: []})())
-    names = {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
+    names = {schema["function"]["name"] for schema in registry.schemas()}
+    assert "call_tool" in {schema["function"]["name"] for schema in initial_tool_schemas(registry)}
 
     assert "plan_task" in names
     assert "review_change" in names  # a task's result is reviewed as review_change(subject="result")

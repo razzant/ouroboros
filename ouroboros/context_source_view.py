@@ -254,11 +254,14 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
     rows = compaction._view_source_messages(messages[unit.start:unit.end + 1])
     lines, texts = [f"Unit {unit.unit_id}: tool, {unit.context_size_tokens} tokens estimated"], []
     results = {str(row.get("tool_call_id") or ""): row for row in rows if str(row.get("role") or "") == "tool"}
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
+
     for call in rows[0].get("tool_calls") or []:
         if not (isinstance(call, Mapping) and isinstance(call.get("function"), Mapping)):
             continue  # no call the unit scanner would accept (a departing physical exchange may hold one)
         function = call["function"]
-        call_id, arguments = str(call.get("id") or ""), str(function.get("arguments") or "")
+        call_id = str(call.get("id") or "")
+        fn_name, _inner, arguments = unwrap_tool_call_function(function)
         shown = (arguments if len(arguments) <= _FACT_ARGUMENTS_CHARS
                  else f"<arguments {len(arguments)} chars, sha256 {compaction._sha256(arguments)[:16]}>")
         result_row = results.get(call_id, {})
@@ -275,7 +278,7 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
             detail += f"; invocation {record['invocation']['invocation_id']}"
         if record.get("source_ref"):
             detail += f"; source {compaction._canonical_json(record['source_ref'])}"
-        lines.append(f"- {function.get('name') or '?'} {shown} -> result {result_chars} chars{detail}")
+        lines.append(f"- {fn_name or '?'} {shown} -> result {result_chars} chars{detail}")
         status = str(record["facts"].get("status") or "unknown")
         if record["state"] == "recorded" and status not in ("ok", "unknown") and result_text:
             texts.append((len(lines), f"  {status} result, verbatim:\n{result_text}"))

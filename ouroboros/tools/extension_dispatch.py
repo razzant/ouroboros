@@ -508,6 +508,30 @@ def _dispatch_extension_tool_untagged(
 
     bind_owner_dm_call(ctx, name, ext_tool, call_args, capability_root)
 
+    from ouroboros.deployment_extensions import failure_words
+
+    # In-process call-boundary argument validation runs before Safety so malformed kwargs
+    # never spend a Safety call and return typed TOOL_ARG_ERROR for schema self-healing.
+    _wants = None
+    if not ext_tool.get("out_of_process"):
+        handler = ext_tool["handler"]
+        try:
+            from ouroboros.extension_process_runner import _handler_wants_ctx
+
+            _wants = ext_tool.get("wants_ctx")
+            if _wants is None:
+                _wants = _handler_wants_ctx(inspect.unwrap(handler))
+        except Exception as exc:
+            text = f"⚠️ TOOL_ERROR ({name}): extension tool failed: {failure_words(skill_name, exc)}"
+            return _extension_result("error", "EXTENSION_ERROR", text)
+        try:
+            inspect.signature(inspect.unwrap(handler)).bind(*((ctx,) if _wants else ()), **call_args)
+        except TypeError as exc:
+            text = f"⚠️ TOOL_ARG_ERROR ({name}): invalid arguments: {failure_words(skill_name, exc)}"
+            return _extension_result("error", "TOOL_ARG_ERROR", text)
+        except ValueError:
+            pass
+
     from ouroboros.safety import check_safety as _ext_check_safety
     _ext_safe, _ext_safety_msg = _ext_check_safety(
         name,
@@ -525,11 +549,11 @@ def _dispatch_extension_tool_untagged(
     from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.usage_accounting import UsageAccountingError
     controls = (PhysicalDispatchInterrupted, OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError)
-    from ouroboros.deployment_extensions import failure_words
 
     if ext_tool.get("out_of_process"):
         try:
             from ouroboros.extension_process_runner import (
+                ARG_ERROR,
                 PAYLOAD_REPLACED,
                 ExtensionProcessError,
                 dispatch_extension_tool_subprocess,
@@ -545,8 +569,11 @@ def _dispatch_extension_tool_untagged(
         except controls:
             raise
         except Exception as exc:
-            text = f"⚠️ TOOL_ERROR ({name}): extension child process failed: {failure_words(skill_name, exc)}"
             kind = exc.failure_kind if isinstance(exc, ExtensionProcessError) else "error"
+            if kind == ARG_ERROR:
+                text = f"⚠️ TOOL_ARG_ERROR ({name}): {failure_words(skill_name, exc)}"
+                return _refused_failure(ctx, handoff, _extension_result("error", "TOOL_ARG_ERROR", text))
+            text = f"⚠️ TOOL_ERROR ({name}): extension child process failed: {failure_words(skill_name, exc)}"
             timed_out = kind == "timeout"
             # The child refused a payload other than the bound one before any handler ran (typed, retryable).
             status, code = {"timeout": ("timeout", "EXTENSION_TIMEOUT"),
@@ -576,21 +603,6 @@ def _dispatch_extension_tool_untagged(
         )
     except Exception as exc:
         text = f"⚠️ TOOL_ERROR ({name}): model-cost disclosure failed: {failure_words(skill_name, exc)}"
-        return _extension_result("error", "EXTENSION_ERROR", text)
-    try:
-        # ctx calling-convention from the descriptor (decided on the RAW handler
-        # at register time); the runtime wrapper is (*args, **kwargs) so inspecting
-        # it here would always force a ctx-first call. Fall back to inspecting the
-        # unwrapped handler for any tool registered before this flag existed.
-        # A failure HERE is pre-handler: same code/text, but never stamped as a
-        # physical dispatch (the handler was not reached).
-        from ouroboros.extension_process_runner import _handler_wants_ctx
-
-        _wants = ext_tool.get("wants_ctx")
-        if _wants is None:
-            _wants = _handler_wants_ctx(inspect.unwrap(handler))
-    except Exception as exc:
-        text = f"⚠️ TOOL_ERROR ({name}): extension tool failed: {failure_words(skill_name, exc)}"
         return _extension_result("error", "EXTENSION_ERROR", text)
     try:
         from ouroboros.extension_late_result import eligible

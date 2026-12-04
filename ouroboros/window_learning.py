@@ -124,8 +124,10 @@ def route_schema_trials(tools, messages, resident, mode, model, use_local, *, re
     def selected(nano):
         schemas = resident
         overflowing = limit is not None and len(resident) > limit
+        missing_history = bool(history - resident_names)
         rebuild = (callable(getattr(tools, "schemas", None))
-                   and ((reselect and (mode == "nano" or earlier or overflowing)) or (nano and mode != "nano")))
+                   and ((reselect and (mode == "nano" or earlier or overflowing or missing_history))
+                        or (nano and mode != "nano")))
         if rebuild:
             names = history | loaded | (resident_names if mode == "nano" else set())
             if not nano:

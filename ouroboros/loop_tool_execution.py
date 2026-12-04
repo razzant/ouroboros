@@ -661,9 +661,9 @@ def _execute_single_tool(
 
         with staged_read_delivery_scope():
             tool_result = host_refusal if host_refusal is not None else tools.execute_result(fn_name, args)
-        if tc.get("via"):  # a gateway call's typed error carries its MCP tool's catalog schema
+        if tc.get("via") or tool_result.code in ("MCP_ERROR", "TOOL_ARG_ERROR"):
             from ouroboros.tools.tool_discovery import with_gateway_schema
-            tool_result = with_gateway_schema(tools, fn_name, tool_result)
+            tool_result = with_gateway_schema(tools, fn_name, tool_result, via=tc.get("via"))
         from ouroboros.place_guard import with_destination_facts  # a send into another place: its notes beside the act
         from ouroboros.tools.extension_dispatch import dispatched_descriptor  # read with the publication it ran
         tool_ctx = getattr(tools, "_ctx", None)
@@ -1232,11 +1232,11 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
     if not isinstance(getattr(tools._ctx, "_completion_observation", None), dict):
         tools._ctx._completion_observation = completion_observation(tools._ctx, llm_trace)
     tools._ctx._completion_conflict = False
-    from ouroboros.tools.tool_discovery import resolve_gateway_call
-    tool_calls = [resolve_gateway_call(tc) for tc in tool_calls]  # a gateway envelope runs as the MCP call it names
     validation = tuple(getattr(tools._ctx, "_request_wire_custom_receipts", ()) or ())
     tools._ctx._request_wire_custom_receipts, tools._ctx._custom_schema_reads = (), dict(r.schema_read for r in validation if r.schema_read)
     validation_by_id = custom_validation_by_call_id(validation)
+    from ouroboros.tools.tool_discovery import resolve_gateway_call
+    tool_calls = [resolve_gateway_call(tc, tools=tools, validation_by_id=validation_by_id) for tc in tool_calls]
 
     legacy = len(tool_calls) > 1 and legacy_pool_response(  # the old pool's own question, lazy and strict as it was:
         str(tc.get("function", {}).get("name") or "").strip() for tc in tool_calls)  # a malformed call raises here

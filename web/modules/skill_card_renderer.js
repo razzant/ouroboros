@@ -741,6 +741,15 @@ function liveRow(skill, live) {
     return detailRow('Running', `${state}${process}${stopped ? ` · ${stopped}` : ''}${unknown ? ` · ${unknown}` : ''}`);
 }
 
+function standingToolsRow(skill, standingSkills) {
+    if (skill.type !== 'extension' || skill.lifecycle_virtual) return '';
+    const pinned = Boolean(standingSkills && typeof standingSkills.has === 'function' && standingSkills.has(skill.name));
+    if (!skill.enabled && !(Array.isArray(skill.tool_surfaces) && skill.tool_surfaces.length) && !pinned) return '';
+    const safeName = escapeHtml(skill.name);
+    const note = pinned ? 'Loaded in Low and Max (next task)' : 'On demand via call_tool';
+    return `<div class="skills-detail-row" data-skill-standing-row><span class="skills-detail-label">Schemas from task start</span><span class="skills-detail-value"><label class="ui-switch"><input type="checkbox" class="skills-standing-toggle" role="switch" data-skill="${safeName}" ${pinned ? 'checked' : ''} aria-checked="${pinned ? 'true' : 'false'}" aria-label="Schemas from task start for ${safeName}"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label> <span class="skills-detail-note">${note}</span></span></div>`;
+}
+
 function publicationSection(skill) {
     const published = skill.published && typeof skill.published === 'object' ? skill.published : null;
     const submission = published && {
@@ -935,6 +944,7 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
                 ${manifestUnread(skill) ? '' : detailRow('Can use', escapeHtml(declaredPermissionWords(skill.permissions).join(' · ') || 'Nothing beyond its own folder'))}
                 ${manifestUnread(skill) ? '' : accessRows(skill)}
                 ${toolsRow(skill)}
+                ${standingToolsRow(skill, options.standingSkills)}
                 ${detailRow(tr('skills.id', 'ID'), `<code data-i18n-authored>${escapeHtml(skill.name)}</code>`)}
                 ${installRecordRows(skill)}
                 ${liveRow(skill, live)}
@@ -1034,6 +1044,7 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
         } else if (target && !source) target.remove();
         else if (target && source && selector === '[data-skill-detail-contributions]') patchContributionRows(target, source);
         else if (target && source && target.innerHTML !== source.innerHTML) {
+            if (selector === '[data-skill-detail-facts]' && target.querySelector('.skills-standing-toggle[data-skill-pending="true"]')) continue;
             // Returning to a control marks it for keyboard or pointer focus. That local mark alone is not a
             // change in the host's facts: leave the live control (and its blur listener) where it is.
             if (target.querySelector('[data-return-focus]')) {

@@ -72,6 +72,8 @@ class ExtensionProcessError(RuntimeError):
 
 # A tool call's child found another payload than the one its host bound (descriptor ``content_hash``); no handler ran.
 PAYLOAD_REPLACED = "payload_replaced"
+# Call-boundary argument mismatch before the extension handler body executes (classified as TOOL_ARG_ERROR).
+ARG_ERROR = "arg_error"
 
 
 def _require_bound_payload(skill_name: str, expected: str, found: Any) -> None:
@@ -687,7 +689,8 @@ def _run_child(
         _publish_child_facts(proc, child_started_ts, ws_relay_failures=result.get("ws_relay_failures"),
                              skill_name=str(payload.get("skill_name") or ""))
         if result.get("ok") is not True:
-            kind = PAYLOAD_REPLACED if result.get("failure_kind") == PAYLOAD_REPLACED else "error"
+            raw_kind = result.get("failure_kind")
+            kind = raw_kind if raw_kind in (PAYLOAD_REPLACED, ARG_ERROR) else "error"
             raise ExtensionProcessError(str(result.get("error") or "extension child failed"), failure_kind=kind)
         return dict(result)
 
@@ -1146,10 +1149,17 @@ async def _call_tool(surface: str, args: Dict[str, Any], ctx: ToolContext) -> An
         _wants = _handler_wants_ctx(inspect.unwrap(handler))
     if ctx.owner_dm_condition is not None and _wants is not True:
         raise ExtensionProcessError("The bound owner DM condition requires a context-aware handler")
+    call_kwargs = dict(args or {})
+    try:
+        inspect.signature(inspect.unwrap(handler)).bind(*((ctx,) if _wants else ()), **call_kwargs)
+    except TypeError as exc:
+        raise ExtensionProcessError(f"invalid arguments: {exc}", failure_kind=ARG_ERROR) from exc
+    except ValueError:
+        pass
     result = (
-        handler(ctx, **dict(args or {}))
+        handler(ctx, **call_kwargs)
         if _wants
-        else handler(**dict(args or {}))
+        else handler(**call_kwargs)
     )
     return await _run_maybe_async(result)
 

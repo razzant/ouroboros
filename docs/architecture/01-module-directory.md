@@ -573,7 +573,7 @@ ouroboros/ — agent core and shared runtime (§6)
     control.py — restart, timeout, scheduling, review, chat history, model switch, `schedule_subagent` (§6 Delegated subagents)
     control_delegation.py — delegation-budget affordances, `move_to_project` (§6 Project placement)
     control_events.py, control_mind.py, control_models.py, control_relay.py, control_routing.py, control_runtime.py, control_scheduling.py, control_storage.py, control_subagent_spec.py, control_task_results.py, control_ui_translation.py, control_update_description.py, task_result_views.py — control leaves: events, mind/models, `tell_task`, routing, runtime, scheduling, Storage Free, subagent spec, child results, UI translation, update text (§3)
-    tool_discovery.py — `list_available_tools`/`enable_tools` (grants nothing)
+    tool_discovery.py — `list_available_tools`/`enable_tools`/`call_tool` (+ legacy hidden `call_mcp_tool`, grants nothing)
     tool_result.py, tool_catalog.py, tool_resolution.py — `ToolResult`, descriptors, arg/target binding
     arg_feedback.py — ignored-arg disclosures, typed refusals (DEVELOPMENT "LLM-first affordances")
     owner_delivery.py — live/sticky `pending_events`, room-naming receipts

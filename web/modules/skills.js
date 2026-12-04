@@ -29,6 +29,7 @@ import { manifestUnread, nameMatch, opensDetail, plural, popularityText, repoLab
 import { runSkillPublishFlow } from './skill_publish_flow.js';
 import { installedTime } from './ui_helpers.js';
 import { readConnectedServers } from './mcp_settings.js';
+import { handleStandingToggle, readStandingSkills } from './skill_standing_tools.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import {
@@ -413,7 +414,7 @@ export function initSkills(ctx = {}) {
     let openRequest = 0;
     let filterEmptySentence = FILTER_EMPTY;  // the English last written, so a translated line is not rewritten each paint
     let snapshot = null;   // { rawSkills, live, queue, githubTokenConfigured }
-    let signIn = null, signInRead = 0, signInAccepted = 0;
+    let signIn = null, signInRead = 0, signInAccepted = 0, standingSkills = null;
     let installedFailed = false;
     let activeMenu = null;
     let sheet = null;
@@ -557,7 +558,7 @@ export function initSkills(ctx = {}) {
         return { ...facts, startHeldModule: (key) => host?.startHeldModule?.(key) === true };
     };
     const cardOptions = () => ({ githubTokenConfigured: snapshot?.githubTokenConfigured, pageModules: pageModuleFacts(), signIn,
-        contributionVisibility: (name) => contributions?.visibilityForSkill?.(name) || [] });
+        standingSkills, contributionVisibility: (name) => contributions?.visibilityForSkill?.(name) || [] });
     // Listing and sheet accept a single status view; a late earlier read cannot replace a newer accepted one.
     async function reloadSignIn({ signal } = {}) {
         const read = ++signInRead;
@@ -758,8 +759,9 @@ export function initSkills(ctx = {}) {
             if (snapshot === next) paintInstalled();
             showReads();
         }, () => { if (current()) { optional.state = 'failed'; showReads(); } });
-        // Skills' service sign-ins (the card's meta line and tray); an unread status shows none and keeps the last one.
+        // Skills' service sign-ins and standing-tool pins; unread statuses keep the last known values.
         void reloadSignIn({ signal: controller.signal }).catch(() => {});
+        void readStandingSkills().then((set) => { if (current() && set) { standingSkills = set; if (snapshot === next) paintInstalled(); } });
         apiClient.skillLifecycleQueue({ signal: controller.signal }).then((data) => {
             if (!current()) return;
             const ok = Array.isArray(data?.events) || (data?.active && typeof data.active === 'object');
@@ -1340,6 +1342,7 @@ export function initSkills(ctx = {}) {
     // The switch: change, so keyboard and pointer activation match.
     const onChange = async (event) => {
         const target = event.target;
+        if (target?.classList?.contains('skills-standing-toggle')) return void handleStandingToggle(target, { onSaved: (set) => { standingSkills = set; paintInstalled(); }, showToast });
         if (!target?.classList?.contains('skills-toggle')) return;
         const name = target.dataset.skill;
         if (!name) return;
