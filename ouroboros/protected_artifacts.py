@@ -773,22 +773,117 @@ def _file_operand_tokens(argv: list[str]) -> list[str]:
     return files
 
 
-def _shell_operand_block(ctx, tokens, operation, work_dir, binding, shell_syntax=False) -> str:
-    candidates = []
+def _docker_shell_executor(ctx: Any, work_dir: pathlib.Path) -> Any:
+    """Return the active Docker executor only when the command's starting cwd maps into it."""
+    try:
+        executor_ref = executor_ref_from_ctx(ctx)
+        if executor_ref is not None and executor_ref.kind == "docker_exec":
+            map_host_path(executor_ref, pathlib.Path(work_dir).resolve(strict=False))
+            return executor_ref
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_docker_shell_operand(executor_ref: Any, work_dir: pathlib.Path, text: str) -> tuple[pathlib.Path | None, str | None]:
+    """Classify one shell operand under Docker as a mapped host path or an unmapped container path."""
+    norm = slash_normalize_path_text(text)
+    if is_absolute_path_text(text):
+        container_path = posixpath.normpath(norm)
+    else:
+        try:
+            backend_cwd = map_host_path(executor_ref, pathlib.Path(work_dir).resolve(strict=False))
+        except Exception:
+            backend_cwd = posixpath.normpath(slash_normalize_path_text(str(work_dir)))
+        container_path = posixpath.normpath(posixpath.join(backend_cwd, norm))
+    try:
+        return map_backend_path(executor_ref, container_path), None
+    except BackendPathNoMatch:
+        if is_absolute_path_text(text):
+            try:
+                host_candidate = pathlib.Path(text).expanduser().resolve(strict=False)
+                map_host_path(executor_ref, host_candidate)
+                return host_candidate, None
+            except Exception:
+                pass
+        return None, container_path
+    except Exception:
+        return None, container_path
+
+
+def _container_dir_contains_protected_target(
+    ctx: Any, container_dirs: Iterable[str], operation: str,
+    binding: ResolvedResourceBinding | None, docker_executor: Any,
+) -> str:
+    """Check whether an unmapped container directory (e.g. '/') contains a protected artifact mounted in Docker."""
+    for container_dir in container_dirs:
+        prefix = container_dir.rstrip("/") + "/"
+        for record in _artifact_records(ctx):
+            if not _operation_denied(record, operation):
+                continue
+            for raw_path in record.get("paths") or []:
+                mounted: list[tuple[str, pathlib.Path]] = []
+                raw_text = str(raw_path).strip()
+                if raw_text.startswith("/"):
+                    try:
+                        mapped_host = map_backend_path(docker_executor, raw_text)
+                        mounted.append((posixpath.normpath(slash_normalize_path_text(raw_text)), mapped_host))
+                    except Exception:
+                        pass
+                protected_path = _resolve_policy_path(ctx, raw_text, binding)
+                if protected_path is not None:
+                    try:
+                        mounted.append((posixpath.normpath(map_host_path(docker_executor, protected_path)), protected_path))
+                    except Exception:
+                        pass
+                for backend_target, host_target in mounted:
+                    if backend_target == container_dir or backend_target.startswith(prefix):
+                        if reason := block_reason_for_path(ctx, host_target, operation, binding):
+                            return reason
+    return ""
+
+
+def _shell_operand_block(ctx, tokens, operation, work_dir, binding, shell_syntax=False, *, docker_executor=None) -> str:
+    candidates: list[pathlib.Path] = []
+    unmapped_containers: list[str] = []
     for text in tokens:
         if not text or any(char in text for char in "$`~"):
             continue  # Unexpanded values are not concrete filesystem evidence.
         if shell_syntax and _contains_shell_glob(text):
+            if docker_executor is not None:
+                norm = str(text or "").replace("\\", "/")
+                first_glob = min((idx for idx, char in enumerate(norm) if char in _SHELL_GLOB_CHARS), default=-1)
+                prefix = norm[:first_glob] if first_glob >= 0 else ""
+                base_text = (prefix.rsplit("/", 1)[0] or "/") if "/" in prefix else "."
+                mapped_base, unmapped_base = _resolve_docker_shell_operand(docker_executor, work_dir, base_text)
+                if mapped_base is None:
+                    if "**" in norm and unmapped_base is not None:
+                        if reason := _container_dir_contains_protected_target(ctx, [unmapped_base], operation, binding, docker_executor):
+                            return reason
+                    continue
             if reason := _glob_pattern_could_match_protected(ctx, work_dir, text, operation, binding):
                 return reason
+            continue
+        if docker_executor is not None:
+            mapped_host, unmapped_container = _resolve_docker_shell_operand(docker_executor, work_dir, text)
+            if mapped_host is not None:
+                candidates.append(mapped_host)
+            elif unmapped_container is not None:
+                unmapped_containers.append(unmapped_container)
             continue
         candidate = _resolve_candidate_path(ctx, work_dir, text)
         if candidate is not None:
             candidates.append(candidate)
     if reason := any_protected_target(ctx, candidates, operation, binding):
         return reason
+    if unmapped_containers:
+        if reason := any_protected_target(ctx, (pathlib.Path(item) for item in unmapped_containers), operation, binding):
+            return reason
     if operation in _DIRECTORY_TARGET_OPERATIONS:
-        return _directory_contains_protected_target(ctx, candidates, operation, binding)
+        if reason := _directory_contains_protected_target(ctx, candidates, operation, binding):
+            return reason
+        if unmapped_containers and docker_executor is not None:
+            return _container_dir_contains_protected_target(ctx, unmapped_containers, operation, binding, docker_executor)
     return ""
 
 
@@ -810,6 +905,7 @@ def shell_block_reason(
             work_dir, _root, _allowed = resolve_shell_cwd(ctx, cwd)
         except Exception:
             work_dir = pathlib.Path(default_cwd or ".").resolve(strict=False)
+    docker_executor = _docker_shell_executor(ctx, work_dir)
     rows = direct_shell_rows(raw_cmd)
     for (raw_argv, reads, writes, shell_syntax), row_cwd in zip(rows, sequential_effective_cwds(rows, work_dir)):
         argv = strip_leading_env_assignments(unwrap_env_argv(raw_argv))
@@ -826,7 +922,7 @@ def shell_block_reason(
                 child = directory_destination_child_name(command, argv, source)
                 write_targets.append(str(target / child) if target is not None and target.is_dir() and child else destination)
         for tokens, operation in ((reads, "read_bytes"), (write_targets, "write")):
-            if reason := _shell_operand_block(ctx, tokens, operation, row_cwd, binding, shell_syntax):
+            if reason := _shell_operand_block(ctx, tokens, operation, row_cwd, binding, shell_syntax, docker_executor=docker_executor):
                 return reason
         if not argv:
             continue
@@ -849,6 +945,6 @@ def shell_block_reason(
         else:
             operation = _find_operation(argv) if first == "find" else _SHELL_COMMAND_OPERATIONS.get(first)
             tokens = _file_operand_tokens(argv) if operation else []
-        if operation and (reason := _shell_operand_block(ctx, tokens, operation, row_cwd, binding, shell_syntax)):
+        if operation and (reason := _shell_operand_block(ctx, tokens, operation, row_cwd, binding, shell_syntax, docker_executor=docker_executor)):
             return reason
     return ""

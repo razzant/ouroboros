@@ -607,6 +607,18 @@ def _run_script(
     _body_start_epoch = time.time()  # st_mtime audit; monotonic below is for durations
     _body_start_ts = time.monotonic()
     executor_active = _executor_can_run_cwd(ctx, resolved_workdir)
+    if executor_active:
+        executor = executor_ref_from_ctx(ctx)
+        if executor is not None and executor.kind != "local":
+            from ouroboros.workspace_executor_paths import ExecutorPathRefused
+
+            try:
+                executor_map_host_path(executor, resolved_workdir)
+            except ExecutorPathRefused as exc:
+                return script_refusal_with_source(ctx, _pre_spawn_refusal(
+                    ctx, f"⚠️ SHELL_ERROR: {exc}. root={binding.root}, cwd={resolved_workdir}", tool="run_script"))
+            except ValueError:
+                pass
     active_workspace_script = binding.root == "active_workspace"
     if active_workspace_script:
         # Workspace scripts stage in an owned per-run dir under <cwd>/.ouroboros/tmp_scripts: the run's

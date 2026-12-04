@@ -259,6 +259,58 @@ def _active_cap_state(root: str, parent: Any, pending: list, running: dict,
     return blocked, ""
 
 
+def _validated_event_executor_ref(evt: Dict[str, Any]) -> tuple[Dict[str, Any], str]:
+    """Validate any carried executor_ref; a malformed or conflicting carrier refuses admission."""
+    from ouroboros.workspace_executor_paths import extract_event_executor_ref
+
+    try:
+        return extract_event_executor_ref(evt), ""
+    except ValueError as exc:
+        return {}, f"Subagent rejected: invalid executor_ref: {exc}"
+
+
+def _admit_event_executor_ref(
+    evt: Dict[str, Any], ctx: Any, reject: Any, meta: Dict[str, Any],
+) -> tuple[Dict[str, Any], bool]:
+    """Validate event executor_ref before provisioning; reject never-admitted when malformed."""
+    executor_ref, exec_err = _validated_event_executor_ref(evt)
+    if not exec_err:
+        return executor_ref, True
+    reject(ctx, **meta, detail=exec_err, reason_code="invalid_executor_ref",
+           extra_fields={"admission_outcome": "never_admitted"})
+    return {}, False
+
+
+def _resolve_admitted_subagent_constraint(
+    ctx: Any, *, evt: Dict[str, Any], tid: str, requested_constraint: Any,
+    workspace_root: str, workspace_mode: str, parent_id: Any, executor_ref: Dict[str, Any],
+    handle_out: Optional[Dict[str, Any]] = None,
+) -> tuple:
+    """Guard Docker executor acting-surface coverage before and after constraint provisioning."""
+    from ouroboros.tool_capabilities import LOCAL_READONLY_SUBAGENT_MODE
+    from ouroboros.workspace_executor_paths import docker_acting_target_refusal, normalize_executor_ref
+
+    readonly = {"mode": LOCAL_READONLY_SUBAGENT_MODE, "allow_enable": False, "allow_review": False}
+    executor = normalize_executor_ref(executor_ref) if executor_ref else None
+    if executor is not None and isinstance(requested_constraint, dict) and requested_constraint.get("mode") == ACTING_SUBAGENT_MODE:
+        surface = str(requested_constraint.get("surface") or "").strip().lower()
+        target = str(requested_constraint.get("write_root") or (workspace_root if surface == "external_workspace" else "") or "").strip()
+        if refusal := docker_acting_target_refusal(executor, surface=surface, write_root=target):
+            return readonly, workspace_root, workspace_mode, f"Subagent rejected: {refusal}"
+    constraint, resolved_ws, resolved_mode, reject_detail = _resolve_subagent_constraint(
+        ctx, tid=tid, requested_constraint=requested_constraint, workspace_root=workspace_root,
+        workspace_mode=workspace_mode, base_sha=str(evt.get("base_sha") or ""),
+        parent_task_id=str(parent_id or ""), handle_out=handle_out)
+    if not reject_detail and executor is not None and isinstance(constraint, dict) and constraint.get("mode") == ACTING_SUBAGENT_MODE:
+        if refusal := docker_acting_target_refusal(
+            executor, surface=str(constraint.get("surface") or ""),
+            write_root=str(constraint.get("write_root") or resolved_ws or ""),
+        ):
+            _cleanup_rejected_worktree(tid, {"task_constraint": constraint})
+            return readonly, workspace_root, workspace_mode, f"Subagent rejected: {refusal}"
+    return constraint, resolved_ws, resolved_mode, reject_detail
+
+
 def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None) -> None:
     """Admit one ``schedule_subagent`` request (the dispatcher's two-argument entry).
 
@@ -382,18 +434,18 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
                 reason_code=getattr(exc, "reason", "project_routing_fence_lookup_failed"),
                 extra_fields={"admission_outcome": "never_admitted"})
             return
+    executor_ref, exec_ok = _admit_event_executor_ref(evt, ctx, reject, {
+        "tid": tid, "chat_id": chat_id, "delegation_role": delegation_role, "parent_id": parent_id,
+        "root_task_id": root_task_id, "role": role, "result_fields": {
+            "child_drive_root": child_drive_root, "configured_subagent": configured_subagent,
+            "parent_cognitive_route": parent_cognitive_route}})
+    if not exec_ok:
+        return
     acting_reject_detail = ""
     if delegation_role == "subagent":
-        requested_constraint = task_constraint
-
-        def resolve(handle_out: Optional[Dict[str, Any]] = None) -> tuple:
-            return _resolve_subagent_constraint(
-                ctx, tid=tid, requested_constraint=requested_constraint, workspace_root=workspace_root,
-                workspace_mode=workspace_mode, base_sha=str(evt.get("base_sha") or ""),
-                parent_task_id=str(parent_id or ""), handle_out=handle_out)
-
-        # The copy runs on the caller's thread: the preparation lane, or (no
-        # generation executor) the historical inline path.
+        resolve = functools.partial(
+            _resolve_admitted_subagent_constraint, ctx, evt=evt, tid=tid, requested_constraint=task_constraint,
+            workspace_root=workspace_root, workspace_mode=workspace_mode, parent_id=parent_id, executor_ref=executor_ref)
         resolved = resolve() if preparation is None else preparation.prepare(resolve)
         if resolved is None:
             return  # a control, a closed generation or lost ownership already settled it
@@ -445,7 +497,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
         "context": task_context,
         "workspace_root": workspace_root,
         "workspace_mode": workspace_mode, "project_id": project_id,
-        "parent_workspace": evt.get("parent_workspace"),
+        "parent_workspace": evt.get("parent_workspace"), **({"executor_ref": executor_ref} if executor_ref else {}),
         **({"workspace_copy": workspace_copy} if workspace_copy else {}),
         **{key: evt[key] for key in ("directory_strategy", "scope_paths", "execution_timeout_sec") if key in evt},
         "allowed_resources": allowed_resources,
@@ -653,7 +705,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
         configured_subagent=configured_subagent, parent_cognitive_route=parent_cognitive_route,
         required_capabilities=required_capabilities, project_id=project_id, project_basis=project_basis,
         parent_budget=parent_budget, count_roots=count_roots, direct_child_count=direct_child_count,
-        reconciliation_inputs=reconciliation_inputs, reject=reject)
+        reconciliation_inputs=reconciliation_inputs, reject=reject, executor_ref=executor_ref)
     step = functools.partial(_admit_scheduled_payload, ctx, preparation, request)
     if preparation is None:
         step()
@@ -714,6 +766,7 @@ def _admit_scheduled_payload(ctx: Any, preparation: Any, r: SimpleNamespace) -> 
         "root_cost_ceiling_usd": r.root_cost_ceiling_usd, "task_constraint": r.task_constraint,
         "workspace_root": r.workspace_root, "workspace_mode": r.workspace_mode,
         "parent_workspace": evt.get("parent_workspace"),
+        **({"executor_ref": r.executor_ref} if r.executor_ref else {}),
         **({"workspace_copy": r.workspace_copy} if r.workspace_copy else {}),
         **{key: evt[key] for key in ("directory_strategy", "scope_paths", "execution_timeout_sec") if key in evt},
         "project_id": r.project_id, "allowed_resources": r.allowed_resources,
