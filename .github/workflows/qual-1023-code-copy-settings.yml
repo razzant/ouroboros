@@ -1,0 +1,114 @@
+name: 'GitHub code copy: six Settings checks'
+on:
+  push:
+    branches: [qual/1023-code-copy-settings]
+
+permissions:
+  contents: read
+
+jobs:
+  settings:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+    env:
+      CODE_SHA: 2475012a11870b29c99167957a171750dbefeb88
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Bind the tested code to the workflow commit's sole parent
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$CODE_SHA"
+          test "$(git diff-tree --no-commit-id -r --name-status "$CODE_SHA" HEAD)" = \
+            $'A\t.github/workflows/qual-1023-code-copy-settings.yml'
+          git checkout --detach "$CODE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "5172ad5c5425a0b86125c345e3d45d3a0f85e9c5"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/ui-browsers" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install Chromium and WebKit once
+        timeout-minutes: 70
+        run: .venv/bin/python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Run and verify the six Settings cases
+        timeout-minutes: 23
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CODE_SHA"
+          git diff --quiet "$CODE_SHA" --
+          .venv/bin/python -I -S - <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import xml.etree.ElementTree as ET
+
+          output = Path(tempfile.mkdtemp(prefix='qual-1023-', dir=os.environ['RUNNER_TEMP']))
+          phases = ('setup', 'call', 'teardown')
+          ok = True
+          lines = [f"Tested code: `{os.environ['CODE_SHA']}`; workflow: `{os.environ['GITHUB_SHA']}`.",
+                   '', '| Engine | Test | Outcome |', '|---|---|---|']
+          notes = []
+          for engine in ('chromium', 'webkit'):
+              nodes = [
+                  'tests/test_settings_github_code_copy_browser.py::test_token_and_code_copy_are_separate_owner_choices',
+                  f'tests/test_settings_secret_reveal_browser.py::test_saved_secret_show_preserves_settings_and_drafts[{engine}]',
+                  f'tests/test_ui_smoke_agents_panel.py::test_ui_smoke_list_editor_remove_hands_the_caret_on[keys-{engine}]',
+              ]
+              rc = subprocess.run([
+                  sys.executable, '-I', '-S', 'scripts/safe_test.py', '--timeout', '540',
+                  '--evidence-dir', str(output / engine / 'launcher'), '--',
+                  sys.executable, '-m', 'pytest', '-o', 'addopts=', '-m', 'ui_browser',
+                  '-v', '--tb=line', '--show-capture=no',
+                  f'--ci-evidence-dir={output / engine / "pytest"}',
+                  f'--junitxml={output / engine / "cases.xml"}', *nodes,
+              ], env={**os.environ, 'OUROBOROS_UI_BROWSER_ENGINE': engine}).returncode
+              try:
+                  proof = json.loads((output / engine / 'pytest' / 'results.json').read_text(encoding='utf-8'))
+              except (OSError, ValueError):
+                  proof = {}
+              reports = proof.get('reports', [])
+              try:
+                  cases = ET.parse(output / engine / 'cases.xml').findall('.//testcase')
+              except (OSError, ET.ParseError):
+                  cases = []
+              xml_passed = (Counter(c.get('name') for c in cases) == Counter(n.split('::')[-1] for n in nodes)
+                            and not any(c.find(t) is not None for c in cases for t in ('failure', 'error', 'skipped')))
+              exact = (proof.get('format') == 1 and proof.get('tests_collected') == 3
+                       and Counter(proof.get('selected_nodeids', [])) == Counter(nodes)
+                       and not proof.get('collection_failures') and not proof.get('collection_skips')
+                       and all(r['nodeid'] in nodes for r in reports))
+              notes.append(f"- {engine}: launcher exit `{rc}`, pytest exit `{proof.get('session_exit_code', 'unknown')}`, exact selection `{exact}`, JUnit matches `{xml_passed}`.")
+              ok &= exact and xml_passed and rc == 0 and proof.get('session_exit_code') == 0
+              for node in nodes:
+                  rows = [r for r in reports if r['nodeid'] == node]
+                  if any(r['outcome'] == 'failed' for r in rows):
+                      status = 'FAIL' if any(r['phase'] == 'call' and r['outcome'] == 'failed' for r in rows) else 'ERROR'
+                  elif any(r['outcome'] == 'skipped' or 'wasxfail' in r for r in rows):
+                      status = 'SKIP/XFAIL/XPASS'
+                  elif (Counter(r['phase'] for r in rows) == Counter(phases)
+                        and all(r['outcome'] == 'passed' and not r.get('is_subtest') for r in rows)):
+                      status = 'PASS'
+                  else:
+                      status = 'UNCONFIRMED'
+                  ok &= status == 'PASS'
+                  lines.append(f'| {engine} | `{node}` | {status} |')
+          report = '\n'.join([*lines, '', *notes]) + '\n'
+          print(report, end='')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write(report)
+          sys.exit(0 if ok else 1)
+          PY
+          git diff --quiet "$CODE_SHA" --
