@@ -7,7 +7,6 @@
  *  in the single Settings › Accounts maintenance surface via `Manage programs` / per-program `Manage`. */
 
 import { apiClient } from './api_client.js';
-import { maintenanceProblemText } from './harness_maintenance.js';
 import { fmtInto } from './i18n.js';
 import { harnessIdentityMarkup, harnessPresentation } from './harness_presentation.js';
 import { attemptTime, validProgramUpdates } from './update_status.js';
@@ -278,7 +277,7 @@ export function mountUpdatePrograms({ host, api = apiClient, openSettings = null
             if (disposed) return;
             if (!answer || typeof answer !== 'object' || !Array.isArray(answer.harnesses)) {
                 note = {
-                    text: maintenanceProblemText(answer) || 'Could not read agent program versions from the local engine.',
+                    text: 'Could not read agent program versions from the local engine.',
                     tone: 'error',
                 };
                 return;
@@ -290,10 +289,11 @@ export function mountUpdatePrograms({ host, api = apiClient, openSettings = null
                     pendingCheck = null;
                 }
             }
-        } catch (err) {
+        } catch {
             if (disposed) return;
             pendingCheck = null;
-            note = { text: maintenanceProblemText(err) || 'Could not check agent programs.', tone: 'error' };
+            // This notice is translated; an engine diagnostic may contain a private path.
+            note = { text: 'Could not check agent programs. Try again or open Manage programs.', tone: 'error' };
         } finally {
             checking = false;
             if (!disposed) render();

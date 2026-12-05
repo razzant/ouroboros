@@ -483,6 +483,26 @@ def test_program_updates_snapshot_reads_canonical_local_facts_only(tmp_path):
     assert by_name["cursor"]["installed"] is False
 
 
+@pytest.mark.parametrize("broken", ["io", "json", "shape"])
+def test_program_updates_unreadable_is_not_a_successful_empty_read(tmp_path, broken):
+    path = tmp_path / facts.OBSERVATION_FILE
+    path.parent.mkdir()
+    if broken == "io":
+        path.mkdir()  # read_text cannot read a directory, even when running as root
+    else:
+        path.write_text("{" if broken == "json" else '{"programs":[]}', encoding="utf-8")
+    assert facts.program_updates_snapshot(tmp_path, machine="Workstation", remote_machines=[]) is None
+
+
+def test_later_release_check_with_the_same_verdict_notifies_open_cards(tmp_path):
+    first = inventory()
+    later = deepcopy(first)
+    later["harnesses"][0]["newest"]["observedAt"] = "2026-11-10T11:30:00Z"
+    assert facts.record_inventory(first, root=tmp_path, checked_latest=True)
+    assert facts.record_inventory(later, root=tmp_path, checked_latest=True)
+    assert not facts.record_inventory(later, root=tmp_path, checked_latest=True)
+
+
 def test_observe_inventory_notifies_only_when_snapshot_changes_and_never_fails_response(monkeypatch, tmp_path):
     notified = []
     monkeypatch.setattr(facts, "_root", lambda *_: tmp_path)

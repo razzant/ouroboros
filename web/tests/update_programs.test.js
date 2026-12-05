@@ -104,7 +104,7 @@ test('explicit Check programs runs read-only fresh+checkLatest, re-reads canonic
     const api = {
         harnessMaintenanceInventory: async (args) => {
             calls.push(['inventory', args]);
-            if (failCheck) throw new Error('Local engine unavailable');
+            if (failCheck) throw new Error('Local engine unavailable: /synthetic/private/tool');
             return { observedAt: '2026-12-04T08:15:00Z', harnesses: [] };
         },
         startHarnessMaintenance: async () => { throw new Error('must never mutate from Dashboard Updates'); },
@@ -150,7 +150,8 @@ test('explicit Check programs runs read-only fresh+checkLatest, re-reads canonic
         const note = host.querySelector('[data-programs-note]');
         assert.equal(note.hidden, false);
         assert.equal(note.dataset.tone, 'error');
-        assert.match(note.textContent, /Local engine unavailable/);
+        assert.match(note.textContent, /Could not check agent programs/);
+        assert.doesNotMatch(host.textContent, /\/synthetic\/private/, 'raw diagnostics cannot become translation input');
         assert.doesNotMatch(note.textContent, /Up to date/);
         assert.equal(statusRefreshes, 1, 'failed check does not pretend status refreshed');
     } finally {

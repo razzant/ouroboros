@@ -33,16 +33,19 @@ def _root(root=None):
     return pathlib.Path(root)
 
 
-def _read(root):
+def _read(root, *, report_failure=False):
     try:
         value = json.loads((root / OBSERVATION_FILE).read_text(encoding="utf-8"))
         if (isinstance(value, dict) and isinstance(value.get("programs"), dict)
                 and all(isinstance(row, dict) for row in value["programs"].values())
                 and isinstance(value.get("events", {}), dict)):
             return value
+    except FileNotFoundError:
         return {}
     except (OSError, ValueError):
-        return {}
+        pass
+    # A browser must not clear its last valid observation on a corrupt or unreadable cache.
+    return None if report_failure else {}
 
 
 def _stamp(value):
@@ -133,7 +136,7 @@ def _record_inventory(inventory, complete, root, checked_latest=False):
                            if key == "engineGeneration" or key.removeprefix("settled:") in programs}
     atomic_write_json(root / OBSERVATION_FILE, saved)
     def facts_only(rows):
-        return {k: {f: v for f, v in row.items() if f not in {"observedAt", "newestObservedAt", "releaseObservedAt"}}
+        return {k: {f: v for f, v in row.items() if f not in {"observedAt", "newestObservedAt"}}
                 for k, row in rows.items()}
     return bool(boundary) != bool(prior_boundary) or facts_only(programs) != facts_only(prior_programs)
 
@@ -226,7 +229,7 @@ def _configured_remote_machines() -> list[dict]:
     return out
 
 
-def program_updates_snapshot(root=None, *, machine=None, remote_machines=None) -> dict:
+def program_updates_snapshot(root=None, *, machine=None, remote_machines=None) -> dict | None:
     """Local file read only: saved local agent-program facts for Updates and sidebar notice.
 
     Reads only ``state/harness_programs.json`` plus this computer's name and configured remote
@@ -234,7 +237,9 @@ def program_updates_snapshot(root=None, *, machine=None, remote_machines=None) -
     and never guesses remote program versions. ``state/harness_programs.json`` carries no host
     identity; a copied data directory retains its saved observations until refreshed locally.
     """
-    saved = _read(_root(root))
+    saved = _read(_root(root), report_failure=True)
+    if saved is None:
+        return None
     if machine is None:
         try:
             from ouroboros.remote_identity import this_computer_name
