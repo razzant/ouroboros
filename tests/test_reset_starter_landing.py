@@ -1081,7 +1081,7 @@ def test_removal_before_choice_binds_defaults_but_not_a_later_choice(tmp_path, m
         })
         monkeypatch.setattr("ouroboros.deployment_extensions.change_refusal", lambda *_: "")
     else:
-        row["url"] = "https://example.invalid/registry"
+        row["url"] = "http://127.0.0.1/registry"  # a registry address an installation can actually record
         payload = _clawhub_copy(drive, name, name, registry_url=row["url"])
 
     # Finish commits while the removal is already underway, before the completed-removal note is written.
