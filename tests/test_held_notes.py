@@ -1173,9 +1173,9 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     Where the Map's text changed (a chapter title at the same uncut price, or added mechanisms), the short parts list
     stays short, retains the current full Map behind a fresh reader, never reuses the old reader, and leaves the
     historical source untouched. The restore prices its tools by M2's own reconciliation
-    (``continuation_tools.reconcile_restored_tools``): where it adopts the current catalog (here a list saved before the
-    MCP gateway existed, ``_gateway_due``), the changed schema and its own notice reach the restored request beside the
-    parts list's reader and both heads."""
+    (``continuation_tools.reconcile_restored_tools``): where it adopts the current catalog (here a changed definition and
+    a door the saved list lacks), the changed schema and its own notice reach the restored request beside the parts
+    list's reader and both heads."""
     from ouroboros import owner_wait
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.tools.compact_context import record_context_view
@@ -1241,7 +1241,8 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     monkeypatch.setattr(owner_wait, "_continuation_fit_route", lambda *_a, **_kw: ({
         "model": "fixture", "use_local_model": False, "model_role": "main", "model_route": {},
         "credential_profile_id": None}, ""))
-    # The door a list saved before it lacks: since #4818 the universal ``call_tool`` (``_gateway_due``), not call_mcp_tool.
+    # The door a list saved before it lacks: since #4818 the universal ``call_tool``, not call_mcp_tool; a list saved
+    # without choices moves to it (``continuation_tools.reconcile_restored_tools``).
     from ouroboros.tool_capabilities import TOOL_GATEWAY_NAME
 
     changed = [{"type": "function", "function": {"name": TOOL_GATEWAY_NAME, "description": "Call a catalog tool.",

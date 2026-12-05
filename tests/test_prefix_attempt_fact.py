@@ -139,6 +139,57 @@ def test_a_slot_restored_from_before_the_record_says_so_and_a_checkpoint_carries
     assert prefix.attempt_prefix_fact(restored, [system(rules="new rules"), start[1]], TOOLS, OPUS, now=4.0)["index"] == 0
 
 
+def test_what_a_sleep_did_with_its_start_is_said_until_a_request_is_answered():
+    """``start_lease.rebind_kept`` leaves it on the slot: a request nobody answered does not use it up, and neither does
+    an answer the work received before it slept."""
+    slot, usage = SimpleNamespace(), {}
+    start = [system(), {"role": "user", "content": "task"}]
+    prefix.attempt_prefix_fact(slot, start, TOOLS, OPUS, now=0.0, usage=usage)
+    _answered(usage)  # read before the sleep, without a usable reply: its promotion waits for the next measurement
+    setattr(slot, prefix.START_LEASE_ATTR, "kept")
+    lost = prefix.attempt_prefix_fact(slot, start + turn(1), TOOLS, OPUS, now=1_800.0, usage=usage)
+    first = prefix.attempt_prefix_fact(slot, start + turn(1), TOOLS, OPUS, now=1_830.0, usage=usage)
+    assert lost["departs"] == first["departs"] == "append" and lost["start_lease"] == first["start_lease"] == "kept"
+    prefix.observe_send(slot, start + turn(1), round_idx=2, tools=TOOLS, usage=usage)
+    later = prefix.attempt_prefix_fact(slot, start + turn(1) + turn(2), TOOLS, OPUS, now=1_900.0, usage=usage)
+    assert later["departs"] == "append" and "start_lease" not in later
+    assert prefix.prefix_class(first, "1h", 1_830.0) == ("append", "")  # the class names the bytes alone, as before
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["system message", "system field"])
+def test_a_sends_beginning_is_recorded_by_its_marks_and_a_digest_up_to_each_block(native):
+    """One reading of both forms a system text leaves in: what two bills of one model are compared by."""
+    from ouroboros.llm_attempt import _sent_start
+
+    def sent(*texts, marked=(0,), tools=TOOLS, tail=False, parts=None):
+        mark = {"cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        blocks = [{"type": "text", "text": text, **(mark if i in marked else {})} for i, text in enumerate(texts)]
+        rows = [{"role": "user", "content": [{"type": "text", "text": "task", **(mark if tail else {})}]}]
+        head = {"system": blocks, "messages": rows} if native else {"messages": [{"role": "system", "content": blocks}, *rows]}
+        return _sent_start({"tools": json.loads(json.dumps(tools)), **head}, parts)
+
+    first = sent("rules", "shared", "story", marked=(0, 1), tail=True)
+    assert first["marks"] == ["system.0", "system.1", "messages.0.0" if native else "messages.1.0"] and "parts" not in first
+    assert len(set(first["system"])) == 3 and all(len(end) == 12 for end in first["system"])
+    other_work = sent("rules", "shared", "another story", marked=(0, 1, 2))
+    assert other_work["system"][:2] == first["system"][:2] and other_work["system"][2] != first["system"][2]
+    assert sent("rules", "shared", "story", marked=(1,))["system"] == first["system"]  # a mark is no part of the bytes
+    assert not set(sent("other rules", "shared", "story")["system"]) & set(first["system"])  # all that follows is new too
+    named = [{**TOOLS[0], "cache_control": {"type": "ephemeral"}}]
+    assert sent("rules", tools=named)["marks"] == ["tools.0", "system.0"]
+    assert sent("rules", tools=named)["system"] == sent("rules")["system"] != sent("rules", tools=[*TOOLS, *TOOLS])["system"]
+    assert sent("rules", "shared", parts=[[0], [1]])["parts"] == [[0], [1]]
+    assert sent("rules", marked=()) == {} == _sent_start({"input": "a Responses body"}, None)
+    # Parallel results answer in one user turn: a mark names its block, and the block inside a result (review r2).
+    results = {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "one"}]},
+        {"type": "tool_result", "tool_use_id": "t2", "content": [{"type": "text", "text": "two", **mark}]}]} if (
+        mark := {"cache_control": {"type": "ephemeral"}}) else None
+    turn_marks = _sent_start({"tools": [], "system": [{"type": "text", "text": "rules", **mark}],
+                              "messages": [{"role": "user", "content": "task"}, results]}, None)["marks"]
+    assert turn_marks == ["system.0", "messages.1.1.0"]
+
+
 def test_a_task_keeps_a_bounded_number_of_routes():
     slot = SimpleNamespace()
     start = [system(), {"role": "user", "content": "task"}]
@@ -163,6 +214,7 @@ def _physical(**extra):
 def test_the_fact_rides_the_physical_context_into_the_ledger_row():
     from dataclasses import asdict
 
+    from ouroboros.physical_attempt_context import with_sent_start
     from ouroboros.usage_ledger import UsageLedgerCorrupt, _validate_candidate_facts
 
     ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=SimpleNamespace()), accumulated_usage={}, tool_schemas=TOOLS,
@@ -172,6 +224,12 @@ def test_the_fact_rides_the_physical_context_into_the_ledger_row():
     assert bound.prefix == {"departs": "first"} and asdict(bound)["prefix"] == {"departs": "first"}
     assert bound == _physical()  # the record is no part of the context's identity
     assert PhysicalAttemptContext(**asdict(bound)).prefix == {"departs": "first"}
+    # What was sent joins the same record, for a bound context without a measured candidate's fact too; a call with no
+    # context records nothing (``test_a_call_outside_a_tasks_loop_records_only_what_it_sent``).
+    sent = {"marks": ["system.0"], "system": ["0" * 12]}
+    assert with_sent_start(bound, sent).prefix == {"departs": "first", "sent": sent} == {**bound.prefix, "sent": sent}
+    assert with_sent_start(_physical(), sent).prefix == {"sent": sent} and prefix.prefix_class({"sent": sent}) == ("not_recorded", "")
+    assert with_sent_start(bound, {}) is bound and with_sent_start(None, sent) is None
     # Without a fact the context passes through untouched; without a context there is nothing to carry.
     assert prefix.with_attempt_prefix(_physical(), {}) == _physical() and prefix.with_attempt_prefix(_physical(), {}).prefix is None
     assert prefix.with_attempt_prefix(None, ctx.accumulated_usage) is None
@@ -329,6 +387,32 @@ def test_an_answer_the_loop_did_not_accept_still_moves_its_routes_base(monkeypat
     assert getattr(slot, prefix.PENDING_ROUTE_ATTR) is None
 
 
+@pytest.mark.parametrize(("answered_by", "trial", "moved"), [
+    (OPUS, False, True), (None, False, False), (CODEX, False, False), (OPUS, True, False),
+], ids=["read", "unknown_outcome", "another_route", "trial_the_walk_leaves"])
+def test_a_request_read_without_a_usable_reply_is_what_the_next_one_departs_from(tmp_path, answered_by, trial, moved):
+    """Seams that work where a request departs (retired host rows, unbound reasoning) read one base: the last request
+    its provider read, though no usable reply came. Nothing else moves it, and a trial's moves only once adopted."""
+    slot, usage = SimpleNamespace(drive_root=tmp_path, task_id="t-base"), {}
+    start, changed = [system(), {"role": "user", "content": "task"}], [*TOOLS, {"type": "function", "function": {"name": "new"}}]
+    send(slot, start, OPUS)
+    ctx = _main_ctx(slot, usage, start + turn(1))
+    ctx.tool_schemas, ctx.round_idx, ctx.fallback_source = changed, 2, (object() if trial else None)
+    prefix.remember_attempt_prefix(ctx)
+    if answered_by:
+        _answered(usage, route=answered_by)
+    prefix.count_processed_send(ctx)
+    following = ctx.messages + turn(2)
+    assert prefix.departure(slot, following, changed) == (None if moved else (0, "tools"))
+    assert usage.get("prompt_prefix_breaks", 0) == int(moved)  # the change is counted with the request that carried it
+    assert not usage.get("_rewrite_pending"), "a later answer's counts are not this request's measure"
+    if trial:
+        ctx.messages = following  # the notice of its spent reply follows what was sent
+        prefix.count_processed_send(ctx, adopted=True)
+        assert prefix.departure(slot, following, changed) is None and usage["prompt_prefix_breaks"] == 1
+        assert prefix.unsent_in_previous_send(slot, following[-1]), "only what the provider read is the base"
+
+
 def test_a_body_error_read_nothing_and_moves_no_base():
     slot, usage = SimpleNamespace(), {}
     ctx = _main_ctx(slot, usage, [system(), {"role": "user", "content": "task"}])
@@ -457,3 +541,76 @@ def test_a_candidate_without_a_system_row_names_the_removed_block():
     fact = prefix.attempt_prefix_fact(slot, [{"role": "user", "content": [{"type": "text", "text": "## Identity\nhi"}]}],
                                       TOOLS, OPUS, now=1.0)
     assert (fact["departs"], fact["of"], fact["block"]) == ("system", 0, "removed block")
+
+
+@pytest.mark.parametrize("window", ["known", "unknown"])
+def test_a_call_outside_a_tasks_loop_records_only_what_it_sent(tmp_path, monkeypatch, window):
+    """A call that binds no task's attempt context (a review seat, a vision or a safety call) takes its route's helper
+    context where the route's window is known (``llm_helper_window.helper_context_for``), and its row's prefix is what it
+    sent alone: no comparison with earlier sends, which is a task loop's own record. Without a known window it has no
+    context, and its row no prefix. Through the real client, dispatch and usage store (review r2, Fable)."""
+    from ouroboros import capability_evidence as ce, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from tests._first_contact import ANSWER, _episode
+    from tests._usage_store_testing import dispatched_attempts
+    from tests.system_e2e.harness import MOCK_SLUG
+    from tests.test_known_route_reply_budget import StrictWindowServer
+
+    with StrictWindowServer() as server:
+        episode = _episode(tmp_path, monkeypatch, server)
+        if window == "unknown":
+            unknown = ce.CapabilityEvidence(0, ce.STATUS_UNPROBEABLE, ce.SOURCE_PROVIDER_METADATA, episode.plan.route_fp,
+                                            MOCK_SLUG, "openai-compatible", ts=ce.utc_now_iso())
+            monkeypatch.setattr(ce, "probe", lambda *a, **kw: unknown)
+        scope = ua.UsageScope(drive_root=episode.drive, task_id="helper", root_task_id="helper", category="task")
+        with ua.usage_scope(scope):
+            text, _ = LLMClient(api_key="unused-keyless").chat(  # the send marks its last tool schema
+                [{"role": "user", "content": "summarise this"}], MOCK_SLUG, tools=TOOLS, max_tokens=4_096)
+        assert ANSWER in str(text)
+        rows = dispatched_attempts(episode.drive)
+    assert len(rows) == 1
+    physical = rows[0].get("physical_context") or {}
+    if window == "known":
+        assert physical["view_kind"] == "helper" and list(physical["prefix"]) == ["sent"]
+        assert physical["prefix"]["sent"]["marks"] == ["tools.0"]
+    else:
+        assert not physical.get("prefix")
+
+
+@pytest.mark.parametrize("target", [{"provider": "claudexor", "resolved_model": "codex=gpt"},
+                                    {"provider": "openai-compatible", "resolved_model": "m", "settings_test": True},
+                                    {"provider": "", "resolved_model": "m"}],
+                         ids=["a_subscription_engines_native_lane", "a_settings_provider_test", "no_provider"])
+def test_a_call_without_a_window_context_records_no_prefix(target):
+    """The same send seam (``llm_attempt``: the bound context, else ``helper_context_for``) has no context for these,
+    so ``with_sent_start`` has nothing to add the send's marks to: their rows carry no prefix."""
+    from ouroboros.llm_helper_window import helper_context_for
+    from ouroboros.physical_attempt_context import with_sent_start
+
+    payload = {"messages": [{"role": "user", "content": "summarise this"}]}
+    assert helper_context_for(target, payload) is None
+    assert with_sent_start(helper_context_for(target, payload), {"marks": ["system.0"], "system": ["0" * 12]}) is None
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["the_same_list", "a_list_the_update_changed"])
+def test_a_list_recorded_by_an_earlier_body_is_read_in_its_own_encoding(changed):
+    """A checkpoint an earlier body saved keeps its tool list's digest in that body's encoding, whole schemas keyed by
+    name (review r4): the first request after the update compares it in that encoding. The same list is no change,
+    and the one the update changed is (bound reasoning goes from there, ``retire_unbound_reasoning``), also where a
+    route's own list is adopted (``RouteSchemas.adopt``)."""
+    from ouroboros.window_learning import RouteSchemas
+
+    slot, start = SimpleNamespace(), [system(), {"role": "user", "content": "task"}]
+    send(slot, start, OPUS, now=0.0)
+    legacy = prefix._sha({"read_file": TOOLS[0]})  # the earlier encoding: full schemas keyed by name
+    slot._transcript_prefix_tools = legacy
+    slot._transcript_prefix_routes[OPUS]["tools"] = prefix._short(legacy)
+    tools = [{**TOOLS[0], "function": {**TOOLS[0]["function"], "description": "Read one file."}}] if changed else TOOLS
+    RouteSchemas(list(tools), []).adopt(slot, [], [], by="a route's own list")  # the resident list was another
+    assert bool(prefix._stamps(slot).get("tools")) == changed
+    assert prefix.departure(slot, start + turn(1), tools) == ((0, "tools") if changed else None)
+    fact = prefix.attempt_prefix_fact(slot, start + turn(1), tools, OPUS, now=10.0)
+    assert fact["departs"] == ("tools" if changed else "append")
+    observed = prefix.observe_send(slot, start + turn(1), round_idx=2, tools=tools)  # the observer's baseline too
+    assert (observed and (observed["kind"], observed["sanctioned_by"])) == (
+        ("tools_changed", "a route's own list") if changed else None)

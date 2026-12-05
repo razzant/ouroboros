@@ -528,6 +528,22 @@ def test_an_unsent_row_is_corrected_when_its_quota_state_changes_under_the_same_
     assert append_context_facts(context) is False  # the corrected row is current: reused
 
 
+def test_a_replaced_unsent_rows_cache_mark_moves_to_a_row_that_is_sent(tmp_path, monkeypatch):
+    """A recovery's own seal may mark this round's facts row while no candidate has carried it. Fresh facts take that
+    row's place, and the mark must not leave with it: the retry would go out with no cached tail at all."""
+    context = _census_ctx(tmp_path, monkeypatch)
+    context.messages[:] = [{"role": "system", "content": "rules"}, {"role": "user", "content": "the task"},
+                           {"role": "tool", "tool_call_id": "t1", "content": "a line of the result\n" * 1_000}]
+    assert append_context_facts(context) is True
+    loop.seal_task_transcript(context.messages)
+    unsent = context.messages[-1]
+    assert [i for i, row in enumerate(context.messages) if "cache_control" in row] == [3], "the recovery marked the facts"
+    context.active_model = "test-provider/another-route"
+    assert append_context_facts(context) is True
+    assert unsent not in context.messages and context.messages[-1][HOST_CONTEXT_KIND_KEY] == CONTEXT_FACTS_NAME
+    assert [i for i, row in enumerate(context.messages) if "cache_control" in row] == [2], "the newest row that is sent"
+
+
 def test_a_pending_census_keeps_what_is_in_view_also_across_a_same_round_reprepare(tmp_path, monkeypatch):
     from ouroboros import subscription_census as census
 

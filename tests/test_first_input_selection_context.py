@@ -168,7 +168,7 @@ def test_selected_runtime_omits_other_task_narratives_but_keeps_authority(tmp_pa
     monkeypatch.setattr(context, "_project_room_fact", lambda *_: {"summary": "OTHER_ROOM"})
     monkeypatch.setattr(context, "_delegation_capability_fact", lambda *_: {"summary": "OTHER_DELEGATION_HISTORY"})
     monkeypatch.setattr(context, "official_update_projection", lambda *_: {"letter": {"text": "OTHER_UPDATE_LETTER"}})
-    monkeypatch.setattr(task_tree_ledger, "tree_ledger_tail_digest", lambda *_a, **_kw: "OTHER_TREE_CONCLUSION")
+    monkeypatch.setattr(task_tree_ledger, "tree_ledger_tail", lambda *_a, **_kw: (("OTHER_TREE_CONCLUSION",), ()))
     task = {
         "id": "child", "root_task_id": "root", "delegation_role": "subagent",
         "context": "COMMON_EVIDENCE", "task_constraint": {"mode": "local_readonly_subagent"},

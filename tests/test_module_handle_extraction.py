@@ -391,6 +391,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_measure_round_main_fit",
         # #1748/#1129: the round's one tree observation and its round limit.
         "_TREE_ACCOUNTING_MAX_STALE_SEC", "_loop_tree_accounting", "_resolve_loop_max_rounds",
+        # A size-refused round's retry is marked once its rows are final, beside the facts row it must stand before.
+        "seal_task_transcript",
     })),
     "ouroboros/loop_model_call.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_RoundModelCallContext", "_append_or_merge_user_message",

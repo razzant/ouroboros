@@ -425,6 +425,47 @@ def test_a_tag_pulled_again_is_read_before_anything_is_withheld(install_http, mo
     assert len(server.shows) == reads + 2 and ce._read(root)["native_protocols"][identity]["tools"] is True
 
 
+def test_a_sleep_keeps_no_start_on_a_server_whose_send_decides_its_catalogue(install_http, monkeypatch,
+                                                                           data_root):  # noqa: F811
+    """Review r7 (Astra): the work's model took tools and its answered request carried the catalogue. While the work
+    slept, the tag was pulled again as a model that takes none, with the same window, and Ollama let the runner go.
+    The return within 55 minutes, on the same route and account, restores the same contracts, but a compatible server
+    at a private address decides at the send, by its own reads, whether Ollama takes it and whether the catalogue goes
+    (``transcript_prefix.sender_identity``): no start is kept, and the first send goes without the catalogue, as its
+    record says. The same list at a public address keeps its start."""
+    from ouroboros import continuation_tools, start_lease, transcript_prefix as prefix
+    from ouroboros.window_learning import RouteSchemas
+
+    route, record = "openai-compatible::mock-model", {"memory_facts": {}, "reports": {}, "roster": None,
+                                                      "skills": [None, []], "reach": None}
+    for name, stub in (("broken_by", lambda *_a, **_kw: ""), ("return_changes", lambda *_a: []),
+                       ("_as_sent", lambda *_a: "the answered start"), ("_same_account", lambda *_a: True)):
+        monkeypatch.setattr(start_lease, name, stub)  # everything but the tool list is as it was
+
+    def answered(address):  # the slot after an answer on this route made its measured candidate the base
+        _compatible_target(monkeypatch, address)
+        slot = SimpleNamespace(task_contract={})
+        prefix.attempt_prefix_fact(slot, ROWS, TOOLS, route, use_local=False)
+        setattr(slot, prefix.ROUTE_SENDS_ATTR, {route: {"sender": getattr(slot, prefix.PENDING_ROUTE_ATTR)["sender"]}})
+        return slot
+
+    def returned(slot):  # the same contracts restored, on the account that answered them
+        kept = start_lease.rebind_kept(
+            slot, {start_lease.LEASE_KEY: record}, ROWS, [], SimpleNamespace(core=None), mode="max", route=route,
+            trial=lambda mode: continuation_tools.RestoredTools(RouteSchemas(TOOLS, []), same=True),
+            bind=lambda view, rows: ("the answered start", "max"), use_local=False)
+        return getattr(slot, prefix.START_LEASE_ATTR), kept is not None
+
+    server = install_http(_Ollama(["completion", "tools"]))
+    slot = answered(OLLAMA)
+    assert "tools_withheld" not in _send(tools_optional=True).get("wire_layout", {}) and server.posts[-1]["tools"]
+    server.shown["capabilities"], server.loaded = ["completion"], False  # pulled again; the runner was let go
+    assert returned(slot) == ("tools", False)
+    usage = _send(tools_optional=True)
+    assert "tools" not in server.posts[-1] and usage["wire_layout"]["tools_withheld"]["model"] == "mock-model"
+    assert returned(answered("https://compatible.example/v1")) == ("kept", True)
+
+
 @pytest.mark.parametrize("status", [500, 503])
 def test_a_failed_extra_read_sends_the_catalogue_and_a_required_read_still_holds_the_send(
         install_http, monkeypatch, data_root, status):  # noqa: F811

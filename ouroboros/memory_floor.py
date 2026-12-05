@@ -33,7 +33,7 @@ from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import WHOLE_OR_OUTLINE_STEPS
 from ouroboros.section_floor import (PROTECTED, capture_system_projection, predicted_section, projection_fields,
-                                     relocated_text, render_governance, retain_section, section_views)
+                                     own_view, relocated_text, render_governance, retain_section, section_views)
 
 log = logging.getLogger(__name__)
 
@@ -722,6 +722,7 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
 
     if plan is None or getattr(plan, "core", None) is None or not plan.core.memory_view_json:
         raise ValueError("This actor has no captured memory view")
+    plan = own_view(plan)
     snapshot = mv.snapshot_from_json(plan.core.memory_view_json)
     shown = plan.projection(mode)
     level = level_with(snapshot, kept_level(snapshot, shown.memory_facts), addresses, owner_note=owner_note)

@@ -398,6 +398,8 @@ class _AnthropicLaneMixin:
             usage["prompt_cache_ttl"] = prompt_cache_ttl
         if write_split:
             usage["cache_write_tokens_by_ttl"] = write_split
+        if isinstance(target.get("wire_layout"), dict):  # the shape this call's payload took (``_build_remote_candidate``)
+            usage["wire_layout"] = dict(target["wire_layout"])
         amount, invalid, basis = reported_price(raw_usage, resp_dict.get("total_cost_usd"))
         if basis:
             usage["cost_basis"] = basis
@@ -499,7 +501,9 @@ class _AnthropicLaneMixin:
         if remote_kwargs.get("stream"):
             payload["stream"] = True
         apply_processing_preference(target, payload)
-        self._cache_declared_system_context(source_messages, payload)
+        target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape
+        if layout := self._cache_declared_system_context(source_messages, payload):
+            target["wire_layout"] = layout
         return payload
 
     @request_wire_scoped

@@ -735,8 +735,9 @@ def test_a_reused_target_keeps_no_earlier_builds_shape(lane):
             request = _attempt_request(target, {"model": "mock-model", "messages": sent, "max_tokens": 64})
         else:
             request = _prepare(target, copy.deepcopy(rows), None, "high", 64, "auto", None, False, None)[1]
-        assert ("wire_layout" in target, request.local_notice is not None) == (moved, moved)
-        assert request.system_spans == ([[0, 10]] if moved and lane == "/v1" else None)
+        sealed = request.sealed_layout or {}
+        assert ("wire_layout" in target, "local_notice" in sealed) == (moved, moved)
+        assert sealed.get("system_spans") == ([[0, 10]] if moved and lane == "/v1" else None)
 
 
 def test_a_target_moved_from_a_local_server_to_a_public_gateway_keeps_no_local_shape():

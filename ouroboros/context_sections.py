@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Any, List, Optional
 
 from ouroboros.context_budget import LARGE_CONTEXT_SECTION_CHARS
-from ouroboros.section_floor import HostSection, report_text
+from ouroboros.section_floor import BindingSection, HostSection, report_text
 from ouroboros.context_timing import timed_section
 
 log = logging.getLogger(__name__)
@@ -571,8 +571,9 @@ _RUNTIME_COUNTED_LISTS = (
 _RUNTIME_SIZED_TEXTS = (("official_update", "letter", "text"),)
 
 
-def runtime_host_section(data: dict, coordination: str = "") -> HostSection:
+def runtime_host_section(data: dict, coordination: str = "", *, binds: tuple = (), notes: tuple = ()) -> HostSection:
     """Retain scalar facts and authority; show the producer's observational lists by exact count.
+    ``binds``: the tree's holds read with its ``notes`` (``task_tree_ledger.tree_ledger_tail``), kept beside the text.
 
     Grants, constraints, task contracts, origin words, review obligations, the filesystem
     affordances and the coordination ledger remain exact. Lists of past runs and their results,
@@ -602,8 +603,9 @@ def runtime_host_section(data: dict, coordination: str = "") -> HostSection:
             if isinstance(node, dict) and isinstance(node.get(path[-1]), kind):
                 node[path[-1]] = {fact: len(node[path[-1]]), "details": "retained full runtime section"}
     heading = "## Runtime context\n\n"
-    return HostSection("runtime", heading + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + coordination,
-                       heading + json.dumps(projected, ensure_ascii=False, separators=(",", ":")) + lines + coordination)
+    return BindingSection("runtime", heading + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + coordination,
+                          heading + json.dumps(projected, ensure_ascii=False, separators=(",", ":")) + lines + coordination,
+                          binds=binds, notes=notes)
 
 
 def _sanitize_live_works_dict(live: Any) -> tuple[Any, bool]:
@@ -820,14 +822,17 @@ def _refresh_projection(proj: Any, *, fresh_live: Optional[dict], only_if_smalle
         return proj, False
     from dataclasses import replace as _dc_replace
 
+    own, behind = _refresh_projection(getattr(proj, "own", None), fresh_live=fresh_live, only_if_smaller=only_if_smaller)
+    if behind:  # a start sent again after a sleep stands before the view this process captured (``start_lease``)
+        proj = _dc_replace(proj, own=own)
     try:
         content = json.loads(proj.system_content_json)
     except (ValueError, TypeError):
-        return proj, False
+        return proj, behind
     # Preserve whatever form (whole vs compact) the fitter actually selected for this projection (Opus W2 B1).
     new_content, hit = _refresh_content(content, fresh_live=fresh_live, only_if_smaller=only_if_smaller, operative=None)
     if not hit:
-        return proj, False
+        return proj, behind
     new_json = json.dumps(new_content, ensure_ascii=False, sort_keys=True)
     delta_tokens = (len(proj.system_content_json) - len(new_json)) // 4
     est = max(0, int(getattr(proj, "estimated_tokens", 0) or 0) - delta_tokens)
@@ -837,8 +842,9 @@ def _refresh_projection(proj: Any, *, fresh_live: Optional[dict], only_if_smalle
 
 def refresh_runtime_section_in_messages(messages: list, plan: Any = None, *, root: Any = None,
                                         exclude: str = "", only_if_smaller: bool = False) -> tuple[Any, bool]:
-    """Re-render stale/bloated ``## Runtime context`` in ``messages[0]`` and ``plan`` (core + projections) at
-    declared boundaries (cold Resume and physical overflow recovery; owner 2026-12-03 Q6=A). Ordinary rounds never call this."""
+    """Re-render stale/bloated ``## Runtime context`` in ``messages[0]`` and ``plan`` (core + projections) at declared
+    boundaries (a cold Resume and physical overflow recovery, as my human chose on 3 December 2026). Ordinary rounds never call this;
+    a timely return from a chosen cold sleep sends its answered row instead (``start_lease``, the later choice)."""
     if not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system":
         return plan, False
     fresh_live = _live_works_if_readable(root, exclude=exclude)
@@ -888,7 +894,9 @@ def refresh_runtime_section_in_messages(messages: list, plan: Any = None, *, roo
             if h0 or h1 or h2:
                 plan_updates["first_contact_normal"] = (p0, p1, p2, fcn[3], fcn[4])
         if plan_updates:
-            plan = _dc_replace(plan, **plan_updates)
+            from ouroboros.start_lease import recounted
+
+            plan = recounted(_dc_replace(plan, **plan_updates), messages)
             changed = True
     return plan, changed
 
