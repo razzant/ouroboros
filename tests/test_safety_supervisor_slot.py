@@ -91,7 +91,12 @@ def test_a_blank_inherited_light_hides_neither_mains_options_from_the_running_ch
 @pytest.mark.parametrize("key,value", [("OUROBOROS_MODEL_ACCOUNTS", "other-account"),
     ("OUROBOROS_MODEL_CONTEXT_WINDOWS", 32000), ("OUROBOROS_MODEL_PROCESSING_PREFERENCES", "economy")])
 def test_inherited_options_are_owner_guarded_but_unrelated_light_options_are_not(settings_root, key, value):
+    """A Supervisor that follows Light runs with Light's options, so changing one changes the checker and needs the
+    owner's write; once Safety names its own model they are Light's alone. Only a subscription route carries an
+    account (a key or this computer's runtime has none), so the account case follows a subscription Light."""
     config, path = settings_root
+    if key == "OUROBOROS_MODEL_ACCOUNTS":
+        path.write_text(json.dumps({**json.loads(path.read_text()), "OUROBOROS_MODEL_LIGHT": "claudexor::codex=light"}))
     before = path.read_bytes()
     with pytest.raises(PermissionError):
         config.save_settings({**config.load_settings(), key: {"light": value}})

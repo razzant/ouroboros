@@ -793,16 +793,24 @@ def test_the_wizard_proposes_no_router_ids_for_several_direct_providers():
     assert defaults["direct-multi"]["main"] == "" and not any(defaults["direct-multi"].values())
 
 
-def test_the_colab_document_proposes_for_unauthored_slots_and_keeps_saved_blanks():
-    from ouroboros.colab_bootstrap import build_colab_settings
+def test_the_colab_document_proposes_for_unauthored_slots_and_keeps_saved_blanks(install):
+    """An OpenAI-only Colab runs OpenAI's ids in the roles nobody chose, and a saved blank Light stays blank. The
+    document saves the Main it proposes and the first launch's factory catalog; an unset Light and Fallbacks stay
+    unsaved, so the server's read of the written Drive file (as the quickstart publishes it) proposes them."""
+    from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
 
     settings = build_colab_settings({"OPENAI_API_KEY": "k"}, drive_document_present=False)
-    assert tuple(settings[key] for key in SLOTS) == OPENAI
     assert [row["subagent_id"] for row in _items(settings) if not row.get("review_eligible")] == [
         "primary-builder", "fast-scout"]
     assert _pool_targets(settings) == [OPENAI[0]]
+    write_colab_settings(install.parent, settings)
+    saved = _saved(install)
+    assert saved[SLOTS[0]] == OPENAI[0] and set(SLOTS[1:]).isdisjoint(saved)
+    assert _slots(_task_start()) == OPENAI
     kept = build_colab_settings({"OPENAI_API_KEY": "k"}, existing={"OUROBOROS_MODEL_LIGHT": ""})
-    assert kept["OUROBOROS_MODEL_LIGHT"] == ""
+    write_colab_settings(install.parent, kept)
+    assert _saved(install)["OUROBOROS_MODEL_LIGHT"] == ""
+    assert _task_start().settings["OUROBOROS_MODEL_LIGHT"] == ""
 
 
 # --- continuation: the contract gaps the first candidate left open -------------------------
@@ -1025,7 +1033,7 @@ LOCAL_ALL = {"LOCAL_MODEL_SOURCE": "/models/m.gguf", "USE_LOCAL_MAIN": True, "US
 
 
 def test_a_local_only_setup_proposes_blank_light_and_fallbacks_at_boot_wizard_and_colab(install, monkeypatch):
-    from ouroboros.colab_bootstrap import build_colab_settings
+    from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
     from ouroboros.settings_setup_contract import build_setup_bootstrap, derive_provider_profile
 
     _write(install, LOCAL_ALL)
@@ -1035,7 +1043,9 @@ def test_a_local_only_setup_proposes_blank_light_and_fallbacks_at_boot_wizard_an
     colab = build_colab_settings({}, existing=dict(LOCAL_ALL))
     assert boot == (SETTINGS_DEFAULTS["OUROBOROS_MODEL"], "", "")
     assert (wizard["main"], wizard["light"], wizard["fallback"]) == boot
-    assert tuple(colab[key] for key in SLOTS) == boot
+    write_colab_settings(install.parent, colab)  # Light and Fallbacks stay unsaved; the server's read proposes them
+    assert set(SLOTS[1:]).isdisjoint(_saved(install))
+    assert _slots(_task_start()) == boot
     # A saved choice stays; a router key makes the shipped Light reachable again (mixed setup).
     _write(install, {**LOCAL_ALL, "OUROBOROS_MODEL_LIGHT": "my-light (local)"})
     assert _task_start().settings["OUROBOROS_MODEL_LIGHT"] == "my-light (local)"
