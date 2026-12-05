@@ -9,6 +9,7 @@ read one value; a display fact never changes a send. Real round loop and Ollama 
 """
 from __future__ import annotations
 
+import ast
 import copy
 from types import SimpleNamespace
 
@@ -50,8 +51,9 @@ class _Routes:
 
     def chat(self, **kwargs):
         model = kwargs["model"]
-        leave = kwargs.get("tools_optional", False)  # the loop hands the wire its reader: record what it reads now
-        self.sent.append((model, copy.deepcopy(kwargs.get("tools")), leave() if callable(leave) else leave))
+        leave = kwargs["tools_optional"]  # the loop always hands the wire its reader (F3): record what it reads now
+        assert callable(leave), leave
+        self.sent.append((model, copy.deepcopy(kwargs.get("tools")), leave()))
         if model == self.ollama:
             return chat(messages=copy.deepcopy(kwargs["messages"]), tools=kwargs.get("tools"),
                         tools_optional=kwargs.get("tools_optional", False))
@@ -202,7 +204,8 @@ def test_the_round_reads_one_value_and_its_fit_prices_what_the_send_sends(instal
 def test_the_leave_follows_a_route_change_inside_the_round_and_has_no_second_holder(monkeypatch):
     """Neon and Opus (S5 r1), Astra (S5 r3): the leave follows the round's active route (a wait card's Switch, a
     candidate adopted before a forced final) and a rail's role, because nothing keeps it: the context, a send's
-    options and the loop's attempts each ask ``catalogue_optional`` when they send."""
+    options and the loop's attempts each ask ``catalogue_optional`` when they send. Astra (S5 r5): every send of the
+    loop hands the wire the reader itself, never a value it read earlier, so the wire reads it after each wait."""
     import inspect
 
     from ouroboros import loop_forced_finalization, loop_llm_call, loop_model_call, loop_routes, task_pacing
@@ -221,7 +224,22 @@ def test_the_leave_follows_a_route_change_inside_the_round_and_has_no_second_hol
     for module in (loop_routes, loop_model_call, loop_llm_call, loop_forced_finalization, task_pacing):
         source = inspect.getsource(module)
         assert ".tools_optional" not in source and "tools_optional_route" not in source, module.__name__
-        assert source.count('"tools_optional": True} if catalogue_optional(') <= 1, "only the Switch's own send"
+        held = [(module.__name__, node.lineno) for node, value in _leaves_handed(source)
+                if not isinstance(value, (ast.Lambda, ast.Name))]
+        assert not held, f"a send hands the wire a value, not the reader: {held}"
+    assert inspect.signature(loop_llm_call.call_llm_with_retry).parameters["tools_optional"].default is bool
+
+
+def _leaves_handed(source):
+    """Every leave a loop module hands on (a ``tools_optional=`` keyword or a ``"tools_optional"`` key) with its value,
+    except the forced rail's priced copy (``prospective_request``): a lookahead that sends nothing and prices both of its
+    admissible digests from one reading (Astra, S5 r5, F3)."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) != "prospective_request":
+            yield from ((node, kw.value) for kw in node.keywords if kw.arg == "tools_optional")
+        elif isinstance(node, ast.Dict):
+            yield from ((node, v) for k, v in zip(node.keys, node.values)
+                        if isinstance(k, ast.Constant) and k.value == "tools_optional")
 
 
 @pytest.mark.parametrize("state,walks", [
