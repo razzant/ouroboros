@@ -74,6 +74,7 @@ from ouroboros.server_runtime import (
 )
 from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY
 from ouroboros.settings_integrity import operator_variables, skill_environ, skill_settings
+from ouroboros.skill_sources import moved_source_tokens
 from ouroboros.skill_starter import (
     RESET_SELECTION_SETTING, after_onboarding, onboarding_skill_choices, reset_claim_refusal,
     reset_selection_for_completion,
@@ -591,6 +592,7 @@ _CLAIMED_CARD = ("Ouroboros already started this Reset's default skills while se
                  "connection chosen here cannot be applied and nothing was written. Reload this page to finish setup "
                  "without the Skills step; reloading clears what you entered in setup, including the connection's "
                  "token, so enter it again there. Set up skills and the connection later in Extensions › Skills.")
+STARTER_SOURCE_CHANGED = "Nothing was saved. Review the skills whose source changed, then finish setup."
 ASSIGNMENTS_FIELD = "assignments_if_unchanged"
 ASSIGNMENTS_CODE = "settings_changed_elsewhere"
 ASSIGNMENTS_CHANGED = ("Saved agents or their engines changed after setup read them, so nothing was saved. "
@@ -1057,7 +1059,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
 def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, Any],
              pending_mode: str, safety_light: bool, install_preset_applied: bool,
              boundary: CommitBoundary, read_fingerprint: str, condition: Optional[Dict[str, str]] = None,
-             *, reset_cards: Optional[Tuple[dict, dict]] = None, explicit_choice: bool = False,
+             *, consent: Any = None, explicit_choice: bool = False,
              keep_saved_safety_model: bool = False, unsaved: frozenset = frozenset(),
              beside: Optional[Mapping[str, Any]] = None) -> None:
     """The ONE write, plus the established post-save seams.
@@ -1084,18 +1086,9 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
     # after us and silently erase the whole onboarding transaction. Holding it
     # orders the two: either the save finishes first and the precondition
     # refuses honestly, or this write finishes first and the save's read sees
-    # the onboarded document.
-    prepare_cards = None
-    if reset_cards:
-        from ouroboros.onboarding_connections import committed_reset_cards, record_consent
-        from ouroboros.skill_starter import update_marker
-
-        selection, cards = reset_cards
-        drive = request_drive_root(request)
-
-        def prepare_cards() -> None:
-            record_consent(drive, cards, selection=selection)
-
+    # the onboarded document. A Finish's card consent (``FinishConsent``) rides
+    # in it too: noted in this write's precondition, taken back in this lock
+    # where the write positively did not land.
     with settings_document_mutation():
         try:
             _owner_write_settings(
@@ -1103,7 +1096,7 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
                 authored_keys=authored,
                 allow_safety_lowering=True,
                 precondition=_write_precondition(
-                    install_preset_applied, safety_light, read_fingerprint, prepare_cards,
+                    install_preset_applied, safety_light, read_fingerprint, consent.record if consent else None,
                     lambda: reset_claim_refusal(request_drive_root(request),
                                                 str(current.get(RESET_SELECTION_SETTING) or ""), old_settings,
                                                 explicit=explicit_choice),
@@ -1112,10 +1105,8 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
                 if_unchanged=condition,
             )
         finally:
-            if reset_cards and not boundary.committed:
-                update_marker(drive, lambda marker: {"pending_connections": None} if
-                              (marker.get("pending_connections") or {}).get("receipt") == selection["connection_receipt"]
-                              else {})
+            if consent and not boundary.committed:
+                consent.unsaved()
         # STILL under the lock, symmetric with the generic save's locked body:
         # released after the write alone, a concurrent writer could persist AND
         # project a newer document before this transaction projects its
@@ -1123,9 +1114,9 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
         # environment the newer write just projected.
         # The RUNNING process keeps its boot runtime mode; the owner's next-boot
         # choice lives on disk only (identical to the endpoint this replaces).
-        if reset_cards:
+        if consent and consent.selection:  # a Reset draft is activated by the receipt this write committed
             boundary.at("connection card consent")
-            update_marker(drive, lambda marker: committed_reset_cards(marker, selection), fsync=True)
+            consent.saved()
         boundary.at("environment projection")
         env_view = dict(current)
         env_view["OUROBOROS_RUNTIME_MODE"] = get_runtime_mode()
@@ -1234,13 +1225,17 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     # The completion facts ride in the SAME write, whatever the preset did (a completion that connected nothing still
     # closes the window); whether a first state is to come is read before this write and the supervisor it starts.
     drive = request_drive_root(request)
-    ids = body.get("starter_skills")
+    ids, shown = body.get("starter_skills"), body.get("starter_sources")
+    if moved := moved_source_tokens(ids, shown, current):
+        # Each tick is bound to the source this page showed it from; one changed meanwhile is asked again, never
+        # installed from the newer source on the old tick. The write's own precondition covers a change racing it.
+        return unsaved_error(STARTER_SOURCE_CHANGED, 409, code="starter_source_changed", items=moved)
     current.update(completion_facts(body, attempt_id, first_state_pending=first_state_due(drive)))
     # If this process exits after the save, the successor must see the first committed Reset choice, even [].
-    reset_cards = None
-    selection = reset_selection_for_completion(drive, old_settings, ids, settings=current)
+    consent = None  # the Finish's connection cards, noted inside its one write (``FinishConsent``)
+    selection = reset_selection_for_completion(drive, old_settings, ids, settings=current, shown=shown)
     if cards := body.get("connections"):
-        from ouroboros.onboarding_connections import selected_reset_cards
+        from ouroboros.onboarding_connections import FinishConsent, selected_reset_cards
         from ouroboros.skill_starter import read_marker, reset_governs
 
         reset_id = read_marker(drive).get("reset_id")
@@ -1248,6 +1243,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             # The Reset's offer marker is gone but its receipt or committed choice is not: never an ordinary card.
             return unsaved_error("This Reset is no longer accepting connection cards.",
                                  409, code="onboarding_state_changed")
+        consent = FinishConsent(drive, None, cards, current)  # an ordinary Finish: replaces the same skills' cards
         if reset_id:
             chosen = json.loads(selection) if selection and selection != old_settings.get(RESET_SELECTION_SETTING) else {}
             if chosen.get("reset_id") != reset_id:
@@ -1260,7 +1256,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 return unsaved_error("A Reset connection card requires its selected built-in skill.", 400)
             chosen["connection_receipt"] = uuid.uuid4().hex  # minted here, even for identical drafts
             selection = json.dumps(chosen, ensure_ascii=False, separators=(",", ":"))
-            reset_cards = (chosen, cards)
+            consent = FinishConsent(drive, chosen, cards, current)
     if selection:
         current[RESET_SELECTION_SETTING] = selection
     pending_mode = normalize_runtime_mode(current.get("OUROBOROS_RUNTIME_MODE"))
@@ -1281,7 +1277,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         try:
             _persist(
                 request, old_settings, current, pending_mode, safety_light,
-                install_preset_applied, boundary, read_fingerprint, condition, reset_cards=reset_cards,
+                install_preset_applied, boundary, read_fingerprint, condition, consent=consent,
                 explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
                 keep_saved_safety_model=_SAFETY_KEY in stored, unsaved=_left_to_access(declared, authored, current),
                 beside=beside,
@@ -1315,6 +1311,10 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 return unsaved_error(ASSIGNMENTS_CHANGED, 409, code=ASSIGNMENTS_CODE)
             if isinstance(exc, SettingsPreconditionFailed):
                 return unsaved_error(str(exc), 409, code="onboarding_state_changed")
+            from ouroboros.onboarding_connections import ConsentNotRecorded
+            if isinstance(exc, ConsentNotRecorded):  # a shown code whose consent cannot be noted saves nothing
+                return unsaved_error("The connection shown in setup could not be recorded, so nothing was saved. "
+                                     "Try finishing setup again.", 503, code="connection_not_recorded")
             if isinstance(exc, BindingRefused):
                 return unsaved_error(str(exc), 400, code="invalid_onboarding_settings")
             # The typed refusals every settings writer shares: unreadable, locked (skipping presets needs this lock
@@ -1325,6 +1325,9 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 return unsaved_error(str(exc), 403)
             log.exception("onboarding completion failed")
             return unsaved_error(f"{type(exc).__name__}: {exc}", 500)
+        finally:
+            if consent and boundary.committed and not consent.selection:
+                consent.saved()  # an ordinary consent settles once its write landed and released its lock
 
         payload: Dict[str, Any] = {
             "ok": True,

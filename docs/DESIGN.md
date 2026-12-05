@@ -1728,8 +1728,9 @@ read `Working`, with their count; `Queued` names a listed work holding
 its lane (`behind “…”`), never a free worker; an
 access wait is not an answer wait, and unknown stays unknown. Under the state a
 live work shows its authored focus (`update_focus`: stage · done · left), led by its time,
-quiet, at most two lines. A finished row shows the author’s closing sentence,
-unless already the title; a held cause wins, else nothing, never old focus.
+quiet, at most two lines. A finished row shows the author’s closing sentence (past its abbreviations, never
+into the next paragraph), once: an unauthored name that is its first sentence shows it in its place; a held cause wins, else
+nothing, never old focus.
 The name opens the work's message, even when finished: its loaded card or
 owner message, else the room reads history around the work's first message and
 lands there with the list open. Until then a row claims nothing
@@ -3362,7 +3363,9 @@ after start» (his 4A of 2026-11-21), from the sources already read; while none 
 hub's skills come from and how they install is one small sentence under the list (Official
 skills from the hub without a review, the community's reviewed first), its two choices per source behind it in
 Settings' words. What is still being read stands under the list too, where the hub's skills join it, so their arrival
-moves no row; a refresh keeps the ticks, focus and the row being read. Entering the step, the rows arrive once in a
+moves no row; a refresh keeps the ticks, focus and the row being read. A tick stays bound to the source its row
+showed. If a refresh or Start finds a different source, clear just that tick. Explain on its row in the warning's ink:
+«The source for this skill changed. Tick it again to install it.» All other choices stay. Entering the step, the rows arrive once in a
 short sequence, the owner's «анимированный список»: each comes on `--motion-open` by position and opacity, a 30 ms beat
 after the one above it in its own column, so both columns start at once and build at one pace, 700 ms in all; the
 boxes answer from the first frame, a repaint or the hub's late list never plays it again, and reduced motion shows the

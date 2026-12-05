@@ -7,6 +7,8 @@ and the task's Reviews projection carries the fact without turning any of it int
 """
 from __future__ import annotations
 
+import pytest
+
 from ouroboros import review_ledger as rl
 from ouroboros.review_doctrine import commit_landing_fact, landed_record, public_commit_landings
 from ouroboros.review_projection import compact_review_projection, ledger_record_panel, task_ledger_records
@@ -289,3 +291,33 @@ def test_each_landing_keeps_its_own_decision_through_projection_card_and_cold_re
                           "web/tests/review_landing_relation.test.js"], cwd=pathlib.Path(__file__).resolve().parents[1],
                          env={**os.environ, "OURO_TEST_LANDING_SOURCES": str(sources)}, timeout=60)
     assert proof.returncode == 0 and "# pass 1\n" in proof.stdout and "# fail 0\n" in proof.stdout, proof.stdout + proof.stderr
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_a_landing_on_a_private_body_candidate_names_its_branch(candidate, monkeypatch, bound):  # noqa: F811
+    """1A RQ1 (Astra F9), at the gate's success writer, both directions: the same real landing made while a private
+    body candidate is bound records that candidate's branch, so the work's reading keeps the review whole until an
+    adoption takes the commit (``review_doctrine.concluded_records``); a landing with no bound candidate records none,
+    and the card reads the same landing either way."""
+    from ouroboros import body_candidate
+
+    ctx = candidate
+    _mode(monkeypatch, "pro", "advisory")
+    _prepare(ctx, monkeypatch)
+    _install_reviewer(ctx, monkeypatch, PASSING)
+    if bound:
+        real = git.record_bound_commit_success
+
+        def bound_landing(*args):
+            with monkeypatch.context() as scoped:
+                scoped.setattr(body_candidate, "descriptor", lambda _ctx: {"branch": "candidate/fix", "path": "/c"})
+                scoped.setattr(body_candidate, "is_bound", lambda _ctx: True)
+                return real(*args)
+        monkeypatch.setattr(git, "record_bound_commit_success", bound_landing)
+    reference = _reference(git._commit_reviewed(ctx, "Fix amount", skip_advisory_review=True))
+    git._commit_reviewed(ctx, "Fix amount", review_reference=reference,
+                         author_disposition={"disposition": "accepted", "rationale": "The reviewed bytes."})
+    record = _record(ctx, reference)
+    [landed] = record["commit_landings"]
+    assert landed["commit_sha"] == _head(ctx) and landed.get("candidate_branch") == ("candidate/fix" if bound else None)
+    assert "candidate_branch" not in public_commit_landings(record)[0]  # the card reads the landing as before

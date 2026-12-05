@@ -328,7 +328,6 @@ def test_panel_wait_does_not_hold_an_already_received_panic(panel, monkeypatch):
 
         async def post(_api, path, body):
             assert path == "/chat/inject"
-            await waiting.wait()  # The edit is already waiting when the inert ingress observer records Panic.
             latch.append(body["text"])
             return 202, {"ok": True, "status": "accepted"}
 
@@ -345,6 +344,7 @@ def test_panel_wait_does_not_hold_an_already_received_panic(panel, monkeypatch):
                  "chat": {"id": 42, "type": "private"}, "from": {"id": 42}}}
         try:
             assert await panel.batch(panel.press("cmd_act:bg_start")) == (False, "en")
+            await asyncio.wait_for(waiting.wait(), timeout=5)  # The first batch's panel edit has begun.
             assert await asyncio.wait_for(panel.batch(panic), timeout=5) == (False, "en")
             assert latch == ["/panic"] and panel.cursor.offset == 62 and not panel.client.panels
             ready.set()

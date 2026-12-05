@@ -390,6 +390,7 @@ def completion_event_view(root: Any, event: dict, record: dict, *, receipts=None
 def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dict | None = None) -> dict:
     from ouroboros import project_dialogue as dialogue
     from ouroboros.project_facts import resolve_project_id
+    from ouroboros.project_naming import summary_name_word
     from ouroboros.task_finalization import quiet_finish, schedule_report_fields, work_label
 
     report = schedule_report_fields(row)
@@ -441,8 +442,9 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
-        **{key: row[key] for key in ("suggested_name", "wake_summary", "fold_read", "read_spans", "schedule_name")
+        **{key: row[key] for key in ("suggested_name", "title", "wake_summary", "fold_read", "read_spans", "schedule_name")
            if row.get(key) and not (report and key == "wake_summary")},
+        **({} if report else summary_name_word(row)),  # from the whole result, which this row does not keep
         "outcome_authority": "canonical_task_result_after_finalization",
         # Memory stamps copy the recorded objective; readers interpret it using answer provenance.
         "outcome_axes": row.get("outcome_axes") or {}, "reason_code": str(row.get("reason_code") or ""),

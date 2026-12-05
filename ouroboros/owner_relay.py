@@ -23,6 +23,7 @@ from ouroboros.chat_chain import _FULL_DIGEST, _row_chat_id, format_address
 from ouroboros.chat_uploads import row_attachments, upload_specs
 from ouroboros.context_budget import OWNER_WORDS_KIND
 from ouroboros.owner_held_state import flush_held_state as flush_held_state
+from ouroboros.owner_held_state import held_copy as _held_copy
 from ouroboros.owner_held_state import owner_row_identity as owner_row_identity
 from ouroboros.owner_held_state import owner_source_row as owner_source_row
 from ouroboros.owner_held_state import persist_held_state as persist_held_state
@@ -184,12 +185,6 @@ def origin_files(row, root) -> list:
             file.pop("upload", None)
             file["unavailable"] = file.get("unavailable") or "outside_store"
     return files
-
-
-def _held_copy(row, root):
-    from ouroboros.place_arrivals import SourceProjection
-    body = row.source_body if isinstance(row, SourceProjection) else row
-    return {**copy.deepcopy(body), "_owner_source_root": str(root) if root else ""}
 
 
 def held_owner_messages(ctx, *, defer_persist=False) -> dict:
@@ -653,24 +648,6 @@ def retained_relay(entry: dict, delivered: set | None = None) -> dict:
     return relay
 
 
-def _record_reply_receipt(ctx, row, address, root, source_root) -> None:
-    """Keep where this holder first included the exact Reply beside its held row, not in the source or ACK."""
-    from ouroboros.work_reply import received_place
-
-    held = held_owner_messages(ctx).get(address)
-    if not (isinstance(held, dict) and owner_row_identity(held) == owner_row_identity(row)
-            and held.get("_owner_source_root") == str(source_root or "")):
-        return
-    holder = str(getattr(ctx, "task_id", "") or "")
-    previous = held.get("carried")
-    receipt = previous.get(owner_held_state.REPLY_RECEIPT) if owner_held_state.is_addressed(previous) else None
-    if not (isinstance(receipt, dict) and receipt.get("holder") == holder):
-        received = received_place(root, holder) if holder and root is not None and str(source_root) == str(root) else None
-        receipt = {"holder": holder, "destination": received} if received else None
-    held["carried"] = {"went_to": "", "work_reply": True,
-                       **({owner_held_state.REPLY_RECEIPT: receipt} if receipt else {})}
-
-
 def inject_relay(ctx, entry: dict, messages: list) -> list:
     """Only exact owner rows enter the owner corpus, carried from the teller (no reply owed); the note has its
     own voice. My human's direct Reply to this work (``work_reply``) is owed and held with that fact, so the tree
@@ -739,7 +716,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
             mark_press_arrival(ctx, messages[-1])
         delivered.add(index)
         if addressed and ctx is not None:
-            _record_reply_receipt(ctx, row, address, root, source_root)
+            owner_held_state.record_reply_receipt(ctx, held_owner_messages(ctx).get(address), row, root, source_root)
     note = str(entry.get("text") or "")
     relay = entry["relay"]
     if addressed:

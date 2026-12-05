@@ -777,6 +777,19 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
     return {**agreed, **exact}, attached, quoted, peers
 
 
+def _captured_owner_corpus(result, container, gaps) -> list:
+    """Read the retained capture and report its section gaps before comparing corpus identities."""
+    malformed = "retained_owner_corpus_malformed"
+    evidence = container(result, "review_evidence", dict, malformed)
+    inputs = container(evidence, "task_inputs", dict, malformed)
+    unavailable = container(inputs, "unavailable_sections", list, malformed)
+    if any(not isinstance(section, str) for section in unavailable):
+        gaps.append(malformed)
+    if "owner_requirements_and_decisions" in unavailable:
+        gaps.append("owner_corpus_capture_unavailable")
+    return container(inputs, "owner_requirements_and_decisions", list, malformed)
+
+
 def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict[str, Any]:
     """The predecessor's owner sources, authored note pointer and peer context, apart.
 
@@ -1054,15 +1067,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     # rules; an exact mailbox row outranks its projection (a rendered row's words, a
     # late answer's frame of that typed row or a pre-``words`` rendering: no rival text),
     # and the chat row its delivered copy verified is shown beside it (``delivered``), never adopted as its identity.
-    evidence = container(result, "review_evidence", dict, "retained_owner_corpus_malformed")
-    inputs = container(evidence, "task_inputs", dict, "retained_owner_corpus_malformed")
-    unavailable = container(inputs, "unavailable_sections", list, "retained_owner_corpus_malformed")
-    if any(not isinstance(section, str) for section in unavailable):
-        gaps.append("retained_owner_corpus_malformed")
-    if "owner_requirements_and_decisions" in unavailable:
-        gaps.append("owner_corpus_capture_unavailable")
-    corpus_pass(container(inputs, "owner_requirements_and_decisions", list, "retained_owner_corpus_malformed"),
-                "retained_owner_corpus_row_malformed")
+    corpus_pass(_captured_owner_corpus(result, container, gaps), "retained_owner_corpus_row_malformed")
     export = next((str(row["path"]) for row in result.get("artifacts") or [] if isinstance(row, dict)
                    and row.get("kind") == "memory_export" and pathlib.Path(str(row.get("path") or "")).is_file()), "")
     from ouroboros.task_custody import task_artifact_stores

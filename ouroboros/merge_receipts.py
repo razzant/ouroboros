@@ -61,7 +61,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import review_ledger
 from ouroboros.review_state import review_participation
-from ouroboros.review_doctrine import public_commit_landings
+from ouroboros.review_doctrine import latest_review_revision, public_commit_landings
 from ouroboros.review_execution_projection import commit_preflight_fact, commit_preflight_words
 from ouroboros.review_projection import merge_panel_words, panel_observations
 from ouroboros.utils import utc_now_iso
@@ -987,7 +987,7 @@ def project_history_rows(drive_root: Any, rows: List[Dict[str, Any]], receipts_o
 
 
 def _later_review(drive_root: Any, receipt: Dict[str, Any]) -> Dict[str, Any]:
-    """The named record's newer revision and, on FAIL, an exact saved reviewer report for the existing reader."""
+    """The named record's latest revision since the receipt no note names and, on FAIL, a saved reviewer report."""
     frozen = (receipt.get("review") or {}).get("record") or {}
     if ((receipt.get("outcome") or {}).get("status") != "merged" or not frozen.get("record_id")
             or (frozen.get("state") == "settled" and (frozen.get("verdict") or {}).get("aggregate") == "FAIL")):
@@ -998,9 +998,9 @@ def _later_review(drive_root: Any, receipt: Dict[str, Any]) -> Dict[str, Any]:
         return {}
     before, after = frozen.get("revision"), current.get("revision")
     if (current.get("record_id") != frozen["record_id"] or type(before) is not int or type(after) is not int
-            or after <= before):
+            or (reviewed := latest_review_revision(current, before)) is None):
         return {}
-    evidence = {"kind": "merge_review", "record_id": current["record_id"], "revision": after,
+    evidence = {"kind": "merge_review", "record_id": current["record_id"], "revision": reviewed,
                 "verdict": (current.get("verdict") or {}).get("aggregate") if current.get("state") == "settled" else ""}
     if evidence["verdict"] != "FAIL":
         return evidence

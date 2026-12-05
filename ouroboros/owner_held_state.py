@@ -19,6 +19,13 @@ def uncarried(row) -> dict:
             if key != DIRECT and not (key == "carried" and isinstance(value, dict))}
 
 
+def held_copy(row, root):
+    """Copy a held row by value and keep the root that supplied its physical source."""
+    from ouroboros.place_arrivals import SourceProjection
+    body = row.source_body if isinstance(row, SourceProjection) else row
+    return {**copy.deepcopy(body), "_owner_source_root": str(root) if root else ""}
+
+
 def owner_source_row(row) -> dict:
     """The held row before local carriage, Reply annotations or corpus reconstruction facts."""
     from ouroboros.place_arrivals import SourceProjection
@@ -83,6 +90,23 @@ def is_addressed(fact) -> bool:
 def _reply_receipt(fact) -> dict:
     found = fact.get(REPLY_RECEIPT) if is_addressed(fact) and fact.get("work_reply") is True else None
     return found if isinstance(found, dict) else {}
+
+
+def record_reply_receipt(ctx, held, row, root, source_root) -> None:
+    """Keep where this holder first included the exact Reply beside its held row, not in the source or ACK."""
+    from ouroboros.work_reply import received_place
+
+    if not (isinstance(held, dict) and owner_row_identity(held) == owner_row_identity(row)
+            and held.get("_owner_source_root") == str(source_root or "")):
+        return
+    holder = str(getattr(ctx, "task_id", "") or "")
+    previous = held.get("carried")
+    receipt = previous.get(REPLY_RECEIPT) if is_addressed(previous) else None
+    if not (isinstance(receipt, dict) and receipt.get("holder") == holder):
+        received = received_place(root, holder) if holder and root is not None and str(source_root) == str(root) else None
+        receipt = {"holder": holder, "destination": received} if received else None
+    held["carried"] = {"went_to": "", "work_reply": True,
+                       **({REPLY_RECEIPT: receipt} if receipt else {})}
 
 
 def transferred_reply_rows(rows, predecessor: str, successor: str, root) -> dict:

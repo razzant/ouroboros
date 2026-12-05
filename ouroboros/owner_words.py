@@ -651,8 +651,8 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
     their assignment. A rebuilt card reference keeps its note."""
     from ouroboros.review_evidence_sections import _owner_content_projection
 
-    directives = [dict(row) for row in getattr(ctx, "_owner_directives", None) or [] if isinstance(row, dict)]
-    owner = [row for row in directives if row.get("source") in OWNER_SOURCES]
+    owner = [dict(row) for row in getattr(ctx, "_owner_directives", None) or []
+             if isinstance(row, dict) and row.get("source") in OWNER_SOURCES]
     metadata = _ctx_metadata(ctx)
     # The run's own door row is the first it recorded itself; a door row carried into it is carried words.
     door = next((row for row in owner if row.get("source") == "initial_user" and not row.get("carried")), None)
@@ -680,7 +680,7 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
             first["attachments"] = snapshot["attachments"]
         rows = [first, *(row for row in rest if row is not current)]
     else:
-        rows = [*([door] if door is not None and not source_text else []), *rest]
+        rows = [door, *rest] if door is not None else rest
     rows = [{**row, "content": _owner_content_projection(row.get("content"))} for row in rows]
     kept = {ref: row for row in rows for ref in source_refs(row)}  # each copy, by identity: never words or the run's record
     for held in _mapping(getattr(ctx, "_held_owner_messages", None)).values():
@@ -1588,9 +1588,8 @@ def work_words_text(ctx: Any, *, audience: str = "reviewer") -> str:
 
 def owner_words_text(ctx: Any, *, audience: str = "reviewer") -> str:
     """``work_words_text``, then the schedule text the run holds (``render_schedule_text``)."""
-    words = work_words_text(ctx, audience=audience)
-    schedule = render_schedule_text(schedule_items(ctx), audience=audience)
-    return "\n\n".join(part for part in (words, schedule) if part)
+    parts = (work_words_text(ctx, audience=audience), render_schedule_text(schedule_items(ctx), audience=audience))
+    return "\n\n".join(part for part in parts if part)
 
 
 def reviewer_words_material() -> list:

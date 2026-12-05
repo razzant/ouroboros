@@ -123,7 +123,7 @@ class MCPServerConfig:
     secret_values: tuple[str, ...] = field(default=(), repr=False)
     configuration_warnings: tuple[str, ...] = ()
     headers: Dict[str, str] = field(default_factory=dict, repr=False)
-    # Owner pin: call schemas from task start in every request; otherwise loaded on demand (the map lists it).
+    # Owner pin: ask for call schemas from task start (Low/Max; grants and model limits apply), else on demand via the map.
     schemas_at_start: bool = False
     # stdio only: a task loop's calls share one session (mcp_task_session); listings stay per call.
     task_session: bool = False

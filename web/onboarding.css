@@ -1372,6 +1372,8 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio):focus {
 .skills-starter-words strong { margin-right: 4px; color: var(--text-primary); font-size: var(--type-body); font-weight: 600; }
 .skills-starter-pitch { color: var(--text-meta); }
 .skills-starter-needs { color: var(--text-secondary); white-space: nowrap; }
+/* A tick whose source changed under it asks for the owner's attention in words, on its own line (amber's ink). */
+.skills-starter-recheck { display: block; color: var(--status-warn-fg); font-weight: 500; }
 /* A row's whole prerequisite sentence, read out in place of its few-word mark. */
 .skills-starter-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .skills-starter-skill { position: relative; }

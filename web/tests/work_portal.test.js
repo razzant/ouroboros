@@ -1248,6 +1248,41 @@ test('the completion row carries the root\'s closing sentence to its portal; wit
     } finally { f.close(); }
 });
 
+// The start row names the work as it was then. What it is called since, a live `task_named` says once; after a reload only
+// the completion row's own `task_name` does. The portal is headed alike both ways, and its closing words are said once.
+for (const reloaded of [false, true]) for (const [words, named, head, beside] of [
+    [{ task_name: 'Проверка завершена.', wake_summary: 'Проверка завершена.', named_by_summary: true }, 'Проверка завершена.',
+        'Проверка завершена.', ''],
+    [{ task_name: `${'a'.repeat(79)}…`, wake_summary: `${'a'.repeat(90)}.`, named_by_summary: true }, `${'a'.repeat(90)}.`,
+        `${'a'.repeat(90)}.`, ''],
+    [{ task_name: 'Проверил оба формата, в т.', wake_summary: 'Проверил оба формата, в т.', named_by_summary: true,
+        wake_line: 'Проверил оба формата, в т. ч. таблицы.' }, 'Проверил оба формата, в т.', 'Проверил оба формата, в т. ч. таблицы.', ''],
+    [{ task_name: 'Weekly report', wake_summary: 'Проверил оба формата, в т.', wake_line: 'Проверил оба формата, в т. ч. таблицы.' },
+        'Weekly report', 'Weekly report', 'Проверил оба формата, в т. ч. таблицы.'],
+]) test(`a portal's completion row names it and its words are said once (${reloaded ? 'after a reload' : 'live'}: ${head.slice(0, 24)})`, async () => {
+    const row = (system_type, ts, extra) => ({ role: 'system', system_type, chat_id: 1, task_id: 'w-8', project_id: 'p-1',
+        project_name: 'Audit', ts, history_id: `h-${ts}`, ...extra });
+    const started = row('project_started', '2026-10-10T12:00:00Z', { task_name: 'Таблицы', text: 'Audit › Таблицы · Started' });
+    const completed = row('project_completion_summary', '2026-10-10T13:00:00Z', { ...words, text: 'Audit › Export · Done', status: 'completed',
+        outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' } } });
+    const f = fixture({ history: reloaded ? [started, completed] : [] });
+    try {
+        if (reloaded) await f.instance.refreshHistory({ revision: 1 });
+        else {
+            f.frame({ ...started, content: started.text });
+            assert.equal(f.part('w-8', 'live-title').textContent, 'Таблицы', 'as the work was named at its start');
+            f.emit('task_named', { task_id: 'w-8', suggested_name: named });
+            f.frame({ ...completed, content: completed.text });
+        }
+        await settle();
+        assert.equal(f.card('w-8').dataset.portal, '1');
+        assert.equal(f.part('w-8', 'live-phase').textContent, 'Done');
+        assert.deepEqual([f.part('w-8', 'live-title').textContent, f.part('w-8', 'live-activity').textContent], [head, beside]);
+        assert.equal(shownName(f.card('w-8')), 'Audit', 'its Project reference follows the head');
+        assert.ok(!f.reads.includes('w-8'), 'the row says it: no record read');
+    } finally { f.close(); }
+});
+
 test('Main only: a Project room\'s portals bind nothing and read nothing', () => {
     const records = new Map([['w-1', { groupId: 'w-1', root: { dataset: {}, isConnected: true } }]]);
     const calls = [];
