@@ -971,8 +971,8 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             raise ClaudexorUnavailable("malformed_response", "run start returned no handle")
         return body
 
-    def get_run(self, run_id: str, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
-        body = self._request("GET", f"/v2/runs/{run_id}", timeout_sec=timeout_sec)
+    def get_run(self, run_id: str, *, timeout_sec: Optional[float] = None, timeline_facts: bool = False) -> Dict[str, Any]:
+        body = self._request("GET", f"/v2/runs/{run_id}{self.TIMELINE_FACTS_QUERY if timeline_facts else ''}", timeout_sec=timeout_sec)
         return body if isinstance(body, dict) else {}
 
     def open_run_events(self, run_id: str, after_seq: int, timeout_sec: float) -> Any:

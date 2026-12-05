@@ -331,8 +331,9 @@ def _work_gateway_class():
 
         engine_ref: Optional[dict] = None
 
-        def get_run(self, run_id: str, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
-            detail = super().get_run(run_id, timeout_sec=timeout_sec)
+        def get_run(self, run_id: str, *, timeout_sec: Optional[float] = None,
+                    timeline_facts: bool = False) -> Dict[str, Any]:
+            detail = super().get_run(run_id, timeout_sec=timeout_sec, timeline_facts=timeline_facts)
             summary = detail.get("summary") if isinstance(detail, dict) else None
             if isinstance(summary, dict) and "runDir" in summary:
                 detail["summary"] = {**{k: v for k, v in summary.items() if k != "runDir"},
