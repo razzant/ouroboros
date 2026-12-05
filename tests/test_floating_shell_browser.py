@@ -1,6 +1,7 @@
 """Approved floating shell on the real SPA, with isolated HTTP/WS fixture data."""
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from ouroboros.consciousness_view import describe_consciousness_state
 from tests.test_design_system_gate_browser import open_nav
-from tests.test_room_work_browser import PROJECT, Transport, activity, progress, reading
+from tests.test_room_work_browser import OTHER_PROJECT, PROJECT, Transport, activity, progress, reading
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture, subscription_ui as subscription_ui
 from tests.test_window_chrome_browser import record
 
@@ -429,6 +430,495 @@ def test_floating_headers_gap_notice_and_immediate_selection(shell_ui, tmp_path,
         assert page.locator("#project-panel .rw-trigger").evaluate("el => el === document.activeElement")
     finally:
         page.close()
+
+
+def _addressed(chat_id, room):
+    """Rows with durable addresses, so each answer carries its action strip (Reply, Copy); answers of every length put
+    their actions at many places across the room."""
+    rows = []
+    for index in range(32):
+        for second, role in ((0, "user"), (30, "assistant")):
+            ts = f"2026-10-14T09:{index:02d}:{second:02d}Z"
+            text = (f"{room} question {index}?" if role == "user"
+                    else f"{room} answer {index}. " + "n" * (2 * index))
+            rows.append({"role": role, "text": text, "content": text, "ts": ts, "chat_id": chat_id,
+                         "history_id": f"{room}-{index}-{second}", "row_address": f"row:{chat_id}@{ts}#{index:02d}{second:02d}aaaaaaaa"})
+    return rows
+
+
+# The room's bar and its feed; `lift` lifts the bar's strip (the case without it). The capsule row ends at the lower
+# side of the bar's visible capsules, read from their own boxes (page_header.js names the same set).
+ROOM_BAR = """([room, lift]) => {
+    const scope = room === 'project' ? document.querySelector('#project-panel') : document.querySelector('#page-chat');
+    const bar = scope.querySelector(room === 'project' ? '.project-panel-bar' : '.chat-page-header');
+    let style = document.getElementById('lift-bar-strip');
+    if (!style) { style = document.createElement('style'); style.id = 'lift-bar-strip'; document.head.append(style); }
+    style.textContent = lift ? ':is(.chat-page-header, .project-panel-bar)::after { content: none !important; }' : '';
+    const strip = getComputedStyle(bar, '::after');
+    return { top: bar.getBoundingClientRect().top, bottom: bar.getBoundingClientRect().bottom,
+        capsules: Math.max(...[...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill')]
+            .filter((c) => c.getClientRects().length && !c.closest('.rw-surface, .cx-shade')).map((c) => c.getBoundingClientRect().bottom)),
+        strip: strip.content, strip_height: parseFloat(strip.height) };
+}"""
+# Scrolls the feed until a message's action (Reply, Copy and the like) has its middle `dy` px below the capsule row's
+# lower side (negative: inside the row) and returns a point on it, between two of the bar's capsules (in a gap of the
+# row, clear of both by a finger's reach where the pointer is coarse), where a press would reach the action: the gaps
+# are read from the capsules' own boxes, so the point does not hang on where a caption happens to put one. Each `dys`
+# offset is tried on the newest actions first; null when no action crosses a gap.
+EXPOSE = """async ([room, dys]) => {
+    const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const scope = room === 'project' ? document.querySelector('#project-panel') : document.querySelector('#page-chat');
+    const feed = scope.querySelector('.chat-messages, #chat-messages');
+    const bar = scope.querySelector(room === 'project' ? '.project-panel-bar' : '.chat-page-header');
+    const edge = bar.querySelector(':scope > .room-edge[data-edge="tint"]').getBoundingClientRect().bottom;
+    const capsules = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill, .app-page-title-row')]
+        .filter((c) => c.getClientRects().length).map((c) => c.getBoundingClientRect()).sort((a, b) => a.left - b.left);
+    const reach = matchMedia('(pointer: coarse)').matches ? 8 : 0;
+    const gaps = [];
+    let end = bar.getBoundingClientRect().left;
+    for (const c of capsules) { if (c.left - end > 2 * reach + 1) gaps.push([end + reach, c.left - reach]); end = Math.max(end, c.right); }
+    if (bar.getBoundingClientRect().right - end > 2 * reach + 1) gaps.push([end + reach, bar.getBoundingClientRect().right - reach]);
+    const actions = [...feed.querySelectorAll(':is(.chat-message-actions, .system-message-actions) button')].reverse();
+    for (const dy of dys) for (const action of actions) {
+        if (!action.getClientRects().length) continue;
+        let r = action.getBoundingClientRect();
+        const crossing = gaps.find(([a, b]) => r.left + 2 < b && a < r.right - 2);
+        if (!crossing) continue;
+        feed.scrollTop += r.top + r.height / 2 - (edge + dy);
+        await frames();  // a row asleep off screen (chat_row_sleep.js) wakes for hit testing at the next frame
+        r = action.getBoundingClientRect();
+        const y = r.top + r.height / 2;
+        if (Math.abs(y - (edge + dy)) > 1) continue;
+        const x = (Math.max(r.left + 2, crossing[0]) + Math.min(r.right - 2, crossing[1])) / 2;
+        if (action.contains(document.elementFromPoint(x, y))) return { x, y, name: action.className };
+    }
+    return null;
+}"""
+# Every press a feed control receives is recorded and stopped there (a probe of what a real press reaches).
+PRESSES = """() => { window.__feedPresses = []; document.addEventListener('click', (event) => {
+    const control = event.target instanceof Element ? event.target.closest('button, a[href], [role="button"]') : null;
+    if (!control || !control.closest('.chat-messages, #chat-messages')) return;
+    window.__feedPresses.push(control.className); event.preventDefault(); event.stopPropagation(); }, true); }"""
+TAKEN = "() => window.__feedPresses.splice(0).length"
+AT = """([x, y]) => { const at = document.elementFromPoint(x, y);
+    return { feed: Boolean(at?.closest('.chat-messages, #chat-messages')), bar: Boolean(at?.closest('.chat-page-header, .project-panel-bar')) }; }"""
+# Every focus the keyboard lands on inside the feed, and how far it stands below the bar.
+FOCUS = """(room) => { const scope = room === 'project' ? document.querySelector('#project-panel') : document.querySelector('#page-chat');
+    const el = document.activeElement, feed = scope.querySelector('.chat-messages, #chat-messages');
+    if (!feed.contains(el)) return null;
+    const bar = scope.querySelector(room === 'project' ? '.project-panel-bar' : '.chat-page-header').getBoundingClientRect();
+    return { name: el.className || el.localName, below: el.getBoundingClientRect().top - bar.bottom }; }"""
+
+
+NOON = datetime(2026, 12, 3, 12, 15, tzinfo=timezone.utc)
+
+
+# A phone's Project bar leaves 8 px between its capsules, where a finger's press snaps onto a capsule anyway: its narrow
+# room is pressed with a mouse (a narrow browser window), whose press lands where it is aimed.
+@pytest.mark.parametrize("width,room,host,touch", [(1100, "main", "", False), (1440, "project", "", False),
+                                                  (390, "main", "", True), (390, "project", "", False),
+                                                  (390, "main", "typing", True), (390, "main", "telegram", True)])
+def test_the_room_bar_takes_presses_across_its_capsule_row(shell_ui, width, room, host, touch):
+    """A message's actions scrolled behind the room's bar show between its capsules but do not act there: the bar's
+    strip takes a real press (a mouse on a desk, a finger on a phone) across the capsule row on every surface, down to
+    the capsules' lower side and no further, so a control just below it keeps its press and a capsule its own. The
+    keyboard never leaves a focused feed control behind the bar, and a wheel over the feed scrolls it (DESIGN "A room's
+    edges")."""
+    page = shell_ui["new_page"](viewport={"width": width, "height": 844}, has_touch=touch, timezone_id="UTC")
+    transport = Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project")})
+    # One clock and one next wake, so the consciousness chip says the same words at any hour the suite runs (a wake on
+    # the next day adds its date and widens the chip).
+    page.clock.set_fixed_time(NOON)
+    census = transport.body
+    transport.body = lambda **kwargs: {**census(**kwargs), "bg_consciousness_state": describe_consciousness_state(
+        {"next_wake_at": (NOON + timedelta(hours=1)).isoformat()}, True)}
+    page.add_init_script(f"({PRESSES})()")
+    facts = {"engine": shell_ui["engine"], "width": width, "room": room, "host": host, "touch": touch}
+    feed = "#project-panel .chat-messages" if room == "project" else "#chat-messages"
+    press = page.touchscreen.tap if touch else page.mouse.click
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-input")
+        if room == "project" and width >= 720:
+            # A docked Project as wide as the owner drags it, so its bar has room between its capsules.
+            page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
+        if room == "project":
+            page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
+            page.wait_for_selector("#project-panel.open .rw-trigger")
+        page.wait_for_selector(f"{feed} .chat-message-reply")
+        if host == "typing":
+            page.evaluate("() => document.body.classList.add('keyboard-open')")
+        if host == "telegram":
+            page.evaluate("""() => { const h = document.documentElement; h.dataset.telegramFullscreen = 'active';
+                h.style.setProperty('--tg-safe-area-inset-top', '47px'); h.style.setProperty('--tg-content-safe-area-inset-top', '46px'); }""")
+        page.wait_for_timeout(500)
+        facts["bar"] = page.evaluate(ROOM_BAR, [room, False])
+        # A Reply between the capsules, where a press would reach it were the strip lifted.
+        page.evaluate(ROOM_BAR, [room, True])
+        point = page.evaluate(EXPOSE, [room, [-6, -12, -18, -3]])
+        page.evaluate(ROOM_BAR, [room, False])
+        facts["point"] = point
+        assert point, ("the case: a message's action between the capsules", facts)
+        # With the strip the press is the bar's.
+        facts["at"] = page.evaluate(AT, [point["x"], point["y"]])
+        press(point["x"], point["y"])
+        page.wait_for_timeout(250)
+        facts["held"] = page.evaluate(TAKEN)
+        # The case: the same press with the strip lifted reaches the message's action.
+        page.evaluate(ROOM_BAR, [room, True])
+        press(point["x"], point["y"])
+        page.wait_for_timeout(250)
+        facts["lifted"] = page.evaluate(TAKEN)
+        page.evaluate(ROOM_BAR, [room, False])
+        # Just below the capsule row the feed is the feed's.
+        below = page.evaluate(EXPOSE, [room, [3]])
+        facts["below"] = below
+        if below:
+            press(below["x"], below["y"])
+            page.wait_for_timeout(250)
+            facts["below_taken"] = page.evaluate(TAKEN)
+        # The keyboard: back through the feed's controls from the newest, then forward again.
+        page.evaluate(f"() => {{ const f = document.querySelector('{feed}'); f.scrollTop = f.scrollHeight; }}")
+        page.locator(f"{feed} .chat-message-reply").last.focus()
+        landings = []
+        # WebKit's Tab reaches buttons with Option held, as Safari's does.
+        step = "Alt+Tab" if shell_ui["engine"] == "webkit" else "Tab"
+        for key in [f"Shift+{step}"] * 14 + [step] * 6:
+            page.keyboard.press(key)
+            landing = page.evaluate(FOCUS, room)
+            if landing:
+                landings.append(landing)
+        facts["focus"] = landings
+        if width >= 720:
+            top = page.evaluate(f"() => {{ const f = document.querySelector('{feed}'); f.scrollTop = f.scrollHeight; return f.scrollTop; }}")
+            box = page.locator(feed).bounding_box()
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page.mouse.wheel(0, -300)
+            page.wait_for_timeout(300)
+            facts["wheel"] = top - page.evaluate(f"() => document.querySelector('{feed}').scrollTop")
+        # A capsule still takes its own press: the status capsule opens the room's list, and Escape closes it.
+        scope = "#project-panel" if room == "project" else "#page-chat"
+        trigger = page.locator(f"{scope} .rw-trigger").bounding_box()
+        press(trigger["x"] + trigger["width"] / 2, trigger["y"] + trigger["height"] / 2)
+        page.wait_for_selector(f"{scope} .rw-shade:not(.cx-shade):not([hidden])")
+        facts["capsule_opened"] = True
+        page.keyboard.press("Escape")
+        page.wait_for_selector(f"{scope} .rw-shade:not(.cx-shade)", state="hidden")
+        facts["capsule_closed"] = True
+    finally:
+        record(f"room-bar-row-{room}-{host or 'plain'}-{width}-{shell_ui['engine']}", facts)
+        page.close()
+    bar = facts["bar"]
+    assert bar["strip"] not in ("none", "normal"), facts
+    assert abs(bar["top"] + bar["strip_height"] - bar["capsules"]) <= 0.5, ("down to the capsules' lower side", facts)
+    assert facts["lifted"] == 1, ("the case: without the strip the press acts on the feed", facts)
+    assert facts["at"] == {"feed": False, "bar": True} and facts["held"] == 0, ("the bar takes the press", facts)
+    if bar["bottom"] - bar["capsules"] >= 3:
+        assert facts["below"] and facts["below_taken"] == 1, ("a control just below the capsules keeps its press", facts)
+    assert len(facts["focus"]) >= 6, ("the case: the keyboard walks the feed", facts)
+    assert all(landing["below"] >= -0.5 for landing in facts["focus"]), ("no focus behind the bar", facts)
+    if width >= 720:
+        assert facts["wheel"] > 50, ("a wheel over the feed scrolls it", facts)
+    assert facts["capsule_opened"] and facts["capsule_closed"], ("a capsule opens its list and it closes", facts)
+
+
+# Where the keyboard's focus lands in Main's feed: whether the focused control is the topmost thing at its own middle
+# (what covers it otherwise: the bar, the composer, the floating Scroll to latest), the feed's scroll and the button.
+LANDED = """() => { const el = document.activeElement, feed = document.getElementById('chat-messages');
+    if (!feed.contains(el)) return null;
+    const r = el.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    const cover = at?.closest('.chat-scroll-bottom-btn') ? 'scroll to latest' : at?.closest('#chat-input-area') ? 'composer'
+        : at?.closest('.chat-page-header') ? 'bar' : at?.outerHTML?.slice(0, 80) || null;
+    return { name: el.className, top: r.top, bottom: r.bottom, own: el.contains(at), cover: el.contains(at) ? null : cover,
+        scroll: feed.scrollTop, latest: Boolean(document.querySelector('#page-chat .chat-scroll-bottom-btn.visible')) }; }"""
+
+
+@pytest.mark.parametrize("width,height,touch", [(844, 300, False), (390, 844, True)], ids=["short-desk", "phone-touch"])
+def test_keyboard_focus_lands_clear_of_the_bar_and_the_composer_in_a_short_room(shell_ui, width, height, touch):
+    """In a short room (a small window, or the room magnification leaves) the keyboard walks a message's actions back
+    and forth: the feed scrolls each focused control clear of what floats over both ends of the reading area (its bar
+    above; the composer and the Scroll to latest button below), so the control the keyboard reached is the one at its
+    own middle (DESIGN "A room's edges"). On a phone by touch ↓ is the finger's 44 px and floats above the composer's
+    capsule row: it stays clear too (a keyboard on a phone: an external one, Switch Control)."""
+    page = shell_ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
+    Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main")})
+    facts = {"engine": shell_ui["engine"], "landings": []}
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        page.wait_for_timeout(500)
+        # The reader has scrolled back by a wheel, so Scroll to latest stands over the feed's lower end.
+        box = page.locator("#chat-messages").bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.wheel(0, -400)
+        page.wait_for_selector("#page-chat .chat-scroll-bottom-btn.visible")
+        # Where the feed's end reserve begins for focus, against the top of the composer and of ↓ over it.
+        facts["reserve"] = page.evaluate("""() => { const feed = document.getElementById('chat-messages');
+            const line = feed.getBoundingClientRect().bottom - parseFloat(getComputedStyle(feed).scrollPaddingBottom);
+            const top = (sel) => document.querySelector(sel).getBoundingClientRect().top;
+            return { line, button: top('#page-chat .chat-scroll-bottom-btn'), composer: top('#chat-input-area') }; }""")
+        page.locator("#chat-messages .chat-message-reply").nth(14).focus()
+        # WebKit's Tab reaches buttons with Option held, as Safari's does.
+        step = "Alt+Tab" if shell_ui["engine"] == "webkit" else "Tab"
+        for key in [f"Shift+{step}"] * 15 + [step] * 31:
+            page.keyboard.press(key)
+            landing = page.evaluate(LANDED)
+            if landing:
+                facts["landings"].append({**landing, "key": key})
+    finally:
+        record(f"room-focus-short-{width}-{shell_ui['engine']}", facts)
+        page.close()
+    landings = facts["landings"]
+    back = [each["scroll"] for each in landings if each["key"].startswith("Shift")]
+    forth = [each["scroll"] for each in landings if not each["key"].startswith("Shift")]
+    assert len(landings) >= 30 and any(each["latest"] for each in landings), ("the case: a walk with the button shown", facts)
+    assert min(back) < back[0] and max(forth) > min(back), ("the case: the walk scrolls to both ends", facts)
+    assert [each for each in landings if not each["own"]] == [], ("every focused control is the one at its middle", facts)
+    reserve = facts["reserve"]
+    assert reserve["line"] <= min(reserve["button"], reserve["composer"]) + 0.5, ("the end reserve clears ↓ and the composer", facts)
+
+
+# A file dragged over a gap of a room's bar, where its strip takes the pointer: each drag event on the element there
+# (whether the page cancelled it), the rooms whose input area shows the drop state, and each room's staged files.
+BAR_DROP = """([scope, barSel]) => {
+    const bar = document.querySelector(scope).querySelector(barSel), b = bar.getBoundingClientRect();
+    const caps = [...bar.querySelectorAll('.chat-header-btn, .cx-chip, .rw-trigger, .shell-icon-control, .chat-budget-pill')]
+        .filter((c) => c.getClientRects().length).map((c) => c.getBoundingClientRect());
+    const y = (Math.min(...caps.map((c) => c.top)) + Math.max(...caps.map((c) => c.bottom))) / 2;
+    let x = null, at = null;
+    for (let px = b.left + 4; px < b.right - 4 && at !== bar; px += 4) { x = px; at = document.elementFromPoint(px, y); }
+    if (at !== bar) return null;
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }));
+    const fire = (type) => { const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
+        clientX: x, clientY: y }); at.dispatchEvent(event); return event.defaultPrevented; };
+    const rooms = () => [...document.querySelectorAll('#page-chat, .chat-instance-panel')];
+    const enter = fire('dragenter'), over = fire('dragover');
+    const active = rooms().filter((r) => r.querySelector('.drag-active')).map((r) => r.id);
+    const drop = fire('drop');
+    return { enter, over, drop, active, rooms: Object.fromEntries(rooms().map((r) => [r.id,
+        { hidden: r.hidden, staged: r.querySelectorAll('.attach-badge').length }])) };
+}"""
+
+
+def test_a_file_dropped_on_a_rooms_bar_is_staged_in_the_room_shown(shell_ui):
+    """The bar's strip takes the pointer across its capsule row, so a file dragged over a gap of the bar reaches the
+    room it stands for: the drop state shows, the drop is the page's own (never the browser's, which would open the
+    file), and the file is staged in the room shown. A Project's bar stands beside its page in the panel, which keeps
+    other Project rooms hidden there: only the room shown takes it; Main's bar stands in Main's page, as before."""
+    page = shell_ui["new_page"](viewport={"width": 1440, "height": 844}, has_touch=False)
+    Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project"),
+                                                              43: _addressed(43, "Other")})
+    facts = {"engine": shell_ui["engine"]}
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-input")
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        facts["main"] = page.evaluate(BAR_DROP, ["#page-chat", ".chat-page-header"])  # before a Project docks beside it
+        page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
+        for project in (PROJECT, OTHER_PROJECT):
+            page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", project)
+            page.wait_for_selector("#project-panel.open .rw-trigger:not([hidden])")
+        page.wait_for_timeout(500)
+        facts["project"] = page.evaluate(BAR_DROP, ["#project-panel", ".project-panel-bar"])
+        # A status line in the Project room moves the feed's first row up under it; focus follows the same top.
+        facts["top"] = page.evaluate("""() => { const room = document.querySelector('#project-panel .chat-instance-panel:not([hidden])');
+            const feed = room.querySelector('.chat-messages'), read = () => { const s = getComputedStyle(feed);
+                return [s.paddingTop, s.scrollPaddingTop]; };
+            const plain = read(); room.querySelector('.chat-panel-statusbar').textContent = 'Remote session is reconnecting.';
+            return { plain, status: read() }; }""")
+    finally:
+        record(f"room-bar-drop-{shell_ui['engine']}", facts)
+        page.close()
+    project, main = facts["project"], facts["main"]
+    assert project and main, ("the case: a gap of each bar where its strip takes the pointer", facts)
+    panels = {room: each for room, each in project["rooms"].items() if room != "page-chat"}
+    shown = [room for room, each in panels.items() if not each["hidden"]]
+    assert len(shown) == 1 and len(panels) >= 2, ("the case: one Project room shown, another kept hidden", facts)
+    assert project["enter"] and project["over"] and project["drop"], ("the drop is the page's own", facts)
+    assert project["active"] == shown, ("the drop state shows in the room shown, only there", facts)
+    assert {room: each["staged"] for room, each in panels.items()} == {room: int(room in shown) for room in panels}, (
+        "the file is staged in the room shown, never in a hidden one", facts)
+    assert project["rooms"]["page-chat"]["staged"] == 1, ("Main keeps only its own drop", facts)
+    assert main["enter"] and main["over"] and main["drop"] and main["active"] == ["page-chat"], ("Main as before", facts)
+    assert main["rooms"]["page-chat"]["staged"] == 1, ("Main stages its own drop", facts)
+    top = facts["top"]
+    assert top["plain"][0] == top["plain"][1] and top["status"][0] == top["status"][1], ("focus clears the feed's own top", facts)
+    assert top["status"][0] != top["plain"][0], ("the case: a status line moves the feed's top", facts)
+
+
+# A file released over the Project bar as its room leaves: armed on a gap of the settled bar, it waits for the moment
+# that room is away (to Main: inert, not yet hidden, while the panel slides; replaced by another Project: hidden at
+# once, the bar staying) and drops at that point on whatever the pointer reaches then. Each room's staged files and drop
+# state, the element reached, and whether the drop was cancelled.
+EXIT_DROP = """async ([leave, follow]) => {
+    const panel = document.querySelector('#project-panel'), bar = panel.querySelector('.project-panel-bar');
+    const caps = bar.querySelector('.rw-trigger:not([hidden])').getBoundingClientRect(), b = bar.getBoundingClientRect();
+    const y = caps.top + caps.height / 2;
+    let x = null;
+    for (let px = b.left + 4; px < b.right - 4 && x === null; px += 4) if (document.elementFromPoint(px, y) === bar) x = px;
+    if (x === null) return null;
+    const outgoing = panel.querySelector('.chat-instance-panel:not([hidden])');
+    const away = () => (follow ? outgoing.hidden : outgoing.inert && !outgoing.hidden);
+    const exiting = new Promise((resolve) => { const start = performance.now(); const look = () => (away() ? resolve(true)
+        : performance.now() - start > 3000 ? resolve(false) : requestAnimationFrame(look)); requestAnimationFrame(look); });
+    if (follow) window.dispatchEvent(new CustomEvent('ouro:open-project', { detail: { project: follow } }));
+    else document.querySelector(leave).click();
+    if (!await exiting) return { during: { inert: outgoing.inert, hidden: outgoing.hidden } };
+    // Where the bar still stands as the panel moves: the gap it shows now, else the one armed on the settled bar.
+    const now = bar.getBoundingClientRect();
+    for (let px = Math.max(0, now.left + 4); px < Math.min(innerWidth, now.right - 4); px += 4) {
+        if (document.elementFromPoint(px, y) === bar) { x = px; break; }
+    }
+    const at = document.elementFromPoint(x, y), transfer = new DataTransfer();
+    transfer.items.add(new File(['dropped'], 'during-exit.txt', { type: 'text/plain' }));
+    const fire = (type) => { const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer,
+        clientX: x, clientY: y }); at.dispatchEvent(event); return event.defaultPrevented; };
+    const cancelled = ['dragenter', 'dragover', 'drop'].map(fire);
+    const rooms = [...document.querySelectorAll('#page-chat, .chat-instance-panel')];
+    return { during: { inert: outgoing.inert, hidden: outgoing.hidden }, outgoing: outgoing.id,
+        reached: at.closest('#page-chat, .chat-instance-panel, .project-panel-bar')?.id || at.className, cancelled,
+        rooms: Object.fromEntries(rooms.map((r) => [r.id, { staged: r.querySelectorAll('.attach-badge').length,
+            armed: Boolean(r.querySelector('.drag-active')) }])) };
+}"""
+
+
+@pytest.mark.parametrize("follow", [False, True], ids=["to-main", "to-another-project"])
+def test_a_file_dropped_on_the_bar_while_a_project_leaves_goes_to_the_room_shown(shell_ui, follow):
+    """While a Project room leaves for Main (Close), it is inert but not yet hidden as the panel slides away, and its bar
+    still takes the pointer (so a repeated press at its × stays its own, below): a file released over the bar then is
+    refused, the drop cancelled so the browser never opens it, and nobody stages it, so no draft is left where nobody can
+    reach it. A Project that replaces it in the panel takes the file (the room it replaces is hidden at once). A settled
+    Project takes its drop (the case above)."""
+    page = shell_ui["new_page"](viewport={"width": 1440, "height": 844}, has_touch=False)
+    Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"), 42: _addressed(42, "Project"),
+                                                              43: _addressed(43, "Other")})
+    facts = {"engine": shell_ui["engine"], "follow": follow}
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '900px')")
+        page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
+        page.wait_for_selector("#project-panel.open .chat-message-reply")
+        page.wait_for_timeout(600)
+        facts["drop"] = page.evaluate(EXIT_DROP, ["#project-panel-close", OTHER_PROJECT if follow else None])
+    finally:
+        record(f"room-bar-exit-drop-{'project' if follow else 'main'}-{shell_ui['engine']}", facts)
+        page.close()
+    drop = facts["drop"]
+    leaving = {"inert": False, "hidden": True} if follow else {"inert": True, "hidden": False}
+    assert drop and drop["during"] == leaving and "cancelled" in drop, ("the case: a drop as the room leaves", facts)
+    taker = [room for room, each in drop["rooms"].items() if room not in ("page-chat", drop["outgoing"])] if follow else []
+    assert drop["cancelled"] == [True, True, True], ("the drop is the page's own, never the browser's", facts)
+    assert drop["rooms"][drop["outgoing"]] == {"staged": 0, "armed": False}, ("the leaving room takes nothing", facts)
+    assert [room for room, each in drop["rooms"].items() if each["staged"]] == taker, (
+        "a Project that follows takes it; to Main nobody does", facts)
+    assert not any(each["armed"] for each in drop["rooms"].values()) or follow, ("no room shows a drop state", facts)
+
+
+# Presses that land in Main while a Project leaves it: the room and the control each click reached, and the socket's
+# command frames.
+CLICKS = """() => { window.__clicks = []; addEventListener('click', (event) => { const button = event.target.closest?.('button');
+    window.__clicks.push({ room: event.target.closest?.('#page-chat, #project-panel')?.id || null,
+        control: button?.id || button?.dataset?.chatCommand || button?.className || null }); }, true); }"""
+
+
+@pytest.mark.parametrize("how", ["second-tap", "registry-removal"])
+@pytest.mark.parametrize("width,height,touch", [(390, 844, True), (844, 722, False)], ids=["phone", "docked-844"])
+def test_a_press_at_a_leaving_projects_close_never_reaches_mains_panic(shell_ui, how, width, height, touch):
+    """Main's Panic (or another control of its bar) stands under a Project's × once the Project is gone. While the room
+    leaves its bar keeps its presses, so a second press at × as the Project fades, or one press there right after the
+    Project was removed elsewhere, ends on the leaving Close: no command is sent and nothing of Main is pressed. Main's
+    settled Panic still sends its command, once (the fixture's socket)."""
+    page = shell_ui["new_page"](viewport={"width": width, "height": height}, has_touch=touch)
+    transport = Transport(page, projects=[PROJECT, OTHER_PROJECT], history={1: _addressed(1, "Main"),
+                                                                         42: _addressed(42, "Project")})
+    facts = {"engine": shell_ui["engine"], "how": how, "width": width}
+    sent = []
+    press = page.touchscreen.tap if touch else page.mouse.click
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:open-project', {detail: {project: p}}))", PROJECT)
+        page.wait_for_selector("#project-panel.open .chat-message-reply")
+        page.wait_for_timeout(600)
+        page.evaluate(CLICKS)
+        transport.sockets[-1].on_message(lambda raw: sent.append(json.loads(raw)))
+        box = page.locator("#project-panel-close").bounding_box()
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        if how == "second-tap":  # a finger's second tap 60 ms later; a mouse's double click
+            if touch:
+                press(x, y)
+                page.wait_for_timeout(60)
+            else:
+                page.mouse.dblclick(x, y, delay=30)
+        else:
+            transport.projects = [{**PROJECT, "lifecycle": "deleting"}, OTHER_PROJECT]
+            transport.send({"type": "projects_changed"})
+            page.wait_for_function("""() => { const panel = document.querySelector('#project-panel');
+                return !panel.hidden && !panel.classList.contains('open') && panel.querySelector('.chat-instance-panel')?.inert; }""",
+                                   polling="raf")
+        if how == "registry-removal" or touch:
+            press(x, y)
+        page.wait_for_timeout(400)
+        facts["leaving"] = {"clicks": page.evaluate("window.__clicks.splice(0)"), "panic": [f for f in sent if f.get("cmd") == "/panic"]}
+        page.wait_for_function("() => document.querySelector('#project-panel').hidden")
+        panic = page.locator('#page-chat [data-chat-command="panic"]:visible').first.bounding_box()
+        press(panic["x"] + panic["width"] / 2, panic["y"] + panic["height"] / 2)
+        page.wait_for_timeout(400)
+        facts["settled"] = {"panic": [f for f in sent if f.get("cmd") == "/panic"]}
+    finally:
+        record(f"room-bar-leaving-close-{how}-{width}-{shell_ui['engine']}", facts)
+        page.close()
+    leaving = facts["leaving"]
+    assert leaving["panic"] == [], ("no command from a press at a leaving Project's ×", facts)
+    assert [c for c in leaving["clicks"] if c["room"] == "page-chat"] == [], ("nothing of Main is pressed", facts)
+    assert len(facts["settled"]["panic"]) == 1, ("Main's settled Panic sends its command once", facts)
+
+
+WIDE_LANE = """async (dir) => { const root = document.documentElement, feed = document.getElementById('chat-messages');
+    const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    root.dir = dir;
+    const wide = document.createElement('style');
+    wide.textContent = '#chat-messages::-webkit-scrollbar { width: 18px; }';
+    document.head.append(wide);
+    feed.style.overflowY = 'hidden'; void feed.offsetWidth; feed.style.overflowY = '';  // the engine redraws its lane
+    window.dispatchEvent(new Event('resize'));
+    for (let i = 0; i < 20 && getComputedStyle(feed).getPropertyValue('--chat-feed-lane').trim() !== '18px'; i += 1) await frames();
+    feed.scrollTop = 0;
+    await frames();
+    const r = feed.getBoundingClientRect(), bar = document.querySelector('#page-chat .chat-page-header');
+    const strip = bar.getBoundingClientRect().top + parseFloat(getComputedStyle(bar, '::after').height);
+    const x = dir === 'rtl' ? r.left + 9 : r.right - 9, y = r.top + 12;
+    return { x, y, strip, lane: getComputedStyle(feed).getPropertyValue('--chat-feed-lane').trim(),
+        drawn: feed.offsetWidth - feed.clientWidth, feed: document.elementFromPoint(x, y) === feed }; }"""
+
+
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+def test_a_widened_scrollbar_beside_the_bar_keeps_its_drag(shell_ui, direction):
+    """A reader with a wider scrollbar (an accessibility setting) grabs its thumb beside the room's bar: the bar's strip
+    leaves the lane the room measures, so a real drag there moves the feed, in either direction."""
+    if shell_ui["engine"] != "webkit":
+        pytest.skip("headless Chromium hides its scrollbars (Playwright's --hide-scrollbars): only WebKit draws a lane")
+    page = shell_ui["new_page"](viewport={"width": 1100, "height": 838}, has_touch=False)
+    Transport(page, projects=[PROJECT], history={1: _addressed(1, "Main")})
+    facts = {"engine": shell_ui["engine"], "direction": direction}
+    try:
+        page.goto(shell_ui["url"])
+        page.wait_for_selector("#chat-messages .chat-message-reply")
+        page.wait_for_timeout(500)
+        facts.update(page.evaluate(WIDE_LANE, direction))
+        page.mouse.move(facts["x"], facts["y"])
+        page.mouse.down()
+        page.mouse.move(facts["x"], facts["y"] + 160, steps=20)
+        page.mouse.up()
+        page.wait_for_timeout(200)
+        facts["scrolled"] = page.evaluate("() => document.getElementById('chat-messages').scrollTop")
+    finally:
+        record(f"room-wide-lane-{direction}-{shell_ui['engine']}", facts)
+        page.close()
+    assert facts["drawn"] == 18 and facts["lane"] == "18px" and facts["y"] < facts["strip"], ("the case: a wide lane by the strip", facts)
+    assert facts["feed"] and facts["scrolled"] > 100, ("the drag moves the feed", facts)
 
 
 def test_toast_focus_timeout_and_disposal(shell_ui):
