@@ -762,10 +762,10 @@ def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", 
     if not (_presence_binding_allowed(ctx, binding) if prospective_copy is None else binding.target_path == prospective_copy):
         return normalized, binding, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=PRESENCE_RESOURCE_BLOCKED)
     refusal = block_reason_for_path(ctx, binding.target_path, "read_bytes", binding)
-    if not refusal and binding.root == "artifact_store":
+    if not refusal and binding.root in {"artifact_store", "task_drive", "runtime_data"}:
         from ouroboros.payload_release_state import ReleaseUnavailable, require_file_available
         try:
-            require_file_available(binding.target_path, anchor=ctx.drive_root)
+            require_file_available(binding.target_path, anchor=binding.state_drive_root or ctx.drive_root)
         except OSError as exc:
             reason = exc.reason if isinstance(exc, ReleaseUnavailable) else "artifact_unavailable"
             refusal = ToolResult(status="unavailable", code="TOOL_ADMISSION_UNAVAILABLE",

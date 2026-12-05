@@ -573,7 +573,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 binding_fingerprint = execution_binding_fingerprint(execution_root or root, target_root)
                 run_binding = execution_binding_text(execution_root or root, target_root, binding_fingerprint,
                     evidence_root="" if authority_source == "skill_payload" else None, granted_scratch=service.scratch,
-                    standalone_investigation=authority.investigation and snapshot.standalone)
+                    standalone_investigation=bool(authority.investigation and getattr(snapshot, "standalone", False)), remote=bool(getattr(gateway, "stages_workspace", False)))
             elif directory_options and directory_options.get("isolation") == "envelope":
                 binding_fingerprint = execution_binding_fingerprint("", target_root, "directory_copy")
                 run_binding = directory_copy_binding_instruction(target_root, binding_fingerprint, investigation=authority.investigation)
@@ -595,12 +595,12 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if authority.access == "full":
                 gateway.ensure_full_access(scope_root)
             documents = attach_selected_documents(ctx, gateway, route.route_id, attachment_paths, _document_intent, _document_first_start)
-            instructions += session_host_references(ctx, target_root=record_auth["target_root"], source_root=root, private_copy=snapshot is not None, payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0])
+            instructions += session_host_references(ctx, target_root=record_auth["target_root"], source_root=root, private_copy=snapshot is not None, payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0], remote=bool(getattr(gateway, "stages_workspace", False)))
             held = getattr(ctx, "_session_held_heads", None)
             request_body = _start_request(ctx, route, authority, scope_root, continuation.prompt if continuation.facts else text,
                                           seconds, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
                                           **({"directory_options": directory_options} if directory_options else {}))
-            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **session_host_sources(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, payload_skill=payload_skill, snapshot=snapshot)}, actor, gateway, route)
+            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **session_host_sources(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, payload_skill=payload_skill, snapshot=snapshot, service=service)}, actor, gateway, route)
             if sticky:  # typed checks under the project lock, released before the thread creation below
                 confirm_registration(drive, gateway, {"project_id": project_id, "request": request_body, "invocation_id": invocation_id,
                                                       "registration_workspace": used_workspace}, registration_resolution)
