@@ -276,12 +276,13 @@ def test_a_run_created_while_the_history_is_read_moves_the_listing_and_keeps_it_
 
 
 @pytest.mark.parametrize("second", ["shrank", "repeat elsewhere", "grew without a repeat", "an older row repeats",
-                                    "the repeat changed", "numbers do not fall", "a whole page of new runs",
-                                    "a jobs listing"])
+                                    "the repeat changed", "the repeat changed its type", "numbers do not fall",
+                                    "a whole page of new runs", "a jobs listing"])
 def test_a_listing_that_changed_otherwise_while_read_is_not_whole_and_shows_its_page(second):
-    """Only an exact repeat of the rows that closed the previous page, run numbers falling across every row kept and a
-    page that brings an unread row let a growing run history stay whole. Anything else, a new attempt of the boundary
-    run included, leaves it not whole, and the page is given whole so a reader keeps what it shows (review R54)."""
+    """Only an exact repeat of the rows that closed the previous page, consecutive run numbers across every row kept
+    and a page that brings an unread row let a growing run history stay whole. Anything else, a new attempt of the
+    boundary run or a gap where a run of the same second moved past the reader included, leaves it not whole, and the
+    page is given whole so a reader keeps what it shows (reviews R54, R58)."""
     old, key = _history(250, 101), "workflow_runs"
     later = {**old[99], "run_attempt": 2, "status": "queued", "conclusion": None}
     swapped = [old[99], *old[100:149], {**old[149], "run_number": 999}]
@@ -290,6 +291,7 @@ def test_a_listing_that_changed_otherwise_while_read_is_not_whole_and_shows_its_
              "grew without a repeat": (151, [*_history(999, 999), *old[100:150]]),
              "an older row repeats": (151, [old[3], *old[100:150]]),
              "the repeat changed": (151, [later, *old[100:150]]),
+             "the repeat changed its type": (151, [{**old[99], "run_attempt": True}, *old[100:150]]),
              "numbers do not fall": (151, swapped),
              "a whole page of new runs": (250, old[:100]),
              "a jobs listing": (151, old[99:150])}[second]
@@ -300,6 +302,18 @@ def test_a_listing_that_changed_otherwise_while_read_is_not_whole_and_shows_its_
     assert next(pages) == (page2[1], None)
     with pytest.raises(ValueError, match=f"incomplete {key} listing"):
         next(pages)
+
+
+def test_a_run_that_moved_past_the_reader_leaves_the_history_not_whole():
+    """Two runs created in one second may swap places between two reads, so one of them moves to a page the reader
+    may never fetch (its chooser stops at the first qualified run). With a new run at the head, the next full page then
+    skips a run number: that gap leaves the history not whole (review R58)."""
+    old = _history(250, 1)
+    page2 = [old[99], *old[100:198], old[199]]  # run 52 moved past the reader to the next page
+    pages = qualification.actions_pages(_pages([(250, old[:100]), (251, page2)]), "runs", "workflow_runs",
+                                        newer_runs_at_head=True)
+    assert next(pages)[1] == 150
+    assert next(pages) == (page2, None)
 
 
 def test_refresh_preserves_proven_absence_until_a_direct_run_is_observed(monkeypatch):

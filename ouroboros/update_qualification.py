@@ -117,14 +117,16 @@ def actions_pages(get, path: str, key: str, *, newer_runs_at_head: bool = False)
             first_total = previous_total = total
         growth = total - previous_total
         shifted = (newer_runs_at_head and key == "workflow_runs" and 0 < growth <= min(len(raw), len(previous_raw))
-                   and raw[:growth] == previous_raw[-growth:])
+                   and _same_rows(raw[:growth], previous_raw[-growth:]))
         rows = raw[growth:] if shifted else raw
         raw_ids = [row.get("id") for row in raw]
         ids_valid = ids_valid and all(type(i) is int and i > 0 for i in raw_ids) and len(set(raw_ids)) == len(raw_ids)
         numbers = [row.get("run_number") for row in rows]
         chain = ([last_number] if last_number is not None else []) + numbers
+        # Consecutive, not only falling: two runs of one creation second may swap across a page boundary, and a gap
+        # is the only sign that a row moved past the reader (review R58). A deleted run leaves one too: not whole.
         ordered = ordered and all(type(n) is int and n > 0 for n in numbers) and all(
-            a > b for a, b in zip(chain, chain[1:]))
+            a == b + 1 for a, b in zip(chain, chain[1:]))
         shifted_before = shifted_before or shifted
         page_ids = [row["id"] for row in rows if type(row.get("id")) is int]
         left = first_total - seen_count - len(rows)
@@ -135,13 +137,18 @@ def actions_pages(get, path: str, key: str, *, newer_runs_at_head: bool = False)
             # Positive rows from an incomplete listing survive. Only an exhaustive page can prove absence.
             yield raw, None
             raise ValueError(f"incomplete {key} listing")
+        kept, last_number = len(rows), rows[-1].get("run_number") if rows else last_number  # before a reader holds them
+        previous_total, previous_raw = total, list(raw)
         yield rows, left
         if not left:
             return
         seen_ids.update(page_ids)
-        seen_count += len(rows)
-        last_number = rows[-1].get("run_number") if rows else last_number
-        previous_total, previous_raw = total, raw
+        seen_count += kept
+
+
+def _same_rows(these, those) -> bool:
+    """Rows equal field for field and type for type (JSON's true is not its 1)."""
+    return [json.dumps(row, sort_keys=True) for row in these] == [json.dumps(row, sort_keys=True) for row in those]
 
 
 def range_candidate(run: dict, *, include_interrupted=False) -> bool:
