@@ -90,6 +90,9 @@ export function parseModelSource(value) {
     return { source: named && !(valid && name === 'default') ? `${kind}@${name}` : kind, model, ...refused };
 }
 
+/** A subscription's source, on this computer's engine or a named one (parseModelSource): no key pays for its calls. */
+export const isSubscriptionSource = (source) => /^(?:subscription|remote):/.test(source);
+
 /**
  * A catalog entry's exact identity: the `provider_id` and opaque `id` the catalog states (the wire shape of
  * `gateway/models._build_model_catalog_entry`), else the legacy value read by the route grammar. The explicit pair
@@ -110,7 +113,7 @@ export function catalogEntryIdentity(entry) {
 export function composeModelSource(source, model, anchor = '') {
     const value = String(model || '').trim();
     if (!value) return '';
-    const managed = source.startsWith('subscription:') || source.startsWith('remote:');
+    const managed = isSubscriptionSource(source);
     // In a managed source an unknown head can be part of the native id, and so can a known head that the id of the row's
     // `anchor` carries (its route before the first edit, a pick from its list or a route spelled in full): editing,
     // emptying or retyping that id never reads its head anew (#3404). Any other known head is an explicit route.
@@ -263,6 +266,31 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
     const defaults = (keyProfile && modelDefaults[keyProfile]) || modelDefaults[profile] || modelDefaults.openrouter || {};
     return { defaults: Object.fromEntries(Object.entries(defaults).map(([slot, value]) => [slot, onKey(value)])),
         choice: name === null && own === profile ? keys : [] };
+}
+
+/** The setup contract's profile of a draft's access (settings_setup_contract.derive_provider_profile): OpenRouter, then
+ *  a compatible endpoint, several direct kinds, the one direct kind, a local model alone, else OpenRouter's shipped
+ *  defaults. Its defaults are what `connectionDefaults` places. */
+export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLocalModel = false) {
+    const kinds = [...new Set(configuredApiProviders(settings, providerProfiles).map((entry) => entry.id.split('@')[0]))];
+    if (kinds.includes('openrouter')) return 'openrouter';
+    if (kinds.includes('openai-compatible')) return 'openai-compatible';
+    if (kinds.length > 1) return 'direct-multi';
+    return kinds[0] || (hasLocalModel ? 'local' : 'openrouter');
+}
+
+/**
+ * What an unauthored Light and Fallback take on a subscription Main, this computer's or a named engine's
+ * (server_runtime.subscription_slot_defaults): no paid service role. Light follows Main unless it already runs on Main's
+ * own source (a subscription preset's catalog Light, as gateway/onboarding._offered_models keeps it); Fallback stays
+ * empty, or takes the local lane's one label when its box is ticked (model_slots.local_lane_label). null when Main is
+ * empty, runs on the local runtime or on a key: those keep the key's defaults.
+ */
+export function subscriptionSlotDefaults(main, light = '', { localMain = false, localFallback = false } = {}) {
+    const route = String(main || '').trim(), { source } = parseModelSource(route);
+    if (!route || localMain || !isSubscriptionSource(source)) return null;
+    return { light: parseModelSource(light).source === source ? light : '',
+        fallback: localFallback ? (route.endsWith(' (local)') ? route : `${route} (local)`) : '' };
 }
 
 /** Why a saved API source is not offered: its key is turned off, was removed, or holds no credential. */

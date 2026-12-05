@@ -175,15 +175,17 @@ def enqueue_catalog(drive_root: pathlib.Path, tag: str, *, prefixes: Optional[Tu
 
 def _light_route() -> Tuple[str, bool, bool]:
     """``(model, use_local, available)`` for the Light slot by its one rule (``route_choice.following_route``); a
-    cloud route without a credential takes the first credentialed slot, and a local-only install uses local."""
-    from ouroboros.provider_models import model_has_credentials, resolve_credentialed_model, review_model_uses_local
+    cloud route without a credential takes the first credentialed slot, and a local-only install uses local unless the
+    Light it follows can serve there (a subscription needs no key), as consolidation follows it."""
+    from ouroboros.provider_models import (local_only_review_route_env, model_has_credentials,
+                                           resolve_credentialed_model)
     from ouroboros.route_choice import following_route
 
     model, use_local = following_route("light")
     if not use_local:
-        model = resolve_credentialed_model(model)
-        use_local = review_model_uses_local(model)
-    return model, use_local, bool(model) and (use_local or model_has_credentials(model))
+        served = model_has_credentials(model, use_local=False)
+        model, use_local = resolve_credentialed_model(model), local_only_review_route_env() and not served
+    return model, use_local, bool(model) and (use_local or model_has_credentials(model, use_local=False))
 
 
 def _timeout_sec() -> float:

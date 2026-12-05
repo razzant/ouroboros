@@ -175,6 +175,7 @@ def test_a_new_room_copies_the_main_chats_choice_as_it_is(room):
     (OPUS, False, "none", "", True),
     ("local-model", True, "none", "", True),
     (SOL, False, "kept", "acc-main", False),
+    (f"{ASTRA} (local)", False, "kept", "acc-main", True),  # off its local lane an id keeps its ending and its source
 ])
 def test_mains_role_writer_keeps_only_same_subscription_source_pin_and_resets_only_changed_model(
         room, model, local, account, pin, reset):
@@ -191,18 +192,37 @@ def test_mains_role_writer_keeps_only_same_subscription_source_pin_and_resets_on
     assert saved.get("OUROBOROS_MAIN_CHAT_MODEL", "") == ""  # the role's write names no chat's model
 
 
+@pytest.mark.parametrize("main", ["claudexor@vps::codex=gpt-6.1-sol", "claudexor@vps::codex=gpt-6.1-sol (local)"])
 @pytest.mark.parametrize("model,account,pin", [
     ("claudexor@vps::codex=gpt-6-astra", "kept", "vps-acc"),  # same source and engine: its account stays
     (ASTRA, "auto", ""),  # the owned engine never receives a server's pin
     ("claudexor@lab::codex=gpt-6-astra", "auto", ""),
 ])
-def test_a_remote_mains_pin_stays_on_its_engine(room, model, account, pin):
-    save_owner({**OWNER, "OUROBOROS_MODEL": "claudexor@vps::codex=gpt-6.1-sol",
+def test_a_remote_mains_pin_stays_on_its_engine(room, main, model, account, pin):
+    save_owner({**OWNER, "OUROBOROS_MODEL": main,
                 "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "vps-acc"})})
     result = _write_main_route(None, {"kind": "model", "model": model, "use_local": False}, origin=TOOL)
     assert result["account"] == account
     assert json.loads(_saved()["OUROBOROS_MODEL_ACCOUNTS"])["main"] == pin
     assert not _saved().get("OUROBOROS_MAIN_CHAT_MODEL")
+
+
+def test_mains_role_writer_never_moves_a_supervisor_that_follows_main(room):
+    """On a subscription Main a Light nobody chose stays empty, so Light and the Safety Supervisor are Main's own route.
+    A cited change of Main is then the owner's to make in Settings, exactly as with a Light saved blank; a Light of
+    its own frees it. Nothing is saved by the refused write."""
+    from ouroboros.safety_config import SupervisorOwnerRefusal
+
+    write = {"kind": "model", "model": ASTRA, "use_local": False}
+    unset = {key: value for key, value in OWNER.items() if key != "OUROBOROS_MODEL_LIGHT"}
+    for document in (unset, {**unset, "OUROBOROS_MODEL_LIGHT": ""}):
+        save_owner(document)
+        before = config.SETTINGS_PATH.read_bytes()
+        with pytest.raises(SupervisorOwnerRefusal):
+            _write_main_route(None, write, origin=TOOL)
+        assert config.SETTINGS_PATH.read_bytes() == before
+    save_owner(OWNER)
+    assert _write_main_route(None, write, origin=TOOL)["main_route"]["model"] == _saved()["OUROBOROS_MODEL"] == ASTRA
 
 
 def test_mains_role_writer_keeps_the_manual_window_on_a_locality_change_and_records_its_receipt(room, monkeypatch):

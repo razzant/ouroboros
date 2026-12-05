@@ -347,16 +347,16 @@ def review_strictness(mode: Optional[str] = None) -> str:
     return "cyber_pro" if mode_has_unrestricted_agency(mode if mode is not None else get_runtime_mode()) else "advisory"
 
 
-def review_cost_facts(cost: Any, *, route: str = "", model: str = "", observed: Any = None) -> Dict[str, Any]:
+def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: str = "",
+                      observed: Any = None) -> Dict[str, Any]:
     """Measured money, subscription delivery or unknown; never estimate a receipt.
 
-    ``route``/``model`` are the requested row. ``observed`` is the route the attempt was witnessed
-    on (an execution row's or a ledger seat's ``effective``): once it names a session, a model or a
-    provider, that route decides the kind, so money measured on another provider is never filed
-    under the requested subscription. The amount never decides the route."""
+    ``route``/``model`` are the requested row, ``provider`` the one it resolves to where the caller knows its
+    lane. ``observed`` is the route the attempt was witnessed on (an execution row's or a ledger seat's
+    ``effective``): once it names a session, a model or a provider, that route decides the kind, so money measured
+    on another provider is never filed under the requested subscription. The amount never decides the route."""
     from ouroboros.provider_models import provider_for_model
 
-    provider = ""
     seen = observed if isinstance(observed, dict) and observed.get("route") else {}
     if str(seen.get("route") or "").split(":", 1)[0] == ROUTE_KIND_SESSION or seen.get("model") or seen.get("provider"):
         route, model, provider = str(seen["route"]).split(":", 1)[0], str(seen.get("model") or ""), str(seen.get("provider") or "")

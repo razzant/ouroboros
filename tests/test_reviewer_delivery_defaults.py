@@ -309,10 +309,50 @@ def test_the_light_rule_is_judged_at_the_first_start_even_with_no_owner_to_tell_
     notice_world.state["owner_chat_id"] = None  # known, and nobody bound yet
     notice_world.notices.startup_upgrade_notices(moved if seeded else {})
     assert notice_world.state["light_local_box_notified"] and not notice_world.sent
+    assert notice_world.state["subscription_roles_notified"]  # the subscription roles' rule is judged with it
     assert "optional_bounds_notified" not in notice_world.state
     notice_world.state["owner_chat_id"] = owner_chat
     notice_world.notices.startup_upgrade_notices(moved)
     assert said and "light_local_box_notice" not in [kw["system_type"] for _chat, _text, kw in notice_world.sent]
+
+
+def test_an_older_install_whose_unset_roles_ran_on_a_key_hears_once_where_they_run(notice_world, monkeypatch):
+    """Owner: after an update a role set nowhere loses its old automatic assignment too. An older install whose unset
+    Light and Fallback models a key served beside a subscription Main hears once where they run now, naming no price;
+    a role saved (blank included), ticked local or set by the operator's variable, a Main on a key or run local by its
+    box hear nothing (a fresh install is born with it marked: ``BORN_SETTLED_NOTICE_KEYS``)."""
+    from ouroboros.config import _parse_model_list
+    from ouroboros.server_runtime import provider_slot_proposals
+
+    for key in ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"):
+        monkeypatch.delenv(key, raising=False)
+    document = {"OUROBOROS_MODEL": "claudexor::codex=fixture-main", "OPENROUTER_API_KEY": "fixture-only"}
+    settings = {**document, "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": "", "OUROBOROS_MODEL_SAFETY": "",
+                "OUROBOROS_SAFETY_MODE": "full", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}
+    before = provider_slot_proposals(settings, by_key_only=True)  # what the key alone proposed before the rule
+    light, chain = before["OUROBOROS_MODEL_LIGHT"], ", ".join(_parse_model_list(before["OUROBOROS_MODEL_FALLBACKS"]))
+    said = ("⚙️ Main runs on a subscription here, so roles you have not set no longer run on an API key by default: "
+            f"Light and the Safety checks that follow it now run on Main instead of {light}; the Fallback models {chain} "
+            "are no longer tried. To put a role on a key again, choose its model in Settings › Models.")
+    notice = notice_world.notices.subscription_roles_notice
+    assert light and chain and notice(document, settings) == said
+    unchecked = {**settings, "OUROBOROS_SAFETY_MODE": "off", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}
+    assert notice(document, unchecked) == said.replace("Light and the Safety checks that follow it now run", "Light now runs")
+    saved = {**document, "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": ""}
+    assert "" == notice(saved, settings) == notice(document, {**settings, "USE_LOCAL_LIGHT": True, "USE_LOCAL_FALLBACK": True})
+    assert "" == notice(document, {**settings, "OUROBOROS_MODEL": "fixture/main"}) == notice(
+        document, {**settings, "USE_LOCAL_MAIN": True})
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "fixture/operator-light")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fixture/operator-spare")
+    assert notice(document, settings) == ""
+    for key in ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"):
+        monkeypatch.delenv(key)
+    monkeypatch.setattr(notice_world.notices, "_raw_settings_document", lambda: dict(document))
+    notice_world.state.update(optional_bounds_notified="already", command_timeout_notified="already")
+    notice_world.notices.startup_upgrade_notices(settings)
+    notice_world.notices.startup_upgrade_notices(settings)
+    assert [(text, kw["system_type"]) for _chat, text, kw in notice_world.sent] == [(said, "subscription_roles_notice")]
+    assert notice_world.state["subscription_roles_notified"]
 
 
 def test_an_upgraded_untouched_install_hears_each_notice_once(notice_world):

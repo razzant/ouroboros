@@ -111,6 +111,7 @@ class ReviewerWindow:
     model_route: dict = field(default_factory=dict)
     window_record: Optional[WindowRecord] = None
     capability_route: dict = field(default_factory=dict)
+    use_local: Optional[bool] = None  # the lane it was resolved for; None: the model's label says
 
     @property
     def sizing_source(self) -> str:
@@ -133,7 +134,7 @@ class ReviewerWindow:
             value = self.window_record.boundary
         elif self.window_tokens:
             value = self.window_tokens
-        elif provider_for_model(self.model) == "claudexor":
+        elif provider_for_model(self.model, use_local=self.use_local) == "claudexor":
             value = 0  # No made-up provider size for a raw subscription.
         else:
             value = unknown_window
@@ -227,7 +228,8 @@ def resolve_reviewer_window(
             model, role=model_role, credential_profile_id=credential_profile_id,
             model_route=model_route,
         ) if effective_provider == "claudexor" else None
-        asserted_window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, model_role, model=model))
+        asserted_window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, model_role, model=model,
+                                                use_local=bool(use_local)))
         route_fp = route_fingerprint(
             provider=effective_provider, base_url=base_url, model=model,
             options=options,
@@ -262,7 +264,7 @@ def resolve_reviewer_window(
             observed_at=limit.observed_at if limit else str(getattr(ev, "ts", "") or ""),
             model=model,
             asserted_window_tokens=asserted_window,
-            window_record=record,
+            window_record=record, use_local=use_local,
             capability_route=dict(identity) if not use_local and not session else {},
             model_route={
                 "source": str(getattr(ev, "source_id", "") or ""),
@@ -273,7 +275,7 @@ def resolve_reviewer_window(
         )
     except Exception:
         logger.debug("reviewer window evidence probe failed", exc_info=True)
-    return ReviewerWindow(model=model)
+    return ReviewerWindow(model=model, use_local=use_local)
 
 
 class SizedWindow(int):

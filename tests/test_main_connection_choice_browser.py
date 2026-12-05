@@ -254,3 +254,124 @@ def test_an_unrelated_save_authors_no_model_lane(real_settings, connections):
     after = _read(ui)
     assert {key: after[key] for key in SLOTS} == shown
     assert after["_meta"]["main_connection_choice"] == ([] if len(connections) == 1 else ["openai@work", "openai@home"])
+
+
+# A configured local model and a subscription Main with an empty chain: one tick of "Use the local model for this role"
+# on the only, new fallback and Save write the box and that choice, and the chain, absent or a saved blank, stays as it
+# was read. The local lane is named while the box is ticked (an absent chain's proposal; beside a saved blank, the
+# choice); cleared, the box leaves that chain, never the label read as a network id. A chain someone wrote, a name ending
+# in the label included, stays as written through both. An empty row the person did not tick, a second fallback behind a
+# saved one and a saved one whose model the person erased stay choices still to make.
+LOCAL_READY = {"OUROBOROS_MODEL": "claudexor::codex=gpt-test", "LOCAL_MODEL_SOURCE": "/fixture/test.gguf",
+               "USE_LOCAL_FALLBACK": False}
+FALLBACKS = "OUROBOROS_MODEL_FALLBACKS"
+ONLY = "_local_fallback_only"  # the choice of the local runtime alone, kept beside a saved blank chain
+
+
+def _fallback_page(ui, number, add=True):
+    from tests.settings_browser_helpers import settings_page
+    page = _open(ui, "models")
+    if add:
+        settings_page(page, "models").get_by_role("button", name="Add fallback", exact=True).click()
+    else:
+        open_settings(page, f"models/role/fallback/{number}")
+    return page, settings_page(page, f"models/role/fallback/{number}")
+
+
+def _sent(ui):
+    """Press Save: its one write, the generic settings save, and the body it sent."""
+    posts = _save(ui)
+    assert [(path, status) for _m, path, _b, status, _r in posts] == [("/api/settings", 200)], posts
+    return posts[0][2]
+
+
+@pytest.mark.parametrize("chain", ["absent", "saved-blank"])
+def test_one_tick_gives_the_only_fallback_the_local_lane_and_clearing_it_leaves_none(real_settings, chain):
+    from playwright.sync_api import expect
+    ui = real_settings
+    found = {FALLBACKS: ""} if chain == "saved-blank" else {}
+    _seed(ui, {**LOCAL_READY, **found})
+    page, row = _fallback_page(ui, 1)
+    expect(row.locator("[data-model-role-model]")).to_have_value("")
+    row.locator("[data-model-local]").check()
+    sent = _sent(ui)
+    # The box and the choice; the chain is not written and stands on its read token.
+    assert sent["USE_LOCAL_FALLBACK"] is True and sent[ONLY] is True and FALLBACKS not in sent and "unset" not in sent, sent
+    assert FALLBACKS in sent["if_unchanged"], sent
+    disk = _disk(ui)
+    kept = lambda values: {key: values[key] for key in (FALLBACKS, ONLY) if key in values}  # noqa: E731
+    assert (kept(disk), disk["USE_LOCAL_FALLBACK"]) == ({**found, **({ONLY: True} if found else {})}, True), disk
+    assert disk["OUROBOROS_MODEL"] == LOCAL_READY["OUROBOROS_MODEL"], disk
+    read = _read(ui)
+    assert (read[FALLBACKS], read["USE_LOCAL_FALLBACK"]) == ("claudexor::codex=gpt-test (local)", True), read
+    page = _open(ui, "models/role/fallback/1")
+    row = page.locator('[data-settings-page="models/role/fallback/1"]')
+    expect(row.locator("[data-model-local]")).to_be_checked()
+    expect(row.locator("[data-model-role-status]")).to_contain_text("Uses the local runtime.")
+
+    # Cleared, the box leaves the chain it found: the label it showed was never saved, so no network id is left behind.
+    row.locator("[data-model-local]").uncheck()
+    sent = _sent(ui)
+    assert sent["USE_LOCAL_FALLBACK"] is False and FALLBACKS not in sent and "unset" not in sent, sent
+    disk, read = _disk(ui), _read(ui)
+    assert (kept(disk), disk["USE_LOCAL_FALLBACK"]) == (found, False), disk
+    assert (read[FALLBACKS], read["USE_LOCAL_FALLBACK"]) == ("", False), read
+
+
+@pytest.mark.parametrize("removed", ["now", "earlier"])
+def test_the_only_local_fallback_removed_is_added_again_from_an_empty_row(real_settings, removed):
+    """Remove of the only, local fallback clears its box with it; a removal saved before this left the box on. Add opens
+    the same empty row after either, its box unticked, and one tick gives the local model back."""
+    from playwright.sync_api import expect
+    from tests.settings_browser_helpers import settings_page
+    ui = real_settings
+    _seed(ui, {**LOCAL_READY, "USE_LOCAL_FALLBACK": True, **({FALLBACKS: ""} if removed == "earlier" else {})})
+    if removed == "now":
+        models = settings_page(_open(ui, "models"), "models")
+        models.locator("[data-fallback-remove]").click()
+        ui["page"].locator("[data-confirm-ok]").click()
+        expect(models.locator("[data-entry-result]")).to_contain_text("Removed")
+        assert (_disk(ui).get(FALLBACKS), _disk(ui)["USE_LOCAL_FALLBACK"]) == ("", False), _disk(ui)
+    _page, row = _fallback_page(ui, 1)
+    expect(row.locator("[data-model-role-model]")).to_have_value("")
+    expect(row.locator("[data-model-local]")).not_to_be_checked()
+    row.locator("[data-model-local]").check()
+    sent = _sent(ui)
+    assert sent[ONLY] is True and FALLBACKS not in sent and "unset" not in sent, sent
+    disk, read = _disk(ui), _read(ui)
+    assert (disk[FALLBACKS], disk[ONLY], disk["USE_LOCAL_FALLBACK"]) == ("", True, True), disk
+    assert read[FALLBACKS] == "claudexor::codex=gpt-test (local)", read
+
+
+@pytest.mark.parametrize("chain", ["claudexor::codex=gpt-other", "claudexor::codex=gpt-test (local)"],
+                         ids=["another-model", "a-name-ending-in-the-label"])
+def test_the_box_leaves_a_written_chain_as_written(real_settings, chain):
+    """A saved fallback's box changes the lane alone: the chain stays exactly as written, never unset or read anew."""
+    ui = real_settings
+    _seed(ui, {**LOCAL_READY, FALLBACKS: chain})
+    for checked in (True, False):
+        page = _open(ui, "models/role/fallback/1")
+        page.locator('[data-settings-page="models/role/fallback/1"] [data-model-local]').set_checked(checked)
+        sent = _sent(ui)
+        assert sent["USE_LOCAL_FALLBACK"] is checked and FALLBACKS not in sent and "unset" not in sent, sent
+        assert _lanes(ui) == {"OUROBOROS_MODEL": LOCAL_READY["OUROBOROS_MODEL"], FALLBACKS: chain}, _disk(ui)
+        assert _disk(ui)["USE_LOCAL_FALLBACK"] is checked, _disk(ui)
+        assert _read(ui)[FALLBACKS] == chain
+
+
+@pytest.mark.parametrize("case", ["unticked", "behind-a-saved-fallback", "saved-fallback-erased"])
+def test_an_unfinished_fallback_is_still_refused(real_settings, case):
+    from playwright.sync_api import expect
+    ui = real_settings
+    seeded = {**LOCAL_READY, **({"OUROBOROS_MODEL_FALLBACKS": "claudexor::codex=gpt-other"} if case != "unticked" else {})}
+    _seed(ui, seeded)
+    page, row = _fallback_page(ui, 2 if case == "behind-a-saved-fallback" else 1, add=case == "unticked")
+    if case == "saved-fallback-erased":
+        row.locator("[data-model-role-model]").fill("")  # the only, saved fallback: its model erased, no new row
+    if case != "unticked":
+        row.locator("[data-model-local]").check()
+    before = len(ui["exchanges"])
+    row.locator("[data-editor-save]").click()
+    expect(row.locator("[data-editor-result]")).to_contain_text("choose a model or remove this fallback")
+    assert [exchange for exchange in ui["exchanges"][before:] if exchange[0] == "POST"] == []
+    assert _disk(ui) == seeded

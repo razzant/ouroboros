@@ -250,7 +250,7 @@ class RouteParts:
     valid: bool = True
 
 
-def parse_model_route(value: Any) -> RouteParts:
+def parse_model_route(value: Any, *, use_local: bool | None = None) -> RouteParts:
     """The ONE route grammar; pure, it reads no settings.
 
     A bare id is OpenRouter's, ``kind::model`` a kind's built-in connection,
@@ -258,10 +258,14 @@ def parse_model_route(value: Any) -> RouteParts:
     ``claudexor::source=model`` the owned subscription engine and ``claudexor@name::source=model``
     the named remote engine ``name`` (``remote_engines``: where it runs, never an account, which
     keeps its own axis), a trailing `` (local)`` the local lane. A malformed name is
-    ``valid=False``; an unknown head stays an opaque OpenRouter id. The model part is returned as written."""
+    ``valid=False``; an unknown head stays an opaque OpenRouter id. The model part is returned
+    as written. ``use_local`` is the lane the caller already knows, and then the text never
+    decides it: ``True`` is the local runtime whatever the model says, ``False`` the network, where
+    the label is part of the id, as a send resolves it. ``None`` (a row or a record that states no
+    lane) reads the label."""
     text = str(value or "").strip()
-    if text.endswith(" (local)"):
-        return RouteParts("local", "", text[:-len(" (local)")], local=True)
+    if use_local or (use_local is None and text.endswith(" (local)")):
+        return RouteParts("local", "", text.removesuffix(" (local)"), local=True)
     head, separator, model = text.partition("::")
     kind, at, name = head.partition("@")
     if not separator or kind not in ROUTE_KINDS:
@@ -278,9 +282,9 @@ def connection_id(kind: str, name: str = "") -> str:
     return f"{kind}@{name}" if name else kind
 
 
-def provider_for_model(model: str) -> str:
-    """Return the execution provider for a model id (``local`` for local lanes)."""
-    return parse_model_route(model).kind
+def provider_for_model(model: str, *, use_local: bool | None = None) -> str:
+    """Return the execution provider for a model id (``local`` for local lanes; ``use_local``: ``parse_model_route``)."""
+    return parse_model_route(model, use_local=use_local).kind
 
 
 # Physical per-request ceilings on tool schemas, by execution provider; a provider absent here has no known
@@ -293,7 +297,7 @@ PROVIDER_TOOL_SCHEMA_LIMITS: dict[str, int] = {"openai": 128}
 
 def tool_schema_limit(model: str, *, use_local: bool = False) -> int | None:
     """The route's ceiling on tool schemas in one request, or None when none is known."""
-    return None if use_local else PROVIDER_TOOL_SCHEMA_LIMITS.get(provider_for_model(model))
+    return PROVIDER_TOOL_SCHEMA_LIMITS.get(provider_for_model(model, use_local=use_local))
 
 
 def parse_claudexor_model(model: str) -> tuple[str, str]:
@@ -309,15 +313,16 @@ def parse_claudexor_model(model: str) -> tuple[str, str]:
     return source.strip(), native_model.strip()
 
 
-def claudexor_engine(model: str) -> str:
+def claudexor_engine(model: str, *, use_local: bool | None = None) -> str:
     """The named remote engine a Claudexor route runs on ("" for the owned engine or another kind)."""
-    route = parse_model_route(model)
+    route = parse_model_route(model, use_local=use_local)
     return route.connection if route.kind == "claudexor" and route.valid else ""
 
 
 def claudexor_engine_kwargs(model: str) -> dict:
-    """``{"engine": name}`` for a remote engine's route, ``{}`` otherwise: a catalog read's keyword."""
-    engine = claudexor_engine(model)
+    """``{"engine": name}`` for a remote engine's route, ``{}`` otherwise: a catalog read's keyword. Only a network
+    route has a catalog to read, so its id is read as its send resolves it."""
+    engine = claudexor_engine(model, use_local=False)
     return {"engine": engine} if engine else {}
 
 
@@ -424,13 +429,13 @@ def provider_has_credentials_in_settings(provider: str, settings: dict) -> bool:
     return _route_has_credentials(RouteParts(kind, "", ""), settings or {})
 
 
-def model_has_credentials_in_settings(model: str, settings: dict) -> bool:
-    return _route_has_credentials(parse_model_route(model), settings or {})
+def model_has_credentials_in_settings(model: str, settings: dict, *, use_local: bool | None = None) -> bool:
+    return _route_has_credentials(parse_model_route(model, use_local=use_local), settings or {})
 
 
-def model_has_credentials(model: str) -> bool:
+def model_has_credentials(model: str, *, use_local: bool | None = None) -> bool:
     """Return True when the connection the model names has usable credentials configured."""
-    return _route_has_credentials(parse_model_route(model), None)
+    return _route_has_credentials(parse_model_route(model, use_local=use_local), None)
 
 
 def any_api_connection_configured(settings: Mapping[str, Any] | None = None) -> bool:
@@ -453,30 +458,34 @@ def review_model_uses_local(model: str) -> bool:
     return local_only_review_route_env() or provider_for_model(str(model or "").strip()) == "local"
 
 
-def resolve_credentialed_model(default_model: str) -> str:
-    """Return ``default_model`` if its provider is credentialed, else the first
-    configured model slot whose provider has credentials (light → fallback →
-    main). Falls back to ``default_model`` when nothing is credentialed
-    so callers surface the original provider error rather than a silent swap."""
-    if model_has_credentials(default_model):
-        return default_model
+def credentialed_slot(model: str, role: str = "") -> tuple[str, str]:
+    """``(model, role)`` if ``model`` (a network route) is credentialed, else the first network model
+    of a configured slot whose provider has credentials, with that slot's own role, whose account it
+    runs on (light → ``fallback:<index>`` → main; a slot whose box runs it locally is none). Answers
+    ``(model, role)`` when nothing is credentialed so callers surface the original provider error
+    rather than a silent swap."""
+    from ouroboros.route_choice import box_checked
+
+    if model_has_credentials(model, use_local=False):
+        return model, role
     # LIGHT/MAIN are single-model slots; FALLBACKS is a comma chain expanded via the
     # shared SSOT parser (the live Fallbacks slot, route_choice)
     # instead of testing the whole comma-string as one broken model id. Empty Light
     # (default -> Main) simply contributes nothing here.
-    candidates: list[str] = []
-    light = str(runtime_setting("OUROBOROS_MODEL_LIGHT", "") or "").strip()
-    if light:
-        candidates.append(light)
-    candidates.extend(parse_fallback_chain())
-    for env_name in ("OUROBOROS_MODEL",):
-        raw = str(runtime_setting(env_name, "") or "").strip()
-        if raw:
-            candidates.append(raw)
-    for candidate in candidates:
-        if model_has_credentials(candidate):
-            return candidate
-    return default_model
+    slots = (("LIGHT", {"light": runtime_setting("OUROBOROS_MODEL_LIGHT", "")}),
+             ("FALLBACK", {f"fallback:{index}": entry for index, entry in enumerate(parse_fallback_chain())}),
+             ("MAIN", {"main": runtime_setting("OUROBOROS_MODEL", "")}))
+    for box, models in slots:
+        for slot, candidate in {} if box_checked(runtime_setting(f"USE_LOCAL_{box}", ""), typed=True) else models.items():
+            candidate = str(candidate or "").strip()
+            if candidate and model_has_credentials(candidate, use_local=False):
+                return candidate, slot
+    return model, role
+
+
+def resolve_credentialed_model(default_model: str) -> str:
+    """The model ``credentialed_slot`` answers for ``default_model``."""
+    return credentialed_slot(default_model)[0]
 
 
 def declared_model_settings(
@@ -856,13 +865,14 @@ def compatible_only_main_model(settings: Mapping[str, Any]) -> str:
 _FINGERPRINT_ENDPOINT_FIELD = {"openai-compatible": "base_url", "cloudru": "base_url", "gigachat": "base_url"}
 
 
-def capability_base_url(model: str, settings: Mapping[str, Any] | None = None) -> str:
+def capability_base_url(model: str, settings: Mapping[str, Any] | None = None, *,
+                        use_local: bool | None = None) -> str:
     """Capability fingerprint endpoint; legacy OpenAI and public fixed routes keep their keys."""
     from ouroboros.openrouter_attribution import openrouter_capability_base_url, openrouter_connection_base_url
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.provider_connections import connection_values, settings_view
 
-    route = parse_model_route(model)
+    route = parse_model_route(model, use_local=use_local)
     if route.kind not in PROVIDER_KINDS:
         return ""
     read, rows = settings_view(settings)
@@ -962,8 +972,8 @@ def image_input_from_modalities(value: Any) -> bool | None:
     return None
 
 
-def supports_vision(model_id: str, *, model_role: str = "",
-                    model_account_override: str | None = None) -> bool | None:
+def supports_vision(model_id: str, *, model_role: str = "", model_account_override: str | None = None,
+                    use_local: bool | None = None) -> bool | None:
     """Image input of the exact route: True, False, or None when nothing sourced says.
 
     A Claudexor route answers from the input modalities in the catalog of this
@@ -976,7 +986,10 @@ def supports_vision(model_id: str, *, model_role: str = "",
     transport fact, decided by lane, not a model fact. Metadata discovery never
     starts an engine or buys a model generation.
     """
-    if provider_for_model(model_id) == "claudexor":
+    provider = provider_for_model(model_id, use_local=use_local)
+    if provider == "local":
+        return None
+    if provider == "claudexor":
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
         from ouroboros.llm import LLMClient
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
@@ -987,7 +1000,7 @@ def supports_vision(model_id: str, *, model_role: str = "",
         if model_account_override is None and wait is not None:
             model_account_override = wait.overrides.get(model_role, {}).get("model_account_override")
         account = (model_account_override if model_account_override is not None
-                   else model_role_option(MODEL_ACCOUNTS_KEY, model_role, model=model_id))
+                   else model_role_option(MODEL_ACCOUNTS_KEY, model_role, model=model_id, use_local=False))
         try:
             catalog = LLMClient.claudexor_model_catalog(
                 source, account or None, requested_model=native_model, **claudexor_engine_kwargs(model_id))

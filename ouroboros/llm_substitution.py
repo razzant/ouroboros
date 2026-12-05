@@ -117,7 +117,7 @@ def plan_account(plan: Any, target: dict, role: str) -> dict:
 
     route = _identity(getattr(plan, "model_route", None))
     if (not route or getattr(plan, "provider", "") != "claudexor" or getattr(plan, "account_pin", "")
-            or claudexor_engine(str(getattr(plan, "model", "") or "")) != str(target.get("connection") or "")
+            or claudexor_engine(str(getattr(plan, "model", "") or ""), use_local=False) != str(target.get("connection") or "")
             or str(getattr(plan, "model_role", "") or "") != str(role or "")
             or not getattr(plan, "window_witness_bound", False) or getattr(plan, "stale", True)
             or getattr(plan, "status", "") != "confirmed"
@@ -145,8 +145,8 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     if override is not None and not isinstance(override, str):
         raise ValueError("model_account_override must be a profile name, empty Auto, or None")
     role = parameters.get("model_role", "")
-    pin = override.strip() if override is not None else model_role_option(MODEL_ACCOUNTS_KEY, role,
-                                                                           model=target.get("usage_model"))
+    pin = override.strip() if override is not None else model_role_option(  # a network send: no label makes it local
+        MODEL_ACCOUNTS_KEY, role, model=target.get("usage_model"), use_local=False)
     failed = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
     answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {})
                                          for message in reversed(messages) if isinstance(message, dict))

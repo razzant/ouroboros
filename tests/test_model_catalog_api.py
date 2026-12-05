@@ -1117,7 +1117,7 @@ def test_the_spend_gaps_follow_the_runtime_lane_of_each_role(monkeypatch):
     priced = {"OUROBOROS_MODEL_LIGHT": "anthropic/claude-opus-5.5", "OUROBOROS_MODEL_VISION": "anthropic/claude-opus-5.5"}
     assert known_spend_gaps({**priced, "OUROBOROS_MODEL": "openai::gpt-6", "USE_LOCAL_CONSCIOUSNESS": True,
                              "OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}) == ["Main"]
-    # Vision has no box: an empty Vision runs Main's lane whatever a key of that name says (slot_lane_label).
+    # Vision has no box: an empty Vision runs Main's lane whatever a key of that name says (following_route).
     assert known_spend_gaps({**priced, "OUROBOROS_MODEL_VISION": "", "OUROBOROS_MODEL": "openai::gpt-6",
                              "USE_LOCAL_CONSCIOUSNESS": True, "USE_LOCAL_VISION": True,
                              "OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}) == ["Main", "Vision"]

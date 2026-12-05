@@ -1293,8 +1293,8 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
         from ouroboros.provider_models import claudexor_engine
         judged = str(route.get("role") or "") if isinstance(route, dict) else ""
-        ctx._switch_role = judged if judged and not use_local and claudexor_engine(model) else None
-        changes.append(f"model={model}{' (local)' if use_local else ''}")
+        ctx._switch_role = judged if judged and claudexor_engine(model, use_local=use_local) else None
+        changes.append(f"model={local_lane_label(model, use_local)}")
 
     effort_note = ""
     if requested_effort:

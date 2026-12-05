@@ -1352,13 +1352,14 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
 
 
 def _conversation_account(ctx: Any, messages: list, role: str, account: Any) -> dict:
-    """The exact account a resumed turn's next send names (``llm_substitution.send_account``): the last answer of this
-    model in the restored messages, else the account its plan was built on; ``{}`` on another transport or none."""
-    from ouroboros.provider_models import parse_claudexor_model, provider_for_model
+    """The exact account a resumed turn's next send names (``llm_substitution.send_account``) on the engine it reaches
+    (``llm_routing``'s ``connection``: a plan built on another engine names none of its accounts): the last answer of
+    this model in the restored messages, else the account its plan was built on; ``{}`` on another transport or none."""
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model, provider_for_model
 
     model = str(getattr(ctx, "active_model", "") or "")
     try:
-        if getattr(ctx, "active_use_local", False) or provider_for_model(model) != "claudexor":
+        if provider_for_model(model, use_local=bool(getattr(ctx, "active_use_local", False))) != "claudexor":
             return {}
         source, native = parse_claudexor_model(model)
     except ValueError:
@@ -1366,7 +1367,8 @@ def _conversation_account(ctx: Any, messages: list, role: str, account: Any) -> 
     from ouroboros.llm_claudexor import cache_key_for_model
     from ouroboros.llm_substitution import send_account
 
-    return send_account({"source": source, "resolved_model": native}, messages, {
+    target = {"source": source, "resolved_model": native, "connection": claudexor_engine(model, use_local=False)}
+    return send_account(target, messages, {
         "model_role": role, "model_account_override": account, "cache_affinity": cache_key_for_model(model)},
         plan=getattr(ctx, "context_fit_plan", None))[1]
 

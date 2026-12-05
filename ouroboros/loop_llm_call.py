@@ -1379,11 +1379,11 @@ def call_llm_with_retry(
                 **({"work_role": work_role} if work_role else {}),
                 "reasoning_effort": effort,
                 "max_tokens": max_tokens,
-                **main_loop_wire_options(model, allow_server_web_search=allow_server_web_search,
+                **main_loop_wire_options(model, allow_server_web_search=allow_server_web_search, use_local=use_local,
                                          bypass_response_cache=response_cache_bypass_requested),
                 **main_deadline_kwargs(deadline_ts, transport_reserve_sec, letter),
                 "use_local": use_local,
-                "timeout": _main_transport_timeout(model, deadline_ts, reserve_sec=0.0),
+                "timeout": _main_transport_timeout(model, deadline_ts, reserve_sec=0.0, use_local=use_local),
             }
             host_step("model_call")  # the round's own facts, fit and send copy, before its first record
             request_ref = record_main_request(
