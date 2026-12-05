@@ -1,147 +1,99 @@
-# Manual browser proof; retain the filename for existing dispatch clients.
-# The default `full` calls the same complete lane as ci.yml's manual/tag runs.
-# Only this entry offers a PARTIAL DIAGNOSTIC, in a separate job: it cannot
-# substitute for the complete lane required by a release. No push/PR/schedule.
-name: UI browser (manual)
-run-name: ${{ inputs.diagnostic && inputs.diagnostic != 'full' && format('PARTIAL DIAGNOSTIC UI - {0}', inputs.diagnostic) || 'UI browser full lane' }}
-
+# Disposable qualification branch only; do not merge this workflow or its two test files.
+name: Telegram work status (focused qualification)
+run-name: Telegram status qualification · ${{ inputs.product_sha }}
 on:
   workflow_dispatch:
     inputs:
-      diagnostic:
-        description: Full lane or a partial UI-only diagnostic (never full-suite proof)
-        type: choice
-        default: full
-        options:
-          - full
-          - viewport
-          - inflight
-
+      product_sha:
+        description: Reviewed product commit (the direct parent of the qualification commit)
+        type: string
+        required: true
+      product_tree:
+        description: Exact reviewed tree
+        type: string
+        required: true
 permissions:
   contents: read
-
-# No concurrency group: one requested qualification must not cancel or replace
-# another. Full manual runs exercise the complete lane regardless of path changes.
-
 jobs:
-  # The complete lane's one weight table, frozen once before its first leg, as ci.yml's `shard-plan` does.
-  shard-plan:
-    name: shard-plan
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.diagnostic == 'full' }}
+  focused:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: ./.github/actions/shard-plan
-
-  # Exactly one of the next two jobs runs: the complete lane for `full`, otherwise one scenario.
-  ui-smoke:
-    name: ui-smoke
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.diagnostic == 'full' }}
-    needs: shard-plan
-    uses: ./.github/workflows/ui-browser.yml
-    # A called workflow cannot raise its caller's token: the lane reads this run's
-    # shard plan (actions) and the accepted-failure issues (issues), as from ci.yml.
-    permissions:
-      contents: read
-      actions: read
-      issues: read
-
-  # Never full-lane proof: one scenario, with no lane guard, no shard, no manifest,
-  # no reconciliation and no browser-tools smoke. Its name says so wherever it shows.
-  ui-diagnostic:
-    name: ${{ inputs.diagnostic && inputs.diagnostic != 'full' && format('PARTIAL DIAGNOSTIC UI - {0}', inputs.diagnostic) || 'ui-diagnostic' }}
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic != 'full' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 115
+    timeout-minutes: 30
+    env:
+      PRODUCT: ${{ inputs.product_sha }}
+      TREE: ${{ inputs.product_tree }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
-      - uses: ./.github/actions/setup-python-env
-        with:
-          interpreter: shipped  # the SQLite and journal mode fresh installs run, as the full lane
-          install-project: 'false'
-        id: setup_python
-      # Bounded downloads with one retry, the reviewed Node first, as the full lane installs them (#2895).
-      - name: Install UI smoke Chromium and WebKit
-        id: install_browsers
-        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
-        timeout-minutes: 70
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
-      - name: Run PARTIAL DIAGNOSTIC host UI scenario
-        id: ui_diagnostic
-        if: ${{ !cancelled() && steps.install_browsers.outcome == 'success' }}
-        env:
-          DIAGNOSTIC: ${{ inputs.diagnostic }}
-          OUROBOROS_RUN_UI_SMOKE: "1"
-          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Bind the exact reviewed subject and both qualification files
         shell: bash
         run: |
-          case "$DIAGNOSTIC" in
-            viewport) target=tests/test_ui_smoke_playwright.py::test_ui_smoke_live_card_mutations_preserve_viewport ;;
-            inflight) target=tests/test_ui_smoke_inflight_indicator.py::test_ui_smoke_chat_inflight_indicator_lifecycle ;;
-            *) echo "Unknown UI diagnostic selection" >&2; exit 2 ;;
-          esac
-          python -I -S scripts/safe_test.py --evidence-dir "${{ runner.temp }}/ci-raw/ui/host" \
-            -- python -m pytest "$target" -m ui_browser -q --tb=short \
-            --junitxml="${{ runner.temp }}/ci-private/ui/host.xml" \
-            --ci-evidence-dir="${{ runner.temp }}/ci-evidence/ui/host"
-      - name: Upload UI test evidence
-        id: ui_evidence
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          set -eu
+          [[ "$GITHUB_REF" == refs/heads/qualify/tg-status-3889-3992-* ]]
+          [[ "$PRODUCT" =~ ^[0-9a-f]{40}$ && "$TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD^)" == "$PRODUCT" && "$(git rev-parse "$PRODUCT^{tree}")" == "$TREE" ]]
+          [[ "$(git diff --name-only "$PRODUCT" HEAD)" == $'.github/workflows/ui-browser-push.yml\ntests/_tg_status_ci_profile.py\ntests/test_tmp_tg_status_translation.py' ]]
+          printf '%s\n' \
+            '46908c085b07bb428026fd459dd8d5eae78cd633960fbcf9982b14c318bdc529  tests/_tg_status_ci_profile.py' \
+            '22c52394dfbad9c135b8a49989d1eb41cd9badf989d43e1911a7813cea32cb79  tests/test_tmp_tg_status_translation.py' | sha256sum -c -
+          parent=$(git rev-parse "$PRODUCT^")
+          echo "PARENT=$parent" >> "$GITHUB_ENV"
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s/ui-browsers\nPLAYWRIGHT_NODEJS_PATH=%s/node-standalone/bin/node\n' \
+            "$RUNNER_TEMP" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          printf 'Product: `%s` · tree `%s` · parent `%s`\n' "$PRODUCT" "$TREE" "$parent" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
         with:
-          name: ui-ci-${{ inputs.diagnostic }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-evidence/ui/
-          retention-days: 30
-          if-no-files-found: warn
-      # The run's declared diagnostics, apart from its projection, as the full lane publishes them.
-      - name: Select UI diagnostics for publication
-        id: ui_diagnostics_export
-        if: ${{ !cancelled() && steps.install_browsers.outcome == 'success' }}
-        continue-on-error: true
-        run: python -m ouroboros.test_evidence export-diagnostics "${{ runner.temp }}/ci-raw/ui" "${{ runner.temp }}/ci-diagnostics/ui"
-      - name: Upload UI diagnostics
-        id: ui_diagnostics
-        if: ${{ !cancelled() && steps.ui_diagnostics_export.outcome != 'skipped' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ui-diagnostics-${{ inputs.diagnostic }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-diagnostics/ui/
-          retention-days: 30
-          if-no-files-found: ignore
-      - name: Summarize host UI test results
-        id: ui_summary
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        env:
-          PRODUCER_OUTCOME: ${{ steps.ui_diagnostic.outcome }}
-          ARTIFACT_OUTCOME: ${{ steps.ui_evidence.outcome }}
-          ARTIFACT_URL: ${{ steps.ui_evidence.outputs.artifact-url }}
-          DIAGNOSTIC: ${{ inputs.diagnostic }}
-        run: >-
-          python -m tests.ci_evidence summarize
-          --evidence-dir "${{ runner.temp }}/ci-evidence/ui/host"
-          --producer-outcome "$PRODUCER_OUTCOME" --scope "$DIAGNOSTIC"
-          --artifact-outcome "$ARTIFACT_OUTCOME" --artifact-url "$ARTIFACT_URL"
-          --summary "$GITHUB_STEP_SUMMARY"
-      - name: Disclose incomplete UI diagnostics
-        continue-on-error: true
-        if: >-
-          ${{ !cancelled() &&
-          (steps.ui_summary.outcome != 'success' ||
-           steps.ui_evidence.outcome != 'success' || steps.ui_evidence.outputs.artifact-url == '' ||
-           steps.ui_diagnostics_export.outcome == 'failure' || steps.ui_diagnostics.outcome == 'failure') }}
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install pinned Node and Chromium and WebKit
+        id: browsers
+        timeout-minutes: 12
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Native Telegram callbacks, shared reason formats, size and skill update
         run: |
-          echo "::warning::UI diagnostics are incomplete; see the original test and reporting steps."
-          echo "UI diagnostics_incomplete. The original test outcomes are unchanged." >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/tg-status"
+          python -I -S scripts/safe_test.py --timeout 375 --evidence-dir "$RUNNER_TEMP/tg-status/profile-raw" \
+            -- python -I tests/_tg_status_ci_profile.py "$PARENT" "$TREE" "$PRODUCT" "$RUNNER_TEMP/tg-status/profile.xml"
+      - name: Room-work in Chromium and WebKit, synthetic data
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tg-status"
+          nodes=(
+            tests/test_tmp_tg_status_translation.py::test_browser_learns_a_quiet_telegram_translation_on_its_own_miss
+            tests/test_tmp_tg_status_translation.py::test_work_panel_uses_only_the_right_english_for_a_shared_template
+            tests/test_tmp_tg_status_translation.py::test_work_panel_does_not_take_an_unnamed_legacy_translation_for_its_english
+            tests/test_room_work_branches_browser.py::test_open_sheet_repaints_translated_chrome_without_replacing_focus
+          )
+          python -I -S scripts/safe_test.py --timeout 300 --evidence-dir "$RUNNER_TEMP/tg-status/browser-raw" \
+            -- python -m pytest -o addopts='' -n0 -m ui_browser -q --tb=short \
+            "${nodes[@]}" --ci-evidence-dir="$RUNNER_TEMP/tg-status/facts/browser" \
+            --junitxml="$RUNNER_TEMP/tg-status/browser.xml"
+          python - "$RUNNER_TEMP/tg-status/browser.xml" "${nodes[@]}" <<'PY'
+          import sys
+          from collections import Counter
+          from xml.etree import ElementTree
+          cases = ElementTree.parse(sys.argv[1]).findall('.//testcase')
+          expected = Counter((path[:-3].replace('/', '.'), f'{name}[{engine}]')
+                             for path, name in (node.split('::') for node in sys.argv[2:])
+                             for engine in ('chromium', 'webkit'))
+          observed = Counter((case.get('classname'), case.get('name')) for case in cases)
+          assert observed == expected, (observed, expected)
+          assert all(case.find(tag) is None for case in cases for tag in ('skipped', 'failure', 'error'))
+          PY
+      - name: Select only declared synthetic browser evidence
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: python -m ouroboros.test_evidence export-diagnostics "$RUNNER_TEMP/tg-status/browser-raw" "$RUNNER_TEMP/tg-status/diagnostics"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        with:
+          name: telegram-status-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/tg-status/facts/
+            ${{ runner.temp }}/tg-status/diagnostics/
+          if-no-files-found: error
+          retention-days: 7
