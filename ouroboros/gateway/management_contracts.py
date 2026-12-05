@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Union
 
-from ouroboros.gateway.claudexor_contracts import ClaudexorStatusResponse
+from ouroboros.gateway.claudexor_contracts import ClaudexorStatusResponse, ProgramUpdatesSnapshot
 from ouroboros.gateway.reference_contracts import ReplyExcerpt
 from ouroboros.gateway.widgets import ExtensionLiveSnapshot
 from ouroboros.gateway.contributions import UiContributionsResponse
@@ -1265,7 +1265,6 @@ class UpdateStatusResponse(TypedDict, total=False):
     ``ahead``/``behind`` count commits (history); ``local_changes`` says whether the checkout holds
     content of its own, omitted when no comparison was attempted: ``present`` is a tree delta since
     the shared base, not authorship or upstream equivalence, and never replaces the apply merge plan."""
-
     running_sha: Required[str]
     current_version: str
     latest_version: str
@@ -1304,6 +1303,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     checked_target_sha: str
     from_cache: bool
     managed_by_deployment: str  # its administrator replaces the serving program: why in-app updates refuse
+    program_updates: ProgramUpdatesSnapshot
 
 
 class CommandRequest(TypedDict):

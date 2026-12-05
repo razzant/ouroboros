@@ -17,6 +17,13 @@ log = logging.getLogger(__name__)
 OBSERVATION_FILE = "state/harness_programs.json"
 _events_lock = threading.Lock()
 _pending = set()
+_worker_queue = None
+
+
+def bind_worker_notifications(queue):
+    """A worker has no browser sockets; its inventory invalidations travel via the supervisor."""
+    global _worker_queue
+    _worker_queue = queue
 
 
 def _root(root=None):
@@ -61,29 +68,59 @@ def _observation_lock(root):
             release_exclusive_file_lock(lock_path, fd)
 
 
-def _record_inventory(inventory, complete, root):
+def _saved_release_at(row):
+    if not isinstance(row, dict):
+        return None
+    if row.get("releaseObservedAt"):
+        return row["releaseObservedAt"]
+    if row.get("newestObservedAt"):
+        return row["newestObservedAt"]
+    if row.get("newestStatus") and row.get("newestStatus") != "not_read":
+        return row.get("observedAt")
+    return None
+
+
+def _record_inventory(inventory, complete, root, checked_latest=False):
     """Caller owns the lock for local file work only."""
     from ouroboros.utils import atomic_write_json
 
     if not isinstance(inventory, dict) or not isinstance(inventory.get("harnesses"), list):
-        return
+        return False
     saved = _read(root)
+    prior_programs = saved.get("programs", {})
+    prior_boundary = saved.get("completeObservedAt")
     observed = inventory.get("observedAt") or ""
-    boundary = saved.get("completeObservedAt")
+    boundary = prior_boundary
     newest_complete = complete and _stamp(observed) >= _stamp(boundary)
-    programs = dict(saved.get("programs", {}))
+    programs = dict(prior_programs)
     for row in inventory["harnesses"]:
         at = row.get("observedAt") or observed
         previous = programs.get(row["harness"])
         prior = previous.get("observedAt") if previous else None if newest_complete else boundary
-        if _stamp(prior) > _stamp(at):
-            continue
         selected, newest = row.get("selection") or {}, row.get("newest") or {}
-        programs[row["harness"]] = {"path": selected.get("path"), "version": selected.get("version"),
+        newest_status = newest.get("status", "not_read")
+        has_release = checked_latest or newest_status != "not_read"
+        release_at = (newest.get("observedAt") or at) if newest_status != "not_read" else (at if checked_latest else None)
+        fact = {"path": selected.get("path"), "version": selected.get("version"),
             "updateAvailable": row.get("updateAvailable", "cannot_tell"),
-            "newestStatus": newest.get("status", "not_read"),
-            "newestVersion": newest.get("version") if newest.get("status") == "available" else None,
-            "newestObservedAt": newest.get("observedAt"), "observedAt": at}
+            "newestStatus": newest_status,
+            "newestVersion": newest.get("version") if newest_status == "available" else None,
+            "newestObservedAt": newest.get("observedAt"), "releaseObservedAt": release_at, "observedAt": at}
+        same_selection = (previous is not None and bool(fact["path"])
+                          and fact["path"] == previous.get("path") and fact["version"] == previous.get("version"))
+        prev_release_at = _saved_release_at(previous)
+        if _stamp(prior) > _stamp(at):
+            if same_selection and has_release and _stamp(release_at) > _stamp(prev_release_at):
+                updated = dict(previous)
+                for key in ("updateAvailable", "newestStatus", "newestVersion", "newestObservedAt", "releaseObservedAt"):
+                    updated[key] = fact[key]
+                programs[row["harness"]] = updated
+            continue
+        if same_selection and (not has_release or _stamp(release_at) < _stamp(prev_release_at)):
+            for key in ("updateAvailable", "newestStatus", "newestVersion", "newestObservedAt"):
+                fact[key] = previous.get(key, fact[key])
+            fact["releaseObservedAt"] = prev_release_at
+        programs[row["harness"]] = fact
     if newest_complete:
         named = {row["harness"] for row in inventory["harnesses"]}
         programs = {name: row for name, row in programs.items()
@@ -95,20 +132,39 @@ def _record_inventory(inventory, complete, root):
         saved["events"] = {key: value for key, value in events.items()
                            if key == "engineGeneration" or key.removeprefix("settled:") in programs}
     atomic_write_json(root / OBSERVATION_FILE, saved)
+    def facts_only(rows):
+        return {k: {f: v for f, v in row.items() if f not in {"observedAt", "newestObservedAt", "releaseObservedAt"}}
+                for k, row in rows.items()}
+    return bool(boundary) != bool(prior_boundary) or facts_only(programs) != facts_only(prior_programs)
 
 
-def record_inventory(inventory, *, complete=True, root=None):
+def _notify_program_updates():
+    """Ask connected UI clients to re-read /api/update/status outside any file lock."""
+    try:
+        if _worker_queue is not None:
+            _worker_queue.put_nowait({"type": "update_progress_changed"})
+            return
+        from ouroboros.gateway import update_progress
+
+        update_progress.notify_changed()
+    except Exception:
+        log.debug("Could not publish program update invalidation", exc_info=True)
+
+
+def record_inventory(inventory, *, complete=True, root=None, checked_latest=False):
     """Merge current evidence; no previous version, receipt, command or credential is retained."""
     root = _root(root)
     with _observation_lock(root) as acquired:
         if acquired:
-            _record_inventory(inventory, complete, root)
+            return _record_inventory(inventory, complete, root, checked_latest)
+    return False
 
 
-def observe_inventory(inventory, *, complete=True):
+def observe_inventory(inventory, *, complete=True, checked_latest=False):
     """Observation failure never changes an engine response or an owner's operation."""
     try:
-        record_inventory(inventory, complete=complete)
+        if record_inventory(inventory, complete=complete, checked_latest=checked_latest):
+            _notify_program_updates()
     except Exception:
         log.debug("Vendor program observation could not be recorded", exc_info=True)
     return inventory
@@ -152,6 +208,75 @@ def vendor_programs_line(root=None):
     return f"Harness programs ({age}): " + ("; ".join(parts) or "none listed") + "."
 
 
+def _configured_remote_machines() -> list[dict]:
+    """Configured remote engine names/labels from local settings only: no SSH, tunnel or network."""
+    try:
+        from ouroboros.remote_engines import engine_connection_rows
+
+        rows = engine_connection_rows()
+    except Exception:
+        return []
+    out = []
+    for row in rows:
+        name = str((row or {}).get("name") or "").strip()
+        if not name:
+            continue
+        label = str((row or {}).get("label") or "").strip() or name
+        out.append({"name": name, "label": label})
+    return out
+
+
+def program_updates_snapshot(root=None, *, machine=None, remote_machines=None) -> dict:
+    """Local file read only: saved local agent-program facts for Updates and sidebar notice.
+
+    Reads only ``state/harness_programs.json`` plus this computer's name and configured remote
+    engine labels from local settings: no gateway imports, engine startup, SSH or network calls,
+    and never guesses remote program versions. ``state/harness_programs.json`` carries no host
+    identity; a copied data directory retains its saved observations until refreshed locally.
+    """
+    saved = _read(_root(root))
+    if machine is None:
+        try:
+            from ouroboros.remote_identity import this_computer_name
+
+            machine = this_computer_name()
+        except Exception:
+            machine = ""
+    if remote_machines is None:
+        remote_machines = _configured_remote_machines()
+    programs_map = saved.get("programs") if isinstance(saved.get("programs"), dict) else {}
+    complete_at = str(saved.get("completeObservedAt") or "")
+    observed = bool(programs_map or complete_at)
+    programs = []
+    for name, row in sorted(programs_map.items()):
+        if not isinstance(row, dict):
+            continue
+        newest_status = str(row.get("newestStatus") or "not_read")
+        programs.append({
+            "harness": str(name),
+            "installed": bool(row.get("path")),
+            "version": str(row.get("version") or ""),
+            "update_available": str(row.get("updateAvailable") or "cannot_tell"),
+            "newest_status": newest_status,
+            "newest_version": str(row.get("newestVersion") or "") if newest_status == "available" else "",
+            "observed_at": str(row.get("observedAt") or ""),
+            "newest_observed_at": str(row.get("newestObservedAt") or ""),
+            "release_observed_at": str(_saved_release_at(row) or ""),
+        })
+    return {
+        "machine": str(machine or ""),
+        "remote_machines": [
+            {"name": str(item.get("name") or ""), "label": str(item.get("label") or item.get("name") or "")}
+            for item in (remote_machines or [])
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ],
+        "observed": observed,
+        "complete": bool(complete_at),
+        "complete_observed_at": complete_at,
+        "programs": programs,
+    }
+
+
 def _fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -181,7 +306,8 @@ def _refresh(endpoint, root, event):
         with ClaudexorGateway(endpoint) as gateway:
             gateway.handshake()
             inventory = gateway.maintenance_harnesses(fresh=True, check_latest=False)
-        record_inventory(inventory, root=root)
+        if record_inventory(inventory, root=root):
+            _notify_program_updates()
     except Exception:
         log.debug("Vendor program event observation unavailable", exc_info=True)
     finally:

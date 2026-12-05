@@ -7677,6 +7677,19 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     width: var(--control-h);
     margin: 0;
 }
+/* Independent local agent-program updates door in the rail foot (.nav-rail-system, above Dashboard): reuses the
+   shared .update-pill neutral capsule at the rail's own target size, separate from the app-only version-row pill. */
+.nav-rail-system > .nav-rail-update {
+    --control-h: var(--nav-rail-row);
+    --control-pad-x: 0px;
+    --control-pad-y: 0px;
+    width: var(--nav-rail-row);
+    height: var(--nav-rail-row);
+    min-height: 0;
+    margin: 0;
+    flex: none;
+}
+.nav-rail-system > .nav-rail-update[hidden] { display: none; }
 .update-notice > .update-notice-close {
     --control-h: 24px;
     --control-pad-x: 0px;
@@ -10908,6 +10921,48 @@ html[data-layout="stack"] .project-panel {
    One card: the channel's state as the tab's headline (its one status mark, its facts on one line, one next action
    beside it), then the last attempt, the record's facts, the description and Recovery, each behind its disclosure. */
 .updates-card { display: flex; flex-direction: column; gap: var(--space-3); }
+/* Dashboard › Updates › Agent programs (update_programs.js): compact local CLI summary with installed → latest
+   versions, machine provenance, explicit Check programs and Settings door (no duplicate maintenance surface). */
+.updates-programs-card { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.updates-programs-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-2) var(--space-3); min-width: 0; }
+.updates-programs-heading { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; flex: 1 1 16rem; }
+.updates-programs-lead,
+.updates-programs-remote,
+.updates-programs-empty,
+.updates-program-observed {
+    margin: 0;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    overflow-wrap: anywhere;
+}
+.updates-programs-note { margin: 0; }
+.updates-programs-note[hidden],
+.updates-programs-remote[hidden] { display: none; }
+.updates-programs-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); flex: none; }
+.updates-programs-list { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.updates-program-row {
+    min-width: 0;
+    padding: var(--space-3);
+    border-radius: var(--radius-inner);
+    background: var(--surface-tray);
+}
+.updates-program-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); min-width: 0; }
+.updates-program-main { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; flex: 1 1 14rem; }
+.updates-program-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0; }
+.updates-program-name { color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 600; min-width: 0; }
+.updates-program-version {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-1) var(--space-2);
+    min-width: 0;
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+.updates-program-ver { color: var(--text-secondary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.updates-program-state-muted { color: var(--text-meta); }
+.updates-program-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); flex: none; }
 .updates-hint {
     margin: 0;
     font-size: var(--type-meta);

@@ -13,6 +13,7 @@
 // that would do nothing.
 
 import { apiClient, updateStrategyForPlan } from './api_client.js';
+import { harnessPresentation } from './harness_presentation.js';
 import { SHELL_ICONS, fluentIcon } from './page_icons.js';
 import { errorWords } from './ui_primitives.js';
 import { fmt } from './i18n.js';
@@ -61,6 +62,38 @@ export function updatePillDetail(status = {}) {
     const current = currentVersion || currentSha;
     const latest = latestVersion || latestSha;
     return current && latest ? `Update ${current} → ${latest}` : 'Update available';
+}
+
+export function validProgramUpdates(value) {
+    return Boolean(value && typeof value === 'object' && Array.isArray(value.programs));
+}
+
+/** Confirmed local agent-program updates projected from `/api/update/status` (`program_updates.programs`),
+ *  trusted directly from the engine's verdict without browser version comparisons. */
+export function availableProgramUpdates(status = {}) {
+    const rows = status?.program_updates?.programs;
+    if (!Array.isArray(rows)) return [];
+    return rows.filter((row) => row && typeof row === 'object'
+        && typeof row.harness === 'string' && row.harness.trim()
+        && row.installed === true && row.update_available === 'yes')
+        .map((row) => ({
+            harness: row.harness.trim(),
+            version: String(row.version || '').trim(),
+            newest_version: row.newest_status === 'available' ? String(row.newest_version || '').trim() : '',
+            observed_at: String(row.observed_at || '').trim(),
+            newest_observed_at: String(row.newest_observed_at || '').trim(),
+        }));
+}
+
+export function programUpdateShort(item) {
+    const label = harnessPresentation(item?.harness).label;
+    if (item?.version && item?.newest_version) return `${label} ${item.version} → ${item.newest_version}`;
+    if (item?.newest_version) return `${label} → ${item.newest_version}`;
+    return `${label} update`;
+}
+
+export function programUpdatesPillText(updates = []) {
+    return updates.length === 1 ? 'Program update' : 'Program updates';
 }
 
 /** What an available update brings, in owner words (DESIGN principle 7): its versions, else its count of new changes;
@@ -599,6 +632,7 @@ export const UP_TO_DATE_MS = 4000;
 export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = () => apiClient.updateStatus(),
     checkNow = (selection) => apiClient.updateCheck(selection), upToDateMs = UP_TO_DATE_MS } = {}) {
     let latest = null;
+    let localPrograms = []; // Owned by passive status reads, never by an app update/check response.
     // The row's one ordered status, read on two axes that carry their own proof of being newer: the channel's check,
     // stamped once by the server (`checked_at`) so a strictly newer stamp is a newer observation and an equal one the
     // same check, and the running attempt, ordered by its own record (a later start for another operation, a later
@@ -643,7 +677,12 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
 
     let ownedNotice = null;
     let closeButton = null;
+    let railUpdate = null;
     let hideable = '';  // the terminal attempt the close button hides now; '' while it is not offered
+    const openUpdates = () => {
+        if (openDashboardTab) openDashboardTab('updates');
+        else showPage?.('dashboard');
+    };
     // The capsule and its close button: one notice whose end sits where the notice does (a hide on another page is
     // no ending). Both stand on the version's line, the close beside the capsule (style.css).
     function ensurePill() {
@@ -657,10 +696,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             pill.type = 'button';
             pill.className = 'btn btn-default btn-sm update-pill';
             pill.hidden = true;
-            pill.addEventListener('click', () => {
-                if (openDashboardTab) openDashboardTab('updates');
-                else showPage?.('dashboard');
-            });
+            pill.addEventListener('click', openUpdates);
             closeButton = document.createElement('button');
             closeButton.type = 'button';
             // The shared neutral capsule (ui.css .btn.btn-default), sized by its tokens (style.css); its reach is the
@@ -688,12 +724,34 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         return pill;
     }
 
+    // Direct door to Dashboard → Updates in the rail foot (.nav-rail-system, above Dashboard and Settings), so an
+    // available local agent-program update is visible on the rail itself even when the projects column
+    // is narrow or cropped. Created lazily only when a notice is active and removed on dispose().
+    function ensureRailUpdate() {
+        if (railUpdate?.isConnected) return railUpdate;
+        const railSystem = row?.parentElement?.querySelector?.('.nav-rail .nav-rail-system')
+            || document.querySelector?.('#primary-sidebar .nav-rail-system') || null;
+        if (!railSystem) return null;
+        railUpdate = document.getElementById('nav-rail-update');
+        if (!railUpdate) {
+            railUpdate = document.createElement('button');
+            railUpdate.id = 'nav-rail-update';
+            railUpdate.type = 'button';
+            railUpdate.className = 'btn btn-default update-pill nav-rail-update';
+            railUpdate.hidden = true;
+            railUpdate.addEventListener('click', () => openDashboardTab
+                ? openDashboardTab('updates', { row: 'agent-programs' }) : showPage?.('dashboard'));
+            railSystem.insertBefore(railUpdate, railSystem.firstElementChild || railSystem.firstChild || null);
+        }
+        return railUpdate;
+    }
+
     // The capsule's glyph and words, written when what it says changes (PILL_GLYPHS): the translation overlay keeps
     // rewriting the words it put in place, as it does every other authored text.
-    let pillSays = '';
+    const pillSays = new WeakMap();
     function paintPill(pill, words, kind) {
-        if (pillSays === `${kind}:${words}` && pill.querySelector?.('.update-pill-words')) return;
-        pillSays = `${kind}:${words}`;
+        if (pillSays.get(pill) === `${kind}:${words}` && pill.querySelector?.('.update-pill-words')) return;
+        pillSays.set(pill, `${kind}:${words}`);
         const [name, style] = PILL_GLYPHS[kind];
         const glyph = Object.assign(document.createElement('span'), { className: 'update-pill-glyph' });
         glyph.dataset.says = kind;
@@ -720,6 +778,17 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const beside = [...(rail?.querySelectorAll?.('[data-nav-page]') || [])].pop();
         const landing = [...kept, beside].find((node) => node?.isConnected && !node.hidden);
         landing?.focus?.({ preventScroll: true });
+    }
+    function landRailFocus(door) {
+        const railSystem = door?.parentElement
+            || row?.parentElement?.querySelector?.('.nav-rail .nav-rail-system')
+            || document.querySelector?.('#primary-sidebar .nav-rail-system') || null;
+        const dashboard = railSystem?.querySelector?.('[data-nav-page="dashboard"]') || null;
+        const sibling = [...(railSystem?.querySelectorAll?.('button, [data-nav-page]') || [])]
+            .find((node) => node !== door && node?.isConnected && !node.hidden) || null;
+        const landing = [dashboard, sibling].find((node) => node?.isConnected && !node.hidden);
+        if (landing) { landing.focus?.({ preventScroll: true }); return; }
+        landFocus(checker);
     }
     let checker = null;
     let slot = null;
@@ -934,6 +1003,8 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const status = latest;
         const pill = ensurePill();
         const pillHeld = document.activeElement === pill;
+        const railHeld = Boolean(railUpdate) && !railUpdate.hidden
+            && (document.activeElement === railUpdate || Boolean(railUpdate.contains?.(document.activeElement)));
         const closeHeld = Boolean(closeButton) && !closeButton.hidden && document.activeElement === closeButton;
         const attempt = updateAttemptView(status?.update_progress, status?.update_tx);
         // A stage always shows; a concluded attempt shows only if its outcome has a word for the pill (a success has
@@ -941,32 +1012,53 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         const shown = Boolean(attempt?.pill) && !(attempt.terminal && attempt.id === dismissedUpdateAttempt());
         // Content or uncommitted work of the checkout's own is a caveat about an AVAILABLE update, not a
         // count of commits ahead; while an attempt shows, its stage or outcome is the pill's one fact.
-        // An install that offers no in-app update (unmanaged, its organization's) points at none.
+        // An install that offers no in-app update (unmanaged, its organization's) points at no update here;
+        // an active attempt or a needed restart still shows.
         const available = status?.available === true && updatesOffered(status);
         const local = Boolean(!shown && available && (status.dirty || status.local_changes !== 'absent'));
-        pill.classList.toggle('has-local', local);
         // An update on offer is a neutral capsule like every other state (owner 22.11); its caveat and an attempt keep
-        // their tones.
+        // their tones. The version-row #update-pill is strictly Ouroboros application-only.
         hideable = shown && attempt.terminal ? attempt.id : '';
         if (closeButton) closeButton.hidden = !hideable;
         pill.classList.toggle('has-close', Boolean(hideable));
+        pill.classList.toggle('has-local', local);
         if (shown) {
+            if (attempt.tone) pill.dataset.tone = attempt.tone;
+            else delete pill.dataset.tone;
             paintPill(pill, attempt.pill, attempt.says);
             pill.title = [attempt.headline, attempt.text].filter(Boolean).join(' ');
-            pill.dataset.tone = attempt.tone;
+            pill.hidden = false;
+        } else if (available) {
+            delete pill.dataset.tone;
+            paintPill(pill, updatePillText(status), local ? 'caveat' : 'offer');
+            pill.title = updatePillDetail(status);
+            pill.hidden = false;
         } else {
             delete pill.dataset.tone;
-            if (available) {
-                paintPill(pill, updatePillText(status), local ? 'caveat' : 'offer');
-                pill.title = updatePillDetail(status);
+            pill.hidden = true;
+        }
+        if (ownedNotice) ownedNotice.hidden = pill.hidden;
+
+        // Rail-foot #nav-rail-update (above Dashboard in .nav-rail-system) is independent and strictly for confirmed
+        // local agent-program updates: it can coexist with #update-pill without impersonating app update states.
+        const programUpdates = localPrograms;
+        const programsAvailable = programUpdates.length > 0;
+        const railDoor = programsAvailable ? ensureRailUpdate() : railUpdate;
+        if (railDoor) {
+            if (programsAvailable) {
+                paintPill(railDoor, programUpdatesPillText(programUpdates), 'offer');
+                railDoor.title = 'View agent program updates';
+                railDoor.hidden = false;
+            } else {
+                railDoor.hidden = true;
             }
         }
-        pill.hidden = !shown && !available;
-        if (ownedNotice) ownedNotice.hidden = pill.hidden;
         renderCheck();
         // The pill that held the focus is going away: a keyboard reader lands on the row's own visible check, else
         // beside the row (landFocus) — only because this element itself held the focus, and nowhere else.
         if (pillHeld && pill.hidden) landFocus(checker);
+        // The CLI rail door that held the focus is going away: land on the nearest visible rail button (Dashboard).
+        if (railHeld && railDoor?.hidden) landRailFocus(railDoor);
         // The × this reader held is gone — a new attempt took the notice over, or its record changed shape: land on
         // what is left of the row (the capsule where it stood, the row's own check), else beside it.
         if (closeHeld && closeButton.hidden) landFocus(pill, checker);
@@ -1026,6 +1118,9 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
                 if (readAgain || disposed) continue; // superseded: never render an older answer
                 if (answered !== checkAnswered || epoch !== channelEpoch) { readAgain = true; continue; }
                 if (status) {
+                    if (validProgramUpdates(status.program_updates)) {
+                        localPrograms = availableProgramUpdates(status);
+                    }
                     latest = mergeRead(status); // a failed read hides nothing already known
                     channelUnknown = false; // any readable status names the channel this install holds now
                     retireOutcome(latest);
@@ -1094,6 +1189,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
             window.removeEventListener('ouro:page-shown', onPageShown);
             clearTimeout(outcomeTimer);
             ownedNotice?.remove();
+            railUpdate?.remove();
             if (checker) {  // the version stays, as plain text where the page put it
                 row.insertBefore(version, checker);
                 [checker, said].forEach((node) => node.remove());

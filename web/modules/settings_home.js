@@ -39,6 +39,7 @@ import { readStateSnapshot } from './state_snapshots.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { formatBytes } from './storage_format.js';
 import { availableSubagentsLoadValue } from './subagents_settings.js';
+import { availableProgramUpdates, programUpdateShort } from './update_status.js';
 import { updateVerdict } from './updates.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -174,9 +175,16 @@ function updateWords(update) {
     const verdict = updateVerdict(update);
     const words = { unchecked: NOT_CHECKED, check_failed: 'Could not check', unmanaged: 'Managed updates unavailable' }[verdict.state];
     const waits = ['available', 'available_unsafe'].includes(verdict.state);
+    const programs = availableProgramUpdates(update);
     // An update that waits says what it brings (`163 new changes`, `7.10.2 → 7.11.0`): the row's name says Updates and
     // its mark that it waits, so a list's one line keeps the number whole.
     const headline = String(verdict.headline || '').replace(/\.$/, '');
+    if (['current', 'unchecked', 'unknown', 'unmanaged'].includes(verdict.state) && programs.length) {
+        const text = programs.length === 1
+            ? programUpdateShort(programs[0])
+            : count(programs.length, '{n} program update', '{n} program updates');
+        return { text, owner: true };
+    }
     return { text: words ? fmt(words) : waits ? headline.replace(/^Update available:\s*/, '') : headline, owner: waits };
 }
 

@@ -432,9 +432,11 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     except Exception:
         pass
     try:
+        from ouroboros.harness_program_facts import bind_worker_notifications
         from supervisor.worker_chat_lane import bind_worker_bus
 
         bind_worker_bus(out_q)  # a carrier's title broadcasts travel as frames of this bus
+        bind_worker_notifications(out_q)
     except Exception:
         pass
     try:

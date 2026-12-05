@@ -43,7 +43,8 @@ def _runtime_branch_defaults(request: Request) -> tuple[str, str]:
 def _managed_update_payload(*, fetch: bool, include_tags: bool,
                             on_replacement: Callable[[CheckedReplacement], None] | None = None) -> dict[str, Any]:
     from ouroboros.contracts.schema_versions import read_schema_version
-    from supervisor.git_ops import compute_managed_update_status, git_capture
+    from ouroboros.harness_program_facts import program_updates_snapshot
+    from supervisor.git_ops import compute_managed_update_status, git_capture, list_official_update_tags
     from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, active_update_tx
 
     status = {"running_sha": "", **compute_managed_update_status(fetch=fetch)}
@@ -88,18 +89,14 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
         rc, version_text, _ = git_capture(["git", "show", f"{latest_sha}:VERSION"])
         if rc == 0:
             latest_version = version_text.strip()
-    official_tags = []
-    if include_tags:
-        from supervisor.git_ops import list_official_update_tags
-
-        official_tags = list_official_update_tags()
     return {
         "current_version": get_version(),
         "latest_version": latest_version,
-        "official_tags": official_tags,
+        "official_tags": list_official_update_tags() if include_tags else [],
         "update_tx": update_tx,
         "update_progress": update_progress.snapshot(tx),
         "letter": letter,
+        "program_updates": program_updates_snapshot(),
         **status,
         **({"boot_deferred": True} if update_progress.boot_deferred() else {}),
         **({"managed_by_deployment": _deployment_policy.BODY_STATUS} if _body_refusal() else {}),

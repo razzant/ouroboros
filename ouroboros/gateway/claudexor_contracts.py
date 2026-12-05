@@ -15,6 +15,32 @@ except ImportError:  # Python 3.10
 ClaudexorReadState = Literal["ok", "not_read", "failed"]
 
 
+class ProgramVersionObservation(TypedDict):
+    harness: str
+    installed: bool
+    version: str
+    update_available: str
+    newest_status: str
+    newest_version: str
+    observed_at: str
+    newest_observed_at: str
+    release_observed_at: str
+
+
+class ConfiguredComputer(TypedDict):
+    name: str
+    label: str
+
+
+class ProgramUpdatesSnapshot(TypedDict):
+    machine: str
+    remote_machines: List[ConfiguredComputer]
+    observed: bool
+    complete: bool
+    complete_observed_at: str
+    programs: List[ProgramVersionObservation]
+
+
 class ClaudexorStatusReads(TypedDict):
     """Independent status facets: harnesses/catalog, profiles/accounts and quota.
     ok means authoritative (including empty); not_read means never asked, including
