@@ -1480,7 +1480,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     if (selected_mode == mode and carried(after) == carried(before)
             and (trial is None or trial.schemas == ctx.tool_schemas and not trial.notice)):
         return False
-    from ouroboros.loop_model_call import _adopt_view_facts, _shown, map_at_parts
+    from ouroboros.loop_model_call import _adopt_view_facts, map_at_parts, shown_fields
 
     maps_retry = mode == "max" and selected_mode == "low"
     books_only = maps_retry and map_at_parts(after) and (  # named only where the Map really stepped
@@ -1500,7 +1500,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
         "checkpoint_kind": "context_fit_low_retry" if books_only else "context_memory_coarsened", "round": ctx.round_idx,
         **({"preferred_mode": plan.preferred_mode, "owner_visible": True} if maps_retry else {}),
-        "route_fp": measurement.route_fp, **_shown(rebound, mode),
+        "route_fp": measurement.route_fp, **shown_fields(mode),
         "window_tokens": rebound.window_tokens,
         "input_tokens_estimate": measurement.estimated_input_tokens,
     })
@@ -1590,11 +1590,11 @@ def _shorten_book_map(ctx: Any) -> bool:
     ctx.messages[:] = stepped.reproject_transcript(ctx.messages, mode)
     rewrite_view(ctx.tools._ctx, ctx.task_id, "book_map_shortened")
     ctx.tools._ctx.messages = ctx.messages
-    from ouroboros.loop_model_call import _adopt_view_facts, _shown
+    from ouroboros.loop_model_call import _adopt_view_facts, shown_fields
 
     _adopt_view_facts(ctx.tools._ctx, stepped, mode)
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {  # one owner-visible fact per yield
         "checkpoint_kind": "context_fit_low_retry", "round": ctx.round_idx, "route_fp": str(stepped.route_fp or ""),
         "book_map": stepped.projection(mode).memory_facts["host_sections_addressed"][-1]["section_id"],
-        **_shown(stepped, mode), "owner_visible": True})
+        **shown_fields(mode), "owner_visible": True})
     return True

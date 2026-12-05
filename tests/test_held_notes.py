@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from ouroboros import (context, context_budget, context_fit, context_view_facts, held_notes, knowledge, knowledge_versions,
-                       memory_floor, memory_view, memory_view_events)
+                       memory_counterfactual, memory_floor, memory_view, memory_view_events)
 from ouroboros.agent import Env, _restore_saved_clocks
 from ouroboros.memory import Memory
 from ouroboros.memory_view_events import CARRIED_NAMES
@@ -1762,7 +1762,7 @@ def test_a_saved_form_replays_only_at_the_same_density_and_request_cost(world, m
 @pytest.mark.parametrize("preferred,window", [("low", 48_000), ("max", 200_000)], ids=["summary", "lower_mode"])
 def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_return_keeps_its_frame(
         world, monkeypatch, preferred, window):
-    """#3649: ``memory_read``'s pairwise start (``memory_floor.counterfactual_starts``) of a cold return fits a fresh
+    """#3649: ``memory_read``'s pairwise start (``memory_counterfactual.counterfactual_starts``) of a cold return fits a fresh
     start of the same material. The return replays what its saved frame sent: the head's summary, and Low in the
     owner's Max. A fresh start at that window holds the head whole and keeps the owner's mode, and so does the arm
     whose request prices like that frame (saved before any reply); an arm with a changed story is fresh either way.
@@ -1784,7 +1784,7 @@ def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_retu
     arms = {"now": now, "with this selection": replace(now, story=synthetic.pages(2, 3_000))}
     assert memory_view.story_chars(arms["with this selection"]) > memory_view.story_chars(now)  # another price
     files = sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file())
-    pairwise = memory_floor.counterfactual_starts(cold, arms)
+    pairwise = memory_counterfactual.counterfactual_starts(cold, arms)
     assert sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file()) == files
     assert cold.core.held_note_resume == capture
     for name in ("with this selection", "now"):

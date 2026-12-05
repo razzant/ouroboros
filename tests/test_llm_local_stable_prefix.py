@@ -833,9 +833,9 @@ def test_the_tool_aware_projection_prices_the_plans_own_route_unless_told_anothe
 
 def test_the_forecast_and_the_plan_price_a_local_servers_notice_at_the_window_edge(tmp_path, monkeypatch):
     """At the smallest window where a public compatible gateway starts in Max, the person's own server starts lower: its
-    send carries the notice. The chronicle's next-start forecast (``memory_floor.counterfactual_starts``) and the plan's
+    send carries the notice. The chronicle's next-start forecast (``memory_counterfactual.counterfactual_starts``) and the plan's
     tool-aware projection price that send, at the plan's own address, so neither promises a Max the start refuses."""
-    from ouroboros import memory_floor as mf, memory_view as mv
+    from ouroboros import memory_counterfactual as mc, memory_view as mv
     from ouroboros.context_fit import estimate_context_prompt_tokens
 
     public, local = "https://compat.invalid/v1", "http://127.0.0.1:8080/v1"
@@ -845,7 +845,7 @@ def test_the_forecast_and_the_plan_price_a_local_servers_notice_at_the_window_ed
         low, high = (low, middle) if _start(tmp_path, monkeypatch, middle, public).initial_mode == "max" else (middle + 1, high)
     plan = _start(tmp_path, monkeypatch, high, local)
     assert _start(tmp_path, monkeypatch, high - 1, public).initial_mode != "max" and plan.initial_mode != "max"
-    forecast = mf.counterfactual_starts(plan, {"as captured": mv.snapshot_from_json(plan.core.memory_view_json)})
+    forecast = mc.counterfactual_starts(plan, {"as captured": mv.snapshot_from_json(plan.core.memory_view_json)})
     assert forecast["arms"]["as captured"]["mode"] == plan.initial_mode
     rows, ratio = plan.messages_for("max"), plan.projection("max").calibration_ratio
     sent = int(estimate_context_prompt_tokens(rows, TOOLS, provider="openai-compatible", base_url=local) * ratio)

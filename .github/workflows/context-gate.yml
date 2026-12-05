@@ -9,6 +9,34 @@ on:
       - 'ouroboros/llm*.py'
       - 'ouroboros/loop*.py'
       - 'ouroboros/memory*.py'
+      # The Nano start's producers and planner inputs (capacity lane): marks, story, knowledge, held notes,
+      # always-on skills and their manifests, book maps, catalogs, the Web turn's metadata, the clock row and the
+      # route a start resolves.
+      - 'ouroboros/chronicle*.py'
+      - 'ouroboros/knowledge*.py'
+      - 'ouroboros/held_notes.py'
+      - 'ouroboros/skill_catalogue.py'
+      - 'ouroboros/skill_loader.py'
+      - 'ouroboros/contracts/skill_manifest.py'
+      # The default-on built-ins every new install gets: their cards, manifests and the tools their plugins register
+      # stand in each Main request, so any file of theirs runs the lane (tests/test_context_gate.py derives the list
+      # from skills/builtin.json; the call engines' folders stand with the live call's files below).
+      - 'ouroboros/skill_builtin.py'
+      - 'skills/builtin.json'
+      - 'skills/*/SKILL.md'
+      - 'skills/unix_computer_use/**'
+      - 'skills/windows_computer_use/**'
+      - 'skills/ui_design/**'
+      - 'skills/ui_look/**'
+      - 'skills/templates/**'
+      - 'skills/device_voice/**'
+      - 'ouroboros/client_surface.py'
+      - 'ouroboros/server_routing_context.py'
+      - 'ouroboros/queue_observation.py'
+      - 'ouroboros/reference_books.py'
+      - 'ouroboros/subagent_runtime.py'
+      - 'ouroboros/send_clock.py'
+      - 'ouroboros/route_choice.py'
       - 'ouroboros/local*.py'
       - 'ouroboros/model*.py'
       - 'ouroboros/config*.py'
@@ -79,6 +107,8 @@ on:
       - 'tests/conftest.py'
       - 'tests/ci_evidence.py'
       - 'scripts/context_gate.py'
+      - 'scripts/nano_reference_capacity.py'
+      - 'scripts/nano_reference_requirements.txt'
       - 'scripts/safe_test.py'
       - 'scripts/ci_retry.py'
       - 'pyproject.toml'
@@ -118,6 +148,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The capacity lane has its own budget: the battery's twelve minutes never spend it (55-74 s on a Mac, 28.11).
+  capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      # Its pins live in the script, so the key moves with each of them; an older entry is re-verified by size and
+      # SHA-256 and a mismatched file fetched again.
+      - name: Cache the pinned reference inputs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/nano-reference-assets
+          key: nano-reference-${{ hashFiles('scripts/nano_reference_capacity.py') }}
+          restore-keys: nano-reference-
+      - name: Nano capacity at 80k (pinned Qwen and Gemma tokenizers, no generation)
+        shell: bash
+        run: |
+          python -m pip --isolated --disable-pip-version-check install --no-deps --require-hashes \
+            --target "$RUNNER_TEMP/nano-reference-wheels" -r scripts/nano_reference_requirements.txt
+          mkdir -p "$RUNNER_TEMP/nano-capacity-frame"
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
+            python scripts/nano_reference_capacity.py --cache "$RUNNER_TEMP/nano-reference-assets" --fetch \
+            --dump "$RUNNER_TEMP/nano-capacity-frame"
+      # The fresh frame the ratchet counts, machine strings stood in, per tokenizer: compared with a local --dump (r10).
+      - name: Preserve the counted fresh frame
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nano-capacity-frame-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nano-capacity-frame/
+          if-no-files-found: warn
+          retention-days: 30
   context:
     runs-on: ubuntu-latest
     timeout-minutes: 12

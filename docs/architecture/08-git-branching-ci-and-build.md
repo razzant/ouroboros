@@ -14,7 +14,7 @@ Keyless `post-merge.yml` coalesces `ouroboros` pushes without blocking merges. L
 
 | Tier | Jobs | Trust boundary |
 |---|---|---|
-| Context PRs | `context-gate.yml` | Keyless `scripts/context_gate.py` |
+| Context PRs | `context-gate.yml` | Keyless `scripts/context_gate.py`; capacity inputs hash-pinned |
 | Read-only checks | `lint` (ruff F, ESLint, Pages), `shard-plan` → `quick-test` (PERSIST, 3 shards, full Node on shard 1), `sqlite-floor` (SQLite 3.37.2), `betterleaks-platform-smoke`, `benchmark-methodology` | `lint`, `quick-test` gate releases (`benchmark-methodology` on tags); others dispatch-only; no provider secrets |
 | Android source/build proof | `android-test` | `release`/tags: `android/tests`, release tests, disposable-key APK; no publisher secrets |
 | Android emulator proof | `android-emulator-smoke` | Tags or verified `android/` changes: x86_64 API matrix install/start + same-UID PackageInstaller readback; no publisher secrets |

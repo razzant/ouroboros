@@ -34,7 +34,7 @@ Start real processes only for process-boundary claims (signals, exit/teardown or
 
 ### The local battery entry point
 
-Context PR checks: `python scripts/context_gate.py`.
+Context PR checks: `python scripts/context_gate.py`, `python scripts/nano_reference_capacity.py --cache DIR --fetch` (wheels, pins: its docstring).
 
 `python scripts/run_tests.py` (`make test`) runs Node and default Python lanes (forwarding pytest args); `--selected [--base REF]` (default `HEAD`) runs commit-selected passes, printing tier/rule/module count via inventory plugin (`preflight_inventory.launch_args` avoids Windows' 32,767-char argv cap); `--extra-test PATH`/`--full-tests` widen with `--test-reason`. Missing Node fails `NOT_RUN`, never green. Workers come from `test_parallelism.SlotLease` (floor 1, waiting only on critical kernel memory pressure; ledger/counting: `ouroboros/test_parallelism.py` docstring). The runner first warms the bytecode prefix (`ouroboros/test_bytecode.py`) that later processes only read.
 

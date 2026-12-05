@@ -22,14 +22,13 @@ from types import SimpleNamespace
 from typing import Any, Iterable, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.context_measurement import (
-    ContextProfile as ContextProfile, MeasurementBasis as MeasurementBasis,
     MainFitMeasurement as MainFitMeasurement, MainFitDisposition as MainFitDisposition,
     measure_main_fit as measure_main_fit, reclaim_low_water_margin as reclaim_low_water_margin,
     bounded_prompt_tokens_for_payload as bounded_prompt_tokens_for_payload, sends_local_copy,
     effort_lengthens_request as effort_lengthens_request, estimate_context_prompt_tokens as estimate_context_prompt_tokens,
     messages_carry_native_images as messages_carry_native_images, payload_prompt_rows as payload_prompt_rows,
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
-    _frame_choices as _frame_choices, resolved_api_surface,
+    _frame_choices as _frame_choices, resolved_api_surface, cold_start_witness, start_density, own_count as own_count,
     StartToolPrice, start_schema_observer, counterfactual_start_shape as counterfactual_start_shape,
     UncapturedStartToolShape as UncapturedStartToolShape,
     BOOK_NOTE_KEY, rebind_request_sizes, _physical_context_for_fit as _physical_context_for_fit,
@@ -56,10 +55,9 @@ DENSITY_VIEW_KINDS = {"consciousness": "own_wake", "presence": "focus", "integra
 def extract_plain_text_from_content(content: Any) -> str:
     """Text of a string or multipart message content, for transcript sealing.
 
-    The one extractor lives in ``loop_messages`` (the retired ``delivery_protocol``
-    leaf carried a copy). Read at CALL time: ``loop_messages`` imports
-    ``ouroboros.llm`` at module top and the LLM lanes import this module, so a
-    top-level import here would be an import cycle.
+    The one extractor lives in ``loop_messages``. Read at CALL time: ``loop_messages``
+    imports ``ouroboros.llm`` at module top and the LLM lanes import this module, so
+    a top-level import here would be an import cycle.
     """
     from ouroboros.loop_messages import _extract_plain_text_from_content
 
@@ -137,6 +135,7 @@ class ContextFitPlan:
     start_tool_schemas_json: Optional[str] = None  # the captured catalog before selecting a mode; None: not captured
     start_tool_price: Optional[StartToolPrice] = None
     start_nano_base: Optional[Tuple[str, ...]] = None  # a live call's own Nano tools, priced by its start
+    cold_sample: Optional[Tuple[str, str, int, float, str]] = None  # this start's own count (``cold_start_witness``)
     start_reasoning_effort: str = ""  # effort paired with this frame's provider for next-start pricing; ``start`` keeps history
     # The start fit's own mode and cause (physical, or a first-contact preference): every reprojection and
     # route rebind keeps it while ``initial_mode`` follows the current selection. ("", ""): not a built start;
@@ -323,7 +322,7 @@ class ContextFitPlan:
                     facts = {**facts, "floor": {**facts["floor"], "no_memory_tokens": number}}
                 projection = replace(projection, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
                                      **projection_fields(system, facts | {key: projection.memory_facts[key]
-                                         for key in ("max_room", "first_contact_preference") if key in projection.memory_facts}),
+                                         for key in ("max_room", "first_contact_preference", memory_floor.SENT_POINTER_KEY) if key in projection.memory_facts}),
                                      continuation_messages_json=tail_json, room_data=data,
                                      estimated_tokens=_request_tokens(system, projection.user_content_json or self.user_content_json,
                                          supplementary_messages_json=self.core.supplementary_messages_json,
@@ -512,20 +511,16 @@ def _route_calibration_ratio(
     route_fp: str,
     model: str,
     estimate_tokens: Optional[int] = None,
-    *, view_kind: str = "",
+    *, view_kind: str = "", local: Any = None, sample: Any = None, effort: str = "",
 ) -> float:
-    """Fresh comparable-input exact-route/model witness, never an orphan maximum.
-
-    ``None`` reads the canonical host evidence root (one observation store).
-    """
+    """Fresh comparable-input exact-route/model witness, never an orphan maximum. ``None`` reads the canonical host
+    evidence root (one observation store); ``local``: a start's request forms, whose request a cold local route's
+    instance counts first, for this start alone (``cold_start_witness``); ``sample``: that count, read at ``effort``."""
     try:
-        from ouroboros.capability_evidence import (
-            canonical_evidence_root, resolve_main_token_density,
-        )
-
+        from ouroboros.capability_evidence import canonical_evidence_root
         root = drive_root if drive_root is not None else canonical_evidence_root()
-        return float(resolve_main_token_density(root, route_fp, model, estimate_tokens=estimate_tokens,
-                                               view_kind=view_kind)[0])
+        sample = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens) or sample
+        return float(start_density(root, route_fp, model, view_kind, estimate_tokens, sample, effort)[0])
     except Exception:
         log.debug("Fresh route token calibration unavailable", exc_info=True)
         return 1.0
@@ -915,7 +910,7 @@ def _mode_host_receipts(selected: str, form_mode: str, rows: Iterable[Mapping[st
 def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...]], user_content_json: str, *, preferred: str,
                       tool_schemas: Optional[List[Dict[str, Any]]], window_tokens: int, known_window: bool, output_reserve: int,
                       ratio: float, start: Optional[str] = None, resident: bool = False,
-                      current_messages: Optional[List[Dict[str, Any]]] = None,
+                      current_messages: Optional[List[Dict[str, Any]]] = None, refuse_by_estimate: bool = True,
                       kept: Optional[Mapping[str, Any]] = None, saving: Optional[Mapping[str, int]] = None,
                       select: Optional[str] = None, kept_sections: Optional[Mapping[str, Iterable[Mapping]]] = None,
                       working_reserve_tokens: Optional[int] = None, window_record: Optional[WindowRecord] = None, work_room_levels: int = 1,
@@ -1161,10 +1156,10 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     # Step down on the frame's own price, without drawing it whole. Nano is the last physical rescue, even mid-run; a numberless refusal's first pass keeps the frame shown (#4321).
     last = stays = None
     while True:
-        # A held view stays where Nano can buy no room. Without heads this can be decided before drawing Nano (a cold Nano too).
+        # A held view stays where Nano can buy no room. Without heads this is decided before drawing Nano (a cold Nano too; the walk an exact count prices draws it).
         stays = (last is not None and not (held_heads or whole_core.development_required)
                  and window - reserve <= last[3] - last[2] and fixed >= last[1])
-        shown = floor.NO_VIEW if not tellings_only and (stays or (mode != "nano" or kept is None and not cold_resume and current_messages is None and not held_heads) and overflows()) else running_shown or (recounted() if recount else render())
+        shown = floor.NO_VIEW if not tellings_only and (stays or (mode != "nano" or refuse_by_estimate and kept is None and not cold_resume and current_messages is None and not held_heads) and overflows()) else running_shown or (recounted() if recount else render())
         if mode == "nano" or tellings_only or not overflows(shown):
             break
         # A live trial still has to reselect tools and measure its chosen wire reserve.
@@ -1184,7 +1179,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     compare_wire = held_heads or running or whole_core.development_required or nano_tools is not None or tool_frames is not None
     if last is not None and (stays or compare_wire and wire_room(shown) <= last[-2]):
         sent, fixed, reserve, window, boundary, allowances, receipts, shown, _, mode = last
-    if kept is None and not cold_resume and current_messages is None and overflows(shown):  # a cold restore still reconciles its saved tools
+    if refuse_by_estimate and kept is None and not cold_resume and current_messages is None and overflows(shown):  # a cold restore still reconciles its saved tools
         core_alone = overflows()  # then a Nano frame without held heads rendered no memory (the loop's cold skip)
         from ouroboros.context_view_facts import refusal_parts  # names what the refused request holds
         raise MinimumViewUnfit("Core, assignment, resident control tools and work room cannot fit" if core_alone
@@ -1213,9 +1208,10 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     return contents, mode
 
 
-def _whole_request(core, governance, mode, current_messages=None):
+def _whole_request(core, governance, mode, current_messages=None, texts=None):
     """Uncut selected request for a route's comparable density witness, before any floor step: the request with
-    one-letter memory texts and the characters the whole story and room add beyond those letters."""
+    one-letter memory texts (``texts``: the story and room to stand there instead) and the characters the whole
+    story and room add beyond those letters."""
     from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
     from ouroboros.memory_floor import program_history_head
 
@@ -1223,7 +1219,7 @@ def _whole_request(core, governance, mode, current_messages=None):
     story, room = (story_chars(snapshot), room_chars(snapshot)) if snapshot else (0, 0)
     form = "low" if mode == "nano" else mode  # the governance a frame carries: the Body Map steps only below Max
     blocks = governance[form] if governance is not None else _governance_blocks(None, core, mode=form)
-    messages = _request_rows(_system_blocks(core, blocks, "s" if story else "", "r" if room else "", mode),
+    messages = _request_rows(_system_blocks(core, blocks, *(texts or ("s" if story else "", "r" if room else "")), mode),
                              core.user_content_json, core.supplementary_messages_json, current_messages,
                              room_data=program_history_head(snapshot))
     return messages, story + room - bool(story) - bool(room)
@@ -1254,9 +1250,9 @@ def carried_start(carried: Any) -> Tuple[str, str]:
 
 
 def restored_start(plan: Any, carried: Any) -> Any:
-    """``plan`` holding a continuation's carried start (``carried_start``): a cold restore's new fit is this process's
-    capture, never the task's start, so an uncarried one stays unknown through every later checkpoint and rebind."""
-    return replace(plan, start=carried_start(carried)) if isinstance(plan, ContextFitPlan) else plan
+    """``plan`` holding a continuation's carried start (``carried_start``) and no cold count: a cold restore's new fit is this
+    process's capture, never the task's start, so an uncarried one stays unknown through every later checkpoint and rebind."""
+    return replace(plan, start=carried_start(carried), cold_sample=None) if isinstance(plan, ContextFitPlan) else plan
 
 
 def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, limits, tool_frames=None):
@@ -1363,6 +1359,7 @@ def build_context_fit_plan(
     governance = {form: _governance_blocks(env, core, mode=form) for form in ("max", "low")}
     from ouroboros.capability_evidence import evidence_model_route, window_evidence
     from ouroboros.memory_view import start_room, view_role
+    from ouroboros.model_slots import served_work_role
     from ouroboros.tool_policy import configured_standing_tools, select_tool_schemas
     from ouroboros.tools.tool_discovery import restore_text_schema_source
     from ouroboros.window_learning import fresh_route_tool_frames
@@ -1378,8 +1375,10 @@ def build_context_fit_plan(
         tool_schemas = restore_text_schema_source(tool_schemas, saved_schemas)
         nano_base = tuple(schema["function"]["name"] for schema in tool_schemas)
     rows, memory_chars = _whole_request(core, governance, preferred, current_messages)
-    schemas = list(select_tool_schemas(tool_schemas or [], context_mode=preferred, schema_names=nano_base,
-                                       standing=nano_base is None).schemas)
+    forms = SimpleNamespace(core=core, preferred=preferred, effort=reasoning_effort,  # a cold count's too
+                            rows=lambda mode, texts: _whole_request(core, governance, mode, current_messages, texts)[0],
+                            schemas=lambda mode: list(select_tool_schemas(tool_schemas or [], context_mode=mode, schema_names=nano_base, standing=nano_base is None).schemas))
+    schemas = forms.schemas(preferred)
     counted("request_forms")
     levels, sized = start_room(view_task, role), {}
     observer, schema_reads = start_schema_observer(tool_schemas)
@@ -1398,9 +1397,9 @@ def build_context_fit_plan(
             return _failed_route_evidence({**task, **getattr(route_resolver, "route_fields", {})})
 
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
-        """What the start walk reads of one route answer: reserves, the window record, the density and the request's
-        shape (its provider where it opens the custom ladder, its address where it is a local server's: the estimator)."""
+        """What the start walk reads of one route answer: reserves, the window record, the density and the request's shape."""
         output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
+        forms.model_role = served_work_role(task.get("task_metadata", task.get("metadata")), route.get("model_role") or "main")
         provider, base_url = str(route.get("provider") or ""), str(route.get("base_url") or "")
         api = resolved_api_surface(route)
         priced = {}
@@ -1413,8 +1412,8 @@ def build_context_fit_plan(
             sized[key] = estimate_context_prompt_tokens(composed, offered, provider=provider,
                                          reasoning_effort=reasoning_effort, chars=True, base_url=base_url, api_surface=api, **observe)
         sendable = min(max(1, (sized[key] + memory_chars + 3) // 4), window_record.usable or math.inf)
-        ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(
-            None, str(evidence.route_fp or ""), str(route["model"] or ""), sendable, view_kind=view_kind)
+        ratio = 1.0 if window_basis == "estimator" else _route_calibration_ratio(None, str(evidence.route_fp or ""),
+            str(route["model"] or ""), sendable, view_kind=view_kind, local=(route, forms, window_record.usable), effort=reasoning_effort)
         limits = tuple((limit.tokens, limit.kind) if limit else None for limit in (window_record.input, window_record.total))
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio,
@@ -1444,7 +1443,8 @@ def build_context_fit_plan(
             # Physical rescue only (owner 2026-10-13, #1527): an exact source replaces the whole input only when no view
             # of the known window holds it, a wake's bound projection first (``context_input_selection.rescued_start``).
             from ouroboros.context_input_selection import rescued_start
-            return rescued_start(env, task, core.user_content_json, unfit, preferred, lambda text: project(state, text))
+            return rescued_start(env, task, core.user_content_json, unfit, preferred, lambda text, **kw: project(state, text, **kw),
+                                 local=(forms, state.window_record.usable) if state.route.get("provider") == "local" else None)
 
     early = isinstance(route_resolver, RouteQuestion)  # it times its own wait (``fit.route_wait``) and read
     state = frame(*answer(lambda: route_resolver(task, allow_fetch=True) if early else timed(
@@ -1565,7 +1565,7 @@ def build_context_fit_plan(
         sort_keys=True,
     )
     return ContextFitPlan(
-        view_kind=view_kind,
+        view_kind=view_kind, cold_sample=getattr(forms, "cold_sample", None),  # carried to this start's first send
         core_sha256=hashlib.sha256(core_payload.encode("utf-8")).hexdigest(),
         preferred_mode=preferred,
         initial_mode=initial_mode,

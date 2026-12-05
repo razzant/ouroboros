@@ -695,7 +695,7 @@ def test_an_edge_whose_cited_revision_the_journal_lost_cites_nothing_so_later_co
 def test_the_proposal_fits_the_next_start_now_and_with_it_in_this_tasks_frame_and_the_real_start_agrees(
         tmp_path, monkeypatch):
     """The proposal read refits my story now and with the selection as the next start of this task's one captured
-    frame (``memory_floor.counterfactual_starts``): a long Main page an account would tell keeps Max out now and lets
+    frame (``memory_counterfactual.counterfactual_starts``): a long Main page an account would tell keeps Max out now and lets
     it in with the selection. The read writes nothing, and the production start fit agrees with both arms: the
     captured view starts in Low, temporarily, for the window, and after the real selection a fresh capture in the
     same frame starts Max with the whole books."""

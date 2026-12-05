@@ -1,5 +1,6 @@
 """The context PR exception stays narrow, keyless and uses the local gate's list."""
-from fnmatch import fnmatchcase
+import json
+import re
 from pathlib import Path
 
 import pytest
@@ -10,11 +11,28 @@ from scripts import context_gate as gate
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def triggers(path, patterns):
+    """Whether a change to ``path`` runs the workflow, read as GitHub reads a paths filter: ``*`` stays within one
+    folder, ``**`` crosses them (fnmatch lets ``*`` cross folders: a filter GitHub never runs on a path could pass)."""
+    assert not any(re.search(r"[?\[\]!+]", pattern) for pattern in patterns)  # no other wildcard is in use
+
+    def regex(pattern):
+        return "".join(".*" if part == "**" else "[^/]*" if part == "*" else re.escape(part)
+                       for part in re.split(r"(\*\*|\*)", pattern))
+
+    return any(re.fullmatch(regex(pattern), path) for pattern in patterns)
+
+
+def _paths():
+    workflow = yaml.load((ROOT / ".github/workflows/context-gate.yml").read_text(), Loader=yaml.BaseLoader)
+    return workflow["on"]["pull_request"]["paths"]
+
+
 def test_workflow_filters_cover_the_lane_and_request_builders():
     text = (ROOT / ".github/workflows/context-gate.yml").read_text()
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
     assert set(workflow["on"]) == {"pull_request", "workflow_dispatch"}
-    paths = workflow["on"]["pull_request"]["paths"]
+    paths = _paths()
     for path in (*(node.split("::", 1)[0] for node in gate.TESTS), "ouroboros/context.py", "ouroboros/llm_helper_window.py",
                  "ouroboros/tools/registry.py", "ouroboros/physical_attempt_context.py",
                  "ouroboros/reviewer_window.py", "ouroboros/review_native_episode.py",
@@ -28,27 +46,75 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
                  # the call start's seam (tests/test_live_call_start_fit.py): the agent hands nano_base to the fit
                  "ouroboros/agent.py", "ouroboros/live_conversation.py",
                  "ouroboros/llm_ollama.py", "ouroboros/llm_ollama_wire.py", "ouroboros/llm_ollama_policy.py",
-                 "ouroboros/llm_ollama_guard.py", "tests/_ollama.py", "tests/test_local_tool_parsing.py"):
-        assert any(fnmatchcase(path, pattern) for pattern in paths), path
-    assert not any(fnmatchcase("web/styles.css", pattern) for pattern in paths)
+                 "ouroboros/llm_ollama_guard.py", "tests/_ollama.py", "tests/test_local_tool_parsing.py",
+                 # what a Nano start's capacity depends on (the capacity lane): its producers and the route it resolves
+                 "ouroboros/route_choice.py", "ouroboros/chronicle_store.py", "ouroboros/knowledge.py",
+                 "ouroboros/held_notes.py", "ouroboros/skill_catalogue.py", "ouroboros/reference_books.py",
+                 "ouroboros/subagent_runtime.py", "ouroboros/send_clock.py", "ouroboros/context_layout.py",
+                 "ouroboros/capability_evidence.py", "scripts/nano_reference_capacity.py",
+                 "scripts/nano_reference_requirements.txt",
+                 # the Web frame it measures and the pinned instruction it installs (review 29.11)
+                 "ouroboros/client_surface.py", "ouroboros/contracts/skill_manifest.py", "ouroboros/skill_loader.py",
+                 "ouroboros/server_routing_context.py", "ouroboros/queue_observation.py",
+                 # the default-on built-ins a new install gets (Opus r1, K1), their tool registrations too (Astra r2)
+                 "ouroboros/skill_builtin.py", "skills/builtin.json", "skills/ui_design/SKILL.md",
+                 "skills/templates/SKILL.md", "skills/ui_look/plugin.py", "skills/unix_computer_use/plugin.py"):
+        assert triggers(path, paths), path
+    assert not triggers("web/styles.css", paths)
     # Owner, 27.11.2026: a pull request that changes only a live call's files runs the gate too; nothing wider.
     for path in ("supervisor/inline_carrier.py", "ouroboros/realtime_setup.py", "ouroboros/live_tool_lane.py",
                  "ouroboros/live_works.py", "ouroboros/host_notice.py", "skills/live_conversation/ui/call.js",
                  "skills/live_conversation/plugin.py", "tests/_memory_scale_fixture.py", "tests/_live_works_fixture.py",
                  # the engines' adapters serialize the call's request (pr2rev1 G20a)
                  "skills/openai_realtime/plugin.py", "skills/gemini_live/plugin.py", "skills/grok_realtime/plugin.py"):
-        assert any(fnmatchcase(path, pattern) for pattern in paths), path
-    assert not any(fnmatchcase("skills/weather/plugin.py", pattern) for pattern in paths)
+        assert triggers(path, paths), path
+    assert not triggers("skills/weather/plugin.py", paths)
     assert text.startswith("# Owner exception, 2026-11-15:") and "Second exception, 2026-11-27:" in text
     assert workflow["permissions"] == {"contents": "read"}
-    jobs = list(workflow["jobs"].values())
-    assert len(jobs) == 1 and jobs[0]["runs-on"] == "ubuntu-latest"
-    assert int(jobs[0]["timeout-minutes"]) == 12
-    assert "secrets." not in text and "persist-credentials: false" in text
-    assert "python scripts/context_gate.py" in text
-    assert "--workers 2" in text
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"capacity", "context"} and {job["runs-on"] for job in jobs.values()} == {"ubuntu-latest"}
+    # Each its own budget, in parallel: the battery's twelve minutes never spend the capacity lane's ten.
+    assert {name: int(job["timeout-minutes"]) for name, job in jobs.items()} == {"capacity": 10, "context": 12}
+    assert not any("needs" in job for job in jobs.values())
+    assert "secrets." not in text and text.count("persist-credentials: false") == 2
+
+    def runs(job):
+        return "\n".join(step.get("run", "") for step in jobs[job]["steps"])
+
+    assert "python scripts/context_gate.py" in runs("context") and "--workers 2" in runs("context")
+    assert "nano_reference_capacity" not in runs("context") and "context_gate.py" not in runs("capacity")
+    # The Nano capacity lane: pinned public tokenizer wheels by hash.
+    assert "python scripts/nano_reference_capacity.py --cache" in runs("capacity") and "--fetch" in runs("capacity")
+    assert "--require-hashes" in runs("capacity") and "--no-deps" in runs("capacity")
+    # Its pinned inputs are cached under a key that moves with each pin (they live in the script) (Opus r1, C2).
+    [cache] = [step for step in jobs["capacity"]["steps"] if "actions/cache@" in step.get("uses", "")]
+    assert cache["with"]["path"] == "${{ runner.temp }}/nano-reference-assets"
+    assert cache["with"]["key"] == "nano-reference-${{ hashFiles('scripts/nano_reference_capacity.py') }}"
+    assert '--cache "$RUNNER_TEMP/nano-reference-assets"' in runs("capacity")
+    # The fresh frame the ratchet counts is kept whatever the lane decides, to compare two machines' counts (r10).
+    assert '--dump "$RUNNER_TEMP/nano-capacity-frame"' in runs("capacity")
+    [kept] = [step for step in jobs["capacity"]["steps"] if "actions/upload-artifact@" in step.get("uses", "")]
+    assert kept["if"] == "${{ always() }}" and kept["with"]["path"] == "${{ runner.temp }}/nano-capacity-frame/"
     general = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" not in general["on"] and set(general["on"]["push"]) == {"tags"}
+
+
+def test_every_file_of_a_default_on_builtin_runs_the_lane():
+    """A default-on built-in's card, manifest and the tools its plugin registers stand in the measured request (r6,
+    Astra r2: a change to only skills/ui_look/plugin.py or skills/unix_computer_use/plugin.py ran nothing). The list
+    is the reference profile's own source, skills/builtin.json, on every platform; a skill off by default stays out."""
+    from ouroboros.skill_builtin import default_on_names
+
+    paths = _paths()
+    entries = json.loads((ROOT / "skills/builtin.json").read_text())["skills"]
+    names = {entry["name"] for entry in entries if entry.get("default_on") is True}
+    assert set(default_on_names(ROOT / "skills")) <= names and {"ui_look", "unix_computer_use"} <= names
+    files = [path.relative_to(ROOT).as_posix() for name in sorted(names) for path in (ROOT / "skills" / name).rglob("*")
+             if path.is_file() and "__pycache__" not in path.parts]
+    assert {"skills/ui_look/plugin.py", "skills/unix_computer_use/plugin.py"} <= set(files)
+    assert [path for path in files if not triggers(path, paths)] == []
+    off = sorted({entry["name"] for entry in entries} - names)
+    assert off and not any(triggers(f"skills/{name}/plugin.py", paths) for name in off)
 
 
 def test_local_gate_preserves_failure_exit_and_uses_existing_retry(tmp_path, monkeypatch):

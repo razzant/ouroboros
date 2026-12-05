@@ -348,6 +348,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/memory_coverage.py" = "D03"  # a delegated writer covers only what it was shown whole or read
 "ouroboros/memory_waiting.py" = "D03"  # waiting measures and their closure acts
 "ouroboros/memory_floor.py" = "D03"  # the memory view's physical floor: what a window shows only by address
+"ouroboros/memory_counterfactual.py" = "D03"  # a pairwise start fit of other memories in one captured frame
 "ouroboros/chronicle_lead.py" = "D03"  # captured memory forms and their provenance
 "ouroboros/memory_forms.py" = "D03"  # captured memory forms and their provenance
 "ouroboros/memory_form_facts.py" = "D03"  # captured memory forms and their provenance

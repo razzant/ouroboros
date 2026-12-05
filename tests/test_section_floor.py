@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context, context_fit as fit, memory_floor, memory_view, section_floor
+from ouroboros import context, context_fit as fit, memory_counterfactual, memory_floor, memory_view, section_floor
 from ouroboros.context_budget import start_room_levels
 from ouroboros.context_sections import runtime_host_section
 from ouroboros.section_floor import HostSection, capture_sections
@@ -1036,7 +1036,7 @@ def test_a_low_start_the_window_cannot_hold_steps_the_body_map_to_its_parts(tmp_
     # continuation's list (``counterfactual_starts``), and it writes nothing.
     fresh = _plan(core, 2_000_000, "low")
     files = sorted(path for path in Path(core.section_root).rglob("*") if path.is_file())
-    pairwise = memory_floor.counterfactual_starts(cold, {"same": syn.snapshot()})
+    pairwise = memory_counterfactual.counterfactual_starts(cold, {"same": syn.snapshot()})
     facts = fresh.low_projection.memory_facts
     assert pairwise["measured"] and pairwise["arms"]["same"] == {
         "mode": fresh.initial_mode, "max_room": facts.get("max_room"), "steps": dict(facts["floor"]["steps"]),

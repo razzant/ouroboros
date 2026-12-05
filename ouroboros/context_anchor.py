@@ -5,7 +5,9 @@ accepted in this task gives the provider-reported input U, the estimator count B
 it was sent and the estimate P of the transcript they were prepared from (a captioned image
 differs); the next candidate is ``U + (P' - P) * U / B``. Before this task has an
 anchor, ``context_fit`` uses fresh exact-route/model/view evidence only at comparable raw input size;
-otherwise it stays cold (a 97k helper must not calibrate a 900k task). The largest
+otherwise it stays cold (a 97k helper must not calibrate a 900k task), except that a cold local route's instance
+first counts a fresh ordinary owner-Nano start's own request (``context_measurement.cold_start_witness``), a fact of that
+start alone that its plan carries to its own send of the request it measured; only a send's count is filed as density (below). The largest
 input a route accepted here is a lower bound for planning, never evidence of reply room. A size refusal clears predicted free room; only room below an accepted input
 remains a lower bound. All live in the task's usage, so a working checkpoint keeps
 them; a new execution has no task anchor. Data and arithmetic only; the loop records them.
@@ -17,6 +19,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
+
+from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+from ouroboros.context_fit import reclaim_low_water_margin
 
 #: This conversation's own size anchors (model key -> its last accepted request) and accepted-input floors in
 #: the task's usage (both survive a working checkpoint; a new execution starts without them). Each model keeps
@@ -195,6 +200,34 @@ def reserve_retry_smaller(failed: Any, request: Any) -> bool:
     return 0 < asked <= MAIN_REPLY_RESERVE_TOKENS < sent and grown < sent - asked
 
 
+def retry_smaller(failed: Any, request: Any, *, exact: bool = False) -> bool:
+    """Whether ``request`` is strictly smaller than the refused ``failed`` candidate it retries: in bytes, or, with
+    ``exact`` (a start whose work went to its exact source, #4528 r14), in the tokens one serving instance counted for
+    both on one route against one window. A route and a window do not prove one instance (Astra r14: a server
+    restarted on the same port with another model keeps both), so tokens decide only where both counts name the same
+    verified instance (``llm_local``'s ``local-instance:<pid>``); bytes decide everywhere else. A pointer to a dense
+    input beside memory written in more bytes per token can be the larger in bytes and the smaller in tokens (Astra
+    r13: Chinese note summaries, the whole index refused at 232 014 > 223 559 bytes for 63 510 < 72 028 tokens); the
+    send's own admission still binds the retry."""
+    was, now = _exact_count(failed), _exact_count(request)
+    if exact and None not in (*was, *now) and was[1:] == now[1:]:
+        return now[0] < was[0]
+    return int(request.candidate_context_size_bytes) < int(failed.candidate_context_size_bytes)
+
+
+def _exact_count(candidate: Any) -> Tuple[Optional[int], Optional[int], Optional[str], Optional[str]]:
+    """``(input tokens, window, route, instance)`` the serving instance counted for ``candidate``: a pre-dispatch
+    refusal's facts (``llm_attempt.refused_candidate_facts``, its ``counting_instance``) or a sealed request's own (its
+    physical context's dispatch witness); None where nothing was counted or no instance was verified."""
+    physical = getattr(candidate, "physical_context", None)
+    route = getattr(physical, "route_fp", None)
+    instance = getattr(candidate, "counting_instance", None) or getattr(physical, "dispatch_account", None) or None
+    if getattr(candidate, "input_tokens", None) is not None:
+        return candidate.input_tokens, getattr(candidate, "context_window_tokens", None), route, instance
+    return (getattr(candidate, "prompt_tokens_exact", None), getattr(candidate, "context_window_tokens_exact", None),
+            route, instance)
+
+
 def record_refused_input(usage: Dict[str, Any], plan: Any, estimate_tokens: int, *, measured: bool = False,
                          candidate: Any = None, round_id: str = "") -> None:
     """Remember the smallest input estimate ``plan``'s model refused by size in this task.
@@ -230,19 +263,29 @@ def refused_input(usage: Optional[Mapping[str, Any]], plan: Any) -> Optional[int
 
 
 def refused_request_density(usage: Optional[Mapping[str, Any]], refused: Any, measurement: Any) -> Optional[float]:
-    """Provider tokens per estimator token of the request a provider just refused by size, or None.
+    """Tokens per estimator token of the request just refused by size, or None.
 
     The provider's own stated input of that request (``_last_llm_provider_message``, stamped for this very
     failure) over the fit estimator's count of the bytes the same attempt sent (its capture's
-    ``prompt_tokens_bounded_estimate``: the pair the dispatch-usage witness reads for an accepted request).
-    A bare total, a refusal stating no count, a pre-dispatch or exact-local candidate, a capture without that
-    count, or a route the round's ``measurement`` no longer measures (a rebind) measures nothing. Recovery
-    receipts label it as refused input; it becomes neither an accepted anchor nor learned route density.
+    ``prompt_tokens_bounded_estimate``: the pair the dispatch-usage witness reads for an accepted request); or,
+    for the built-in lane's refusal before dispatch, its confirmed ``local-instance:`` count of a text request of a
+    Main view over that request's estimate (``llm_attempt.refused_candidate_facts``), refused in this round.
+    A bare total, a refusal stating no count, any other pre-dispatch candidate, a capture without that count, or a
+    route the round's ``measurement`` no longer measures (a rebind) measures nothing. Recovery receipts label it
+    as refused input; it lives in the round's ``refused_density`` for the current recovery pass
+    (``loop_model_call``), is never written to disk, and becomes neither an accepted anchor nor learned density.
     """
     from ouroboros.size_refusal import for_usage
     fact = for_usage(usage)
     stated = fact.requested if fact.units == "tokens" else 0
     estimate = int(getattr(refused, "prompt_tokens_bounded_estimate", 0) or 0)
+    physical = getattr(refused, "physical_context", None)
+    counted_estimate = int(getattr(refused, "counted_input_estimate_tokens", 0) or 0)
+    if (counted_estimate > 0 and getattr(refused, "refused_before_dispatch", False)
+            and getattr(physical, "round_id", "")
+            and physical.round_id == getattr(measurement, "round_id", None)):
+        stated = int(getattr(refused, "input_tokens", 0) or 0)
+        estimate = counted_estimate
     if stated <= 0 or estimate <= 0:
         return None
     sent = getattr(getattr(refused, "physical_context", None), "route_fp", None)
@@ -327,3 +370,70 @@ def _restore_context_fit_usage(
         if _route_fit_key(key):
             usage.pop(key, None)
     usage.update(snapshot)
+
+
+def _refusal_window(ctx: Any, fit: Any, refused: Any = None, *,
+                    own: bool = False) -> Tuple[Optional[int], int, int, int, int]:
+    """``(stated limit or None, the refused input, the return-after-fold slack, the reply it reserved, sent)``.
+
+    A provider's stated limit (OpenAI, OpenRouter, Anthropic and Gemini wordings) with its own count of the
+    refused request when it states one, or a local serving instance's exact window and input (``refused``:
+    its pre-send ``context_window_tokens`` and ``input_tokens``), measure it; otherwise the estimate of the
+    refused attempt's own bytes (``sent``: its capture's count, 0 without one), else the round's estimate,
+    stands. The return-after-fold eighth (L33 2=A) uses the stated window, else the admitted frame, then the
+    reading or acceptance. ``_refusal_target`` uses the physical boundary once a numberless excess is measured.
+    ``own`` reads only the refusal's number. A native load or a reply reservation may still size the passes.
+    """
+    from ouroboros.context_window import load_order, observation_scope
+    from ouroboros.size_refusal import refusal_measure
+
+    measurement = fit.measurement
+    plan = ctx.context_fit_plan
+    load = ((observation_scope(plan), load_order(plan))
+            if not own and getattr(getattr(plan, "window_record", None), "load", None) is not None else None)
+    allowance = sent_reply_tokens(refused) or measurement.reply_allowance_tokens
+    stated, reply, provider_size = refusal_measure(ctx.accumulated_usage, allowance, response_only=own, load_statement=load)
+    sent = int(getattr(refused, "prompt_tokens_bounded_estimate", 0) or 0)  # the refused attempt's own bytes, in this
+    sent = math.ceil(sent * measurement.measurement_density) if sent else 0  # measurement's units, never a rebound view
+    # A limit alone answers whether the provider named one. Sizing the excess also needs its input count
+    # or an anchored estimate of the refused request.
+    if not own and not provider_size and measurement.anchor_input_tokens is None:
+        stated = None
+    size = provider_size or sent or measurement.estimated_input_tokens
+    exact_window, exact_input = (int(getattr(refused, key, 0) or 0) for key in ("context_window_tokens", "input_tokens"))
+    if exact_window and exact_input:  # the instance's own counts, beside the reply its exact request reserved (above)
+        stated, size = exact_window, exact_input
+    if not stated and measurement.probes_reply_reservation and not own:  # numberless, inside the reply reservation:
+        stated = int(measurement.window["tokens"])  # the stated total's own refusal is measured against that total
+    window = stated or measurement.capacity_total_tokens or max(
+        measurement.window_reading_tokens or 0, measurement.accepted_input_tokens or 0) or None
+    return stated, size, reclaim_low_water_margin(None, window) if window else 0, reply, sent
+
+
+def _refusal_target(ctx: Any, fit: Any, refused: Any = None, *, rebound: bool = False) -> Tuple[Optional[int], int]:
+    """``(tokens the next candidate sheds, the slack in them)`` measured on this refusal; None: nothing measures it.
+
+    A stated limit L (``_refusal_window``) gives ``input + reply - L`` with the provider's own count of the
+    refused request, or an anchored estimate (a cold one beside a limit measures nothing). Without one, the
+    anchored estimate E over the largest input this model accepted here, A, gives ``E - A``; E at or below A
+    contradicts the reading, and a cold E compares with nothing: unknown. Both add the return-after-fold
+    slack. The refused input is recorded, so the facts state no optimistic room for this model again.
+    """
+    measurement = fit.measurement
+    ctx.refused_density = refused_request_density(ctx.accumulated_usage, refused, measurement)  # passes measure at it
+    predicted_free = getattr(refused, "predicted_free_tokens", None)
+    if predicted_free is not None:  # a prediction never becomes a provider-refused size in the task's history
+        slack = refused.predicted_slack_tokens
+        return max(0, -predicted_free) + slack, slack
+    stated, size, slack, reply, sent = _refusal_window(ctx, fit, refused)
+    record_refused_input(ctx.accumulated_usage, ctx.context_fit_plan, size,  # the provider's count when stated
+                         measured=measurement.anchor_input_tokens is not None, candidate=refused,
+                         round_id=getattr(measurement, "round_id", ""))
+    shed = max(0, sent - measurement.estimated_input_tokens) if rebound else 0  # a view rebound since already dropped it
+    if stated:
+        return max(0, size + min(reply, MAIN_REPLY_RESERVE_TOKENS) - stated - shed) + slack, slack  # memory pays no raised reply
+    accepted = measurement.accepted_input_tokens
+    if measurement.anchor_input_tokens is None or not accepted or size <= accepted:
+        return None, slack
+    slack = reclaim_low_water_margin(None, getattr(measurement, "window_boundary_tokens", None)) or slack
+    return max(0, size - accepted - shed) + slack, slack

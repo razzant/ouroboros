@@ -1156,7 +1156,7 @@ def _read_proposal(ctx: Any, root: Path, store: ChronicleStore, proposal: Dict[s
     record the account would tell and every one it tells now and would stop telling (``told_records`` of each
     view), whole as it acts now with its readers, whatever lines the comparison matched. The same two states,
     reprojected into this task's captured view, are fitted as its next start in its one captured frame
-    (``memory_floor.counterfactual_starts``); without that frame the read names what it lacks. A later page
+    (``memory_counterfactual.counterfactual_starts``); without that frame the read names what it lacks. A later page
     continues only the same document: every page's header names the document's ``fingerprint``, complete or
     not, and a page of another one is refused, never joined. A refusal is returned as the ``PublishResult``
     it is (the write's own, or ``position_mismatch``).
@@ -1164,7 +1164,8 @@ def _read_proposal(ctx: Any, root: Path, store: ChronicleStore, proposal: Dict[s
     import dataclasses
 
     from ouroboros import memory_view as mv
-    from ouroboros.memory_floor import counterfactual_lines, counterfactual_starts, reprojected, view_tokens
+    from ouroboros.memory_counterfactual import counterfactual_lines, counterfactual_starts, reprojected
+    from ouroboros.memory_floor import view_tokens
 
     narrow = dict(room_lanes=False, origin_words=False, other_conversations=False, marks="none", knowledge=False)
     spec = mv.ViewSpec("integrator", room_id=room, **narrow)

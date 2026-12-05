@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context_fit as cf, memory_floor as mf, memory_view as mv
+from ouroboros import context_fit as cf, memory_counterfactual as mc, memory_floor as mf, memory_view as mv
 from ouroboros import memory_view_conversations as conversations
 from ouroboros.section_floor import HostSection
 from ouroboros.context_timing import measured_sections, section_spans
@@ -388,7 +388,7 @@ def _files(root):
 
 
 def test_a_pairwise_start_fit_is_the_production_start_fit_and_writes_nothing(tmp_path, monkeypatch):
-    """``memory_floor.counterfactual_starts`` refits a memory in this plan's one captured frame by the start's own
+    """``memory_counterfactual.counterfactual_starts`` refits a memory in this plan's one captured frame by the start's own
     fitter: fed the very view this task captured, it chooses the start's mode, Max room and host steps; each host
     step is priced at the digest address its capture would publish, and nothing reaches the artifact store."""
     from ouroboros import artifacts
@@ -404,7 +404,7 @@ def test_a_pairwise_start_fit_is_the_production_start_fit_and_writes_nothing(tmp
     captured = mv.snapshot_from_json(plan.core.memory_view_json)
     files = _files(tmp_path)
     monkeypatch.setattr(artifacts, 'store_actor_source_bytes', lambda *a, **kw: pytest.fail('a pairwise fit wrote'))
-    fit = mf.counterfactual_starts(plan, {'as captured': captured})
+    fit = mc.counterfactual_starts(plan, {'as captured': captured})
     assert _files(tmp_path) == files
     arm = fit['arms']['as captured']
     assert fit['measured'] and arm['mode'] == plan.initial_mode and arm['max_room'] == shown['max_room']
@@ -423,7 +423,7 @@ def test_a_pairwise_start_fit_is_the_production_start_fit_and_writes_nothing(tmp
     monkeypatch.setattr(context_module, '_capture_context_core', lambda *a, **kw: pytest.fail('core recaptured'))
     monkeypatch.setattr(cf, '_view_projections', lambda *a, **kw: (calls.append((a, kw)), fit_projections(*a, **kw))[1])
     other = dataclasses.replace(captured, story=captured.story[:-1])  # a different story, the same everything else
-    mf.counterfactual_starts(plan, {'now': captured, 'proposed': other})
+    mc.counterfactual_starts(plan, {'now': captured, 'proposed': other})
     (core_a, governance_a, user_a), kw_a = calls[0][0], calls[0][1]
     (core_b, governance_b, user_b), kw_b = calls[1][0], calls[1][1]
     assert core_a.memory_view_json != core_b.memory_view_json and governance_a is governance_b and user_a == user_b
@@ -436,7 +436,7 @@ def test_a_pairwise_start_fit_is_the_production_start_fit_and_writes_nothing(tmp
     retained = retain_section(sections[shown['host_sections_addressed'][0]['section_id']], root=str(tmp_path),
                               task_id='scale-fit')
     assert {**retained, 'predicted': True} == predicted_section(sections[retained['section_id']])
-    text = '\n'.join(mf.counterfactual_lines(fit))
+    text = '\n'.join(mc.counterfactual_lines(fit))
     # Review round 1 (Astra 11): a lost room names its cause by its own numbers, and the arm keeps the tool schemas and
     # the need without them beside the need with no memory.
     room = shown['max_room']
@@ -450,18 +450,18 @@ def test_a_pairwise_start_fit_is_the_production_start_fit_and_writes_nothing(tmp
     # whose route named no window says so, a held one does not (Astra 6).
     for start, said in ((('low', ''), 'low'), (('low', 'memory'), 'Low, temporarily, for the window'),
                         (('max', 'unmeasured'), 'Max, window not measured at the start'), (('max', ''), 'max')):
-        frame = mf.counterfactual_starts(dataclasses.replace(plan, start=start, preferred_mode='max'), {'as captured': captured})
-        assert f"This task started in {said} (its start projection" in '\n'.join(mf.counterfactual_lines(frame))
+        frame = mc.counterfactual_starts(dataclasses.replace(plan, start=start, preferred_mode='max'), {'as captured': captured})
+        assert f"This task started in {said} (its start projection" in '\n'.join(mc.counterfactual_lines(frame))
     # Without the inputs the frame needs, the fit is named as not measured, never guessed.
     for missing, bare in (('the tool schemas its start priced', dataclasses.replace(plan, start_tool_schemas_json=None)),
                           ('its window record', dataclasses.replace(plan, window_record=None)),
                           ('the captured context core and memory view', dataclasses.replace(plan, core=None))):
-        assert mf.counterfactual_starts(bare, {'as captured': captured}) == {'measured': False, 'missing': [missing]}
+        assert mc.counterfactual_starts(bare, {'as captured': captured}) == {'measured': False, 'missing': [missing]}
     monkeypatch.setattr(cf, '_view_projections', lambda *a, **kw: {}['broken'])
-    unknown = mf.counterfactual_starts(plan, {'as captured': captured})
+    unknown = mc.counterfactual_starts(plan, {'as captured': captured})
     assert unknown['arms'] == {'as captured': {'unmeasured': 'KeyError'}}
-    assert mf.counterfactual_lines(unknown)[-1] == '- as captured: not measured (KeyError); its mode is unknown'
-    assert mf.counterfactual_lines({'measured': False, 'missing': ['x']})[-1] == (
+    assert mc.counterfactual_lines(unknown)[-1] == '- as captured: not measured (KeyError); its mode is unknown'
+    assert mc.counterfactual_lines({'measured': False, 'missing': ['x']})[-1] == (
         'not measured: this task\'s plan does not hold x.')
 
 
@@ -509,7 +509,7 @@ def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, m
     assert rebound.initial_mode == 'low' and rebound.start == held.start
     assert (rebound.projection('low').memory_facts.get('floor') or {}).get('mode_switch')  # the rebind's own switch
     assert mode_cause(rebound, 'low') == 'after_start'
-    fit = mf.counterfactual_starts(rebound, {'as captured': mv.snapshot_from_json(rebound.core.memory_view_json)})
+    fit = mc.counterfactual_starts(rebound, {'as captured': mv.snapshot_from_json(rebound.core.memory_view_json)})
     assert fit['frame']['started'] == 'max'
     narrowed = crowded.reproject_for_route(
         window_tokens=crowded.window_tokens, known_window=True, ratio=1.0, output_reserve=crowded.output_reserve_tokens,
@@ -533,8 +533,8 @@ def test_counterfactual_start_uses_the_rebound_provider_and_effort_together(tmp_
     rebound, _ = loop._rebind_context_fit_plan(plan, tools, plan.messages_for("max"),
         model="openai::gpt-6-sol", use_local=False, tool_schemas=scale.tools(), reasoning_effort=new_effort)
     captured = mv.snapshot_from_json(rebound.core.memory_view_json)
-    actual = mf.counterfactual_starts(rebound, {"same memory": captured})
-    expected = mf.counterfactual_starts(dataclasses.replace(rebound, start_reasoning_effort=new_effort),
+    actual = mc.counterfactual_starts(rebound, {"same memory": captured})
+    expected = mc.counterfactual_starts(dataclasses.replace(rebound, start_reasoning_effort=new_effort),
                                        {"same memory": captured})
     print("COUNTERFACTUAL_PAIR", old_effort, new_effort, rebound.provider, rebound.start_reasoning_effort,
           actual["arms"]["same memory"]["max_room"], expected["arms"]["same memory"]["max_room"])
@@ -557,16 +557,16 @@ def test_a_pairwise_start_fit_reaches_the_starts_own_rescued_input(tmp_path, mon
     captured = mv.snapshot_from_json(plan.core.memory_view_json)
     files = _files(tmp_path)
     monkeypatch.setattr(artifacts, 'store_actor_source_bytes', lambda *a, **kw: pytest.fail('a pairwise fit wrote'))
-    arm = mf.counterfactual_starts(plan, {'as captured': captured})['arms']['as captured']
+    arm = mc.counterfactual_starts(plan, {'as captured': captured})['arms']['as captured']
     assert _files(tmp_path) == files
     assert (arm['mode'], arm['input']) == ('nano', 'rescued')
     assert arm['steps'] == shown.memory_facts['floor']['steps']
     assert arm['host'] == [(row['section_id'], row['tokens_saved'])
                            for row in shown.memory_facts.get('host_sections_addressed', ())]
     assert '- as captured: starts Nano on the input this start rescued' in '\n'.join(
-        mf.counterfactual_lines(mf.counterfactual_starts(plan, {'as captured': captured})))
+        mc.counterfactual_lines(mc.counterfactual_starts(plan, {'as captured': captured})))
     bare = dataclasses.replace(plan, nano_projection=dataclasses.replace(shown, user_content_json=None))
-    assert mf.counterfactual_starts(bare, {'as captured': captured})['arms']['as captured'] == {
+    assert mc.counterfactual_starts(bare, {'as captured': captured})['arms']['as captured'] == {
         'unmeasured': 'the whole input does not fit and this start captured no rescue of it'}
 
 
