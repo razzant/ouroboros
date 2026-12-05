@@ -1,0 +1,214 @@
+# Temporary verification branch only. Do not include in the delivery PR.
+name: Focused test isolation qualification
+'on':
+  push:
+    branches: ['qual/g47-stop-first-action']
+permissions:
+  contents: read
+jobs:
+  first-stop:
+    if: github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/qual/g47-stop-first-action'
+    runs-on: ubuntu-latest
+    timeout-minutes: 43
+    env:
+      REVIEWED_COMMIT: '9da67c7120b863b05c889e1be528862aebfce8d0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Use the reviewed code tree, not the workflow commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          published="$(git rev-parse HEAD)"
+          test "$published" = "$GITHUB_SHA"
+          [[ "$REVIEWED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD^)" = "$REVIEWED_COMMIT"
+          test "$(git diff --name-only "$REVIEWED_COMMIT" "$published")" = '.github/workflows/g47-focused-qualification.yml'
+          printf 'Workflow revision %s; reviewed source ' "$published"
+          git rev-parse "$REVIEWED_COMMIT" "$REVIEWED_COMMIT^{tree}"
+          git checkout --detach "$REVIEWED_COMMIT"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Check the same Python import lint as CI
+        run: python -m ruff check --no-cache --select F .
+      - name: Check code and book sizes against the reviewed parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$(git rev-parse HEAD^)"
+          git cat-file -e "$base^{commit}"
+          OURO_SIZE_RATCHET_BASE_REF="$base" python -m pytest -p no:xdist -p no:cacheprovider -o addopts= \
+            tests/test_smoke.py tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py \
+            -m size_ratchet -q -rA --ci-evidence-dir="$RUNNER_TEMP/g47-size-evidence"
+      - name: Install the UI smoke engines with the repository's pinned driver
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/g47-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Check the delayed model list at its request boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          node-standalone/bin/node --test --test-reporter=tap --test-name-pattern='^(a late session verdict reaches the mounted list:|no-op pool tick and review-pool chrome arrival)' web/tests/agents_settings.test.js | tee "$RUNNER_TEMP/g47-settings.tap"
+          grep -E '^ok [0-9]+ - a late session verdict reaches the mounted list: the warning, the Unavailable count and the row itself$' "$RUNNER_TEMP/g47-settings.tap"
+          grep -E '^ok [0-9]+ - no-op pool tick and review-pool chrome arrival' "$RUNNER_TEMP/g47-settings.tap"
+          for page in 'All: the late verdict adds the Unavailable filter' 'Unavailable: an initially empty list receives the row' 'Unavailable: a late row joins before the existing row' 'Unavailable: the selected zero-count filter stays visible'; do
+            grep -E "^ +ok [0-9]+ - ${page}$" "$RUNNER_TEMP/g47-settings.tap"
+          done
+      - name: Run the repaired test producers and observe owned synthetic processes
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/g47-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+          git rev-parse HEAD 'HEAD^{tree}'
+          py="$(python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).as_posix(), end="")')"
+          xvfb-run -a "$py" -I -S scripts/safe_test.py --temp-parent /tmp \
+            --evidence-dir "$RUNNER_TEMP/g47-stop-evidence" --timeout 720 -- \
+            "$py" -m pytest -p no:xdist -p no:cacheprovider -o addopts= -q -rA \
+            tests/test_connector_target_groups.py::test_a_drafts_folder_note_reaches_the_check_and_its_pause_holds_the_save \
+            tests/test_context_cache_facts.py::test_context_cache_facts \
+            tests/test_extension_generation_adoption.py::test_a_skill_name_loads_what_a_late_enable_published_and_nothing_once_disabled \
+            tests/test_mcp_schema_fidelity.py::test_manager_discovery_and_registry_preserve_full_text_and_metadata \
+            tests/test_mcp_schema_fidelity.py::test_output_schema_secret_literals_drop_metadata_without_withholding_tool \
+            tests/test_mcp_schema_fidelity.py::test_output_schema_annotations_and_metadata_keys_are_redacted_without_changing_literals \
+            tests/test_mcp_catalog.py::test_published_annotation_hints_reach_every_process \
+            tests/test_preflight_diagnostics.py::test_preflight_diagnostics_preserve_exit_and_timeout \
+            tests/test_preflight_receipts.py::test_a_new_process_reuses_a_complete_run_through_the_canonical_root_and_starts_no_lane \
+            'tests/test_preflight_receipts.py::test_each_bound_input_misses_while_launch_descriptors_and_containment_do_not[workers]' \
+            'tests/test_preflight_receipts.py::test_a_red_hung_leaking_or_partial_run_never_mints[workers_lost]' \
+            'tests/test_preflight_receipts.py::test_an_incoherent_or_partial_record_reads_as_absent_and_the_next_green_run_replaces_it[one_worker]' \
+            'tests/test_feed_session_replay_browser.py::test_a_recorded_session_keeps_the_reading_rules[reading_back_and_following-chromium]' \
+            'tests/test_result_review_cards_browser.py::test_settings_say_the_result_review_rules_in_both_themes[chromium]' \
+            'tests/test_result_review_cards_browser.py::test_settings_say_the_result_review_rules_in_both_themes[webkit]' \
+            tests/test_mcp_registry_integration.py::test_schemas_cold_worker_adopts_catalog_without_listing \
+            tests/test_mcp_registry_integration.py::test_local_readonly_subagent_can_call_mcp_tool \
+            tests/test_mcp_catalog.py::test_failed_relisting_retains_tools_and_discloses_in_task \
+            tests/test_mcp_catalog.py::test_first_failure_is_attempt_only_and_worker_never_lists \
+            tests/test_mcp_catalog.py::test_boot_seeds_before_blocked_listing_and_prunes_removed \
+            tests/test_mcp_catalog.py::test_uncertain_empty_catalog_has_only_provenance \
+            tests/test_mcp_catalog.py::test_prune_sharing_violation_keeps_event_and_other_files_live \
+            tests/test_mcp_catalog.py::test_next_registry_read_adopts_changed_file_but_resident_array_is_frozen \
+            tests/test_mcp_catalog.py::test_refresh_endpoint_publishes_test_does_not_and_status_never_prunes \
+            tests/test_mcp_catalog.py::test_mtime_settings_event_prunes_and_relists_only_in_server \
+            tests/test_mcp_catalog.py::test_forked_manager_does_not_inherit_lister_role \
+            tests/test_mcp_catalog.py::test_dispatch_adopts_newly_published_name_before_resolving \
+            tests/test_capability_breakage.py::test_the_start_notice_dates_a_broken_server_on_its_one_line_and_is_silent_when_all_is_well \
+            tests/test_mcp_result_images.py::test_error_resource_is_registered_without_image_attachment \
+            tests/test_mcp_schema_fidelity.py::test_real_sdk_to_registered_schema_preserves_complete_contract \
+            tests/test_tool_name_recovery.py::test_exact_hit_rechecks_saved_settings_before_safety_or_dispatch \
+            tests/test_restart_retention.py::test_owner_restart_passes_the_hold_only_through_its_own_kill \
+            tests/test_native_model_wait_integration.py::test_native_wait_controls_and_manual_restart_address_all_registered_actors \
+            tests/test_live_prepared_connection.py::test_retired_connection_settles_its_quote_and_journal_after_switch \
+            tests/test_tracked_command_stop.py::test_a_stopped_command_is_the_calling_tools_typed_failure_with_its_masked_output \
+            tests/test_two_part_brief.py::test_the_fallback_step_buys_no_second_density_probe \
+            tests/test_two_part_brief.py::test_both_packet_callers_restore_the_words_section_on_fallback \
+            tests/test_telegram_poll_binding.py::test_a_refused_corrected_save_reports_only_its_safe_class \
+            tests/test_telegram_poll_binding.py::test_a_save_refusal_message_that_is_not_a_string_is_unknown_not_a_crash \
+            tests/test_session_scratch_release.py::test_a_retained_sibling_does_not_pin_the_retired_drive_and_keeps_only_its_own_record \
+            tests/test_session_scratch_release.py::test_a_failed_release_or_handoff_keeps_the_trash_entry_and_every_record_in_it \
+            tests/test_session_service_directories.py::test_existing_drive_settlement_retires_only_its_short_scratch \
+            tests/test_restart_reconnect.py::test_owner_restart_copy_is_explicit_about_stopped_task \
+            'tests/test_feed_session_replay_browser.py::test_a_recorded_session_keeps_the_reading_rules[receipt_witnesses-chromium]' \
+            'tests/test_feed_session_replay_browser.py::test_a_recorded_session_keeps_the_reading_rules[receipt_witnesses-webkit]' \
+            'tests/test_feed_session_replay_browser.py::test_a_recorded_session_keeps_the_reading_rules[receipt_witnesses-webkit-no-anchor]' \
+            'tests/test_tracked_command_publication.py::test_a_real_producer_published_into_the_stop_is_ended_by_its_starter[run_command]' \
+            'tests/test_tracked_command_publication.py::test_a_real_producer_published_into_the_stop_is_ended_by_its_starter[skill_exec]' \
+            'tests/test_tracked_command_publication.py::test_a_real_producer_published_into_the_stop_is_ended_by_its_starter[extension]' \
+            tests/test_preflight_selection.py::test_a_long_selected_scope_reaches_every_gate_pass_off_the_command_line \
+            tests/test_manual_restart_execution.py::test_the_owners_restart_ends_the_runs_of_the_work_it_returns \
+            tests/test_late_review_marks.py::test_a_reply_that_settles_while_its_author_runs_stays_with_the_gate_and_plan_task \
+            tests/test_two_part_brief.py::test_replayed_history_keeps_the_target_sections_and_directory_rows
+      - name: Check the changed missing-turn oracle on one keyless loopback scenario
+        shell: bash
+        env:
+          OUROBOROS_E2E_DEEP: mock
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+          py="$(python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).as_posix(), end="")')"
+          "$py" -I -S scripts/safe_test.py --temp-parent /tmp \
+            --evidence-dir "$RUNNER_TEMP/g47-unitless-evidence" --timeout 920 -- \
+            env OUROBOROS_E2E_DEEP=mock "$py" -m pytest -p no:xdist -p no:cacheprovider -o addopts= -q -rA \
+            tests/system_e2e/test_new_chat_after_unitless_length_refusal.py::test_enough_candidate_a2_first_send_is_the_smaller_max_form
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: g47-stop-evidence
+          path: |
+            ${{ runner.temp }}/g47-settings.tap
+            ${{ runner.temp }}/g47-size-evidence/**/results.json
+            ${{ runner.temp }}/g47-unitless-evidence/**/result.json
+            ${{ runner.temp }}/g47-unitless-evidence/**/source/source.json
+            ${{ runner.temp }}/g47-unitless-evidence/**/pytest-*/results.json
+            ${{ runner.temp }}/g47-stop-evidence/**/result.json
+            ${{ runner.temp }}/g47-stop-evidence/**/source/source.json
+            ${{ runner.temp }}/g47-stop-evidence/**/pytest-*/results.json
+            ${{ runner.temp }}/g47-stop-evidence/**/feed-sessions/*/receipt_witnesses-*.json
+            ${{ runner.temp }}/g47-stop-evidence/**/feed-sessions/*/receipt_witnesses-*.png
+            ${{ runner.temp }}/g47-stop-evidence/**/feed-sessions/*/reading_back_and_following-chromium.json
+            ${{ runner.temp }}/g47-stop-evidence/**/feed-sessions/*/reading_back_and_following-chromium.png
+            ${{ runner.temp }}/g47-stop-evidence/**/result-review-cards/*/settings-*.png
+          if-no-files-found: warn
+          retention-days: 14
+  clean-form:
+    if: github.repository == 'razzant/ouroboros' && github.ref == 'refs/heads/qual/g47-stop-first-action'
+    runs-on: windows-latest
+    timeout-minutes: 28
+    env:
+      REVIEWED_COMMIT: '9da67c7120b863b05c889e1be528862aebfce8d0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Use the reviewed code tree, not the workflow commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          published="$(git rev-parse HEAD)"
+          test "$published" = "$GITHUB_SHA"
+          [[ "$REVIEWED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD^)" = "$REVIEWED_COMMIT"
+          test "$(git diff --name-only "$REVIEWED_COMMIT" "$published")" = '.github/workflows/g47-focused-qualification.yml'
+          printf 'Workflow revision %s; reviewed source ' "$published"
+          git rev-parse "$REVIEWED_COMMIT" "$REVIEWED_COMMIT^{tree}"
+          git checkout --detach "$REVIEWED_COMMIT"
+      - name: Use the runner's work disk for temp files
+        shell: bash
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Differentiate lossless and lossy clean forms in one synthetic copy per case
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+          git rev-parse HEAD 'HEAD^{tree}'
+          py="$(python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).as_posix(), end="")')"
+          "$py" -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/g48-clean-form-evidence" --timeout 210 -- \
+            "$py" -m pytest -p no:xdist -p no:cacheprovider -o addopts= -q -rA \
+            tests/test_storage_free_safety.py::test_a_file_whose_bytes_equal_its_clean_form_goes_under_the_same_attributes \
+            tests/test_storage_free_safety.py::test_a_file_whose_bytes_differ_from_its_clean_form_stays
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: g48-clean-form-evidence
+          path: |
+            ${{ runner.temp }}/g48-clean-form-evidence/**/result.json
+            ${{ runner.temp }}/g48-clean-form-evidence/**/source/source.json
+            ${{ runner.temp }}/g48-clean-form-evidence/**/pytest-*/results.json
+          if-no-files-found: warn
+          retention-days: 14
