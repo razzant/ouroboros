@@ -255,6 +255,13 @@ def _handle_update_progress_changed(evt: Dict[str, Any], ctx: Any) -> None:
     ctx.bridge.broadcast({"type": "update_progress_changed"})
 
 
+def _handle_ui_preferences_changed(evt: Dict[str, Any], ctx: Any) -> None:
+    """A worker saved or cleared a standing preference; broadcast ``ui_preferences_changed`` to open windows."""
+    raw_keys = evt.get("keys")
+    keys = [str(k) for k in raw_keys if isinstance(k, str) and k] if isinstance(raw_keys, list) else ["route_preferences"]
+    ctx.bridge.broadcast({"type": "ui_preferences_changed", "keys": keys})
+
+
 def _handle_task_metrics(evt: Dict[str, Any], ctx: Any) -> None:
     payload = {
         "ts": str(evt.get("ts") or utc_now_iso()),

@@ -611,8 +611,9 @@ operator's separate authorization; installation alone changes no old money.
   row reported stays null in the ledger, task totals, `/status` and Logs; the
   `/api/cost-breakdown` compatibility token fields, typed as integers, show 0.
 - Boot index `attempts_provider_model_time` on `(provider, model, julianday(ts_reserved), attempt_id)`
-  serves bounded single-route `inspect_route` reads; `period_settled_calls` includes settled
-  zero-write implicit-cache rows with `response_provider` and `physical_context.prefix`.
+  serves bounded single-route `inspect_route` reads (querying the exact qualified `provider@conn::model`
+  key alone on named connections); `period_settled_calls` includes settled zero-write implicit-cache rows
+  with `response_provider` and `physical_context.prefix`.
 
 - Durability on a name-tier mount is best effort, as it was for the journal:
   the store relies on the mount's own write and rename semantics.

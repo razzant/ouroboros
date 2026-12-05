@@ -65,28 +65,69 @@ _WORK_ROUTE_OPTIONS: contextvars.ContextVar = contextvars.ContextVar("llm_routin
 
 
 @contextlib.contextmanager
-def with_work_route_options(route_options: Optional[Mapping[str, Any]], *, route: str = ""):
-    """Bind work-local or per-child OpenRouter ``route_options`` for sends on ``route`` (empty route = any OpenRouter send)."""
-    token = _WORK_ROUTE_OPTIONS.set((str(route or "").strip(), copy.deepcopy(dict(route_options)) if route_options is not None else None))
+def with_work_route_options(
+    route_options: Optional[Mapping[str, Any]],
+    *,
+    route: str = "",
+    by: str = "mind",
+    runtime_mode: str = "",
+):
+    """Bind work-local or per-child OpenRouter ``route_options`` (and optional authority/mode) for ``route``."""
+    bound_opts = copy.deepcopy(dict(route_options)) if route_options is not None else None
+    token = _WORK_ROUTE_OPTIONS.set((
+        str(route or "").strip(),
+        bound_opts,
+        str(by or "mind").strip(),
+        str(runtime_mode or "").strip(),
+    ))
     try:
         yield
     finally:
         _WORK_ROUTE_OPTIONS.reset(token)
 
 
-def current_work_route_options(route: str = "") -> Optional[Dict[str, Any]]:
-    """Return active work-local ``route_options`` matching ``route``, or ``None``."""
+def current_work_route_binding(route: str = "") -> Tuple[Optional[Dict[str, Any]], str, str]:
+    """Return ``(options_or_None, by, runtime_mode)`` matching ``route`` (empty route matches unbound work)."""
     bound = _WORK_ROUTE_OPTIONS.get()
-    if not isinstance(bound, tuple) or len(bound) != 2:
-        return None
-    bound_route, opts = bound
+    if not isinstance(bound, tuple) or len(bound) < 2:
+        return None, "mind", ""
+    bound_route = bound[0]
+    opts = bound[1]
+    by = str(bound[2] if len(bound) >= 3 else "mind") or "mind"
+    rt_mode = str(bound[3] if len(bound) >= 4 else "") or ""
     if opts is None:
-        return None
+        return None, by, rt_mode
     if not bound_route:
-        return copy.deepcopy(opts)
+        return copy.deepcopy(opts), by, rt_mode
     from ouroboros.serving_preferences import canonical_route_key
 
-    return copy.deepcopy(opts) if canonical_route_key(bound_route) == canonical_route_key(route) else None
+    if canonical_route_key(bound_route) == canonical_route_key(route):
+        return copy.deepcopy(opts), by, rt_mode
+    return None, "mind", rt_mode
+
+
+def current_work_route_options(route: str = "") -> Optional[Dict[str, Any]]:
+    """Return active work-local ``route_options`` matching ``route``, or ``None``."""
+    opts, _by, _rt = current_work_route_binding(route)
+    return opts
+
+
+def openrouter_host_pins(model: str, messages: Optional[list] = None) -> Dict[str, Any]:
+    """Protocol-level host pins for an OpenRouter call (shared by pre-checks and send dispatch)."""
+    from ouroboros.reasoning_artifacts import sealed_reasoning_is_portable, transcript_has_sealed_reasoning
+
+    norm = str(model or "").strip().lstrip("~")
+    if "::" in norm:
+        norm = norm.split("::", 1)[1].strip().lstrip("~")
+    pins: Dict[str, Any] = {"require_parameters": True} if norm.startswith("anthropic/") else {}
+    pin_fallbacks = (
+        not sealed_reasoning_is_portable(norm)
+        if messages is None
+        else transcript_has_sealed_reasoning(messages, norm)
+    )
+    if pin_fallbacks:
+        pins["allow_fallbacks"] = False
+    return pins
 
 
 def _or_provider_value(raw: Any) -> Dict[str, Any]:
@@ -135,18 +176,13 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
     missing filter lets an endpoint drop or refuse fields.
     """
     from ouroboros.config import get_runtime_mode
-    from ouroboros.openrouter_routing import RouteOptionsError, compose_openrouter_routing
-    from ouroboros.reasoning_artifacts import sealed_reasoning_is_portable, transcript_has_sealed_reasoning
+    from ouroboros.openrouter_routing import compose_openrouter_routing_for_dispatch
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
     from ouroboros.serving_preferences import canonical_route_key, resolve_standing_layers
 
     model = str(target.get("resolved_model") or target.get("model") or "").strip().lstrip("~")
     route_model = str(target.get("usage_model") or (target.get("capability_route") or {}).get("model") or model)
-    pins: Dict[str, Any] = {"require_parameters": True} if model.startswith("anthropic/") else {}
-    pin_fallbacks = (not sealed_reasoning_is_portable(model) if messages is None
-                     else transcript_has_sealed_reasoning(messages, model))
-    if pin_fallbacks:
-        pins["allow_fallbacks"] = False
+    pins = openrouter_host_pins(model, messages)
 
     owner_floor = _resolve_or_provider(target.get("provider_routing"))
     route_key = canonical_route_key(route_model)
@@ -157,38 +193,36 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
             owner_words_opts, standing_opts = resolve_standing_layers(route_key, drive_root=drive_root)
         except Exception:
             owner_words_opts, standing_opts = None, None
-    work_opts = (
-        copy.deepcopy(target["work_route_options"])
-        if isinstance(target, Mapping) and "work_route_options" in target and target["work_route_options"] is not None
-        else current_work_route_options(route_key)
-    )
+    ctx_work_opts, ctx_work_by, ctx_rt_mode = current_work_route_binding(route_key)
+    if isinstance(target, Mapping) and "work_route_options" in target and target["work_route_options"] is not None:
+        work_opts: Optional[Dict[str, Any]] = copy.deepcopy(target["work_route_options"])
+        work_by = str(target.get("work_route_options_by") or "mind").strip() or "mind"
+    else:
+        work_opts, work_by = ctx_work_opts, ctx_work_by
     if not owner_words_opts and not standing_opts and work_opts is None:
         # Fast path preserving legacy owner-authored OpenRouter dicts byte-for-byte.
         for key, value in owner_floor.items():
             pins.setdefault(key, value)
         return pins
-    cyber_pro = mode_has_unrestricted_agency(get_runtime_mode())
-    try:
-        composed = compose_openrouter_routing(
-            model=route_model,
-            host_pins=pins,
-            owner_floor=owner_floor,
-            owner_words_options=owner_words_opts,
-            standing_options=standing_opts,
-            work_options=work_opts,
-            cyber_pro=cyber_pro,
-        )
-        if isinstance(target, dict):
-            target["_routing_provenance"] = dict(composed.provenance)
-        return composed.provider
-    except RouteOptionsError as exc:
-        logging.getLogger(__name__).warning(
-            "OpenRouter serving preference for %s did not compose cleanly (%s: %s); falling back to owner floor + host pins",
-            route_key, exc.code, exc.message,
-        )
-        for key, value in owner_floor.items():
-            pins.setdefault(key, value)
-        return pins
+
+    # Work-scoped verified owner_words supersede standing owner_words for this work (Fork 1A).
+    eff_owner_words = (work_opts if work_opts else owner_words_opts) if (work_by == "owner_words" and work_opts is not None) else owner_words_opts
+    eff_work_mind = None if (work_by == "owner_words" and work_opts is not None) else work_opts
+    effective_mode = str(target.get("effective_runtime_mode") or ctx_rt_mode or get_runtime_mode() or "").strip()
+    composed = compose_openrouter_routing_for_dispatch(
+        route_model=route_model,
+        route_key=route_key,
+        host_pins=pins,
+        owner_floor=owner_floor,
+        owner_words_options=eff_owner_words,
+        standing_options=standing_opts,
+        work_options=eff_work_mind,
+        cyber_pro=mode_has_unrestricted_agency(effective_mode),
+        processing_mode=str(target.get("processing_preference") or "").strip(),
+    )
+    if isinstance(target, dict):
+        target["_routing_provenance"] = dict(composed.provenance)
+    return composed.provider
 
 
 def _resolver_route(model: str) -> RouteParts:

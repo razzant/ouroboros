@@ -728,7 +728,7 @@ class _SSEFrames:
 
 class _StreamAssembly:
     def __init__(self, response: Any, native: bool, expected_choices: int, *, defer_binding: bool = False,
-                 responses: bool = False, opencode_go: bool = False):
+                 responses: bool = False, opencode_go: bool = False, started_mono: float | None = None):
         from ouroboros.usage_accounting import (
             AttemptReservation, current_physical_attempt_drive_root, last_physical_attempt_capture,
         )
@@ -750,7 +750,7 @@ class _StreamAssembly:
                             ChatAccumulator(expected_choices, self.observe_generation, attempt_id=attempt_id))
         self.frames = _SSEFrames()
         self.raw: list[bytes] = []
-        self._started_mono, self._ttft_ms = time.monotonic(), None
+        self._started_mono, self._ttft_ms = (time.monotonic() if started_mono is None else started_mono), None
         headers = getattr(response, "headers", {})
         self.observe_generation(headers.get("x-generation-id"))
 
@@ -930,12 +930,12 @@ def retain_stream(raw, partial, facts, error=None):
 
 
 def consume_stream(stream: Any, *, native: bool = False, expected_choices: int = 1,
-                   responses: bool = False, opencode_go: bool = False) -> AssembledResponse:
+                   responses: bool = False, opencode_go: bool = False, started_mono: float | None = None) -> AssembledResponse:
     from ouroboros.deadline_utils import accepted_stream_window, arm_stream_watchdog
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
 
     response = stream if native else getattr(stream, "response", stream)
-    assembly = _StreamAssembly(response, native, expected_choices, responses=responses, opencode_go=opencode_go)
+    assembly = _StreamAssembly(response, native, expected_choices, responses=responses, opencode_go=opencode_go, started_mono=started_mono)
     interrupted, cancel_timers, reason = arm_stream_watchdog(response.close)
     try:
         if reason:
@@ -965,13 +965,13 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
 
 
 async def consume_stream_async(stream: Any, *, expected_choices: int = 1, responses: bool = False,
-                               opencode_go: bool = False) -> AssembledResponse:
+                               opencode_go: bool = False, started_mono: float | None = None) -> AssembledResponse:
     from ouroboros._usage_wait import presend_off_loop
     from ouroboros.deadline_utils import next_stream_chunk_async
 
     response = getattr(stream, "response", stream)
     assembly = _StreamAssembly(response, False, expected_choices, defer_binding=True, responses=responses,
-                               opencode_go=opencode_go)
+                               opencode_go=opencode_go, started_mono=started_mono)
     try:
         if assembly.pending_generations:
             await presend_off_loop(assembly.bind_pending_generations)

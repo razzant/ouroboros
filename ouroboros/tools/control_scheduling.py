@@ -284,11 +284,22 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
     )
     from ouroboros.helper_receipt import build, render
 
+    ro_note = ""
+    if isinstance(configured, dict) and "route_options" in configured:
+        ro_val = configured.get("route_options")
+        q_sum = configured.get("route_options_quantization") if isinstance(configured.get("route_options_quantization"), dict) else {}
+        ro_bits = [f"route_options={json.dumps(ro_val, ensure_ascii=False, sort_keys=True)}"]
+        if q_sum.get("catalog_complete"):
+            admitted_f = ", ".join(q_sum.get("admitted_formats") or []) or "none"
+            excluded_f = ", ".join(q_sum.get("excluded_formats") or []) or "none"
+            ro_bits.append(f"quantizations admitted=[{admitted_f}] excluded=[{excluded_f}]")
+        ro_note = "\nServing: " + "; ".join(ro_bits)
     return (
         f"Subagent request queued {task_ids[0]}: {objective} "
         f"(subagent_id={selected_name}, route={route_kind}, {commitment})"
         f"{worker_note}{pool_note}{legacy_note}\n{render(build(_schedule_receipt_facts(emission, route_kind, selected_name)))}"
         f"{_effort_request_note(configured, str(emission.get('requested_effort') or ''), getattr(ctx, 'task_metadata', None))}"
+        f"{ro_note}"
         f"{emission.get('held_note') or ''}"
         + "".join(f"\n{note}" for note in emission.get("knowledge_notes_feedback") or ())
     )

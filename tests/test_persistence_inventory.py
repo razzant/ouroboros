@@ -1063,7 +1063,8 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # (``skill_source_install._land_release``), under the existing ``skills/<bucket>/.staging/<name>-<id>`` row.
 # 533 -> 534: name the routing journal's compaction hint at its writer.
 # 534 -> 535: a brief retains its applied account excerpt beside the private selection.
-EXPECTED_SCAN_PATHS = 535
+# 535 -> 536: bounded per-route serving preferences ``state/serving_preferences.json`` (``serving_preferences``).
+EXPECTED_SCAN_PATHS = 536
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

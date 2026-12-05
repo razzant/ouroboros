@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.model_concurrency import limit_physical_send
@@ -551,6 +552,7 @@ class _AnthropicLaneMixin:
 
             def _post():
                 single_send = single_physical_send_active()
+                t_dispatch = time.monotonic()
 
                 def receive(sent):
                     if single_send and 300 <= sent.status_code < 400:
@@ -568,15 +570,23 @@ class _AnthropicLaneMixin:
                         if refusal is error:
                             raise error
                         raise refusal from error
-                    return consume_stream(sent, native=True) if candidate.get("stream") else sent
+                    return consume_stream(sent, native=True, started_mono=t_dispatch) if candidate.get("stream") else sent
 
                 def post(sender):
+                    nonlocal t_dispatch
+                    t_dispatch = time.monotonic()
                     from ouroboros.net_transport import requests_verify_kwargs
-                    return receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)}, json=candidate,
-                                          timeout=physical_dispatch_timeout(request_timeout),
-                                          **({"allow_redirects": False} if single_send else {}),
-                                          **requests_verify_kwargs(),
-                                          **({"stream": True} if candidate.get("stream") else {})))
+                    out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)}, json=candidate,
+                                         timeout=physical_dispatch_timeout(request_timeout),
+                                         **({"allow_redirects": False} if single_send else {}),
+                                         **requests_verify_kwargs(),
+                                         **({"stream": True} if candidate.get("stream") else {})))
+                    if not candidate.get("stream"):
+                        try:
+                            object.__setattr__(out, "_physical_timing", {"duration_ms": round(max(0.0, time.monotonic() - t_dispatch) * 1000)})
+                        except Exception:
+                            pass
+                    return out
 
                 if no_proxy:
                     with requests.Session() as session:

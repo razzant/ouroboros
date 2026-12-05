@@ -25,22 +25,29 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.openrouter_routing import RouteOptionsError, canonicalize_provider_routing, validate_openrouter_route_options
 from ouroboros.provider_models import parse_model_route
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import atomic_write_json, json_update_lock, utc_now_iso
 
 SCHEMA_VERSION = 1
 MAX_SERVING_PREFERENCES = 256
 PREFERENCES_REL_PATH = pathlib.Path("state") / "serving_preferences.json"
 
 _LOCK = threading.Lock()
-# Stat-gated process memo: {resolved_path_str: (mtime_ns, size, parsed_entries_dict)}
-_MEMO: Dict[str, Tuple[int, int, Dict[str, Dict[str, Any]]]] = {}
+# Stat-gated process memo: {resolved_path_str: ((st_dev, st_ino, st_mtime_ns, st_size), parsed_entries_dict)}
+_MEMO: Dict[str, Tuple[Tuple[int, int, int, int], Dict[str, Dict[str, Any]]]] = {}
 
 
 def preferences_path(drive_root: Any) -> pathlib.Path:
-    """Canonical path to ``<data>/state/serving_preferences.json``."""
-    from ouroboros.config import DATA_DIR
+    """Canonical path to ``<data>/state/serving_preferences.json`` (resolving ``OUROBOROS_DATA_DIR`` dynamically)."""
+    if drive_root:
+        root = pathlib.Path(drive_root)
+    else:
+        env_dir = str(os.environ.get("OUROBOROS_DATA_DIR") or "").strip()
+        if env_dir:
+            root = pathlib.Path(env_dir)
+        else:
+            from ouroboros.config import DATA_DIR
 
-    root = pathlib.Path(drive_root) if drive_root else pathlib.Path(DATA_DIR)
+            root = pathlib.Path(DATA_DIR)
     return root / PREFERENCES_REL_PATH
 
 
@@ -64,16 +71,22 @@ def canonical_route_key(route: str) -> str:
     return f"{parsed.kind}::{model}"
 
 
-def _read_store_unlocked(path: pathlib.Path) -> Dict[str, Dict[str, Any]]:
+def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int]:
+    return (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _read_store_unlocked(path: pathlib.Path, *, bypass_memo: bool = False) -> Dict[str, Dict[str, Any]]:
     key = str(path.resolve(strict=False))
     try:
         st = path.stat()
     except OSError:
         _MEMO.pop(key, None)
         return {}
-    cached = _MEMO.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return copy.deepcopy(cached[2])
+    sig = _stat_sig(st)
+    if not bypass_memo:
+        cached = _MEMO.get(key)
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
@@ -87,7 +100,7 @@ def _read_store_unlocked(path: pathlib.Path) -> Dict[str, Dict[str, Any]]:
     for route_key, entry in entries_raw.items():
         if isinstance(route_key, str) and isinstance(entry, dict) and isinstance(entry.get("options"), dict):
             entries[route_key] = copy.deepcopy(entry)
-    _MEMO[key] = (st.st_mtime_ns, st.st_size, copy.deepcopy(entries))
+    _MEMO[key] = (sig, copy.deepcopy(entries))
     return entries
 
 
@@ -102,20 +115,10 @@ def _write_store_unlocked(path: pathlib.Path, entries: Dict[str, Dict[str, Any]]
         entries = dict(ordered)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schema_version": SCHEMA_VERSION, "routes": entries}
-    tmp = path.with_suffix(f".json.tmp.{os.getpid()}.{threading.get_ident()}")
-    try:
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    atomic_write_json(path, payload, trailing_newline=True)
     key = str(path.resolve(strict=False))
     try:
-        st = path.stat()
-        _MEMO[key] = (st.st_mtime_ns, st.st_size, copy.deepcopy(entries))
+        _MEMO[key] = (_stat_sig(path.stat()), copy.deepcopy(entries))
     except OSError:
         _MEMO.pop(key, None)
 
@@ -157,12 +160,14 @@ def save_serving_preference(
     why: str = "",
     task_id: str = "",
     owner_words: str = "",
+    owner_words_basis: Optional[Mapping[str, Any]] = None,
+    enforce_owner_protection: bool = False,
     drive_root: Any = None,
 ) -> Dict[str, Any]:
     """Atomically save or update one standing OpenRouter serving preference row.
 
-    Refuses under ``OUROBOROS_SETTINGS_SHA256`` pin. Keeps ``replaced`` snapshot of the
-    previous entry for instant audit/revert.
+    Serializes read-modify-write across threads and processes via ``json_update_lock`` +
+    Windows-safe ``atomic_write_json``. Refuses under ``OUROBOROS_SETTINGS_SHA256`` pin.
     """
     if _settings_digest_pinned():
         raise RouteOptionsError(
@@ -178,13 +183,30 @@ def save_serving_preference(
         )
     validated = validate_openrouter_route_options(options)
     if not validated:
-        return clear_serving_preference(route_key, drive_root=drive_root)
+        return clear_serving_preference(
+            route_key,
+            drive_root=drive_root,
+            allow_owner_clear=not enforce_owner_protection or str(by or "").strip() == "owner_words",
+        )
 
     path = preferences_path(drive_root)
     now = utc_now_iso()
-    with _LOCK:
-        entries = _read_store_unlocked(path)
+    by_norm = str(by or "mind").strip()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _LOCK, json_update_lock(path):
+        entries = _read_store_unlocked(path, bypass_memo=True)
         previous = entries.get(route_key)
+        if (
+            enforce_owner_protection
+            and isinstance(previous, dict)
+            and previous.get("by") == "owner_words"
+            and by_norm != "owner_words"
+        ):
+            raise RouteOptionsError(
+                "owner_words_protected",
+                f"Standing preference on '{route_key}' was set from owner_words; "
+                "cite owner_words to replace or clear it, or let your human clear it in Costs -> Provider preferences.",
+            )
         replaced = (
             {
                 "options": copy.deepcopy(previous.get("options") or {}),
@@ -194,13 +216,22 @@ def save_serving_preference(
             if isinstance(previous, dict)
             else None
         )
+        owner_words_clean = str(owner_words or "").strip()
+        basis_meta: Optional[Dict[str, Any]] = None
+        if isinstance(owner_words_basis, Mapping):
+            basis_meta = {
+                k: owner_words_basis[k]
+                for k in ("source", "message_id", "row_address", "chat_id", "ts", "quoted")
+                if k in owner_words_basis and owner_words_basis[k] not in (None, "")
+            } or None
         record: Dict[str, Any] = {
             "options": canonicalize_provider_routing(validated),
-            "by": str(by or "mind").strip(),
+            "by": by_norm,
             "why": str(why or "").strip()[:500],
             "task_id": str(task_id or "").strip()[:120],
             "updated_at": now,
-            **({"owner_words": str(owner_words).strip()[:500]} if str(owner_words or "").strip() else {}),
+            **({"owner_words": owner_words_clean} if owner_words_clean else {}),
+            **({"owner_words_basis": basis_meta} if basis_meta else {}),
             **({"replaced": replaced} if replaced is not None else {}),
         }
         entries[route_key] = record
@@ -208,7 +239,12 @@ def save_serving_preference(
     return {"route": route_key, **copy.deepcopy(record)}
 
 
-def clear_serving_preference(route: str = "", *, drive_root: Any = None) -> Dict[str, Any]:
+def clear_serving_preference(
+    route: str = "",
+    *,
+    allow_owner_clear: bool = True,
+    drive_root: Any = None,
+) -> Dict[str, Any]:
     """Remove one route's standing preference (or all when ``route == ''``). Returns removed snapshot."""
     if _settings_digest_pinned():
         raise RouteOptionsError(
@@ -217,13 +253,30 @@ def clear_serving_preference(route: str = "", *, drive_root: Any = None) -> Dict
         )
     path = preferences_path(drive_root)
     route_key = canonical_route_key(route) if route else ""
-    with _LOCK:
-        entries = _read_store_unlocked(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _LOCK, json_update_lock(path):
+        entries = _read_store_unlocked(path, bypass_memo=True)
         if not route_key:
+            if not allow_owner_clear and any(e.get("by") == "owner_words" for e in entries.values()):
+                raise RouteOptionsError(
+                    "owner_words_protected",
+                    "Cannot clear owner_words standing preferences without owner authority.",
+                )
             removed_count = len(entries)
             if entries:
                 _write_store_unlocked(path, {})
             return {"cleared": True, "route": "*", "removed_count": removed_count}
+        existing = entries.get(route_key)
+        if (
+            not allow_owner_clear
+            and isinstance(existing, dict)
+            and existing.get("by") == "owner_words"
+        ):
+            raise RouteOptionsError(
+                "owner_words_protected",
+                f"Standing preference on '{route_key}' was set from owner_words; "
+                "cite owner_words to replace or clear it, or let your human clear it in Costs -> Provider preferences.",
+            )
         removed = entries.pop(route_key, None)
         if removed is not None:
             _write_store_unlocked(path, entries)

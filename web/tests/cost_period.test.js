@@ -230,15 +230,15 @@ test('multi-upstream rows render collapsed disclosure preserving open state acro
                 tokens: { cache_write: 0, cache_read: 4_000_000, output: 50_000, uncached_input: 2_000_000 },
                 by_class: null,
                 by_upstream: [
-                    { provider: 'Baidu', calls: 4, cost: 3.6, observed_usd_per_m: 1.8, cache_hit_pct: 0 },
-                    { provider: 'Wafer', calls: 6, cost: 0.9, observed_usd_per_m: 0.22, cache_hit_pct: 85 },
+                    { provider: 'Baidu', calls: 4, cost: 3.6, prompt_tokens: 2_000_000, cached_tokens: 0, completion_tokens: 20_000, effective_usd_per_m: 1.8, cache_hit_rate: 0 },
+                    { provider: 'Wafer', calls: 6, cost: 0.9, prompt_tokens: 4_000_000, cached_tokens: 3_400_000, completion_tokens: 30_000, effective_usd_per_m: 0.22, cache_hit_rate: 0.85 },
                 ],
             },
             {
                 model: 'openai/gpt-5', calls: 3, cost: 1.0, open_rows: 0, unpriced_rows: 0, unshared_cost: 0,
                 tokens: { cache_write: 0, cache_read: 0, output: 100, uncached_input: 1000 },
                 by_class: null,
-                by_upstream: [{ provider: 'OpenAI', calls: 3, cost: 1.0, observed_usd_per_m: 0.9, cache_hit_pct: 0 }],
+                by_upstream: [{ provider: 'OpenAI', calls: 3, cost: 1.0, prompt_tokens: 1000, cached_tokens: 0, completion_tokens: 100, effective_usd_per_m: 0.9, cache_hit_rate: 0 }],
             },
         ],
         cache_writes: [],
@@ -249,6 +249,10 @@ test('multi-upstream rows render collapsed disclosure preserving open state acro
     };
     const shown = costPeriodPresentation(multiView);
     assert.equal(shown.models[0].upstreams.length, 2);
+    assert.equal(shown.models[0].upstreams[0].perM, '$1.80/M');
+    assert.equal(shown.models[0].upstreams[0].cacheHit, '0%');
+    assert.equal(shown.models[0].upstreams[1].perM, '$0.22/M');
+    assert.equal(shown.models[0].upstreams[1].cacheHit, '85%');
     assert.equal(shown.models[1].upstreams.length, 0);  // single-upstream stays omitted
     assert.deepEqual(shown.uncached.map((r) => [r.label, r.calls, r.tokens]), [
         ['Another provider served it (Wafer -> Baidu)', '4', '1.8M'],

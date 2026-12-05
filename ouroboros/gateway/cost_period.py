@@ -159,13 +159,15 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
             if upstream:
                 up = model["_upstreams"].setdefault(upstream, {
                     "provider": upstream, "calls": 0, "priced_calls": 0, "cost": 0.0,
-                    "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "cache_counted_prompt": 0,
+                    "prompt_tokens": 0, "priced_prompt_tokens": 0, "cached_tokens": 0,
+                    "completion_tokens": 0, "cache_counted_prompt": 0,
                 })
                 up["calls"] += 1
+                p_tok = max(0, int(row.get("prompt_tokens") or 0))
                 if row.get("usd") is not None:
                     up["priced_calls"] += 1
                     up["cost"] += float(row["usd"])
-                p_tok = max(0, int(row.get("prompt_tokens") or 0))
+                    up["priced_prompt_tokens"] += p_tok
                 up["prompt_tokens"] += p_tok
                 up["completion_tokens"] += max(0, int(row.get("completion_tokens") or 0))
                 if row.get("cached_tokens") is not None:
@@ -180,8 +182,10 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
                 fact, row["prompt_cache_ttl"], _epoch(row.get("ts_dispatched")), served_by=upstream or None,
             )
 
-            # Uncached input by what preceded it: gated strictly on cached_tokens is not None, never double-counting writes.
-            if row.get("cached_tokens") is not None and not row.get("cache_write_tokens_invalid"):
+            # Uncached input by what preceded it: gated strictly on cached_tokens is not None and remote routes,
+            # never double-counting writes and staying quiet on local-only installs (Fork 5A).
+            if (str(row.get("provider") or "").strip().lower() != "local"
+                    and row.get("cached_tokens") is not None and not row.get("cache_write_tokens_invalid")):
                 prompt_n = max(0, int(row.get("prompt_tokens") or 0))
                 cached_n = max(0, int(row["cached_tokens"]))
                 written_n = max(0, int(row.get("cache_write_tokens") or 0))
@@ -236,8 +240,8 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
             up_rows = []
             for up in raw_upstreams.values():
                 up_cost = round(up["cost"], 6) if up["priced_calls"] else None
-                eff_per_m = (round(up["cost"] / up["prompt_tokens"] * 1_000_000, 4)
-                             if up["priced_calls"] and up["prompt_tokens"] > 0 else None)
+                eff_per_m = (round(up["cost"] / up["priced_prompt_tokens"] * 1_000_000, 4)
+                             if up["priced_calls"] and up["priced_prompt_tokens"] > 0 else None)
                 hit_rate = (round(up["cached_tokens"] / up["cache_counted_prompt"], 4)
                             if up["cache_counted_prompt"] > 0 else None)
                 up_rows.append({

@@ -37,6 +37,7 @@ def make_route_observation_endpoint(data_dir: pathlib.Path):
             )
         try:
             from ouroboros.route_inspection import inspect_route
+            from ouroboros.subagent_runtime import SubagentSelectionError
 
             payload = inspect_route(
                 route=route,
@@ -47,6 +48,8 @@ def make_route_observation_endpoint(data_dir: pathlib.Path):
                 drive_root=data_dir,
             )
             return JSONResponse(payload)
+        except (ValueError, SubagentSelectionError) as exc:
+            return JSONResponse({"error": str(exc), "error_code": "invalid_route_observation_request"}, status_code=400)
         except Exception as exc:
             log.exception("Route observation failed")
             return JSONResponse({"error": str(exc), "error_code": "route_observation_unavailable"}, status_code=500)
@@ -80,6 +83,12 @@ def make_route_preferences_delete_endpoint(data_dir: pathlib.Path):
             return JSONResponse({"error": str(exc), "error_code": "route_preferences_clear_failed"}, status_code=500)
 
         remaining: List[Dict[str, Any]] = list_serving_preferences(drive_root=data_dir)
+        try:
+            from ouroboros.gateway.ws import broadcast_ws_sync
+
+            broadcast_ws_sync({"type": "ui_preferences_changed", "keys": ["route_preferences"]})
+        except Exception:
+            pass
         return JSONResponse({
             "ok": True,
             "cleared": bool(outcome.get("cleared")),
@@ -92,12 +101,34 @@ def make_route_preferences_delete_endpoint(data_dir: pathlib.Path):
         params = getattr(request, "query_params", None) or {}
         route = str(params.get("route") or "").strip()
         if not route:
-            try:
-                body = await request.json()
-                if isinstance(body, dict) and body.get("route"):
-                    route = str(body.get("route") or "").strip()
-            except Exception:
-                pass
+            raw_body = b""
+            body_fn = getattr(request, "body", None)
+            if callable(body_fn):
+                raw_body = await body_fn()
+            if raw_body and raw_body.strip():
+                try:
+                    import json as _json
+
+                    parsed = _json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    return JSONResponse(
+                        {"error": "Request body must be valid JSON object with 'route' (or pass ?route=<route>|*).",
+                         "error_code": "invalid_route_selector"},
+                        status_code=400,
+                    )
+                if not isinstance(parsed, dict) or not isinstance(parsed.get("route"), str) or not parsed["route"].strip():
+                    return JSONResponse(
+                        {"error": "JSON body must contain a non-empty string 'route' (use '*' to clear all).",
+                         "error_code": "invalid_route_selector"},
+                        status_code=400,
+                    )
+                route = parsed["route"].strip()
+            else:
+                return JSONResponse(
+                    {"error": "Specify ?route=<route> (or ?route=* to clear all standing preferences).",
+                     "error_code": "missing_route_selector"},
+                    status_code=400,
+                )
         if route == "*":
             route = ""
         return await asyncio.to_thread(_clear, route)

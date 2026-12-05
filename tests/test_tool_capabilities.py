@@ -281,7 +281,7 @@ def test_the_inert_class_is_its_closed_names_and_the_older_sets_keep_their_membe
         "query_data", "recent_tasks", "web_search", "chat_history", "vcs_read", "service_status", "service_logs",
         "get_task_result", "list_projects", "memory_read", "search_ui_translations", "schedule_subagent"}
     assert cap.PURE_READ_TOOLS - cap.READ_ONLY_PARALLEL_TOOLS == {
-        "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read"}
+        "inspect_route", "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read"}
 
 
 def test_every_inert_read_is_an_unchecked_silent_call_by_its_real_declarations(tmp_path):

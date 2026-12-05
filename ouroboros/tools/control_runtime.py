@@ -1226,9 +1226,13 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     from ouroboros.config import EFFORT_SCALE
     from ouroboros.llm import LLMClient
     from ouroboros.tools.control_route_options import (
-        commit_route_options, preflight_route_options, run_cited_switch_with_route_options, switch_model_route_options_args_error,
+        commit_route_options, run_cited_switch_with_route_options, switch_model_route_options_args_error,
     )
-    available, changes = LLMClient().available_models(), []
+    available = LLMClient().available_models()
+    changes = []
+
+    # Validated before anything is applied: an unknown effort refuses the WHOLE call,
+    # so a same-call model switch is not half-applied behind a rejected tier.
     requested_effort = str(effort or "").strip().lower()
     if requested_effort and requested_effort not in EFFORT_SCALE:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown effort: {effort}. Valid: {', '.join(EFFORT_SCALE)}")))
@@ -1251,22 +1255,26 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=("⚠️ This turn has no recorded primary route to return to.")))
 
     from ouroboros import route_choice
-    ro_target = ("", False)
+    ro_note = ""
     if requested_primary:
         from ouroboros.owner_model import primary_action, primary_target
         t_model, t_local, t_role = primary_target(ctx)
         if refusal := tactical_switch_refusal(ctx, t_model, t_local, role=t_role):
             return refuse(ctx, refusal)
-        ro_target = (t_model, t_local)
-        if route_options is not None and (ro_err := preflight_route_options(ctx, target_model=t_model, target_local=t_local, **ro_kw)):
-            return refuse(ctx, ro_err)
+        if route_options is not None:
+            ro_note, ro_err = commit_route_options(ctx, target_model=t_model, target_local=t_local, **ro_kw)
+            if ro_err:
+                return refuse(ctx, ro_err)
         changes.append(primary_action(ctx, requested_primary))
         ctx._switch_role = None  # a return names its own role (``active_role_override``)
     elif model:
         from ouroboros.model_slots import local_lane_label
+        # Main's or Light's local route as `resolve_model` prints it (`X (local)`) names that role's own lane: an
+        # empty Light on the local runtime shares Main's id, so only the label tells the two apart. A bare id is
+        # read as before.
         printed = {local_lane_label(*rt): rt for rt in map(route_choice.following_route, ("light", "main")) if rt[1]}
         if model not in available and model not in printed:
-            offered = [*available, *(label for label in printed if label not in available)]
+            offered = [*available, *(label for label in printed if label not in available)]  # every name it takes
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown model: {model}. Available: {', '.join(offered)}")))
         use_local = False
         if model in printed:
@@ -1281,18 +1289,25 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
                 use_local = True
         if refusal := tactical_switch_refusal(ctx, model, use_local):
             return refuse(ctx, refusal)
-        ro_target = (model, use_local)
-        if route_options is not None and (ro_err := preflight_route_options(ctx, target_model=model, target_local=use_local, **ro_kw)):
-            return refuse(ctx, ro_err)
+        # Commit fallible route_options BEFORE mutating model/effort so a refused write never half-applies.
+        if route_options is not None:
+            ro_note, ro_err = commit_route_options(ctx, target_model=model, target_local=use_local, **ro_kw)
+            if ro_err:
+                return refuse(ctx, ro_err)
         ctx.active_model_override, ctx.active_use_local_override = model, use_local
-        ctx.route_wait_on_primary, ctx.active_role_override, ctx._lead_return_from = False, None, None
+        ctx.route_wait_on_primary, ctx.active_role_override = False, None  # an explicit route ends a declared wait
+        ctx._lead_return_from = None  # it also cancels the requested return's held fallback fact
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
+        # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
+        # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
         from ouroboros.provider_models import claudexor_engine
         judged = str(route_rec.get("role") or "") if isinstance(route_rec, dict) else ""
         ctx._switch_role = judged if judged and claudexor_engine(model, use_local=use_local) else None
         changes.append(f"model={local_lane_label(model, use_local)}")
-    elif route_options is not None and (ro_err := preflight_route_options(ctx, **ro_kw)):
-        return refuse(ctx, ro_err)
+    elif route_options is not None:
+        ro_note, ro_err = commit_route_options(ctx, **ro_kw)
+        if ro_err:
+            return refuse(ctx, ro_err)
 
     effort_note = ""
     if requested_effort:
@@ -1300,11 +1315,6 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         if applied:
             ctx.active_effort_override = applied
             changes.append(f"effort={applied}")
-    ro_note = ""
-    if route_options is not None:
-        ro_note, ro_err = commit_route_options(ctx, target_model=ro_target[0], target_local=ro_target[1], **ro_kw)
-        if ro_err:
-            return refuse(ctx, ro_err)
     if not changes:
         if ro_note:
             return f"{effort_note}\n{ro_note}".strip() if effort_note else ro_note

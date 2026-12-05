@@ -761,6 +761,11 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     const offFinished = ws?.on?.('conversation_finished', () => {
         if (pageDrawn() && !reads.has('totals')) loadCosts();
     });
+    const offPrefsChanged = ws?.on?.('ui_preferences_changed', (msg) => {
+        if (!Array.isArray(msg?.keys) || msg.keys.includes('route_preferences')) {
+            if (pageDrawn() && !reads.has('totals')) loadCosts();
+        }
+    });
     listen('ouro:language-changed', () => { paintGaps(); roomsCard.repaint(); });
     listen('ouro:settings-updated', (event) => {
         const { source, page: home, row } = event.detail || {};
@@ -770,5 +775,5 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (row === 'TOTAL_BUDGET') loadCosts();
         if (row === 'TOTAL_BUDGET' || row === ALLOWANCE_KEY) loadAllowance();
     });
-    return { destroy() { offReconnect?.(); offFinished?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); placed.destroy(); } };
+    return { destroy() { offReconnect?.(); offFinished?.(); offPrefsChanged?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); placed.destroy(); } };
 }

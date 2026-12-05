@@ -871,11 +871,13 @@ def _append_review_model_error(ctx: Any, row: Dict[str, Any], *, source: str,
         identity = {key: str(row.get(key) or binding.get(key) or metadata.get(key) or getattr(scope, key, "")
                              or getattr(ctx, key, "") or "")
                     for key in ("task_id", "root_task_id", "parent_task_id", "review_wave_id")}
+        resp_provider = str(usage.get("response_provider") or row.get("response_provider") or "").strip()
         payload = {
             "ts": utc_now_iso(), "type": "review_model_error", "source": source, "skill": skill_name,
             **{key: value for key, value in identity.items() if value},
             "model": str(row.get("model_id") or row.get("model") or ""),
             "provider": str(usage.get("provider") or row.get("provider") or ""),
+            **({"response_provider": resp_provider} if resp_provider else {}),
             # A preview with a disclosed cut; the full response stays behind response_ref/the actor record.
             "status": str(row.get("status") or ""), "error": truncate_review_artifact(str(row.get("error") or "")),
             **{key: str(row.get(key) or "") for key in (

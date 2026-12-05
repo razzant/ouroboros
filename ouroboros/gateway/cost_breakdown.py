@@ -239,6 +239,7 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
             })
         except Exception:
             log.exception("Physical-attempt accounting unavailable")
+            prefs = _route_preferences_view()
             return JSONResponse({
                 "error": "Physical-attempt accounting unavailable",
                 "accounting": {
@@ -247,7 +248,7 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
                     "cost_final": False,
                     "error_code": "ledger_unavailable",
                 },
-                "route_preferences": _route_preferences_view(),
+                **({"route_preferences": prefs} if prefs else {}),
                 **({"project_days": {"available": False, "selector": selector, "error_code": "ledger_unavailable"}}
                    if selector is not None else {}),
             }, status_code=503)

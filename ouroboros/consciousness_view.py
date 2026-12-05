@@ -689,7 +689,10 @@ def cache_writes_text(drive_root, now: float = 0.0) -> str:
 
 
 def _uncached_input_line(rows) -> str:
-    """Compact 24 h uncached-input summary (empty when no measured uncached input exists, e.g. local/idle installs)."""
+    """Compact 24 h uncached-input summary with % shares (empty when no measured uncached input exists, e.g. local/idle).
+
+    Lists every cause without silently dropping ``moved_upstream`` (matching ``_cache_writes_line``).
+    """
     classes: dict[str, dict] = {}
     for row in rows:
         held = classes.setdefault(row["class"], {"calls": 0, "tokens": 0})
@@ -701,9 +704,18 @@ def _uncached_input_line(rows) -> str:
     tokens = sum(h["tokens"] for h in classes.values())
     if tokens <= 0:
         return ""
-    order = sorted(classes.items(), key=lambda item: (-item[1]["tokens"], item[0]))[:4]
-    parts = [f"{name} {held['calls']} ({held['tokens']:,} tok)" for name, held in order]
-    return f"{calls} calls, {tokens:,} tokens; top causes: " + ", ".join(parts)
+    order = sorted(classes.items(), key=lambda item: (-item[1]["tokens"], item[0]))
+    parts = [
+        f"{name} {held['calls']} ({held['tokens']:,} tok, {round(held['tokens'] / tokens * 100)}%)"
+        for name, held in order
+    ]
+    moved = classes.get("moved_upstream")
+    moved_note = (
+        f"; after upstream switch: {round(moved['tokens'] / tokens * 100)}% ({moved['tokens']:,} tok / {moved['calls']} calls)"
+        if moved and moved["tokens"] > 0
+        else ""
+    )
+    return f"{calls} calls, {tokens:,} tokens{moved_note}; causes: " + ", ".join(parts)
 
 
 def _cache_writes_line(rows) -> str:

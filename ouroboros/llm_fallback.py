@@ -310,12 +310,20 @@ class _RecoveryLadderMixin:
         incumbent_only = routing.get("only")
         if isinstance(incumbent_only, list) and incumbent_only:
             from ouroboros.openrouter_routing import intersect_provider_selectors
+            from ouroboros.pricing import _read_endpoint_catalog
 
-            narrowed = intersect_provider_selectors(incumbent_only, providers) if providers else list(incumbent_only)
+            route_model = str(target.get("usage_model") or target.get("resolved_model") or "")
+            cat = _read_endpoint_catalog(route_model, allow_live_fetch=False) if route_model else None
+            narrowed = (
+                intersect_provider_selectors(incumbent_only, providers, catalog=cat if isinstance(cat, dict) else None)
+                if providers else list(incumbent_only)
+            )
             if not narrowed:
                 return None  # do not widen an exact incumbent 'only' outside its authorized pool
             only_for_reask = narrowed
         else:
+            if not providers:
+                return None  # no named respondent in receipt: never re-ask an arbitrary router-picked upstream
             only_for_reask = providers
         retry_payload = copy.deepcopy(payload)
         retry_routing = retry_payload.setdefault("extra_body", {}).setdefault("provider", {})
@@ -419,17 +427,20 @@ class _RecoveryLadderMixin:
 
             extra_body = retry_kwargs.get("extra_body")
             if isinstance(extra_body, dict) and isinstance(extra_body.get("provider"), dict):
-                # Recompose from sources on the stripped transcript so ONLY the host-synthesized
-                # sealed-reasoning allow_fallbacks=False pin drops, preserving owner/work pins.
-                recomposed = openrouter_chat_routing(target, retry_kwargs["messages"])
-                # Retain any narrow repair selector carried on this payload if not in sources.
-                old_provider = extra_body["provider"]
-                for keep_key in ("only", "ignore", "order", "sort", "quantizations", "max_price",
-                                 "preferred_min_throughput", "preferred_max_latency", "zdr", "data_collection"):
-                    if keep_key in old_provider and keep_key not in recomposed:
-                        recomposed[keep_key] = copy.deepcopy(old_provider[keep_key])
-                if recomposed:
-                    extra_body["provider"] = recomposed
+                # Keep THIS attempt's authorized selectors/ranking intact so concurrent standing edits
+                # cannot redirect the retry to an unauthorized pool or combine order + sort; drop ONLY
+                # the host-synthesized sealed-reasoning allow_fallbacks=False pin when sources allow it.
+                repaired = copy.deepcopy(extra_body["provider"])
+                if repaired.get("allow_fallbacks") is False:
+                    stripped_sources = openrouter_chat_routing(target, retry_kwargs["messages"])
+                    if stripped_sources.get("allow_fallbacks") is False:
+                        pass  # owner floor, owner_words, or work explicitly requires allow_fallbacks=False
+                    elif "allow_fallbacks" in stripped_sources:
+                        repaired["allow_fallbacks"] = stripped_sources["allow_fallbacks"]
+                    else:
+                        repaired.pop("allow_fallbacks", None)
+                if repaired:
+                    extra_body["provider"] = repaired
                 else:
                     extra_body.pop("provider", None)
                 if not extra_body:
@@ -548,11 +559,22 @@ class _RecoveryLadderMixin:
 
             def dispatch():
                 timeout = physical_dispatch_timeout(transport_timeout)
+                t_dispatch = time.monotonic()
                 try:
                     response = create_fn(**candidate, **({"timeout": timeout} if timeout is not None else {}))
                     if candidate.get("stream"):
                         response = consume_stream(response, expected_choices=candidate.get("n", 1),
-                                                  responses=responses_route(target), opencode_go=request.opencode_go)
+                                                  responses=responses_route(target), opencode_go=request.opencode_go,
+                                                  started_mono=t_dispatch)
+                    else:
+                        elapsed_ms = round(max(0.0, time.monotonic() - t_dispatch) * 1000)
+                        try:
+                            if isinstance(response, dict):
+                                response["_physical_timing"] = {"duration_ms": elapsed_ms}
+                            else:
+                                object.__setattr__(response, "_physical_timing", {"duration_ms": elapsed_ms})
+                        except Exception:
+                            pass
                 except Exception as error:
                     if search_server_tool:
                         refusal_failure_payload(error)  # Retain charges on non-tier search failures too.

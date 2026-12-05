@@ -980,9 +980,25 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     parts.extend([f"quota {facts['quota']}"] if facts.get("quota") is not None else [])  # never a standing "unknown"
     _prev_cache = usage.get("_last_round_cache_usage") or {}
     _prev_up = str(_prev_cache.get("served_upstream") or "") if _prev_cache.get("model") == ctx.active_model else ""
-    parts.extend(filter(None, [cached_tariff_text(ctx.active_model, getattr(ctx.context_fit_plan, "provider", ""),
+    _prov = getattr(ctx.context_fit_plan, "provider", "")
+    _eff_routing = None
+    if _prov == "openrouter" and ctx.active_model:
+        try:
+            from ouroboros.llm_routing import openrouter_chat_routing, resolve_target
+            _t = resolve_target(ctx.active_model)
+            _wopts = getattr(tool_ctx, "active_route_options", None) if tool_ctx is not None else None
+            _wroute = str(getattr(tool_ctx, "active_route_options_route", "") or "") if _wopts is not None else ""
+            if _wopts is not None:
+                from ouroboros.serving_preferences import canonical_route_key
+                if not _wroute or canonical_route_key(_wroute) == canonical_route_key(ctx.active_model):
+                    _t["work_route_options"] = dict(_wopts)
+                    _t["work_route_options_by"] = str(getattr(tool_ctx, "active_route_options_by", "mind") or "mind")
+            _eff_routing = openrouter_chat_routing(_t, [])
+        except Exception:
+            _eff_routing = None
+    parts.extend(filter(None, [cached_tariff_text(ctx.active_model, _prov,
                                                   usage.get("_context_prompt_estimate"), unknown="",
-                                                  served_provider=_prev_up)]))  # a quote, never a standing "unknown"
+                                                  served_provider=_prev_up, routing=_eff_routing)]))  # a quote, never a standing "unknown"
     if tool_ctx is not None:
         try:  # a facts row never takes the round down: an unreadable clock is said, not raised
             parts.append(round_clock_fact(tool_ctx, now))

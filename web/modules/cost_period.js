@@ -105,8 +105,8 @@ export function costPeriodPresentation(view) {
                 provider: String(item.provider || 'unknown'),
                 calls: number(item.calls),
                 cost: item.cost === null || item.cost === undefined ? '—' : formatUsd(item.cost),
-                perM: Number.isFinite(item.observed_usd_per_m) ? `${formatUsd(item.observed_usd_per_m)}/M` : '—',
-                cacheHit: Number.isFinite(item.cache_hit_pct) ? `${Math.round(item.cache_hit_pct)}%` : '—',
+                perM: Number.isFinite(item.effective_usd_per_m) ? `${formatUsd(item.effective_usd_per_m)}/M` : '—',
+                cacheHit: Number.isFinite(item.cache_hit_rate) ? `${Math.round(item.cache_hit_rate * 100)}%` : '—',
             }))
             : [];
         return {
@@ -197,9 +197,12 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
     const modelsEl = host.querySelector('.costs-period-models');
     const writesEl = host.querySelector('.costs-period-writes-host');
     const noteEl = host.querySelector('.costs-period-note');
+    const MODEL_PAGE_CAP = 20;
     let chosen = period;
     let read = 0;
     let pending = null;  // the read out; a later choice or the page's leaving gives its connection back at once
+    let showAllModels = false;
+    let lastModels = [];
     const openUpstreams = new Set();  // survives Refresh and period re-renders (DESIGN §10)
     const captureOpenUpstreams = () => {
         modelsEl.querySelectorAll?.('details[data-cost-upstreams]').forEach((el) => {
@@ -207,6 +210,14 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
             if (!name) return;
             if (el.open) openUpstreams.add(name); else openUpstreams.delete(name);
         });
+    };
+    const paintModels = () => {
+        const visible = showAllModels || lastModels.length <= MODEL_PAGE_CAP ? lastModels : lastModels.slice(0, MODEL_PAGE_CAP);
+        const hiddenCount = lastModels.length - visible.length;
+        const toggleBtn = lastModels.length > MODEL_PAGE_CAP
+            ? `<button type="button" class="ui-btn ui-btn-ghost costs-period-more" data-cost-period-more="1">${showAllModels ? 'Show fewer' : `Show all (${number(hiddenCount)} more)`}</button>`
+            : '';
+        modelsEl.innerHTML = visible.map((model) => modelHtml(model, openUpstreams)).join('') + toggleBtn;
     };
     async function reload({ ifIdle = false } = {}) {
         if (ifIdle && pending) return;
@@ -227,7 +238,8 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         captureOpenUpstreams();
         const shown = costPeriodPresentation(view);
         status.textContent = '';
-        modelsEl.innerHTML = shown.models.map((model) => modelHtml(model, openUpstreams)).join('');
+        lastModels = shown.models;
+        paintModels();
         writesEl.innerHTML = writesHtml(shown.writes, shown.uncached);
         noteEl.textContent = shown.note;
     }
@@ -238,9 +250,16 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         if (el.open) openUpstreams.add(name); else openUpstreams.delete(name);
     }, true);
     host.addEventListener('click', (event) => {
+        if (event.target.closest?.('[data-cost-period-more]')) {
+            captureOpenUpstreams();
+            showAllModels = !showAllModels;
+            paintModels();
+            return;
+        }
         const button = event.target.closest('[data-cost-period]');
         if (!button || button.dataset.costPeriod === chosen) return;
         chosen = button.dataset.costPeriod;
+        showAllModels = false;
         reload();
     });
     function leave() {

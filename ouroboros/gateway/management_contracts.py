@@ -1487,9 +1487,11 @@ class CostBreakdownResponse(TypedDict, total=False):
     # ``?period=24h|7d|30d`` only (``gateway/cost_period.cost_period``): ``{available, period, since, until,
     # tariff_observed_at, models: [{model, calls, cost (null: no recorded price), priced_rows, open_rows, unpriced_rows,
     # unshared_cost, unshared_calls, uncounted_calls, uncounted_input_tokens, tokens (all calls), tokens_shared (the
-    # calls in by_class: a money line's tokens), by_class, by_upstream (emitted when >1 upstream served),
-    # write_price_in_reads, write_price_lifetime}], cache_writes: [...], uncached_input: [{class, detail, calls,
-    # uncached_tokens}]}``, or ``{available: false, period, error_code}`` (``unknown_period`` adds ``periods``).
+    # calls in by_class: a money line's tokens), by_class, by_upstream (emitted when >1 upstream served: [{provider,
+    # calls, cost, prompt_tokens, cached_tokens, completion_tokens, effective_usd_per_m (all-in per M priced prompt
+    # tokens), cache_hit_rate (0..1)}]), write_price_in_reads, write_price_lifetime}], cache_writes: [...],
+    # uncached_input: [{class, detail, calls, uncached_tokens}]}``, or ``{available: false, period, error_code}``
+    # (``unknown_period`` adds ``periods``).
     period: Dict[str, Any]
     project_days: Union[ProjectDaysView, ProjectDaysUnavailable]  # ``?project_days=<selector>&days=7|30`` only
     route_preferences: List[Dict[str, Any]]  # saved per-route provider preferences (even on zero-spend/offline routes)
