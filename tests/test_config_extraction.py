@@ -38,6 +38,7 @@ _ADDED_OWNERS = {
     "_resolved_safety_configuration": safety_config,
     "_proposal_input": safety_config,
     "safety_configuration_requires_owner": safety_config,
+    "SupervisorOwnerRefusal": safety_config,
     "normalize_consciousness_safety": safety_config,
     "OWNER_RULES_KEY": safety_config,
     "_RULES_ADDRESS": safety_config,
@@ -48,6 +49,8 @@ _ADDED_OWNERS = {
     # own life's (safety.py, peer_replies.py, peer_letters.py), everything else follows work_kind.
     "coverage_kind": safety_config,
     "_owner_rules": safety_config,
+    # The Supervisor's model with its lane, one reader for a document and a live send.
+    "safety_route": model_slots,
     "WORKER_READY_CEILING_SEC": runtime_limits,
     # A spawned direct-Restart successor's bounded wait for its exiting parent's data-root admission.
     "SERVER_ADMISSION_WAIT_SEC": runtime_limits,
@@ -97,6 +100,8 @@ _ADDED_OWNERS = {
     "LOCAL_GPU_LEGACY": settings_scales,
     "LOCAL_GPU_FORMAT_KEY": settings_scales,
     "_UNCHOSEN_LAUNCH": settings_scales,
+    # The local runtime chosen alone as the fallback, kept beside a saved blank chain.
+    "LOCAL_FALLBACK_ONLY_KEY": settings_scales,
     "saved_number": settings_scales,
     # An explicit root starting effort is validated against the effort scale it names.
     "requested_effort": settings_scales,
@@ -163,10 +168,9 @@ _ADDED_OWNERS = {
     "apply_model_role_override": model_slots,
     "_persisted_role": model_slots,
     "model_role_setting_keys": model_slots,
-    # A slot's model as it routes (its USE_LOCAL_* flag), for image candidate choice.
-    "_SLOT_LOCAL_FLAGS": model_slots,
+    # A model as shown, and as a place without a local box saves it.
     "local_lane_label": model_slots,
-    "slot_lane_label": model_slots,
+    "own_lane_text": model_slots,
     "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC": runtime_limits,
     "CLAUDEXOR_OPERATOR_STOP_TIMEOUT_SEC": runtime_limits,
     "CLAUDEXOR_STOP_EXIT_WAIT_SEC": runtime_limits,

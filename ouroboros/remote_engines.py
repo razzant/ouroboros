@@ -1243,6 +1243,7 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
     The dialogs before confirmation and the line in Main both come from here."""
     from ouroboros import config, remote_deadline, remote_placement
     from ouroboros.provider_models import claudexor_engine
+    from ouroboros.route_choice import box_checked
 
     guaranteed = next_reads is not None
     missing = frozenset(BINDING_KINDS) - (next_reads or frozenset())
@@ -1253,7 +1254,7 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
     main = str(settings.get("OUROBOROS_MODEL") or "")
     fallbacks = [item.strip() for item in str(settings.get("OUROBOROS_MODEL_FALLBACKS") or "").split(",")
                  if item.strip()]
-    main_engine = claudexor_engine(main)
+    main_engine = claudexor_engine(main, use_local=box_checked(settings.get("USE_LOCAL_MAIN")))
     if main_engine and "remote_main" in missing:
         used.append("remote_main")
         refused = "is refused" if guaranteed else "may be refused"

@@ -68,14 +68,18 @@ from ouroboros.gateway.owner_settings import (
 from ouroboros.gateway._helpers import request_drive_root
 from ouroboros.gateway.claudexor_passive import ACCOUNT_MODEL_UNSUPPORTED
 from ouroboros.gateway.onboarding_host import recorded_attempt
-from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider
-from ouroboros.settings_integrity import skill_settings
+from ouroboros.server_runtime import (
+    apply_runtime_provider_defaults, has_startup_ready_provider, local_fallback_only, provider_slot_proposals,
+    subscription_slot_defaults,
+)
+from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY
+from ouroboros.settings_integrity import operator_variables, skill_environ, skill_settings
 from ouroboros.skill_starter import (
     RESET_SELECTION_SETTING, after_onboarding, onboarding_skill_choices, reset_claim_refusal,
     reset_selection_for_completion,
 )
 from ouroboros.settings_setup_contract import (
-    ONBOARDING_COMPLETED_KEY, completion_facts,
+    ONBOARDING_COMPLETED_KEY, completion_facts, local_routing_flags,
     parse_completion_attempt, parse_subscription_intent,
 )
 from ouroboros.subscription_install_presets import (
@@ -592,8 +596,8 @@ ASSIGNMENTS_CODE = "settings_changed_elsewhere"
 ASSIGNMENTS_CHANGED = ("Saved agents or their engines changed after setup read them, so nothing was saved. "
                        "Reload saved agents, check them, then start again.")
 _PROCESSING_KEY = "OUROBOROS_PROCESSING_PREFERENCE"
-# A preview's own field: the model settings its proposals may fill (absent: any; ``[]``: none, the draft is
-# compiled exactly as sent). The wizard names the slots nobody chose.
+# A preview's own field: the model settings its proposals may fill (absent: any the catalog proposes; ``[]``: none,
+# the draft is compiled exactly as sent). The wizard names the slots nobody chose.
 PROPOSE_MODELS_FIELD = "propose_models"
 
 
@@ -653,30 +657,158 @@ def _as_written(settings: Mapping[str, Any], stored: Mapping[str, Any]) -> Dict[
     return placed
 
 
-def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
-    """(old_settings, prepared_settings, error) through the SHARED validator, over ``read``: the settings of the one
-    strict read (``_setup_read``) its caller also takes the guard, the install's catalog and its computers from."""
+_MAIN_KEY, _LIGHT_KEY, _SAFETY_KEY = "OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY"
+_FALLBACKS_KEY = "OUROBOROS_MODEL_FALLBACKS"
+# What an empty Main asks the first-run catalog for, beside Main itself, when Start receives it empty.
+_FIRST_RUN_KEYS = (_MAIN_KEY, _LIGHT_KEY, "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_CONSCIOUSNESS")
+_SETUP_ROLE_KEYS = (*_FIRST_RUN_KEYS, _FALLBACKS_KEY, _SAFETY_KEY)  # the slots the setup body writes
+
+
+def _declared_proposals(body: Mapping[str, Any]) -> Tuple[Optional[set], str]:
+    """``(the model settings the body names as still the wizard's own proposal, error)``: ``propose_models``, ``None``
+    when the body names none, and the refusal a malformed declaration answers."""
+    if PROPOSE_MODELS_FIELD not in body:
+        return None, ""
+    listed = body[PROPOSE_MODELS_FIELD]
+    if not (isinstance(listed, list) and all(isinstance(key, str) for key in listed)):
+        return None, f"{PROPOSE_MODELS_FIELD} must be a list of model settings."
+    return set(listed), ""
+
+
+def _left_to_access(declared: Optional[set], authored: set, settings: Mapping[str, Any]) -> set:
+    """The Light and Fallbacks Start leaves unsaved, as a Settings save leaves an untouched proposal: declared still
+    the wizard's own, set by no saved document or operator variable (``authored``) and what the next read proposes
+    for the access this write saves, so they keep following it (a local Fallback box ticked or cleared later moves
+    the chain). Any other value is saved as sent, blank included."""
+    if not declared:
+        return set()
+    proposals = apply_runtime_provider_defaults({**settings, **provider_slot_proposals(dict(settings))})[0]
+    return {key for key in (_LIGHT_KEY, _FALLBACKS_KEY) if key in declared and key not in authored
+            and str(settings.get(key) or "") == str(proposals.get(key) or "")}
+
+
+def _role_keys() -> Tuple[str, ...]:
+    from ouroboros.model_slots import MODEL_ROLE_SETTINGS
+
+    return tuple(MODEL_ROLE_SETTINGS.values())
+
+
+def _start_leaves_open(body: Mapping[str, Any], authored: set[str]) -> set[str]:
+    """The model settings a Start body leaves to proposals. The wizard posts every slot it shows, its proposals already
+    adopted, so only a partial (headless, older) body omits one; an empty Main asks for the first-run catalog, with the
+    empty Light, Vision and Consciousness beside it. A slot saved or set by an operator's variable (``authored``) keeps
+    its value either way; any other value a body sends, even one equal to a shipped default, is the owner's."""
+    first_run = not body.get(_MAIN_KEY)
+    return {key for key in _role_keys() if key not in authored and (
+        key not in body or (first_run and key in _FIRST_RUN_KEYS and not body[key]))}
+
+
+def _same_subscription(light: Any, main: Any) -> bool:
+    """Whether ``light`` runs on the very engine and subscription source as ``main`` (so it costs no key)."""
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model
+
+    try:
+        return (parse_claudexor_model(str(light))[0] == parse_claudexor_model(str(main))[0]
+                and claudexor_engine(str(light), use_local=False) == claudexor_engine(str(main), use_local=False))
+    except ValueError:
+        return False
+
+
+def _offered_models(found: Mapping[str, Any], current: Mapping[str, Any], open_keys: set[str]) -> Dict[str, Any]:
+    """The ONE map of model proposals the preview offers and Start fills, limited to ``open_keys``: the catalog's,
+    then ``subscription_slot_defaults`` on the Main this body keeps, so a subscription Main recruits no paid Light or
+    Fallback. A Light on that Main's own engine and source (the catalog's, offered or still held) stays, as the
+    wizard keeps it (``followSubscriptionDefaults``)."""
+    proposals = {key: value for key, value in found.items() if key in open_keys}
+    main = proposals.get(_MAIN_KEY, current.get(_MAIN_KEY))
+    defaults = subscription_slot_defaults({**current, _MAIN_KEY: main})
+    if _same_subscription(proposals.get(_LIGHT_KEY, current.get(_LIGHT_KEY)), main):
+        defaults.pop(_LIGHT_KEY, None)
+    proposals.update({key: value for key, value in defaults.items() if key in open_keys})
+    return proposals
+
+
+def _held_roles(body: Mapping[str, Any], settings: Mapping[str, Any],
+                stored: Mapping[str, Any]) -> Tuple[Dict[str, Any], set[str]]:
+    """The model roles this install authors, and which of them an operator's variable sets (never our echo; Safety is
+    disk-authored). A saved value is authored, blank included, but a blank Main names none. A role saved for this
+    computer's model is not that id on the network: where the body no longer routes it here, it is unchosen again."""
+    from ouroboros.model_slots import MODEL_ROLE_SETTINGS
+    from ouroboros.route_choice import box_checked
+
+    operator = operator_variables(skill_environ(), set(_role_keys()) - stored.keys() - {_SAFETY_KEY})
+    held = {**operator, **{key: stored[key] for key in _role_keys() if key in stored and (stored[key] or key != _MAIN_KEY)}}
+    lanes = local_routing_flags(str(body.get("LOCAL_ROUTING_MODE") or "").strip(),
+                                bool(str(body.get("LOCAL_MODEL_SOURCE") or "").strip()))
+    for role, local in zip(("main", "light", "consciousness", "fallback"), lanes):
+        if not local and box_checked(settings.get(f"USE_LOCAL_{role.upper()}")):
+            held.pop(MODEL_ROLE_SETTINGS[role], None)
+    return held, held.keys() & operator.keys()
+
+
+def _local_fallback_kept(prepared: Dict[str, Any], body: Mapping[str, Any], read: Mapping[str, Any],
+                         stored: Mapping[str, Any]) -> Dict[str, Any]:
+    """The local runtime chosen alone as the fallback (``server_runtime.local_fallback_only``) through Preview and Start.
+    A chain ``body`` still sends is the owner's, whatever its text: saved as sent, and the choice ends. With none sent
+    (``_prepared_settings`` leaves out the one named untouched) the Settings save's one rule keeps it
+    (``gateway.settings._local_fallback_choice``): the saved blank stays, and the choice beside it while the body keeps
+    the Fallback box. ``prepared`` takes the chain in force; the result is what the write saves beside it. Only Settings
+    › Models makes the choice, so a body's own copy of it is never read."""
+    from ouroboros.gateway.settings import _local_fallback_choice
+
+    if _FALLBACKS_KEY in body:
+        prepared.pop(LOCAL_FALLBACK_ONLY_KEY, None)
+        return {}
+    return _local_fallback_choice(prepared, dict(stored), {}, dict(read), ())
+
+
+def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Mapping[str, Any],
+                       ) -> Tuple[Dict[str, Any], Dict[str, Any], set[str], Dict[str, Any], str]:
+    """(old_settings, prepared_settings, authored model roles, what the write saves beside them, error) from the one
+    strict ``_setup_read``. A role the body leaves out, or leaves empty for a pending subscription to propose, keeps
+    what the install authors (``_held_roles``); an unauthored Light or Fallbacks left out takes
+    ``subscription_slot_defaults``; the local-only Fallback choice is kept as Settings keeps it (``_local_fallback_kept``)."""
     from ouroboros.onboarding_wizard import prepare_onboarding_settings
 
     # Like bootstrap and the starter list, ``read`` is the current document with operator env, not our old mirrors.
     # It wrote nothing; only completion persists the compatibility upgrades first (``migrate=True``).
     old_settings = dict(read)
+    # The read shows the local-only choice as Main's local label, never a chain. A body that names Fallbacks untouched
+    # (``propose_models``, ``initialState.localFallbackOnly``) or leaves it out authors none: the label is judged and
+    # saved as the blank it reads, which stays the install's own with the box ticked or cleared.
+    untouched = local_fallback_only(stored, old_settings) and (
+        _FALLBACKS_KEY not in body or _FALLBACKS_KEY in (_declared_proposals(body)[0] or ()))
+    if untouched:
+        body = {key: value for key, value in body.items() if key != _FALLBACKS_KEY}
     draft, saved = _as_written(body, old_settings), _as_written(old_settings, old_settings)
     error = roster_save_error(draft.get(SUBAGENTS_SETTING), saved, draft)  # twins: only a roster change is judged
-    prepared, error = ({}, error) if error else prepare_onboarding_settings(body, old_settings)
+    connected, skipped = parse_subscription_intent(body)
+    pending = connected and not skipped
+    held, operator = _held_roles(body, old_settings, stored)
+    if untouched:
+        held[_FALLBACKS_KEY] = stored[_FALLBACKS_KEY]
+    # Beside a chosen Main an empty field is the owner's own ("uses Main", no chain); beside an empty one it asks.
+    left = _start_leaves_open(body, set())
+    kept = {key: held[key] for key in _SETUP_ROLE_KEYS if key in left and key in held and (pending or key not in body)}
+    # Main, and a choice about to be saved from the operator's environment, pass the same route checks as a posted one.
+    posted = {**body, **{key: value for key, value in kept.items() if key in operator or key == _MAIN_KEY}}
+    prepared, error = ({}, error) if error else prepare_onboarding_settings(posted, old_settings)
     if error:
-        return old_settings, {}, str(error)
+        return old_settings, {}, set(), {}, str(error)
+    prepared.update(kept)
+    prepared.update({key: value for key, value in subscription_slot_defaults(prepared).items()
+                     if key not in body and key not in held})
     normalized, _changed, _keys = apply_runtime_provider_defaults(prepared)
+    beside = _local_fallback_kept(normalized, body, old_settings, stored)
     try:  # the wizard's starter and hub-trust choices join the same one write
         normalized.update(onboarding_skill_choices(body, normalized))
     except ValueError as exc:
-        return old_settings, {}, str(exc)
-    connected, skipped = parse_subscription_intent(body)
-    if not has_startup_ready_provider(normalized) and not (connected and not skipped):
-        return old_settings, {}, (
+        return old_settings, {}, set(), {}, str(exc)
+    if not has_startup_ready_provider(normalized) and not pending:
+        return old_settings, {}, set(), {}, (
             "Connect a model-capable subscription, an API key, or a local model before finishing."
         )
-    return old_settings, normalized, ""
+    return old_settings, normalized, set(held), beside, ""
 
 
 def _setup_read() -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -687,7 +819,7 @@ def _setup_read() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     the guard still vouches for them. Only an absent document is new: one that cannot be read raises
     ``SettingsDocumentUnreadable`` (``409 settings_unreadable``)."""
     from ouroboros.gateway.owner_settings import settings_read_view
-    from ouroboros.settings_integrity import settings_read_environ, skill_environ
+    from ouroboros.settings_integrity import settings_read_environ
 
     with settings_read_environ(skill_environ()):
         return settings_read_view(strict=True)
@@ -767,13 +899,17 @@ def review_rows_on_main(catalog: Mapping[str, Any], settings: Mapping[str, Any])
     """With subscriptions but no agent defaults, move each marked row to Main's model and pin. Keep its identity
     and effort (compound session effort becomes row effort; a model-named Main keeps its level). Rows take Main's
     tier unless it is Ultrafast, in which case they keep their own tier or use the global default."""
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, resolve_processing_preference
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, own_lane_text, resolve_processing_preference
     from ouroboros.provider_models import claudexor_engine, provider_for_model
+    from ouroboros.route_choice import box_checked
     from ouroboros.route_spec import ROUTE_KIND_AGENT_SESSION, RouteSpec, api_model_named_effort, compound_session_effort
     from ouroboros.subscription_install_presets import _effective_api_models
 
     main, _light = _effective_api_models(settings)
     if not main:
+        if settings.get(_MAIN_KEY) and not own_lane_text(settings[_MAIN_KEY], box_checked(settings.get("USE_LOCAL_MAIN"))):
+            raise ValueError('Main\'s model id ends in " (local)", which an agent reads as this computer\'s model, '
+                             "so reviews cannot use it.")
         raise ValueError("Choose a Main model with access in this setup before using it for reviews.")
     marked = any(item.get("review_eligible") is True for item in catalog.get("items") or [])
     if marked and (engine := claudexor_engine(main)):  # no agent row carries a computer (remote_placement)
@@ -842,23 +978,24 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
             draft_error, 400, code="invalid_available_subagents",
             diagnostics=[{"code": "invalid_available_subagents", "message": draft_error}],
         )
-    _old_settings, current, error = _prepared_settings(body, saved_settings)
+    _old_settings, current, authored, _beside, error = _prepared_settings(body, saved_settings, stored)
     if error:
         return unsaved_error(
             error, 400, code="invalid_onboarding_settings",
             diagnostics=[{"code": "invalid_onboarding_settings", "message": error}],
         )
     subscriptions_connected, skip_presets = parse_subscription_intent(body)
-    fill = body.get(PROPOSE_MODELS_FIELD)
-    if PROPOSE_MODELS_FIELD in body and not (isinstance(fill, list) and all(isinstance(key, str) for key in fill)):
-        return unsaved_error(f"{PROPOSE_MODELS_FIELD} must be a list of model settings.", 400,
-                             code="invalid_onboarding_settings")
+    fill, fill_error = _declared_proposals(body)
+    if fill_error:
+        return unsaved_error(fill_error, 400, code="invalid_onboarding_settings")
+    # The wizard names the slots still its proposal's. A body without the field may be offered any model the catalog
+    # proposes (none over a model of its own); the rest it takes as Start fills it, so a Light or Fallback it sends stays.
     preset, failure = await resolve_install_preset(
         current,
         subscriptions_connected=subscriptions_connected and not skip_presets,
         owner_draft=owner_draft,
-        select_model_settings=None if fill is None else lambda found: {
-            key: value for key, value in found.items() if key in fill},
+        select_model_settings=lambda found: _offered_models(found, current, (
+            fill if fill is not None else _start_leaves_open(body, authored) | found.keys()) - authored),
     )
     if failure is not None:
         return unsaved_error(
@@ -905,7 +1042,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
             route["engine"] = engine  # preview only: the saved account's original computer
     return JSONResponse({
         "ok": True,
-        "model_settings": dict(preset.model_settings),
+        "model_settings": preset.model_settings,
         "available_subagents": shown,
         "computers": {"new_sessions": new_sessions_computer(current), "agents": agents},
         "processing_preference": str(current.get("OUROBOROS_PROCESSING_PREFERENCE") or ""),
@@ -920,21 +1057,27 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
 def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, Any],
              pending_mode: str, safety_light: bool, install_preset_applied: bool,
              boundary: CommitBoundary, read_fingerprint: str, condition: Optional[Dict[str, str]] = None,
-             *, reset_cards: Optional[Tuple[dict, dict]] = None, explicit_choice: bool = False) -> None:
+             *, reset_cards: Optional[Tuple[dict, dict]] = None, explicit_choice: bool = False,
+             keep_saved_safety_model: bool = False, unsaved: frozenset = frozenset(),
+             beside: Optional[Mapping[str, Any]] = None) -> None:
     """The ONE write, plus the established post-save seams.
 
     ``boundary`` is committed the instant the bytes land, so the endpoint can
     distinguish "the transaction was refused" from "the transaction landed and
     a later step failed" — two facts that were previously both reported as
-    ``saved=False``."""
+    ``saved=False``. ``unsaved`` keys stay out of the document and in force (``_left_to_access``);
+    ``beside`` is saved in place of what ``current`` puts in force (``_local_fallback_kept``)."""
     from ouroboros.config import apply_settings_to_env, get_runtime_mode
     from ouroboros.gateway.settings import (
         _apply_settings_save_side_effects,
         _start_supervisor_if_needed_for_request,
     )
 
-    to_save = {**current, "OUROBOROS_RUNTIME_MODE": pending_mode}
+    to_save = {**{key: value for key, value in current.items() if key not in unsaved}, **(beside or {}),
+               "OUROBOROS_RUNTIME_MODE": pending_mode}
     authored = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
+    if keep_saved_safety_model:  # the write prologue would otherwise elide a saved blank
+        authored += ("OUROBOROS_MODEL_SAFETY",)
     # Under the seam-wide document lock: the fingerprint precondition protects
     # THIS write from a stale merge, but not a generic save whose (locked)
     # read happened before this write — without the lock that save would land
@@ -1007,8 +1150,9 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     if isinstance(body, JSONResponse):
         return body
     attempt_id, attempt_error = parse_completion_attempt(body)
-    if attempt_error:
-        return unsaved_error(attempt_error, 400)
+    declared, declared_error = _declared_proposals(body)
+    if attempt_error or declared_error:
+        return unsaved_error(attempt_error or declared_error, 400)
     from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL, REVIEW_LANES_KEY, review_pool_save_judgement, _run_settings_writer
 
     allow_empty_pool = body.get(ALLOW_EMPTY_REVIEW_POOL) is True
@@ -1030,7 +1174,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         saved_settings, stored = _setup_read()
     except SettingsDocumentUnreadable as exc:
         return unsaved_error(str(exc), 409, code="settings_unreadable")
-    old_settings, current, error = _prepared_settings(body, saved_settings)
+    old_settings, current, authored, beside, error = _prepared_settings(body, saved_settings, stored)
     if error:
         return unsaved_error(error, 400)
 
@@ -1062,17 +1206,16 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             current.update(preset.settings_keys(include_marker=False))
     else:
         preset, failure = await resolve_install_preset(
-            current, subscriptions_connected=subscriptions_connected, owner_draft=owner_draft)
+            current, subscriptions_connected=subscriptions_connected, owner_draft=owner_draft,
+            select_model_settings=lambda found: _offered_models(found, current, _start_leaves_open(body, authored)))
         if failure is not None:
             return failure.as_response()
         preset_reason = "applied"
         install_preset_applied = True
         # R8: provider normalization already ran over `current`; the preset keys land on top of it.
         current.update(preset.settings_keys())
-        # Only omitted fields (or an empty Main, and Light beside it, awaiting proposals) are authored here:
-        # a visible draft value, even one equal to a shipped default, is explicit owner intent.
-        current.update({key: value for key, value in preset.model_settings.items() if key not in body or (
-            key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT") and not body[key] and not body.get("OUROBOROS_MODEL"))})
+        # Only a slot the body leaves open takes a proposal — the one its preview showed for this same body.
+        current.update(preset.model_settings)
 
     if not has_startup_ready_provider(current):
         return unsaved_error("The connected accounts do not provide a Main model. Connect Codex, an API provider, or a local model.",
@@ -1140,6 +1283,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 request, old_settings, current, pending_mode, safety_light,
                 install_preset_applied, boundary, read_fingerprint, condition, reset_cards=reset_cards,
                 explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
+                keep_saved_safety_model=_SAFETY_KEY in stored, unsaved=_left_to_access(declared, authored, current),
+                beside=beside,
             )
             # The committed completion is audited before any post-commit effect that could still fail.
             _owner_audit(request, "onboarding_complete", {

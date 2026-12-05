@@ -13,6 +13,8 @@ import json
 import time
 from typing import Any
 
+from ouroboros.model_slots import local_lane_label
+
 OBSERVATION_INTERVAL_SEC = 120.0
 OBSERVATION_TIMEOUT_SEC = 3.0
 #: The primary's own last accepted call and its ``request_binding`` (when its receipt proves one).
@@ -40,7 +42,7 @@ def _payment_basis(name: str, local: bool) -> str:
 
     if local:
         return "the built-in local route has no provider charge"
-    provider = provider_for_model(name)
+    provider = provider_for_model(name, use_local=False)
     if provider == "claudexor":
         return "a Claudexor model route; its account selection does not establish billing"
     if provider == "openai-compatible":
@@ -50,7 +52,7 @@ def _payment_basis(name: str, local: bool) -> str:
         from ouroboros.credential_refusal import CredentialMissing
 
         try:
-            plan = description.get(capability_base_url(name))
+            plan = description.get(capability_base_url(name, use_local=False))
         except CredentialMissing:  # the notice must not preempt the named connection's own admission verdict
             plan = None
         if plan:
@@ -153,7 +155,7 @@ def _prepared_binding(tool_ctx, model: str, use_local: bool, role: str, waiter) 
 
     overrides = waiter.overrides if waiter else None
     name, local, account = route_binding(model, use_local, role, overrides=overrides)
-    if not local and provider_for_model(name) == "claudexor":
+    if provider_for_model(name, use_local=local) == "claudexor":
         _, bound = task_model_binding({"model_role": role, "task_metadata": getattr(tool_ctx, "task_metadata", {})},
                                      overrides=overrides)
         if bound is not None:
@@ -166,9 +168,9 @@ def _route_words(binding, *, pin_note: bool = False) -> str:
 
     name, local, account = binding
     note = ""
-    if not local and provider_for_model(name) == "claudexor" and account is not None:
+    if provider_for_model(name, use_local=local) == "claudexor" and account is not None:
         note = f" (account: {account or 'Auto'}{'; pinned account: siblings were not tried' if pin_note and account else ''})"
-    return f"{name}{' (local)' if local else ''}{note}"
+    return f"{local_lane_label(name, local)}{note}"
 
 
 def fallback_route_words(tool_ctx, model: str, use_local: bool, role: str, waiter, *, pin_note: bool = False,
@@ -235,8 +237,8 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     def label(binding, route_role: str) -> str:
         name, local, account = binding
         if local:
-            return f"{name} (local) (role {route_role})"
-        provider = provider_for_model(name)  # the configured transport, never a payment basis
+            return f"{local_lane_label(name, local)} (role {route_role})"
+        provider = provider_for_model(name, use_local=False)  # the configured transport, never a payment basis
         account_text = f"; account {account or 'Auto'}" if provider == "claudexor" and account is not None else ""
         return f"{name} (role {route_role}{account_text}) via {provider}"
 
@@ -245,7 +247,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     reported = event_token_counts(call) if isinstance(call.get(REPORTED_TOKENS_KEY), dict) else {}
 
     def tariff(name: str, local: bool, provider: str = "") -> str:
-        provider = provider or ("local" if local else provider_for_model(name))
+        provider = provider or provider_for_model(name, use_local=local)
         return "" if provider == "local" else "; " + cached_tariff_text(name, provider, reported.get("prompt_tokens"))
 
     if not answered:
@@ -349,7 +351,7 @@ def failed_attempt_facts(usage: dict, model: str, use_local: bool, *, fresh: boo
         did = f"The host read it as a size refusal by {basis}; that route gave no answer."
     else:
         did = f"The host filed it as {_failure_words(kind)}, established no size cause and changed nothing in the request for it."
-    return (f"[ATTEMPT FACTS] The attempt before this request, on {model}{' (local)' if use_local else ''}, ended without "
+    return (f"[ATTEMPT FACTS] The attempt before this request, on {local_lane_label(model, use_local)}, ended without "
             f"a usable answer at {failure.get('ts') or 'an unrecorded time'}{' with HTTP ' + str(failure['status_code']) if failure.get('status_code') else ''}"
             f"{': ' + '; '.join(said) if said else '; it carried no sentence the host can quote'}.{size} {did}"
             + (f" {_DIAGNOSTIC_POINTER}" if "[cut here]" in "".join(said) else ""))
@@ -688,7 +690,7 @@ def observe_primary_route(ctx) -> str:
         observed = {"kind": "local_serving_metadata", "source": local.get("source")} if local.get("confirmed") else {}
     else:
         from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, provider_for_model
-        if provider_for_model(target[0]) == "claudexor":
+        if provider_for_model(target[0], use_local=False) == "claudexor":
             from ouroboros.claudexor_observations import quota_observation
             # Quota first: a read inside the engine, so the catalog's upstream discovery
             # cannot starve it; both share this one budget, and either may fail alone.
@@ -751,7 +753,7 @@ def _request_binding(receipt: dict) -> list | None:
     name, local = receipt.get("model"), receipt.get("use_local")
     if not isinstance(name, str) or not name or not isinstance(local, bool):
         return None
-    account = call_account(receipt) if not local and provider_for_model(name) == "claudexor" else ""
+    account = call_account(receipt) if provider_for_model(name, use_local=local) == "claudexor" else ""
     return [name, local, account] if account is not None else None
 
 

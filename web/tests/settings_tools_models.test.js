@@ -41,8 +41,10 @@ const VALUES = {
     OUROBOROS_PROCESSING_PREFERENCE: '', OUROBOROS_PROMPT_CACHE_TTL: '1h', OUROBOROS_MODEL_MAX_CONCURRENCY: 3,
     OPENAI_API_KEY: 'sk-...', ANTHROPIC_API_KEY: 'sk-...', OPENROUTER_API_KEY: 'sk-...',
 };
+// The local-only Fallback choice (model_role_values.LOCAL_FALLBACK_ONLY_KEY) has its word before any save writes it.
+const LOCAL_ONLY = '_local_fallback_only';
 const EFFECT_OF = (key) => (key.startsWith('LOCAL_MODEL_') ? 'local_model' : key.startsWith('MCP_') ? 'now'
-    : key === MODEL_CONTEXT_KEY ? 'next_task' : /MODEL|USE_LOCAL|WEBSEARCH|PROCESSING/.test(key) ? 'next_call' : 'next_task');
+    : key === MODEL_CONTEXT_KEY ? 'next_task' : key === LOCAL_ONLY || /MODEL|USE_LOCAL|WEBSEARCH|PROCESSING/.test(key) ? 'next_call' : 'next_task');
 
 /** The settings server: one document, a token per key that moves with every write, both write endpoints logged. */
 function fakeServer(routes, values = {}) {
@@ -50,7 +52,7 @@ function fakeServer(routes, values = {}) {
     const token = (key) => `${key}@${server.tokens[key] || 0}`;
     server.tokens = {};
     server.document = () => ({ ...structuredClone(server.values), _meta: {
-        effects: Object.fromEntries(Object.keys(server.values).map((key) => [key, EFFECT_OF(key)])),
+        effects: Object.fromEntries([...Object.keys(server.values), LOCAL_ONLY].map((key) => [key, EFFECT_OF(key)])),
         tokens: Object.fromEntries(Object.keys(server.values).map((key) => [key, token(key)])),
         setup_contract: { scopedModelCatalogs: true, modelSlots: contract.modelSlots } } });
     const write = (settings, precondition = {}) => {
@@ -1360,8 +1362,9 @@ test('the Models summary keeps provider marks and key warnings on flag-off chat 
     const visionRow = page.container.querySelector('[data-setting-row="models:vision"]');
     assert.equal(inside(visionRow, '[data-row-value]').textContent, 'Local model');
     assert.equal(inside(visionRow, '[data-setting-meta]').getAttribute('data-tone'), null);
+    // Safety follows Main's network route on its account: the label is part of that id, never a local lane.
     assert.equal(inside(page.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]').textContent,
-        'Local model 路 as Main, via Light');
+        'gpt-main (local) 路 account studio-01 路 as Main, via Light');
     const safety = await open(t, 'models/role/safety');
     assert.equal(safety.container.querySelector('.settings-page-lead').textContent,
         'Checks selected actions before they run. Empty uses the Light model.');
@@ -1829,15 +1832,14 @@ test('an empty Safety Supervisor shows what the runtime gives it along Safety 鈫
     assert.equal(lightValue, 'gpt-light 路 as Light');
 });
 
-/* Two windows on Main's page: this one typed a new model; the other saved something meanwhile. */
-async function mainPage(t, values = {}, { revision = '' } = {}) {
+/* Two windows on Main's page (or another role's, `path`): this one typed a new model; the other saved something meanwhile. */
+async function mainPage(t, values = {}, { revision = '', path = 'models/role/main' } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const server = fakeServer(env.routes, values);
     server.revision = revision;  // the named key's revision, as the server words it now
     const read = server.document;
     if (revision) server.document = () => { const doc = read(); doc._meta.connections = [{ id: 'openai@work', revision: server.revision }]; return doc; };
-    const path = 'models/role/main';
     const asked = [];
     const ctx = { readSettings, openSettings: () => true, state: { activePage: 'settings', settingsPath: path },
         ask: async (question) => { asked.push(question); return true; } };
@@ -1905,6 +1907,49 @@ test('two windows: Main\'s Ultrafast stands on its key as this page showed it; a
     const sent = [...other.server.checker, ...other.server.posts].find((post) => 'OUROBOROS_MODEL' in post.settings);
     assert.equal(sent.precondition.connection, 'openai@work#r1', 'the revision shown, sent as shown');
     assert.equal(other.server.values.OUROBOROS_MODEL, 'openai@work::gpt-b');
+});
+
+test('the local model ticked on the only, new fallback saves the box and that choice, leaving the empty chain it read as it is', async (t) => {
+    // Main's ` (local)` label is never saved as a network id that clearing the box would leave behind
+    // (model_role_values.localFallbackValue): the server names the lane from the choice while the box stays ticked
+    // (server_runtime.local_fallback_only), and the saved blank stays the chain, so an operator's variable never fills it.
+    const key = 'OUROBOROS_MODEL_FALLBACKS';
+    const page = await mainPage(t, { [key]: '' }, { path: 'models/role/fallback/1' });
+    await page.save();
+    assert.deepEqual([page.server.posts, page.server.checker], [[], []], 'unticked, the empty fallback is a choice still to make');
+    const box = page.container.querySelector('[data-model-local]');
+    box.checked = true;
+    await box.fire('change', { target: box });
+    await settle();
+    await page.save();
+    assert.deepEqual(page.server.posts.map((post) => post.settings), [{ USE_LOCAL_FALLBACK: true, [LOCAL_ONLY]: true }]);
+    assert.deepEqual(Object.keys(page.server.posts[0].precondition).sort(), [key, 'USE_LOCAL_FALLBACK'], 'each on its read token, the chain unwritten');
+    assert.deepEqual(page.server.checker, []);
+    assert.equal(page.server.values[key], '', 'the blank it read is still the chain');
+    assert.match(page.result(), /applies from the next model call/, 'the choice moves the chain at the next call, as the box does');
+});
+
+test('removing the only local fallback clears its box; a box an earlier removal left on is not the next new fallback\'s', async (t) => {
+    const key = 'OUROBOROS_MODEL_FALLBACKS';
+    const list = await open(t, 'models', { values: { [key]: 'claudexor::codex=gpt-main (local)', USE_LOCAL_FALLBACK: true } });
+    await list.press(inside(head(list.container, 'fallback/1'), '[data-fallback-remove]'));
+    assert.deepEqual([list.server.values[key], list.server.values.USE_LOCAL_FALLBACK], ['', false]);
+    const added = () => mainPage(t, { [key]: '', USE_LOCAL_FALLBACK: true }, { path: 'models/role/fallback/1' });
+    const local = await added();
+    await local.save();
+    assert.deepEqual([local.server.posts, local.server.checker], [[], []], 'untouched, the new fallback is a choice still to make');
+    const box = local.container.querySelector('[data-model-local]');
+    assert.equal(box.hasAttribute('checked'), false);
+    box.checked = true;
+    await box.fire('change', { target: box });
+    await settle();
+    await local.save();
+    assert.deepEqual(local.server.posts.map((post) => post.settings), [{ [LOCAL_ONLY]: true }], 'the box is on already; the saved blank stays beside the choice');
+    assert.deepEqual(Object.keys(local.server.posts[0].precondition), [key], 'the chain as it was read');
+    const network = await added();
+    await network.type('moonshotai/kimi');
+    await network.save();
+    assert.deepEqual(network.server.posts.map((post) => post.settings), [{ [key]: 'moonshotai/kimi', USE_LOCAL_FALLBACK: false }]);
 });
 
 test('an MCP no-send, a failed Test and a listing error keep their path, host and OpenSSL words under Details, never for translation, on the server page and the list, through a redraw', async (t) => {

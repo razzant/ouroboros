@@ -75,7 +75,7 @@ def wanted_ids(model: str) -> set:
     """The saved route spelling (``openai-compatible::name``) and the bare id a server lists."""
     from ouroboros.provider_models import parse_model_route
 
-    return {str(model), parse_model_route(model).model}
+    return {str(model), parse_model_route(model, use_local=False).model}
 
 
 def _same_model(name: Any, wanted: set) -> bool:
@@ -516,7 +516,8 @@ def _ollama_window_target(provider, model, base_url, *, api_key=None, headers=No
     """Use this route's credentials and custom headers, never another connection's."""
     from ouroboros.llm_routing import resolve_target
     from ouroboros.provider_models import parse_model_route
-    target = dict(provider=provider, requested_model=model, resolved_model=parse_model_route(model).model, base_url=base_url)
+    target = dict(provider=provider, requested_model=model, base_url=base_url,
+                  resolved_model=parse_model_route(model, use_local=False).model)
     try:
         resolved = resolve_target(model)
         if resolved.get('provider') == provider and server_root(resolved.get('base_url')) == server_root(base_url):

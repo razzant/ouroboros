@@ -9,7 +9,7 @@ import {
     completionAttemptId,
     completionFailureNotice,
     createAgentsStep,
-    onboardingSettingsDraft,
+    followKeptFallback, keptLocalFallback, onboardingSettingsDraft,
     postCompletion,
     readCompletionAttempt,
 } from './onboarding_agents_step.js';
@@ -20,7 +20,8 @@ import { installAltMenuSuppression, installDesktopShellLinkInterceptor } from '.
 import { createModelRolesEditor, modelRolesHost, modelRoleMap, parseModelSource } from './model_roles.js';
 import { ALLOW_EMPTY_REVIEW_POOL, availableSubagentsEditorHost, reviewPoolRows, reviewerTickCaption } from './subagents_settings.js';
 import { PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
-    configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, spendGapsWords } from './route_editor_primitives.js';
+    configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, isSubscriptionSource, setupProviderProfile,
+    spendGapsWords, subscriptionSlotDefaults } from './route_editor_primitives.js';
 import { mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
 import { bindCompatibleModelLoader, createOnboardingCatalog, localCapabilityHold, setupCapabilityHold } from './onboarding_catalog.js';
 import { accountRows } from './claudexor_status_store.js';
@@ -129,6 +130,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     // owner edits leaves it, and only one still holding it takes a later proposal: saved values and blanks stay.
     const proposedModels = Object.fromEntries((INITIAL_STATE.automaticModels || []).map((key) => [key, INITIAL_STATE[key]]));
     const ours = (key) => key in proposedModels && state[key] === proposedModels[key];
+    let followsSubscription = false;  // the service rows last took a subscription Main's defaults (followSubscriptionDefaults)
     const previewed = {};  // what a preview put into a slot: one still holding it is asked again (an updated catalog proposes anew); editing one role leaves the others eligible
     const asked = (slot) => ours(slot.stateKey) && previewed[slot.stateKey] === state[slot.stateKey];
     const mayProposeModel = (slot) => ours(slot.stateKey) && (slot.slot !== 'vision' || !localSlot('main'));
@@ -171,9 +173,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     const modelRoles = createModelRolesEditor({ hostId: 'onboarding-model-roles', localSlot, supportsScopes, legacyCatalog: () => modelCatalog,
         responseHold: (binding, draft) => setupCapabilityHold(binding, draft, savedSettings, localHold),
         readHostCatalog: ({ sources, catalog }) => Promise.allSettled([sources && discovery.sources({ force: true }), catalog && discovery.full()]),
-        readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot } = {}) => {
+        onOptionsMoved: (draft) => { state.modelAccounts = modelRoleMap(draft.OUROBOROS_MODEL_ACCOUNTS); state.modelContextWindows = modelRoleMap(draft.OUROBOROS_MODEL_CONTEXT_WINDOWS); },  // empty roles left them on the old source
+        readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed, onChange: (settings, { slot, route } = {}) => {
         delete proposedModels[MODEL_SLOTS.find((entry) => entry.slot === slot)?.stateKey];  // edited: the owner's now
-        adoptModelSettings(settings);
+        adoptModelSettings(settings); if (route && slot === 'fallback') state.localFallbackOnly = false;  // keptLocalFallback
+        if (slot === 'main') followSubscriptionDefaults();  // the untouched service rows follow the new Main at once
         markStepEdited({ refreshPreview: true });
     } });
 
@@ -190,7 +194,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         // Ask again only when the declaration will request live presets. An API/local-only read must see the held Main.
         if (state.agentsConnected.length > 0 && !state.skipSubscriptionPresets && main && (!draft[main.settingKey] || asked(main)))
             slots.filter(asked).forEach((slot) => { draft[slot.settingKey] = ''; });
-        return { ...draft, propose_models: slots.map((slot) => slot.settingKey) };
+        return { ...draft, propose_models: [...slots.map((slot) => slot.settingKey), ...keptLocalFallback(state)] };
     }
 
     // The answer is made for the request with its proposals applied. Where the wizard would hold something else (a slot
@@ -201,7 +205,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const held = Object.fromEntries(MODEL_SLOTS.map((slot) => [slot.settingKey,
             mayProposeModel(slot) && slot.settingKey in proposed ? proposed[slot.settingKey] : trim(state[slot.stateKey])]));
         return MODEL_SLOTS.some(({ settingKey }) => held[settingKey] !== compiled[settingKey])
-            ? { ...request, ...held, propose_models: [] } : null;
+            ? { ...request, ...held, propose_models: keptLocalFallback(state) } : null;
     }
 
     // `settings` is the roles editor's whole draft (collect()): a map it leaves out is empty, never unchanged, so an
@@ -235,23 +239,36 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
     }
 
-    // The reviewers arrive inside the previewed catalog (rows marked Reviewer),
-    // which the Available subagents editor itself adopts. A proposed model lands only
-    // in a slot still ours, and stays ours: a saved or edited slot, blank included, is kept (#2969).
+    // A subscription Main (owned or a named engine's) proposes no paid service role (subscriptionSlotDefaults) and drops the
+    // Vision its key proposed, never a subscription's own; a Main back on a key takes its key's defaults again. Only rows
+    // still ours move: an edited row and a typed Fallback stay.
+    function followSubscriptionDefaults() {  // true when it moved a row or Main is a subscription's (no key defaults then)
+        const defaults = subscriptionSlotDefaults(state.mainModel, state.lightModel, { localMain: localSlot('main'), localFallback: localSlot('fallback') });
+        if (!trim(state.mainModel) || (!defaults && !followsSubscription)) return false;
+        followsSubscription = Boolean(defaults);
+        const values = defaults || keyDefaults(state.mainModel).defaults;
+        const moves = isSubscriptionSource(parseModelSource(state.visionModel).source) ? ['light', 'fallback'] : ['light', 'vision', 'fallback'];
+        return proposeModels(({ slot }) => (moves.includes(slot) ? values[slot] || '' : undefined)) || followsSubscription;
+    }
+
+    // A proposal lands only in a slot still ours (a saved or edited slot, blank included, is kept: #2969), in place in the
+    // shown roles editor: focus, an open list and other rows stay. `valueOf` gives it (undefined: none); `seen` notes a preview's.
+    function proposeModels(valueOf, seen = {}) {
+        const patch = {};
+        for (const slot of MODEL_SLOTS.filter(mayProposeModel)) {
+            const value = valueOf(slot);
+            if (value === undefined || value === state[slot.stateKey]) continue;
+            patch[slot.settingKey] = state[slot.stateKey] = proposedModels[slot.stateKey] = seen[slot.stateKey] = value;
+        }
+        return Object.keys(patch).length > 0 && (modelRoles.adoptProposal(patch, { mainConnectionChoice: mainConnectionChoice() }), true);
+    }
+
+    // Reviewers arrive in the previewed catalog (rows marked Reviewer), which the Available subagents editor itself adopts.
     function applySetupPreview(response) {
         if (!state.skipSubscriptionPresets) state.presetFailure = null;
         if (response.model_settings) {
-            const patch = {};
-            MODEL_SLOTS.filter((slot) => slot.settingKey in response.model_settings && mayProposeModel(slot))
-                .forEach((slot) => {
-                    const value = response.model_settings[slot.settingKey];
-                    if (value !== state[slot.stateKey]) {
-                        previewed[slot.stateKey] = value;
-                        patch[slot.settingKey] = value;
-                    }
-                    state[slot.stateKey] = proposedModels[slot.stateKey] = value;
-                });
-            if (Object.keys(patch).length) modelRoles.adoptProposal(patch, { mainConnectionChoice: mainConnectionChoice() });
+            proposeModels((slot) => response.model_settings[slot.settingKey], previewed);
+            followSubscriptionDefaults();  // a late proposal of a subscription Main moves our Light and Fallback too
         }
         if (Array.isArray(response.items)) adoptModelCatalog(response);
         state.spendGaps = response.known_spend_gaps;  // what this draft's limits cannot count, said on the limits step
@@ -260,8 +277,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function mainConnectionChoice() {  // a Main still on a key that does not serve, among several named ones, asks which (#2969)
-        if (!ours('mainModel')) return null;
-        return connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, state.mainModel, keyChoices.profileOf).choice;
+        return ours('mainModel') ? keyDefaults(state.mainModel).choice : null;
     }
 
     function loadModelRoles() {
@@ -314,27 +330,13 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return moreProviderFields().some((field) => trim(state[field.stateKey]).length > 0);
     }
 
-        function optionByValue(items, value) {
-            return (items || []).find((item) => item.value === value) || {};
-        }
-
-    function detectProviderProfile() {
-        const kinds = [...new Set(configuredApiProviders(draftSettings(), PROVIDER_PROFILES)
-            .map((entry) => entry.id.split('@')[0]))];
-        if (kinds.includes('openrouter')) return 'openrouter';
-        if (kinds.includes('openai-compatible')) return 'openai-compatible';
-        if (kinds.length > 1) return 'direct-multi';
-        return kinds[0] || (hasLocalModel() ? 'local' : 'openrouter');
-    }
-
     function activeProviderProfile() {
-        const profile = detectProviderProfile();
-        state.providerProfile = profile;
-        return profile;
+        state.providerProfile = setupProviderProfile(draftSettings(), PROVIDER_PROFILES, hasLocalModel());
+        return state.providerProfile;
     }
 
         function runtimeModeLabel(mode) {
-            return optionByValue(RUNTIME_MODES, mode).label || 'Advanced';
+            return RUNTIME_MODES.find((item) => item.value === mode)?.label || 'Advanced';
         }
 
     function nextButtonShouldBeDisabled() {
@@ -352,7 +354,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (gaps) Object.assign(gaps, { textContent: gapsShown(), hidden: !gapsShown() });
     }
 
-    function syncCurrentStepActionState() {
+    function syncCurrentStepActionState() {  // after each edit and paint: a kept local-only Fallback shows Main and mode now
+        followKeptFallback(state, localSlot('fallback'), (patch) => modelRoles.adoptProposal(patch, { mainConnectionChoice: mainConnectionChoice() }));
         const next = document.getElementById('next-btn');
         if (next) next.disabled = nextButtonShouldBeDisabled();
         paintGaps();
@@ -444,15 +447,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     // Our slots take the profile's defaults on the key the draft's proposals name, Main's own once the owner set it.
+    const keyDefaults = (main) => connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, main, keyChoices.profileOf);
     function applyModelDefaults() {
-        const localMain = localSlot('main');
-        if (localMain && ours('visionModel')) state.visionModel = proposedModels.visionModel = '';  // Vision follows a local Main
-        if (hasModelSubscription()) return;
-        const main = ours('mainModel') ? '' : state.mainModel;
-        const { defaults } = connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, main, keyChoices.profileOf);
-        for (const [key, name] of [['mainModel', 'main'], ['lightModel', 'light'], ['visionModel', 'vision'], ['fallbackModel', 'fallback']]) {
-            if (ours(key)) state[key] = proposedModels[key] = name === 'vision' && localMain ? '' : defaults[name] || '';
-        }
+        if (localSlot('main') && ours('visionModel')) state.visionModel = proposedModels.visionModel = '';  // Vision follows a local Main
+        if (followSubscriptionDefaults() || hasModelSubscription()) return;
+        const { defaults } = keyDefaults(ours('mainModel') ? '' : state.mainModel);
+        proposeModels(({ slot }) => (['main', 'light', 'vision', 'fallback'].includes(slot) ? defaults[slot] || '' : undefined));
     }
 
         function validateProvidersStep() {
@@ -697,7 +697,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             // Observations are not authority: the endpoint re-proves eligibility.
             subscriptionsConnected: state.agentsConnected.length > 0,
             skipSubscriptionPresets: state.skipSubscriptionPresets,
-            ...draftSettings(),
+            ...draftSettings(),  // the roles still our proposal stay unsaved where they follow the access
+            propose_models: [...MODEL_SLOTS.filter((slot) => ours(slot.stateKey)).map((slot) => slot.settingKey), ...keptLocalFallback(state)],
             // Completion validates this visible draft and never replaces it.
             OUROBOROS_SUBAGENTS: catalogDraft(),
             ...(agentsStep?.allowEmptyReviewPool ? { [ALLOW_EMPTY_REVIEW_POOL]: true } : {}),

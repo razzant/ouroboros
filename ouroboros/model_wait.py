@@ -956,8 +956,8 @@ class TaskModelWait:
         role = kwargs["model_role"]
         binding = (_REPREPARE.get() or {}).get(role)
         owner_model_wake = bool(binding and binding[2])
-        try:
-            source, native_model = parse_claudexor_model(kwargs["model"])
+        try:  # a call on the local runtime has no subscription access to observe, whatever its model text names
+            source, native_model = parse_claudexor_model("" if kwargs.get("use_local") else kwargs["model"])
         except ValueError:
             source, native_model = "", kwargs["model"]  # no configured non-generating access observer
         observes_access = bool(source)
@@ -965,7 +965,8 @@ class TaskModelWait:
         problem_context = (getattr(error, "problem", {}) or {}).get("context") or {}
         account_intent = kwargs.get("model_account_override")
         if account_intent is None:
-            account_intent = model_role_option(MODEL_ACCOUNTS_KEY, role, model=kwargs["model"])
+            account_intent = model_role_option(MODEL_ACCOUNTS_KEY, role, model=kwargs["model"],
+                                                    use_local=bool(kwargs.get("use_local")))
         wait_id = uuid.uuid4().hex
         scope = current_usage_scope()
         slot_id = str(getattr(scope, "review_slot_id", "") or "")
@@ -1049,7 +1050,8 @@ class TaskModelWait:
 
                             account = kwargs.get("model_account_override")
                             if account is None:
-                                account = model_role_option(MODEL_ACCOUNTS_KEY, role, model=kwargs["model"])
+                                account = model_role_option(MODEL_ACCOUNTS_KEY, role, model=kwargs["model"],
+                                                    use_local=bool(kwargs.get("use_local")))
                             catalog = llm.claudexor_model_catalog(source, account or None, requested_model=native_model,
                                                                  **claudexor_engine_kwargs(kwargs["model"]))
                             if (catalog.get("source") == source
@@ -1407,7 +1409,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         account = values.get("model_account_override")
         return {"role": role, "model": values["model"], "use_local": bool(values.get("use_local")),
                 "credential_profile_id": account if account is not None else model_role_option(
-                    MODEL_ACCOUNTS_KEY, role, model=values["model"])}
+                    MODEL_ACCOUNTS_KEY, role, model=values["model"], use_local=bool(values.get("use_local")))}
 
     def record_attempts(attempts, error):
         attempts.extend(getattr(error, "ledger_attempt_ids", []))

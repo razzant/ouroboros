@@ -26,9 +26,10 @@ def test_public_inventory_never_suggests_models_on_a_private_builtin_route(monke
     assert choice["model"] == "vendor/public-model" and "not verified" in note
 
 
-@pytest.mark.parametrize("failure", ["policy", "storage", None])
+@pytest.mark.parametrize("failure", ["policy", "supervisor", "storage", None])
 def test_cited_main_write_distinguishes_refusal_uncertainty_and_success(model_start, monkeypatch, failure):
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
+    from ouroboros.safety_config import SupervisorOwnerRefusal
     from ouroboros.tools.control_models import cited_switch
 
     ctx, _events = model_start
@@ -37,6 +38,8 @@ def test_cited_main_write_distinguishes_refusal_uncertainty_and_success(model_st
         writes.append(True)
         if failure == "policy":
             raise DeploymentPolicyRefusal("managed route")
+        if failure == "supervisor":
+            raise SupervisorOwnerRefusal("owner-controlled")
         if failure == "storage":
             raise OSError("storage unavailable")
         return {"ok": True}
@@ -46,6 +49,7 @@ def test_cited_main_write_distinguishes_refusal_uncertainty_and_success(model_st
                           scope="main", project_id="", model_as_typed=True)
     assert writes == [True]
     assert ("refused by deployment policy" in result) is (failure == "policy")
+    assert ("Your human changes Main in Settings → Models" in result) is (failure == "supervisor")
     assert ("not confirmed" in result) is (failure == "storage")
     assert ('"ok": true' in result) is (failure is None)
 

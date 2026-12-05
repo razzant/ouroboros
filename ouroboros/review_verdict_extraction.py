@@ -596,7 +596,7 @@ def _extract_verdict_via_light_model(
     if not str(raw_text or "").strip():
         return None, {}
     model, use_local = following_route("light")
-    named = local_lane_label(model, use_local)  # the route as evidence and the transport timeout read it
+    named = local_lane_label(model, use_local)  # the route as evidence shows it
     if owner_deadline_exhausted(deadline_at=deadline_at, reserve_sec=get_finalization_grace_sec()):
         return None, {"model": named, "reason_code": "deadline_exhausted", "dispatch": "not_dispatched"}
     from ouroboros.budget_pause import dispatch_fenced
@@ -641,7 +641,7 @@ def _extract_verdict_via_light_model(
             model_role="light", use_local=use_local,
             max_tokens=8192, reasoning_effort=SERVICE_EFFORT, no_proxy=True,
         )
-        transport = review_transport_timeout(named, transport_timeout_sec, deadline_at)
+        transport = review_transport_timeout(model, transport_timeout_sec, deadline_at, use_local)
         if transport is not None:
             chat_kwargs["timeout"] = transport
         # The same deadline − grace window also bounds the send after preparation (#572).

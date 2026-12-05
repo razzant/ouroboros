@@ -24,6 +24,8 @@ import {
     createAgentsStep,
     familyListHtml,
     familyStatusText,
+    followKeptFallback,
+    keptLocalFallback,
     ladderHtml,
     mainSourceReason,
     onboardingSettingsDraft,
@@ -514,6 +516,26 @@ test('preview and completion can share one open provider/local/model draft', () 
     assert.equal('OUROBOROS_REVIEW_ENFORCEMENT' in draft, false);
     assert.equal(draft.OUROBOROS_RUNTIME_MODE, 'advanced');
     assert.equal('OUROBOROS_MODEL_HEAVY' in draft, false);
+});
+
+// Settings' local-only Fallback is named untouched until an edit of its route (model_roles `route`) makes the text the
+// owner's; the text itself never tells. While kept, it shows what the server reads from the choice.
+test('a kept local-only Fallback is named untouched and shows what the server reads from the choice', () => {
+    const main = 'claudexor::codex=fixture-main';
+    const state = { localFallbackOnly: true, mainModel: main, fallbackModel: `${main} (local)` };
+    const adopted = [];
+    const follow = (localOn) => followKeptFallback(state, localOn, (patch) => adopted.push(patch));
+    assert.deepEqual(keptLocalFallback(state), ['OUROBOROS_MODEL_FALLBACKS']);
+    follow(true);
+    assert.deepEqual(adopted, [], 'the label already shown is not drawn again');
+    follow(false);  // the Fallback lane off: the saved blank, never a key's default
+    state.mainModel = 'claudexor::codex=fixture-next (local)';
+    follow(true);  // a new Main, labelled once
+    assert.deepEqual(adopted, [{ OUROBOROS_MODEL_FALLBACKS: '' }, { OUROBOROS_MODEL_FALLBACKS: 'claudexor::codex=fixture-next (local)' }]);
+    state.localFallbackOnly = false;  // a route edit: the text is the owner's from now on, the label included
+    follow(false);
+    assert.deepEqual([keptLocalFallback(state), adopted.length, state.fallbackModel], [[], 2, 'claudexor::codex=fixture-next (local)']);
+    assert.deepEqual(keptLocalFallback({ fallbackModel: `${main} (local)` }), [], 'a text no choice stands behind is never named');
 });
 
 test('a cleared GPU Layers field drafts the default -1, never the processor-only 0', () => {

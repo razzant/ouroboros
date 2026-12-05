@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 import logging
 
+from ouroboros.model_slots import local_lane_label
 from ouroboros.provider_models import connection_id, normalize_model_identity, parse_model_route, provider_for_model
 from ouroboros.utils import utc_now_iso
 from ouroboros.config import runtime_setting
@@ -646,7 +647,7 @@ def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
     estimated = bool(usage.get("cost_estimated"))
     if use_local:
         cost, estimated = 0.0, False
-        display_model = f"{model} (local)"
+        display_model = local_lane_label(model, True)
         usage.update(cost_invalid=False, cost_final=True)
     elif cost is None and (raw_cost is not None or usage.get("cost_invalid")):
         log.warning("Provider reported an invalid cost (type=%s) for %s; keeping unknown, skipping estimation",
@@ -784,8 +785,8 @@ _SPEND_ROLES = (("main", "Main"), ("light", "Light"), ("safety", "Safety Supervi
 
 def _role_routes(settings: Mapping[str, Any], role: str) -> List[Tuple[str, bool]]:
     """The ``(model, local)`` routes a role's calls may take by this document, as the runtime resolves them: the
-    one rule of a role's slot asked over the document (``route_choice.following_route``; a model labelled
-    `` (local)`` parses as the local lane). The fallback chain runs its entries on its own box."""
+    one rule of a role's slot asked over the document (``route_choice.following_route``). The fallback chain runs
+    its entries on its own box."""
     from ouroboros.route_choice import box_checked, following_route
 
     read = settings.get
@@ -829,11 +830,11 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
         except Exception:
             return False
 
-    def source(model: str, local: bool) -> str:
+    def source(model: str, local: Optional[bool]) -> str:
         if not model:
             return "catalog"
-        route = parse_model_route(model)
-        said = price_source("local" if local else route.kind, settings, "" if local else route.model)
+        route = parse_model_route(model, use_local=local)
+        said = price_source(route.kind, settings, route.model)
         return "unknown" if said == "catalog" and private_base(model) else said
 
     def condition(sources: List[str]) -> str:
@@ -869,7 +870,7 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
     routes = [row.get("route") for row in _subagent_rows(subagents if subagents is not None
                                                         else settings.get("OUROBOROS_SUBAGENTS"))
               if row.get("enabled", True) is not False and isinstance(row.get("route"), Mapping)]
-    said = condition([source(str(route.get("target_id") or ""), False) for route in routes
+    said = condition([source(str(route.get("target_id") or ""), None) for route in routes  # a row's label is its lane
                       if route.get("kind") == "api_model"])
     if said:
         groups.append(("Agents", said))

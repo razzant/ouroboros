@@ -672,7 +672,7 @@ def needs_paid_admission(task: Dict[str, Any]) -> bool:
     except Exception:
         log.warning("Route of queued %s unresolved; the money stop holds it", task.get("id"), exc_info=True)
         return True
-    return paid_admission("local" if use_local else provider_for_model(model), None)
+    return paid_admission(provider_for_model(model, use_local=use_local), None)
 
 
 def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), refused=(), holders=None,

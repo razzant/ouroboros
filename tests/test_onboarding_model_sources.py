@@ -187,6 +187,7 @@ def test_main_review_recovery_moves_only_marked_rows_onto_main_and_keeps_their_i
     ({"OUROBOROS_MODEL": ""}, "Choose a Main model"),
     ({"OUROBOROS_MODEL": "openai/gpt-5.6-sol", "OPENROUTER_API_KEY": "fixture-no-network",
       "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "pin"})}, "managed model source"),
+    ({"OUROBOROS_MODEL": "claudexor::codex=gpt-main (local)"}, "Main's model id ends in"),  # it has access; no row can hold it
 ])
 def test_main_review_recovery_refuses_a_main_it_cannot_honour(settings, message):
     from ouroboros.gateway.onboarding import review_rows_on_main
@@ -486,3 +487,506 @@ def test_an_empty_light_takes_its_proposal_only_beside_an_empty_main(onboarding,
     response = onboarding.client.post("/api/onboarding/complete", json=draft)
     assert response.status_code == 200, response.text
     assert onboarding.saved()["OUROBOROS_MODEL_LIGHT"] == light
+
+
+@pytest.mark.parametrize("roles", [{}, {
+    "OUROBOROS_MODEL_LIGHT": "openai/author-light",
+    "OUROBOROS_MODEL_SAFETY": "openai/author-checker",
+    "OUROBOROS_MODEL_FALLBACKS": "openai/author-fallback",
+}])
+def test_new_mixed_onboarding_keeps_api_roles_only_when_named(onboarding, roles):
+    from ouroboros.provider_models import fallback_candidate_targets, model_has_credentials_in_settings
+    from ouroboros.route_choice import following_route
+
+    main = "claudexor::codex=gpt-5.6-sol"
+    onboarding.calls["snapshot_payload"] = LIVE_SNAPSHOT
+    response = onboarding.client.post("/api/onboarding/complete", json={
+        **WIZARD_PAYLOAD, "OUROBOROS_MODEL": main, "subscriptionsConnected": True, **roles,
+    })
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    light = roles.get("OUROBOROS_MODEL_LIGHT", main)
+    assert saved["OPENROUTER_API_KEY"] == WIZARD_PAYLOAD["OPENROUTER_API_KEY"]
+    assert following_route("light", read=saved.get) == (light, False)
+    assert following_route("safety", read=saved.get) == (roles.get("OUROBOROS_MODEL_SAFETY", light), False)
+    candidates = [target.model_id for target in fallback_candidate_targets(active_model=main)]
+    assert candidates == ([roles["OUROBOROS_MODEL_FALLBACKS"]] if roles else [])
+    assert all(model_has_credentials_in_settings(model, saved) for model in candidates)
+
+
+def test_wizard_repeat_on_an_existing_partial_document_keeps_roles_off_the_paid_key(onboarding, monkeypatch):
+    """A wizard re-run against an EXISTING partial settings.json (no completion markers)
+    proposes the same subscription defaults as a first run: omitted
+    roles never take a stored key, and a local fallback lane alone runs local."""
+    from ouroboros.model_slots import parse_fallback_chain
+    from ouroboros.route_choice import following_route
+
+    main = "claudexor::codex=fixture-main"
+    monkeypatch.setenv("OUROBOROS_MODEL_SAFETY", "openai::fixture-env-only")
+    onboarding.settings_path.write_text(json.dumps({
+        "OUROBOROS_MODEL": main, "OPENAI_API_KEY": "fixture-only",
+        "OUROBOROS_RUNTIME_MODE": "advanced"}), encoding="utf-8")
+    onboarding.calls["snapshot_payload"] = LIVE_SNAPSHOT
+    response = onboarding.client.post("/api/onboarding/complete", json={
+        **WIZARD_PAYLOAD, "OUROBOROS_MODEL": main, "OPENAI_API_KEY": "fixture-only",
+        "LOCAL_MODEL_SOURCE": "fixture-model.gguf", "LOCAL_ROUTING_MODE": "fallback",
+        "subscriptionsConnected": True,
+    })
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert saved["OPENAI_API_KEY"] == "fixture-only" and saved["OPENROUTER_API_KEY"] == WIZARD_PAYLOAD["OPENROUTER_API_KEY"]
+    assert "OUROBOROS_MODEL_SAFETY" not in saved
+    assert following_route("light", read=saved.get) == (main, False)
+    assert following_route("safety", read=saved.get) == (main, False)
+    monkeypatch.setattr("ouroboros.model_slots.runtime_setting", saved.get)
+    assert parse_fallback_chain() == [f"{main} (local)"]
+
+
+@pytest.mark.parametrize("saved_blank", [False, True])
+@pytest.mark.parametrize("posted", [False, True])
+def test_repeat_preserves_omitted_service_roles_but_applies_explicit_choices(onboarding, monkeypatch, saved_blank, posted):
+    slots = ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_FALLBACKS")
+    main = "claudexor::codex=fixture-main"
+    roles = {key: "" if saved_blank else f"openai::saved-{index}" for index, key in enumerate(slots)}
+    choices = {key: f"openai::posted-{index}" if saved_blank else "" for index, key in enumerate(slots)} if posted else {}
+    for index, key in enumerate(slots):
+        monkeypatch.setenv(key, f"openai::operator-{index}")
+    onboarding.settings_path.write_text(json.dumps({"OUROBOROS_MODEL": main, **roles}), encoding="utf-8")
+    response = onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, "OUROBOROS_MODEL": main, **choices})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert {key: saved[key] for key in slots} == {**roles, **choices}
+
+
+@pytest.mark.parametrize("stored", [{"OUROBOROS_MODEL_SAFETY": ""}, {}], ids=["saved-blank", "never-saved"])
+def test_a_full_wizard_repeat_keeps_the_safety_model_as_saved(onboarding, stored):
+    """The ordinary wizard posts every role, an empty Safety included: a saved blank stays saved, an absent one absent
+    (the write prologue drops an unauthored disk-authored blank)."""
+    main = "claudexor::codex=fixture-main"
+    onboarding.settings_path.write_text(json.dumps({"OUROBOROS_MODEL": main, **stored}), encoding="utf-8")
+    response = onboarding.client.post("/api/onboarding/complete", json={
+        **WIZARD_PAYLOAD, "OUROBOROS_MODEL": main, "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_SAFETY": "",
+        "OUROBOROS_MODEL_FALLBACKS": ""})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert ("OUROBOROS_MODEL_SAFETY" in saved) is bool(stored) and saved.get("OUROBOROS_MODEL_SAFETY", "") == ""
+
+
+@pytest.mark.parametrize("case", ["operator-light", "local-fallback"])
+def test_the_preview_shows_the_models_start_saves_for_the_same_body(onboarding, monkeypatch, case):
+    """One computation for the preview's model settings and Start: a Light an operator's variable authors is never
+    proposed over, even one equal to a shipped default, and a local fallback lane shows as Start saves it."""
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+
+    for key in ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS", "OUROBOROS_MODEL_SAFETY"):
+        monkeypatch.delenv(key, raising=False)
+    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "model_catalog": LUNA_CATALOG}
+    draft = {"subscriptionsConnected": True, "OUROBOROS_MODEL": ""}
+    operator_light = SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
+    if case == "operator-light":
+        monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", operator_light)
+    else:
+        draft.update(LOCAL_MODEL_SOURCE="/tmp/fixture.gguf", LOCAL_ROUTING_MODE="fallback")
+    preview = onboarding.client.post("/api/onboarding/subagents/preview", json=draft)
+    assert preview.status_code == 200, preview.text
+    shown = preview.json()["model_settings"]
+    response = onboarding.client.post("/api/onboarding/complete", json=draft)
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert {key: saved.get(key, "") for key in shown} == shown
+    if case == "operator-light":
+        assert "OUROBOROS_MODEL_LIGHT" not in shown and saved["OUROBOROS_MODEL_LIGHT"] == operator_light
+    else:
+        assert shown["OUROBOROS_MODEL_FALLBACKS"] == "claudexor::codex=gpt-6.1-sol (local)"
+
+
+def test_a_full_form_echo_beside_a_chosen_main_keeps_saved_blanks_and_offers_none(onboarding):
+    """A saved blank Light/Safety/Fallbacks beside a Main the owner chose is the owner's "Uses Main" / "no chain":
+    Start keeps it, and the preview offers no proposal over it (a posted blank is not an open slot there)."""
+    main = "claudexor::codex=fixture-main"
+    slots = ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_FALLBACKS")
+    blanks = {key: "" for key in slots}
+    onboarding.settings_path.write_text(json.dumps({"OUROBOROS_MODEL": main, **blanks}), encoding="utf-8")
+    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "model_catalog": LUNA_CATALOG}
+    body = {**WIZARD_PAYLOAD, "OUROBOROS_MODEL": main, **blanks}
+    preview = onboarding.client.post("/api/onboarding/subagents/preview", json=body)
+    assert preview.status_code == 200, preview.text
+    assert not (set(preview.json()["model_settings"]) & set(slots))
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 200, response.text
+    assert {key: onboarding.saved()[key] for key in slots} == blanks
+
+
+def test_first_catalog_builds_the_scout_and_price_note_from_the_roles_start_keeps(onboarding, monkeypatch):
+    """An operator's Light can equal the shipped spelling: choosing Main from the catalog must still keep it."""
+    from ouroboros import config, openrouter_attribution
+    from ouroboros.pricing import spend_coverage
+
+    main_key, light_key = 'OUROBOROS_MODEL', 'OUROBOROS_MODEL_LIGHT'
+    light = config.SETTINGS_DEFAULTS[light_key]
+    monkeypatch.setenv(light_key, light)
+    monkeypatch.setenv('OUROBOROS_PROJECTED_PROPOSALS', '{}')
+    # A private provider address makes price coverage distinguish the paid Light from Main's subscription.
+    # The fixture serves both requests in-process; there is no model call.
+    monkeypatch.setattr(openrouter_attribution, 'OPENROUTER_BASE_URL', 'https://gateway.invalid/v1')
+    onboarding.calls['snapshot_payload'] = {**LIVE_SNAPSHOT, 'model_catalog': LUNA_CATALOG}
+    body = {**WIZARD_PAYLOAD, 'subscriptionsConnected': True, main_key: ''}
+    preview = onboarding.client.post('/api/onboarding/subagents/preview', json=body)
+    assert preview.status_code == 200, preview.text
+    assert not onboarding.settings_path.exists()
+    start = onboarding.client.post('/api/onboarding/complete', json=body)
+    assert start.status_code == 200, start.text
+    shown, saved = preview.json(), onboarding.saved()
+    assert saved[main_key] == LUNA_CATALOG[0]['value'] and saved[light_key] == light
+    assert light_key not in shown['model_settings']
+    roster = json.loads(saved['OUROBOROS_SUBAGENTS'])
+    assert shown['available_subagents'] == roster
+    scout = next(row['route']['target_id'] for row in roster['items'] if row['subagent_id'] == 'fast-scout')
+    assert (scout, (shown['known_spend_gaps'], shown['partly_counted_spend'])) == (
+        light, spend_coverage(config.load_settings(), roster))
+
+
+def test_agy_only_first_catalog_shows_what_start_keeps(onboarding, monkeypatch):
+    """One AGY account, no API key, Main still unchosen: the preview's catalog and price
+    note are the ones Start saves, never a paid factory panel minted from an empty Main."""
+    main = "claudexor::claude=claude-fixture"
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    onboarding.calls["snapshot_payload"] = {
+        **LIVE_SNAPSHOT,
+        "harnesses": [LIVE_SNAPSHOT["harnesses"][0]],
+        "profiles": {"profiles": [_profile("claude", "agy-raw")], "harnessAccounts": [],
+                     "accountPools": [_pool("claude", {"kind": "profile", "profileId": "agy-raw"})]},
+        "model_catalog": [{"value": main, "id": "claude-fixture", "source_id": "claude",
+                           "is_default": True, "input_modalities": ["text"]}],
+    }
+    body = {**{key: value for key, value in WIZARD_PAYLOAD.items() if key != "OPENROUTER_API_KEY"},
+            "subscriptionsConnected": True, "OUROBOROS_MODEL": ""}
+    preview = onboarding.client.post("/api/onboarding/subagents/preview", json=body)
+    assert preview.status_code == 200, preview.text
+    shown = preview.json()
+    assert shown["model_settings"]["OUROBOROS_MODEL"] == main
+    assert not [row for row in shown["available_subagents"]["items"]
+                if row["route"]["target_id"].startswith("openai/")], shown["available_subagents"]
+    start = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert start.status_code == 200, start.text
+    saved = onboarding.saved()
+    roster = json.loads(saved["OUROBOROS_SUBAGENTS"])
+    assert shown["available_subagents"] == roster
+    assert saved["OUROBOROS_MODEL"] == main and not saved.get("OPENROUTER_API_KEY")
+
+
+@pytest.mark.parametrize("fallback_chosen", [False, True], ids=["fallback-ours", "fallback-chosen-blank"])
+@pytest.mark.parametrize("main", ["claudexor::codex=gpt-5.6-sol", "claudexor@default::codex=gpt-5.6-sol"],
+                         ids=["owned", "owned-default-spelling"])
+def test_a_wizard_body_with_a_typed_subscription_main_gets_no_paid_service_role(onboarding, main, fallback_chosen):
+    """The wizard's own shape: every slot it shows, the ones still its proposal's named in ``propose_models``. A Main the
+    owner typed on a subscription turns the proposed paid Light and Fallback into "uses Main" and "no chain" in the
+    preview; a Light the owner chose is never offered over. Start saves Main and leaves a role still the wizard's own
+    unsaved, so it keeps following the access: a local Fallback box ticked later moves the chain and clearing it moves
+    it back, while a blank Fallbacks the owner chose stays "no chain"."""
+    from ouroboros import config as cfg
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+
+    onboarding.calls["snapshot_payload"] = LIVE_SNAPSHOT
+    paid = {"OUROBOROS_MODEL_LIGHT": SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"],
+            "OUROBOROS_MODEL_FALLBACKS": SETTINGS_DEFAULTS["OUROBOROS_MODEL_FALLBACKS"] or "openai/spare"}
+    body = {**WIZARD_PAYLOAD, "subscriptionsConnected": True, "OUROBOROS_MODEL": main, "OUROBOROS_MODEL_SAFETY": "",
+            "OUROBOROS_MODEL_VISION": "", "OUROBOROS_MODEL_CONSCIOUSNESS": "", **paid}
+    ours = ["OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"]
+    preview = onboarding.client.post("/api/onboarding/subagents/preview", json={**body, "propose_models": ours})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["model_settings"] == {"OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": ""}
+    chosen = onboarding.client.post("/api/onboarding/subagents/preview",
+                                    json={**body, "propose_models": ["OUROBOROS_MODEL_FALLBACKS"]})
+    assert chosen.json()["model_settings"] == {"OUROBOROS_MODEL_FALLBACKS": ""}  # the owner's Light is left alone
+    held = {**body, **preview.json()["model_settings"]}
+    response = onboarding.client.post("/api/onboarding/complete",
+                                      json={**held, "propose_models": ours[:1] if fallback_chosen else ours})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert saved["OUROBOROS_MODEL"] == main and "OUROBOROS_MODEL_LIGHT" not in saved
+    assert saved.get("OUROBOROS_MODEL_FALLBACKS") == ("" if fallback_chosen else None)
+    for local in (True, False):
+        onboarding.settings_path.write_text(json.dumps({**saved, "USE_LOCAL_FALLBACK": local}), encoding="utf-8")
+        read = cfg.load_settings()
+        assert read["OUROBOROS_MODEL_LIGHT"] == ""
+        assert read["OUROBOROS_MODEL_FALLBACKS"] == (f"{main} (local)" if local and not fallback_chosen else "")
+
+
+@pytest.mark.parametrize("source", ["operator", "saved"])
+@pytest.mark.parametrize("main", ["", "claudexor::codex=fixture-main"], ids=["main-asked", "main-chosen"])
+def test_an_empty_light_beside_an_empty_main_asks_and_keeps_an_authored_light(onboarding, monkeypatch, source, main):
+    """Light='' beside Main='' (a subscription still pending) asks for a proposal: a Light the install authors, by an
+    operator's variable or saved, stays. Beside a chosen Main the same empty Light is the owner's "uses Main"."""
+    for key in ("OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS", "OUROBOROS_MODEL_SAFETY"):
+        monkeypatch.delenv(key, raising=False)
+    authored = "openai::authored-light"
+    if source == "operator":
+        monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", authored)
+    else:
+        onboarding.settings_path.write_text(json.dumps({"OUROBOROS_MODEL_LIGHT": authored}), encoding="utf-8")
+    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "model_catalog": LUNA_CATALOG}
+    body = {**WIZARD_PAYLOAD, "subscriptionsConnected": True, "OUROBOROS_MODEL": main, "OUROBOROS_MODEL_LIGHT": ""}
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert saved.get("OUROBOROS_MODEL_LIGHT", "") == (authored if not main else "")
+    if main:
+        assert saved["OUROBOROS_MODEL"] == main
+
+
+SIX_ROLES = {"OUROBOROS_MODEL": "claudexor::codex=own-main", "OUROBOROS_MODEL_LIGHT": "openai::own-light",
+             "OUROBOROS_MODEL_VISION": "openai::own-eye", "OUROBOROS_MODEL_CONSCIOUSNESS": "openai::own-mind",
+             "OUROBOROS_MODEL_FALLBACKS": "openai::own-spare", "OUROBOROS_MODEL_SAFETY": "openai::own-checker"}
+PARTIAL = {"OPENROUTER_API_KEY": WIZARD_PAYLOAD["OPENROUTER_API_KEY"], "subscriptionsConnected": True}
+
+
+@pytest.mark.parametrize("asked", [False, True], ids=["roles-left-out", "main-and-its-roles-empty"])
+@pytest.mark.parametrize("source", ["saved", "operator", "echo"])
+def test_a_partial_start_keeps_every_role_the_install_authors(onboarding, monkeypatch, source, asked):
+    """A role the body leaves out, and an empty one beside an empty Main, keeps the value saved or set by an operator's
+    variable, Main, Vision and Consciousness included. Our own echo of a proposal is neither."""
+    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "model_catalog": LUNA_CATALOG}
+    roles = dict(SIX_ROLES)
+    if source == "saved":
+        onboarding.settings_path.write_text(json.dumps(roles), encoding="utf-8")
+    else:
+        del roles["OUROBOROS_MODEL_SAFETY"]  # disk-authored: no variable names it
+        for key, value in roles.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("OUROBOROS_PROJECTED_PROPOSALS", json.dumps(roles if source == "echo" else {}))
+    empty = {key: "" for key in list(SIX_ROLES)[:4]} if asked else {}
+    response = onboarding.client.post("/api/onboarding/complete", json={**PARTIAL, **empty})
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    if source == "echo":
+        assert saved["OUROBOROS_MODEL"] == LUNA_CATALOG[0]["value"] and not set(roles.values()) & set(map(str, saved.values()))
+    else:
+        assert {key: saved[key] for key in roles} == roles
+
+
+def test_an_empty_role_beside_a_chosen_main_and_an_unconfirmed_empty_main_stay_the_owners(onboarding):
+    """Beside a Main the body names, an empty role is the owner's "uses Main". With no subscription to propose a Main, one
+    left out stays as saved, while one the form emptied still asks for a choice and writes nothing."""
+    onboarding.settings_path.write_text(json.dumps(SIX_ROLES), encoding="utf-8")
+    key_only = {"OPENROUTER_API_KEY": PARTIAL["OPENROUTER_API_KEY"]}
+    refused = onboarding.client.post("/api/onboarding/complete", json={**key_only, "OUROBOROS_MODEL": ""})
+    assert refused.status_code == 400 and "Confirm the Main model" in refused.text
+    assert {key: onboarding.saved()[key] for key in SIX_ROLES} == SIX_ROLES
+    assert onboarding.client.post("/api/onboarding/complete", json=key_only).status_code == 200
+    assert {key: onboarding.saved()[key] for key in SIX_ROLES} == SIX_ROLES
+    cleared = {"OUROBOROS_MODEL": "claudexor::codex=next-main", "OUROBOROS_MODEL_VISION": "", "OUROBOROS_MODEL_CONSCIOUSNESS": ""}
+    assert onboarding.client.post("/api/onboarding/complete", json={**key_only, **cleared}).status_code == 200
+    assert {key: onboarding.saved()[key] for key in SIX_ROLES} == {**SIX_ROLES, **cleared}
+
+
+@pytest.mark.parametrize("routed", [False, True], ids=["local-model-left-out", "local-model-kept"])
+def test_a_role_saved_for_this_computers_model_never_becomes_its_network_id(onboarding, routed):
+    """A role is its model on its lane: a body that drops the local model leaves Light and Fallbacks unchosen, so they
+    follow the subscription Main and no key pays for the id the local lane never sent."""
+    from ouroboros.route_choice import following_route
+
+    local = {"LOCAL_MODEL_SOURCE": "/models/fixture.gguf"}
+    onboarding.settings_path.write_text(json.dumps({
+        **SIX_ROLES, **local, "USE_LOCAL_LIGHT": True, "USE_LOCAL_FALLBACK": True}), encoding="utf-8")
+    body = {**PARTIAL, **({**local, "LOCAL_ROUTING_MODE": "all"} if routed else {})}
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    light, main = SIX_ROLES["OUROBOROS_MODEL_LIGHT"], SIX_ROLES["OUROBOROS_MODEL"]
+    assert following_route("light", read=saved.get) == ((light, True) if routed else (main, False))
+    assert saved["OUROBOROS_MODEL_FALLBACKS"] == (SIX_ROLES["OUROBOROS_MODEL_FALLBACKS"] if routed else "")
+    assert saved["OUROBOROS_MODEL_VISION"] == SIX_ROLES["OUROBOROS_MODEL_VISION"]
+
+
+FALLBACKS, ONLY = "OUROBOROS_MODEL_FALLBACKS", "_local_fallback_only"  # the chain; the local runtime chosen alone
+LOCAL_ONLY = {"OUROBOROS_MODEL": "claudexor::codex=fixture-primary", FALLBACKS: "", "USE_LOCAL_FALLBACK": True, ONLY: True,
+              "LOCAL_MODEL_SOURCE": "/fixture/test.gguf"}  # as a Fallback Save in Settings › Models leaves it
+LOCAL_LABEL = LOCAL_ONLY["OUROBOROS_MODEL"] + " (local)"
+
+
+def _repeat_setup(onboarding, document, mode, **edits):
+    """The wizard re-entered over ``document``: its form as the bootstrap builds it, then Preview and Start with every
+    field as shown and a new budget beside it, unless ``edits`` changes one (``None`` leaves it out, as a partial body
+    does). Fallbacks is named in ``propose_models`` as the wizard names it: still its proposal, or the local-only choice
+    (``localFallbackOnly``) while no edit of its route was made, which an edit of it in ``edits`` stands for.
+    ``(form, preview, start, saved)``."""
+    from ouroboros.gateway.onboarding import _setup_read
+    from ouroboros.settings_setup_contract import build_initial_setup_state
+
+    onboarding.settings_path.write_text(json.dumps(document), encoding="utf-8")
+    read, stored = _setup_read()
+    form = build_initial_setup_state(read, "web", stored)
+    named = FALLBACKS not in edits and ("fallbackModel" in form["automaticModels"] or form["localFallbackOnly"])
+    body = {**WIZARD_PAYLOAD, "TOTAL_BUDGET": 50, "OUROBOROS_MODEL": document["OUROBOROS_MODEL"],
+            "LOCAL_MODEL_SOURCE": document["LOCAL_MODEL_SOURCE"], "LOCAL_ROUTING_MODE": mode,
+            FALLBACKS: form["fallbackModel"], "skipSubscriptionPresets": True,
+            "propose_models": [FALLBACKS] if named else [], **edits}
+    body = {key: value for key, value in body.items() if value is not None}
+    written = onboarding.settings_path.read_bytes()
+    preview = onboarding.client.post("/api/onboarding/subagents/preview", json=body)
+    assert onboarding.settings_path.read_bytes() == written  # the preview judged the same body and wrote nothing
+    start = onboarding.client.post("/api/onboarding/complete", json=body)
+    return form, preview, start, onboarding.saved()
+
+
+@pytest.mark.parametrize("edit", ["budget-only", "main", "left-out"])
+@pytest.mark.parametrize("mode", ["fallback", "cloud"], ids=["box-kept", "box-cleared"])
+def test_a_repeat_start_keeps_the_local_only_fallback_as_settings_does(onboarding, monkeypatch, mode, edit):
+    """The wizard shows the local runtime chosen alone as the label it reads, no saved chain: the bootstrap says so
+    (``localFallbackOnly``) and the wizard names Fallbacks untouched while no edit of that role's route was made,
+    whatever else changed, Main and the box included; a partial body that leaves it out is the same. Neither writes a
+    chain: the saved blank stays, the choice beside it while the box does and a cleared box ends it, as a Settings save
+    leaves both, and the label follows Main. Re-entered after that Start, the wizard reads the same."""
+    from ouroboros import config as cfg
+
+    monkeypatch.delenv(FALLBACKS, raising=False)
+    main = "claudexor::codex=fixture-next" if edit == "main" else LOCAL_ONLY["OUROBOROS_MODEL"]
+    edits = {"main": {"OUROBOROS_MODEL": main}, "left-out": {FALLBACKS: None}}.get(edit, {})
+    form, preview, start, saved = _repeat_setup(onboarding, LOCAL_ONLY, mode, **edits)
+    assert (form["localRoutingMode"], form["fallbackModel"], form["localFallbackOnly"]) == ("fallback", LOCAL_LABEL, True)
+    assert "fallbackModel" not in form["automaticModels"]
+    assert preview.status_code == 200, preview.text
+    assert FALLBACKS not in preview.json()["model_settings"]  # the install's choice: nothing is offered over it
+    assert start.status_code == 200, start.text
+    local = mode == "fallback"
+    assert (saved[FALLBACKS], bool(saved.get(ONLY)), bool(saved.get("USE_LOCAL_FALLBACK"))) == ("", local, local)
+    assert (saved["TOTAL_BUDGET"], saved["OUROBOROS_MODEL"]) == (50, main)
+    label = f"{main} (local)" if local else ""
+    assert cfg.load_settings()[FALLBACKS] == label
+    form, preview, start, again = _repeat_setup(onboarding, saved, mode)
+    assert (form["localRoutingMode"], form["fallbackModel"], form["localFallbackOnly"]) == (mode, label, local)
+    assert start.status_code == 200, start.text
+    assert (again[FALLBACKS], bool(again.get(ONLY))) == ("", local)
+
+
+@pytest.mark.parametrize("case", ["typed", "retyped-label", "retyped-label-cloud", "removed", "saved-text", "saved-blank",
+                                  "old-blank-and-box", "never-authored"])
+def test_a_repeat_start_saves_any_other_fallback_as_it_stands(onboarding, monkeypatch, case):
+    """Only the local-only choice no edit touched is that choice, whatever text an edit leaves. A chain typed over it,
+    the very label included and after the box is cleared, ends it and is saved as typed; a removed one is saved as no
+    chain. A saved network id spelled like the label and a blank saved without the choice (box ticked or not) post back
+    as themselves and gain none; a never-authored chain stays unsaved and follows the box."""
+    from ouroboros import config as cfg
+
+    monkeypatch.delenv(FALLBACKS, raising=False)
+    plain = {key: value for key, value in LOCAL_ONLY.items() if key != ONLY}
+    document, mode, edits, kept = {
+        "typed": (LOCAL_ONLY, "cloud", {FALLBACKS: "openai/typed-spare"}, "openai/typed-spare"),
+        "retyped-label": (LOCAL_ONLY, "fallback", {FALLBACKS: LOCAL_LABEL}, LOCAL_LABEL),
+        "retyped-label-cloud": (LOCAL_ONLY, "cloud", {FALLBACKS: LOCAL_LABEL}, LOCAL_LABEL),
+        "removed": (LOCAL_ONLY, "fallback", {FALLBACKS: ""}, ""),
+        "saved-text": ({**plain, FALLBACKS: LOCAL_LABEL, "USE_LOCAL_FALLBACK": False}, "cloud", {}, LOCAL_LABEL),
+        "saved-blank": ({**plain, "USE_LOCAL_FALLBACK": False}, "cloud", {}, ""),
+        "old-blank-and-box": (plain, "fallback", {}, ""),
+        "never-authored": ({key: value for key, value in plain.items() if key != FALLBACKS}, "fallback", {}, None),
+    }[case]
+    form, _preview, start, saved = _repeat_setup(onboarding, document, mode, **edits)
+    assert form["localFallbackOnly"] is (document is LOCAL_ONLY)
+    assert start.status_code == 200, start.text
+    assert saved.get(FALLBACKS) == kept and ONLY not in saved
+    assert cfg.load_settings()[FALLBACKS] == (LOCAL_LABEL if kept is None else kept)
+    assert ("fallbackModel" in form["automaticModels"]) == (kept is None)
+
+
+@pytest.mark.parametrize("mode", ["fallback", "cloud"], ids=["box-kept", "box-cleared"])
+def test_an_operator_fallback_the_saved_blank_kept_off_stays_off_after_a_repeat_start(onboarding, monkeypatch, mode):
+    """An operator's Fallbacks variable stays masked by the saved blank of the local-only choice: Start keeps that
+    blank, so the variable is off whether the box stays (the label is read) or is cleared (no chain)."""
+    from ouroboros import config as cfg
+
+    monkeypatch.setenv(FALLBACKS, "openai::operator-spare")
+    form, _preview, start, saved = _repeat_setup(onboarding, LOCAL_ONLY, mode)
+    assert (form["fallbackModel"], form["localFallbackOnly"]) == (LOCAL_LABEL, True)
+    assert start.status_code == 200, start.text
+    assert (saved[FALLBACKS], bool(saved.get(ONLY))) == ("", mode == "fallback")
+    assert cfg.load_settings()[FALLBACKS] == (LOCAL_LABEL if mode == "fallback" else "")
+
+
+@pytest.mark.parametrize("case", ["ordinary", "ordinary-cloud", "kept", "kept-cloud", "retyped-cloud"])
+def test_a_main_on_another_computer_judges_only_the_fallback_a_body_sends(onboarding, monkeypatch, case):
+    """Main on a named engine, where no role but Main may name another computer. Its ordinary path is as before: with
+    no choice saved, ``localFallbackOnly`` is false and Fallbacks, still the wizard's proposal, is judged as sent and
+    left unsaved. The local-only choice kept untouched is judged as the blank it reads, so clearing the box saves that
+    blank instead of refusing a label nobody typed; that label typed over it with the box cleared is an id on another
+    computer, refused before anything is saved."""
+    from ouroboros import config as cfg
+
+    monkeypatch.delenv(FALLBACKS, raising=False)
+    held = {**LOCAL_ONLY, "OUROBOROS_MODEL": "claudexor@studio-server::codex=fixture-remote"}
+    plain = {key: value for key, value in held.items() if key not in (FALLBACKS, ONLY)}
+    label = held["OUROBOROS_MODEL"] + " (local)"
+    document, mode, edits = {
+        "ordinary": (plain, "fallback", {}),
+        # The wizard's own Fallback follows the cleared box to no chain (followSubscriptionDefaults), still its proposal.
+        "ordinary-cloud": (plain, "cloud", {FALLBACKS: "", "propose_models": [FALLBACKS]}),
+        "kept": (held, "fallback", {}),
+        "kept-cloud": (held, "cloud", {}),
+        "retyped-cloud": (held, "cloud", {FALLBACKS: label}),
+    }[case]
+    form, preview, start, saved = _repeat_setup(onboarding, document, mode, **edits)
+    assert form["localFallbackOnly"] is (document is held)
+    assert ("fallbackModel" in form["automaticModels"]) is (document is plain)
+    if case == "retyped-cloud":
+        for answer in (preview, start):
+            assert answer.status_code == 400 and f"{FALLBACKS}: a model on another computer" in answer.text, answer.text
+        assert {key: saved.get(key) for key in held} == held and saved.get("TOTAL_BUDGET") != 50
+        return
+    assert preview.status_code == 200, preview.text
+    assert start.status_code == 200, start.text
+    local = mode == "fallback"
+    assert (saved.get(FALLBACKS), bool(saved.get(ONLY))) == (None if document is plain else "", local and document is held)
+    assert cfg.load_settings()[FALLBACKS] == (label if local else "")
+
+
+@pytest.mark.parametrize("main", ["claudexor::codex=fixture-main", ""], ids=["main-chosen", "main-asked"])
+@pytest.mark.parametrize("sent", [{}, {
+    "OUROBOROS_MODEL_LIGHT": "openai/author-light", "OUROBOROS_MODEL_FALLBACKS": "openai/author-spare"}], ids=["left-out", "sent"])
+def test_a_preview_that_names_no_slots_keeps_the_service_models_it_is_sent_as_start_does(onboarding, main, sent):
+    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "model_catalog": LUNA_CATALOG}
+    body = {**PARTIAL, "OUROBOROS_MODEL": main, **sent}
+    preview = onboarding.client.post("/api/onboarding/subagents/preview", json=body)
+    assert preview.status_code == 200, preview.text
+    shown = preview.json()["model_settings"]
+    start = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert start.status_code == 200, start.text
+    saved = onboarding.saved()
+    assert {key: saved.get(key, "") for key in shown} == shown  # one computation for the same body
+    assert not set(sent) & set(shown) and {key: saved[key] for key in sent} == sent
+    if not sent:  # the control: what the body leaves out takes the subscription's defaults, never the key
+        assert (saved["OUROBOROS_MODEL_LIGHT"], saved["OUROBOROS_MODEL_FALLBACKS"]) == ("" if main else LUNA_CATALOG[1]["value"], "")
+
+
+def test_a_subscription_only_setup_starts_on_a_labelled_network_main(onboarding):
+    """A supported native id ending in `` (local)``, local routing off and no key: Preview and Start agree."""
+    main = "claudexor::codex=gpt-5.6-sol (local)"
+    onboarding.calls["snapshot_payload"] = LIVE_SNAPSHOT
+    body = {**WIZARD_PAYLOAD, "OPENROUTER_API_KEY": "", "subscriptionsConnected": True, "OUROBOROS_MODEL": main}
+    assert onboarding.client.post("/api/onboarding/subagents/preview", json=body).status_code == 200
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 200, response.text
+    assert onboarding.saved()["OUROBOROS_MODEL"] == main
+
+
+@pytest.mark.parametrize("operator_vision", [False, True])
+def test_a_fresh_zero_key_full_wizard_body_takes_the_first_run_vision_and_consciousness(onboarding, monkeypatch,
+                                                                                         operator_vision):
+    """Every slot posted empty, no key, Main still unchosen: the first-run catalog fills Main and the empty Light, Vision and
+    Consciousness beside it (Vision only from a row that states image input), Fallbacks stay empty; an operator's Vision stays."""
+    for key in ("OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_CONSCIOUSNESS", "OUROBOROS_MODEL_LIGHT"):
+        monkeypatch.delenv(key, raising=False)
+    if operator_vision:
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", "openai::operator-eye")
+    catalog = [*LUNA_CATALOG, {"value": "claudexor::codex=gpt-6-eye", "id": "gpt-6-eye", "source_id": "codex",
+                               "input_modalities": ["text", "image"]}]
+    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "model_catalog": catalog}
+    empties = {key: "" for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY",
+                                   "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_CONSCIOUSNESS", "OUROBOROS_MODEL_FALLBACKS")}
+    body = {**WIZARD_PAYLOAD, "OPENROUTER_API_KEY": "", "subscriptionsConnected": True, **empties}
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    sol, luna = (row["value"] for row in LUNA_CATALOG)
+    assert (saved["OUROBOROS_MODEL"], saved["OUROBOROS_MODEL_LIGHT"], saved["OUROBOROS_MODEL_CONSCIOUSNESS"]) == (sol, luna, sol)
+    vision = "openai::operator-eye" if operator_vision else "claudexor::codex=gpt-6-eye"
+    assert saved["OUROBOROS_MODEL_VISION"] == vision and saved.get("OUROBOROS_MODEL_FALLBACKS", "") == ""

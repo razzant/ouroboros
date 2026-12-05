@@ -68,6 +68,7 @@ from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
 from ouroboros.primary_route_observation import recorded_stream_403
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
+from ouroboros.model_slots import local_lane_label
 from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -1315,7 +1316,7 @@ def fallback_reason_text(accumulated_usage: Dict[str, Any], model: str, use_loca
     own = _failure_is_own(accumulated_usage, model, fresh)
     failure = accumulated_usage["_last_llm_failure"] if own else {}
     kind = failure.get("failure_code") or (accumulated_usage.get("_last_llm_error_kind") if own or entry else "")
-    route = f" on {model}{' (local)' if use_local else ''}" if named else ""
+    route = f" on {local_lane_label(model, use_local)}" if named else ""
     if reported_failure_cause(failure):
         return f"{route}." + provider_failure_hint(accumulated_usage, failure=failure)
     after = {"auth_error": "; sign-in is still needed there",

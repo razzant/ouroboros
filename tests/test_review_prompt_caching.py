@@ -853,7 +853,7 @@ def _capture_safety_messages(monkeypatch, tool_name="bash", arguments=None):
     monkeypatch.setattr(llm_observability, "chat_observed", _fake_chat_observed)
     # Force the remote (marker-capable) route; the routing probe must not depend on
     # whatever providers this checkout happens to have configured.
-    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda: (False, False, None))
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
 
     allowed, reason = safety._run_llm_check(
         tool_name, dict(arguments or {"command": "ls -la"}), None, None
@@ -954,7 +954,7 @@ def test_safety_repair_retry_reuses_the_same_declared_prefix(monkeypatch):
         return {"content": '{"status": "SAFE", "reason": "stub"}'}, None
 
     monkeypatch.setattr(llm_observability, "chat_observed", _fake_chat_observed)
-    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda: (False, False, None))
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
 
     allowed, _reason = safety._run_llm_check("bash", {"command": "ls"}, None, None)
 

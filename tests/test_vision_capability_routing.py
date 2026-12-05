@@ -65,9 +65,31 @@ def test_slot_candidates_prefer_active_then_light_dedup(monkeypatch):
 
     ctx = SimpleNamespace(active_model="x-ai/grok-4", task_model_override="")
     out = V._vision_capable_slot_candidates(_Client(), ctx)
-    assert out[0] == "x-ai/grok-4"  # active model leads
-    assert "google/gemini-3.5-flash" in out
-    assert len(out) == len(set(out))  # de-duplicated, empties dropped
+    assert out[0] == ("x-ai/grok-4", False)  # active model leads
+    assert ("google/gemini-3.5-flash", False) in out
+    assert len(out) == len(set(out)) and all(model for model, _local in out)  # de-duplicated, empties dropped
+
+
+@pytest.mark.parametrize(("slot", "box"), [("OUROBOROS_MODEL", "USE_LOCAL_MAIN"),
+                                         ("OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_FALLBACK")])
+def test_a_slots_box_not_its_models_name_says_whether_it_is_asked_to_look(recorded, monkeypatch, slot, box):
+    """A network id may end in the words a local model is shown with: with its box off that route is asked, with the
+    box on it is our local lane, passed over and named once. Both image askers (a VLM tool, a caption) read the pair."""
+    from ouroboros.tools import vision as V
+    from ouroboros.vision_routing import resolve_vision_caption_model
+
+    labelled = "acme/never-listed-1 (local)"
+    for key in ("OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS", "USE_LOCAL_MAIN",
+                "USE_LOCAL_LIGHT", "USE_LOCAL_FALLBACK"):
+        monkeypatch.setenv(key, "")
+    monkeypatch.setenv("OUROBOROS_MODEL", TEXT_ONLY)
+    monkeypatch.setenv(slot, labelled)
+    client, ctx = SimpleNamespace(default_model=lambda: labelled if slot == "OUROBOROS_MODEL" else TEXT_ONLY), SimpleNamespace()
+    assert V._vlm_route(client, "", ctx=ctx)[0] == resolve_vision_caption_model(ctx, client) == labelled
+    monkeypatch.setenv(box, "true")
+    chosen, passed_over = V._vlm_route(client, "", ctx=ctx)
+    assert chosen == resolve_vision_caption_model(ctx, client) == ""
+    assert [name for name, why in passed_over if "our local llama.cpp transport lane" in why] == [labelled]
 
 
 def test_analyze_screenshot_no_vision_names_why_without_forbidding_a_retry(recorded, monkeypatch):
