@@ -597,3 +597,50 @@ def test_a_switchs_send_reads_the_leave_after_its_wait(main_call, monkeypatch, i
     assert server.posts and server.posts[-1].get("tools"), [len(p.get("tools") or []) for p in server.posts]
     assert _ran_the_tool(gateway, out), out
 
+
+def test_an_ordinary_main_reads_the_leave_after_the_accounting_wait(main_call, monkeypatch, install_http):  # noqa: F811
+    """Astra (S5 r5, 2.6): Main is a tool-less native Ollama model and no Fallback is set when the request is built;
+    while it waits for the usage accounting store the owner saves a working Fallback. The wire reads the leave after
+    that wait: no copy leaves without the catalogue, Ollama refuses the one with it and the Fallback runs the tool."""
+    from ouroboros import _usage_wait as admission, llm_attempt, loop_llm_call
+    from tests._native_model_testing import _loop_tools, _run_denial_loop, result
+    from tests._shared import saved_settings
+    from tests.test_usage_lock_continuity import held_lock
+
+    ctx, gateway, owner, events, _decide, _ = main_call
+    other, native = ctx.active_model, "openai-compatible::mock-model"
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL=native, OUROBOROS_MODEL_FALLBACKS="",
+                   OPENAI_COMPATIBLE_BASE_URL="http://127.0.0.1:11434/v1", OPENAI_COMPATIBLE_API_KEY="test-only",
+                   OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_CONTEXT_MODE="max", MCP_ENABLED="false",
+                   OUROBOROS_MODEL_MAX_CONCURRENCY="1")
+    tools = _loop_tools(ctx, owner)
+    tools._ctx.task_model_override, tools._ctx.task_metadata = native, {"model_role": "main"}
+    tools._ctx.model_wait_context, tools._ctx.is_direct_chat, owner.worker_slot_held = owner, True, False
+    server = install_http(_Ollama(["completion"], reply=_refusing))
+    work, answer = _tool_answer(result)
+    gateway.results, gateway.dispatch = [work, answer, answer], ["response_received"] * 3
+    monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **kw: 0.0)
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_: 0)
+    execute, hold, release, saved = llm_attempt._execute_candidate, admission._hold, [], []
+
+    def contended(request, send, before_dispatch):  # another thread holds the accounting store for the first send
+        if not saved and not release and "mock-model" in request.model:
+            with held_lock(ctx.drive_root, timeout=8) as signal:
+                release.append(signal)
+                try:
+                    return execute(request, send, before_dispatch)
+                finally:
+                    release.pop()
+        return execute(request, send, before_dispatch)
+
+    def waiting(waiter, phase, started, episode):
+        if phase == "entered" and release and not saved:
+            saved.append(_owner_saves_fallback(ctx, other))
+            release[0].set()
+        return hold(waiter, phase, started, episode)
+    monkeypatch.setattr(llm_attempt, "_execute_candidate", contended)
+    monkeypatch.setattr(admission, "_hold", waiting)
+    out, _usage, _trace = _run_denial_loop(ctx, tools, events)
+    assert saved == [other]
+    assert server.posts and all(p.get("tools") for p in server.posts), [len(p.get("tools") or []) for p in server.posts]
+    assert _ran_the_tool(gateway, out), out

@@ -1386,7 +1386,7 @@ def call_llm_with_retry(
                                          bypass_response_cache=response_cache_bypass_requested),
                 **main_deadline_kwargs(deadline_ts, transport_reserve_sec, letter),
                 "use_local": use_local,
-                **({"tools_optional": tools_optional} if tools_optional() else {}),  # the wire reads it again
+                "tools_optional": tools_optional,  # always the reader: the wire reads it after every wait
                 "timeout": _main_transport_timeout(model, deadline_ts, reserve_sec=0.0),
             }
             host_step("model_call")  # the round's own facts, fit and send copy, before its first record

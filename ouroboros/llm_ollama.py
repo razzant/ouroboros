@@ -805,7 +805,7 @@ def _leave(reader):  # the caller's leave (``tools_optional``): a bool, or the l
     return reader() if callable(reader) else bool(reader)
 
 
-def _native_send(target, send, no_proxy, requested, window, previous_load, leave=True):
+def _native_send(target, send, no_proxy, requested, window, previous_load):
     from ouroboros.model_concurrency import limit_physical_send
     thinking, withheld = target.get("ollama_thinking_mode"), "tools_withheld" in (target.get("wire_layout") or {})
 
@@ -813,7 +813,7 @@ def _native_send(target, send, no_proxy, requested, window, previous_load, leave
         with httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
             selected, loaded = _drive(_load_window(target, requested, leave=withheld), _metadata_reader(client, target))
         if (selected != window or target.get("ollama_thinking_mode") != thinking
-                or withheld and (target.get("ollama_tools") is True or not _leave(leave))  # the leave after the wait
+                or withheld and target.get("ollama_tools") is True
                 or not window and previous_load != loaded):
             raise OllamaRouteUnsettledError("The model load changed while waiting; prepared request not sent")
 
@@ -894,7 +894,7 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     from ouroboros._usage_wait import close_after_model_send
     client = httpx.Client(**_client_options(target, no_proxy, timeout))
     try:
-        requested, leave = window, tools_optional and bool(tools) and tool_choice == "auto"  # all it can withhold
+        requested, leave = window, _leave(tools_optional) and bool(tools) and tool_choice == "auto"  # read now
         window, previous_load = _drive(_load_window(target, window, leave=leave),
                                        _metadata_reader(client, target))
         payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
@@ -903,8 +903,10 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             from ouroboros.deadline_utils import accepted_stream_window, arm_stream_watchdog
             from ouroboros.llm_attempt import PhysicalDispatchInterrupted
 
+            if (withheld := "tools_withheld" in (target.get("wire_layout") or {})) and not _leave(tools_optional):
+                raise OllamaRouteUnsettledError("A route changed while waiting; prepared request not sent")
             sequence = _send_load_sequence(target, requested, window, previous_load)
-            reply = Reply(withheld="tools_withheld" in (target.get("wire_layout") or {}))
+            reply = Reply(withheld=withheld)
             try:
                 with reply.stream(ndjson=stream) as feed:
                     with client.stream("POST", _url(target, "/api/chat"), json=payload,
@@ -936,7 +938,7 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             return _completed(reply.assembled, payload, loaded, _load_statement(target, current))
 
         def execute():
-            sender = _native_send(target, send, no_proxy, requested, window, previous_load, tools_optional)
+            sender = _native_send(target, send, no_proxy, requested, window, previous_load)
             return _execute_candidate(request, sender, _candidate_before_dispatch(payload, request))
 
         try:
