@@ -76,7 +76,7 @@ def _assert_observation(row: dict, journal_bytes: dict, errors: list) -> None:
 def test_old_journal_bytes_survive_repeated_boots_and_the_maintenance_child(root):
     _seed(root)
     before = _snapshot(root)
-    orphan = root / "memory" / ".identity_journal.jsonl.tmp.1.2.abc"
+    orphan = root / "memory" / ".identity_journal.jsonl.tmp.1.2.abcdef12"
     orphan.write_bytes(b"torn write")
     os.utime(orphan, (_OLD, _OLD))
 

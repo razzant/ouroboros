@@ -368,7 +368,7 @@ def _setup_job(name, data, monkeypatch):
         moved.mkdir(parents=True)
         (moved / "result.json").write_text("{}", encoding="utf-8")
     elif name == "temp_sweep":
-        orphan = data / "state" / ".state.json.tmp.1.2.abc"
+        orphan = data / "state" / ".state.json.tmp.1.2.abcdef12"
         orphan.parent.mkdir(parents=True, exist_ok=True)
         orphan.write_text("x", encoding="utf-8")
         os.utime(orphan, (time.time() - 7200,) * 2)
