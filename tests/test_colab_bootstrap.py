@@ -255,9 +255,11 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
     def owner_writer(selected):
         from ouroboros.gateway.owner_settings import SettingsPreconditionFailed
 
-        def write(settings, *, authored_keys, allow_context_lowering, allow_safety_lowering, drive_root, precondition):
-            assert (authored_keys, allow_context_lowering, allow_safety_lowering, drive_root) == (
-                tuple(settings), True, True, settings_path.parent)
+        # A local branch left at v7.12.1 can run the ordinary cell but its writer has no drive_root.
+        def write(settings, *, authored_keys, allow_context_lowering, allow_safety_lowering, precondition):
+            assert (authored_keys, allow_context_lowering, allow_safety_lowering) == (tuple(settings), True, True)
+            assert pathlib.Path(environ["OUROBOROS_DATA_DIR"]) == settings_path.parent
+            assert pathlib.Path(environ["OUROBOROS_SETTINGS_PATH"]) == settings_path
             refusal = precondition()  # the real writer proves it under the settings lock (the real-writer test)
             if refusal:
                 raise SettingsPreconditionFailed(refusal)
@@ -305,9 +307,13 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
         if name in {"ouroboros.config", "ouroboros.gateway.owner_settings"}:
             os.fstat(fds[-1])
             assert name not in cached, "a fresh import of the selected checkout's writer"
-            cached[name] = (SimpleNamespace(SETTINGS_PATH=pathlib.Path(environ.get("OUROBOROS_SETTINGS_PATH", "/other")))
-                            if name == "ouroboros.config" else SimpleNamespace(_owner_write_settings=owner_writer(
-                                selected_checkout)))
+            if name == "ouroboros.config":
+                cached[name] = SimpleNamespace(
+                    DATA_DIR=pathlib.Path(environ.get("OUROBOROS_DATA_DIR", "/other-data")),
+                    SETTINGS_PATH=pathlib.Path(environ.get("OUROBOROS_SETTINGS_PATH", "/other")),
+                )
+            else:
+                cached[name] = SimpleNamespace(_owner_write_settings=owner_writer(selected_checkout))
             return cached[name]
         if name == "ouroboros.update_channels":
             assert not legacy_helper, "the historical checkout does not contain update_channels"
@@ -495,22 +501,33 @@ def _notebook_publish(settings_path):
     return scope
 
 
-@pytest.mark.parametrize("app_saves", ["before the lock", "nothing", "present empty", "another root"])
+@pytest.mark.parametrize("app_saves", [
+    "before the lock", "nothing", "present empty", "another root", "another data root", "unfinished reset",
+])
 def test_the_launch_publishes_through_the_owner_writer_and_proves_the_document_under_its_lock(
         tmp_path, monkeypatch, app_saves):
     """The real owner writer: the cell's compare runs inside the settings lock every Save takes, so a Save that reaches
     the lock first is never written over, and nothing can land between the compare and the bytes. A present empty file
-    is a document, not a first launch; a checkout that resolves another settings file writes nothing."""
+    is a document, not a first launch. Both roots must match; the writer still fences publication against a Reset."""
     from ouroboros import config as cfg
     from ouroboros.gateway.owner_settings import SettingsPreconditionFailed, _owner_write_settings
+    from ouroboros.launch_roots import WITNESS_REL
+    from ouroboros.settings_integrity import SettingsPublicationRefused
 
     data = tmp_path / "data"
     data.mkdir()
     path = data / "settings.json"
-    monkeypatch.setattr(cfg, "DATA_DIR", data)
+    other_data = tmp_path / "other-data"
+    checkout_data = other_data if app_saves == "another data root" else data / ".." / "data"
+    monkeypatch.setattr(cfg, "DATA_DIR", checkout_data)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "other.json" if app_saves == "another root" else path)
     cfg.reset_runtime_mode_baseline_for_tests()
     path.write_text("{}" if app_saves == "present empty" else json.dumps(FIRST_CELL_COPY), encoding="utf-8")
+    if app_saves == "unfinished reset":
+        witness = data / WITNESS_REL
+        witness.parent.mkdir()
+        witness.write_text(json.dumps({"initialization_id": "fixture", "phase": "pending", "origin": "owner_reset"}),
+                           encoding="utf-8")
     scope = _notebook_publish(path)
     expected = (False, {}) if app_saves == "present empty" else scope["_read_drive_settings"]()
     held, read = [], scope["_read_drive_settings"]
@@ -530,22 +547,31 @@ def test_the_launch_publishes_through_the_owner_writer_and_proves_the_document_u
         assert scope["_publish_drive_settings"](launch, expected) == path and held == [True]
         assert json.loads(path.read_bytes())["GITHUB_REPO"] == "owner/resolved"
         return
-    refusal = RuntimeError if app_saves == "another root" else SettingsPreconditionFailed
-    with pytest.raises(refusal, match="nothing was written" if app_saves == "another root" else "Settings changed"):
+    refusal, reason = {
+        "another root": (RuntimeError, "resolves its settings at"),
+        "another data root": (RuntimeError, "resolves its data root at"),
+        "unfinished reset": (SettingsPublicationRefused, "unfinished owner Reset"),
+    }.get(app_saves, (SettingsPreconditionFailed, "Settings changed"))
+    with pytest.raises(refusal, match=reason):
         scope["_publish_drive_settings"](launch, expected)
     if app_saves == "before the lock":
         assert held == [True] and json.loads(path.read_bytes())["TOTAL_BUDGET"] == 75
     else:
-        assert path.read_bytes() == before and held == ([True] if app_saves == "present empty" else [])
-    assert not (tmp_path / "other.json").exists()
+        assert path.read_bytes() == before
+        assert held == ([True] if app_saves in {"present empty", "unfinished reset"} else [])
+    assert not (tmp_path / "other.json").exists() and not other_data.exists()
 
 
-# v7.13.2 (44fa42539058, the Stable a new notebook may check out): ouroboros/gateway/owner_settings.py:769.
-OLD_STABLE_OWNER_WRITER = ("settings", "authored_keys", "allow_context_lowering", "allow_safety_lowering",
-                           "precondition", "boundary", "expected_digest", "if_unchanged", "unset", "drive_root")
+# v7.12.1 may remain on a diverged local branch; v7.13.2 added the explicit root.
+LEGACY_OWNER_WRITER = ("settings", "authored_keys", "allow_context_lowering", "allow_safety_lowering",
+                       "precondition", "boundary", "expected_digest", "if_unchanged", "unset")
 
 
-def test_the_notebook_publish_needs_only_what_old_stable_and_this_checkout_both_provide():
+@pytest.mark.parametrize(("release_commit", "signature"), [
+    pytest.param("e87473dc0963d49efcd2a2e5455057352a00463d", LEGACY_OWNER_WRITER, id="v7.12.1"),
+    pytest.param("44fa42539058f1c80a62204feadeb36ab1c6ffd0", (*LEGACY_OWNER_WRITER, "drive_root"), id="v7.13.2"),
+])
+def test_the_notebook_publish_needs_only_what_old_stable_and_this_checkout_both_provide(release_commit, signature):
     """The cell runs against whatever checkout it selected, Stable included. Its publish passes only keywords both the
     released and the current owner writer take, so no checkout drops the compare; where this clone holds that release,
     the pinned signature, its imports and its lock-before-precondition order are read from the release itself."""
@@ -559,15 +585,16 @@ def test_the_notebook_publish_needs_only_what_old_stable_and_this_checkout_both_
               and getattr(node.func, "id", None) == "_owner_write_settings"]
     passed = {keyword.arg for keyword in call.keywords}
     assert "precondition" in passed and len(call.args) == 1
-    assert passed <= set(OLD_STABLE_OWNER_WRITER) & set(inspect.signature(_owner_write_settings).parameters)
+    assert passed <= set(signature) & set(inspect.signature(_owner_write_settings).parameters)
     imported = {(node.module, alias.name) for node in ast.walk(publish) if isinstance(node, ast.ImportFrom)
                 for alias in node.names}
-    assert imported == {("ouroboros.config", "SETTINGS_PATH"), ("ouroboros.launch_roots", "same_location"),
+    assert imported == {("ouroboros.config", "SETTINGS_PATH"), ("ouroboros.config", "DATA_DIR"),
+                        ("ouroboros.launch_roots", "same_location"),
                         ("ouroboros.gateway.owner_settings", "_owner_write_settings")}
     root = pathlib.Path(__file__).resolve().parents[1]
 
     def released(path):
-        result = subprocess.run(["git", "show", f"44fa42539058f1c80a62204feadeb36ab1c6ffd0:{path}"], cwd=root,
+        result = subprocess.run(["git", "show", f"{release_commit}:{path}"], cwd=root,
                                 capture_output=True, text=True, check=False)
         return result.stdout if result.returncode == 0 else None
 
@@ -575,11 +602,11 @@ def test_the_notebook_publish_needs_only_what_old_stable_and_this_checkout_both_
     if owner is None:
         return  # a shallow clone without the release: the pinned signature above stands
     [old] = [node for node in ast.parse(owner).body if getattr(node, "name", None) == "_owner_write_settings"]
-    assert tuple(arg.arg for arg in (*old.args.args, *old.args.kwonlyargs)) == OLD_STABLE_OWNER_WRITER
+    assert tuple(arg.arg for arg in (*old.args.args, *old.args.kwonlyargs)) == signature
     update = owner[owner.index("def _owner_update_settings("):]
     assert update.index("_acquire_settings_lock()") < update.index("refusal = str(precondition()")
     assert "def same_location(" in released("ouroboros/launch_roots.py")
-    assert "SETTINGS_PATH, PID_FILE, PORT_FILE = _launch_roots.configured_roots()" in released("ouroboros/config.py")
+    assert "DATA_DIR, SETTINGS_PATH, PID_FILE, PORT_FILE = _launch_roots.configured_roots()" in released("ouroboros/config.py")
 
 
 @pytest.mark.parametrize(("environment", "expected"), [
