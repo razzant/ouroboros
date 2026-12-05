@@ -25,7 +25,8 @@ from ouroboros._usage_response import (
 )
 from ouroboros.llm_ollama import limit_compatible_send
 from ouroboros.local_role_order import (
-    body_refusal, ordinary_accepted, remember_alternating, role_order_refused, role_order_retry, role_order_unlearned,
+    body_refusal, note_accepted, note_accepted_async, ordinary_accepted, remember_alternating, role_order_refused,
+    role_order_retry, role_order_unlearned,
 )
 
 from ouroboros.llm_attempt import (
@@ -549,6 +550,7 @@ class _RecoveryLadderMixin:
                     _candidate_before_dispatch(candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
+                note_accepted(target, candidate, result)  # a local route's answer disproves its display facts
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
                 # Only a generated answer means the model read this send; a body error read nothing.
@@ -616,14 +618,14 @@ class _RecoveryLadderMixin:
                         raise
                     except Exception as retry_exc:
                         if role_send:
-                            role_order_unlearned(target, role_order, retry_exc)
+                            role_order_unlearned(target, role_order, retry_exc, sent[0])
                         current_failure = retry_exc
                         current_response = None
                     else:
                         if role_send and ((refused := _response_body_error(self, current_response)) is not None
                                          or failed_chat_completion(_plain(current_response))):
                             # an error body or an error finish answering the alternating copy is its refusal in another form
-                            role_order_unlearned(target, role_order, body_refusal(current_response, refused or {}))
+                            role_order_unlearned(target, role_order, body_refusal(current_response, refused or {}), sent[0])
                         if role_send:
                             remember_alternating(target, "/v1", role_order)
                 if current_failure is not None:
@@ -762,6 +764,7 @@ class _RecoveryLadderMixin:
                     _candidate_before_dispatch(candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
+                await note_accepted_async(target, candidate, result)  # as the sync send; store work off the loop
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())
                 self._stage_reasoning_pin_disclosure(candidate)
                 # Only a generated answer means the model read this send; a body error read nothing.
@@ -828,16 +831,17 @@ class _RecoveryLadderMixin:
                         raise
                     except Exception as retry_exc:
                         if role_send:
-                            role_order_unlearned(target, role_order, retry_exc)
+                            await asyncio.to_thread(role_order_unlearned, target, role_order, retry_exc, sent[0])
                         current_failure = retry_exc
                         current_response = None
                     else:
                         if role_send and ((refused := _response_body_error(self, current_response)) is not None
                                          or failed_chat_completion(_plain(current_response))):
                             # an error body or an error finish answering the alternating copy is its refusal in another form
-                            role_order_unlearned(target, role_order, body_refusal(current_response, refused or {}))
+                            await asyncio.to_thread(role_order_unlearned, target, role_order,
+                                                    body_refusal(current_response, refused or {}), sent[0])
                         if role_send:
-                            remember_alternating(target, "/v1", role_order)
+                            await asyncio.to_thread(remember_alternating, target, "/v1", role_order)
                 if current_failure is not None:
                     raise current_failure
                 return current_response

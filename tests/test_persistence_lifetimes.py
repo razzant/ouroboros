@@ -121,3 +121,21 @@ def test_a_fabricated_row_is_caught_and_a_real_retirer_resolves():
     assert resolves("ouroboros.review_checking.CheckingAreaUnavailable")
     assert not resolves("ouroboros.no_such_module.prune")
     assert lifetime("[record] chat history") == ("record", None)
+
+
+def test_the_route_facts_namespace_is_named_in_its_stores_row():
+    """``local_role_order``'s display facts live in the evidence store's row, which says how they stay bounded."""
+    from ouroboros.local_role_order import _FACT_ROWS, ROUTE_FACTS
+
+    cell = dict(ROWS)["state/capability_evidence.json"]
+    assert lifetime(cell) == ("bounded", None) and f"`{ROUTE_FACTS}`" in cell and f"newest {_FACT_ROWS}" in cell
+
+
+def test_the_told_rows_of_template_cautions_state_their_growth_and_what_removes_them():
+    """Astra and Opus (S5 r1): the told-once rows of template cautions are not bounded like the facts they speak of,
+    so the store's row states how they grow and what removes them."""
+    from ouroboros.llm_ollama_guard import TOLD
+
+    cell = dict(ROWS)["state/capability_evidence.json"]
+    assert f"`{TOLD}`" in cell and "`template:` rows grow by one per route and served model told" in cell
+    assert "never pruned" in cell and "go only with this file" in cell

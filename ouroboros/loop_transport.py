@@ -973,6 +973,9 @@ def _provider_terminal_text(
             words = reported_failure_words(reported_failure_cause(failure))
             diagnosis = words or f"The model provider {problem}."
             detail = provider_failure_hint(accumulated_usage, failure=failure).strip().removeprefix(words).strip() if words else ""
+            if not words and failure.get("tool_exchange_refused"):  # the ended call's own record (``call_llm_with_retry``)
+                from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's quote
+                detail = (provider_failure_hint(accumulated_usage, failure=failure) + TOOL_EXCHANGE_WORDS).strip()
             detail = "\n" + detail if detail else ""
             skipped = ""
             if displaced and displaced.get("trailing_skip", True):
@@ -990,6 +993,9 @@ def _provider_terminal_text(
             kind = "rate_limit" if failure.get("status_code") == 429 else failure.get("failure_code") or "provider_error"
             diagnosis = (provider_failure_hint(accumulated_usage, failure=failure).strip() if reported_failure_cause(failure)
                          else f"A model request ended with {_failure_words(kind)}.")
+            if failure.get("provider_code") == "tool_exchange_refused":  # a 4xx: the deciding record's own, as above
+                from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's quote
+                diagnosis += (provider_failure_hint(accumulated_usage, failure=failure) + TOOL_EXCHANGE_WORDS).rstrip()
             return (f"⚠️ {diagnosis} Any files written so far are preserved."
                     + request_window_fact(accumulated_usage, round_idx=round_idx) + held)
     custody = failure.get("attempt_custody_state")
@@ -1492,12 +1498,6 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
             f"{f' Configured fallbacks tried without an answer: {tried}.' if tried else ''} Nothing "
             "more was sent, and nothing sleeps to that reset."
         )
-    if kind == "model_substituted":
-        return (
-            " The route answered with a different model than the one requested, so "
-            "the answer was not accepted. Another account may serve the requested "
-            "model right away; the engine ranks this one lower for a while after this."
-        )
     if kind == "bad_request" and str(accumulated_usage.get("_last_llm_provider_code") or "") == "invalid_continuation":
         # The generic bad_request sentence below blames the caller's transcript,
         # which is wrong here: the engine refused its OWN continuation record.
@@ -1506,6 +1506,9 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
             "rather than the request itself. Dropping it and sending the same "
             "conversation again is the repair, and this round already spent it."
         )
+    if accumulated_usage.get("_last_llm_provider_code") == "tool_exchange_refused":  # a 4xx, or a 5xx at the end
+        from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS  # after the server's own quoted sentence
+        return TOOL_EXCHANGE_WORDS
     from ouroboros.llm_substitution import capability_refused
 
     if kind == "bad_request" and capability_refused(accumulated_usage):
@@ -1514,14 +1517,14 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
             "A later request may reach another one; when none can, the owner chat names them "
             "and Accounts shows any temporary marks."
         )
-    if kind in {"quota_exhausted", "auth_error", "request_too_large", "bad_request", "context_overflow"}:
-        guidance = {
-            "quota_exhausted": "The provider rejected the request for quota/billing reasons; retrying the same request will not help until the key/account limit changes.",
-            "auth_error": "Authentication or authorization was refused; retrying the same request will not help until the configured key, account or provider access is fixed.",
-            "request_too_large": "The provider rejected the request size/output-token shape; retrying the same request will not help without reducing context/output demand or changing model capacity.",
-            "bad_request": "The request was rejected as invalid for this route; retrying it unchanged will not help until the transcript/tool payload or the route configuration is fixed.",
-            "context_overflow": "The context overflowed the model window; retrying the same request will not help without reducing context or changing model capacity.",
-        }.get(kind, "Retrying the same provider request will not help until the underlying request/account issue changes.")
+    if guidance := {
+        "quota_exhausted": "The provider rejected the request for quota/billing reasons; retrying the same request will not help until the key/account limit changes.",
+        "auth_error": "Authentication or authorization was refused; retrying the same request will not help until the configured key, account or provider access is fixed.",
+        "request_too_large": "The provider rejected the request size/output-token shape; retrying the same request will not help without reducing context/output demand or changing model capacity.",
+        "bad_request": "The request was rejected as invalid for this route; retrying it unchanged will not help until the transcript/tool payload or the route configuration is fixed.",
+        "context_overflow": "The context overflowed the model window; retrying the same request will not help without reducing context or changing model capacity.",
+        "model_substituted": "The route answered with a different model than the one requested, so the answer was not accepted. Another account may serve the requested model right away; the engine ranks this one lower for a while after this.",
+    }.get(kind):
         return f" {guidance}"
     detail = str(accumulated_usage.get("_last_llm_error") or "").lower()
     if "prefill" in detail or "conversation must end with a user message" in detail:

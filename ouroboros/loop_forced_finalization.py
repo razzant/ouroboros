@@ -864,9 +864,10 @@ def _forced_physical_context(ctx: _RoundLimitContext, messages: List[Dict[str, A
     from ouroboros.transcript_prefix import forget_attempt_prefix, rewrite_epoch, with_attempt_prefix
     if not _plan_for_acting_route(plan, ctx):
         return forget_attempt_prefix(ctx)
+    from ouroboros import task_pacing
     from ouroboros.context_anchor import main_input_anchor
     from ouroboros.context_fit import measure_main_fit
-    from ouroboros.loop_model_call import _main_context_profile, _physical_context_for_fit, _remember_main_fit
+    from ouroboros.loop_model_call import _main_context_profile, _physical_context_for_fit, _remember_main_fit, priced_schemas
     from ouroboros.observability import new_execution_id
 
     mode = str(getattr(tools_ctx, "active_context_mode", "") or "")
@@ -874,7 +875,8 @@ def _forced_physical_context(ctx: _RoundLimitContext, messages: List[Dict[str, A
     round_id = f"{ctx.accumulated_usage.setdefault('execution_id', new_execution_id())}:round:{ctx.round_idx}"
     anchor, accepted = main_input_anchor(ctx.accumulated_usage, plan, rewrite_epoch=rewrite_epoch(tools_ctx))
     disposition = measure_main_fit(
-        plan, messages, getattr(ctx, "tool_schemas", None), profile=_main_context_profile(plan, mode),
+        plan, messages, priced_schemas(ctx, task_pacing.wrapup_model_options(ctx)["model_role"]),  # the send's
+        profile=_main_context_profile(plan, mode),
         rendered_mode=mode, round_id=round_id, reasoning_effort=ctx.active_effort,
         anchor=anchor, accepted_input_tokens=accepted)
     _remember_main_fit(ctx, disposition)
@@ -912,7 +914,8 @@ def _call_forced_model_once(
     # The forced call owns the same write-ahead allowance as an ordinary round.
     # Named residual: reads refused-image memory, never recovers a first refusal.
     previous_call = ctx.accumulated_usage.get("_last_llm_call_meta")
-    with model_call_scope(ctx), carried_once_dispatched(ctx, messages=initial_messages):
+    from ouroboros.local_role_order import walking_no_list
+    with model_call_scope(ctx), carried_once_dispatched(ctx, messages=initial_messages), walking_no_list():
         final_msg, _final_cost = _loop().call_llm_with_retry(
             ctx.llm,
             ctx.messages,

@@ -90,6 +90,38 @@ export function modelContextNote(preview) {
         + (retired ? ` · old confirmation ${tokenWords(retired)} not used` : '');
 }
 
+// What a route's server showed of its chat template (the preview's `route_notes`, ouroboros/local_role_order.py): a
+// rebuilt request as what was seen, no promised result of changing the template; a `tools` fact's evidence in the
+// line's words, by its `source`, then the step that exists on that kind of server.
+const REBUILT = 'Ouroboros rebuilt a request this template refused (seen {seen}). A template that accepts the ordinary '
+    + 'turn order can avoid this extra request.';
+const TOOL_STEPS = { server: 'For tools, use a model or build whose chat template supports them.',
+    ollama: 'For tools on this route, choose an Ollama model or tag that lists tool support.',
+    built_in: 'For tasks that need tools, choose a file with a tool-capable chat template.' };
+// By evidence: what the server stated or Ouroboros measured, as it is; "usually" only for a lone refusal.
+const TOOL_SOURCES = {
+    refusal: 'A tool call and its result were refused in every form Ouroboros can send (seen {seen}). '
+        + 'Usually the chat template has no tool support, so here the model can only converse.',
+    server: 'The server reports that this chat template does not include tool definitions (seen {seen}). '
+        + 'Expect conversation only with this setup.',
+    ollama: 'Ollama reports that this model supports chat without tools (seen {seen}).',
+    count: 'Adding tools did not change the prompt for the request Ouroboros checked with this model file (seen {seen}).',
+};
+
+/** The line under a model in Settings › Models about its route's chat template, written into `element` (the overlay
+ *  leaves the composed words alone): each fact dated, then its step; empty without one. */
+export function routeNoteInto(element, preview) {
+    const said = (preview?.route_notes || []).map((note) => {
+        const date = new Date(note.seen);
+        const seen = Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+        const fact = note.fact === 'turns' ? REBUILT : note.fact === 'tools' && TOOL_SOURCES[note.source];
+        const step = note.fact === 'tools' && TOOL_STEPS[note.path];
+        return fact && seen ? [fmt(fact, { seen }), step ? fmt(step) : ''].filter(Boolean).join(' ') : '';
+    });
+    element.textContent = said.filter(Boolean).join(' ');
+    element.dataset.i18nFmt = 'route note';
+}
+
 const shortModel = (model) => String(model || '').slice(String(model || '').lastIndexOf('/') + 1);
 
 /** A stored route in the owner's words: `{ name, source, mark, label }`; an empty one follows another role

@@ -6,7 +6,8 @@ tail binds the retained route without consuming overrides or publishing a fresh 
 a drained owner act reapplies the durable primary before this round's call.
 Call dispatch and fallback attempts remain in loop_model_call; a fresh chat's start
 hint is armed, restored and spent at the seams below, which every route rebind and
-round call reaches.
+round call reaches. Whether a call's send may go without its tool catalogue, and what its fit
+then prices, is decided here, read wherever it is used (``catalogue_optional``, ``priced_schemas``; no copy kept).
 """
 from __future__ import annotations
 
@@ -314,3 +315,38 @@ def refit_unsent_api(ctx: Any, disposition: Any) -> Any:
         start_mode=ctx.active_context_mode, tool_schemas=ctx.tool_schemas, reasoning_effort=ctx.active_effort,
         model_role=ctx.model_role, publish=getattr(ctx, "fallback_source", None) is None)
     return _loop()._measure_round_main_fit(ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))
+
+
+def catalogue_optional(ctx: Any, role: Optional[str] = None) -> bool:
+    """Whether this call's send may go without its tool catalogue (``tools_optional``): only when no other configured
+    route could take the round once this route refuses the request (owner, 04.12: what works today keeps working;
+    a model that takes no tools converses instead of failing every message). It is the round's own walk admission
+    for a refused request (``loop_model_call._fallback_route_follows`` with ``refused``, as
+    ``loop_transport.fallback_chain_allowed`` reads a ``bad_request``); a walk's candidate holds the routes after it
+    (``walk_rest``, set where the walk prepares it); a forced rail's one call (its acting ``role``,
+    ``task_pacing.wrapup_model_options``) reads the round's routes alike. Never kept: each physical attempt and the fit
+    or lookahead that prices it read it here, from the route on ``ctx`` and the routes then left for the round."""
+    from ouroboros.loop_model_call import _fallback_route_follows, _route_follows, output_recovery
+
+    rest = getattr(ctx, "walk_rest", None)  # a walk's candidate: the walk's rows after it, tried bindings no route
+    tried = (ctx.accumulated_usage.get(output_recovery.KEY) or {}).get("tried", ()) if rest and getattr(
+        ctx, "output_recovery_fallback", False) else ()
+    return not (_fallback_route_follows(ctx, refused=True, role=role) if rest is None else _route_follows(rest, tried))
+
+
+def priced_schemas(ctx: Any, role: Optional[str] = None) -> Any:
+    """The catalogue a fit estimate prices for this call's send (``context_measurement.measure_main_fit``): none where
+    the send may go without it (``catalogue_optional``; ``role``: a forced rail's acting role) and the route's saved
+    native Ollama record states its model takes no tools (``llm_ollama_policy.held_without_tools``), as that send
+    then withholds it; otherwise ``tool_schemas`` as sent. An unresolved route prices its catalogue, and only a route
+    whose record says no tools asks for the call's value."""
+    schemas = getattr(ctx, "tool_schemas", None)
+    if not schemas or getattr(ctx, "active_use_local", False):
+        return schemas
+    from ouroboros.llm_ollama_policy import held_without_tools
+
+    try:
+        held = held_without_tools(ctx.llm._resolve_remote_target(ctx.active_model))
+    except Exception:
+        return schemas
+    return None if held and catalogue_optional(ctx, role) else schemas
