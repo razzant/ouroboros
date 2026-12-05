@@ -81,6 +81,8 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/settings` | effects, tokens (§7) |
 | POST | `/api/settings` | origin, conditions, receipt (§7) |
 | POST | `/api/settings/secret` | |
+| GET | `/api/settings/github-origin` | Current local code copy and saved choice; HEAD gives the same status without a body. No GitHub request. |
+| POST | `/api/settings/github-origin` | Preview a destination, confirm it or keep code local. A timed-out write has unknown outcome (§7). |
 | GET | `/api/review-pool` | |
 | GET | `/api/claudexor/status` | `last_exit`/`memory` (§9), catalog evidence (§3); never wakes |
 | POST | `/api/claudexor/quota/refresh` | full/exact; joins an identical attempt in flight (§3) |

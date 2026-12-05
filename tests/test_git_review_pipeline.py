@@ -11,13 +11,11 @@ Tests:
 - Unified pre-commit review gate (preflight, parse, quorum)
 - Blocked review leaves files on disk but unstaged
 - review_rebuttal parameter
-- configure_remote failure surfacing
 - configure_remote credential-helper wiring
 - Auto-rescue only reports committed when commit actually happened
 - repo_write in CORE_TOOL_NAMES
 - Review history building
 """
-import importlib
 import inspect
 import os
 import pathlib
@@ -522,34 +520,12 @@ class TestAutoPushBehavior:
         assert marked == [("post_tests", "rollback failed for post_tests")]
 
 
-# --- configure_remote failure surfacing ---
-
-class TestRemoteConfigSurfacing:
-    def test_server_logs_remote_failure(self):
-        """gateway.settings must check the personal remote provisioning result."""
-        source = (pathlib.Path(REPO) / "ouroboros" / "gateway" / "settings.py").read_text(encoding="utf-8")
-        assert "configure_personal_remote" in source
-        assert "remote_ok, remote_msg, resolved_slug" in source
-        assert "Remote configuration failed" in source
-
-    def test_settings_save_returns_warnings(self):
-        """api_settings_post must surface remote config failures."""
-        source = (pathlib.Path(REPO) / "ouroboros" / "gateway" / "settings.py").read_text(encoding="utf-8")
-        assert '"warnings"' in source
-
-
 # --- credential helper safety (legacy migration retired) ---
 
 class TestRemoteCredentialConfiguration:
     def test_legacy_migrator_retired(self):
         git_ops = _get_git_ops_module()
         assert not hasattr(git_ops, "migrate_remote_credentials")
-
-
-    def test_startup_setup_only_configures_current_settings_token(self):
-        server_runtime = importlib.import_module("ouroboros.server_runtime")
-        source = inspect.getsource(server_runtime.setup_remote_if_configured)
-        assert "configure_personal_remote" in source
 
 
 # --- ToolContext review state ---

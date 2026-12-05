@@ -225,8 +225,8 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_DESKTOP_KEEP_RUNNING | false | Closing desktop window keeps running (`launcher_background.py`; disk-authored consent) |
 | OUROBOROS_PRESENCE_MAX_ACTIVE | 2 | Cross-process Presence turn cap (UI 1-20) |
 | LOCAL_MODEL_CHAT_FORMAT | "" | Chat template override |
-| GITHUB_TOKEN | "" | GitHub token (push/PR/issues) |
-| GITHUB_REPO | "" | Personal `origin` repository |
+| GITHUB_TOKEN | "" | GitHub tools; updates or removes the app's Git credential, never connects a copy. |
+| GITHUB_REPO | "" | An absent key or old default blank inherits the environment. An explicit stop records a revision and keeps code local (§8). |
 | OUROBOROS_FILE_BROWSER_DEFAULT | "" | File Browser root (required on Docker/non-localhost) |
 
 #### Review pool

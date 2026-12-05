@@ -34,6 +34,7 @@ from ouroboros.settings_defaults import (
     RETIRED_SETTING_SUCCESSORS, REVIEW_POOL_MIGRATED_SETTING_KEYS, REVIEW_POOL_MIGRATION_CLASS_LINE,  # noqa: F401
     retired_setting_keys_notice,  # noqa: F401
     SETTINGS_DEFAULTS,  # noqa: F401
+    GITHUB_LOCAL_REVISION, legacy_github_blank,
     SAVED_CHOICE_SETTINGS, SETTINGS_KEYS_NOT_EXPORTED_TO_ENV, unauthored_saved_choices,  # noqa: F401
     SUPERVISOR_LIVENESS_DEADLINE_DEFAULT_SEC,  # noqa: F401
     _DISK_AUTHORED_SETTINGS,  # noqa: F401
@@ -527,6 +528,12 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
             and (carry_fresh_low or "OUROBOROS_CONTEXT_MODE" in authored or _settings_file_value("OUROBOROS_CONTEXT_MODE", ""))
         )
         and str(v) == str(doc_defaults.get(k, "")))}
+    if GITHUB_LOCAL_REVISION not in authored:
+        prepared.pop(GITHUB_LOCAL_REVISION, None)
+        if stored and GITHUB_LOCAL_REVISION in stored:
+            prepared[GITHUB_LOCAL_REVISION] = stored[GITHUB_LOCAL_REVISION]
+            if "GITHUB_REPO" not in authored and not stored.get("GITHUB_REPO"):
+                prepared["GITHUB_REPO"] = ""
     _guard_context_mode_lowering(prepared, allow_context_lowering=allow_context_lowering)
     _guard_safety_mode_lowering(prepared, allow_safety_lowering=allow_safety_lowering)
     from ouroboros import remote_recipients  # what goes to a server engine needs the owner's answer on this write
@@ -810,6 +817,8 @@ def normalize_settings_raw(raw: dict) -> dict:
     from ouroboros.retention import LEGACY_RETENTION_KEYS, pick_legacy_retention_seed
 
     loaded = normalize_consciousness_safety(coerce_settings_raw(unchosen_saved_document(raw)))  # a saved shipped 10 or 3 reads blank
+    if legacy_github_blank(loaded):
+        loaded.pop("GITHUB_REPO")
     # Prefer a CUSTOMIZED legacy retention value so a rename never orphans it; an
     # all-defaults file collapses to the unified default.
     if "OUROBOROS_GC_RETENTION_DAYS" not in loaded:
@@ -911,6 +920,7 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     loaded = normalize_settings_raw(raw) if isinstance(raw, dict) else {}
     settings = defaults_for_settings_document(present)
     settings.update(loaded)
+    settings.pop(GITHUB_LOCAL_REVISION, None)  # metadata of the saved choice, never a control or receipt row
     env_wins = environment_overridable_keys(raw)  # a seam default for an ABSENT key is not the owner's value
     env_authored, echo = set(), _settings_integrity.projected_proposals(environ := _settings_integrity.read_environ())
     # Without a readable *existing* document, keep the caps in force in the environment, mirrors included.
