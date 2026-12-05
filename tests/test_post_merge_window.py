@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import json
 import subprocess
+from types import SimpleNamespace
 import urllib.error
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from ouroboros.update_qualification import (CONTINUOUS_STEP, MEASURED_STEP, RANGE_TITLE, attempt_job_pages,
-                                            measured_window)
+from ouroboros.update_qualification import (CONTINUOUS_STEP, MEASURED_STEP, RANGE_TITLE, actions_pages,
+                                            attempt_job_pages, measured_window)
 from scripts import post_merge_check as pmc
 from scripts import post_merge_window as window
 
@@ -1646,3 +1648,67 @@ def test_the_route_step_carries_the_gaps_it_read_into_the_leg_record_and_the_sum
     assert "- **History gap:** The record of what the window carried in of run 5, attempt 1 is gone" in text
     assert "- **History gap:** The hand-over record on Windows of run 77, attempt 1 is gone" in text
     assert "History gap" not in pmc.render_summary(tmp_path, system="linux")[0]
+
+
+# --- the history read of the base step while runs are pushed (#4863) -------------------------------------------------
+
+def _numbered(sha, number, conclusion="failure"):
+    return {**_run(sha, number, conclusion), "run_number": number}
+
+
+def _listing(snapshots):
+    """The workflow's run list, newest first, as it stands at each read: page n is read from ``snapshots[n - 1]``."""
+    def get(path):
+        page = int(parse_qs(urlparse(path).query)["page"][0])
+        rows = snapshots[page - 1]
+        return {"total_count": len(rows), "workflow_runs": rows[(page - 1) * 100:page * 100]}
+    return get
+
+
+def _base_step(monkeypatch, tmp_path, listing, jobs):
+    """`command_base` itself, its history read served by `listing` and every other read by `jobs`."""
+    def get(url):
+        return listing(url) if url.startswith(pmc.POST_MERGE_RUNS + "?per_page=") else jobs(url)
+    api = SimpleNamespace(get=get, handoff_json=lambda *_: pytest.fail("no hand-over artifact is read here"))
+    monkeypatch.setattr(pmc, "GitHub", lambda *_: api)
+    monkeypatch.setattr(pmc, "is_ancestor", lambda older, newer: older < newer)
+    env = {"GITHUB_SHA": HEAD, "BEFORE": B, "GITHUB_RUN_ID": "999", "GITHUB_REPOSITORY": "razzant/ouroboros",
+           "GITHUB_REF": "refs/heads/ouroboros", "GITHUB_EVENT_NAME": "push"}
+    assert pmc.command_base(SimpleNamespace(head=None, evidence_dir=tmp_path), env) == 0
+    return json.loads((tmp_path / "base.json").read_text())
+
+
+@pytest.mark.parametrize("edge", ["unchanged", "a new attempt", "finished owing a red"])
+def test_the_base_step_reads_past_a_run_pushed_during_its_history_read_and_keeps_what_changed(monkeypatch, tmp_path,
+                                                                                               edge):
+    """#4863: a merge pushes a run while the base step reads the history behind it. The run list, newest first, moves
+    one place down, and the qualifying run (A) is on the second page. An unchanged boundary run lets the step confirm
+    A, as a quiet read would; a boundary run that changed meanwhile (a new attempt, or its first attempt finished owing
+    a Windows red) leaves the base provisional and keeps what it owes (review R54)."""
+    boundary, anchor = _numbered(B, 102), _numbered(A, 101)
+    running = {**boundary, "status": "queued", "conclusion": None}
+    first_read = running if edge == "finished owing a red" else boundary
+    second_read = {**boundary, "run_attempt": 2, "status": "queued", "conclusion": None} if edge == "a new attempt" else boundary
+    older = [_numbered(HEAD, n, "cancelled") for n in range(201, 102, -1)]
+    snapshots = [[*older, first_read, anchor], [_numbered(HEAD, 202, "cancelled"), *older, second_read, anchor]]
+    debt = _record([X], head=B, run=102, base=A)
+    owed = [debt] if edge == "finished owing a red" else []
+    jobs = Jobs({(101, 1): [_leg(anchor, "linux", K), _leg(anchor, "windows", K)],
+                 (102, 1): [_window(boundary, A, carried={}), _leg(boundary, "linux", A, scope="push"),
+                            _leg(boundary, "windows", A, owed, scope="push")]}, siblings=[anchor])
+    result = _base_step(monkeypatch, tmp_path, _listing(snapshots), jobs)
+    assert result["base"] == A
+    assert result["continuous"] is result["replay"]["history_read"] is (edge == "unchanged")
+    assert result["replay"]["awaiting_handoff"] == ({"windows": [debt]} if owed else {})
+
+
+def test_a_history_read_stays_whole_across_four_pages_with_runs_pushed_twice():
+    """Runs pushed before the second and before the fourth page, none before the third: every run the history had
+    at its first page is read once, none is skipped, the pushed ones are not read (Fable's state mutants of review
+    rl-20261205T140042: a total compared with the first page's instead of the previous one, or raw rows counted)."""
+    old = [_numbered(HEAD, n, "cancelled") for n in range(350, 0, -1)]
+    one, two = [_numbered(HEAD, 351, "cancelled")], [_numbered(HEAD, n, "cancelled") for n in (353, 352)]
+    snapshots = [old, [*one, *old], [*one, *old], [*two, *one, *old]]
+    read = list(actions_pages(_listing(snapshots), "runs", "workflow_runs", newer_runs_at_head=True))
+    assert [left for _, left in read] == [250, 151, 51, 0]  # each page after a push opens with the rows it repeats
+    assert [row["id"] for rows, _ in read for row in rows] == [row["id"] for row in old]
