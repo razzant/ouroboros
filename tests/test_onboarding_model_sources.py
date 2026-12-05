@@ -911,9 +911,14 @@ def test_a_main_on_another_computer_judges_only_the_fallback_a_body_sends(onboar
     blank instead of refusing a label nobody typed; that label typed over it with the box cleared is an id on another
     computer, refused before anything is saved."""
     from ouroboros import config as cfg
+    from tests.test_onboarding_complete_endpoint import SUBAGENTS_SETTING, _row
+    from tests.test_remote_recipients import THERE, _grant, _settings
 
     monkeypatch.delenv(FALLBACKS, raising=False)
-    held = {**LOCAL_ONLY, "OUROBOROS_MODEL": "claudexor@studio-server::codex=fixture-remote"}
+    # A returning install already chose its server and its reviewers. The factory cannot mint a reviewer on remote Main.
+    roster = {"enabled": True, "items": [_row("home-reviewer", True)]}
+    held = {**LOCAL_ONLY, **_settings(THERE, grants=[_grant(role) for role in ("main", "light", "safety", "consciousness")]),
+            SUBAGENTS_SETTING: json.dumps(roster)}
     plain = {key: value for key, value in held.items() if key not in (FALLBACKS, ONLY)}
     label = held["OUROBOROS_MODEL"] + " (local)"
     document, mode, edits = {
