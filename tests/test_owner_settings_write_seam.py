@@ -2196,6 +2196,8 @@ def test_project_context_receipt_has_only_that_rooms_old_and_new(row_client):
 
 
 def test_owner_safety_model_remote_computer_reaches_remote_delegate_start(row_client, tmp_path, monkeypatch):
+    import time
+
     from ouroboros import claudexor_daemon, config, delegate_registration_policy as policy
     from ouroboros import remote_engines, subagent_runtime
     from ouroboros.tools import delegate
@@ -2240,6 +2242,7 @@ def test_owner_safety_model_remote_computer_reaches_remote_delegate_start(row_cl
     calls = []
     ref = {"kind": "remote", "connection": "vps", "ssh_host": "u@h", "engine_home": "/e",
            "store": "remote-store", "remote_root": "/r", "principal": "SHA256:test-host-key/1000"}
+    before = time.time()
 
     class _RemoteStub:
         stages_workspace = True
@@ -2253,7 +2256,8 @@ def test_owner_safety_model_remote_computer_reaches_remote_delegate_start(row_cl
         def quota_snapshots(self): return []
         def find_project_id(self, root): raise AssertionError(f"must not look up local root {root!r}")
         def register_project(self, root): raise AssertionError(f"must not register local root {root!r}")
-        def start_run(self, request, *, idempotency_key=""):
+        def start_run(self, request, *, idempotency_key, allow_silent_finish, bound_at):
+            assert allow_silent_finish is True and before < bound_at <= time.time() + 90
             calls.append(request)
             return {"runId": "run-remote-1"}
         def close(self): pass
@@ -2266,7 +2270,7 @@ def test_owner_safety_model_remote_computer_reaches_remote_delegate_start(row_cl
     ctx = _delegating_ctx(drive, acting=True)
     delegate._CUSTODY.clear()
     try:
-        started = json.loads(subagent_runtime.exact_start(ctx, "edit README", {"subagent_id": handle}).text)
+        started = json.loads(subagent_runtime.exact_start(ctx, "edit README", {"subagent_id": handle, "max_seconds": 90}).text)
         refused = json.loads(subagent_runtime.exact_start(
             ctx, "edit README", {"subagent_id": handle, "workspace": "in_place"}).text)
     finally:

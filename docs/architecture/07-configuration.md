@@ -73,6 +73,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_CONNECTIONS | [] | Extra direct-provider keys/URLs, never exported |
 | OUROBOROS_ENGINE_CONNECTIONS | [] | Named SSH engines (§6) |
 | OUROBOROS_ENGINE_TRUST | "{}" | Owner-confirmed engine store (§6) |
+| OUROBOROS_ENGINE_SESSION_POLICIES | "{}" | Per trusted engine: duration for new ordinary helpers to finish without the client. Unset: short renewable permission (§6.3). |
 | OUROBOROS_ENGINE_SCOPES | "[]" | Recipient and scope consent; checked at send (§6) |
 | OUROBOROS_SUBAGENT_COMPUTERS | "{}" | `{subagent_id: engine}`; older clients read the roster |
 | OUROBOROS_NEW_SESSIONS_COMPUTER | "" | New sessions: blank selects this computer |

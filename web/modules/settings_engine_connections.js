@@ -19,12 +19,15 @@
  * Ordinary writes use `writeEntry`; trusting saves the row and its checked store together, guarded by both settings
  * read tokens. Install is a separate explicit press for the preflight shown, and never starts the engine. */
 import { apiClient } from './api_client.js';
-import { ENGINE_TRUST_KEY, MAC_NAME, THIS_COMPUTER, adoptListing, engineTrustMap, readRemoteEngines, savedEngineStore,
-    savedEngineTrust } from './computers.js';
+import { DEFAULT_ENGINE_HOME, ENGINE_SESSION_POLICIES_KEY, ENGINE_TRUST_KEY, FINISH_DURATION_DEFAULT_SEC, FINISH_DURATION_MAX_SEC,
+    FINISH_DURATION_MIN_SEC, FINISH_DURATION_PRESETS_SEC, MAC_NAME, THIS_COMPUTER, adoptListing, durationWords,
+    enginePolicySubject, engineSessionPoliciesMap, engineTrustMap, readRemoteEngines, savedEngineSessionPolicy,
+    savedEngineStore, savedEngineTrust } from './computers.js';
 import { runTestSession, testSessionHtml, testSessionWords, testable } from './computer_test_session.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { installHtml } from './engine_install_card.js';
 import { harnessPresentation } from './harness_presentation.js';
+import { fmt } from './i18n.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
 import { controlIcon } from './page_icons.js';
 import { CONFIRMATION_FIELD, confirmRecipients, recipientsOf } from './recipient_disclosure.js';
@@ -353,7 +356,144 @@ export function setEngineEnabled(name, on, label = '') {
     }, label);
 }
 
-export { ENGINE_TRUST_KEY };
+export { ENGINE_SESSION_POLICIES_KEY, ENGINE_TRUST_KEY };
+
+const SESSION_POLICY_ROW = HAND_WRITTEN.find((row) => row.id === ENGINE_SESSION_POLICIES_KEY)
+    || { id: ENGINE_SESSION_POLICIES_KEY, keys: [ENGINE_SESSION_POLICIES_KEY], page: 'engines', name: 'If this computer goes silent' };
+
+function canonicalJson(value) {
+    if (value === undefined) return 'undefined';
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+}
+
+/** Displayed recipient identity for an engine row: address, engine home, and proven trust pair. */
+export function engineRecipientIdentity(settings, row) {
+    if (!row?.name) return null;
+    const trust = savedEngineTrust(settings, row);
+    return {
+        name: String(row.name),
+        ssh_host: String(row.ssh_host || ''),
+        engine_home: String(row.engine_home || DEFAULT_ENGINE_HOME),
+        trusted: Boolean(trust),
+        store: trust?.store || '',
+        principal: trust?.principal || '',
+    };
+}
+
+/** Exact saved policy basis for one engine when editing begins (null when the policies map itself is unreadable). */
+export function enginePolicyBasis(settings, name) {
+    if (!name) return null;
+    const map = engineSessionPoliciesMap(settings);
+    if (!map) return null;
+    const has = Object.hasOwn(map, name);
+    const entry = has ? map[name] : undefined;
+    const explicitStop = has && entry && typeof entry === 'object' && !Array.isArray(entry)
+        && Object.keys(entry).every((key) => key === 'policy' || key === 'duration_sec' || key === 'subject')
+        && entry.policy === 'stop' && entry.duration_sec == null && entry.subject == null;
+    return {
+        name: String(name),
+        present: has && !explicitStop,
+        raw: has && !explicitStop ? canonicalJson(entry) : '',
+    };
+}
+
+/** Save one engine's startup preference for new ordinary remote agent sessions after explicit Save, guarded by
+ *  the edit-start recipient identity and saved policy for this engine, then CAS with current tokens for connections,
+ *  trust and session policies while preserving unrelated edits. */
+export async function setEngineSessionPolicy(name, choice, label = '', { read = readSettings, expectedIdentity = null,
+    expectedPolicy = null, stillShown = () => true } = {}) {
+    const policy = choice?.policy === 'finish_until' ? 'finish_until' : 'stop';
+    const duration = Number(choice?.duration_sec);
+    if (policy === 'finish_until' && (!Number.isInteger(duration) || duration < FINISH_DURATION_MIN_SEC || duration > FINISH_DURATION_MAX_SEC)) {
+        return trustRefusal('engine_session_policies_invalid', 'Choose a finish limit between 30 min and 24 hours.');
+    }
+    if (!expectedIdentity || typeof expectedIdentity !== 'object' || expectedIdentity.name !== name) {
+        return trustRefusal('engine_identity_unproven', 'The saved engine could not be confirmed before saving.');
+    }
+    if (!expectedPolicy || typeof expectedPolicy !== 'object' || expectedPolicy.name !== name
+        || typeof expectedPolicy.present !== 'boolean' || typeof expectedPolicy.raw !== 'string') {
+        return trustRefusal('engine_policy_unproven', 'The saved engine preference could not be confirmed before saving.');
+    }
+    if (policy === 'finish_until' && !expectedIdentity.trusted) {
+        return trustRefusal('engine_session_policies_untrusted', 'Trust this engine before allowing new sessions there to finish on their own.');
+    }
+    let fresh;
+    let rawRows;
+    try {
+        fresh = await read();
+        rawRows = fresh?.[ENGINE_CONNECTIONS_KEY];
+        if (typeof rawRows === 'string') rawRows = JSON.parse(rawRows);
+    } catch (error) { return trustRefusal('settings_unread', errorWords(error).text); }
+    if (!stillShown()) return CHANGED;
+    const tokens = fresh?._meta?.tokens;
+    const keys = [ENGINE_CONNECTIONS_KEY, ENGINE_TRUST_KEY, ENGINE_SESSION_POLICIES_KEY];
+    const trust = engineTrustMap(fresh);
+    const map = engineSessionPoliciesMap(fresh);
+    if (!Array.isArray(rawRows) || !trust || !map || !tokens || keys.some((key) => typeof tokens[key] !== 'string' || !tokens[key])) {
+        return trustRefusal('settings_unread', 'The saved engine settings and tokens could not be read together. Try again.');
+    }
+    const row = rawRows.find((each) => each && typeof each === 'object' && !Array.isArray(each) && each.name === name);
+    if (!row) return CHANGED;
+    const freshIdentity = engineRecipientIdentity(fresh, row);
+    const freshPolicy = enginePolicyBasis(fresh, name);
+    if (JSON.stringify(freshIdentity) !== JSON.stringify(expectedIdentity)
+        || JSON.stringify(freshPolicy) !== JSON.stringify(expectedPolicy)) return CHANGED;
+    if (policy === 'finish_until' && !freshIdentity.trusted) {
+        return trustRefusal('engine_session_policies_untrusted', 'Trust this engine before allowing new sessions there to finish on their own.');
+    }
+    const next = { ...map };
+    if (policy === 'stop') delete next[name];
+    else {
+        const subject = enginePolicySubject(fresh, row);
+        if (!subject) {
+            return trustRefusal('engine_session_policies_untrusted', 'Trust this engine before allowing new sessions there to finish on their own.');
+        }
+        next[name] = { policy: 'finish_until', duration_sec: duration, subject };
+    }
+    return commitSetting({ ...SESSION_POLICY_ROW, name: label || name }, JSON.stringify(next), {
+        confirmed: true,
+        ifUnchanged: {
+            [ENGINE_CONNECTIONS_KEY]: tokens[ENGINE_CONNECTIONS_KEY],
+            [ENGINE_TRUST_KEY]: tokens[ENGINE_TRUST_KEY],
+            [ENGINE_SESSION_POLICIES_KEY]: tokens[ENGINE_SESSION_POLICIES_KEY],
+        },
+    });
+}
+
+export function silentPolicyMeta(choice, { draft = null, untrusted = false } = {}) {
+    if (draft) {
+        if (draft.policy === 'finish_until' && draft.duration_sec) {
+            return `Unsaved change: new ordinary sessions will request up to ${durationWords(draft.duration_sec)} from launch, `
+                + 'clamped to shorter task time limits (remote engines enforce time, not dollar spend). Press Save to apply to future sessions.';
+        }
+        return 'Unsaved change: new ordinary sessions will stop after 15 min without renewal. Press Save to apply to future sessions.';
+    }
+    if (untrusted && choice?.policy !== 'finish_until') {
+        return 'Trust this engine before allowing new sessions there to finish on their own. New ordinary sessions stop after 15 min without renewal.';
+    }
+    if (choice?.unbound) {
+        return 'Saved preference is not bound to this engine identity and is not used. New ordinary sessions stop after 15 min without renewal until you save a choice.';
+    }
+    if (choice?.mismatched) {
+        return 'Saved preference belongs to another engine identity and is not used. New ordinary sessions stop after 15 min without renewal until you save a choice.';
+    }
+    if (choice?.unreadable) {
+        return 'Saved preference could not be read. New ordinary sessions stop after 15 min without renewal until you save a choice.';
+    }
+    if (choice?.policy === 'finish_until' && choice.duration_sec) {
+        return `Preference saved for future ordinary sessions: request up to ${durationWords(choice.duration_sec)} from launch, `
+            + 'clamped to shorter task time limits (each new session still needs engine confirmation; remote engines enforce time, not dollar spend). '
+            + 'Running sessions keep their own choice; Stop still applies.';
+    }
+    return 'New ordinary sessions stop after 15 min without renewal. Running sessions keep their own choice; Stop and shorter task limits still apply.';
+}
+
+function silentDurationOptionsHtml(selectedSec) {
+    const values = [...new Set([...FINISH_DURATION_PRESETS_SEC, ...(Number.isInteger(selectedSec) ? [selectedSec] : [])])].sort((a, b) => a - b);
+    return values.map((sec) => `<option value="${sec}"${sec === selectedSec ? ' selected' : ''}>Up to ${escapeHtml(durationWords(sec))} from launch</option>`).join('');
+}
 
 const trustRefusal = (code, message) => ({ state: 'refused', effect: 'now', withheld: '', code, message });
 
@@ -456,7 +596,6 @@ function consentHtml(label, check, adding) {
 /* ---- One computer's page, and Add computer ---------------------------------------------------------------------- */
 
 let pageSerial = 0;
-const DEFAULT_ENGINE_HOME = '~/.claudexor/v3';
 const FIELDS = [
     ['label', 'Name', 'e.g. Build box', ''],
     ['ssh_host', 'SSH destination', 'alias from ~/.ssh/config, or user@host',
@@ -493,6 +632,8 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     let busy = false;
     let gone = false;
     let said = null;
+    let silentDraft = null;
+    let silentSaid = null;
     let generation = 0;     // a read, a Check or a Disconnect answers only the page state it was asked for
     let unbindChoosers = () => {};
     const find = (selector) => container.querySelector(selector);
@@ -570,7 +711,23 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                 <div class="settings-rows"><div class="ui-row settings-row" data-kind="switch">
                     <p class="ui-row-title" id="${uid}-accepts">Accepts new sessions</p>
                     <div class="ui-row-meta"><span id="${uid}-accepts-meta">Off: nothing new starts on ${label}, even where it is chosen. Running sessions finish.</span></div>
-                    <div class="ui-row-actions">${switchHtml(`data-engine-accepts aria-labelledby="${uid}-accepts" aria-describedby="${uid}-accepts-meta"`, on)}</div></div></div>
+                    <div class="ui-row-actions">${switchHtml(`data-engine-accepts aria-labelledby="${uid}-accepts" aria-describedby="${uid}-accepts-meta"`, on)}</div></div>
+                    <div class="ui-row settings-row" data-setting-row="${ENGINE_SESSION_POLICIES_KEY}" data-kind="strip" data-wide data-engine-silent-row>
+                        <p class="ui-row-title" id="${uid}-silent" data-engine-silent-title data-i18n-skip></p>
+                        <div class="ui-row-meta"><span id="${uid}-silent-meta" data-engine-silent-meta></span></div>
+                        <div class="ui-row-actions">
+                            <div class="ui-segment-group" role="radiogroup" aria-labelledby="${uid}-silent" aria-describedby="${uid}-silent-meta">
+                                <button type="button" class="ui-segment" role="radio" aria-checked="true" data-engine-silent-policy="stop">Stop after 15 min</button>
+                                <button type="button" class="ui-segment" role="radio" aria-checked="false" data-engine-silent-policy="finish_until">Finish on its own</button>
+                            </div>
+                            <select class="ui-control" data-engine-silent-duration aria-label="Finish on its own limit (from launch)" hidden></select>
+                            <span class="ui-action-row" data-engine-silent-actions hidden>
+                                <button type="button" class="btn btn-save btn-sm" data-engine-silent-save>Save</button>
+                                <button type="button" class="btn btn-default btn-sm" data-engine-silent-cancel>Cancel</button>
+                            </span>
+                        </div>
+                        <span class="ui-result settings-row-result" data-engine-silent-result role="status" aria-live="polite"></span>
+                    </div></div>
                 <p class="settings-card-note computer-reach"><span class="ui-status" data-engine-status></span> <span data-engine-meta></span>
                     <button type="button" class="btn btn-ghost btn-sm" data-engine-check>Check</button>
                     <span class="ui-result" data-check-result role="status" aria-live="polite"></span></p>
@@ -603,6 +760,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         for (const [key] of FIELDS) find(`[data-engine-field="${key}"]`).value = String(row[key] || '');
         paint();
         if (said) setResult(find('[data-editor-result]'), said);
+        if (silentSaid) setResult(find('[data-engine-silent-result]'), silentSaid);
     }
 
     // The state line, the owed stops, what Check read and who is signed in there, and what the controls may do now.
@@ -701,10 +859,50 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         if (checkButton) checkButton.disabled = busy || dirty;
         const disconnect = find('[data-engine-disconnect]');
         if (disconnect) disconnect.disabled = busy;
+        const silentRow = find('[data-engine-silent-row]');
+        if (silentRow) {
+            const saved = savedEngineSessionPolicy(settings, name, row);
+            const untrusted = needsTrust(row);
+            if (untrusted && silentDraft?.policy === 'finish_until') silentDraft = null;
+            const shown = silentDraft || saved;
+            const title = find('[data-engine-silent-title]');
+            if (title) title.textContent = fmt('If {computer} goes silent', { computer: MAC_NAME });
+            const silentMeta = find('[data-engine-silent-meta]');
+            if (silentMeta) silentMeta.textContent = silentPolicyMeta(saved, { draft: silentDraft, untrusted });
+            for (const btn of silentRow.querySelectorAll('[data-engine-silent-policy]')) {
+                const active = btn.dataset.engineSilentPolicy === shown.policy;
+                btn.classList.toggle('active', active);
+                btn.setAttribute('aria-checked', String(active));
+            }
+            const durationEl = find('[data-engine-silent-duration]');
+            if (durationEl) {
+                const show = shown.policy === 'finish_until';
+                durationEl.hidden = !show;
+                if (show) {
+                    const selected = shown.duration_sec || FINISH_DURATION_DEFAULT_SEC;
+                    const optionsHtml = silentDurationOptionsHtml(selected);
+                    if (durationEl.dataset.options !== optionsHtml) {
+                        durationEl.innerHTML = optionsHtml;
+                        durationEl.dataset.options = optionsHtml;
+                    }
+                    durationEl.value = String(selected);
+                }
+            }
+            const actions = find('[data-engine-silent-actions]');
+            if (actions) actions.hidden = !silentDraft;
+        }
         const add = find('[data-engine-add]');
         if (add) add.disabled = busy;
-        for (const control of container.querySelectorAll('[data-engine-field], [data-editor-save], [data-editor-remove], [data-engine-accepts], [data-computer-sends-review]')) {
+        for (const control of container.querySelectorAll('[data-engine-field], [data-editor-save], [data-editor-remove], [data-engine-accepts], [data-engine-silent-policy], [data-engine-silent-duration], [data-engine-silent-save], [data-engine-silent-cancel], [data-computer-sends-review]')) {
             control.disabled = busy;
+        }
+        if (row && needsTrust(row)) {
+            const finishBtn = find('[data-engine-silent-policy="finish_until"]');
+            if (finishBtn) finishBtn.disabled = true;
+            const durationEl = find('[data-engine-silent-duration]');
+            if (durationEl) durationEl.disabled = true;
+            const saveBtn = find('[data-engine-silent-save]');
+            if (saveBtn && silentDraft?.policy === 'finish_until') saveBtn.disabled = true;
         }
     }
 
@@ -744,10 +942,10 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         if (gone || asked !== generation) return;
         const changed = JSON.stringify(stored()) !== JSON.stringify(stored(next));
         settings = next;
-        if (changed) { status = null; preflight = lastInstall = null; }
+        if (changed) { status = null; preflight = lastInstall = null; if (!keep) silentDraft = null; }
         if (!keep || changed) clearCheck();
-        if (keep && dirty) paint();
-        else draw();
+        if (keep && stored(next) && (dirty || silentDraft)) paint();
+        else { if (!stored(next)) silentDraft = null; draw(); }
         await readStatus(asked);
     }
 
@@ -1013,6 +1211,65 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         say(engineSaveWords(outcome, on ? 'Accepts new sessions' : 'Takes no new sessions'));
     }
 
+    const sameSilentChoice = (a, b) => !b?.unreadable && !b?.mismatched && !b?.unbound && a.policy === b.policy
+        && (a.policy !== 'finish_until' || a.duration_sec === b.duration_sec);
+
+    function stageSilentDraft(nextChoice) {
+        const row = stored();
+        const saved = savedEngineSessionPolicy(settings, name, row);
+        const currentIdentity = engineRecipientIdentity(settings, row);
+        const currentPolicy = enginePolicyBasis(settings, name);
+        const expectedIdentity = silentDraft?.expectedIdentity || currentIdentity;
+        const expectedPolicy = silentDraft ? silentDraft.expectedPolicy : currentPolicy;
+        const basisUnchanged = !silentDraft
+            || (JSON.stringify(currentIdentity) === JSON.stringify(expectedIdentity)
+                && JSON.stringify(currentPolicy) === JSON.stringify(expectedPolicy));
+        silentDraft = basisUnchanged && sameSilentChoice(nextChoice, saved) ? null : {
+            policy: nextChoice.policy,
+            duration_sec: nextChoice.policy === 'finish_until' ? nextChoice.duration_sec : null,
+            expectedIdentity,
+            expectedPolicy,
+        };
+        silentSaid = null;
+        setResult(find('[data-engine-silent-result]'), {});
+        paint();
+    }
+
+    async function saveSilentPolicy(button) {
+        if (busy || !silentDraft) return;
+        const before = stored();
+        if (!before) return;
+        const draft = { ...silentDraft };
+        const asked = generation;
+        busy = true;
+        paint();
+        setButtonBusy(button, true);
+        let outcome;
+        try {
+            outcome = await setEngineSessionPolicy(name, draft, labelOf(before), {
+                read,
+                expectedIdentity: draft.expectedIdentity,
+                expectedPolicy: draft.expectedPolicy,
+                stillShown: () => !gone && asked === generation,
+            });
+            if (!gone) {
+                if (landed(outcome) || outcome.state === 'changed_elsewhere') silentDraft = null;
+                await reload({ keep: true });
+            }
+        } finally {
+            busy = false;
+            if (!gone) { setButtonBusy(find('[data-engine-silent-save]'), false); paint(); }
+        }
+        if (gone) return;
+        silentSaid = landed(outcome)
+            ? { text: outcome.message
+                ? `Preference saved for future sessions (each run still needs engine confirmation). ${outcome.message}`
+                : 'Preference saved for future sessions (each run still needs engine confirmation).',
+            tone: outcome.message ? 'warn' : 'ok' }
+            : engineSaveWords(outcome);
+        setResult(find('[data-engine-silent-result]'), silentSaid || {});
+    }
+
     async function remove(button) {
         const label = labelOf();
         const owed = owedStopsLine(status ? status.owed_stops : undefined);
@@ -1132,6 +1389,24 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         else if (hit('[data-computer-test-run]')) void testSession(hit('[data-computer-test-run]'));
         else if (hit('[data-engine-disconnect]')) void disconnect(hit('[data-engine-disconnect]'));
         else if (hit('[data-editor-remove]')) void remove(hit('[data-editor-remove]'));
+        else if (hit('[data-engine-silent-policy]')) {
+            const button = hit('[data-engine-silent-policy]');
+            if (button.disabled) return;
+            const policy = button.dataset.engineSilentPolicy;
+            const saved = savedEngineSessionPolicy(settings, name, stored());
+            const shown = silentDraft || saved;
+            if (policy === shown.policy && !saved.unreadable && !saved.mismatched && !saved.unbound) return;
+            stageSilentDraft(policy === 'finish_until'
+                ? { policy: 'finish_until', duration_sec: shown.duration_sec || FINISH_DURATION_DEFAULT_SEC }
+                : { policy: 'stop', duration_sec: null });
+        }
+        else if (hit('[data-engine-silent-save]')) void saveSilentPolicy(hit('[data-engine-silent-save]'));
+        else if (hit('[data-engine-silent-cancel]')) {
+            silentDraft = null;
+            silentSaid = null;
+            setResult(find('[data-engine-silent-result]'), {});
+            paint();
+        }
         else if (hit('[data-computer-sends-review]')) {
             const button = hit('[data-computer-sends-review]');
             setButtonBusy(button, true);
@@ -1143,6 +1418,9 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     };
     const onChange = (event) => {
         if (event.target?.matches?.('[data-engine-accepts]')) void accept(event.target);
+        else if (event.target?.matches?.('[data-engine-silent-duration]')) {
+            stageSilentDraft({ policy: 'finish_until', duration_sec: Number(event.target.value) });
+        }
         else if (event.target?.matches?.('[data-computer-trust]')) { tested = null; paint(); }
         else if (event.target?.matches?.('[data-computer-test-harness]')) {
             const run = find('[data-computer-test-run]');
@@ -1173,7 +1451,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     container.innerHTML = `<p class="settings-page-lead">${adding ? 'Reading…' : 'Reading the computer…'}</p>`;
     // Add computer offers ~/.ssh/config's hosts from its first paint; a failed read offers none, and typing still works.
     const ready = adding ? readHosts().then(() => reload()) : reload();
-    return { ready, unsaved: () => dirty, unmount() {
+    return { ready, unsaved: () => dirty || Boolean(silentDraft), unmount() {
         gone = true;
         unbindChoosers();
         container.removeEventListener('click', onClick);

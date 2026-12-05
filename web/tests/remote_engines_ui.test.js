@@ -429,6 +429,7 @@ const settle = async (rounds = 16) => { for (let i = 0; i < rounds; i += 1) awai
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const KEY = 'OUROBOROS_ENGINE_CONNECTIONS';
 const TRUST = 'OUROBOROS_ENGINE_TRUST';
+const POLICIES = 'OUROBOROS_ENGINE_SESSION_POLICIES';
 
 /** The settings server with its computers: the document with each key's token, a 409 for a list that changed since its
  *  token was read, and the engine endpoints (`status`: GET /api/engine-connections, `null` = unreadable; `checks` and
@@ -437,11 +438,11 @@ function server(t, { rows = [], status = [], checks = {}, catalogs = {}, disconn
     forgetSettingRows();
     const env = setup(t);
     const state = { calls: [], revision: 1, rows: structuredClone(rows), status: structuredClone(status), checks, catalogs, disconnect,
-        answer: true, extra: { [TRUST]: '{}', ...structuredClone(extra) } };
+        answer: true, extra: { [TRUST]: '{}', [POLICIES]: '{}', ...structuredClone(extra) } };
     const documentNow = () => ({ OUROBOROS_MODEL: 'claudexor@vps::codex=gpt-6', OUROBOROS_CONNECTIONS: [], [KEY]: structuredClone(state.rows),
         ...state.extra,
-        _meta: { connections: [], effects: { [KEY]: 'next_call', [TRUST]: 'next_call' },
-            tokens: { [KEY]: `engines-${state.revision}`, [TRUST]: `trust-${state.revision}`, OUROBOROS_CONNECTIONS: 'list-1' },
+        _meta: { connections: [], effects: { [KEY]: 'next_call', [TRUST]: 'next_call', [POLICIES]: 'next_call' },
+            tokens: { [KEY]: `engines-${state.revision}`, [TRUST]: `trust-${state.revision}`, [POLICIES]: `policies-${state.revision}`, OUROBOROS_CONNECTIONS: 'list-1' },
             setup_contract: { modelSlots: [{ slot: 'main', settingKey: 'OUROBOROS_MODEL', label: 'Main Model' }] } } });
     globalThis.fetch = async (url, init = {}) => {
         const path = String(url).split('?')[0];
@@ -452,7 +453,8 @@ function server(t, { rows = [], status = [], checks = {}, catalogs = {}, disconn
         if (path === '/api/settings') {
             const { if_unchanged: wanted, ...changed } = body;
             if ((wanted?.[KEY] && wanted[KEY] !== `engines-${state.revision}`)
-                || (wanted?.[TRUST] && wanted[TRUST] !== `trust-${state.revision}`)) {
+                || (wanted?.[TRUST] && wanted[TRUST] !== `trust-${state.revision}`)
+                || (wanted?.[POLICIES] && wanted[POLICIES] !== `policies-${state.revision}`)) {
                 return response({ saved: false, code: 'settings_changed_elsewhere', error: 'Changed on another device. Reload the current value before saving.' }, 409);
             }
             if (KEY in changed) state.rows = structuredClone(changed[KEY]);
@@ -1222,4 +1224,284 @@ test('without Claudexor\'s install command an empty server says so and offers no
     assert.match(world.text('[data-engine-install-card]'), /has no command to install an engine on a server yet/);
     assert.equal(world.find('[data-engine-install]'), null, 'no Install while the CLI cannot do it');
     page.unmount();
+});
+
+test('per-engine silent startup preference: two-phase Save/Cancel, exact subject, honest copy, 3-token guard, keeps Connection draft and refuses stale writes', async (t) => {
+    const { durationWords, savedEngineSessionPolicy } = await import('../modules/computers.js');
+    const vpsSubject = { ssh_host: 'ouroboros@vds', engine_home: '~/.claudexor/v3', store: 'store-vps', principal: WHO };
+    const vpsSettings = (policies, rowOverrides = {}, trustStore = 'store-vps', trustPrincipal = WHO) => ({
+        [KEY]: [{ name: 'vps', label: 'build-box', ssh_host: 'ouroboros@vds', trusted: true, ...rowOverrides }],
+        [TRUST]: JSON.stringify({ vps: { store: trustStore, principal: trustPrincipal } }),
+        [POLICIES]: typeof policies === 'string' ? policies : JSON.stringify(policies),
+    });
+    assert.equal(durationWords(1800), '30 min');
+    assert.equal(durationWords(5400), '1 hour 30 min');
+    assert.equal(durationWords(28800), '8 hours');
+    assert.deepEqual(savedEngineSessionPolicy({}, 'vps'), { policy: 'stop', duration_sec: null, unreadable: false });
+    assert.deepEqual(savedEngineSessionPolicy({ [POLICIES]: '{bad' }, 'vps'), { policy: 'stop', duration_sec: null, unreadable: true });
+    assert.deepEqual(savedEngineSessionPolicy(vpsSettings({ vps: { policy: 'finish_until', duration_sec: 900, subject: vpsSubject } }), 'vps'),
+        { policy: 'stop', duration_sec: null, unreadable: true });
+    assert.deepEqual(savedEngineSessionPolicy(vpsSettings({ vps: { policy: 'finish_until', duration_sec: 7200, subject: vpsSubject, extra: 1 } }), 'vps'),
+        { policy: 'stop', duration_sec: null, unreadable: true });
+    // Unbound (missing subject) or subject-mismatched entries fail closed to short default.
+    assert.deepEqual(savedEngineSessionPolicy(vpsSettings({ vps: { policy: 'finish_until', duration_sec: 7200 } }), 'vps'),
+        { policy: 'stop', duration_sec: null, unreadable: true, unbound: true });
+    for (const [label, mutated] of [
+        ['ssh_host', { ...vpsSubject, ssh_host: 'ouroboros@other' }],
+        ['engine_home', { ...vpsSubject, engine_home: '/srv/other' }],
+        ['store', { ...vpsSubject, store: 'store-other' }],
+        ['principal', { ...vpsSubject, principal: 'SHA256:other/1000' }],
+    ]) {
+        assert.deepEqual(savedEngineSessionPolicy(vpsSettings({ vps: { policy: 'finish_until', duration_sec: 7200, subject: mutated } }), 'vps'),
+            { policy: 'stop', duration_sec: null, unreadable: false, mismatched: true }, label);
+    }
+    assert.deepEqual(savedEngineSessionPolicy(vpsSettings({ vps: { policy: 'finish_until', duration_sec: 7200, subject: vpsSubject } }, { trusted: false }), 'vps'),
+        { policy: 'stop', duration_sec: null, unreadable: false, mismatched: true }, 'untrusted fails closed');
+    // Malformed sibling entry fails closed only for that sibling, not for a valid bound engine.
+    const mixed = vpsSettings({ vps: { policy: 'finish_until', duration_sec: 7200, subject: vpsSubject }, other: 'corrupt' });
+    assert.deepEqual(savedEngineSessionPolicy(mixed, 'vps'), { policy: 'finish_until', duration_sec: 7200, subject: vpsSubject, unreadable: false });
+    assert.deepEqual(savedEngineSessionPolicy(mixed, 'other'), { policy: 'stop', duration_sec: null, unreadable: true });
+
+    const world = server(t, {
+        rows: [
+            { name: 'vps', label: 'build-box', ssh_host: 'ouroboros@vds', trusted: true },
+            { name: 'other', label: 'lab', ssh_host: 'ouroboros@lab', trusted: true },
+        ],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: {
+            [TRUST]: trustOf({ vps: 'store-vps', other: 'store-other' }),
+            [POLICIES]: JSON.stringify({ vps: { policy: 'finish_until', duration_sec: 28800, subject: vpsSubject }, other: 'corrupt-sibling' }),
+        } });
+    const page = await world.mount('engines/vps');
+
+    // Existing saved choice is visible on open, Save/Cancel hidden, copy honest (from launch, time not dollar spend, confirmation).
+    assert.equal(world.text('[data-engine-silent-title]'), 'If MacBook Pro goes silent');
+    assert.equal(world.find('[data-engine-silent-policy="stop"]').getAttribute('aria-checked'), 'false');
+    assert.equal(world.find('[data-engine-silent-policy="finish_until"]').getAttribute('aria-checked'), 'true');
+    const duration = world.find('[data-engine-silent-duration]');
+    assert.equal(duration.hidden, false);
+    assert.equal(duration.value, '28800');
+    assert.equal(world.find('[data-engine-silent-actions]').hidden, true);
+    assert.match(world.text('[data-engine-silent-meta]'), /Preference saved for future ordinary sessions.*8 hours from launch.*engine confirmation.*enforce time, not dollar spend.*Stop still applies/);
+
+    // Typing an unsaved edit in Connection fields is preserved; changing duration enters draft WITHOUT writing.
+    await world.type('label', 'Draft name');
+    duration.value = '43200';
+    await world.container.fire('change', { target: duration });
+    await settle();
+    assert.equal(world.posts().length, 0, 'changing duration must not write before Save');
+    assert.equal(world.find('[data-engine-silent-actions]').hidden, false);
+    assert.match(world.text('[data-engine-silent-meta]'), /Unsaved change.*12 hours from launch.*Press Save/);
+
+    // Pressing Cancel reverts locally with zero writes.
+    await world.click('[data-engine-silent-cancel]');
+    assert.equal(world.posts().length, 0, 'Cancel writes nothing');
+    assert.equal(world.find('[data-engine-silent-actions]').hidden, true);
+    assert.equal(world.find('[data-engine-silent-duration]').value, '28800');
+    assert.equal(world.find('[data-engine-field="label"]').value, 'Draft name');
+
+    // Selecting 12 hours and pressing Save sends ONE POST with exact subject and all 3 tokens, preserves malformed sibling and Connection draft.
+    duration.value = '43200';
+    await world.container.fire('change', { target: duration });
+    await settle();
+    await world.click('[data-engine-silent-save]');
+    assert.equal(world.posts().length, 1);
+    assert.deepEqual(world.posts().at(-1), {
+        [POLICIES]: JSON.stringify({ vps: { policy: 'finish_until', duration_sec: 43200, subject: vpsSubject }, other: 'corrupt-sibling' }),
+        if_unchanged: { [KEY]: 'engines-1', [TRUST]: 'trust-1', [POLICIES]: 'policies-1' },
+    });
+    assert.equal(world.find('[data-engine-silent-actions]').hidden, true);
+    assert.match(world.text('[data-engine-silent-result]'), /Preference saved for future sessions.*engine confirmation/);
+    assert.match(world.text('[data-engine-silent-meta]'), /12 hours from launch/);
+    assert.equal(world.find('[data-engine-field="label"]').value, 'Draft name', 'unsaved Connection draft stays intact');
+
+    // Switching back to Stop after 15 min is two-phase: first click stages draft, Save commits.
+    await world.click('[data-engine-silent-policy="stop"]');
+    assert.equal(world.posts().length, 1, 'clicking Stop after 15 min must not write before Save');
+    assert.equal(world.find('[data-engine-silent-actions]').hidden, false);
+    assert.equal(world.find('[data-engine-silent-duration]').hidden, true);
+    await world.click('[data-engine-silent-save]');
+    assert.equal(world.posts().length, 2);
+    assert.deepEqual(world.posts().at(-1), {
+        [POLICIES]: JSON.stringify({ other: 'corrupt-sibling' }),
+        if_unchanged: { [KEY]: 'engines-2', [TRUST]: 'trust-2', [POLICIES]: 'policies-2' },
+    });
+    assert.equal(world.find('[data-engine-silent-policy="stop"]').getAttribute('aria-checked'), 'true');
+    assert.match(world.text('[data-engine-silent-meta]'), /stop after 15 min without renewal/);
+
+    // Opting back in: first click on Finish on its own opens picker + Save/Cancel with zero writes (no hidden 2h auto-grant).
+    await world.click('[data-engine-silent-policy="finish_until"]');
+    assert.equal(world.posts().length, 2, 'first click on Finish on its own writes nothing');
+    assert.equal(world.find('[data-engine-silent-duration]').hidden, false);
+    assert.equal(world.find('[data-engine-silent-duration]').value, '7200');
+    assert.equal(world.find('[data-engine-silent-actions]').hidden, false);
+    await world.click('[data-engine-silent-save]');
+    assert.equal(world.posts().length, 3);
+    assert.deepEqual(world.posts().at(-1), {
+        [POLICIES]: JSON.stringify({ other: 'corrupt-sibling', vps: { policy: 'finish_until', duration_sec: 7200, subject: vpsSubject } }),
+        if_unchanged: { [KEY]: 'engines-3', [TRUST]: 'trust-3', [POLICIES]: 'policies-3' },
+    });
+
+    // Stale token refusal does not overwrite the newer server choice.
+    const fetchBefore = globalThis.fetch;
+    let firstPost = true;
+    globalThis.fetch = async (url, init = {}) => {
+        if (String(url).split('?')[0] === '/api/settings' && init.method === 'POST' && firstPost) {
+            firstPost = false;
+            world.state.extra[POLICIES] = JSON.stringify({ vps: { policy: 'finish_until', duration_sec: 14400, subject: vpsSubject } });
+            world.state.revision += 1;
+        }
+        return fetchBefore(url, init);
+    };
+    await world.click('[data-engine-silent-policy="stop"]');
+    await world.click('[data-engine-silent-save]');
+    globalThis.fetch = fetchBefore;
+    assert.equal(world.text('[data-engine-silent-result]'), 'Changed on another device. This is the current value.');
+    assert.equal(world.find('[data-engine-silent-policy="finish_until"]').getAttribute('aria-checked'), 'true');
+    assert.equal(world.find('[data-engine-silent-duration]').value, '14400');
+    assert.equal(world.find('[data-engine-silent-actions]').hidden, true);
+    page.unmount();
+});
+
+test('per-engine silent startup preference binds edit-start recipient & policy, preserves unrelated edits, and refuses competing edits even after background reload', async (t) => {
+    const { enginePolicyBasis, engineRecipientIdentity, setEngineSessionPolicy } = await import('../modules/settings_engine_connections.js');
+    const vpsSubject = { ssh_host: 'ouroboros@vds', engine_home: '~/.claudexor/v3', store: 'store-vps', principal: WHO };
+    const otherSubject = { ssh_host: 'ouroboros@lab', engine_home: '~/.claudexor/v3', store: 'store-other', principal: WHO };
+    const world = server(t, {
+        rows: [
+            { name: 'vps', label: 'build-box', ssh_host: 'ouroboros@vds', trusted: true },
+            { name: 'other', label: 'lab', ssh_host: 'ouroboros@lab', trusted: true },
+        ],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: { [TRUST]: trustOf({ vps: 'store-vps', other: 'store-other' }), [POLICIES]: '{}' } });
+    const page = await world.mount('engines/vps');
+
+    // Stage opt-in, then mutate the engine's store on the server AND run a background page-shown reload before Save:
+    // the draft stays bound to the edit-start recipient, so Save refuses with zero POSTs.
+    await world.click('[data-engine-silent-policy="finish_until"]');
+    world.state.extra[TRUST] = trustOf({ vps: 'store-different', other: 'store-other' });
+    world.state.revision += 1;
+    globalThis.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'engines/vps' } });
+    await settle();
+    await world.click('[data-engine-silent-save]');
+    assert.equal(world.posts().length, 0, 'stale trust identity after background reload must refuse without POST');
+    assert.equal(world.text('[data-engine-silent-result]'), 'Changed on another device. This is the current value.');
+
+    // Restore original trust and test competing edit to THIS engine's policy (with background reload): zero POSTs.
+    world.state.extra[TRUST] = trustOf({ vps: 'store-vps', other: 'store-other' });
+    world.state.revision += 1;
+    globalThis.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'engines/vps' } });
+    await settle();
+    await world.click('[data-engine-silent-policy="finish_until"]');
+    world.state.extra[POLICIES] = JSON.stringify({ vps: { policy: 'finish_until', duration_sec: 14400, subject: vpsSubject } });
+    world.state.revision += 1;
+    globalThis.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'engines/vps' } });
+    await settle();
+    await world.click('[data-engine-silent-save]');
+    assert.equal(world.posts().length, 0, 'competing policy edit on this engine must refuse without POST');
+    assert.equal(world.text('[data-engine-silent-result]'), 'Changed on another device. This is the current value.');
+    assert.equal(world.find('[data-engine-silent-duration]').value, '14400');
+
+    // Stage change on vps (14400 -> 28800), then apply UNRELATED edits elsewhere (other engine's policy + vps label/enabled):
+    // Save compares against edit-start recipient & vps policy (both match), CASes with fresh tokens, and preserves unrelated edits.
+    const duration = world.find('[data-engine-silent-duration]');
+    duration.value = '28800';
+    await world.container.fire('change', { target: duration });
+    await settle();
+    world.state.rows[0].label = 'Build Box Renamed';
+    world.state.rows[0].enabled = false;
+    world.state.extra[POLICIES] = JSON.stringify({
+        vps: { policy: 'finish_until', duration_sec: 14400, subject: vpsSubject },
+        other: { policy: 'finish_until', duration_sec: 3600, subject: otherSubject },
+    });
+    world.state.revision += 1;
+    const revBeforeSave = world.state.revision;
+    await world.click('[data-engine-silent-save]');
+    assert.equal(world.posts().length, 1, 'unrelated edits must not block saving vps');
+    assert.deepEqual(world.posts().at(-1), {
+        [POLICIES]: JSON.stringify({
+            vps: { policy: 'finish_until', duration_sec: 28800, subject: vpsSubject },
+            other: { policy: 'finish_until', duration_sec: 3600, subject: otherSubject },
+        }),
+        if_unchanged: { [KEY]: `engines-${revBeforeSave}`, [TRUST]: `trust-${revBeforeSave}`, [POLICIES]: `policies-${revBeforeSave}` },
+    });
+    assert.equal(world.state.rows[0].label, 'Build Box Renamed');
+    assert.equal(world.state.rows[0].enabled, false);
+
+    // Stage change, then mutate ssh_host on the server before Save: refused with zero additional POSTs.
+    await world.click('[data-engine-silent-policy="stop"]');
+    world.state.rows[0].ssh_host = 'ouroboros@moved-box';
+    world.state.revision += 1;
+    await world.click('[data-engine-silent-save]');
+    assert.equal(world.posts().length, 1, 'stale ssh_host must refuse without POST');
+    assert.equal(world.text('[data-engine-silent-result]'), 'Changed on another device. This is the current value.');
+    page.unmount();
+
+    // Missing expectedPolicy or missing concurrency tokens never permit a blind write.
+    const baseSettings = {
+        [KEY]: [{ name: 'vps', ssh_host: 'ouroboros@vds', trusted: true }],
+        [TRUST]: trustOf({ vps: 'store-vps' }),
+        [POLICIES]: '{}',
+    };
+    const identity = engineRecipientIdentity(baseSettings, baseSettings[KEY][0]);
+    const policyBasis = enginePolicyBasis(baseSettings, 'vps');
+    const noPolicyBasis = await setEngineSessionPolicy('vps', { policy: 'finish_until', duration_sec: 7200 }, 'vps', {
+        read: async () => ({ ...baseSettings, _meta: { tokens: { [KEY]: 'e-1', [TRUST]: 't-1', [POLICIES]: 'p-1' } } }),
+        expectedIdentity: identity,
+    });
+    assert.equal(noPolicyBasis.state, 'refused');
+    assert.equal(noPolicyBasis.code, 'engine_policy_unproven');
+    const noTokens = await setEngineSessionPolicy('vps', { policy: 'finish_until', duration_sec: 7200 }, 'vps', {
+        read: async () => ({ ...baseSettings, _meta: { tokens: { [KEY]: 'e-1', [TRUST]: 't-1' } } }),
+        expectedIdentity: identity,
+        expectedPolicy: policyBasis,
+    });
+    assert.equal(noTokens.state, 'refused');
+    assert.equal(noTokens.code, 'settings_unread');
+    assert.equal(world.posts().length, 1);
+
+    // Untrusted engine disables Finish on its own in the UI and refuses opt-in writes.
+    const untrusted = server(t, {
+        rows: [{ name: 'vps', label: 'build-box', ssh_host: 'ouroboros@vds', trusted: false }],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: { [TRUST]: '{}', [POLICIES]: '{}' } });
+    const page2 = await untrusted.mount('engines/vps');
+    assert.equal(untrusted.find('[data-engine-silent-policy="finish_until"]').disabled, true);
+    assert.match(untrusted.text('[data-engine-silent-meta]'), /Trust this engine before allowing/);
+    page2.unmount();
+});
+
+test('per-engine silent startup preference displays custom saved durations honestly and warns when unreadable or mismatched', async (t) => {
+    const vpsSubject = { ssh_host: 'ouroboros@vds', engine_home: '~/.claudexor/v3', store: 'store-vps', principal: WHO };
+    const world = server(t, {
+        rows: [{ name: 'vps', label: 'build-box', ssh_host: 'ouroboros@vds', trusted: true }],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: { [TRUST]: trustOf({ vps: 'store-vps' }), [POLICIES]: JSON.stringify({ vps: { policy: 'finish_until', duration_sec: 5400, subject: vpsSubject } }) } });
+    const page = await world.mount('engines/vps');
+    assert.equal(world.find('[data-engine-silent-duration]').value, '5400');
+    assert.match(world.find('[data-engine-silent-duration]').innerHTML, /Up to 1 hour 30 min from launch/);
+    assert.match(world.text('[data-engine-silent-meta]'), /1 hour 30 min from launch/);
+    page.unmount();
+
+    const mismatched = server(t, {
+        rows: [{ name: 'vps', label: 'build-box', ssh_host: 'ouroboros@vds', trusted: true }],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: { [TRUST]: trustOf({ vps: 'store-vps' }), [POLICIES]: JSON.stringify({
+            vps: { policy: 'finish_until', duration_sec: 7200, subject: { ...vpsSubject, store: 'store-old' } },
+        }) } });
+    const pageMismatch = await mismatched.mount('engines/vps');
+    assert.equal(mismatched.find('[data-engine-silent-policy="stop"]').getAttribute('aria-checked'), 'true');
+    assert.equal(mismatched.find('[data-engine-silent-duration]').hidden, true);
+    assert.match(mismatched.text('[data-engine-silent-meta]'), /belongs to another engine identity and is not used/);
+    pageMismatch.unmount();
+
+    const broken = server(t, {
+        rows: [{ name: 'vps', label: 'build-box', ssh_host: 'ouroboros@vds', trusted: true }],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: { [TRUST]: trustOf({ vps: 'store-vps' }), [POLICIES]: '{corrupt' } });
+    const page2 = await broken.mount('engines/vps');
+    assert.equal(broken.find('[data-engine-silent-policy="stop"]').getAttribute('aria-checked'), 'true');
+    assert.equal(broken.find('[data-engine-silent-duration]').hidden, true);
+    assert.match(broken.text('[data-engine-silent-meta]'), /Saved preference could not be read\. New ordinary sessions stop after 15 min/);
+    page2.unmount();
 });

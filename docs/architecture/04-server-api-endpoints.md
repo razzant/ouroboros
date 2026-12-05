@@ -102,7 +102,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/claudexor/login/{job_id}/reconcile` | |
 | DELETE | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | |
 | PATCH | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | |
-| GET | `/api/engine-connections` | |
+| GET | `/api/engine-connections` | saved connections include their new-session preference; removed rows carry owed stops (§6.3) |
 | GET | `/api/engine-connections/ssh-hosts` | |
 | POST | `/api/engine-connections/{name}/check` | |
 | POST | `/api/engine-connections/{name}/disconnect` | |

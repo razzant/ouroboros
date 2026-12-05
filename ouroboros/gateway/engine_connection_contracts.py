@@ -36,6 +36,14 @@ class EngineOwedStops(TypedDict):
     starts: int
 
 
+class EngineSessionPolicy(TypedDict):
+    """Per-engine startup preference for new ordinary remote agent sessions (``OUROBOROS_ENGINE_SESSION_POLICIES``)."""
+
+    policy: Literal["stop", "finish_until"]
+    duration_sec: Optional[int]  # explicit finite duration in seconds when finish_until; null when stop
+    subject: NotRequired[Dict[str, str]]  # finish_until only: ssh_host, engine_home, store and principal of the grant
+
+
 class EngineConnectionRow(TypedDict):
     """One saved ``OUROBOROS_ENGINE_CONNECTIONS`` row with its defaults, observation and owed stops (``None`` when
     custody could not be read). A connection no longer saved that Emergency Stop still owes a stop on is listed too,
@@ -48,7 +56,8 @@ class EngineConnectionRow(TypedDict):
     remote_root: str
     workspaces: List[str]
     enabled: bool  # "Accepts new sessions"
-    trusted: bool  # the owner's consent to send this installation's context there
+    trusted: NotRequired[bool]  # configured connections only: consent to send this installation's context there
+    session_policy: NotRequired[EngineSessionPolicy]  # absent for a removed connection retained only for an owed stop
     observation: EngineConnectionObservation
     owed_stops: Optional[EngineOwedStops]
     removed: NotRequired[bool]
@@ -90,7 +99,7 @@ class RemoteEnforcement(TypedDict):
 
 
 class RemotePolicyChange(TypedDict):
-    """The owner's last "If MacBook Pro goes silent" press its engine did not confirm: ``unconfirmed`` (sent, its
+    """An initial finish request or the owner's last silence-policy press the engine did not confirm: ``unconfirmed`` (sent, its
     answer lost: a later read settles it), ``not_applied`` (nothing changed there; ``code`` says why) or ``unknown``
     (sent; the deadline moved on before a read settled it, so whether it applied is not known). A confirmed press is
     the session's ``policy`` and leaves none."""
@@ -381,6 +390,7 @@ __all__ = [
     "RemotePermissionRequest",
     "EngineConnectionObservation",
     "EngineOwedStops",
+    "EngineSessionPolicy",
     "EngineConnectionRow",
     "RemoteFileWaiting",
     "RemoteSent",

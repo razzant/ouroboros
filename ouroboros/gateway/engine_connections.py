@@ -476,11 +476,12 @@ def _saved_row(name: str, settings: Any = None) -> Any:
 def _row_snapshot() -> Dict[str, Any]:
     """Read the connection settings together; the comparison and the following Check use these same values."""
     from ouroboros import remote_engines
+    from ouroboros.remote_session_policy import SESSION_POLICIES_KEY
     from ouroboros.settings_integrity import SETTINGS_ENV_LOCK, runtime_setting
 
     with SETTINGS_ENV_LOCK:
         return {key: runtime_setting(key, None)
-                for key in (remote_engines.ENGINE_CONNECTIONS_KEY, remote_engines.TRUST_KEY)}
+                for key in (remote_engines.ENGINE_CONNECTIONS_KEY, remote_engines.TRUST_KEY, SESSION_POLICIES_KEY)}
 
 
 def _same_recipient(server: Dict[str, Any], check: Dict[str, Any]) -> bool:

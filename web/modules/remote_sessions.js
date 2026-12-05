@@ -134,6 +134,8 @@ export function sessionLine(session, where, { panicked = false } = {}) {
 /** "Finish on its own until": the saved time, else the next whole half hour at least two hours from now. */
 export function finishUntilOf(session, nowMs = Date.now()) {
     if (session?.policy === 'finish_until' && Number.isFinite(Number(session.finish_until)) && session.finish_until) return Number(session.finish_until);
+    if (!session?.confirmed && session?.change?.state === 'unconfirmed' && session.change.policy === 'finish_until'
+        && Number(session.change.finish_until) > 0 && Number.isFinite(Number(session.change.finish_until))) return Number(session.change.finish_until);
     const half = 30 * 60;
     return Math.ceil((nowMs / 1000 + 2 * 3600) / half) * half;
 }
@@ -195,8 +197,9 @@ export function sessionRows(session, { computers = null, nowMs = Date.now(), not
         const until = finishUntilOf(session, nowMs);
         const stopped = stopAsked(session, panicked);  // its Stop was asked: nothing lengthens it, nothing is offered
         const off = asking ? ' aria-busy="true" disabled' : stopped ? ' disabled' : '';
-        const choice = (policy, words, attrs = '') => `<button type="button" class="ui-segment${session.policy === policy ? ' active' : ''}" role="radio"`
-            + ` aria-checked="${session.policy === policy}" data-remote-policy="${policy}"${attrs}${off}>${words}</button>`;
+        const selected = session.confirmed ? session.policy : null;
+        const choice = (policy, words, attrs = '') => `<button type="button" class="ui-segment${selected === policy ? ' active' : ''}" role="radio"`
+            + ` aria-checked="${selected === policy}" data-remote-policy="${policy}"${attrs}${off}>${words}</button>`;
         const ends = endWords(session, where);
         const said = note || (asking ? 'Applying…' : stopped ? 'Its Stop was asked: nothing lengthens it any more.'
             : changeWords(session.change));
