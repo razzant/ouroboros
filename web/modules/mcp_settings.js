@@ -6,6 +6,7 @@
  *  is refused and shown again. A saved credential stays masked and kept until the owner edits it. The status is read
  *  when a page is shown; only Test, Refresh and Sign in start anything. */
 import { fetchJson, jsonPost } from './api_client.js';
+import { fmt } from './i18n.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml, safeExternalUrl } from './utils.js';
 import { formatRelativeAge, openExternalViaHostBridge, revealNewRow } from './ui_helpers.js';
 import { resetSecretReveals } from './settings_secrets.js';
@@ -95,7 +96,7 @@ const pageId = (server) => canonicalServerId(isLive(server) ? savedMcpSecrets.ge
 // The entry as a read gave it, without the switch (a head writes that at once, beside an open form).
 const asRead = ({ auth_configured: _meta, enabled: _enabled, ...entry }) => JSON.stringify(entry, (_, value) =>
     isServer(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-const savedEntry = (entry, token) => ({ identity: serverIdentity(entry), url: String(entry.url || ''), enabled: Boolean(entry.enabled), read: asRead(entry), token });
+const savedEntry = (entry, token) => ({ identity: serverIdentity(entry), url: String(entry.url || ''), enabled: settingFlagOn(entry.enabled), read: asRead(entry), token });
 const heldEditor = server => staleDrafts.has(server) || heldDrafts.get(pageId(server)) === server;
 
 const cardFor = (server) => (editorView?.server === server ? editorView.host.querySelector('[data-mcp-card]') : null);
@@ -156,18 +157,21 @@ function paintEndpointNotice(server) {
 }
 
 const toolCountLabel = (count) => `${count} tool${count === 1 ? '' : 's'}`;
-const tokensLabel = (count) => (Number(count || 0) < 1000 ? `≈${Number(count || 0)} tokens` : `≈${(Number(count || 0) / 1000).toFixed(1)}k tokens`);
-const isPinned = (server) => [true, 'true', 'True'].includes(server.schemas_at_start);
+const tokensLabel = (count) => (Number(count || 0) < 1000 ? `≈${Number(count || 0)}` : `≈${(Number(count || 0) / 1000).toFixed(1)}k`);
+const isPinned = (server) => settingFlagOn(server.schemas_at_start);  // the loader's reading, as the status counts it
 
-/** A call-lifetime flag the loader applies (``normalize_server_config``'s reading); false or absent is off. */
-function lifetimeFlagOn(value) {
-    return value === true || (typeof value !== 'boolean'
+/** A saved flag (a server's switch, its pin or a call-lifetime flag) as the loader applies it (``normalize_server_config``'s
+ *  ``setting_flag``): false or absent is off, and so is any text but ``1``/``true``/``yes``/``on`` and any list or object,
+ *  never JS truthiness or JS's text of a list (``String([true])``). */
+const flagScalar = (value) => value == null || ['boolean', 'string', 'number'].includes(typeof value);
+function settingFlagOn(value) {
+    return value === true || (typeof value !== 'boolean' && flagScalar(value)
         && ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase()));
 }
 
 /** Flags that are on while the transport is not stdio: the loader refuses such a server, so Save does too. */
 function remoteLifetimeFlags(server) {
-    return server.transport === 'stdio' ? [] : LIFETIME_FLAGS.filter((key) => lifetimeFlagOn(server[key]));
+    return server.transport === 'stdio' ? [] : LIFETIME_FLAGS.filter((key) => settingFlagOn(server[key]));
 }
 
 /**
@@ -195,7 +199,7 @@ function refusedFieldsMessage(server) {
 function lifetimeOf(server) {
     const live = server.skill ? statusOf(server) : null;
     const source = live && live.skill === server.skill ? live : server;
-    return { taskSession: lifetimeFlagOn(source.task_session), browserPolicy: lifetimeFlagOn(source.browser_policy) };
+    return { taskSession: settingFlagOn(source.task_session), browserPolicy: settingFlagOn(source.browser_policy) };
 }
 
 /** The stdio draft's lifetime and its browser policy, without changing either: Import sets the policy, a skill both. */
@@ -220,14 +224,19 @@ function paintLifetime(card, server) {
     if (note) note.textContent = lifetimeNote(server);
 }
 
-/** What this server costs the request: its part of the connections map, and its call schemas. */
+/** The status endpoint estimates catalog size, not tokens sent or billed by a model call. */
+function catalogWeightWords(mapTokens, schemaTokens, { atStart = false, othersOnDemand = false } = {}) {
+    const values = { map: tokensLabel(mapTokens), schemas: tokensLabel(schemaTokens) };
+    if (atStart && othersOnDemand) return fmt('Main Low/Max estimate (tokens): map {map}; schemas {schemas} at start, others on demand.', values);
+    return atStart
+        ? fmt('Main Low/Max estimate (tokens): map {map}; schemas {schemas} at start.', values)
+        : fmt('Main Low/Max estimate (tokens): map {map}; schemas {schemas} on demand.', values);
+}
+
 function weightLabel(server) {
     const status = statusOf(server);
     if (!status || status.schema_tokens == null) return '';
-    const schemas = isPinned(server)
-        ? `call schemas ${tokensLabel(status.schema_tokens)} in every Low/Max request from task start`
-        : `call schemas ${tokensLabel(status.schema_tokens)}, loaded when Ouroboros takes up this server`;
-    return `Connections map ${tokensLabel(status.map_tokens)} in every Low/Max request; ${schemas}.`;
+    return catalogWeightWords(status.map_tokens, status.schema_tokens, { atStart: isPinned(server) });
 }
 
 function unsupportedFields(server) {
@@ -414,8 +423,7 @@ function paintEditorStatus() {
     const card = server && editorShown(editorView) && cardFor(server);
     if (!card) return;
     const { factItems, toolItems } = statusParts(server);
-    const weight = card.querySelector('[data-mcp-weight]');
-    if (weight) { weight.textContent = weightLabel(server); weight.hidden = !weight.textContent; }
+    paintEditorWeight(card, server);
     const facts = card.querySelector('[data-mcp-facts]');
     if (facts && facts.innerHTML !== factItems) facts.innerHTML = factItems;
     paintState(card.querySelector('[data-mcp-state]'), server);
@@ -435,6 +443,14 @@ function paintEditorStatus() {
     }
 }
 
+function paintEditorWeight(card, server) {
+    const weight = card?.querySelector('[data-mcp-weight]');
+    if (!weight) return;
+    const text = weightLabel(server);
+    if (weight.textContent !== text) weight.textContent = text;
+    weight.hidden = !text;
+}
+
 const switchHtml = (attrs, on) => `<label class="ui-switch"><input type="checkbox" role="switch" aria-checked="${on}" ${attrs} ${on ? 'checked' : ''}>`
     + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>';
 
@@ -448,7 +464,7 @@ function editorHtml(server) {
     const skill = isStdio ? String(server.skill || '') : '';
     const unsupported = unsupportedFields(server);
     const json = (value) => (typeof value === 'string' ? value : JSON.stringify(value ?? {}, null, 2));
-    const enabled = server.enabled === true || server.enabled === 'True' || server.enabled === 'true';
+    const enabled = settingFlagOn(server.enabled);  // the switch the loader applies, as the list and Save read it
     const weight = weightLabel(server);
     const { factItems, toolItems } = statusParts(server);
     const message = cardMessages.get(server);
@@ -514,7 +530,7 @@ function editorHtml(server) {
                         ${skill ? '' : isStdio ? stdioFields() : renderHeaderFields(server, index)}
                         ${field('allowed_tools', 'Allowed tools, comma-separated', input('allowed_tools', Array.isArray(server.allowed_tools) ? server.allowed_tools.join(', ') : '', 'search, read_repo'), 'Empty allows every tool the server lists.')}
                         <div>${tick('schemas_at_start', 'Schemas from task start', isPinned(server))}
-                            <span class="ui-field-help">Off: Ouroboros sees this server’s tools in its connections map and loads their call schemas when it needs them. On: in Low and Max the call schemas are in every request from the start of each task.</span></div>
+                            <span class="ui-field-help">Off: tools stay in the connections map; call schemas are requested on demand. On: request call schemas from task start in Low and Max. Task permissions and model limits still apply.</span></div>
                         ${isStdio ? `<div>${tick('task_session', 'Keep one server session per task', flags.taskSession, `aria-describedby="mcp-${index}-lifetime" ${skill || flags.browserPolicy ? 'disabled' : ''}`)}
                             <span class="ui-field-help" id="mcp-${index}-lifetime" data-mcp-lifetime>${escapeHtml(lifetimeNote(server))}</span></div>` : ''}
                     </div>
@@ -523,7 +539,7 @@ function editorHtml(server) {
             ${live ? `<section class="ui-card settings-card" data-mcp-tools>
                 <div class="settings-card-head"><h3 class="settings-card-title">Tools it offers</h3>
                     <div class="ui-section-actions"><button type="button" class="btn btn-default btn-sm" data-mcp-refresh ${pending.has('refresh') ? 'disabled' : ''}>Refresh</button></div></div>
-                <p class="settings-card-lead" data-mcp-weight ${weight ? '' : 'hidden'}>${escapeHtml(weight)}</p>
+                <p class="settings-card-lead" data-mcp-weight data-i18n-fmt="mcp.catalog.estimate" ${weight ? '' : 'hidden'}>${escapeHtml(weight)}</p>
                 <dl class="mcp-server-facts" data-mcp-facts>${factItems}</dl>
                 ${toolsListHtml(toolItems)}
             </section>
@@ -709,8 +725,10 @@ async function writeServer(card, server, view) {
                 if (!await ask({ title: 'Save changes to masked values?', confirmLabel: 'Save changes',
                     body: `${why} A masked value you edited or removed may have changed elsewhere. Apply your edits?` })) throw CANCELLED;
             }
-            // The new form's switch can also have been edited during Add. Otherwise the saved head owns it.
-            return { ...collected, enabled: editedSwitch ? collected.enabled : Boolean(before.enabled) };
+            // The new form's switch can also have been edited during Add. Otherwise the saved head owns it, as the loader
+            // reads it; a value that is no flag stays as saved (the loader reads it as off), only the switch replaces it.
+            const kept = flagScalar(before.enabled) ? settingFlagOn(before.enabled) : before.enabled;
+            return { ...collected, enabled: editedSwitch ? collected.enabled : kept };
         }, true) : await writeEntry(KEY, collected.id, (before) => { if (before) throw GONE; return collected; }, { name: serverName(collected) });
     } catch (error) {
         if (error === CANCELLED) { setCardMessage(server, 'Save cancelled. Your edits are kept here.', 'muted', 'save'); return; }
@@ -828,7 +846,7 @@ function bindCardEvents(card, rowServer) {
     });
     const changeTaskSession = (input) => {
         // A lifetime edit never silently removes the imported browser policy; a skill-bound row's is its skill's.
-        if (rowServer.skill || lifetimeFlagOn(rowServer.browser_policy)) {
+        if (rowServer.skill || settingFlagOn(rowServer.browser_policy)) {
             input.checked = lifetimeOf(rowServer).taskSession;
             return;
         }
@@ -1048,7 +1066,7 @@ function headHtml(server) {
     </div>`;
 }
 
-// The card's one line about every server: what is listed and what it weighs in a request, in the status's sentences.
+// The card's lead: what is listed and the catalog estimate from the same status read.
 function envelopeWords() {
     const envelope = mcpStatusEnvelope;
     if (envelope === null) return { text: STATUS_UNAVAILABLE, tone: 'warn' };
@@ -1058,9 +1076,18 @@ function envelopeWords() {
     const servers = Array.isArray(envelope.servers) ? envelope.servers : [];
     const tools = servers.reduce((sum, s) => sum + Number(s.tool_count || 0), 0);
     const weights = envelope.weights;
-    const cost = weights ? ` Connections map ${tokensLabel(weights.map_tokens)} in every Low/Max request; call schemas from task start ${tokensLabel(weights.schema_tokens_from_task_start)}.` : '';
+    // A server the estimate counts (its row carries schema_tokens) and has not pinned loads its schemas on demand.
+    const othersOnDemand = servers.some((s) => s.schema_tokens != null && !isPinned(s));
+    const estimate = weights ? catalogWeightWords(weights.map_tokens, weights.schema_tokens_from_task_start,
+        { atStart: true, othersOnDemand }) : '';
     const configured = configuredServerCount(servers);
-    return { text: `${configured} server${configured === 1 ? '' : 's'} configured, ${toolCountLabel(tools)} discovered.${cost}`, tone: '' };
+    return { text: `${configured} server${configured === 1 ? '' : 's'} configured, ${toolCountLabel(tools)} discovered.`, estimate, tone: '' };
+}
+
+function paintListEstimate(lead, estimate) {
+    const line = lead?.querySelector('[data-mcp-global-estimate]');
+    const text = estimate ? ` ${estimate}` : '';
+    if (line && line.textContent !== text) line.textContent = text;
 }
 
 function paintList() {
@@ -1069,7 +1096,9 @@ function paintList() {
     const lead = view.el.querySelector('[data-mcp-global]');
     const words = envelopeWords();
     if (lead) {
-        if (lead.textContent !== words.text) lead.textContent = words.text;
+        const status = lead.querySelector('[data-mcp-global-status]');
+        if (status.textContent !== words.text) status.textContent = words.text;
+        paintListEstimate(lead, words.estimate);
         lead.classList.toggle('ui-status', Boolean(words.tone));
         if (words.tone) lead.dataset.tone = words.tone; else delete lead.dataset.tone;
         lead.hidden = !words.text;
@@ -1196,7 +1225,7 @@ function mountList(container, { path, ctx }) {
             <div class="settings-card-head"><h3 class="settings-card-title">Servers</h3>
                 <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
                 <div class="ui-section-actions"><button type="button" class="btn btn-default btn-sm" data-tools-add>Add server</button></div></div>
-            <p class="settings-card-lead" data-mcp-global hidden></p>
+            <p class="settings-card-lead" data-mcp-global hidden><span data-mcp-global-status></span><span data-mcp-global-estimate data-i18n-fmt="mcp.catalog.estimate"></span></p>
             <div class="settings-rows" data-tools-list></div>
         </section>
         <section class="ui-card settings-card"><h3 class="settings-card-title">Elsewhere</h3>
@@ -1254,8 +1283,10 @@ function mountList(container, { path, ctx }) {
     const onShown = (event) => { if (event.detail?.path === path) void read(); };
     // The client's own switch changes what the status says about every server.
     const onSaved = (event) => { if (event.detail?.source === 'settings-row' && event.detail.page === 'tools') void refreshStatus(); };
+    const onLanguage = () => paintListEstimate(container.querySelector('[data-mcp-global]'), envelopeWords().estimate);
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
     globalThis.window?.addEventListener('ouro:settings-updated', onSaved);
+    globalThis.window?.addEventListener('ouro:language-changed', onLanguage);
     paintList();
     void read();
     return { unmount() {
@@ -1265,6 +1296,7 @@ function mountList(container, { path, ctx }) {
         container.removeEventListener('change', onChange);
         globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
         globalThis.window?.removeEventListener('ouro:settings-updated', onSaved);
+        globalThis.window?.removeEventListener('ouro:language-changed', onLanguage);
     } };
 }
 
@@ -1294,11 +1326,16 @@ function mountEditor(container, { path, ctx }, entry) {
         }
         void read();
     };
+    const onLanguage = () => {
+        if (editorView === view && view.server) paintEditorWeight(cardFor(view.server), view.server);
+    };
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
+    globalThis.window?.addEventListener('ouro:language-changed', onLanguage);
     const handle = { unsaved: () => Boolean(view.server && dirty.has(view.server)), unmount() {
         if (editorView === view) editorView = null;
         resetSecretReveals(container);
         globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
+        globalThis.window?.removeEventListener('ouro:language-changed', onLanguage);
     } };
     return read().then(() => handle);  // the shell titles the page once the read names the server
 }
@@ -1377,7 +1414,7 @@ export function applyMcpSettings(settings) {
         const previous = previousServers[index];
         const savedPrevious = savedMcpSecrets.get(previous);
         const unchanged = savedPrevious && savedPrevious.read === read
-            && savedPrevious.enabled === Boolean(s.enabled) && !savedPrevious.submitted
+            && savedPrevious.enabled === settingFlagOn(s.enabled) && !savedPrevious.submitted
             && !dirty.has(previous) && !held.has(previous) && !saving.has(previous);
         let kept = typed.get(read);
         if (!kept && unchanged) {
@@ -1417,15 +1454,15 @@ export function applyMcpSettings(settings) {
                 resetHeaderRows(kept);
             } else settleHeaderRows(kept, submitted.headers, s);
         }
-        if (kept && kept.enabled === baseline.enabled) kept.enabled = Boolean(s.enabled);
+        if (kept && kept.enabled === baseline.enabled) kept.enabled = settingFlagOn(s.enabled);
         const server = kept || {
-            ...s, id: String(s.id ?? ''), name: String(s.name ?? ''), enabled: Boolean(s.enabled),
+            ...s, id: String(s.id ?? ''), name: String(s.name ?? ''), enabled: settingFlagOn(s.enabled),
             transport: String(s.transport ?? 'streamable_http'), url: String(s.url ?? ''), command: String(s.command ?? ''),
             args: s.args ?? [], auth_header: String(s.auth_header ?? 'Authorization'), auth_token: String(s.auth_token ?? ''),
             allowed_tools: Array.isArray(s.allowed_tools) ? s.allowed_tools.map(String) : [], schemas_at_start: isPinned(s),
         };
         if (!kept || submitted) savedMcpSecrets.set(server, savedEntry(s, submitted ? baseline.token : token));
-        else baseline.enabled = Boolean(s.enabled);
+        else baseline.enabled = settingFlagOn(s.enabled);
         if (pageId(server)) NAMES.set(pageId(server), serverName(server));
         return server;
     });
@@ -1460,7 +1497,7 @@ function isServer(server) {
 /** One server as Save and Test send it; header rows decide headers and the legacy pair. */
 function collectServer(s) {
     return {
-        ...s, id: String(s.id || '').trim(), name: String(s.name || '').trim(), enabled: Boolean(s.enabled),
+        ...s, id: String(s.id || '').trim(), name: String(s.name || '').trim(), enabled: settingFlagOn(s.enabled),
         transport: String(s.transport || 'streamable_http'), url: String(s.url || '').trim(), command: String(s.command || '').trim(),
         args: s.args ?? [], auth_header: String(s.auth_header || 'Authorization').trim() || 'Authorization',
         auth_token: String(s.auth_token || ''), allowed_tools: Array.isArray(s.allowed_tools) ? s.allowed_tools.map(String) : [],

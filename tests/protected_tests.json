@@ -2524,7 +2524,7 @@
   "tests/test_mcp_task_session_lifecycle.py::test_a_moved_authors_pause_park_ends_its_server_before_its_scope_read_and_resume_starts_a_new_one": [
    2566
   ],
-  "tests/test_mcp_ui_static.py::test_mcp_cards_show_the_schema_pin_and_what_each_server_costs_a_request": [
+  "tests/test_mcp_ui_static.py::test_mcp_cards_show_catalog_estimates_and_schema_timing": [
    2332
   ],
   "tests/test_memory_blocks.py::TestScratchpadBlocks::test_no_rotation_past_the_former_ten_block_cap": [

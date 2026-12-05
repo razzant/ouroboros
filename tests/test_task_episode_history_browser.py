@@ -337,3 +337,49 @@ def test_physical_episode_content_survives_continue(tmp_path, engine):
         server.server_close()
         thread.join(5)
         (evidence / 'facts.json').write_text(json.dumps(facts, indent=2), encoding='utf-8')
+
+
+@pytest.mark.ui_browser
+@pytest.mark.parametrize('engine', ['chromium', 'webkit'])
+def test_an_adoption_announced_before_its_card_mounts_keeps_the_head(engine):
+    """#4054: the early-name buffer through the real chat: the author's adoption, then a plain announcement, then the
+    card and its final without a title; the same order without an adoption shows the whole line in the name's place."""
+    from playwright.sync_api import expect, sync_playwright
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        source = (ROOT / path.lstrip('/')).resolve()
+        if path == '/':
+            route.fulfill(body=HTML, content_type='text/html')
+        elif source.is_relative_to(ROOT / 'web') and source.is_file():
+            route.fulfill(body=source.read_bytes(), content_type=mimetypes.guess_type(source.name)[0] or 'text/plain')
+        elif path == '/api/chat/history':
+            route.fulfill(json={'messages': [], 'window': {'complete': True}, 'page_cursor': 'recent',
+                                'has_more': False, 'next_cursor': None})
+        else:
+            route.fulfill(json={'active_direct_turns': [], 'supervisor_ready': True})
+
+    line = 'Ready! also checked the tables.'
+    with sync_playwright() as playwright:
+        browser = getattr(playwright, engine).launch()
+        try:
+            page = browser.new_page(viewport={'width': 1100, 'height': 850})
+            page.route('**/*', serve)
+            page.goto('http://127.0.0.1/')
+            page.wait_for_function('window.fixture?.instance.hasPaintedHistory()')
+
+            def emit(kind, row):
+                page.evaluate('([kind,row])=>fixture.handlers.get(kind)(row)', [kind, row])
+
+            emit('task_named', {'task_id': 'adopted', 'suggested_name': 'Ready!', 'title': 'Ready!'})
+            for task_id, head in (('adopted', 'Ready!'), ('plain', line)):
+                older = 'Earlier name' if task_id == 'adopted' else 'Ready!'
+                emit('task_named', {'task_id': task_id, 'suggested_name': older})
+                emit('chat', {'chat_id': 1, 'task_id': task_id, 'role': 'assistant', 'is_progress': True, 'narration': True,
+                              'text': 'Checking', 'content': 'Checking', 'ts': T})
+                emit('log', {'chat_id': 1, 'data': {'type': 'task_done', 'task_id': task_id, 'status': 'completed', 'ts': T,
+                                                    'suggested_name': older, 'wake_summary': 'Ready!', 'wake_line': line}})
+                title = page.locator(f'.chat-live-card[data-task-id="{task_id}"] [data-live-title]')
+                expect(title).to_have_text(head)
+        finally:
+            browser.close()

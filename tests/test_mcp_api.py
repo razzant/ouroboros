@@ -7,6 +7,9 @@ needed, and the full server lifespan is deliberately not started.
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 from typing import Any, Dict
 from unittest.mock import Mock, patch
 
@@ -16,6 +19,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from ouroboros import mcp_client
+from tests.test_settings_secret_mask import settings_client  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -364,6 +368,45 @@ def test_refresh_endpoint_targets_single_server(tmp_path, monkeypatch):
         assert data["tool_count"] == 1
     finally:
         _stop(patches)
+
+
+def test_settings_mcp_flags_survive_browser_json(settings_client, settings_refresh_request):  # noqa: F811
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is needed for the browser JSON round-trip")
+    client, on_disk, saved = settings_client
+    values = json.loads('[1.0, 1.0, 1, true, false, "1", " YES ", "false", "1.0"]')
+    flag_keys = ("enabled", "schemas_at_start", "task_session", "browser_policy")
+    rows = [dict(id=f"example-{i}", url="https://example.test/mcp", enabled=value, schemas_at_start=value)
+            for i, value in enumerate(values)]
+    rows[1].update(task_session=1.0, browser_policy=1.0)
+    on_disk.update(MCP_ENABLED=False, MCP_SERVERS=rows)
+    original = json.dumps(rows)
+
+    # writeEntry edits one row but JSON.stringify sends every row from a fresh Settings GET.
+    def save_field(index, field, value):
+        response = client.get("/api/settings")
+        assert response.status_code == 200, response.text
+        body = subprocess.run([node, "-e", "const {MCP_SERVERS} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));"
+                               "MCP_SERVERS[process.argv[1]][process.argv[2]] = JSON.parse(process.argv[3]);"
+                               "process.stdout.write(JSON.stringify({MCP_SERVERS}));", str(index), field, json.dumps(value)],
+                              input=response.text, capture_output=True, text=True, check=True, timeout=10).stdout
+        posted = client.post("/api/settings", content=body, headers={"content-type": "application/json"})
+        assert posted.status_code == 200, posted.text
+
+    save_field(0, "schemas_at_start", True)
+    assert json.dumps(rows) == original, "the reader must not edit its input"
+    stored = saved["MCP_SERVERS"]
+    assert stored[0]["enabled"] is False and stored[0]["schemas_at_start"] is True
+    assert all(stored[1][key] is False for key in flag_keys)
+    assert json.dumps([row["enabled"] for row in stored[2:]]) == json.dumps(values[2:])
+    assert [mcp_client.normalize_server_config(row, settings={}).enabled for row in stored] == [
+        False, False, True, True, False, True, True, False, False]
+
+    save_field(0, "enabled", True)
+    assert mcp_client.normalize_server_config(saved["MCP_SERVERS"][0], settings={}).enabled
+    save_field(2, "enabled", False)
+    assert not mcp_client.normalize_server_config(saved["MCP_SERVERS"][2], settings={}).enabled
 
 
 def test_settings_post_rehydrates_masked_auth_token(tmp_path, monkeypatch, settings_refresh_request):

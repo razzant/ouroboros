@@ -39,7 +39,7 @@ function fixture(t) {
         title: () => walkCard(messages, taskId)?.querySelector('[data-live-title]').textContent,
         activity: () => walkCard(messages, taskId)?.querySelector('[data-live-activity]').textContent,
         emit: row => handlers.get('chat')({ ...row, content: row.text, history_id: undefined }),
-        name: name => handlers.get('task_named')({ task_id: taskId, suggested_name: name }),
+        name: (name, extra) => handlers.get('task_named')({ task_id: taskId, suggested_name: name, ...extra }),
         log,
         tool: () => log({ type: 'tool_call_started', ts: at(30), tool: 'read_file', invocation_id: 'first-tool' }),
         terminal: status => instance.hydrateStateSnapshot({ active_chat_activities: [{
@@ -57,6 +57,19 @@ function fixture(t) {
         },
     };
 }
+
+for (const early of [false, true]) test(`a ${early ? 'buffered' : 'late'} coined name keeps the full closing line`, t => {
+    const f = fixture(t), name = 'Ready!', sentence = 'Ready! also checked the tables.';
+    if (early) f.name(name, { model_coined: true });
+    f.emit(newer);
+    f.log({ type: 'task_done', ts: at(40), status: 'completed', task_terminal_status: 'completed',
+        wake_summary: name, wake_line: sentence });
+    if (!early) f.name(name, { model_coined: true });
+    const mounted = f.card();
+    f.name(name);
+    assert.equal(f.card(), mounted);
+    assert.deepEqual([f.title(), f.activity()], [name, sentence]);
+});
 
 for (const order of ['tool-first', 'history-first', 'finished-first', 'failed-first', 'stopped-first']) {
     for (const reverse of [false, true]) test(`${order}: newest authored headline survives ${reverse ? 'reverse' : 'forward'} history`, async t => {

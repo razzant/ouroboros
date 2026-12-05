@@ -843,6 +843,7 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
     task_id, name = str(evt.get("task_id") or ""), str(evt.get("suggested_name") or "")
     if not task_id or not name:
         return
+    announced, coined = name, evt.get("model_coined") is True
     with _queue_lock:
         row = _queue_row(ctx, task_id)
         named = isinstance(row, dict) and bool(row.get("suggested_name"))
@@ -856,8 +857,9 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
                 if execution != canonical and "suggested_name" not in canonical_name_fields(record):
                     record = load_task_result(execution, task_id, strict=True) or {}
                 chosen = str(record.get("suggested_name") or "") or name
+                coined = coined and chosen == record.get("suggested_name") == record.get("model_coined_name")
         except Exception as exc:
-            chosen = ""
+            chosen, coined = "", False
             log.warning("task_named %r for %s not applied: its result could not be read (%r); "
                         "the queue row keeps its name", name, task_id, exc)
         with _queue_lock:
@@ -868,7 +870,10 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
                     persist_queue_snapshot(reason="conversation_turn_named")
                 chosen = row["suggested_name"]
         name = chosen or name
+    title = str(evt.get("title") or "")  # a Continue's adoption: the name is the work's authored title
     try:
-        ctx.bridge.broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name})
+        ctx.bridge.broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name,
+                              **({"model_coined": True} if coined and name == announced else {}),
+                              **({"title": title} if title and title == name else {})})
     except Exception:
         log.debug("task_named broadcast failed for %s", task_id, exc_info=True)

@@ -344,8 +344,8 @@ assert.match((await open('tools/old', { MCP_SERVERS: entries })).text(), /Saved 
 """)
 
 
-def test_mcp_cards_show_the_schema_pin_and_what_each_server_costs_a_request():
-    """#2332: the owner sees each server's weight and pins its call schemas from task start."""
+def test_mcp_cards_show_catalog_estimates_and_schema_timing():
+    """#2332: the sum at task start excludes on-demand schemas; weights describe the catalog, not a call."""
     _run(r"""
 const status = { enabled: true, sdk_available: true, servers: [
     { id: 'gitlab', tool_count: 99, map_tokens: 2400, schema_tokens: 31000, schemas_at_start: false },
@@ -356,19 +356,84 @@ const settings = { MCP_ENABLED: true, MCP_SERVERS: [{ id: 'gitlab', url: 'https:
 const weight = (page) => page.container.querySelector('[data-mcp-weight]').textContent;
 const gitlab = await open('tools/gitlab', settings, status);
 assert.ok(gitlab.field('schemas_at_start'));
-assert.equal(weight(gitlab), 'Connections map ≈2.4k tokens in every Low/Max request; call schemas ≈31.0k tokens, loaded when Ouroboros takes up this server.');
+assert.equal(weight(gitlab), 'Main Low/Max estimate (tokens): map ≈2.4k; schemas ≈31.0k on demand.');
 const slack = await open('tools/slack', settings, status);
-assert.match(weight(slack), /call schemas ≈4\.6k tokens in every Low\/Max request from task start/);
+assert.equal(weight(slack), 'Main Low/Max estimate (tokens): map ≈120; schemas ≈4.6k at start.');
 assert.ok(slack.field('schemas_at_start').hasAttribute('checked'));
 assert.equal(saved(0).schemas_at_start, false);
 assert.equal(saved(1).schemas_at_start, true);
-// Unpinning says at once what the request then carries, before any Save.
+// Unpinning updates the form's schema timing before any Save.
 await slack.tick('schemas_at_start', false, 'change');
-assert.match(weight(slack), /call schemas ≈4\.6k tokens, loaded when Ouroboros takes up this server\./);
+assert.equal(weight(slack), 'Main Low/Max estimate (tokens): map ≈120; schemas ≈4.6k on demand.');
 assert.equal(saved(1).schemas_at_start, false);
 const list = await open('tools', settings, status);
-assert.equal(list.container.querySelector('[data-mcp-global]').textContent,
-    '2 servers configured, 110 tools discovered. Connections map ≈2.6k tokens in every Low/Max request; call schemas from task start ≈4.6k tokens.');
+const total = list.container.querySelector('[data-mcp-global]').textContent;
+assert.equal(total.trim(), '2 servers configured, 110 tools discovered. Main Low/Max estimate (tokens): map ≈2.6k; schemas ≈4.6k at start, others on demand.');
+// Every counted server pinned: nothing waits for demand, so the sum names no others.
+const pinned = { ...status, servers: status.servers.map((row) => ({ ...row, schemas_at_start: true })),
+    weights: { ...status.weights, schema_tokens_from_task_start: 35600 } };
+const all = await open('tools', settings, pinned);
+assert.equal(all.container.querySelector('[data-mcp-global]').textContent.trim(),
+    '2 servers configured, 110 tools discovered. Main Low/Max estimate (tokens): map ≈2.6k; schemas ≈35.6k at start.');
+// An older text flag reads as the loader reads it ('yes', 'on', '1'; anything else is off): switch, weight and Save agree.
+for (const [flag, on] of [['yes', true], ['On', true], ['maybe', false]]) {
+    const rows = [settings.MCP_SERVERS[0], { ...settings.MCP_SERVERS[1], schemas_at_start: flag }];
+    const page = await open('tools/slack', { ...settings, MCP_SERVERS: rows }, status);
+    assert.equal(page.field('schemas_at_start').hasAttribute('checked'), on, flag);
+    assert.equal(weight(page), `Main Low/Max estimate (tokens): map ≈120; schemas ≈4.6k ${on ? 'at start' : 'on demand'}.`);
+    assert.equal(saved(1).schemas_at_start, on, flag);
+}
+""")
+
+
+def test_mcp_estimates_follow_a_language_switch_on_the_open_page_and_keep_an_unsaved_pin():
+    """The estimates are composed strings the overlay leaves alone: an open list and an open server page say them again
+    in the new language, the page from its unsaved form, and leaving either page takes its listener with it."""
+    _run(r"""
+import { applyPayload, setMissTransport } from './web/modules/i18n.js';
+setMissTransport(() => Promise.resolve(null));
+document.documentElement = new NodeStub('html');
+document.createTreeWalker = () => ({ nextNode: () => null });  // the overlay's walk: the stand-in body holds no text
+const RU = { language: 'ru', english: false, revision: 1, entries: {
+    'Main Low/Max estimate (tokens): map {map}; schemas {schemas} on demand.': { text: 'Оценка Main Low/Max (токены): карта {map}; схемы {schemas} по запросу.' },
+    'Main Low/Max estimate (tokens): map {map}; schemas {schemas} at start.': { text: 'Оценка Main Low/Max (токены): карта {map}; схемы {schemas} с начала.' },
+    'Main Low/Max estimate (tokens): map {map}; schemas {schemas} at start, others on demand.': {
+        text: 'Оценка Main Low/Max (токены): карта {map}; схемы {schemas} с начала, остальные по запросу.' } } };
+const EN = { language: '', english: true, revision: 2, entries: {} };
+const status = { enabled: true, sdk_available: true, servers: [
+    { id: 'gitlab', tool_count: 99, map_tokens: 2400, schema_tokens: 31000, schemas_at_start: false },
+    { id: 'slack', tool_count: 11, map_tokens: 120, schema_tokens: 4600, schemas_at_start: true }],
+    weights: { tools: 110, map_tokens: 2600, schema_tokens_from_task_start: 4600 } };
+const settings = { MCP_ENABLED: true, MCP_SERVERS: [{ id: 'gitlab', url: 'https://g.test/mcp', enabled: true },
+    { id: 'slack', url: 'https://s.test/mcp', enabled: true, schemas_at_start: true }] };
+const listeners = () => (window.events.get('ouro:language-changed') || []).length;
+const before = listeners();
+const slack = await open('tools/slack', settings, status);
+assert.equal(listeners(), before + 1);
+const weight = () => slack.container.querySelector('[data-mcp-weight]').textContent;
+const pin = await slack.tick('schemas_at_start', false, 'change');  // unsaved: the form holds it
+applyPayload(RU);
+assert.equal(weight(), 'Оценка Main Low/Max (токены): карта ≈120; схемы ≈4.6k по запросу.');
+assert.equal(slack.field('schemas_at_start'), pin, 'the same control, not a redrawn one');
+assert.equal(pin.checked, false);
+assert.equal(saved(1).schemas_at_start, false, 'Save would still send the unsaved choice');
+applyPayload(EN);
+assert.equal(weight(), 'Main Low/Max estimate (tokens): map ≈120; schemas ≈4.6k on demand.');
+const list = await open('tools', settings, status);  // the server page's Discard and unmount came first
+assert.equal(listeners(), before + 1, 'the left page took its listener');
+const statusLine = () => list.container.querySelector('[data-mcp-global-status]').textContent;
+const estimate = () => list.container.querySelector('[data-mcp-global-estimate]').textContent.trim();
+applyPayload(RU);
+assert.equal(estimate(), 'Оценка Main Low/Max (токены): карта ≈2.6k; схемы ≈4.6k с начала, остальные по запросу.');
+assert.equal(statusLine(), '2 servers configured, 110 tools discovered.');
+applyPayload(EN);
+assert.equal(estimate(), 'Main Low/Max estimate (tokens): map ≈2.6k; schemas ≈4.6k at start, others on demand.');
+mounted.unmount();
+mounted = null;
+assert.equal(listeners(), before, 'no page left listening');
+applyPayload(RU);
+assert.equal(estimate(), 'Main Low/Max estimate (tokens): map ≈2.6k; schemas ≈4.6k at start, others on demand.');
+applyPayload(EN);
 """)
 
 

@@ -427,6 +427,69 @@ test('naming has one headline owner: every kind of card keeps its line, and a re
     } finally { f.close(); }
 });
 
+test('a name that arrives before its card mounts keeps its adoption; an ordinary early name gives way to its line', async () => {
+    const line = 'Ready! also checked the tables.';
+    const ending = { suggested_name: 'Ready!', wake_summary: 'Ready!', wake_line: line };
+    const history = [];
+    const f = fixture(history);
+    try {
+        const named = (id, extra = {}) => f.handlers.get('task_named')({ task_id: id, suggested_name: 'Ready!', ...extra });
+        named('adopted', { title: 'Ready!' });
+        for (const id of ['adopted', 'plain', 'other']) named(id, id === 'other' ? { title: 'Another name' } : {});
+        assert.equal(f.card('adopted'), null, 'the frames came before any card');
+        f.census([...direct('adopted'), ...direct('plain'), ...direct('other')]);
+        for (const id of ['adopted', 'plain', 'other']) {
+            f.emit({ task_id: id, content: SPOKEN, narration: true });
+            assert.equal(f.title(id), 'Ready!', `${id}: the early name is the mounted card's`);
+            f.handlers.get('log')(done(id, ending));
+        }
+        assert.deepEqual([f.title('adopted'), f.activity('adopted')], ['Ready!', line], 'the final without a title');
+        for (const id of ['plain', 'other']) assert.deepEqual([f.title(id), f.activity(id)], [line, ''], id);
+        named('adopted');
+        history.push(...['adopted', 'plain'].map(id => row({ task_id: id, text: SPOKEN, content: SPOKEN, narration: true,
+            suggested_name: 'Ready!', ts: '2026-09-16T11:59:00Z' })));
+        await f.instance.refreshHistory({ revision: 1 });  // older rows, no title
+        assert.deepEqual([f.title('adopted'), f.title('plain')], ['Ready!', line]);
+    } finally { f.close(); }
+});
+
+test('a reload keeps the name the record says as its title through a late ordinary announcement; a Continue\'s claim still lands', async () => {
+    const line = 'Ready! also checked the tables.', claimed = 'Continue: Weekly report';
+    const ended = { role: 'system', is_progress: false, system_type: 'task_summary', text: 'Ended', content: 'Ended', task_terminal_status: 'completed',
+        outcome_phase: 'done', outcome_final: true, outcome_axes: { lifecycle: { status: 'completed' } }, ts: '2026-09-16T12:00:02Z' };
+    const history = ['adopted', 'plain'].flatMap(id => {
+        const named = { task_id: id, suggested_name: 'Ready!', ...(id === 'adopted' && { title: 'Ready!' }) };
+        return [row({ ...named, text: SPOKEN, content: SPOKEN, narration: true }), row({ ...named, ...ended, wake_summary: 'Ready!', wake_line: line })];
+    });
+    history.push(row({ task_id: 'next', suggested_name: 'Continue: Why totals differ', title: 'Continue: Why totals differ',
+        text: SPOKEN, content: SPOKEN, narration: true }));
+    const f = fixture(history);
+    try {
+        await f.instance.refreshHistory({ revision: 1 });
+        assert.deepEqual([f.title('adopted'), f.activity('adopted')], ['Ready!', line]);
+        assert.deepEqual([f.title('plain'), f.activity('plain')], [line, '']);
+        for (const id of ['adopted', 'plain']) f.handlers.get('task_named')({ task_id: id, suggested_name: 'Earlier draft' });
+        assert.deepEqual([f.title('adopted'), f.activity('adopted')], ['Ready!', line], 'the author\'s name stays');
+        assert.deepEqual([f.title('plain'), f.activity('plain')], ['Earlier draft', line], 'an unauthored name follows its announcement');
+        f.handlers.get('task_named')({ task_id: 'next', suggested_name: claimed });
+        assert.equal(f.title('next'), claimed, 'the host announces a successor\'s claimed name plain');
+    } finally { f.close(); }
+});
+
+test('a finished run\'s Details say the line its card says, not the cut its name is compared with', () => {
+    const line = 'Проверил оба формата, в т. ч. таблицы.', cut = 'Проверил оба формата, в т.';
+    const f = fixture();
+    try {
+        f.census(direct('sched'));
+        f.emit({ task_id: 'sched', content: SPOKEN, narration: true });
+        f.handlers.get('task_named')({ task_id: 'sched', suggested_name: 'Weekly check' });
+        f.handlers.get('log')(done('sched', { suggested_name: 'Weekly check', schedule_name: 'Weekly check', wake_summary: cut, wake_line: line }));
+        assert.deepEqual([f.title('sched'), f.activity('sched')], ['Weekly check', line]);
+        assert.match(f.card('sched').querySelector('[data-live-facts]').innerHTML,
+            /^<div class="chat-live-fact"><dt>In its words<\/dt><dd><span data-i18n-authored>Проверил оба формата, в т\. ч\. таблицы\.<\/span>/);
+    } finally { f.close(); }
+});
+
 test('a continuation takes the work\'s name through the same owner: its line, or its finished summary', async () => {
     const claim = { continued_by: { state: 'admitted', successor_task_id: 'next' } };
     const history = [

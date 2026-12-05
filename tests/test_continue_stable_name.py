@@ -130,9 +130,12 @@ def test_a_gist_of_several_sentences_leaves_its_first_as_a_name_a_continue_repla
     receipt = _update_focus(_ctx(env, first), "Reading the bank's export", RECENT, work_name=SUBJECT)
     assert f"Work name set: {SUBJECT!r}" in receipt and load_task_result(env.root, "origin-1")["wake_summary"] == gist
     for record in ({"suggested_name": "Mail check", "wake_summary": gist}, {"suggested_name": "March and April match;",
-                   "wake_summary": gist}, {"suggested_name": SENTENCE, "wake_summary": gist, "title": "Bank export"}):
+                   "wake_summary": gist}, {"suggested_name": SENTENCE, "wake_summary": gist, "title": "Bank export"},
+                   {"suggested_name": SENTENCE, "wake_summary": gist, "model_coined_name": SENTENCE}):  # its namer's
         assert not summary_stands_as_name(record), record
     assert summary_stands_as_name({"suggested_name": SENTENCE, "wake_summary": SENTENCE})  # a record from before
+    # A coined name the closing write replaced proves nothing of the name standing now.
+    assert summary_stands_as_name({"suggested_name": SENTENCE, "wake_summary": gist, "model_coined_name": "Mail check"})
 
 
 def test_a_retried_name_is_the_name_standing(env):
@@ -319,30 +322,34 @@ def test_a_valid_current_attempt_names_with_every_old_fact_kept(env):
     assert changed == {"title", "suggested_name", "updated_at"}, changed
 
 
-def _late_namer(env, monkeypatch, task_id, before_write):
+def _late_namer(env, monkeypatch, task_id, before_write, name="A different delayed title"):
     """A turn namer whose model call settled, paused at its row read while ``before_write`` lands."""
     import threading
 
     import ouroboros.task_results as results
     from ouroboros import project_naming
 
-    waiting, release, settled, broadcasts = threading.Event(), threading.Event(), threading.Event(), []
+    waiting, release, broadcasts, threads = threading.Event(), threading.Event(), [], []
     original = results.load_task_result
 
     def wait_first(*args, **kwargs):
         if threading.current_thread().name == f"namer-{task_id}":
+            threads.append(threading.current_thread())
             waiting.set()
             assert release.wait(10)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(results, "load_task_result", wait_first)
-    monkeypatch.setattr(project_naming, "llm_project_name", lambda *a, **k: "A different delayed title")
-    monkeypatch.setattr(project_naming, "_refresh_root_cost_after_naming", lambda *a: settled.set())
+    monkeypatch.setattr(project_naming, "llm_project_name", lambda *a, **k: name)
+    monkeypatch.setattr(project_naming, "_refresh_root_cost_after_naming", lambda *a: None)
     project_naming.spawn_turn_namer(env.root, task_id, "Look into the weekly totals", broadcast=broadcasts.append)
     assert waiting.wait(5)
-    before_write()
-    release.set()
-    assert settled.wait(5)
+    try:
+        before_write()
+    finally:
+        release.set()
+        threads[0].join(5)
+    assert not threads[0].is_alive()
     return broadcasts
 
 
@@ -373,7 +380,97 @@ def test_a_late_turn_namer_still_names_a_turn_nobody_adopted(env, monkeypatch):
     write_task_result(env.root, "plain-1", "running", chat_id=7, root_task_id="plain-1", delegation_role="root", title="Owner's title")
     broadcasts = _late_namer(env, monkeypatch, "plain-1", lambda: None)
     assert load_task_result(env.root, "plain-1")["suggested_name"] == "A different delayed title"
-    assert broadcasts == [{"type": "task_named", "task_id": "plain-1", "suggested_name": "A different delayed title"}]
+    assert broadcasts == [{"type": "task_named", "task_id": "plain-1", "suggested_name": "A different delayed title",
+                           "model_coined": True}]
+
+
+def test_a_turn_completed_before_naming_announces_its_coined_name_live(env, monkeypatch):
+    tid = "late-1"
+    write_task_result(env.root, tid, "running", chat_id=1)
+    worker_frames = _late_namer(env, monkeypatch, tid,
+                                lambda: write_task_result(env.root, tid, "completed", wake_summary="Ready!"), "Ready!")
+    assert load_task_result(env.root, tid)["model_coined_name"] == "Ready!"
+    handle, frames = _live(env)
+    handle(worker_frames[0])  # the direct turn has already left the queue
+    assert frames == [{"type": "task_named", "task_id": tid, "suggested_name": "Ready!", "model_coined": True}]
+    env.workers.RUNNING[tid] = {"task": {"id": tid, "suggested_name": "Ready!", "drive_root": str(env.root)}}
+    handle(worker_frames[0])
+    assert frames[-1] == frames[0]  # an authoritative queue read confirms the same coined name
+    write_task_result(env.root, tid, "completed", suggested_name="Current", model_coined_name="Current")
+    handle(worker_frames[0])
+    assert frames[-1] == {"type": "task_named", "task_id": tid, "suggested_name": "Current"}
+
+
+@pytest.mark.parametrize("initial", ["Ready!", "Which tables"])
+def test_late_coined_name_reopens_over_its_terminal_publication(env, monkeypatch, initial):
+    import asyncio
+    import json
+    import subprocess
+    from pathlib import Path
+
+    from ouroboros import dialogue_store
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.preflight_node import resolve_node
+    from ouroboros.project_dialogue import append_terminal_task_projection
+    from ouroboros.project_naming import late_input_names
+    from tests._dialogue import healthy_main_fixture, rows
+    from tests._store_shared import delete_result, seed_result
+
+    root, tid, line = env.root, "late-report", "Ready! also checked the tables."
+    healthy_main_fixture.__wrapped__(root)
+    quiz = dict(quiz_id="q", question=initial, state="answered", answered_after_terminal=True)
+    meta = {"late_answer": {"task_id": "asker", "quiz_id": "q", "answer_snapshot": {"task_id": "asker", "quiz": quiz}}}
+    name, _ = late_input_names(root, meta, "Check the tables")
+    fields = dict(chat_id=1, root_task_id=tid, delegation_role="root", _is_direct_chat=True,
+                  _attempt=1, suggested_name=name, metadata=meta)
+    write_task_result(root, tid, "running", **fields)
+    dialogue_store.append(root, "progress", dict(task_id=tid, chat_id=1, text="Checking", narration=True,
+                                                  ts="2026-01-01T10:00:00Z", task_attempt=1))
+
+    def finish():
+        result = write_task_result(root, tid, "completed", wake_summary=line, result="Report",
+                                   _terminal_observed=True, loop_outcome={"usage": {"total_rounds": 4}})
+        assert append_terminal_task_projection(root, tid, {"id": tid, **fields}, result, {"chat_id": 1})
+
+    [named] = _late_namer(env, monkeypatch, tid, finish, "Ready!")
+    assert name == initial and named["model_coined"] is True
+    [published] = [row for row in rows(root) if row.get("summary_kind") == "terminal_root_projection"]
+
+    def reload():
+        response = asyncio.run(make_chat_history_endpoint(root)(SimpleNamespace(query_params={"chat_id": "1"})))
+        assert response.status_code == 200
+        page = json.loads(response.body)["messages"]
+        return page, next(row for row in page if row.get("summary_kind") == "terminal_root_projection")
+
+    page, receipt = reload()
+    frozen = receipt["historical_terminal"]
+    assert (frozen["suggested_name"], frozen["named_by_summary"]) == (initial, initial == "Ready!")
+    [progress] = [row for row in page if row["is_progress"]]
+    assert page.index(progress) < page.index(receipt) and progress["named_by_summary"] is False
+    # This calls the page-level reducer, not the single-row overlay in isolation.
+    node = resolve_node()
+    assert node, "the history page's reducer requires Node"
+    reduced = subprocess.run([node, "--input-type=module", "-e", """
+        import { replayedTerminalRecords } from './web/modules/settled_card.js';
+        let text = ''; for await (const chunk of process.stdin) text += chunk;
+        const { detail } = replayedTerminalRecords(JSON.parse(text), new Map(), new Map()).get('late-report');
+        console.log(JSON.stringify([detail.suggested_name, detail.title, detail.named_by_summary,
+            detail.wake_line, detail.rounds, detail.terminal_time]));
+        """], input=json.dumps(page), text=True, capture_output=True, timeout=15,
+        cwd=Path(__file__).resolve().parents[1], check=True)
+    assert json.loads(reduced.stdout) == ["Ready!", "", False, line, 4, frozen["terminal_time"]]
+
+    saved = load_task_result(root, tid)
+    seed_result(root, tid, {**saved, "task_attempt": 2, "suggested_name": "New attempt", "title": "New attempt",
+                            "model_coined_name": None, "wake_summary": "Second result."})
+    _, older = reload()
+    assert older["historical_terminal"] == frozen and older["suggested_name"] == initial
+    assert older["current_outcome"]["task_attempt"] == 2
+    delete_result(root, tid)
+    response = asyncio.run(make_chat_history_endpoint(root)(SimpleNamespace(query_params={"chat_id": "1"})))
+    assert response.status_code == 200
+    assert any(row.get("historical_terminal") == frozen for row in json.loads(response.body)["messages"])
+    assert [row for row in rows(root) if row.get("summary_kind") == "terminal_root_projection"] == [published]
 
 
 # A split root's execution replica (its child drive) predates the canonical name: the shared replica reducer
@@ -528,6 +625,7 @@ def test_a_split_continues_claimed_name_reaches_its_live_card_history_and_copyba
             handle(event)
     assert load_task_result(child, task["id"])["suggested_name"] == admitted != claimed  # the replica predates it
     assert [(row["task_id"], row["suggested_name"]) for row in broadcasts] == [("origin-1", WEEKLY), (task["id"], claimed)]
+    assert [row.get("title") for row in broadcasts] == [WEEKLY, None]  # the adopted name is the work's authored title
     assert env.workers.RUNNING[task["id"]]["task"]["suggested_name"] == claimed  # the queue row follows by value
     own = _effective(env, task["id"])
     assert own["suggested_name"] == claimed
@@ -536,7 +634,7 @@ def test_a_split_continues_claimed_name_reaches_its_live_card_history_and_copyba
     copy_child_task_result(env.root, {**task, "drive_root": str(child)})
     assert load_task_result(env.root, task["id"])["suggested_name"] == claimed
     handle({"type": "task_named", "task_id": task["id"], "suggested_name": admitted})  # an older frame, late
-    assert broadcasts[-1]["suggested_name"] == claimed == task["suggested_name"]
+    assert broadcasts[-1]["suggested_name"] == claimed == task["suggested_name"] and "title" not in broadcasts[-1]
 
 
 def test_an_untitled_split_run_still_takes_its_executions_name_live(env):
