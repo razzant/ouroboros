@@ -43,7 +43,7 @@ openai==2.53.0
 packaging==26.3
 pillow==12.3.0 ; python_full_version < '3.11'
 pillow==13.0.0 ; python_full_version >= '3.11'
-pip==26.2.1
+pip==26.2.2
 playwright==1.62.0 ; sys_platform != 'win32'
 playwright==1.65.3 ; sys_platform == 'win32'
 playwright-stealth==2.0.3
