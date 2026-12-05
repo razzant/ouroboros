@@ -105,7 +105,8 @@ def remote_input_snapshot(ctx, drive, gateway, authority, inputs, invocation_id,
     _record_baseline_manifest(drive, task_id, invocation_id, snapshot)
     note = (f"The staged input directory is separate from your empty private worktree: "
             f"consult {prepared / 'inputs.json'} using the remote path map below. "
-            "Manifest 'local' paths are relative to that directory, not to the worktree.\n")
+            "Manifest 'local' paths are relative to that directory, not to the worktree. "
+            "The manifest describes staged copies, not an additional filesystem-read boundary.\n")
     selected = inputs.selected
     if selected:
         selected = [{**row, "carrier": "outside_scope_path"} for row in selected]

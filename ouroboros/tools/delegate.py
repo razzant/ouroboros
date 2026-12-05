@@ -695,7 +695,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                             engine_version=str(getattr(gateway, "engine_version", "") or ""),
                             snapshot_facts=_snapshot_facts(snapshot), documents=documents.facts, input_files=inputs.selected,
                             effort_fact=({} if recovering else actor.get("effort_fact")), receipt=start_facts(request_body, _start_lineage(request_body, invocation_id, authority, inputs, recovering), named),
-                            held=adopted, keyed=not getattr(gateway, "stages_workspace", False))
+                            held=adopted, keyed=not getattr(gateway, "stages_workspace", False),
+                            linked_copy=snapshot is not None and not getattr(snapshot, "standalone", False))
 
 
 def _start_lineage(request: Any, invocation_id: str, authority: "DelegatedRunShape", inputs: Any, recovering: bool) -> Any:
@@ -711,7 +712,7 @@ def _started_payload(handle: Dict[str, Any], run_id: str, route: Any, access: st
                      baseline_sha: str, engine_version: str = "", resource_ref=None, processing=None,
                      prompt_cache_ttl=None, continuation=None, max_seconds: int = 0, max_seconds_basis: str = "",
                      snapshot_facts=None, effort_fact=None, plan=None, documents=None, input_files=None,
-                     receipt=None, held=None, keyed=True) -> ToolResult:
+                     receipt=None, held=None, keyed=True, linked_copy=False) -> ToolResult:
     """The one author of delegate_start's started result (note + payload).
 
     An undurable custody row is the loudest fact and goes first: a nanny that walks away from an uncustodied MUTATING
@@ -729,8 +730,8 @@ def _started_payload(handle: Dict[str, Any], run_id: str, route: Any, access: st
         " (scoped HOME selects native state and credentials, not filesystem confinement)"
         if authority.isolation == "live" else ""), None)]
     if snapshot_id and authority.investigation:  # nothing from its copy can land: no write root, this fact instead
-        facts["access"].append(("investigation", "evidence-only investigation in a private worktree (execution_root): "
-                                "changes are kept as evidence and never applied; the host forbids commits", False))
+        location = "private copy (execution_root) of authority_target_root" if linked_copy else "private worktree (execution_root)"
+        facts["access"].append(("investigation", f"evidence-only investigation in a {location}: its captured changes are kept as evidence and never applied; the host forbids commits", False))
     elif snapshot_id and access != "readonly":  # a plan turn keeps its snapshot for its continuation, writes nothing
         facts["write_root"] = ("private snapshot (execution_root) of authority_target_root: only a diff captured at "
                                "terminal can land there, through integrate_delegated_patch, and the host's instructions "

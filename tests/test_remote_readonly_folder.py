@@ -172,6 +172,8 @@ def test_remote_investigation_preserves_folderless_scope(tmp_path, monkeypatch, 
         if placement == "selected":
             assert "inside this run's folder" in request["instructions"]
         return
+    assert "evidence-only investigation in a private worktree (execution_root)" in result["note"]
+    assert "private copy (execution_root) of authority_target_root" not in result["note"]
     assert request["execution"]["workspaceRoot"] == request["scope"]["root"]
     assert "workspaceKind" not in request["execution"]
     assert "auxiliaryWritableRoots" not in request["execution"]
