@@ -91,7 +91,7 @@ def test_wake_is_admitted_quietly_with_its_input_bound_before_dispatch(lane, mon
     monkeypatch.setattr(worker_chat_lane, "wake_gate_refusal", lambda: "")
     monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True, "owner_chat_id": 1})
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: 5.0)
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root: False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root, **_kw: False)
     bound = []
     second = workers.Worker(6, Process(5006), InputQueue(), lane=LANE_CONVERSATION)  # a wake leaves the owner's spare
     affirm_ready(second)
@@ -103,6 +103,52 @@ def test_wake_is_admitted_quietly_with_its_input_bound_before_dispatch(lane, mon
     meta = workers.RUNNING[receipt["task_id"]]
     assert meta["lane"] == LANE_CONVERSATION and meta["worker_id"] == 5 and second.busy_task_id is None
     assert lane.spare.in_q.get_nowait()["_conversation_prepare"]["quiet"] is True
+
+
+def test_place_attention_survives_the_carrier_handoff_and_rereads_controls(tmp_path, monkeypatch):
+    from ouroboros import places
+    from ouroboros.place_intake import decide_attention
+    from ouroboros.presence_admission import admit_presence_turn
+    from ouroboros.presence_runner import PresenceTurnEvent
+    from supervisor import panic_choice, state
+
+    root = tmp_path / "place-installation"
+    root.mkdir()
+    place = places.connect_place(root, connector="bridge", provider="chat", account_id="a",
+                                 conversation_id="r", wakes=["mention"])
+    admission = admit_presence_turn(drive_root=root, authenticated_transport_skill="bridge", binding_id=place.place_id)
+    event = PresenceTurnEvent("event1", "chat", "a", "r", "", "chat:a:r", {"platform_actor_id": "person"},
+                              {}, {}, "Hello", facts=("mention",))
+    allowance = {"status": "available", "remaining_usd": 2}
+    saved, local_stop, panic = {"bg_consciousness_enabled": True}, False, False
+    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+    monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path / "other-installation")
+
+    def read_state(requested_root):
+        assert requested_root == root
+        return state.StateRead("current", "primary", saved)
+
+    def clock():
+        assert os.environ.get("OUROBOROS_IN_WORKER") != "1", "a carrier cannot observe the server's clock"
+        return SimpleNamespace(stopped_here=lambda target: target == root and local_stop)
+
+    monkeypatch.setattr(state, "read_state", read_state)
+    monkeypatch.setattr(panic_choice, "bound_clock", clock)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, **_kw: panic)
+    monkeypatch.setattr("ouroboros.presence_admission.focus_allowance", lambda _root: allowance)
+    assert decide_attention(root, admission, event) == ("focus", allowance)
+    local_stop = True
+    assert decide_attention(root, admission, event) == ("silent", {"reason": "off"})
+    local_stop = False
+
+    # Same entry point used by the Host and by presence_runner before the carrier creates the agent.
+    monkeypatch.setenv("OUROBOROS_IN_WORKER", "1")
+    assert decide_attention(root, admission, event) == ("focus", allowance)
+    saved["bg_consciousness_enabled"] = False
+    assert decide_attention(root, admission, event) == ("silent", {"reason": "off"})
+    saved["bg_consciousness_enabled"] = True
+    panic = True
+    assert decide_attention(root, admission, event) == ("silent", {"reason": "off"})
 
 
 def test_carrier_first_step_lays_the_input_onto_the_seed(tmp_path, monkeypatch):
@@ -281,7 +327,7 @@ def _wake_doubles(monkeypatch):
     monkeypatch.setattr(worker_chat_lane, "wake_gate_refusal", lambda: "")
     monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True, "owner_chat_id": 1})
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: 5.0)
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root: False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root, **_kw: False)
 
 
 WAKE = {"initiator": "consciousness", "wake_cause": "own_clock", "work_kind": "consciousness"}

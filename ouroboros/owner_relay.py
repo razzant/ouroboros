@@ -194,7 +194,10 @@ def _held_copy(row, root):
 
 def held_owner_messages(ctx, *, defer_persist=False) -> dict:
     held = getattr(ctx, "_held_owner_messages", None)
-    if not isinstance(held, dict):
+    if isinstance(held, dict):
+        if getattr(ctx, "_held_reply_recovery", None) is not None:
+            owner_held_state.read_restored_rows(ctx)
+    else:
         held = {}
         ctx._held_owner_messages = held
         metadata = getattr(ctx, "task_metadata", None) or {}
@@ -650,6 +653,24 @@ def retained_relay(entry: dict, delivered: set | None = None) -> dict:
     return relay
 
 
+def _record_reply_receipt(ctx, row, address, root, source_root) -> None:
+    """Keep where this holder first included the exact Reply beside its held row, not in the source or ACK."""
+    from ouroboros.work_reply import received_place
+
+    held = held_owner_messages(ctx).get(address)
+    if not (isinstance(held, dict) and owner_row_identity(held) == owner_row_identity(row)
+            and held.get("_owner_source_root") == str(source_root or "")):
+        return
+    holder = str(getattr(ctx, "task_id", "") or "")
+    previous = held.get("carried")
+    receipt = previous.get(owner_held_state.REPLY_RECEIPT) if owner_held_state.is_addressed(previous) else None
+    if not (isinstance(receipt, dict) and receipt.get("holder") == holder):
+        received = received_place(root, holder) if holder and root is not None and str(source_root) == str(root) else None
+        receipt = {"holder": holder, "destination": received} if received else None
+    held["carried"] = {"went_to": "", "work_reply": True,
+                       **({owner_held_state.REPLY_RECEIPT: receipt} if receipt else {})}
+
+
 def inject_relay(ctx, entry: dict, messages: list) -> list:
     """Only exact owner rows enter the owner corpus, carried from the teller (no reply owed); the note has its
     own voice. My human's direct Reply to this work (``work_reply``) is owed and held with that fact, so the tree
@@ -684,8 +705,6 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
             continue
         retain_owner_message(ctx, row, accounts=accounts, source_root=source_root)
         address = owner_row_address(row)
-        if addressed and isinstance(held := held_owner_messages(ctx).get(address), dict):
-            held["carried"] = {"went_to": "", "work_reply": True}
         # An answer replies to its card (a quiz row's own, or a late answer's snapshot), else to its chat target. A
         # rebuilt answer reads as the host reads it, its card a reference by address (``card_reference_view``).
         from ouroboros.answer_facts import card_input, carried_form_reading
@@ -719,6 +738,8 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         if source == OWNER_PRESS:
             mark_press_arrival(ctx, messages[-1])
         delivered.add(index)
+        if addressed and ctx is not None:
+            _record_reply_receipt(ctx, row, address, root, source_root)
     note = str(entry.get("text") or "")
     relay = entry["relay"]
     if addressed:

@@ -14,7 +14,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/health` | 200 during boot; `boot` doc: §2 |
 | GET | `/api/contract` | |
 | GET | `/api/state` | |
-| GET | `/api/consciousness` | read-only: status, spend by cause, places, recent wakes |
+| GET | `/api/consciousness` | read-only: status, spend by cause, places, recent wakes; `switch` previews a turn (`localized=1`: install language) |
 | GET | `/api/extensions` | installed-skill projection; no fetch |
 | POST | `/api/skills/{skill}/publish-preflight` | |
 | GET | `/api/extensions/{skill}/manifest` | |
@@ -188,7 +188,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | DELETE | `/api/cards/{card_id}/pin` | |
 | GET | `/api/schedules` | |
 | POST | `/api/schedules` | |
-| POST | `/api/schedules/{schedule_id}/action` | explicit action/reason (§5) |
+| POST | `/api/schedules/{schedule_id}/action` | explicit action/reason; `make_owner` only at this owner door (§5) |
 | DELETE | `/api/schedules/{schedule_id}` | |
 | POST | `/api/command` | |
 | GET | `/api/reset` | status (CLIENT_CONTRACT §15) |

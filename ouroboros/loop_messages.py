@@ -407,9 +407,9 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
                                       reply_to=answered_card_reply(answered, late["task_id"]), attachments=answered.get("attachments"))
         return
     author = metadata.get("objective_author")
-    # A task-drafted objective, or the host's Continue work order (its facts are
-    # the host's; the owner's exact words ride ``owner_corpus``).
-    if isinstance(author, dict) and author.get("kind") in {"task", "continuation"}:
+    # A task/Continue order or a scheduler's frozen corpus, not the supplier's objective, seeds owner input.
+    if ((isinstance(author, dict) and author.get("kind") in {"task", "continuation"})
+            or (metadata.get("schedule_id") and metadata.get("owner_corpus"))):
         from ouroboros.safety_evidence import trusted_mail_kind
         from ouroboros.delegated_owner_projection import continuation_line, with_cited_events
         records = (metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", None)
@@ -435,7 +435,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
                     attachments=row.get("attachments"),
                 )
         schedule_text()
-        return  # The task-drafted objective is never an owner directive.
+        return  # A drafted or scheduled objective is not an owner directive.
     focus, presence = metadata.get("focus") or {}, metadata.get("presence") or {}
     event = presence.get("event") or {}
     from ouroboros.presence_context import focus_owner_now

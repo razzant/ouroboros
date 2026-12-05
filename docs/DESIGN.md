@@ -884,7 +884,10 @@ whole authored sentence or answer's end. A legacy report has no excerpt; the
 door opens that run's card in its actual room, and Details reads the saved
 report on demand without posting it. Only the host's observation says
 `previous run still open`. One-shot history implies no result. The row's name
-heads a readable, touch-expandable instruction; waits explain why inline.
+heads a readable, touch-expandable instruction. A Consciousness wait keeps Disable and explains Off, Panic or
+an unavailable reading inline. Details names the assignment, including unknown, separately from a known wait
+on an older task. Ordinary controls keep the assignment; the separate, confirmed “Make it my assignment”
+changes future runs only.
 Consumed and withdrawn rows remain actionable under Finished and Withdrawn. A withdrawn
 row says who withdrew it, when and why, and keeps Restore through the retention
 window once no hold remains on it; Restore cancels the withdrawal and brings

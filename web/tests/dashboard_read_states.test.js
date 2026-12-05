@@ -381,7 +381,7 @@ test('Activity delete requires confirmation and reports the withdrawal receipt',
         await click;
         assert.equal(sent.length, confirmed ? 1 : 0);
     }
-    assert.deepEqual(sent, [{ action: 'delete', reason: 'owner deleted the schedule from Activity', expected_hold_id: '' }]);
+    assert.deepEqual(sent, [{ action: 'delete', reason: 'owner confirmed Delete from Activity', expected_hold_id: '' }]);
     assert.deepEqual(toasts(), ['Schedule withdrawn.']);
 });
 
@@ -1930,13 +1930,26 @@ test('Activity keeps a held Continue blocker readable without offering Pause or 
     activity.destroy();
 });
 
-test('Activity keeps saying Reading… while the switch reads what it would change, through a repaint', async (t) => {
+test('Activity keeps the preview through a repaint, then waits for the effective switch and refreshes schedules', async (t) => {
     // The preview read can take seconds on a large install; a repaint meanwhile (the tab shown again) is no reason to
     // look idle, and the turn still asks and sends once (review r2).
-    const { mount, routes, ws } = setup(t);
+    const { mount, routes, ws, calls } = setup(t);
     emptyActivity(routes);
     const frames = [];
-    ws.send = (frame) => frames.push(frame);
+    let polls = 0;
+    ws.send = (frame) => {
+        frames.push(frame);
+        routes.set(backgroundUrl, () => {
+            polls += 1;
+            if (polls === 1) return response({ bg_consciousness_enabled: true });
+            if (polls === 2) return response({ bg_consciousness_enabled: null, bg_consciousness_state: {
+                enabled: null, saved_enabled: true, status: 'starting', position: 'Saved switch: On',
+            } });
+            return response({ bg_consciousness_enabled: true, bg_consciousness_state: {
+                enabled: true, status: 'sleeping', position: 'Also on its own',
+            } });
+        });
+    };
     let release = () => {};
     routes.set('/api/consciousness?switch=on', () => new Promise((resolve) => {
         release = () => resolve(response({ lines: ['Ouroboros will also wake between your messages.'], places: [] }));
@@ -1950,8 +1963,12 @@ test('Activity keeps saying Reading… while the switch reads what it would chan
     assert.deepEqual([toggle().textContent, toggle().disabled], ['Reading…', true]);
     await activity.refresh();
     assert.deepEqual([toggle().textContent, toggle().disabled], ['Reading…', true], 'a repaint keeps the read said');
+    const scheduleReadsBefore = calls.filter((url) => url === schedulesUrl).length;
     release();
     await clicking;
     assert.deepEqual(frames, [{ type: 'command', cmd: '/bg start', ui_control: { name: 'consciousness_toggle' } }]);
-    assert.notEqual(toggle().textContent, 'Reading…');
+    assert.equal(polls, 3, 'polls only state and reuses the confirming read for repaint');
+    assert.equal(toggle().textContent, 'Turn off');
+    assert.equal(calls.filter((url) => url === schedulesUrl).length, scheduleReadsBefore + 1);
+    activity.destroy();
 });

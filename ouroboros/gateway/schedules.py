@@ -131,6 +131,10 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
             return json_error(refusal.message, 409 if refusal.status == "audit_unavailable" else 400)
         except ScheduleStoreUnreadable as exc:
             return json_error(str(exc), 409)
+        from ouroboros.consciousness_authority import schedule_author
+        from supervisor.schedule_view import schedule_display_definition
+
+        stored = schedule_display_definition({**stored, "author": schedule_author(stored)})
         return JSONResponse({"ok": stored.get("audit") == "recorded", "schedule": stored,
                              **({"ignored_fields": ignored} if ignored else {})})
     except Exception as exc:
@@ -153,17 +157,20 @@ async def api_schedules_action(request: Request) -> JSONResponse:
         if not isinstance(body, dict):
             return json_error("request body must be a JSON object", 400)
         from supervisor.queue import SCHEDULE_ACTIONS, mutate_scheduled_task
+        from supervisor.schedule_lifecycle import OWNER_ASSIGN_ACTION
 
         action = str(body.get("action") or "").strip().lower()
-        if action not in SCHEDULE_ACTIONS:
-            return json_error(f"action must be one of {sorted(SCHEDULE_ACTIONS)}", 400)
+        allowed = SCHEDULE_ACTIONS | {OWNER_ASSIGN_ACTION}
+        if action not in allowed:
+            return json_error(f"action must be one of {sorted(allowed)}", 400)
         reason = str(body.get("reason") or "").strip()
         if not reason:
             return json_error("reason is required for a schedule lifecycle action", 400)
         return JSONResponse(mutate_scheduled_task(
             action, schedule_id, reason=reason, actor="owner:gateway", writer_kind="owner",
             drive_root=request_drive_root(request), expected_hold_id=str(body.get("expected_hold_id") or ""),
-            relation=str(body.get("relation") or ""),
+            relation=str(body.get("relation") or ""), owner_door=True,
+            expected_assignment_revision=str(body.get("expected_assignment_revision") or ""),
         ))
     except Exception as exc:
         return json_exception(exc)

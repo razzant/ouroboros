@@ -84,6 +84,7 @@ PLACE_CONFIRMED = "place_confirmed"
 # (outside ``OWNER_SOURCES``) and ``SCHEDULE_FIELD`` hands the run's items to every helper it schedules.
 SCHEDULE_TEXT = "schedule_text"
 SCHEDULE_FIELD = "governing_schedule_text"
+PRIOR_ASSIGNMENT_SOURCE = "prior_assignment_source"
 # A schedule item's typed ids, each a string when present (``scheduled_text_items``).
 SCHEDULE_ITEM_IDS = ("schedule_id", "field", "supplier", "supplier_task_id", "supplied_at")
 _TEXT_AUTHOR_KEYS = (("objective", "objective_author"), ("context", "context_author"))
@@ -400,7 +401,7 @@ def _schedule_rows(items: Any, task_id: str = "") -> List[Dict[str, Any]]:
     for item in items if isinstance(items, list) else []:
         if isinstance(item, Mapping) and item.get("source") == SCHEDULE_TEXT:
             kind = str(item.get("supplier") or "")
-            label = {"schedule_api": "the Schedules API",
+            label = {"schedule_api": "the Schedules API", PRIOR_ASSIGNMENT_SOURCE: "the host’s record of an earlier schedule source",
                      "task": f"task {item.get('supplier_task_id') or '(id not recorded)'}"}.get(kind, kind and f"kind={kind}")
             rows.append(_row(item.get("content"), source=SCHEDULE_TEXT, carrier="schedule", task_id=task_id,
                              ts=item.get("supplied_at"), ref=f"schedule {item.get('schedule_id')} {item.get('field')}",
@@ -409,7 +410,7 @@ def _schedule_rows(items: Any, task_id: str = "") -> List[Dict[str, Any]]:
 
 
 _SCHEDULE_HEADING = "The schedule's text for this work (verbatim, with the supplier the host recorded)"
-_SCHEDULE_FRAME = ("It is the work's assignment and its conditions, not my human's words: text supplied through the Schedules "
+_SCHEDULE_FRAME = ("The objective and context are the assignment and its conditions, not my human's words: text supplied through the Schedules "
                    "API (the owner's CLI, or any program with that access) gives no permission only my human can give.")
 
 
@@ -646,9 +647,8 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
     message id. Without one, a suppressed (never-logged) origin's words live only in the run's first row and ride
     only under the door's stamp (``initial_user``): an unstamped first turn (``initial_text``) is never owner words.
     ``source``: a held row the start selected (``start_task`` ``owner_source``) opens it instead, under its own room,
-    client id and time (``_selected_rows``). The schedule text the run holds (``schedule_items``) rides after them
-    under its own label, never as theirs. A card body a held rebuilt quote proves a reference keeps that note.
-    """
+    client id and time (``_selected_rows``). Schedule text follows under its supplier; previous citations stay with
+    their assignment. A rebuilt card reference keeps its note."""
     from ouroboros.review_evidence_sections import _owner_content_projection
 
     directives = [dict(row) for row in getattr(ctx, "_owner_directives", None) or [] if isinstance(row, dict)]
@@ -685,7 +685,8 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
     kept = {ref: row for row in rows for ref in source_refs(row)}  # each copy, by identity: never words or the run's record
     for held in _mapping(getattr(ctx, "_held_owner_messages", None)).values():
         qualify_reconstructed_card_reference(held, kept)
-    return [row for row in rows if row["content"].strip() or row.get("attachments")] + schedule_items(ctx)
+    return ([row for row in rows if row["content"].strip() or row.get("attachments")]
+            + [item for item in schedule_items(ctx) if item.get("supplier") != PRIOR_ASSIGNMENT_SOURCE])
 
 
 def _selected_rows(ctx: Any, door: Mapping[str, Any] | None, rest: List[Dict[str, Any]],

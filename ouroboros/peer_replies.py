@@ -614,7 +614,7 @@ def _deliver_until_settled(root: pathlib.Path, link_id: str, ref: str) -> bool:
 def resume_owed(root: Any, *, link_id: str = "", at_start: bool = True) -> None:
     """Reconcile addressed ``sending_records`` (at start) and wake each link's single coordinator."""
     from ouroboros import peer_channel_queue, peer_links
-    from ouroboros.place_projection import switch_state
+    from ouroboros.place_projection import linked_speech_switch_state
 
     root = pathlib.Path(root)
     try:
@@ -623,7 +623,7 @@ def resume_owed(root: Any, *, link_id: str = "", at_start: bool = True) -> None:
     except Exception:  # noqa: BLE001 - an unreadable registry is unknown: its records wait for a later start
         log.warning("owed peer replies of %s could not be read now", root, exc_info=True)
         return
-    open_sw = switch_state(root) in {"on", "off"}
+    open_sw = linked_speech_switch_state(root) in {"on", "off"}
     owed, queued = (owed if open_sw else []), (queued if open_sw else [])
     if owed or sending or queued:
         resume_args = (root, owed, sending, queued) if queued else (root, owed, sending)

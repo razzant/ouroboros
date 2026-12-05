@@ -96,9 +96,11 @@ def contention(error: Optional[BaseException]) -> bool:
     return False
 
 
-def fingerprint(record: Dict[str, Any]) -> str:
-    """What the owner/agent authored for this row; an edit changes it."""
-    body = {key: record.get(key) for key in _FINGERPRINT_FIELDS}
+def fingerprint(record: Dict[str, Any], *, extra_fields: tuple[str, ...] = ()) -> str:
+    """What the owner/agent authored for this row; extra fields bind a separate use without changing claim hashes."""
+    body = {key: record.get(key) for key in (*_FINGERPRINT_FIELDS, *extra_fields)}
+    if record.get("assignment_writer_recorded") is True:
+        body["assignment_writer_recorded"] = True  # legacy fingerprints keep their exact meaning
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
@@ -134,13 +136,23 @@ def set_hold(record: Dict[str, Any], reason: str, detail: str = "", *, retry_sec
 
 def claim(record: Dict[str, Any], due_at: str) -> Dict[str, Any]:
     """A new occurrence for a due row: one token, one task id, kept across retries."""
+    from ouroboros.consciousness_authority import schedule_requires_own_time
     from ouroboros.task_results import new_task_id
 
     record.pop("previous_run_open", None)
     record["occurrence"] = {"token": uuid.uuid4().hex[:16], "task_id": new_task_id(),
                             "due_at": str(due_at), "phase": "claimed", "claimed_at": utc_now_iso(),
                             "fingerprint": fingerprint(record)}
+    if schedule_requires_own_time(record):
+        record["occurrence"]["own_time"] = True
     return view(record)
+
+
+def _accepted_own(occurrence: dict, task: dict) -> bool:
+    """Keep the frozen gate, including accepted legacy tasks the worker already holds."""
+    from ouroboros.consciousness_authority import is_own_work
+
+    return occurrence.get("own_time") is True or is_own_work(task.get("metadata"))
 
 
 def view(record: Dict[str, Any], stored_task: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -484,10 +496,16 @@ def _prepare(claimed: Dict[str, Any]) -> Dict[str, Any]:
             previous=(copy.deepcopy(outcome) if outcome.get("task_id") == previous_id
                       else {"task_id": previous_id, "state": "pending_observation"}),
         )
+    recipient = (task.get("chat_id"), task.get("project_id"))
     try:
         hold, basis = resolve_resource(task, record)
     except Exception as exc:
         hold, basis = ("resource_resolution_failed", f"{type(exc).__name__}: {exc}"), None
+    if (task.get("chat_id"), task.get("project_id")) != recipient:
+        from supervisor.schedule_lifecycle import materialize_assignment_history
+
+        # Earlier owner sources answer to the recipient resolution settled, read again from this same claimed row.
+        materialize_assignment_history(record, task, drive_root=_queue().DRIVE_ROOT)
     _adopt_relation(task, _origin_relation(task, record))  # after the resource decision its saved row recorded
     return {**claimed, "task": task, "hold": hold, "binding_basis": basis,
             "project_admission": task.get("_project_admission")}
@@ -823,14 +841,15 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                         continue
                     if policy.get("hold") or policy["wait"] or record.get("followup_hold"):
                         continue
-                    # Declared own work waits while own time is off, judged on what this occurrence froze if it has
+                    # Own work waits while own time is off, judged on what this occurrence froze if it has
                     # a receipt: a fresh claim is dropped (the row stays due), an accepted one waits on a hold.
                     frozen = item.get("stored_task")
-                    if own_time_waits({"writer_origin": (frozen.get("metadata") or {})} if frozen else record, q.DRIVE_ROOT):
+                    if own_time_waits(record, q.DRIVE_ROOT,
+                                      accepted_own=_accepted_own(current, frozen) if frozen else None):
                         if fresh_claim:
                             discard_claim(record)
                         else:
-                            set_hold(record, "own_time_off", "declared own work waits while own time is off")
+                            set_hold(record, "own_time_off", "own work waits while own time is off")
                         continue
                     current.pop("admission", None)  # retire the legacy refusal witness
                     with q.prepared_root_billing(prepared_task, resolved=billing[item["schedule_id"]]):

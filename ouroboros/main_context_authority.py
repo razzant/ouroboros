@@ -242,10 +242,10 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
             **({"display_text": origin_text, "input": opening} if opening else
                {"text": origin_text} if isinstance(origin_text, str) and origin_text else {}),
         }
-    # A drafted objective (a start, a follow-up) shows the words of my human its drafter carried, beside it.
+    # A drafter or the schedule's host-owned definition supplies these words separately from the objective.
     author = metadata.get("objective_author") if isinstance(metadata.get("objective_author"), Mapping) else {}
     carried = _carried_beside_origin(metadata.get("owner_corpus"), origin_ref, origin_text, typed_opening=opening)
-    if author.get("kind") == "task" and carried:
+    if carried and (author.get("kind") == "task" or metadata.get("schedule_id")):
         from ouroboros.dialogue_provenance import PROGRAM_REPLY_SOURCES
         from ouroboros.owner_relay import mark_context_files  # D03->D01 is lazy-only
 
@@ -257,6 +257,14 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
             if isinstance(target, Mapping) and target.get("program_source") in PROGRAM_REPLY_SOURCES:
                 row["reply_to"] = {key: target[key] for key in ("address", "program_source") if key in target}
         projection["task_owner_words"] = {"carried_by": str(author.get("task_id") or ""), "rows": carried}
+    if metadata.get("schedule_id") or (author.get("kind") == "continuation" and metadata.get("continuation")):
+        from ouroboros.owner_words import PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_FIELD, render_schedule_text, task_schedule_items
+
+        # A fresh occurrence has the materialized items; Continue keeps that scoped view in its sealed corpus.
+        schedule = {SCHEDULE_FIELD: metadata.get("owner_corpus")} if author.get("kind") == "continuation" else task
+        history = [row for row in task_schedule_items(schedule) if row.get("supplier") == PRIOR_ASSIGNMENT_SOURCE]
+        if history:
+            projection["prior_schedule_sources"] = render_schedule_text(history, audience="root")
     if isinstance(task.get("authority_historical_gaps"), list):
         projection["authority_historical_gaps"] = copy.deepcopy(task["authority_historical_gaps"])
     return projection

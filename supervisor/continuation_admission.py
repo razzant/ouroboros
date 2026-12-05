@@ -607,13 +607,41 @@ def _tree_note(q: Any, predecessor: str) -> str:
             "include_work_order_source=True its work order.") if named else ""
 
 
+def _schedule_sources_for_successor(sources: dict, binding: dict, *, drive_root=None) -> dict:
+    """Keep the accepted occurrence's scoped projection; a move earns no new audience for its sources."""
+    from ouroboros.owner_words import PRIOR_ASSIGNMENT_SOURCE, SCHEDULE_TEXT
+    from ouroboros.schedule_contract import SCOPED_EXCERPT_REFS, schedule_recipient, scoped_excerpt_refs
+
+    if not (sources.get("schedule_text") or sources.get(SCOPED_EXCERPT_REFS)):
+        return sources
+    if (destination := schedule_recipient(binding, drive_root=drive_root)) and destination == sources.get("schedule_place"):
+        return sources
+    items = sources.get("schedule_text") or []
+    if refs := set(sources.get(SCOPED_EXCERPT_REFS) or []):
+        sources = {key: value for key, value in sources.items() if key != SCOPED_EXCERPT_REFS}
+        for field in ("later", "confirmed_place"):
+            sources[field] = [row for row in sources.get(field) or [] if not refs & scoped_excerpt_refs(row)]
+        sources["held_owner_messages"] = {key: row for key, row in (sources.get("held_owner_messages") or {}).items()
+            if not refs & (scoped_excerpt_refs(row) | scoped_excerpt_refs({"msg_id": key}))}
+        items = [row for row in items if not refs & scoped_excerpt_refs(row)]
+        if not any(row.get("supplier") == PRIOR_ASSIGNMENT_SOURCE for row in items):  # it was carried from another schedule
+            items.append({"source": SCHEDULE_TEXT, "schedule_id": (sources.get("schedule") or {}).get("schedule_id"),
+                          "field": f"{PRIOR_ASSIGNMENT_SOURCE}:carried", "supplier": PRIOR_ASSIGNMENT_SOURCE})
+    retained = "An earlier schedule source is outside this view. Its applicable limits still stand; do not assume permission."
+    items = [{**{key: row[key] for key in ("source", "schedule_id", "field", "supplier") if key in row},
+              "content": retained} if row.get("supplier") == PRIOR_ASSIGNMENT_SOURCE else row for row in items]
+    return {**sources, "schedule_text": items}
+
+
 def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: Dict[str, Any],
                     verdict: Dict[str, Any], sources: Dict[str, Any], admission: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.consciousness_authority import consciousness_origin_metadata
     from ouroboros.dialogue_provenance import presence_binding_authority_metadata, presence_relation_metadata
     from ouroboros.delegated_owner_projection import span_fact
     from ouroboros.owner_continue import AUTHOR_STOP_CAUSE, owner_corpus_rows, recorded_system_checkout, work_order_text
+    from ouroboros.owner_held_state import transferred_reply_rows
     from ouroboros.project_naming import work_name_open
+    from ouroboros.schedule_contract import SCOPED_EXCERPT_REFS
     from ouroboros.task_pacing import recorded_producer_ceiling
 
     authority_source: Dict[str, Any] = {}
@@ -626,6 +654,7 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
             authority_source = dict(source)
     except Exception:
         log.debug("Predecessor authority pointer unavailable for %s", predecessor, exc_info=True)
+    sources = _schedule_sources_for_successor(sources, binding, drive_root=q.DRIVE_ROOT)
     deadline_at = str(binding.get("deadline_at") or "")
     drive = _successor_drive_fields(q, binding)
     # Every episode carries its work: the first root's id and name. The title is
@@ -682,6 +711,8 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
     # The recorded resource choice rides with the folder (#1315), so placement keeps an explicit
     # folder or opt-out instead of the destination room's default (``project_placement``).
     intent = metadata.get("resource_intent")
+    held = sources.get("held_owner_messages") or {}
+    held = {**held, **transferred_reply_rows(held, predecessor, binding["successor_task_id"], q.DRIVE_ROOT)}
     task: Dict[str, Any] = {
         **({"reasoning_effort": effort} if effort in EFFORT_SCALE else {}),
         **({"context_requires_self_body_docs": self_body_docs} if isinstance(self_body_docs, bool) else {}),
@@ -729,13 +760,14 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
                 "predecessor_task_id": predecessor, "work_id": work_id, "work_name": work_name,
                 "cause": verdict["cause"],
                 "owner_sources": {"original": sources.get("original"), "schedule": sources.get("schedule"),
+                                  **{key: sources[key] for key in ("schedule_place", SCOPED_EXCERPT_REFS) if sources.get(key)},
                                   **({"start": sources["start"]} if sources.get("start") else {}),
                                   **({"wake": sources["wake"]} if sources.get("wake") else {}),
                                   **({"api": sources["api"]} if sources.get("api") else {}),
                                   **({"note": sources["note"]} if sources.get("note") else {}),
                                   "later": sources.get("later") or [],
                                   **({"confirmed_place": sources["confirmed_place"]} if sources.get("confirmed_place") else {}),
-                                  "held_owner_messages": sources.get("held_owner_messages") or {},
+                                  "held_owner_messages": held,
                                   "open_relays": sources.get("open_relays") or {}},
                 "peer_context": sources.get("peer_context") or [],
                 **{key: binding.get(key) for key in _GROUP_FIELDS},

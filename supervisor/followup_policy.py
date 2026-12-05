@@ -242,8 +242,13 @@ def current_hold(record):
 
 
 def observed_store(root, data):
-    """Read-only views disclose new controls even before the next producer pass."""
+    """Project current controls and their wait independently of assignment authorship, without writing."""
+    from ouroboros.consciousness_authority import schedule_requires_own_time
+    from supervisor.consciousness_carriers import observe_own_time
+    from supervisor.schedule_view import _is_consumed_once, apply_own_time_observation
+
     out = copy.deepcopy(data)
+    own_time = None
     for row in out.get("tasks", []):
         view = policy_view(root, out, row)
         durable = row.get("followup_hold")
@@ -254,6 +259,12 @@ def observed_store(root, data):
         row["hold_persisted"] = bool(durable and durable == observed)
         row["followup_wait"] = view["wait"]
         row["relation"] = view["relation"]
+        row["requires_consciousness"] = schedule_requires_own_time(row)
+        relevant = (row["requires_consciousness"] and row.get("enabled", True) is not False
+                    and not row.get("delete_requested_at") and not _is_consumed_once(row))
+        if relevant and own_time is None:
+            own_time = observe_own_time(root)
+        apply_own_time_observation(row, own_time if relevant else None)
     return out
 
 
@@ -481,6 +492,9 @@ def restore_followup(root, data, current, *, expected_hold_id, resolved, actor, 
                      writer_kind="consciousness", writer_metadata=None, agent=False):
     """Release precisely a durable, observed generation; never enable other holds."""
     from supervisor import queue_schedules as store
+    from supervisor.schedule_lifecycle import _declared_fact
+    from supervisor.schedule_view import lifecycle_receipt_row
+
     with control_guard(root, current):
         before = copy.deepcopy(current)
         prior_hold = before.get("followup_hold") or {}
@@ -504,7 +518,8 @@ def restore_followup(root, data, current, *, expected_hold_id, resolved, actor, 
         if status:
             recorded = store._audit_schedule_mutation(phase="outcome", result=status, before=current, **audit)
             return {"ok": False, "changed": current != before, "status": status,
-                    "schedule_id": current["id"], "schedule": store._audit_row(current),
+                    "schedule_id": current["id"], "schedule": lifecycle_receipt_row(current, agent=agent),
+                    **_declared_fact(current, agent=agent),
                     "audit": "recorded" if recorded else "incomplete"}
         after = copy.deepcopy(current)
         if resolved:
@@ -521,10 +536,9 @@ def restore_followup(root, data, current, *, expected_hold_id, resolved, actor, 
         current.update(after)
         store._write_scheduled_tasks(data, root)
         recorded = store._audit_schedule_mutation(phase="outcome", result="hold_released", before=before, after=after, **audit)
-        from supervisor.schedule_lifecycle import _declared_fact
-        return {"ok": recorded, "changed": True, **_declared_fact(current),
+        return {"ok": recorded, "changed": True, **_declared_fact(current, agent=agent),
                 "status": "hold_released" if recorded else "changed_audit_incomplete",
-                "schedule_id": current["id"], "schedule": store._audit_row(current),
+                "schedule_id": current["id"], "schedule": lifecycle_receipt_row(current, agent=agent),
                 "audit": "recorded" if recorded else "incomplete",
                 "detail": "Exact future hold released; enabled, fired task, money, deadline and other task holds preserved."}
 
