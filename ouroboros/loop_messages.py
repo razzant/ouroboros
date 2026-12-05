@@ -1159,7 +1159,7 @@ def cached_tariff_text(
         model = str(model or "") if provider == "openrouter" else normalize_model_identity(str(model or ""))
         catalog = get_pricing(provider=provider, model=model if provider == "openrouter" else "", allow_live_fetch=False)
         if provider == "openrouter":
-            pool = admitted_endpoints(catalog, routing) if routing else catalog
+            pool = admitted_endpoints(catalog, routing, model=model) if routing else catalog
             if not pool:
                 return unknown
             # Quote uniquely matched advertised upstream tariff when provider_name identifies one endpoint.
