@@ -275,8 +275,9 @@ def test_a_run_created_while_the_history_is_read_moves_the_listing_and_keeps_it_
     assert next(strict)[1] == 50 and next(strict)[1] is None
 
 
-@pytest.mark.parametrize("second", ["shrank", "repeat elsewhere", "grew without a repeat", "the repeat changed",
-                                    "numbers do not fall", "a whole page of new runs", "a jobs listing"])
+@pytest.mark.parametrize("second", ["shrank", "repeat elsewhere", "grew without a repeat", "an older row repeats",
+                                    "the repeat changed", "numbers do not fall", "a whole page of new runs",
+                                    "a jobs listing"])
 def test_a_listing_that_changed_otherwise_while_read_is_not_whole_and_shows_its_page(second):
     """Only an exact repeat of the rows that closed the previous page, run numbers falling across every row kept and a
     page that brings an unread row let a growing run history stay whole. Anything else, a new attempt of the boundary
@@ -287,6 +288,7 @@ def test_a_listing_that_changed_otherwise_while_read_is_not_whole_and_shows_its_
     page2 = {"shrank": (149, old[101:150]),
              "repeat elsewhere": (150, [*old[100:149], old[3]]),
              "grew without a repeat": (151, [*_history(999, 999), *old[100:150]]),
+             "an older row repeats": (151, [old[3], *old[100:150]]),
              "the repeat changed": (151, [later, *old[100:150]]),
              "numbers do not fall": (151, swapped),
              "a whole page of new runs": (250, old[:100]),
