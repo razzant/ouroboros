@@ -25,9 +25,10 @@ BROWSER_TEXT = (ROOT / ".github/workflows/post-merge-browser.yml").read_text(enc
 BROWSER = yaml.safe_load(BROWSER_TEXT)
 # GitHub's own limit on one job of a GitHub-hosted runner: six hours, after which it ends the job without a summary.
 HOSTED_JOB_MINUTES = 360
-# The whole default battery on one Windows runner with the leg's four workers: the parallel and serial passes of ci.yml's
-# eight Windows shards of full-test-runs together (215 + 26 minutes in run 47461787621, 5 December 2026), with the Node
-# lane and the bytecode warm the selected runner adds. A measurement, not a policy: it grows with the battery.
+# The whole default battery on one Windows runner with the leg's four workers, estimated from ci.yml's eight Windows
+# shards of full-test-runs: their parallel and serial passes took 214m54s + 29m37s together in run 47461787621
+# (5 December 2026), and a post-merge leg spends a few minutes more before its parallel pass starts. An estimate, not a
+# measurement of one unsharded leg, and not a policy: it grows with the battery.
 WHOLE_BATTERY_ON_ONE_WINDOWS_RUNNER = 245
 
 
@@ -265,9 +266,9 @@ def test_one_leg_can_finish_the_widest_window_it_may_be_asked_to_measure():
     """The base moves only after one attempt measured its window on both systems (scripts/post_merge_window.py), and
     every merge the held window spans adds what it selects (--each-commit), up to the whole default battery. A test
     step that cannot finish that battery on one runner therefore holds the base for good once a window outgrows it:
-    from 25 November 2026 every Windows leg stopped at its 95-minute limit halfway through a window that only grew
-    (#4863). The step's limit covers the whole battery on one Windows runner, and the later steps keep their own limits
-    inside GitHub's cap on the job."""
+    from 25 November 2026 nearly every Windows leg (98 of 103) stopped at its 95-minute limit partway through a window
+    that only grew (#4863). The step's limit covers the whole battery on one Windows runner, and the later steps keep
+    their own limits inside GitHub's cap on the job."""
     selected = STEPS["selected"]
     assert type(selected["timeout-minutes"]) is int and selected["timeout-minutes"] > WHOLE_BATTERY_ON_ONE_WINDOWS_RUNNER
     later = [STEPS[name] for name in ("classify", "attribute", "route", "cost_contract")]
