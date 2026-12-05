@@ -103,9 +103,10 @@ def actions_pages(get, path: str, key: str, *, newer_runs_at_head: bool = False)
     pass (#4863: on a busy branch a merge lands during the minutes a long history takes to read). Each such run moves
     every older row one place down, so the next page opens with exactly the rows that closed the previous one; those
     rows, identical field for field, are left out and the listing stays whole for the rows it had at its first page.
-    It stays whole only while run ids are distinct and run numbers strictly fall across every row it keeps, and while
-    each page brings an unread row. A repeat that differs in any field (a new attempt, a changed status), a total that
-    shrank or any other change leaves it not whole, and that page is yielded whole, so a reader keeps what it shows."""
+    It stays whole only while run ids are distinct, run numbers fall one by one across every row it keeps (a gap, a
+    deleted run included, leaves it not whole) and each page brings an unread row. A repeat that differs in any field
+    (a new attempt, a changed status), a total that shrank or any other change leaves it not whole, and that page is
+    yielded whole, so a reader keeps what it shows."""
     seen_ids, seen_count, first_total, previous_total, previous_raw = set(), 0, None, None, []
     last_number, shifted_before, ids_valid, ordered = None, False, True, True
     for page in count(1):
