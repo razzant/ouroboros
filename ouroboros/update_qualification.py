@@ -40,7 +40,7 @@ def merge_qualification(review: dict, checks: list | None = None, *, relation: s
     seen = {"observed": (record.get("verdict") or {}).get("aggregate", "unknown")}
     if relation:
         seen.update(state=str(record.get("state") or "unknown") if record else "no_record", relation=relation)
-    seen["declared"] = (review.get("declared") or {}).get("verdict", "unknown")
+    seen["declared"] = (review.get("declared") or {}).get("verdict") or "unknown"  # a declaration without a verdict
     return {"schema": 1, "checks": list(declared.values()),
             "review": seen,
             "post_merge": {"status": "not_run", "detail": "The post-merge check follows this merge."}}

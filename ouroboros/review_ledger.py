@@ -38,6 +38,9 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 from ouroboros.contracts.schema_versions import read_schema_version, with_schema_version
+from ouroboros.review_execution_projection import (
+    api_reply_model, api_review_dispatch_evidence, distinct_model_facts, ledger_seat_model, normalize_model_name, plan_unparseable_ledger_row,
+)
 from ouroboros.utils import append_jsonl, iter_jsonl_objects, json_dumps_utf8, utc_now_iso, write_text_atomic
 
 log = logging.getLogger(__name__)
@@ -297,9 +300,24 @@ def _payload(record: Any) -> Dict[str, Any]:
     return payload
 
 
-def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any]) -> None:
+def _places_head(drive_root: Any, record: Dict[str, Any], previous: Optional[Dict[str, Any]]) -> tuple:
+    """The look this write of ``record`` places at its checkout head (``None``: none) and the proof a recovered one
+    needs: ``record`` on the write that made it an answered preflight look, or on any later write (a same-revision
+    retry included) of one with a recorded input time, which replays a head write a stop cut off, ordered by capture.
+    An undated look's later write only bounds when its input was read, so it can only recover the look as its
+    answering write left it (``previous``), proven by ``review_state.unindexed_answer`` (``place_preflight_look``)."""
+    from ouroboros.review_state import completed_preflight_look as answered, look_time, unindexed_answer
+
+    if record.get("surface") != "preflight" or not answered(record):
+        return None, None
+    if not (previous and answered(previous)) or look_time(record):
+        return record, None
+    return previous, lambda: unindexed_answer(drive_root, previous)
+
+
+def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any], previous: Optional[Dict[str, Any]]) -> None:
     write_text_atomic(path, json_dumps_utf8(payload, ensure_ascii=False, indent=2) + "\n")
-    _keep_preflight_head(drive_root, payload)  # first, so a rotation cannot archive what the heads seed from
+    _keep_preflight_head(drive_root, *_places_head(drive_root, payload, previous))  # first: a rotation never archives the seed
     _rotate_index_if_needed(drive_root)
     append_jsonl(index_path(drive_root), index_row(drive_root, payload))
 
@@ -316,8 +334,10 @@ def write_record(drive_root: Any, record: Any) -> Dict[str, Any]:
         if existing is not None and int(existing.get("revision") or 0) >= payload["revision"]:
             log.info("review ledger %s revision %s not overwritten by revision %s",
                      payload["record_id"], existing.get("revision"), payload["revision"])
+            if (look := _places_head(drive_root, existing, existing))[0] is not None:
+                _keep_preflight_head(drive_root, *look)
             return existing
-        _write_and_index(drive_root, path, payload)
+        _write_and_index(drive_root, path, payload, existing)
     return payload
 
 
@@ -336,10 +356,12 @@ def revise_record(drive_root: Any, record_id: str, mutate: Callable[[Dict[str, A
         try:
             updated = mutate(dict(current))
         except RecordUnchanged:
+            if (look := _places_head(drive_root, current, current))[0] is not None:
+                _keep_preflight_head(drive_root, *look)
             return current
         payload = _payload(updated if isinstance(updated, dict) else current)
         payload.update(revision=int(current.get("revision") or 1) + 1, ts=utc_now_iso())
-        _write_and_index(drive_root, path, payload)
+        _write_and_index(drive_root, path, payload, current)
     return payload
 
 
@@ -435,6 +457,7 @@ def index_row(drive_root: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
         # A skill record is found by its skill name (``subject.skill``) in the hot index, never by its path.
         "subject": {**{k: subject.get(k) for k in ("root_kind", "kind", "base", "head", "tree_sha", "diff_sha")},
                     **({"skill": subject["skill"]} if subject.get("skill") else {})},
+        **({"capture_started_at": subject["capture_started_at"]} if payload.get("surface") == "preflight" and subject.get("capture_started_at") else {}),
         "enforcement": payload.get("enforcement"),
         "verdict": {k: verdict.get(k) for k in ("aggregate", "per_question", "quorum", "degraded_reasons")},
         "panel": {k: panel.get(k) for k in ("seats", "additional_seats", "distinct_models", "distinct_engines", "single_model_panel")},
@@ -500,11 +523,11 @@ def index_stamp(drive_root: Any, gap_reasons: set[str] | None = None) -> tuple:
     return tuple(stamps)
 
 
-def newest_rotation_ts(drive_root: Any) -> str:
-    """When the hot index last rotated, read off the newest archived segment's name (``index.<stamp>.jsonl``;
-    a directory listing, no row read) as an ISO timestamp, "" when none: rows written before it may live in
-    an archived segment, rows written after it are all in the hot index."""
-    stamps = [m.group(1) for path in _index_segments(drive_root)
+def newest_rotation_ts(drive_root: Any, gap_reasons: set[str] | None = None) -> str:
+    """When the hot index last rotated, read off the newest archived segment's name (``index.<stamp>.jsonl``; one
+    directory listing, no row read; an unlistable folder joins ``gap_reasons``) as an ISO timestamp, "" when none:
+    rows written before it may live in an archived segment, rows written after it are all in the hot index."""
+    stamps = [m.group(1) for path in _index_segments(drive_root, gap_reasons)
               if (m := re.fullmatch(r"index\.(\d{8}T\d{6})(?:_\d+)?\.jsonl", path.name))]
     s = max(stamps, default="")
     return f"{s[0:4]}-{s[4:6]}-{s[6:8]}T{s[9:11]}:{s[11:13]}:{s[13:15]}+00:00" if s else ""
@@ -566,54 +589,53 @@ def surface_records(drive_root: Any, surface: str) -> List[Dict[str, Any]]:
     return _index_rows(drive_root, surface=str(surface or ""))
 
 
-def _head_keys(root: str) -> tuple:
-    """The heads a preflight record of ``root`` holds: any checkout's, and its own while it is on disk."""
-    from ouroboros.review_state import make_repo_key
-
-    return ("", make_repo_key(pathlib.Path(root))) if pathlib.Path(root).exists() else ("",)
-
-
 def _preflight_heads(drive_root: Any) -> Dict[str, Any]:
-    """Current pointers, or a bounded legacy view with explicit coverage; never
-    rebuild unreadable saved heads or infer absence from a partial import."""
-    path = ledger_dir(drive_root) / PREFLIGHT_HEADS_NAME
+    """Read saved heads or the bounded legacy window. Incomplete history cannot establish absence."""
+    path, saved = ledger_dir(drive_root) / PREFLIGHT_HEADS_NAME, None
     if path.exists():
         data = _read_json(path)
         if (data is None or not isinstance(data.get("heads"), dict)
-                or not isinstance(data.get("complete"), bool)
+                or not isinstance(data.get("complete"), bool) or not isinstance(data.get("unordered", {}), dict)
+                or any(type(at) not in (int, float) for at in data.get("unordered", {}).values())
                 or any(not isinstance(v, str) or not v for v in data["heads"].values())):
             raise ValueError(f"review ledger preflight heads {path} are unreadable")
-        return data
-    rows = recent_records(drive_root, limit=50, hot_only=True, surface="preflight")
-    data = {"heads": {}, "complete": len(rows) < 50 and not archived_segments_exist(drive_root)}
-    for row in (row for row in rows if (row.get("verdict") or {}).get("aggregate") != VERDICT_NOT_DISPATCHED):
-        record_id = str(row.get("record_id") or "")
-        root = str(((load_record(drive_root, record_id) or {}).get("subject") or {}).get("root") or "")
-        if not root:
-            data["complete"] = False
-            continue
-        for key in _head_keys(root):
-            data["heads"].setdefault(key, record_id)
-    return data
+        if data.get("order") == "capture_started_at":
+            return data
+        saved = {**data, "written": path.stat().st_mtime}
+    from ouroboros.review_state import select_preflight_heads
+
+    gaps: set[str] = set()
+    rows = recent_records(drive_root, limit=50, hot_only=True, surface="preflight", gap_reasons=gaps)
+    archives = _index_segments(drive_root, gaps)
+    whole = not gaps and len(rows) < 50 and not archives  # a partial history cannot say which of its looks is newest
+    return {"order": "capture_started_at",
+            **select_preflight_heads(rows if whole else None, lambda rid: load_record(drive_root, rid), saved)}
 
 
-def _keep_preflight_head(drive_root: Any, payload: Dict[str, Any]) -> None:
-    """Publish under the ledger lock; pruning retains incomplete coverage. A look that was not dispatched is no look."""
+def _keep_preflight_head(drive_root: Any, look: Optional[Dict[str, Any]], proof: Optional[Callable[[], Optional[bool]]] = None) -> None:
+    """Under the ledger lock only the answered ``look`` that ``_places_head`` names moves its head; the file changes
+    only when the heads do. Pruning leaves incomplete coverage. Any write first converts an earlier writer's heads,
+    while the index still holds the looks that order them."""
     path = ledger_dir(drive_root) / PREFLIGHT_HEADS_NAME
-    looked = payload.get("surface") == "preflight" and (payload.get("verdict") or {}).get("aggregate") != VERDICT_NOT_DISPATCHED
-    root = str((payload.get("subject") or {}).get("root") or "") if looked else ""
-    if path.exists() and not root:
+    root = str(((look or {}).get("subject") or {}).get("root") or "")
+    if not root and path.exists() and ((saved := _read_json(path)) is None or "order" in saved):
         return
+    from ouroboros.review_state import place_preflight_look, preflight_head_keys
+
     try:
         data = _preflight_heads(drive_root)
     except (OSError, ValueError):
         log.warning("preflight heads not updated; source record and index retained", exc_info=True)
         return
-    heads = data["heads"]
-    heads.update(dict.fromkeys(_head_keys(root) if root else (), payload["record_id"]))
-    kept = {key: record_id for key, record_id in heads.items() if not key or pathlib.Path(key).exists()}
-    data.update(heads=kept, complete=data["complete"] and len(kept) == len(heads))
-    write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    if not place_preflight_look(data, preflight_head_keys(root) if root else (), look or {},
+                                lambda rid: load_record(drive_root, rid), recovered=proof):
+        return _keep_preflight_head(drive_root, None)  # a recovery with ``proof`` took nothing: as any other write
+    heads, unordered = data["heads"], data.get("unordered", {})  # an unknown may hold no pointer
+    kept, bounds = ({k: v for k, v in held.items() if not k or pathlib.Path(k).exists()} for held in (heads, unordered))
+    data.update(heads=kept, unordered=bounds,
+                complete=data["complete"] and len(kept) == len(heads) and len(bounds) == len(unordered))
+    if _read_json(path) != data:  # a replayed placement that changes nothing writes nothing
+        write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 
 def latest_preflight_record(drive_root: Any, *, repo_key: str = "") -> Optional[Dict[str, Any]]:
@@ -623,40 +645,12 @@ def latest_preflight_record(drive_root: Any, *, repo_key: str = "") -> Optional[
     record_id = data["heads"].get(repo_key, "")
     if not record_id and not data["complete"]:
         raise ValueError("preflight history incomplete for this checkout; the look may be outside the retained window")
+    if repo_key in data.get("unordered", {}):
+        raise ValueError("which preflight look of this checkout read the newest input is not established")
     record = load_record(drive_root, record_id) if record_id else None
     if record_id and record is None:
         raise ValueError(f"review ledger preflight head {record_id} names no record")
     return record
-
-
-def normalize_model_name(text: Any) -> str:
-    """One name for one model across route spellings: case, a direct-provider
-    prefix (``openai::``), the Claudexor transport and source (``claudexor::codex=``),
-    a namespace (``openai/``), a version tag (``:free``) and blanks do not make two
-    models — and two Claudexor rows running different models never collapse into
-    the one name of their transport."""
-    value = str(text or "").strip().lower()
-    if not value or value == UNKNOWN:
-        return UNKNOWN
-    if "::" in value:
-        from ouroboros.provider_models import parse_model_route
-
-        claudexor = parse_model_route(value).kind == "claudexor"
-        value = value.partition("::")[2]
-        if claudexor:
-            value = value.partition("=")[2] or value
-    return value.rsplit("/", 1)[-1].split(":", 1)[0] or UNKNOWN
-
-
-def distinct_model_facts(observed: Iterable[Any]) -> Dict[str, Any]:
-    """``distinct_models`` counts normalized KNOWN observations only; unknown seats
-    are reported, not counted, and leave ``single_model_panel`` unknown whenever
-    they could change the answer."""
-    names = [normalize_model_name(item) for item in observed]
-    known = {name for name in names if name != UNKNOWN}
-    unknown_seats = names.count(UNKNOWN)
-    single: Any = UNKNOWN if not names else False if len(known) >= 2 else UNKNOWN if unknown_seats else True
-    return {"distinct_models": len(known), "observed_unknown_seats": unknown_seats, "single_model_panel": single}
 
 
 def seat_engine_handle(seat: Dict[str, Any]) -> str:
@@ -689,15 +683,14 @@ def panel_facts(rows: List[Dict[str, Any]], *, composition: str = "full_pool", r
     records spelled the owner's whole pool ``configured``; readers treat it as
     ``full_pool``. ``seats`` counts the ASSIGNED seats — the quorum's denominator
     (``build_wave_record`` reduces over them); a critic the author added beside the
-    pool is ``additional_seats`` and never widens that count. The distinct-model and
-    engine facts describe everyone who sat."""
+    pool is ``additional_seats``. Model and engine counts include every seat."""
     handles = set()
     for seat in rows:
         try:
             handles.add(seat_engine_handle(seat))
         except Exception:
             handles.add(UNKNOWN)
-    facts = distinct_model_facts(item.get("observed_model") for item in rows)
+    facts = distinct_model_facts(ledger_seat_model(item) for item in rows)
     composition = "full_pool" if str(composition or "") in ("", "configured") else str(composition)
     reason = str(reason or "")
     assigned = [str(seat.get("seat_id") or "") for seat in rows if not seat.get("additional")]
@@ -774,7 +767,7 @@ def panel_not_reached(rows: List[Dict[str, Any]], *, lost_is_terminal: bool = Fa
              "cause": str(row.get("failure_code") or row.get("error") or row.get("reported_cause") or (row.get("intention") or {}).get("error")
                           or row.get("operation_state") or row.get("status") or "unknown")}
             for row in rows if row.get("status") not in {*ANSWERED_STATUSES, "answered", "unparseable", "pending", "in_flight", "pending_dispatch"}
-            and not awaiting(row)]
+            and not plan_unparseable_ledger_row(row) and not awaiting(row)]
 
 
 def _part_verdict(seat: Dict[str, Any], part: str) -> str:
@@ -979,12 +972,22 @@ def _legacy_change_answer(raw: Dict[str, Any], answered: bool, status: str) -> D
 
 
 def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
+    """One answer onto its seat; ``_apply_execution`` always follows with what ran, its model and cost kind."""
     from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts
-    from ouroboros.reviewer_slot_config import review_cost_facts
 
     outcome = raw.get("outcome") or {}
     status = str(outcome.get("status") or raw.get("status") or seat["status"])
     answered = status in ANSWERED_STATUSES
+    usage = raw.get("usage") or {}
+    dispatched = api_review_dispatch_evidence(usage, operation_state=raw.get("operation_state") or "")
+    if dispatched is True or (dispatched is not False and (raw.get("delegated_run_id") or usage.get("delegated_run_id"))):
+        seat["physical_dispatch_observed"] = True
+    elif dispatched is False:
+        seat.pop("physical_dispatch_observed", None)
+    if (answered and seat["requested"]["route"] != "agent_session"
+            and dispatched is not False
+            and (named := api_reply_model(usage))):
+        seat.update(reported_model=named, observed_model=named)
     answers = outcome.get("answers") or (raw.get("answers") if isinstance(raw.get("answers"), dict) else {})
     for part in answer_keys(seat["parts"]):
         if part not in seat["parts"]:
@@ -1005,7 +1008,6 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
                 raw_text=str(raw.get("raw_text") or (raw.get("error") if not answered else "") or ""),
                 critical_count=sum(int(seat["answers"][p].get("critical") or 0) for p in seat["parts"]),
                 operation_state=str(raw.get("operation_state") or ("settled" if answered else status)))
-    seat.update(review_cost_facts(seat["usd"], route=seat["requested"]["route"], model=seat["requested"]["model"]))
     if outcome:
         seat["outcome"] = dict(outcome)
     else:
@@ -1025,9 +1027,6 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
         seat["coverage"] = str(coverage or "unobserved")
     if raw.get("capability_delta"):
         seat["capability_delta"] = list(raw["capability_delta"])
-    # An answered API row may use its requested model; sessions need their own report.
-    if answered and "session" not in seat["requested"]["route"]:
-        seat["observed_model"] = str(raw.get("model_id") or raw.get("model") or seat["requested"]["model"] or UNKNOWN)
     for role in ("prompt_ref", "response_ref"):
         if isinstance(raw.get(role), dict):
             seat["source_refs"].append({"role": f"observability_{role[:-4]}", "part": ",".join(seat["parts"]),
@@ -1050,18 +1049,17 @@ def _apply_execution(seat: Dict[str, Any], executions: Dict[str, Any], since_ts:
                              **({"provider": effective["provider"]} if "provider" in effective else {})}
         if execution.get("capability_delta"):
             seat["capability_delta"] = list(execution["capability_delta"])
-        if _answered(seat) and effective.get("model") and seat["observed_model"] == UNKNOWN:
-            seat["observed_model"] = str(effective["model"])
+        if effective.get("physical_dispatch_observed") is True:
+            seat["physical_dispatch_observed"] = True
+        if _answered(seat):
+            if execution.get("reported_model"):
+                seat["reported_model"] = execution["reported_model"]
+            seat["observed_model"] = ledger_seat_model(seat) or UNKNOWN
     seat.update(review_cost_facts(seat.get("usd"), route=requested["route"], model=requested["model"], observed=seat["effective"]))
 
 
 def build_rows(facts: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Seat rows from the gate's structured result (``parallel_review``: one seat list,
-    every row carrying its ``parts``) joined with the raw actor records and the slot
-    last-execution projection. Without a structured result (an older or stubbed
-    reviewer) rows derive from the raw records alone — a record without ``parts``
-    is a packet seat asked ``change`` — so the record stays honest about what came
-    back."""
+    """Join roster, actors and executions. A legacy raw row without parts is a packet seat asked change."""
     structured = dict(facts.get("structured") or {})
     executions, since = dict(facts.get("slot_executions") or {}), str(structured.get("started_ts") or "")
     raws = [r for r in (facts.get("triad_raw") or []) if isinstance(r, dict)]

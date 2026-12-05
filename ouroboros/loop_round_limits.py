@@ -629,19 +629,19 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
     memory_plan, memory_price = None, None
     addresses = proposal.get("view_address") or ()
     if addresses:
-        from ouroboros.memory_floor import select_view, view_tokens
+        from ouroboros import memory_floor, section_floor
         plan = getattr(tool_ctx, "context_fit_plan", None)
         observed_core = proposal["observed"].get("memory_core_sha256")
         try:
-            if plan is None or not observed_core or plan.core_sha256 != observed_core:
+            if plan is None or not observed_core or section_floor.shown_core(plan, mode) != observed_core:
                 raise ValueError("memory snapshot changed; inspect the current view")
-            memory_plan = select_view(plan, mode, addresses, owner_note=bool(proposal.get("working_note", "").strip()),
-                                      tool_names=[schema["function"]["name"] for schema in schemas])
+            memory_plan = memory_floor.select_view(plan, mode, addresses, owner_note=bool(proposal.get("working_note", "").strip()),
+                                                   tool_names=[schema["function"]["name"] for schema in schemas])
         except ValueError as exc:
             tool_ctx._pending_compaction = None
             tool_ctx._context_view_receipt = {"status": "selection_failed", "reason": str(exc)}
             return messages
-        memory_price = {"view_address": list(addresses), "re_read_input_tokens_estimate": view_tokens(json.dumps(
+        memory_price = {"view_address": list(addresses), "re_read_input_tokens_estimate": memory_floor.view_tokens(json.dumps(
             messages, ensure_ascii=False)), "basis": "system prefix changes; later cached input may be re-read"}
         original_fit = fit_candidate
         fit_candidate = lambda candidate, selected: original_fit(memory_plan.reproject_transcript(candidate, mode), selected)

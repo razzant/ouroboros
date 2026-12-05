@@ -171,10 +171,13 @@ def test_saved_secret_show_preserves_settings_and_drafts(direct_server_with_data
             if not mcp.locator(".settings-secret-value").is_visible():
                 mcp.locator("[data-mcp-header-toggle]").click()
             expect(mcp.locator(".settings-secret-value")).to_have_text(MCP)
-            open_settings(page, "accounts")
+            listing = open_settings(page, "accounts")
             assert MCP not in page.locator("#page-skills").evaluate("el => el.textContent"), "a hidden Extensions keeps no revealed secret"
-            assert "Saved" in commit_row(page, "GITHUB_REPO", "owner/reveal-proof")
-            assert saves[-1] == {"GITHUB_REPO": "owner/reveal-proof"}
+            reveal_row = listing.locator('[data-setting-row="TEST_REVEAL_KEY"]')  # its field may stand open from above
+            if reveal_row.locator("[data-secret-open]").get_attribute("aria-expanded") != "true":
+                reveal_row.locator("[data-secret-open]").click()
+            assert "Saved" in commit_row(page, "TEST_REVEAL_KEY", "synthetic-new-reveal-probe")
+            assert saves[-1] == {"TEST_REVEAL_KEY": "synthetic-new-reveal-probe"}
             assert all(value not in json.dumps(saves) for value in (ANTHROPIC, CUSTOM, OWN, MCP, ADDED))
 
             # A real edit in Accounts survives Show: a draft is shown as typed, never as the saved key.
@@ -260,22 +263,24 @@ def test_settings_paints_and_saves_while_the_installed_skill_list_is_held(direct
             assert held == [], "chat does not read the Settings skill list"
             open_settings(page)
             listing_page = open_settings(page, "accounts")
-            repo = listing_page.locator('[data-setting-row="GITHUB_REPO"] [data-setting-control]')
-            expect(repo).to_be_visible(timeout=20_000)
+            github = listing_page.locator('[data-setting-row="GITHUB_TOKEN"]')
+            github.locator('[data-secret-open]').click()
+            token = github.locator('[data-setting-control]')
+            expect(token).to_be_visible(timeout=20_000)
             assert held, "Accounts renders while the passive skill reads are held"
             rows = listing_page.locator('[data-setting-row="TEST_REVEAL_KEY"]')
             expect(rows).to_have_count(0)
-            repo.fill("owner/held-proof")
-            repo.evaluate("e => { window.heldRepoNode = e; e.setSelectionRange(3, 8); }")
+            token.fill("synthetic-held-proof")
+            token.evaluate("e => { window.heldTokenNode = e; e.setSelectionRange(3, 8); }")
             while held:
                 held.pop().fulfill(json=listing)
             expect(rows).to_have_count(1)
-            expect(repo).to_have_value("owner/held-proof")
-            assert repo.evaluate("e => e === window.heldRepoNode && document.activeElement === e")
-            assert repo.evaluate("e => [e.selectionStart, e.selectionEnd]") == [3, 8]
-            assert "Saved" in commit_row(page, "GITHUB_REPO", "owner/held-proof")
-            assert saves[-1] == {"GITHUB_REPO": "owner/held-proof"}
-            assert json.loads((server["data_dir"] / "settings.json").read_text(encoding="utf-8"))["GITHUB_REPO"] == "owner/held-proof"
+            expect(token).to_have_value("synthetic-held-proof")
+            assert token.evaluate("e => e === window.heldTokenNode && document.activeElement === e")
+            assert token.evaluate("e => [e.selectionStart, e.selectionEnd]") == [3, 8]
+            assert "Saved" in commit_row(page, "GITHUB_TOKEN", "synthetic-held-proof")
+            assert saves[-1] == {"GITHUB_TOKEN": "synthetic-held-proof"}
+            assert json.loads((server["data_dir"] / "settings.json").read_text(encoding="utf-8"))["GITHUB_TOKEN"] == "synthetic-held-proof"
             behavior["hold"] = False
             page.click('[data-nav-page="chat"]')
             expect(page.locator("#page-chat")).to_be_visible()

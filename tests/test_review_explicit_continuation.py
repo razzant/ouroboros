@@ -218,21 +218,54 @@ def test_an_unknown_successor_start_replays_the_same_key_and_bytes_never_a_new_g
     assert len(_seat(a, record_id)["continuations"]) == 1  # one decision, one run; no new generation
 
 
-def test_an_accepted_successor_whose_reply_was_lost_is_rejoined_with_the_same_key_and_bytes(stopped_wave):
+def test_an_accepted_successor_whose_reply_was_lost_is_rejoined_with_the_same_key_and_bytes(stopped_wave, monkeypatch, tmp_path):
+    from ouroboros.review_projection import ledger_record_panel
     from ouroboros.tools.review_collection import continue_or_repair, resolve_reference
 
     a = stopped_wave
+    original_detail = a.engine.detail
+    models = {"run-1": "fake-stopped-model", "run-2": "fake-successor-model"}
+
+    def detail_with_final_attempt(gateway, run_id):
+        detail = original_detail(gateway, run_id)
+        run_dir = tmp_path / run_id
+        final = run_dir / "final"
+        final.mkdir(parents=True, exist_ok=True)
+        (final / "telemetry.yaml").write_text(json.dumps({
+            "run_id": run_id, "final_attempt_id": "a01", "attempts": [{
+                "attempt_id": "a01", "harness_id": "fake-review", "observed_model": models[run_id],
+            }],
+        }), encoding="utf-8")
+        detail["summary"].update(runId=run_id, runDir=str(run_dir))
+        return detail
+
+    monkeypatch.setattr(a.engine, "detail", detail_with_final_attempt)
     first = _wave(a)
     reference, record_id = first["review_reference"], first["record_id"]
     named = first["continuable_seats"][0]["operation_id"]
+    stopped = _seat(a, record_id)
+    published = ledger_record_panel(load_record(ledger_root(a.ctx), record_id))
+    assert published["actors"][1]["executions"] == [{"kind": "harness", "harness_id": "fake-review", "model": models["run-1"]}]
     root, attempt, record = resolve_reference(a.ctx, reference)
     continue_or_repair(a.ctx, root, attempt, record, [{"seat_id": "second", "operation_id": named}])
-    decision = _seat(a, record_id)["continuations"][0]
+    record = load_record(ledger_root(a.ctx), record_id)
+    reopened = record["rows"][1]
+    decision = reopened["continuations"][0]
+    assert "physical_dispatch_observed" not in reopened and reopened["effective"]["source"] == "requested"
+    assert ledger_record_panel(record)["actors"][1]["executions"] == []
+    assert reopened["prior_operations"][-1]["effective"] == stopped["effective"]
+    assert all(ref["role"] == "prompt" for ref in reopened["source_refs"])
+    assert any(ref["role"] == "failure" for ref in reopened["historical_source_refs"])
     body = delegate_custody.invocation_record(a.data, decision["invocation_id"])["request"]
     FakeGateway().start_run(body, idempotency_key=decision["invocation_id"])  # accepted; its process ended unbound
     delegate_custody._CUSTODY.clear()
     collected = _call(a, review_reference=reference)
     assert collected["state"] == "settled" and _seat(a, record_id)["status"] == "responded"
+    settled = ledger_record_panel(load_record(ledger_root(a.ctx), record_id))
+    assert settled["actors"][1]["executions"] == [{"kind": "harness", "harness_id": "fake-review", "model": models["run-2"]}]
+    seat = _seat(a, record_id)
+    assert seat["operation_id"] == decision["operation_id"] and seat["requested"] == stopped["requested"]
+    assert seat["prior_operations"][-1]["effective"] == stopped["effective"]
     (_first, _k), (lost, lost_key), (replayed, replay_key) = a.engine.posts
     assert replay_key == lost_key == decision["invocation_id"] and replayed == lost == body
     assert a.engine.keys[replay_key] == "run-2" and len(_seat(a, record_id)["continuations"]) == 1

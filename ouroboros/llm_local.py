@@ -17,7 +17,7 @@ from contextlib import nullcontext
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
-from ouroboros._usage_response import preserve_round_finish, sdk_choice_has_finish_reason
+from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send, measurement_slot
 
@@ -525,8 +525,15 @@ class _LocalLaneMixin:
 
         resp_dict = resp.model_dump()
         usage = dict(resp_dict.get("usage") or {})
-        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout"):
+        for host_key in ("stream_receipt", "response_finish_reason", LATER_OUTPUT_LIMIT_USAGE_KEY, "wire_layout", "reported_model"):
             usage.pop(host_key, None)  # host-owned facts (the choice's own finish below), never a usage extension
+        from ouroboros.local_model_server import LOCAL_WIRE_MODEL
+
+        # llama-cpp-python 0.3.34 (server/app.py -> llama_chat_format.py -> llama.py) can echo the wire alias
+        # supplied by the built-in client's request. It names no loaded model; keep other valid reply labels.
+        reported = _bounded_response_metadata_label(resp_dict.get("model"))
+        if reported is not None and reported != LOCAL_WIRE_MODEL:
+            usage["reported_model"] = reported
         choices = resp_dict.get("choices") or [{}]
         msg = (choices[0] if choices else {}).get("message") or {}
 
@@ -559,7 +566,7 @@ class _LocalLaneMixin:
         # ledger row already carried provider=local, but a consumer reading the
         # returned usage alone could not attribute the call.
         usage["provider"] = "local"
-        usage["resolved_model"] = "local-model"
+        usage["resolved_model"] = LOCAL_WIRE_MODEL
         if isinstance(local_target.get("wire_layout"), dict):  # the shape this candidate took (``_build_local_candidate``)
             usage["wire_layout"] = dict(local_target["wire_layout"])
         if clean_tools and local_target.get("template_caution"):  # said once per file (``_rendered_without_tools``)

@@ -4,6 +4,7 @@ import ast
 import json
 import os
 import pathlib
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -96,6 +97,21 @@ def test_build_colab_settings_merges_existing_owner_choices():
     assert out["OPENROUTER_API_KEY"] == "k"
 
 
+@pytest.mark.parametrize("saved,expected", [
+    ({}, {}),
+    ({"GITHUB_REPO": ""}, {}),
+    ({"GITHUB_REPO": "", "_github_local_revision": "stop"}, {"GITHUB_REPO": "", "_github_local_revision": "stop"}),
+    ({"GITHUB_REPO": "Owner/Kept"}, {"GITHUB_REPO": "Owner/Kept"}),
+])
+def test_build_colab_settings_preserves_code_copy_choice(monkeypatch, saved, expected):
+    from ouroboros.colab_bootstrap import build_colab_settings
+
+    monkeypatch.setenv("GITHUB_REPO", "studio/environment")
+    result = build_colab_settings({"GITHUB_TOKEN": "fixture"}, existing=saved)
+    assert result["GITHUB_TOKEN"] == "fixture"
+    assert {k: result[k] for k in ("GITHUB_REPO", "_github_local_revision") if k in result} == expected
+
+
 def test_build_colab_settings_accepts_vision_model_override():
     from ouroboros.colab_bootstrap import build_colab_settings
 
@@ -140,33 +156,97 @@ def _notebook_source_body():
     return ast.parse(path.read_text(encoding="utf-8")).body
 
 
+_COLAB_GATE = """def _bootstrap_supervisor_repo(settings, log):
+    from supervisor import git_ops_updates
+    colab = git_ops_updates.colab_checkout_kind(REPO_DIR)
+    if colab != "foreign" and not (colab and git_ops_updates.colab_update_pending(REPO_DIR)):
+        setup_remote_if_configured(settings, log)
+"""
+_ROLLBACK_SHA = "d" * 40
+_OFFICIAL_REPO = "https://github.com/razzant/ouroboros.git"
+_SSH_COPY = "git@github.com:studio_corp/chosen.git"
+
+
 def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, marker_at=0, personal_ff=False,
-                         marker_name="ouroboros-update-tx.json", environ=None, during_fetch=None, during_secrets=None):
+                         marker_name="ouroboros-update-tx.json", env_repo="", env_token="", secret_token="fixture",
+                         older_server=False, expect_stop=False, colab_gate=False, safe_rollback=False,
+                         answers=(), remote_changed=False, environ=None, during_fetch=None, during_secrets=None,
+                         local_git=None, seed_server_sources=True, real_local_config=False, rollback_gate=False):
     """Execute checkout/setup/Popen of the actual cell, with only task-local files and fake effects.
 
-    ``saved`` is what an earlier first cell read (the stale copy a rerun used to write back); the Drive file,
-    written from it when absent, is the document the app may change, e.g. ``during_fetch`` the origin fetch."""
+    ``older_server`` selects a checkout whose bootstrap lacks ``CODE_COPY_WAITS_FOR_CHOICE``, as a released Stable
+    does; ``expect_stop`` runs the cell to its refusal and keeps the message as ``scope["stopped"]``.
+    ``saved`` supplies the earlier first-cell view and seeds the Drive file only if absent; the callbacks
+    can edit the Drive file independently, and ``environ`` can select a channel explicitly. ``local_git`` holds the
+    checkout's own ``kept`` choice (no automatic pushes) and ``origin`` address (None: Git cannot read it). While the
+    settings are saved, ``moved`` replaces that address and ``lost`` drops the save.
+    ``rollback_gate`` gives the rollback source the older pending-only fork gate, not push-choice support.
+    ``seed_server_sources`` creates code-copy capability stubs in a synthetic checkout. The tokenless recovery test
+    passes a real Git fixture and leaves both its source files and its worktree status alone.
+    """
     import builtins
     from contextlib import contextmanager
     from copy import deepcopy
+    from hashlib import sha256
+    from io import BytesIO
+    from urllib.request import HTTPRedirectHandler, Request
+
+    if seed_server_sources:
+        package = repo / "ouroboros"
+        package.mkdir(parents=True)
+        (package / "colab_bootstrap.py").write_text(
+            "# no marker\n" if older_server else "CODE_COPY_WAITS_FOR_CHOICE = True\n", encoding="utf-8")
+        (repo / "server.py").write_text(_COLAB_GATE if colab_gate else "", encoding="utf-8")
+    if colab_gate:
+        (repo / ".git" / "ouroboros-managed.json").write_text('{"colab_source_mode": true}', encoding="utf-8")
+    if saved and not settings_path.exists():
+        settings_path.write_text(json.dumps(saved), encoding="utf-8")
+    before = settings_path.read_bytes() if settings_path.exists() else None
+    if environ is None:
+        environ = {"OUROBOROS_MAX_WORKERS": "4", "OUROBOROS_UPDATE_CHANNEL": "development"}
+    if env_repo:
+        environ["GITHUB_REPO"] = env_repo
+    if env_token:
+        environ["GITHUB_TOKEN"] = env_token
+    replies = iter(answers)
+    requests = []
+    local_git = {} if local_git is None else local_git
+
+    def code_copy_git(args):
+        def answered(code, out=""):
+            return subprocess.CompletedProcess(args, code, out)
+
+        if real_local_config and args[:2] == ["config", "--local"]:
+            return subprocess.run(["git", *args], cwd=repo, check=False, text=True, capture_output=True)
+        if args == ["config", "--local", "--bool", "--get", "ouroboros.codeCopyPush"]:
+            return answered(0, "false\n") if "kept" in local_git else answered(1)
+        if args == ["config", "--local", "--unset-all", "ouroboros.codeCopyPush"]:
+            assert json.loads(settings_path.read_bytes())["GITHUB_REPO"] == "Studio_Corp/Chosen"  # saved first
+            return answered(0 if local_git.pop("kept", None) else 5)
+        if args == ["config", "--local", "--replace-all", "ouroboros.codeCopyPush", "false"]:
+            local_git["kept"] = True
+            return answered(0)
+        if args == ["remote", "-v"]:
+            remotes = {"managed": _OFFICIAL_REPO, "origin": local_git.get("origin", "")}
+            if remotes["origin"] is None:
+                return answered(128)
+            return answered(0, "".join(f"{name}\t{url} ({use})\n" for name, url in remotes.items() if url
+                                       for use in ("fetch", "push")))
+        assert args == ["config", "--get-all", "remote.origin.pushurl"]
+        return answered(1)
+
+    def save(document):
+        if not local_git.pop("lost", False):
+            settings_path.write_text(json.dumps(document), encoding="utf-8")
+        if "moved" in local_git:
+            local_git["origin"] = local_git.pop("moved")
 
     body = _notebook_source_body()
-    start = next(i for i, node in enumerate(body) if getattr(node, "name", "") == "_bootstrap_has_pending_update")
+    start = next(i for i, node in enumerate(body) if getattr(node, "name", "") == "_bootstrap_git_dir")
     statements = [node for node in body[start:] if not (isinstance(node, ast.Assign)
                   and any(getattr(name, "id", None) == "REPO_DIR" for name in node.targets))]
     code = compile(ast.Module(body=statements, type_ignores=[]), "colab_quickstart.py", "exec")
     events, fds = [], []
-    if saved and not settings_path.exists():
-        settings_path.write_text(json.dumps(saved), encoding="utf-8")
-    environ = {"OUROBOROS_MAX_WORKERS": "4", "OUROBOROS_UPDATE_CHANNEL": "development"} if environ is None else environ
-
-    def drive_document():  # None: a file the cell must refuse to replace
-        try:
-            document = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else {}
-        except ValueError:
-            return None
-        return document if isinstance(document, dict) else None
-
     selected_checkout = "A"
     tip = "a" * 40
     competing_tip = "b" * 40  # an independent fetch changed FETCH_HEAD before the notebook read it
@@ -201,7 +281,23 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
         read_lazy_dependency()
         return writer(name, result)
 
-    def run(args, **_kwargs):
+    def run(args, **kwargs):
+        if args[:2] == ["git", "--no-replace-objects"]:
+            assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == "" and kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
+            if args[2] == "show":
+                if args[3] == f"{_ROLLBACK_SHA}:ouroboros/colab_bootstrap.py":
+                    return subprocess.CompletedProcess(args, 0, "CODE_COPY_WAITS_FOR_CHOICE = True" if safe_rollback else "")
+                assert args[3] == f"{_ROLLBACK_SHA}:server.py"
+                return subprocess.CompletedProcess(args, 0, _COLAB_GATE if rollback_gate else
+                                                   "def _bootstrap_supervisor_repo(settings, log):\n"
+                                                   "    setup_remote_if_configured(settings, log)\n")
+            if args[2:4] == ["rev-parse", "--verify"]:
+                assert args[-1] == "HEAD^{commit}"
+                return subprocess.CompletedProcess(args, 0, tip)
+            if args[2:4] == ["config", "-z"]:
+                assert args[4:] == ["--get-regexp", r"^url\..+\.(insteadof|pushinsteadof)$"]
+                return subprocess.CompletedProcess(args, 1, "")  # Git found no rewrite rule
+            return code_copy_git(args[2:])
         if args[1:4] == ["-m", "pip", "install"]:
             events.append("pip")
         else:
@@ -213,18 +309,47 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
         expected = ["server"] if legacy_helper else ["server", selected_checkout]
         events.append("Popen")
         if args[:2] == ["python", "-c"]:
+            assert env["OUROBOROS_SETTINGS_PATH"] == str(settings_path)
+            assert env["OUROBOROS_DATA_DIR"] == str(settings_path.parent)
+            if saved.get("_github_local_revision") and not saved.get("GITHUB_REPO"):
+                assert "GITHUB_REPO" not in env
+
             def export(r, d, s):
                 assert (r, d, s) == (repo, settings_path.parent, settings_path)
                 events.append("child_export")
 
+            def persist(transform, *, expected_digest, authored_keys=()):  # all that the oldest writer here takes
+                assert sha256(settings_path.read_bytes()).hexdigest() == expected_digest
+                value = transform(json.loads(settings_path.read_bytes()))
+                if args[-1] == "local_only":
+                    assert not authored_keys and value is None
+                    return
+                assert authored_keys == ("GITHUB_REPO",)
+                assert value == {**saved, "GITHUB_REPO": "Studio_Corp/Chosen"}
+                save(value)
+                events.append("child_settings")
+
+            def child_git(argv, **options):
+                if argv[1] == "--no-replace-objects":
+                    assert options["env"]["GIT_ALLOW_PROTOCOL"] == "" and options["timeout"] == 4
+                    return code_copy_git(argv[2:])
+                return code_copy_git(argv[1:])
+
             def imported(name, *a, **kw):
+                if name == "ouroboros.config":  # the settings in force can take this name from the environment alone
+                    return SimpleNamespace(DATA_DIR=settings_path.parent, SETTINGS_PATH=settings_path,
+                                           load_settings=lambda: {"GITHUB_REPO": "Studio_Corp/Chosen"})
+                if name == "ouroboros.gateway.owner_settings":
+                    return SimpleNamespace(_owner_update_settings=persist)  # v7.6 has no fields_on_saved_document
+                if name == "subprocess":
+                    return SimpleNamespace(run=child_git)
                 if name == "ouroboros.colab_bootstrap":
                     events.append("child_import")  # an adoption hook here belongs to the server's process
                     return SimpleNamespace(export_colab_env=export, server_command=lambda _: expected)
                 if name == "sys":
                     return SimpleNamespace(argv=["-c", *args[3:]], path=[])
                 if name == "os":
-                    return SimpleNamespace(execv=lambda program, argv: execs.append((program, argv)))
+                    return SimpleNamespace(environ=env, execv=lambda program, argv: execs.append((program, argv)))
                 return builtins.__import__(name, *a, **kw)
 
             execs = []
@@ -234,23 +359,43 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
             assert args == expected
         return SimpleNamespace(pid=123)
 
+    def answer(_prompt):
+        with pytest.raises(OSError):  # never wait for a person while holding Apply's lock
+            os.fstat(fds[-1])
+        return next(replies, "")
+
+    def open_stub(request, *, timeout):
+        assert timeout == 15 and request.get_method() == "GET"
+        expected_token = saved.get("GITHUB_TOKEN") or secret_token or env_token
+        assert request.get_header("Authorization") == f"Bearer {expected_token}"
+        requests.append(request.full_url)
+        if request.full_url == "https://api.github.com/user":
+            return BytesIO(b'{"login":"actual_studio"}')
+        assert request.full_url.lower() == "https://api.github.com/repos/studio_corp/chosen"
+        visibility = "public" if remote_changed and len(requests) > 2 else "private"
+        return BytesIO(json.dumps({"full_name": "Studio_Corp/Chosen", "visibility": visibility, "id": 123}).encode())
+
+    collected = {"TELEGRAM_BOT_TOKEN": "fixture", **({"GITHUB_TOKEN": secret_token} if secret_token else {})}
+
+    def collect():
+        with pytest.raises(OSError):  # the kernel can wait for userdata without holding Apply's lock
+            os.fstat(fds[-1])
+        events.append("secrets")
+        if during_secrets:
+            during_secrets(settings_path)
+        return dict(collected)
+
     def configure_origin(_repo, _data_dir, settings):
         nonlocal selected_checkout
         assert _repo == repo and settings["builder"] == "A"
-        assert settings["GITHUB_REPO"] == saved.get("GITHUB_REPO", "")
+        chosen = settings["GITHUB_REPO"]
+        assert chosen
         app_writer("origin")
         if during_fetch:
-            during_fetch(settings_path)  # the app's Save, which never takes Apply's lock
-        settings["GITHUB_REPO"] = "owner/resolved"
+            during_fetch(settings_path)  # an independent app writer does not acquire Apply's lock
         if personal_ff:
             selected_checkout = "B"
-        return {"ok": True, "repo": "owner/resolved", "restored_from_origin": personal_ff}
-
-    def save_settings(_data_dir, settings, selected):  # the released two-parameter writer an earlier cell called
-        assert _data_dir == settings_path.parent
-        app_writer("settings")
-        settings_path.write_text(json.dumps({**settings, "writer": selected}), encoding="utf-8")
-        return settings_path
+        return {"ok": True, "repo": chosen.lower(), "restored_from_origin": personal_ff}
 
     def owner_writer(selected):
         from ouroboros.gateway.owner_settings import SettingsPreconditionFailed
@@ -264,10 +409,13 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
             if refusal:
                 raise SettingsPreconditionFailed(refusal)
             app_writer("settings")
-            settings_path.write_text(json.dumps({**settings, "writer": selected}), encoding="utf-8")
+            save({**settings, "writer": selected})
         return write
 
     def import_cell(name, *args, **kwargs):
+        if name == "urllib.request":
+            return SimpleNamespace(HTTPRedirectHandler=HTTPRedirectHandler, Request=Request,
+                                   build_opener=lambda *_: SimpleNamespace(open=open_stub))
         if name == "fcntl":
             return SimpleNamespace(flock=take_lock, LOCK_EX=2, LOCK_NB=4)
         if name == "ouroboros.colab_bootstrap":
@@ -281,25 +429,24 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
                           server_command=lambda _: ["server"] if legacy_helper else ["server", selected])
             if not legacy_helper:  # The pinned historical checkout exported only these two of the names the cell needs.
                 def build(secrets, *, existing, drive_document_present, github_repo="", **launch):
-                    current = drive_document()
-                    assert current is None or drive_document_present is settings_path.exists()
-                    assert secrets == {"TELEGRAM_BOT_TOKEN": "fixture"}
+                    assert drive_document_present is settings_path.exists()
+                    assert secrets == collected
                     document = {"builder": selected, "GITHUB_REPO": github_repo or existing.get("GITHUB_REPO", ""),
                                 "launch": launch, "channel": existing["OUROBOROS_UPDATE_CHANNEL"]}
+                    if "GITHUB_TOKEN" in existing:
+                        document["GITHUB_TOKEN"] = secrets.get("GITHUB_TOKEN") or existing["GITHUB_TOKEN"]
                     if "TOTAL_BUDGET" in existing:
                         document["budget"] = existing["TOTAL_BUDGET"]
                     if selected == "B":
                         document["new_format"] = existing["new_format"]  # A does not recognize this saved field
-                    elif not github_repo and "new_format" in existing:
+                    elif github_repo and "new_format" in existing:
                         existing["new_format"].clear()  # a provisional normalization can mutate nested fields
                     return document
 
                 helper.update(clone_or_update_repo=lambda *_a, **_kw: app_writer("managed_ff"),
                     build_colab_settings=build,
-                    collect_colab_secrets=lambda: events.append("secrets") or (during_secrets and during_secrets(settings_path))
-                    or {"TELEGRAM_BOT_TOKEN": "fixture"},
+                    collect_colab_secrets=collect,
                     configure_colab_personal_origin=configure_origin,
-                    write_colab_settings=lambda d, s: save_settings(d, s, selected),
                     masked_secret_status=lambda _: {},
                     ensure_native_telegram_live=lambda **_: events.append("telegram") or {})
             cached[name] = SimpleNamespace(**helper)
@@ -315,13 +462,22 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
             else:
                 cached[name] = SimpleNamespace(_owner_write_settings=owner_writer(selected_checkout))
             return cached[name]
+        if name == "ouroboros.launch_roots":
+            return SimpleNamespace(same_location=lambda a, b: a.resolve() == b.resolve())
         if name == "ouroboros.update_channels":
             assert not legacy_helper, "the historical checkout does not contain update_channels"
             events.append("channel_import")
             return SimpleNamespace(get_update_branch=lambda _: "ouroboros", normalize_update_channel=lambda ch: ch)
         return builtins.__import__(name, *args, **kwargs)
 
-    def fetch_bridge(args, *, cwd):
+    def bootstrap_git(args, *, cwd=None):
+        if args == ["clone", "--no-checkout", "https://github.com/razzant/ouroboros.git", str(repo)]:
+            assert cwd is None
+            (repo / ".git").mkdir(parents=True)
+            return writer("clone")
+        if args == ["checkout", "--detach", "origin/ouroboros"]:
+            assert cwd == repo
+            return writer("detach")
         assert cwd == repo and args == ["fetch", "--no-tags", "--no-write-fetch-head",
             "https://github.com/razzant/ouroboros.git", "+refs/heads/ouroboros:refs/ouroboros-colab/pre-channel"]
         writer("bridge_fetch")
@@ -331,18 +487,28 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
         return 0, {"refs/ouroboros-colab/pre-channel^{commit}": tip, "FETCH_HEAD^{commit}": competing_tip}[args[-1]], ""
 
     scope = dict(REPO_DIR=repo, DATA_DIR=settings_path.parent, pathlib=pathlib, json=json, contextmanager=contextmanager,
-                 deepcopy=deepcopy,
+                 deepcopy=deepcopy, re=re,
                  importlib=SimpleNamespace(invalidate_caches=lambda: None),
                  os=SimpleNamespace(path=os.path, chdir=lambda _: None, environ=environ),
                  sys=SimpleNamespace(path=[], executable="python", modules=cached),
-                 subprocess=SimpleNamespace(run=run, Popen=start_server),
-                 _bootstrap_git=fetch_bridge, _bootstrap_capture=resolve_bridge,
-                 _bootstrap_ref_has_constitution=lambda _repo, ref: ref == tip, _settings_file=settings_path,
+                 subprocess=SimpleNamespace(run=run, Popen=start_server, SubprocessError=subprocess.SubprocessError),
+                 _bootstrap_git=bootstrap_git, _bootstrap_capture=resolve_bridge,
+                 _bootstrap_ref_has_constitution=lambda _repo, ref: ref in (tip, "origin/ouroboros"),
                  _bootstrap_branches={"stable": "main", "qa": "ouroboros-stable", "development": "ouroboros"},
-                 # what the first cell computed before #4742's follow-up; the cell no longer reads them
+                 # Before #4779 the first cell computed these, and the launch reused the stale view.
                  _existing_settings=saved, _bootstrap_channel=str(environ.get("OUROBOROS_UPDATE_CHANNEL")
                                                                   or saved.get("OUROBOROS_UPDATE_CHANNEL") or "stable"),
-                 __builtins__={**vars(builtins), "__import__": import_cell})
+                 _settings_file=settings_path, requests=requests,
+                 __builtins__={**vars(builtins), "__import__": import_cell, "input": answer})
+    if expect_stop:
+        with pytest.raises(RuntimeError, match="^Stopped before starting") as stop:
+            exec(code, scope)  # noqa: S102 -- the repo's own notebook source
+        with pytest.raises(OSError):  # leaving released Apply's lock
+            os.fstat(fds[-1])
+        assert cached == initial_cache and "server" not in scope
+        assert (settings_path.read_bytes() if settings_path.exists() else None) == before
+        scope["stopped"] = str(stop.value)
+        return events, scope
     exec(code, scope)  # noqa: S102 -- the repo's own notebook source
     assert cached == initial_cache and cached["ouroboros.colab_bootstrap"] is stale_helper
     assert scope["server"].pid == 123  # the caller still owns the notebook's server handle
@@ -350,27 +516,101 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
 
 
 def _run_notebook_repo_recovery(repo, settings_path, saved):
-    events, scope = _run_notebook_launch(repo, settings_path, saved, legacy_helper=True)
+    events, scope = _run_notebook_launch(repo, settings_path, saved, legacy_helper=True, seed_server_sources=False)
     assert scope["_resume_pending_update"] is True
-    assert "settings" not in scope and scope["settings_path"] == settings_path
-    assert events == ["lock", "pip", "Popen", "child_import", "child_export"]
+    assert scope["settings"] == saved and scope["_settings_file"] == settings_path
+    assert events == ["lock", "pip", "lock", "Popen", "child_import", "child_export"]
+
+
+@pytest.mark.parametrize("drive,env_repo,selected", [
+    ({}, "", ""),
+    ({}, "studio/environment", "studio/environment"),
+    ({"GITHUB_REPO": ""}, "studio/environment", "studio/environment"),
+    ({"GITHUB_REPO": "", "_github_local_revision": "stop"}, "studio/environment", ""),
+    ({"GITHUB_REPO": "Owner/Kept"}, "studio/environment", "owner/kept"),
+    ({"GITHUB_REPO": "Owner/Kept.git"}, "", "owner/kept"),
+    ({"GITHUB_REPO": "https://github.com/Owner/Kept.git"}, "", "owner/kept"),
+])
+def test_quickstart_uses_drive_choice_on_a_clean_checkout(tmp_path, drive, env_repo, selected):
+    path = tmp_path / "settings.json"
+    events, scope = _run_notebook_launch(tmp_path / "repo", path, drive, env_repo=env_repo)
+    assert events[:5] == ["lock", "clone", "detach", "channel_import", "managed_ff"]
+    assert events.count("secrets") == events.count("settings") == 1
+    assert events.count("origin") == (1 if selected else 0)
+    assert scope["origin_result"]["repo"] == selected
+    written = json.loads(path.read_bytes())
+    assert written.get("GITHUB_REPO", "") == drive.get("GITHUB_REPO", "")
+    assert written.get("_github_local_revision") == drive.get("_github_local_revision")
+
+
+# An older checkout's server (a released Stable) connects or creates a code copy from a GitHub token alone.
+@pytest.mark.parametrize("drive,secret_token,env_token", [
+    ({}, "fixture", ""),  # a Colab secret
+    ({"GITHUB_TOKEN": "saved-fixture"}, "", ""),  # saved on Drive by an earlier launch or by Settings
+    ({}, "", "environment-fixture"),  # in the environment the server inherits
+    ({"GITHUB_REPO": "", "GITHUB_TOKEN": "saved-fixture"}, "", ""),  # an old default blank chooses no copy
+])
+def test_an_older_selected_server_with_a_token_and_no_chosen_copy_stops_before_saving(tmp_path, drive, secret_token,
+                                                                                      env_token):
+    path = tmp_path / "settings.json"
+    events, scope = _run_notebook_launch(tmp_path / "repo", path, drive, older_server=True, expect_stop=True,
+                                         secret_token=secret_token, env_token=env_token)
+    assert "unfinished update have been kept" in scope["stopped"] and not scope["requests"]
+    assert path.exists() == bool(drive)
+    assert not {"origin", "settings", "export_env", "Popen", "telegram"} & set(events)
+
+
+@pytest.mark.parametrize("saved_repo", ["not a repo", "ouroboros", "https://example.com/a/b"])
+def test_unusable_saved_copy_does_not_select_a_fork_on_an_old_checkout(tmp_path, saved_repo):
+    saved = {"GITHUB_REPO": saved_repo, "GITHUB_TOKEN": "saved-fixture"}
+    path = tmp_path / "settings.json"
+    events, scope = _run_notebook_launch(tmp_path / "repo", path, saved, older_server=True,
+                                         expect_stop=True, secret_token="")
+    assert "no GitHub code copy was chosen" in scope["stopped"] and not scope["requests"]
+    assert not {"origin", "settings", "export_env", "Popen", "telegram"} & set(events)
+    assert json.loads(path.read_bytes()) == saved
+
+
+def test_an_older_selected_server_would_override_keeping_code_local_so_the_cell_stops(tmp_path):
+    drive = {"GITHUB_REPO": "", "_github_local_revision": "stop", "GITHUB_TOKEN": "saved-fixture"}
+    events, scope = _run_notebook_launch(tmp_path / "repo", tmp_path / "settings.json", drive, older_server=True,
+                                         expect_stop=True, env_repo="studio/environment")
+    # An inherited launch value never counts after an explicit saved Stop.
+    assert "no GitHub code copy was chosen" in scope["stopped"] and not scope["requests"]
+    assert "settings" not in events and "Popen" not in events
+
+
+@pytest.mark.parametrize("drive,env_repo,secret_token,selected", [
+    ({"GITHUB_REPO": "Owner/Kept", "GITHUB_TOKEN": "saved-fixture"}, "", "fixture", "owner/kept"),  # an earlier choice
+    ({}, "studio/environment", "fixture", "studio/environment"),  # chosen for this launch
+    ({}, "", "", ""),  # no token anywhere: that server does no GitHub work
+])
+def test_an_older_selected_server_still_starts_with_a_chosen_copy_or_without_a_token(tmp_path, capsys, drive, env_repo,
+                                                                                     secret_token, selected):
+    path = tmp_path / "settings.json"
+    events, scope = _run_notebook_launch(tmp_path / "repo", path, drive, older_server=True, env_repo=env_repo,
+                                         secret_token=secret_token)
+    assert events.count("settings") == events.count("Popen") == 1
+    assert scope["origin_result"]["repo"] == selected
+    assert json.loads(path.read_bytes()).get("GITHUB_REPO", "") == drive.get("GITHUB_REPO", "")
+    assert _LOCAL_COPY_LEGACY_WARNING not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("marker_at", [0, 1, 2, 3])
 def test_quickstart_pins_legacy_bridge_and_checks_intent_at_either_writer(tmp_path, marker_at):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)  # pre-channel checkout: no update_channels.py on disk
-    saved = {"existing": True}
+    saved = {"GITHUB_REPO": "studio/saved"}
     events, scope = _run_notebook_launch(repo, tmp_path / "settings.json", saved, marker_at=marker_at)
     if marker_at == 1:  # Apply's record became visible before the first lock acquisition
-        assert events == ["lock", "pip", "Popen", "child_import", "child_export"]
+        assert events == ["lock", "pip", "lock", "Popen", "child_import", "child_export"]
     else:
         assert events[:7] == ["lock", "bridge_fetch", "bridge_merge", "channel_import", "managed_ff", "pip", "lock"]
-        after_input = ["secrets", "lock"] if marker_at != 2 else []
+        after_input = (["secrets"] if marker_at != 2 else []) + ["lock"]
         assert events[7:] == after_input + (["Popen", "child_import", "child_export"] if marker_at else
                                           ["origin", "settings", "export_env", "Popen", "telegram"])
     assert scope["_resume_pending_update"] is bool(marker_at)
-    assert ("settings" in scope) is not bool(marker_at)
+    assert (scope["settings"] == saved) is bool(marker_at)
 
 
 @pytest.mark.parametrize("marker_at", [1, 2, 3])
@@ -380,7 +620,8 @@ def test_armed_checkout_starts_in_the_server_child_not_the_notebook(tmp_path, ma
     path = tmp_path / "settings.json"
     path.write_bytes(b'{"existing": true}')
     events, scope = _run_notebook_launch(repo, path, json.loads(path.read_bytes()), marker_at=marker_at,
-                                         marker_name="ouroboros-body-adoption", legacy_helper=marker_at == 1)
+                                         marker_name="ouroboros-body-adoption", legacy_helper=marker_at == 1,
+                                         env_repo="studio/inherited")
     assert scope["_resume_pending_update"] and path.read_bytes() == b'{"existing": true}'
     assert events[-3:] == ["Popen", "child_import", "child_export"] and events.count("Popen") == 1
     assert "settings" not in events and "origin" not in events and "telegram" not in events
@@ -391,11 +632,11 @@ def test_quickstart_writes_settings_with_the_final_personal_checkout(tmp_path, p
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     path = tmp_path / "settings.json"
-    saved = {"GITHUB_REPO": "owner/saved", "new_format": {"value": 0}}
+    saved = {"GITHUB_REPO": "Owner/Saved", "new_format": {"value": 0}}
     path.write_text(json.dumps(saved), encoding="utf-8")
     events, _scope = _run_notebook_launch(repo, path, saved, personal_ff=personal_ff)
     selected = "B" if personal_ff else "A"
-    expected = {"builder": selected, "writer": selected, "GITHUB_REPO": "owner/resolved",
+    expected = {"builder": selected, "writer": selected, "GITHUB_REPO": "Owner/Saved",
                 "launch": {"max_workers": 4}, "channel": "development"}
     if personal_ff:
         expected["new_format"] = {"value": 0}
@@ -405,12 +646,256 @@ def test_quickstart_writes_settings_with_the_final_personal_checkout(tmp_path, p
     assert events[-5:] == ["origin", "settings", "export_env", "Popen", "telegram"]
 
 
+@pytest.mark.parametrize("safe_rollback", [False, True])
+def test_pending_colab_gate_distinguishes_unsafe_late_rollback(tmp_path, capsys, safe_rollback):
+    repo, path = _pending_copy_fixture(tmp_path)
+    saved = {"GITHUB_TOKEN": "saved-fixture", "keep": {"work": 1}}
+    events, scope = _run_notebook_launch(repo, path, saved, older_server=True, colab_gate=True,
+                                         safe_rollback=safe_rollback, expect_stop=not safe_rollback)
+    assert ("Popen" in events) == safe_rollback
+    assert scope["requests"] == [] and "settings" not in events and "origin" not in events
+    if not safe_rollback:
+        assert f"recovery returns to {_ROLLBACK_SHA[:12]}" in capsys.readouterr().out
+    assert json.loads(path.read_bytes()) == saved
+
+
+def _pending_copy_fixture(tmp_path):
+    repo = tmp_path / "repo"
+    git_dir = repo / ".git"
+    git_dir.mkdir(parents=True)
+    (git_dir / "ouroboros-update-tx.json").write_text(json.dumps({"phase": "pending_boot_smoke",
+                                                               "pre_update_sha": _ROLLBACK_SHA}), encoding="utf-8")
+    return repo, tmp_path / "settings.json"
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("choice,changed", [("CANCEL", False), ("CONNECT", True), ("CONNECT", False)])
+def test_colab_existing_copy_confirmation_does_not_erase_local_work(tmp_path, capsys, pending, choice, changed):
+    repo, path = _pending_copy_fixture(tmp_path) if pending else (tmp_path / "repo", tmp_path / "settings.json")
+    saved = {"GITHUB_TOKEN": "saved-fixture", "keep": {"work": 1}, "_github_local_revision": "stop"}
+    pending_marker = repo / ".git" / "ouroboros-update-tx.json"
+    before = pending_marker.read_bytes() if pending else None
+    confirmed = choice == "CONNECT" and not changed
+    local_git = {"kept": True, "origin": _SSH_COPY}
+    events, scope = _run_notebook_launch(
+        repo, path, saved, older_server=True, colab_gate=pending, expect_stop=not confirmed, secret_token="",
+        env_repo="other/ignored", answers=("studio_corp/chosen", choice), remote_changed=changed, local_git=local_git)
+    visible = capsys.readouterr().out
+    assert "GitHub account: actual_studio" in visible and "Code copy: github.com/Studio_Corp/Chosen (private)" in visible
+    assert scope["requests"] == ["https://api.github.com/user", "https://api.github.com/repos/studio_corp/chosen"] + (
+        ["https://api.github.com/user", "https://api.github.com/repos/Studio_Corp/Chosen"] if choice == "CONNECT" else [])
+    actual = json.loads(path.read_bytes())
+    assert local_git == ({} if confirmed else {"kept": True}) | {"origin": _SSH_COPY}
+    assert "origin" not in events and (events.count("Popen") == 1) == confirmed
+    if confirmed:
+        assert actual["GITHUB_REPO"] == "Studio_Corp/Chosen"
+        if pending:
+            assert events[-4:] == ["Popen", "child_import", "child_export", "child_settings"]
+            assert actual == {**saved, "GITHUB_REPO": "Studio_Corp/Chosen"}
+    else:
+        assert actual == saved
+    if pending:
+        assert pending_marker.read_bytes() == before  # only the old runtime, not this cell, finalizes it
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("origin,meanwhile,stopped", [
+    (_OFFICIAL_REPO, {}, "different Git origin"),
+    (None, {}, "different Git origin"),  # Git cannot read it
+    (_SSH_COPY, {"moved": "git@github.com:other/copy.git"}, "the code copy was saved, but the Git origin changed"),
+    (_SSH_COPY, {"lost": True}, "the confirmed code copy is not in effect"),
+])
+def test_a_confirmed_copy_starts_only_once_saved_and_beside_no_other_origin(tmp_path, pending, origin, meanwhile,
+                                                                           stopped):
+    """An older server can leave another remote alone and keep pushing to it, so Git's own choice stays as well."""
+    repo, path = _pending_copy_fixture(tmp_path) if pending else (tmp_path / "repo", tmp_path / "settings.json")
+    local_git = {"kept": True, "origin": origin, **meanwhile}
+    with pytest.raises(RuntimeError, match=f"^Stopped before starting: .*{stopped}"):
+        _run_notebook_launch(repo, path, {"GITHUB_TOKEN": "saved-fixture"}, older_server=True, colab_gate=pending,
+                             secret_token="", answers=("studio_corp/chosen", "CONNECT"), local_git=local_git)
+    assert local_git == {"kept": True, "origin": meanwhile.get("moved", origin)}
+    assert json.loads(path.read_bytes()).get("GITHUB_REPO") == ("Studio_Corp/Chosen" if "moved" in meanwhile else None)
+
+
+@pytest.mark.parametrize("address,confirmed", [
+    (_SSH_COPY, True), ("https://github.com/Studio_Corp/Chosen", True),
+    (_OFFICIAL_REPO, False), ("https://github.com/studio_corp/chosen-two.git", False),
+])
+def test_a_remaining_origin_is_compared_as_the_installed_git_lists_it(tmp_path, address, confirmed):
+    names = {"_code_copy_git", "_code_copy_origin", "_GITHUB_LOGIN", "_code_copy_slug", "_check_confirmed_copy_target"}
+    body = [node for node in _notebook_source_body()
+            if {getattr(node, "name", ""), *(getattr(to, "id", "") for to in getattr(node, "targets", ()))} & names]
+    code = compile(ast.Module(body=body, type_ignores=[]), "colab_quickstart.py", "exec")
+    scope = dict(os=os, re=re, subprocess=subprocess)
+    exec(code, scope)  # noqa: S102 -- the repo's own notebook source
+
+    def checked_after(*commands):
+        for args in commands:
+            subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+        return scope["_check_confirmed_copy_target"](tmp_path, "Studio_Corp/Chosen")
+
+    assert checked_after(["init", "-q"], ["remote", "add", "managed", _OFFICIAL_REPO]) == []
+    origin = (["remote", "add", "origin", address], ["config", "remote.origin.partialclonefilter", "blob:none"])
+    if confirmed:
+        assert len(checked_after(*origin)) == 2  # one address to fetch from and one to push to
+    else:
+        with pytest.raises(RuntimeError, match="different Git origin"):
+            checked_after(*origin)
+
+
+def _store_switch(tmp_path, content):
+    path = tmp_path / "state" / "switch_intent.json"
+    path.parent.mkdir()
+    path.write_bytes(content)
+    return path
+
+
+@pytest.mark.parametrize("new_content", [False, True])
+@pytest.mark.parametrize("safe_target", [False, True])
+def test_a_store_switch_saved_only_on_drive_is_a_pending_transition(tmp_path, capsys, new_content, safe_target):
+    """The switch leaves no record in the checkout, and a new runtime has no earlier checkout at all."""
+    repo, path = tmp_path / "repo", tmp_path / "settings.json"
+    if not new_content:
+        (repo / ".git").mkdir(parents=True)
+    intent = _store_switch(tmp_path, json.dumps({"target_sha": _ROLLBACK_SHA, "door": "ui_rollback"}).encode())
+    before, saved = intent.read_bytes(), {"GITHUB_TOKEN": "saved-fixture"}
+    events, scope = _run_notebook_launch(repo, path, saved, safe_rollback=safe_target, expect_stop=not safe_target)
+    checkout = ["lock", "clone", "detach", "channel_import", "managed_ff", "pip", "lock", "lock"]
+    assert events == (checkout if new_content else ["lock", "pip", "lock"]) + (
+        ["Popen", "child_import", "child_export"] if safe_target else [])
+    assert intent.read_bytes() == before and json.loads(path.read_bytes()) == saved
+    assert (f"returns to {_ROLLBACK_SHA[:12]}" in capsys.readouterr().out) is not safe_target
+    assert scope["_resume_pending_update"] is True
+
+
+@pytest.mark.parametrize("new_content", [False, True])
+@pytest.mark.parametrize("content", [b"", b"{}", b"[1]", b'{"target_sha": ""}', b'{"target_sha": 7}',
+                                     b'{"target_sha": "ouroboros-stable"}'])
+def test_a_store_switch_record_without_a_target_stops_even_without_a_token(tmp_path, new_content, content):
+    repo = tmp_path / "repo"
+    if not new_content:
+        (repo / ".git").mkdir(parents=True)
+    intent = _store_switch(tmp_path, content)
+    events, scope = _run_notebook_launch(repo, tmp_path / "settings.json", {}, secret_token="", expect_stop=True)
+    assert events == ["lock"] and str(intent) in scope["stopped"] and intent.read_bytes() == content
+
+
+_KEPT_ON_DRIVE = {"GITHUB_REPO": "", "_github_local_revision": "stop"}
+_LOCAL_COPY_LEGACY_WARNING = (
+    "Warning: This checkout is set to keep code here and currently has no Git origin, so an older Ouroboros version "
+    "cannot push automatically. This launch can run an older or unverified version that does not read "
+    "ouroboros.codeCopyPush=false: do not add a Git origin remote until you are running a compatible version."
+)
+
+
+@pytest.mark.parametrize("drive,local_git,older_server,starts", [
+    ({}, {"kept": True, "origin": _SSH_COPY}, True, False),
+    (_KEPT_ON_DRIVE, {"origin": _SSH_COPY}, True, False),
+    (_KEPT_ON_DRIVE, {"origin": _OFFICIAL_REPO}, True, False),  # it pushes to any origin, the clone's source included
+    (_KEPT_ON_DRIVE, {"origin": None}, True, False),  # Git cannot read it, which is not "no origin"
+    ({}, {"kept": True, "origin": _SSH_COPY}, False, True),  # this version keeps that choice itself
+    ({}, {"kept": True}, True, True),  # nowhere to push: a clean clone has only `managed`
+    (_KEPT_ON_DRIVE, {}, True, True),
+    ({}, {"origin": _SSH_COPY}, True, True),  # the owner never asked to keep the code here
+])
+def test_an_older_server_never_gets_a_pushable_origin_the_owner_turned_off(tmp_path, capsys, drive, local_git, older_server,
+                                                                           starts):
+    """An SSH origin needs no GITHUB_TOKEN, and a release before the choice pushes to any origin it finds."""
+    before = dict(local_git)
+    events, scope = _run_notebook_launch(tmp_path / "repo", tmp_path / "settings.json", drive, secret_token="",
+                                         older_server=older_server, expect_stop=not starts, local_git=local_git)
+    assert events.count("Popen") == events.count("settings") == int(starts)
+    expected_git = {**before, "kept": True} if starts and drive == _KEPT_ON_DRIVE else before
+    assert local_git == expected_git and not scope["requests"]
+    if not starts:
+        assert "chose to keep it here" in scope["stopped"] and "GITHUB_TOKEN" in scope["stopped"]
+        assert _LOCAL_COPY_LEGACY_WARNING not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["ordinary", "recovery"])
+@pytest.mark.parametrize("choice", ["drive", "git-only"])
+def test_an_allowed_legacy_local_only_start_warns_each_time(tmp_path, capsys, pending, choice):
+    repo, path = _pending_copy_fixture(tmp_path) if pending else (tmp_path / "repo", tmp_path / "settings.json")
+    drive = _KEPT_ON_DRIVE if choice == "drive" else {}
+    local_git = {} if drive else {"kept": True}
+    for first in (True, False):  # rerun with exactly the Git choice and file left by the first launch
+        events, scope = _run_notebook_launch(repo, path, drive, older_server=True, safe_rollback=True,
+                                             secret_token="", local_git=local_git, seed_server_sources=first)
+        assert events.count("Popen") == 1 and scope["_resume_pending_update"] is pending
+        assert local_git == {"kept": True} and not scope["requests"]
+        visible = capsys.readouterr().out
+        assert visible.splitlines().count(_LOCAL_COPY_LEGACY_WARNING) == 1
+        assert "automatic pushes from this checkout are now off" not in visible
+
+
+@pytest.mark.parametrize("token", ["", "fixture"], ids=["no-token", "token-with-pending-gate"])
+def test_local_only_recovery_warns_when_a_reachable_rollback_cannot_honor_the_choice(tmp_path, capsys, token):
+    repo, path = _pending_copy_fixture(tmp_path)
+    drive = {**_KEPT_ON_DRIVE, **({"GITHUB_TOKEN": token} if token else {})}
+    local_git = {}
+    # The current checkout supports the choice, the rollback source does not. Its old pending gate can
+    # still allow recovery with a token, and is not evidence of support for keeping code here.
+    events, scope = _run_notebook_launch(repo, path, drive, secret_token="", local_git=local_git,
+                                         colab_gate=bool(token), rollback_gate=bool(token))
+    assert events.count("Popen") == 1 and scope["_resume_pending_update"] is True
+    assert local_git == {"kept": True} and not scope["requests"] and json.loads(path.read_bytes()) == drive
+    visible = capsys.readouterr().out
+    assert visible.splitlines().count(_LOCAL_COPY_LEGACY_WARNING) == 1
+    assert "automatic pushes from this checkout are now off" not in visible
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("has_origin", [True, False])
+@pytest.mark.parametrize("token", ["", "fixture"])
+def test_a_choice_saved_only_on_drive_reaches_git_before_a_compatible_server(
+        tmp_path, capsys, monkeypatch, pending, has_origin, token):
+    """Exercise the existing local Git config and both production readers, without starting a server or pushing."""
+    from ouroboros.gateway import github_origin
+    from supervisor import git_ops, git_ops_remotes
+
+    repo, path = _pending_copy_fixture(tmp_path) if pending else (tmp_path / "repo", tmp_path / "settings.json")
+    repo.mkdir(exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+    destination = str(tmp_path / "manual-copy.git")
+    if has_origin:
+        subprocess.run(["git", "remote", "add", "origin", destination], cwd=repo, check=True, capture_output=True)
+    saved = {**_KEPT_ON_DRIVE, **({"GITHUB_TOKEN": token} if token else {})}
+    events, scope = _run_notebook_launch(repo, path, saved, secret_token=token, safe_rollback=True,
+                                          local_git={"origin": destination} if has_origin else {}, real_local_config=True)
+    assert events.count("Popen") == 1
+    assert not scope["requests"]
+    visible = capsys.readouterr().out
+    assert "automatic pushes from this checkout are now off" in visible
+    assert _LOCAL_COPY_LEGACY_WARNING not in visible
+    assert json.loads(path.read_bytes()).get("GITHUB_TOKEN", "") == token
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(github_origin, "_read_choice", lambda: (token, "", _KEPT_ON_DRIVE["_github_local_revision"]))
+    shown = json.loads(github_origin._local_copy_status().body)
+    assert shown["local_only"] is True and shown["token_saved"] is bool(token)
+    assert bool(shown["current"]) is has_origin
+    if not has_origin:
+        subprocess.run(["git", "remote", "add", "origin", destination], cwd=repo, check=True, capture_output=True)
+    target, refusal = git_ops_remotes.publication_choice()
+    assert target.fetch == target.push == (destination,)
+    assert refusal.startswith("Automatic pushes are off;")
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_the_older_pending_gate_does_not_answer_for_later_pushes(tmp_path, kept):
+    repo, path = _pending_copy_fixture(tmp_path)
+    local_git = {"origin": _SSH_COPY, **({"kept": True} if kept else {})}
+    events, _scope = _run_notebook_launch(repo, path, {}, secret_token="", older_server=True, colab_gate=True,
+                                          safe_rollback=True, expect_stop=kept, local_git=local_git)
+    assert ("Popen" in events) is not kept
+
+
 APP_SAVED = {"GITHUB_REPO": "owner/saved", "OUROBOROS_UPDATE_CHANNEL": "qa", "TOTAL_BUDGET": 75}
 FIRST_CELL_COPY = {"GITHUB_REPO": "owner/saved", "OUROBOROS_UPDATE_CHANNEL": "stable", "TOTAL_BUDGET": 25}
 
 
 def _written(channel, budget):
-    return {"builder": "A", "writer": "A", "GITHUB_REPO": "owner/resolved", "launch": {"max_workers": 4},
+    return {"builder": "A", "writer": "A", "GITHUB_REPO": "owner/saved", "launch": {"max_workers": 4},
             "channel": channel, "budget": budget}
 
 
@@ -492,6 +977,15 @@ def test_a_launch_never_replaces_a_drive_document_it_cannot_read(tmp_path, drive
     assert path.read_bytes() == drive_bytes
 
 
+def test_a_present_empty_drive_document_is_passed_to_the_builder_as_present(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    path = tmp_path / "settings.json"
+    path.write_text("{}", encoding="utf-8")
+    events, _ = _run_notebook_launch(repo, path, {})
+    assert events.count("settings") == events.count("Popen") == 1
+
+
 def _notebook_publish(settings_path):
     """The notebook's own read and publish helpers, bound to one Drive file."""
     names = {"_read_drive_settings", "_publish_drive_settings"}
@@ -499,6 +993,53 @@ def _notebook_publish(settings_path):
     scope = {"json": json, "os": os, "DATA_DIR": settings_path.parent, "_settings_file": settings_path}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "colab_quickstart.py", "exec"), scope)  # noqa: S102
     return scope
+
+
+@pytest.mark.parametrize("saved_on_drive,expected_origin", [
+    ({"GITHUB_REPO": "studio/new", "GITHUB_TOKEN": "new-fixture", "_github_local_revision": "stop"}, "studio/new"),
+    ({"GITHUB_REPO": "", "GITHUB_TOKEN": "new-fixture", "_github_local_revision": "stop"}, ""),
+])
+def test_a_rerun_uses_the_same_current_drive_document_for_github_and_launch(tmp_path, saved_on_drive, expected_origin):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(saved_on_drive), encoding="utf-8")
+    stale = {"GITHUB_REPO": "studio/old", "GITHUB_TOKEN": "old-fixture"}
+    events, scope = _run_notebook_launch(repo, path, stale, secret_token="", env_repo="studio/inherited")
+    assert scope["origin_result"]["repo"] == expected_origin
+    written = json.loads(path.read_bytes())
+    assert written["GITHUB_REPO"] == saved_on_drive["GITHUB_REPO"]
+    assert written["GITHUB_TOKEN"] == "new-fixture"
+    assert written.get("_github_local_revision") == saved_on_drive.get("_github_local_revision")
+    assert events.count("origin") == int(bool(expected_origin)) and events.count("Popen") == 1
+
+
+def test_a_fresher_confirmation_under_the_owner_lock_cannot_be_disabled_by_colab(tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros.gateway.owner_settings import SettingsPreconditionFailed, _owner_write_settings
+
+    path = tmp_path / "settings.json"
+    initial = {**FIRST_CELL_COPY, **_KEPT_ON_DRIVE}
+    newer = {**initial, "GITHUB_REPO": "owner/new-copy"}
+    path.write_text(json.dumps(initial), encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    config.reset_runtime_mode_baseline_for_tests()
+    scope = _notebook_publish(path)
+    expected = scope["_read_drive_settings"]()
+    scope["REPO_DIR"] = tmp_path / "repo"
+    scope["_keep_code_here"] = lambda _repo: pytest.fail("the stale choice reached Git")
+    acquire = config._acquire_settings_lock
+
+    def confirm_first():
+        monkeypatch.setattr(config, "_acquire_settings_lock", acquire)
+        _owner_write_settings(newer, authored_keys=tuple(newer))
+        return acquire()
+
+    monkeypatch.setattr(config, "_acquire_settings_lock", confirm_first)
+    with pytest.raises(SettingsPreconditionFailed, match="Settings changed while this cell ran"):
+        scope["_publish_drive_settings"](initial, expected, keep_local=True)
+    assert json.loads(path.read_bytes())["GITHUB_REPO"] == "owner/new-copy"
 
 
 @pytest.mark.parametrize("app_saves", [
@@ -607,6 +1148,48 @@ def test_the_notebook_publish_needs_only_what_old_stable_and_this_checkout_both_
     assert update.index("_acquire_settings_lock()") < update.index("refusal = str(precondition()")
     assert "def same_location(" in released("ouroboros/launch_roots.py")
     assert "DATA_DIR, SETTINGS_PATH, PID_FILE, PORT_FILE = _launch_roots.configured_roots()" in released("ouroboros/config.py")
+
+
+# v7.6.0 and v7.12.1: a recovery child runs against the interrupted checkout's own writer, whichever release that is.
+@pytest.mark.parametrize("release", ["4b37f96223b4b8248eea80c9be22cf923759cd5a",
+                                     "e87473dc0963d49efcd2a2e5455057352a00463d", ""])
+def test_the_recovery_child_needs_only_what_the_released_writers_take(release):
+    root = pathlib.Path(__file__).resolve().parents[1]
+
+    def source(path):
+        if not release:
+            return (root / path).read_text(encoding="utf-8")
+        result = subprocess.run(["git", "show", f"{release}:{path}"], cwd=root, capture_output=True, text=True,
+                                check=False)
+        return result.stdout if result.returncode == 0 else None
+
+    [child] = [ast.literal_eval(node.value) for node in _notebook_source_body() if isinstance(node, ast.Assign)
+               and getattr(node.targets[0], "id", None) == "_COLAB_RECOVERY_CHILD"]
+    calls = [node for node in ast.walk(ast.parse(child)) if isinstance(node, ast.Call)
+             and getattr(node.func, "id", None) == "_owner_update_settings"]
+    expected = {
+        (ast.Name, "restore_local"): {"expected_digest"},
+        (ast.Call, "fields_on_saved_document"): {"expected_digest", "authored_keys"},
+    }
+    assert len(calls) == len(expected)
+    supplied = {}
+    for call in calls:
+        [transform] = call.args
+        target = transform.func if isinstance(transform, ast.Call) else transform
+        supplied[type(transform), getattr(target, "id", None)] = {keyword.arg for keyword in call.keywords}
+    assert supplied == expected
+    owner = source("ouroboros/gateway/owner_settings.py")
+    if owner is None:
+        return  # A shallow clone without the release still checks both call shapes above.
+    [writer] = [node for node in ast.parse(owner).body if getattr(node, "name", None) == "_owner_update_settings"]
+    args = writer.args
+    positional = [*args.posonlyargs, *args.args]
+    assert positional and positional[0].arg == "transform"
+    required = {arg.arg for arg in positional[1:len(positional) - len(args.defaults)]}
+    required.update(arg.arg for arg, default in zip(args.kwonlyargs, args.kw_defaults) if default is None)
+    accepted = {arg.arg for arg in (*args.args, *args.kwonlyargs)} - {"transform"}
+    for (_, operation), passed in supplied.items():
+        assert required <= passed <= accepted, (release or "current", operation)
 
 
 @pytest.mark.parametrize(("environment", "expected"), [
@@ -899,30 +1482,126 @@ def test_colab_network_timeout_kills_process_tree(monkeypatch):
     assert killed == [proc]
 
 
-def test_personal_origin_restore_uses_its_bounded_fetch_not_the_latest_check(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pending,kind,slug,ok", [
+    (False, "bound", "", True), (True, "bound", "", False), (False, "foreign", "studio/kept", False),
+])
+def test_colab_personal_origin_skips_setup_without_a_choice_or_during_recovery(tmp_path, monkeypatch, pending, kind, slug, ok):
+    from ouroboros.colab_bootstrap import configure_colab_personal_origin
+    from supervisor import git_ops, git_ops_updates
+
+    monkeypatch.setattr(git_ops_updates, "colab_update_pending", lambda _: pending)
+    monkeypatch.setattr(git_ops_updates, "colab_checkout_kind", lambda _: kind)
+    monkeypatch.setattr(git_ops, "init", lambda *_: pytest.fail("Git setup was reached"))
+    result = configure_colab_personal_origin(tmp_path, tmp_path, {"GITHUB_TOKEN": "fixture", "GITHUB_REPO": slug})
+    assert result["ok"] is ok and not result.get("restored_from_origin")
+
+
+@pytest.mark.parametrize("case,fetch,merge", [
+    ("chosen", True, True), ("other-fetch", False, False), ("other-push", False, False),
+    ("off", False, False), ("changed", True, False), ("stopped", True, False),
+])
+def test_personal_origin_restore_uses_its_bounded_fetch_not_the_latest_check(tmp_path, monkeypatch, case, fetch, merge):
+    from unittest.mock import MagicMock
+
     import ouroboros.colab_bootstrap as bootstrap
+    from ouroboros import repo_remotes
+    from supervisor import git_ops_remotes
 
-    calls = []
-    monkeypatch.setattr(
-        bootstrap,
-        "_run_colab_git_network",
-        lambda args, cwd=None: calls.append((args, cwd)),
-    )
+    reservation = MagicMock()
+    monkeypatch.setattr(git_ops_remotes, "_remote_in_use", lambda: reservation)
+    slug = "studio/kept"
+    address, other = f"https://github.com/{slug}.git", "https://github.com/studio/other.git"
+    ssh = f"git@github.com:{slug}.git"
+    origin = repo_remotes.OriginEndpoints((other if case == "other-fetch" else address,),
+                                           (other if case == "other-push" else ssh,), separate_push=True)
+    snapshots = iter((origin, repo_remotes.OriginEndpoints() if case == "changed" else origin))
+    off = iter((case == "off", case == "stopped"))
+    monkeypatch.setattr(repo_remotes, "origin_endpoints", lambda _: next(snapshots))
+    monkeypatch.setattr(repo_remotes, "automatic_push_off", lambda _: next(off))
+    credentials, transfers, commands = [], [], []
+    monkeypatch.setattr(git_ops_remotes, "personal_transfer_credentials",
+                        lambda urls: credentials.append(tuple(urls)) or ["test.fixture=chosen"])
+    def fetch_origin(args, *, cwd):
+        assert reservation.__enter__.called and not reservation.__exit__.called
+        transfers.append((args, cwd))
 
+    monkeypatch.setattr(bootstrap, "_run_colab_git_network", fetch_origin)
     tip = "a" * 40
     ref = "refs/ouroboros-colab/personal/ouroboros"
 
     def run(args, **_kwargs):
-        calls.append(args)
-        # Check for Updates has overwritten the shared fetch record with a different valid SHA.
-        sha = {f"{ref}^{{commit}}": tip, "FETCH_HEAD^{commit}": "b" * 40}.get(args[-1], "")
-        return subprocess.CompletedProcess(args, 0, sha + "\n", "")
+        commands.append(args)
+        # An independent update check has replaced FETCH_HEAD.
+        answers = {f"{ref}^{{commit}}": tip, "FETCH_HEAD^{commit}": "b" * 40}
+        return subprocess.CompletedProcess(args, 0, answers.get(args[-1], "") + "\n", "")
 
     monkeypatch.setattr(bootstrap.subprocess, "run", run)
-    assert bootstrap._ff_to_origin_if_ahead(tmp_path, "ouroboros") is True
-    assert calls == [(["fetch", "--no-write-fetch-head", "--refmap=", "origin",
-                       f"+refs/heads/ouroboros:{ref}"], tmp_path),
-                     ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], ["git", "merge", "--ff-only", tip]]
+    assert bootstrap._ff_to_origin_if_ahead(tmp_path, "ouroboros", slug) is merge
+    assert reservation.__exit__.call_count == 1
+    assert credentials == ([(address,)] if fetch else [])
+    assert transfers == ([(["-c", "test.fixture=chosen", "fetch", "--no-write-fetch-head", "--refmap=", "origin",
+                           f"+refs/heads/ouroboros:{ref}"], tmp_path)] if fetch else [])
+    expected = [["git", "rev-parse", "--verify", f"{ref}^{{commit}}"]] if fetch else []
+    if merge:
+        expected.append(["git", "merge", "--ff-only", tip])
+    assert commands == expected
+
+
+def test_colab_official_fetch_preserves_a_separate_push_address(tmp_path, monkeypatch):
+    from ouroboros import colab_bootstrap as bootstrap, repo_remotes
+
+    (tmp_path / ".git").mkdir()
+    source = bootstrap.DEFAULT_OFFICIAL_REPO_URL
+    split = repo_remotes.OriginEndpoints((source,), ("git@github.com:studio/manual.git",), separate_push=True)
+    monkeypatch.setattr(repo_remotes, "origin_endpoints", lambda _: split)
+    commands = []
+
+    def run(args, **_kwargs):
+        commands.append(args)
+        return subprocess.CompletedProcess(args, 0, "origin\n" if args == ["git", "remote"] else "", "")
+
+    def fetch(args, *, cwd):
+        assert cwd == tmp_path and args[:2] == ["fetch", "managed"]
+        raise RuntimeError("fixture stops at the official fetch")
+
+    monkeypatch.setattr(bootstrap.subprocess, "run", run)
+    monkeypatch.setattr(bootstrap, "_run_colab_git_network", fetch)
+    with pytest.raises(RuntimeError, match="fixture stops at the official fetch"):
+        bootstrap.clone_or_update_repo(tmp_path)
+    assert [args for args in commands if args[:2] == ["git", "remote"]] == [
+        ["git", "remote"], ["git", "remote", "add", "managed", source]]
+
+
+@pytest.mark.parametrize("origin_url,source_url,renamed", [
+    ("https://updates.example.test/team/mirror.git", "https://updates.example.test:443/team/mirror", True),
+    ("git@updates.example.test:team/mirror.git", "ssh://git@updates.example.test:22/team/mirror", True),
+    ("https://updates.example.test:8443/team/mirror.git", "https://updates.example.test/team/mirror.git", False),
+    ("ssh://git@updates.example.test:2222/team/mirror.git", "git@updates.example.test:team/mirror.git", False),
+])
+def test_colab_takes_origin_for_the_update_source_only_on_the_same_server(tmp_path, monkeypatch, origin_url,
+                                                                           source_url, renamed):
+    from ouroboros import colab_bootstrap as bootstrap, repo_remotes
+
+    (tmp_path / ".git").mkdir()
+    origin = repo_remotes.OriginEndpoints((origin_url,), (origin_url,))
+    monkeypatch.setattr(repo_remotes, "origin_endpoints", lambda _: origin)
+    commands = []
+
+    def run(args, **_kwargs):
+        commands.append(args)
+        return subprocess.CompletedProcess(args, 0, "origin\n" if args == ["git", "remote"] else "", "")
+
+    def fetch(args, *, cwd):
+        assert cwd == tmp_path and args[:2] == ["fetch", "managed"]
+        raise RuntimeError("fixture stops at the official fetch")
+
+    monkeypatch.setattr(bootstrap.subprocess, "run", run)
+    monkeypatch.setattr(bootstrap, "_run_colab_git_network", fetch)
+    with pytest.raises(RuntimeError, match="fixture stops at the official fetch"):
+        bootstrap.clone_or_update_repo(tmp_path, source_url=source_url)
+    moved = [["git", "remote", "rename", "origin", "managed"], ["git", "remote", "set-url", "managed", source_url]]
+    kept = [["git", "remote", "add", "managed", source_url]]  # another server's origin stays the person's
+    assert [args for args in commands if args[:2] == ["git", "remote"]] == [["git", "remote"], *(moved if renamed else kept)]
 
 
 def test_clone_or_update_repo_fast_forwards_existing_checkout(tmp_path, monkeypatch):
@@ -1052,13 +1731,22 @@ def test_clone_or_update_repo_fast_forwards_existing_checkout(tmp_path, monkeypa
     subprocess.run(["git", "commit", "-qm", "personal"], cwd=upstream, check=True, capture_output=True)
     subprocess.run(["git", "tag", "-a", "personal-version", "-m", "saved version"], cwd=upstream, check=True)
 
-    def local_origin(*_args, **_kwargs):
+    from ouroboros import repo_remotes
+
+    # Give the offline fixture the selected identity. Git still fetches from the local path.
+    github_url_slug = repo_remotes.github_url_slug
+    monkeypatch.setattr(repo_remotes, "github_url_slug",
+                        lambda url: "fixture/personal" if url == str(upstream) else github_url_slug(url))
+
+    def local_origin(slug, token):
+        assert (slug, token) == ("fixture/personal", "fixture")
         subprocess.run(["git", "remote", "add", "origin", str(upstream)], cwd=checkout,
                        check=True, capture_output=True)
-        return True, "selected fixture origin", "fixture/personal"
+        return True, "selected fixture origin", slug
 
     monkeypatch.setattr(git_ops, "configure_personal_remote", local_origin)
-    personal = configure_colab_personal_origin(checkout, tmp_path / "data", {"GITHUB_TOKEN": "fixture"})
+    personal = configure_colab_personal_origin(checkout, tmp_path / "data",
+                                               {"GITHUB_TOKEN": "fixture", "GITHUB_REPO": "fixture/personal"})
     assert personal["restored_from_origin"] is True
     assert (checkout / "personal.txt").read_text(encoding="utf-8") == "prior work\n"
     assert subprocess.check_output(["git", "cat-file", "-t", "refs/tags/personal-version"], cwd=checkout).strip() == b"tag"

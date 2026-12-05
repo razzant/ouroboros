@@ -727,6 +727,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         from ouroboros.llm import add_usage
         from ouroboros.openai_chat_dispatch import custom_validation_by_call_id, pop_custom_validation_receipts
         from ouroboros.remote_recipients import seated_review
+        from ouroboros.review_execution_projection import api_reply_model
 
         request, slot = self.assignment.request, self.assignment.slot
         selected_slot = slot
@@ -750,6 +751,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._episode_usage = total_usage
         final_answer: Optional[str] = None
         last_content = ""  # the reviewer's latest prose — the product of an exhausted report episode
+        answer_model = ""  # the model the reply that wrote ``last_content`` named; never another round's
         end_reason = "not_started"  # the true reason is set by whichever end the episode takes
         round_idx = 0
         transcript_chars = last_send_chars = 0
@@ -861,7 +863,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 # A cut the provider left unfinished joins the unusable: no draft, no verdict, however it parses.
                 usability = "unfinished" if usability == "usable" and usage_reply_unfinished(usage) else usability
                 if content and usability == "usable":  # commentary is progress, an unusable reply no result: no draft
-                    last_content = content
+                    last_content, answer_model = content, api_reply_model(usage)
                 # The envelope joins the record BEFORE any terminal branch, so
                 # the terminal-round fact describes the decision-ending output
                 # itself — an empty or malformed final round included. The WHOLE
@@ -955,6 +957,9 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 # mint a native run for an episode that never sent anything.
                 "resolved_model": str(
                     total_usage.get("resolved_model") or (slot.model if self._rounds_used else "")),
+                # What answered is only what the reply that wrote the answer named (``api_reply_model``):
+                # that stand-in, an accounting target and another round's name identify nothing.
+                "reported_model": answer_model,
                 **episode,
                 "native_tool_receipts": list(self._tool_receipts),
                 # Provenance class of this delivery: the host SAW these reads.

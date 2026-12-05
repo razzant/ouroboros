@@ -109,6 +109,32 @@ test('a wave of advisers alone (Cyber Pro) tallies its advisers, never a counted
     assert.match(mixed, /<span class="review-check-meta">[^<]*1 of 1 counted answered<\/span>/);
 });
 
+test('a saved Plan card whose own actors cannot say its headcount shows no number; a known one keeps its tally', () => {
+    // The old compact card: a marked seat and an adviser read, a member lost (`plan_saved_tally` leaves both unknown).
+    const plan = { surface: 'intention', authority: 'review_ledger', panel_facts: { seats: 1, additional_seats: 1 } };
+    const marked = { ...panel.actors[0], actor_role: 'intention reviewer', additional: false };
+    const adviser = { ...panel.actors[2], slot_id: 'adviser', actor_role: 'intention additional reviewer', additional: true };
+    const lost = open(reviewGroupsFromTaskDetail(detail({ ...plan, actors: [marked, null, adviser],
+        quorum: { required: 0, contributed: 'unknown', configured: 'unknown' } })));
+    assert.match(lost, /<span class="review-check-meta">[^<]*answer count not established<\/span>/);
+    assert.doesNotMatch(visible(lost), /1 of 1|counted answered/);
+    const known = open(reviewGroupsFromTaskDetail(detail({ ...plan, actors: [marked, adviser],
+        quorum: { required: 0, contributed: 1, configured: 1 } })));
+    assert.match(known, /<span class="review-check-meta">[^<]*1 of 1 counted answered<\/span>/);
+    const none = open(reviewGroupsFromTaskDetail(detail({ ...plan, actors: [{ ...marked, parse_status: 'none', transport_status: 'error' }, adviser],
+        quorum: { required: 0, contributed: 0, configured: 1 } })));
+    assert.match(none, /<span class="review-check-meta">[^<]*0 of 1 counted answered · 1 unavailable<\/span>/);
+    // Still awaited: the held progress keeps its state and tone, and its number only where the count is known.
+    const late = { slot_id: 'late', actor_role: 'intention reviewer', additional: false, operation_state: 'in_flight', transport_status: 'pending', parse_status: 'none' };
+    const running = (actors, quorum) => open(reviewGroupsFromTaskDetail({ task_id: 'task-a', status: 'running', review_projection: { panels: [{
+        ...panel, ...plan, record_state: 'pending', aggregate_signal: 'NOT_PERFORMED', actors, quorum }] } }));
+    const held = running([late, null, adviser], { required: 0, contributed: 'unknown', configured: 'unknown' });
+    assert.match(held, /class="review-check-head"[\s\S]*?class="review-state" data-tone="working"><span class="status-mark"[^>]*data-shape="moving"[\s\S]*?review-state-word">in progress · answer count not established</);
+    assert.doesNotMatch(visible(held), /\d+ of \d+ (counted )?answered/);
+    const counted = running([late, adviser], { required: 0, contributed: 0, configured: 1 });
+    assert.match(counted, /class="review-check-head"[\s\S]*?class="review-state" data-tone="working">[\s\S]*?review-state-word">in progress · 0 of 1 answered</);
+});
+
 test('no aggregate or seat token reaches a row: every reduction reads in the shared words', () => {
     const words = { PASS: ['passed', 'ok'], FAIL: ['rejected', 'error'], QUORUM_FAILED: ['no verdict', 'warn'],
         NOT_PERFORMED: ['no verdict', 'warn'], NOT_DISPATCHED: ['not sent', 'warn'], UNKNOWN: ['verdict not recorded', 'warn'] };
@@ -212,13 +238,40 @@ test('a plan participant contributes and objects; nobody votes and the host fold
     assert.match(seat(html, 'critic'), /<span class="review-seat-role">counts<\/span><span class="review-state ui-status" data-tone="warn">1 objection may hold · 1 withdrawn<\/span>/);
     assert.match(seat(html, 'critic'), /<span class="review-sev" data-tone="warn">May hold<\/span><span class="review-line-text">Missing check<\/span>/);
     assert.match(seat(html, 'critic-two'), /added — never holds<\/span><span class="review-state ui-status" data-tone="neutral">1 objection, never holds<\/span>/);
+    assert.match(seat(html, 'critic'), /review-seat-name">critic<\/span><span class="review-seat-note">model not reported<\/span>/);
+    assert.match(seat(html, 'critic'), /data-review-read-name="critic \(model not reported\) · answer"/);
     assert.match(seat(html, 'critic'), /domain=plan/);
     assert.ok(states(html).every((word) => !/PASS|FAIL/.test(word)));
     // The host's own facts stay whole in Record facts: who it added, the fold's standing, the withdrawal.
     assert.match(facts(html), /<dt>first ask on a body plan<\/dt><dd>the host added critic-two<\/dd>/);
     assert.match(facts(html), /\(not adjudicated\)/);
     assert.match(facts(html), /<dt>Withdrawn by critic<\/dt><dd>o0<\/dd>/);
-    assert.match(facts(html), /<dt>Participant critic<\/dt><dd>status=answered · model=same\/model · reply_sha256=b{64}<\/dd>/);
+    assert.match(facts(html), /<dt>Participant critic<\/dt><dd>status=answered · observed_model=not reported · saved_label=same\/model · reply_sha256=b{64}<\/dd>/);
+});
+
+test('plan seats name a reported API reply, a session reply or just the request without borrowing a model', () => {
+    const participants = [
+        { seat_id: 'named', route: 'api_chat', reported_model: 'api-reply', resolved_model: 'routing-target' },
+        { seat_id: 'unnamed', route: 'api_chat', resolved_model: 'routing-target', reported_model: 'unknown' },
+        { seat_id: 'session', route: 'agent_session', reported_model: 'unused', resolved_model: 'session-reply' },
+        { seat_id: 'unsent', route: 'agent_session', resolved_model: 'no-reply', status: 'not_dispatched', reply_ref: null },
+    ].map(row => ({ model: 'routing-target', request_model: 'routing-target', status: 'answered',
+        reply_ref: { ref: { sha256: 'b'.repeat(64) } }, ...row }));
+    const groups = reviewGroupsFromTaskDetail({ task_id: 'plan-owner', status: 'completed', plan_record: {
+        revisions: [], asks: [{ ask_id: 'a1', revision: null, participants }],
+    } });
+    const html = open(groups, 'plan:plan-owner');
+    for (const [id, expected] of [['named', 'api-reply'], ['session', 'session-reply']]) {
+        assert.ok(seat(html, id).includes(`<span class="review-seat-name">${expected}</span>`), id);
+        assert.ok(seat(html, id).includes(`aria-label="Read ${expected} answer"`), id);
+        assert.ok(facts(html).includes(`<dt>Participant ${id}</dt><dd>status=answered · observed_model=${expected} · requested_model=routing-target`), id);
+    }
+    for (const id of ['unnamed', 'unsent']) {
+        assert.match(seat(html, id), /review-seat-name">routing-target<\/span><span class="review-seat-note">requested · not reported<\/span>/);
+        assert.ok(facts(html).includes(`<dt>Participant ${id}</dt><dd>status=${id === 'unsent' ? 'not_dispatched' : 'answered'} · observed_model=not reported · requested_model=routing-target`), id);
+    }
+    assert.match(seat(html, 'unnamed'), /aria-label="Read routing-target \(requested · not reported\) answer"/);
+    assert.doesNotMatch(seat(html, 'unsent'), /data-review-read-url|no-reply/);
 });
 
 test('a saved Skill review reads its normalized text through the initiating task, labelled as saved', () => {

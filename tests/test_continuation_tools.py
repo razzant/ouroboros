@@ -1,4 +1,4 @@
-"""Cold resumes converge only after their own frozen prefix has changed."""
+"""A cold resume selects its tool list from today's catalog: an unchanged one repeats, a difference is adopted."""
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -41,6 +41,9 @@ class Registry:
 
     def policy_hidden_reason(self, name):
         return "not permitted"
+
+    def is_builtin(self, name):
+        return False
 
 
 class OnDemand(Registry):
@@ -112,15 +115,93 @@ def test_a_list_saved_before_the_mcp_gateway_adopts_it_once_where_a_fresh_start_
     assert "call_tool" in _names(restore(prepared))
 
 
-def test_intact_own_prefix_keeps_frozen_tools_and_reasoning(tmp_path, monkeypatch):
-    prepared = prepare(tmp_path, monkeypatch, system_changed=False)
+@pytest.mark.parametrize("system_changed", [False, True])
+def test_an_unchanged_catalogue_repeats_the_list_last_sent_beside_any_system_row(tmp_path, monkeypatch, system_changed):
+    """The provider reads the tool list first: one that changes nothing a model may call goes out as it went before,
+    and only a changed system row (never the list) unbinds the reasoning after it."""
+    catalogue = [_schema(name) for name in ("zulu", "alpha", "mike")]
+    prepared = prepare(tmp_path, monkeypatch, frozen=catalogue, current=catalogue, system_changed=system_changed)
     tools, state, messages, trace, _, projections = prepared
-    frozen = deepcopy(state["tool_schemas"])
-    assert restore(prepared) == frozen
-    assert len(projections) == 1  # the candidate never causes the first system change
-    assert prefix.retire_unbound_reasoning(tools._ctx, messages, frozen) is None
-    assert messages[2]["reasoning_details"] and trace == {}
-    assert len(messages) == 3
+    sent = state["tool_schemas"]
+    assert restore(prepared) is sent and json.dumps(sent) == json.dumps(catalogue) and len(projections) == 1
+    assert trace == {} and len(messages) == 3 and messages[2]["reasoning_details"]
+    retired = prefix.retire_unbound_reasoning(tools._ctx, messages, state["tool_schemas"])
+    assert (retired or {}).get("cause") == ("system" if system_changed else None)
+
+
+@pytest.mark.parametrize("system_changed", [False, True])
+def test_the_same_definitions_in_another_order_go_out_in_todays_order(tmp_path, monkeypatch, system_changed):
+    """An Update may reorder a catalogue without changing a contract. The list of the body that answers now is the one
+    sent, as a fresh start sends it; nothing changed that the work could be told."""
+    names = ("zulu", "alpha", "mike")
+    current = [_schema(name) for name in sorted(names)]
+    prepared = prepare(tmp_path, monkeypatch, frozen=[_schema(name) for name in names], current=current,
+                       system_changed=system_changed)
+    tools, _state, messages, trace, _, projections = prepared
+    assert json.dumps(restore(prepared)) == json.dumps(current) == json.dumps(initial_tool_schemas(tools))
+    assert projections == [current] and trace == {} and len(messages) == 3
+
+
+def test_one_body_selects_the_same_tool_list_in_every_process(tmp_path):
+    """What lets a return repeat a cached start without keeping its bytes: the list, its order and its definitions come
+    from the body alone, and the saved copy of a checkpoint equals them after its JSON round trip."""
+    from pathlib import Path
+
+    from ouroboros.tools.registry import ToolRegistry
+
+    repo = Path(__file__).resolve().parents[1]
+    first, second = (ToolRegistry(repo_dir=repo, drive_root=tmp_path / name) for name in ("first", "second"))
+    for mode in ("max", "low", "nano"):
+        sent = initial_tool_schemas(first, mode)
+        saved = json.loads(json.dumps(sent))
+        again = initial_tool_schemas(second, mode, schema_names=[])
+        assert len(sent) > 10 and again == saved and json.dumps(again) == json.dumps(saved)
+
+
+class Servers(Registry):
+    """No MCP server is pinned in its own settings."""
+
+    def on_demand_schema_names(self):
+        return frozenset(name for name in _names(self.current) if name.startswith("mcp_"))
+
+
+@pytest.mark.parametrize("why", ["", "pinned", "loaded", "called"])
+def test_a_tool_the_last_request_merely_carried_is_not_a_choice(tmp_path, monkeypatch, why):
+    """My human unpins a server while the work is away. Its tool stays reachable through ``call_tool`` and leaves the
+    list, as on a fresh start; only a pin of now, a load of this work or its own call keeps the definition there."""
+    name = "mcp_notes__search"
+    catalogue = [_schema(each) for each in ("call_tool", "finish_task", name)]
+    monkeypatch.setenv("OUROBOROS_STANDING_TOOLS", name if why == "pinned" else "")
+    prepared = prepare(tmp_path, monkeypatch, frozen=catalogue, current=catalogue, registry_type=Servers,
+                       loaded=[name] if why == "loaded" else (),
+                       history=[{"role": "assistant", "tool_calls": [{"function": {"name": name}}]}] if why == "called" else None)
+    tools, messages = prepared[0], prepared[2]
+    listed = restore(prepared)
+    notices = [row["content"] for row in messages if "tool set changed" in str(row.get("content"))]
+    if why:
+        assert listed == catalogue and not notices
+    else:
+        assert listed == catalogue[:2] == initial_tool_schemas(tools)
+        assert len(notices) == 1 and f"−removed {name}" in notices[0]
+
+
+@pytest.mark.parametrize("system_changed", [False, True])
+@pytest.mark.parametrize(("change", "words"), [
+    ("withdrawn", "−removed extra_used"), ("redefined", "~changed extra_used"), ("enabled", "+added extra_asked_for")])
+def test_a_real_difference_is_adopted_at_once_beside_any_system_row(tmp_path, monkeypatch, change, words, system_changed):
+    """A tool withdrawn while the work was away, a new contract under its name or a name the mind had asked for is in the
+    first request after the return, also where the system row stayed byte for byte and the old list could be resent."""
+    frozen, used = [_schema("common"), _schema("extra_used")], _schema("extra_used")
+    if change == "redefined":
+        used["function"]["parameters"]["properties"] = {"path": {"type": "string"}}
+    current = [_schema("common"), *([] if change == "withdrawn" else [used])]
+    asked = [_schema("extra_asked_for")] if change == "enabled" else []
+    prepared = prepare(tmp_path, monkeypatch, frozen=frozen, current=[*current, *asked, _schema("extra_not_asked_for")],
+                       registry_type=OnDemand, loaded=["extra_used", "extra_asked_for"], system_changed=system_changed)
+    _tools, _state, messages, trace, _, projections = prepared
+    assert restore(prepared) == [*current, *asked] and projections == [[*current, *asked]]
+    notice, = [row["content"] for row in messages if "tool set changed" in str(row.get("content"))]
+    assert words in notice and len(trace["continuation_tools"]) == 1
 
 
 def test_a_frozen_schema_preview_cannot_pin_cuts_after_current_tools_fit(tmp_path, monkeypatch):
@@ -158,7 +239,7 @@ def test_changed_system_converges_with_fresh_profile_and_retires_once(tmp_path, 
     identity = state["tool_schemas"]
     assert restore(prepared) is identity
     assert prefix.tools_digest(identity) == prefix.tools_digest(initial_tool_schemas(tools, mode))
-    assert projections == [[_schema("old")], identity]
+    assert projections == [identity]  # one fit, over the list that goes out
     # Adoption leaves reasoning to its existing send owner.
     assert messages[2]["reasoning_details"]
     usage = {}
@@ -221,23 +302,117 @@ def test_other_adoption_triggers_use_the_shared_baseline(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("carrier", ["canonical", "native"])
 @pytest.mark.parametrize("available", [False, True])
 @pytest.mark.parametrize("carried", [False, True])
-def test_history_requires_only_frozen_contracts_after_fitting(tmp_path, monkeypatch, carrier, available, carried):
+def test_a_called_tool_offered_no_more_leaves_only_its_own_definition(tmp_path, monkeypatch, carrier, available, carried):
+    """A route may need the definition of a call in the history. That one is all the saved list lends to the new one:
+    another tool whose contract changed meanwhile goes out under its contract of now, and the work is told both."""
     row = ({"role": "assistant", "tool_calls": [{"function": {"name": "history_tool"}}]}
            if carrier == "canonical" else
            {"role": "assistant", "content": [{"type": "tool_use", "name": "history_tool", "id": "t", "input": {}}]})
-    current = [_schema("new")] + ([_schema("history_tool")] if available else [])
-    frozen = [_schema("old")] + ([_schema("history_tool")] if carried else [])
+    redefined = _schema("still_offered")
+    redefined["function"]["parameters"]["properties"] = {"path": {"type": "string"}}
+    current = [redefined] + ([_schema("history_tool")] if available else [])
+    frozen = [_schema("old"), *([_schema("history_tool")] if carried else []), _schema("still_offered")]
     prepared = prepare(tmp_path, monkeypatch, frozen=frozen, current=current, history=[row])
-    tools, state, messages, trace, enabled, projections = prepared
-    assert restore(prepared) == (frozen if carried and not available else current)
-    if carried and not available:
-        assert "saved tool set was kept" in messages[-1]["content"]
-        assert "history_tool" in messages[-1]["content"]
-        assert trace == {} and len(projections) == 2 and enabled == set()  # re-price the notice, not a changed catalog
-        assert not hasattr(tools._ctx, "_route_left_out_tool_names")
-    else:
-        assert len(projections) == 2 and trace["continuation_tools"]
-        assert not any("saved tool set was kept" in str(row.get("content")) for row in messages)
+    _tools, _state, messages, trace, enabled, projections = prepared
+    ended = carried and not available
+    expected = [*current, *([_schema("history_tool")] if ended else [])]
+    assert restore(prepared) == expected and projections == [expected]  # the notice is priced beside that list
+    notice, = [row["content"] for row in messages if "tool set changed" in str(row.get("content"))]
+    assert "−removed old;" in notice and "~changed still_offered." in notice and enabled == set()
+    assert ("not offered now: history_tool." in notice) is ended
+    assert trace["continuation_tools"][0]["changed"] == ["still_offered"]
+
+
+@pytest.mark.parametrize("answers", ["gone", "refused", "hidden_spelling"])
+def test_only_a_tool_that_no_longer_answers_is_called_ended(tmp_path, monkeypatch, answers):
+    """A catalogue hides an old spelling that still runs: its definition stays for the history, and the return may go out
+    as a warm one does. A name withdrawn from this work is said once, when it is withdrawn; the list itself did not
+    change, so the start may be sent again (``same``)."""
+    class Hidden(Registry):
+        def is_builtin(self, name):
+            return answers != "gone"
+
+        def policy_hidden_reason(self, name):
+            return "disabled by this task's contract" if answers == "refused" else None
+
+    catalogue = [_schema("stays"), _schema("called")]
+    prepared = prepare(tmp_path, monkeypatch, frozen=catalogue, current=catalogue[:1], registry_type=Hidden,
+                       history=[{"role": "assistant", "tool_calls": [{"function": {"name": "called"}}]}])
+    tools, state, messages, trace, _, _ = prepared
+    from ouroboros.continuation_tools import reconcile_restored_tools
+
+    sent = restore(prepared)
+    again = reconcile_restored_tools(tools, state, messages, "max", saved_mode="max", model="anthropic::fixture", limit=None)
+    said = [row["content"] for row in messages if "not offered now" in str(row.get("content"))]
+    assert sent == catalogue and trace == {} and again.same
+    assert len(said) == (0 if answers == "hidden_spelling" else 1)
+
+
+def _wake(tmp_path, monkeypatch, state, current, history):
+    """One more cold return from ``state``, the checkpoint the previous return's work saved, on today's ``current``:
+    ``(what this return told the work, whether its list may go out as the start did, the checkpoint it saves)``."""
+    from ouroboros.continuation_tools import reconcile_restored_tools
+
+    prepared = prepare(tmp_path, monkeypatch, frozen=state["tool_schemas"], current=current, history=history,
+                       saved=state, system_changed=False)
+    tools, restored, messages, _trace, _, _ = prepared
+    same = reconcile_restored_tools(tools, deepcopy(restored), deepcopy(restored["messages"]), "max", saved_mode="max",
+                                    model="anthropic::fixture", limit=None).same
+    before = len(restored["messages"])
+    restore(prepared)
+    said = [row["content"] for row in messages[before:] if row.get("role") == "user"]
+    after = json.loads(json.dumps(owner_wait.continuation_state(tools._ctx, messages, {}, {}, 3, restored["tool_schemas"],
+                                                                set())))
+    return said, same, after
+
+
+def test_a_withdrawn_called_tool_is_said_once_and_its_return_is_said_too(tmp_path, monkeypatch):
+    """The work is told when a tool its history called is withdrawn, once: the next return, with nothing changed, says
+    nothing and keeps its start (``same``). When the catalogue offers it again under the same definition the list does
+    not change, so that earlier warning is corrected in words (review r2: it used to stand, and every return while it
+    was withdrawn captured the start again)."""
+    history = [{"role": "assistant", "tool_calls": [{"function": {"name": "called"}}]}]
+    catalogue = [_schema("stays"), _schema("called")]
+    first = prepare(tmp_path, monkeypatch, frozen=catalogue, current=catalogue, history=history, system_changed=False)
+    state = first[1]
+    withdrawn, same, state = _wake(tmp_path, monkeypatch, state, catalogue[:1], history)
+    assert [text for text in withdrawn if "not offered now: called." in text] and same
+    steady, same, state = _wake(tmp_path, monkeypatch, state, catalogue[:1], history)
+    assert not [text for text in steady if "called" in text] and same, steady
+    back, same, state = _wake(tmp_path, monkeypatch, state, catalogue, history)
+    assert [text for text in back if "Offered again: called." in text] and same, back
+    quiet, same, _ = _wake(tmp_path, monkeypatch, state, catalogue, history)
+    assert not [text for text in quiet if "called" in text] and same, quiet
+
+
+def test_a_checkpoints_key_sorted_copy_goes_out_as_the_catalogue_sends_it(tmp_path, monkeypatch):
+    """A working checkpoint keeps each schema as plain sorted JSON, while a sender is given a schema's own key order. The
+    restored list goes out as the catalogue has it, as it was answered before, and no rewrite is named for it."""
+    catalogue = [_schema(name) for name in ("zulu", "alpha", "mike")]
+    first = prepare(tmp_path, monkeypatch, frozen=catalogue, current=catalogue, system_changed=False)
+    prefix.observe_send(first[0]._ctx, first[1]["messages"], round_idx=2, tools=restore(first))
+    state = json.loads(json.dumps(owner_wait.continuation_state(
+        first[0]._ctx, first[1]["messages"], {}, {}, 3, json.loads(json.dumps(catalogue, sort_keys=True)), set())))
+    assert state["tool_schemas"] == catalogue and json.dumps(state["tool_schemas"]) != json.dumps(catalogue)
+    prepared = prepare(tmp_path, monkeypatch, frozen=catalogue, current=catalogue, saved=state, system_changed=False)
+    tools, state, messages, trace, _, _ = prepared
+    sent = restore(prepared)
+    assert sent is state["tool_schemas"] and json.dumps(sent) == json.dumps(catalogue)
+    assert trace == {} and "tools" not in prefix._stamps(tools._ctx)
+
+
+def test_an_unchanged_set_in_another_order_keeps_the_start(tmp_path, monkeypatch):
+    """Every sender puts a list in name order (``openai_chat_dispatch.sanitize_function_tools``, Claudexor's
+    ``_wire_ordered_tools``), so a pinned server that returns the same tools in another order changes no byte that goes
+    out, and the start may be sent again (review r2)."""
+    from ouroboros.continuation_tools import reconcile_restored_tools
+
+    names = ("mcp_zulu", "mcp_alpha", "mcp_mike")
+    prepared = prepare(tmp_path, monkeypatch, frozen=[_schema(name) for name in names],
+                       current=[_schema(name) for name in reversed(names)], system_changed=False)
+    tools, state, messages, _trace, _, _ = prepared
+    assert reconcile_restored_tools(tools, state, messages, "max", saved_mode="max", model="anthropic::fixture",
+                                    limit=None).same
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -254,7 +429,7 @@ def test_history_check_is_after_the_route_ceiling(tmp_path, monkeypatch, enabled
     # A name this task's history already called is kept first within the ceiling (#2332), enabled or not:
     # the fitted set represents its history, so the current set is adopted.
     assert len(resident) == 128 and tail in _names(resident)
-    assert not any("saved tool set was kept" in str(row.get("content")) for row in messages)
+    assert not any("not offered now" in str(row.get("content")) for row in messages)
 
 
 @pytest.mark.parametrize("multipart", [False, True])
@@ -282,7 +457,7 @@ def _checkpoint_after_send(prepared, resident):
     return json.loads(json.dumps(owner_wait.continuation_state(ctx, messages, {}, {}, 3, resident, set())))
 
 
-@pytest.mark.parametrize("scenario", ["unchanged", "changed", "legacy", "revoked", "kept_for_history"])
+@pytest.mark.parametrize("scenario", ["unchanged", "changed", "legacy", "revoked", "called_and_ended"])
 def test_cold_resume_refreshes_only_visible_stale_omission_guidance(tmp_path, monkeypatch, scenario):
     catalog = _catalog(129)
     tail = [row["function"] for row in catalog if row["function"]["name"].startswith("extra_")][-1]
@@ -296,16 +471,16 @@ def test_cold_resume_refreshes_only_visible_stale_omission_guidance(tmp_path, mo
     saved = _checkpoint_after_send(first, resident)
     if scenario == "legacy":
         saved.pop("route_left_out_tool_purposes", None)
-    if scenario in ("changed", "kept_for_history", "revoked"):
+    if scenario in ("changed", "called_and_ended", "revoked"):
         tail["description"] = "Export a report. This second sentence does not enter the short purpose."
     if scenario == "revoked":
         catalog = [row for row in catalog if row["function"]["name"] != name]
-    if scenario == "kept_for_history":
+    if scenario == "called_and_ended":  # its definition takes a place of the ceiling before the names left out
         gone = next(n for n in _names(resident) if n.startswith("extra_"))
         saved["messages"].append({"role": "assistant", "content": [{"type": "tool_use", "name": gone}]})
         catalog = [row for row in catalog if row["function"]["name"] != gone]
-    second = prepare(tmp_path, monkeypatch, current=catalog, saved=saved,
-                     system_changed=scenario == "kept_for_history")
+        resident = [row for row in resident if row["function"]["name"] != gone] + [_schema(gone)]
+    second = prepare(tmp_path, monkeypatch, current=catalog, saved=saved, system_changed=False)
     priced, rebind = [], loop._rebind_context_fit_plan
 
     def observe(plan, tools, messages, **kwargs):
@@ -320,10 +495,10 @@ def test_cold_resume_refreshes_only_visible_stale_omission_guidance(tmp_path, mo
         assert not added
     else:
         purpose = "Read a summary." if scenario == "legacy" else "Export a report."
-        assert added[-1]["content"].splitlines()[-1] == f"- {name}: {purpose}"
-        assert len(added) == 1 + (scenario == "kept_for_history")
-        if scenario == "kept_for_history":
-            assert "saved tool set was kept" in added[0]["content"]
+        assert f"- {name}: {purpose}" in added[-1]["content"].splitlines()
+        assert len(added) == 1 + (scenario == "called_and_ended")
+        if scenario == "called_and_ended":
+            assert f"not offered now: {gone}." in added[0]["content"]
         assert _checkpoint_after_send(second, resident)["route_left_out_tool_purposes"] == {name: purpose}
     if scenario in ("changed", "legacy"):
         saved = _checkpoint_after_send(second, resident)
@@ -340,7 +515,7 @@ def test_intact_parent_checkpoint_recovers_selected_names_only_from_current_regi
     tools, state, _, _, enabled, _ = prepared
     assert "route_left_out_tool_names" not in state and state["actor_loaded_tool_names"]
     resume_on(monkeypatch, state, "anthropic::fixture")
-    assert set(_names(restore(prepared))) == {*_names(frozen), kept}
+    assert set(_names(restore(prepared))) == {*_names(initial_tool_schemas(tools, mode)), kept}
     assert enabled == {kept} and enabled is tools._ctx._actor_loaded_tool_names
 
 
@@ -410,14 +585,15 @@ def test_roomier_cold_route_restores_only_permitted_ceiling_omissions(tmp_path, 
     frozen = _catalog(128)
     kept, revoked, not_loaded = "extra_kept", "extra_revoked", "extra_not_loaded"
     fresh = [*frozen, _schema(kept), _schema(not_loaded)]
+    loaded = [name for name in _names(frozen) if name.startswith("extra_")]
     prepared = prepare(tmp_path, monkeypatch, frozen=frozen, current=fresh, registry_type=OnDemand,
-                       system_changed=False, route_omissions=(kept, revoked))
+                       loaded=[*loaded, kept, revoked], system_changed=False, route_omissions=(kept, revoked))
     tools, state, messages, trace, _, projections = prepared
     resume_on(monkeypatch, state, "anthropic::fixture")
 
     assert len(restore(prepared)) == 129, messages[-1]
     assert state["tool_schemas"] == [*frozen, _schema(kept)]
-    assert projections == [frozen, state["tool_schemas"]]  # even with an intact system prefix
+    assert projections == [state["tool_schemas"]]  # even with an intact system prefix
     assert trace["continuation_tools"][0]["added"] == [kept]
     notice, = [row["content"] for row in messages if "Back in this request" in str(row.get("content"))]
     assert kept in notice and revoked not in notice and not_loaded not in notice
@@ -468,8 +644,7 @@ def test_every_cold_resume_rail_reaches_the_same_decision(tmp_path, monkeypatch,
         monkeypatch.setattr(budget_pause, "set_budget_pause", lambda *a, **kw: None)
         monkeypatch.setattr(budget_pause, "_resume_disclosure", lambda *a, **kw: None)
         budget_pause.resume_paused_loop(tools, state, messages, trace, {}, set(), budget_remaining_usd=None)
-    assert state["tool_schemas"] == [_schema("new" if system_changed else "old")]
-    assert bool(trace.get("continuation_tools")) == system_changed
+    assert state["tool_schemas"] == [_schema("new")] and trace["continuation_tools"]
 
 
 def test_real_loop_measures_sends_and_checkpoints_adoption_without_editing_recovered_bytes(tmp_path, monkeypatch):
@@ -508,7 +683,7 @@ def test_real_loop_measures_sends_and_checkpoints_adoption_without_editing_recov
     def dispatch(call, disposition, **kwargs):
         sent.append(prefix.tools_digest(call.tool_schemas))
         checkpoint = wc.read_working(tmp_path, ctx.task_id, 2)[1]
-        assert prefix.tools_digest(checkpoint["tool_schemas"]) == expected
+        assert checkpoint["tool_schemas"] == list(call.tool_schemas)
         assert checkpoint["actor_loaded_tool_names"] == ["read_file"]
         assert read_actor_source_bytes(tmp_path, ctx.task_id, handoff["source_ref"]) == exact
         return {"role": "assistant", "content": "Continued work", "tool_calls": []}, 0.0

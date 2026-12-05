@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.browser_policy import browser_url_block_reason
+from ouroboros.browser_policy import browser_request_block_reason, browser_url_block_reason
 from ouroboros.server_process import record_service_binding
 
 _blocked = partial(browser_url_block_reason, restricted=True)
@@ -106,6 +106,54 @@ def test_integer_port_file_is_not_an_invented_live_service(live_bindings, monkey
     assert not _blocked("http://127.0.0.1:9100", _ctx())
     record_service_binding(live_bindings, "main", "127.0.0.1", 9100, pid=os.getpid())
     assert _blocked("http://127.0.0.1:9100", _ctx())
+
+
+@pytest.mark.parametrize("body,owner_only", [
+    ('{"action": "connect", "target": "example/code"}', False),
+    ('{"action": "create_private", "target": "code", "confirmation": ""}', False),
+    ('{"action": "connect", "target": "example/code", "confirmation": "binding"}', True),
+    ('{"action": "local_only"}', True),
+    ('{"action": "future"}', True),
+    ('{"action": "connect", "target": "example/code", "extra": true}', True),
+    ('["not a request object"]', True),
+    ('not JSON', True),
+    ('', True),
+    (None, True),
+])
+def test_confirming_a_code_copy_is_the_owners_press(body, owner_only, live_bindings):
+    record_service_binding(live_bindings, "main", "127.0.0.1", 8900, pid=os.getpid())
+    request = SimpleNamespace(method="POST", url="http://127.0.0.1:8900/api/settings/github-origin",
+                              post_data=body, body_present=True)
+
+    def decided(mode):
+        return browser_request_block_reason(request, _ctx(), restricted=False, runtime_mode=mode)
+
+    assert ("OWNER_CONTROL" in decided("pro")) is owner_only
+    assert "OWNER_CONTROL" not in decided("cyber_pro")
+
+
+@pytest.mark.parametrize("body,saved,owner_only", [
+    ('{"GITHUB_REPO":""}', "", True),
+    ('{"unset":["GITHUB_REPO"]}', "", True),
+    ('{"GITHUB_REPO":"", "TOTAL_BUDGET":250}', "", False),
+    ('{"GITHUB_REPO":"", "TOTAL_BUDGET":250}', "example/old-copy", False),
+    ('{"GITHUB_REPO":""}', "example/old-copy", True),
+])
+def test_legacy_copy_clears_follow_the_owner_boundary(body, saved, owner_only, live_bindings, monkeypatch):
+    import json
+
+    from ouroboros import config
+
+    path = live_bindings / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setenv("GITHUB_REPO", "example/old-copy")
+    path.write_text(json.dumps({"GITHUB_REPO": saved}), encoding="utf-8")
+    record_service_binding(live_bindings, "main", "127.0.0.1", 8900, pid=os.getpid())
+    request = SimpleNamespace(method="POST", url="http://127.0.0.1:8900/api/settings",
+                              post_data=body, body_present=True)
+    assert ("OWNER_CONTROL" in browser_request_block_reason(
+        request, _ctx(), restricted=False, runtime_mode="pro")) is owner_only
+    assert not browser_request_block_reason(request, _ctx(), restricted=False, runtime_mode="cyber_pro")
 
 
 def test_owner_settings_post_blocked_in_browser():

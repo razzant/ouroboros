@@ -24,6 +24,7 @@ from ouroboros.llm_attempt import _VALID_CACHE_TTLS
 from ouroboros.provider_models import normalize_model_identity
 from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
+from ouroboros.usage_accounting import current_physical_attempt_context
 
 # The Main context builder's declaration on its leading system message: how many leading
 # text blocks are byte-stable across conversations (governance and books; with a memory
@@ -41,6 +42,11 @@ SHARED_HEAD_KEY = "_shared_head"
 # its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
 # or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
 STABLE_HEAD_KEY = "_stable_head"
+# The opening of that head every work of the same kind repeats word for word: its ``chars`` leading characters, the blank
+# line after them included, are my overview and the global knowledge navigation. A send cached by explicit breakpoints
+# may place it before a story narrowed for this work (``_cache_declared_system_context``); a work resumed from a view
+# that did not declare it stays without it (``section_floor._system_blocks``). Host-only, like the others.
+COMMON_HEAD_KEY = "_common_head"
 # Each Main system block's role as its assembler made it (``section_floor._system_blocks``): governance "A", a required
 # handbook "D", identity and story "B", the changing block "C". A local send that joins the blocks records it beside
 # each block's range, so a witness is located only in its own role (``context_assembly_trace``); host-only.
@@ -55,6 +61,7 @@ DISPLAY_KEY = "_display"
 HOST_ONLY_MESSAGE_KEYS = frozenset({
     "_host_context_kind", "_host_text_sha256", TOOL_RESULT_RECORD_KEY,
     REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY, STABLE_PREFIX_BLOCKS_KEY, SHARED_HEAD_KEY, STABLE_HEAD_KEY,
+    COMMON_HEAD_KEY,
     BLOCK_ROLE_KEY, "cache_control", "_context_capsule", "_evicted_image", "_caption", "_source_path", "_source_sha256",
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_tool_answer", "_call_frame_source", "_call_frame_digest",
@@ -628,67 +635,89 @@ def reset_native_payload(payload: dict, route: dict, *, source: str, model: str,
     return updated, changed, surface
 
 
+def whole_system_blocks(blocks: Any, parts: Any) -> Any:
+    """Sent system ``blocks`` with each block its assembler made whole again, where the send's own record says which of
+    them hold it (``wire_layout["system_parts"]``, ``_cache_declared_system_context``); as sent without that record."""
+    try:
+        return [{"type": "text", "text": "".join(blocks[at]["text"] for at in held)} for held in parts] if parts else blocks
+    except (IndexError, KeyError, TypeError):
+        return blocks
+
+
 class _MessageShapingMixin:
     """Send-copy message transforms and reasoning-artifact predicates."""
 
     @classmethod
-    def _cache_declared_system_context(cls, source: List[Dict[str, Any]], payload: Dict[str, Any]) -> None:
-        """Use a spare Anthropic breakpoint for Main's complete starting context.
+    def _cache_declared_system_context(cls, source: List[Dict[str, Any]], payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Lay out Main's declared starting context for a cache read by explicit breakpoints.
 
-        A rolling history entry cannot preserve the unmarked system tail after
-        compaction. Keep the declared governance/memory endpoints and the rolling
-        one; C takes priority over the finalizer's optional tools-only endpoint.
-        No spare slot (e.g. a full separate handbook) means no change. Unsealed
-        prompts stay unchanged: caching their previously uncached C would buy a
-        write rather than merely split an already-cached prefix.
+        The provider serves the longest beginning some earlier request marked and writes everything after it again, so
+        each of its four breakpoints stands where a later request most likely still agrees: the end of governance (A),
+        one boundary inside what works share, the end of the system context (C) and the transcript's rolling row (T,
+        ``context_fit.seal_task_transcript``). Only this fresh payload is laid out: the canonical message keeps its one
+        order, every other route its own copy, and no text is added, dropped or changed.
 
-        Where C takes the slot and resident memory's block declares its shared head
-        (``SHARED_HEAD_KEY``), that block is sent as two text blocks, head then story,
-        whose texts concatenate to its bytes. It keeps its one breakpoint: at the end
-        of the head when the story was narrowed for this work (another work usually
-        repeats the head and seldom the narrowed story), at its own end when the
-        story is whole (a head entry another work wrote is still read from there,
-        one position back). The narrowed place has a price: a request whose C moved
-        under the same narrowed story, and a work whose story was narrowed to the
-        very bytes of another's, read to the head and write that story again.
-        Nothing is added: never a fifth breakpoint.
+        Resident memory declares the head every work repeats (``SHARED_HEAD_KEY``) and is sent as two blocks, head then
+        story. A story narrowed for this work is seldom another's, so the changing block's own common opening
+        (``COMMON_HEAD_KEY``, K) goes before it: A, head, K, story, rest. The shared boundary then moves once. A work's
+        first request on a route (its record of answered sends, bound with Main's attempt, else no answer in view) marks
+        the head, which another start still reads after K was rewritten; every later one marks K, when the rolling row
+        already serves those bytes and the entry costs no write, so the next start finds it.
+        Without a declared K the order stays canonical and the mark stands at the head's end; with a whole story it
+        stands at the story's own, the head another work wrote still being read one position back.
 
-        Called only by direct/OR Anthropic builders on their fresh payload, before
-        TTL finalization. The original transcript and native replay receipts are
-        never copied through a different lane's metadata scrubber here.
+        C is marked beside T. A size-refused retry with no room for another round (``loop_messages.seal_refused_retry``)
+        goes without both and keeps A and the shared boundary, whose entries other works read. A separate required
+        handbook takes the spare breakpoint: nothing moves then, and there is never a fifth.
+
+        Called only by the direct and OpenRouter Anthropic builders on their payload, before TTL finalization; native
+        replay receipts never pass another lane's metadata scrubber here. Returns the sent shape for
+        ``target["wire_layout"]``: which sent blocks hold each canonical one, in order (``system_parts``).
         """
-        if not source or source[0].get("role") != "system":
-            return
-        leading = source[0]
-        declared = leading.get(STABLE_PREFIX_BLOCKS_KEY)
-        content = leading.get("content")
-        if (not isinstance(declared, int) or declared < 1 or not isinstance(content, list)
-                or len(content) <= declared or not all(
+        leading = source[0] if source else {}
+        declared, content = leading.get(STABLE_PREFIX_BLOCKS_KEY), leading.get("content")
+        if (leading.get("role") != "system" or not isinstance(declared, int) or declared < 1
+                or not isinstance(content, list) or len(content) <= declared or not all(
                     isinstance(block, dict) and block.get("type") == "text"
                     and isinstance(block.get("text"), str) for block in content)
                 or not content[-1]["text"].strip()):
-            return
-        if not any(message.get("role") in {"user", "tool"}
-                   and isinstance(message.get("cache_control"), dict) for message in source):
-            return
+            return {}
         blocks = payload.get("system")
         if blocks is None:
             messages = payload.get("messages") or []
             blocks = messages[0].get("content") if messages and messages[0].get("role") == "system" else None
-        if (not isinstance(blocks, list) or not blocks or not isinstance(blocks[-1], dict)
-                or blocks[-1].get("text") != content[-1]["text"]
+        if (not isinstance(blocks, list) or not all(isinstance(block, dict) for block in blocks)
+                or [block.get("text") for block in blocks] != [block["text"] for block in content]
                 or isinstance(blocks[-1].get("cache_control"), dict)
-                or len(cls._payload_cache_breakpoints(payload)) >= cls._MAX_CACHE_BREAKPOINTS):
-            return
-        blocks[-1]["cache_control"] = {"type": "ephemeral"}
-        memory, sent = content[-2], blocks[-2] if len(blocks) > 1 else None
-        shared = memory.get(SHARED_HEAD_KEY)
+                or sum(isinstance(block.get("cache_control"), dict) for block in blocks) > cls._MAX_CACHE_BREAKPOINTS - 2):
+            return {}
+        prefix = getattr(current_physical_attempt_context(), "prefix", None) or {}
+        rolling = any(message.get("role") in {"user", "tool"} and isinstance(message.get("cache_control"), dict)
+                      for message in source)
+        if rolling and len(cls._payload_cache_breakpoints(payload)) < cls._MAX_CACHE_BREAKPOINTS:
+            blocks[-1]["cache_control"] = {"type": "ephemeral"}
+        memory, changing = content[-2]["text"], content[-1]["text"]
+        shared, common = content[-2].get(SHARED_HEAD_KEY), content[-1].get(COMMON_HEAD_KEY)
         at = shared.get("chars") if isinstance(shared, dict) else None
-        if (isinstance(at, int) and isinstance(sent, dict) and isinstance(sent.get("cache_control"), dict)
-                and sent.get("text") == memory["text"] and 0 < at < len(memory["text"])):
-            parts = [{"type": "text", "text": memory["text"][:at]}, {"type": "text", "text": memory["text"][at:]}]
-            parts[bool(shared.get("story_whole"))]["cache_control"] = sent["cache_control"]
-            blocks[-2:-1] = parts
+        mark = blocks[-2].get("cache_control")
+        if not isinstance(at, int) or not 0 < at < len(memory) or not isinstance(mark, dict):
+            return {}
+        first = len(content) - 2
+        head, story = ({"type": "text", "text": text} for text in (memory[:at], memory[at:]))
+        upto = common.get("chars") if isinstance(common, dict) and not shared.get("story_whole") else None
+        if isinstance(upto, int) and 0 < upto < len(changing) and changing[:upto].strip() and changing[upto:].strip():
+            opening = {"type": "text", "text": changing[:upto]}
+            departs = prefix.get("departs")
+            later = departs not in {"first", "route"} if departs not in {None, "unrecorded"} else any(
+                message.get("role") == "assistant" for message in source[1:])  # without the route's record
+            (opening if later else head)["cache_control"] = mark
+            blocks[-2:] = [head, opening, story, {**blocks[-1], "text": changing[upto:]}]
+            parts = [[first, first + 2], [first + 1, first + 3]]
+        else:
+            (story if shared.get("story_whole") else head)["cache_control"] = mark
+            blocks[-2:-1] = [head, story]
+            parts = [[first, first + 1], [first + 2]]
+        return {"system_parts": [*([index] for index in range(first)), *parts]}
 
     @classmethod
     def _copy_messages_with_cache_policy(
@@ -704,7 +733,8 @@ class _MessageShapingMixin:
         """``tool_cache_boundary=False``: a tool row's seal mark is dropped, never rendered, so its content keeps the
         string the flattening gives it (a server that reads no cache hints and whose template prints the content)."""
         cleaned = scrub_native_custody(messages)
-        sealed = allow_message_cache_control and any(isinstance(m.get("cache_control"), dict) for m in cleaned)
+        own = (getattr(current_physical_attempt_context(), "prefix", None) or {}).get("bare_retry")  # Main's tight retry
+        sealed = allow_message_cache_control and (own or any(isinstance(m.get("cache_control"), dict) for m in cleaned))
         for msg in cleaned:
             for key in ("acceptance_observation", "_acceptance_observation", "review_feedback", DISPLAY_KEY,
                         STABLE_PREFIX_BLOCKS_KEY, TOOL_RESULT_RECORD_KEY, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
@@ -712,11 +742,9 @@ class _MessageShapingMixin:
                 msg.pop(key, None)
             msg.pop("nativeContinuation", None)
             boundary = msg.pop("cache_control", None)
-            # Keep user block boundaries stable after the rolling mark moves.
-            # A live OpenRouter/Anthropic probe (2026-10-21) reused the tool prefix
-            # but rewrote each tool-free tail when its former marked list became
-            # a string; consistent send-copy blocks restored growing cache reads.
-            # Unsealed caller prompts and marker-free lanes retain their shape.
+            # User block boundaries stay as the rolling mark moves (a live OpenRouter/Anthropic probe, 2026-10-21, saw
+            # a tail rewritten when its marked list became a string) and on Main's size-refused retry without it
+            # (``bare_retry``, ``seal_refused_retry``); other unmarked prompts and marker-free lanes keep theirs.
             if sealed and msg.get("role") == "user" and isinstance(msg.get("content"), str) and msg["content"].strip():
                 msg["content"] = [{"type": "text", "text": msg["content"]}]
             role = msg.get("role")

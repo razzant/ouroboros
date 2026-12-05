@@ -1534,10 +1534,12 @@ class ToolRegistry:
         if before is not None and after is not None and after == before:
             return
         try:
+            from ouroboros.review_ledger import ledger_root
             from ouroboros.review_state import invalidate_advisory_after_mutation
 
             invalidate_advisory_after_mutation(
                 pathlib.Path(self._ctx.drive_root),
+                ledger_root=ledger_root(self._ctx),
                 mutation_root=pathlib.Path(self._ctx.repo_dir),
                 source_tool=tool_name,
                 mutating_task_id=str(getattr(self._ctx, "task_id", "") or ""),

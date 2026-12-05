@@ -341,6 +341,25 @@ def test_provider_usage_cannot_spoof_host_terminal_facts():
     assert {"capacity_input_tokens", "reported_model", "route_notice"}.isdisjoint(usage)
 
 
+@pytest.mark.parametrize("surface", ["responses", "chat_completions"])
+def test_a_reply_names_its_own_model_beside_the_target_it_is_priced_under(surface):
+    """``reported_model`` is the reply's own outer ``model``, never a usage extension's; ``resolved_model`` stays
+    the request target the price and ledger row are kept under, and a reply that names no model states none."""
+    target = {**_target(), "api_surface": surface}
+
+    def reply(model):
+        body = _body(_message("Done."), usage={**USAGE, "reported_model": "wrong model"}, model=model)
+        if surface == "responses":
+            return body
+        completion, _facts = completion_view(body)
+        return {"choices": completion["choices"], "usage": completion["usage"], "model": model}
+
+    _message_, named = _normalize(reply("vendor/served-2026"), target)
+    assert (named["reported_model"], named["resolved_model"]) == ("vendor/served-2026", f"openai/{MODEL}")
+    _message_, unnamed = _normalize(reply(None), target)
+    assert "reported_model" not in unnamed and unnamed["resolved_model"] == f"openai/{MODEL}"
+
+
 # --- custody -------------------------------------------------------------------------------------------
 
 def _assistant(message):

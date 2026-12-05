@@ -107,8 +107,8 @@ def test_later_content_carries_the_delta_cross_talk_and_own_objections_first():
     ]}]
     cross = plan_packet.render_cross_talk(asks, seat_id="s1")
     assert "### Ask a1" in cross and "Ouroboros asked: look" in cross
-    assert "s2 (m/b) answered:" in cross and "Peer says fine." in cross and "withdrew z: w" in cross
-    assert "s3 (m/c): failed — transport died" in cross and "s4 (m/d): not_dispatched — health_skip" in cross
+    assert "s2 (model not reported; saved label m/b) answered:" in cross and "Peer says fine." in cross and "withdrew z: w" in cross
+    assert "s3 (saved label m/c): failed — transport died" in cross and "s4 (saved label m/d): not_dispatched — health_skip" in cross
     assert "mine" not in cross  # a participant's own replies are not repeated to it
     assert plan_packet.render_cross_talk([], seat_id="s1") == ""
     own = [{"id": "o1", "text": "low bar", "raised_in": "a1", "revision": 1, "not_adjudicated": True}]

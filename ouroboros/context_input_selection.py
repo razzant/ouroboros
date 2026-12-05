@@ -78,14 +78,15 @@ def owner_row_standing(row) -> str:
     return "context" if carrier in _BACKGROUND_CARRIERS or carrier.startswith("went to ") else "tree"
 
 
-def helper_owner_rows_in_system(ctx, messages, system=None, notice=None) -> dict[str, str]:
+def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=None) -> dict[str, str]:
     """Exact row identities in the helper's rendered owner-word fragment, at its system slot.
 
     The memory renderer puts these words first in the room; the system composer
     puts the room immediately after its captured dynamic head. The accepted send
     holds that system text in the layout its own lane produced: the leading system
     row's blocks, the one string a string-system lane folded them into, a native
-    request's top-level ``system`` blocks, the OpenAI-family split of that row, or a
+    request's top-level ``system`` blocks (either list put back together where the send's own record
+    ``parts`` says it cut one, ``llm_messages.whole_system_blocks``), the OpenAI-family split of that row, or a
     local server's one system row with its notice, where the send's insertion fact
     ``notice`` (``llm_messages.project_local_system_prefix``, kept on its manifest) put it.
     Only the composed text at that layout's own position attests the placement; a
@@ -93,6 +94,7 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None) -> dict
     """
     from ouroboros.chat_chain import _FULL_DIGEST
     from ouroboros.context_compaction import WIRE_TEXT_TYPES
+    from ouroboros.llm_messages import whole_system_blocks
     from ouroboros.memory_view import snapshot_from_json
     from ouroboros.owner_words import REPLY_TARGET, SCHEDULE_TEXT
     from ouroboros.section_floor import render_sections, section_views
@@ -186,10 +188,10 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None) -> dict
             if isinstance(content, str):  # a string-system lane folded the declared blocks into one string
                 placed = folded_matches(content, composed.get("content")) or local_matches(composed, rows)
             else:
-                placed = (last_text(content) == composed_tail or split_matches(composed, rows)
+                placed = (last_text(whole_system_blocks(content, parts)) == composed_tail or split_matches(composed, rows)
                           or local_matches(composed, rows))
         else:  # a native lane carries the request's system text outside the message list
-            placed = last_text(system) == composed_tail
+            placed = last_text(whole_system_blocks(system, parts)) == composed_tail
         if not placed:
             return {}
         head = render_sections(core.dynamic_head_sections, core.dynamic_head_text, section_views(
@@ -253,7 +255,7 @@ def _historical_anchor(ctx, observation, roots, task_id, *, birth=False):
                     native_system = sealed.get("system")
                     owner_rows = helper_owner_rows_in_system(
                         ctx, physical, native_system if isinstance(native_system, list) else None,
-                        manifest.get("local_notice"))
+                        manifest.get("local_notice"), manifest.get("system_parts"))
                 break
             except EvidenceUnavailable as exc:
                 unlocated = exc

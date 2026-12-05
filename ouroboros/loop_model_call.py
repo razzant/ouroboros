@@ -43,7 +43,8 @@ from ouroboros.primary_route_observation import (
     project_fallback_trial, tell_failed_attempt, tell_fallback_trial, unasked_refusal_row, with_refusal_facts,
 )
 from ouroboros.tools.registry import ToolRegistry
-from ouroboros.transcript_prefix import forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch, rewrite_view, with_attempt_prefix
+from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch,
+                                         rewrite_view, with_attempt_prefix)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
 from ouroboros.window_learning import fit_route_tool_ceiling as _fit_route_tool_ceiling, route_schema_trials
 
@@ -211,6 +212,8 @@ def _run_cross_model_fallback_chain(
         if not is_primary:
             slot.route_wait_on_primary = False
         adopt_fallback(slot, is_primary, entry_failure, role, fallback_trial_choice(slot, call, waiter))
+        if not answered:
+            count_processed_send(call, adopted=True)  # before the save: the checkpoint carries the base it departs from
         output_recovery.trial_left(adopted=True, answered=answered)  # a no-reply end is saved with the adopted route
         emit_progress(fallback_adoption_text(slot, model, local, role, waiter, accumulated_usage,
                                              answered=answered, own_call=own_call, fresh=fresh))
@@ -553,12 +556,13 @@ def _rebind_context_fit_plan(
     return rebound, mode
 
 
-def publish_rebound_view(tools, rebound, mode, messages, tool_schemas, start_mode, shown):
+def publish_rebound_view(tools, rebound, mode, messages, tool_schemas, start_mode, shown, *, kept=False):
     """Adopt and report the selected binding; a frozen continuation preview never reports here."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
 
     tool_ctx = tools._ctx
-    rewrite_view(tool_ctx, getattr(tool_ctx, "task_id", ""), "route_rebind")
+    if not kept:  # an answered start that goes out again rewrote nothing (``start_lease``)
+        rewrite_view(tool_ctx, getattr(tool_ctx, "task_id", ""), "route_rebind")
     tool_ctx.context_fit_plan, tool_ctx.messages, tool_ctx.active_context_mode = rebound, messages, mode
     _adopt_view_facts(tool_ctx, rebound, mode)
     try:
@@ -569,7 +573,7 @@ def publish_rebound_view(tools, rebound, mode, messages, tool_schemas, start_mod
             "checkpoint_kind": "context_fit_route_rebound",
             "model": rebound.model,
             "route_fp": rebound.route_fp,
-            "core_sha256": rebound.core_sha256,
+            "core_sha256": getattr(rebound.projection(mode), "drawn_from", rebound.core_sha256),
             "preferred_mode": rebound.preferred_mode,
             **shown_fields(mode),
             "evidence_status": rebound.status,
@@ -837,7 +841,7 @@ def _dispatch_round_model(
     tell_changes: bool = True,  # False: a size retry carries the change its passes priced (``_recover_context_overflow``)
 ) -> Tuple[Any, float]:
     from ouroboros.model_wait import current_model_wait
-    from ouroboros.loop_messages import _pending_owner_input_kinds, append_context_facts
+    from ouroboros.loop_messages import _pending_owner_input_kinds, append_context_facts, seal_refused_retry
     from ouroboros.loop_transport import emit_model_substitution, emit_route_notice
     from ouroboros.send_clock import main_clock_policy
     from ouroboros.subagent_bootstrap import is_configured_api_child
@@ -847,6 +851,7 @@ def _dispatch_round_model(
     if append_context_facts(ctx) or changed:
         disposition = _loop()._measure_round_main_fit(
             ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))
+    seal_refused_retry(ctx, disposition)
     ctx.tools._ctx._transport_repeat_control_reason = ""
 
     waiter = current_model_wait()
@@ -935,6 +940,8 @@ def _dispatch_round_model(
         sent = admitted.get(capture.candidate_raw_sha256) if getattr(capture, "state", "") in {"settled", "dispatched"} else None
         record_input_anchor(ctx.accumulated_usage, ctx.context_fit_plan, round_idx=ctx.round_idx,
                             rewrite_epoch=rewrite_epoch(ctx.tools._ctx), estimate_tokens=sent, candidate=capture)
+    else:  # the provider may still have read this input: then the next request departs from it, before a rebind moves a row
+        count_processed_send(ctx)
     if deferral is not None and deferral.fact and result[0] is None:
         ctx.tools._ctx._deferred_resource_refusal = deferral
         if primary and not waiter.waits_allowed:  # typed at once: the terminal may come before any chain
@@ -1031,11 +1038,12 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
         ctx.tools._ctx._pending_handover_reason = "model_wait"
     _project_wake_input(ctx)
     # The physical pre-send predicate rechecks this newly adopted route before dispatch.
-    from ouroboros.loop_messages import append_context_facts
+    from ouroboros.loop_messages import append_context_facts, seal_refused_retry
 
     _loop()._retire_main_reasoning(ctx)
     append_context_facts(ctx)
     disposition = _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)
+    seal_refused_retry(ctx, disposition)
     # The send's leave follows the route taken (a walk's candidate keeps its rest): the wire reads it after its waits
     kwargs.update(tools=ctx.tool_schemas, tools_optional=lambda: catalogue_optional(ctx), max_tokens=int(  # wait kwargs carried the previous candidate's schemas and ask
         max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS))

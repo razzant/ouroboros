@@ -1870,9 +1870,9 @@ reviews create child tasks or prove execution.
   priced seats), failure codes, requested and observed models apart; PASS may
   have findings. It scrolls in its own box; the row's foot says the panel line.
   One unreadable record is a local `could not be read` row beside readable
-  neighbours (Logs print it too); older records have a paged Read (`may be` when
-  a rotated index cannot say); an older count alone makes no row or door. A
-  preflight stays one informational seat.
+  neighbours (Logs print it too); older records have a paged Read that keeps the
+  task's finished phase (`may be` when a rotated index cannot say); an older
+  count alone makes no row or door. A preflight stays one informational seat.
 - Start progress labels the frozen model/route/profile as requested; settlement
   reports that same slot's observed execution or says it was not reported. An API
   model sent in a request is not an independently observed provider label, and

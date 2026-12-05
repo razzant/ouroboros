@@ -165,20 +165,19 @@ def test_an_unreviewed_merge_is_loud_and_still_merges(world):
 
 
 @pytest.mark.parametrize(("kw", "status", "label"), [
-    ({"reviewed_head_sha": "e" * 40}, "changes_after_review", "_EARLIER"),
-    ({"reviewed_head_sha": HEAD, "review_scope": "delta"}, "delta_only", "_LATEST_ONLY"),
-    ({"review_task_ids": ["missing-review"]}, "unknown", "_UNKNOWN"),
+    ({"reviewed_head_sha": "e" * 40}, "unknown", "review coverage unknown"),
+    ({"reviewed_head_sha": HEAD, "review_scope": "delta"}, "delta_only", "declared review scope: latest changes only"),
+    ({"review_task_ids": ["missing-review"]}, "unknown", "review coverage unknown"),
 ])
 def test_coverage_never_claims_more_than_was_declared(world, kw, status, label):
     _merge(world, **kw)
     (receipt,) = _receipts(world)
     assert receipt["coverage"]["status"] == status
-    # The card's head names a known coverage, a partial one too; only one nothing resolves reads as unknown.
-    said = merge_receipts.coverage_reading(receipt)[0]
-    assert ("unknown" in said) is (status == "unknown") and said == getattr(merge_receipts, label)
-    assert merge_receipts.card_row_text(receipt).partition("\n")[0].endswith(f" · {said}")
-    # A second line only where it says more than the label: why the coverage is unknown, or that it was earlier code.
-    assert ("\n" in merge_receipts.card_row_text(receipt)) is (status != "delta_only")
+    head, _, detail = merge_receipts.card_row_text(receipt).partition("\n")
+    assert head.startswith("⚠️") and head.endswith(f" · {label}")
+    assert detail
+    if status == "delta_only":
+        assert detail == "A review was declared; Ouroboros holds no record of it."
 
 
 def test_a_moved_head_or_closed_pr_merges_nothing_and_writes_nothing(world):
@@ -232,21 +231,22 @@ def test_a_closed_pr_is_the_latest_readback_beside_the_earlier_queued_request(wo
     assert receipt["receipt_id"] == queued["receipt_id"] and receipt["outcome"] == {"status": "queued", "reason": reason}
     assert receipt["observed_after"] == {**queued["observed_after"], "state": "CLOSED", "auto_merge": False,
                                          "head_sha": moved_head, "base_sha": moved_base}
-    assert receipt["coverage"]["status"] == "changes_after_review"
-    assert "base_changed_since_review" in receipt["coverage"]["gaps"]
+    # Different commit ids alone, with no tree to compare, show no other code: coverage stays unknown.
+    assert receipt["coverage"]["status"] == "unknown"
+    assert {"reviewed_head_differs", "base_changed_since_review"} <= set(receipt["coverage"]["gaps"])
     assert receipt["revision"] == queued["revision"] + 1
-    assert out.startswith(f"⚠️ PR #7 merge: {QUEUED_CLOSED}; review coverage changes_after_review")
+    assert out.startswith(f"⚠️ PR #7 merge: {QUEUED_CLOSED}; review coverage unknown")
     assert f"Earlier GitHub readback: {reason}." in out and "\nGitHub readback:" not in out
     assert "sent no new merge request" in out
     body = world.gh.pr["body"]
     assert f"- Outcome: **queued** {QUEUED_CLOSED.removeprefix('queued ')}\n" in body
     assert f"- Observed PR head `{moved_head}`, base `{moved_base}`" in body
     assert world.ctx.pending_events[-1]["text"] == merge_receipts.card_row_text(receipt)
-    # Nothing merged: the card's coverage detail names the head this request named, never "what merged", and its
-    # head ends on the earlier-version label rather than the sentence.
+    # Nothing merged: the card's head ends on the unknown label rather than the sentence, and nothing says "what
+    # merged" or claims earlier code.
     head, _, detail = merge_receipts.card_row_text(receipt).partition("\n")
-    assert head.endswith(f" · {merge_receipts._EARLIER}") and detail not in head
-    assert "this head" in detail and "what merged" not in head + detail
+    assert head.endswith(f" · {merge_receipts._UNKNOWN}") and detail and detail not in head
+    assert "what merged" not in head + detail and "earlier code" not in detail
     assert _merges(world) == 1
 
 
@@ -1750,8 +1750,9 @@ def test_queue_recovery_observes_the_same_operation_and_recomputes_changed_subje
     (receipt,) = _receipts(world)
     assert receipt["receipt_id"] == rid
     assert receipt["outcome"]["attribution"] == "unproven"
-    assert receipt["coverage"]["status"] == "changes_after_review"
-    assert "merged_head_differs" in receipt["coverage"]["gaps"]
+    # The declared head is not the merged one and no tree of it was read: unknown, never earlier code.
+    assert receipt["coverage"]["status"] == "unknown"
+    assert {"merged_head_differs", "reviewed_head_differs"} <= set(receipt["coverage"]["gaps"])
     assert sum(sent(c) for c in world.gh.calls) == 1
     assert merge_receipts.card_row_text(receipt).startswith("⚠️")
 
@@ -2440,7 +2441,7 @@ def test_the_owners_card_names_a_failed_review_of_earlier_code_and_a_pass_stays_
 
 
 @pytest.mark.parametrize("coverage", [
-    {"status": "changes_after_review"},
+    {"status": "changes_after_review", "gaps": ["merged_tree_differs_from_reviewed_head"]},
     {"status": "unknown", "gaps": ["merged_tree_differs_from_reviewed_head"]},
     {"status": "covers_head"},
 ])
@@ -2449,8 +2450,9 @@ def test_a_named_review_refused_before_sending_reads_not_reviewed_whatever_the_t
     reviewed" on the owner's card for the same subject and a changed one alike, never "earlier version reviewed" or
     "no review verdict"; a review that ran keeps its own words."""
     def receipt(verdict):
-        return {"number": 7, "outcome": {"status": "merged", "merge_sha": "a" * 40}, "coverage": coverage,
-                "review": {"record": {"state": "settled", "verdict": {"aggregate": verdict}}}}
+        return {"number": 7, "outcome": {"status": "merged", "merge_tree": TREE}, "coverage": coverage,
+                "review": {"record": {"state": "settled", "verdict": {"aggregate": verdict},
+                                     "subject": {"tree_sha": TREE if coverage["status"] == "covers_head" else "e" * 40}}}}
     assert merge_receipts.coverage_reading(receipt("NOT_DISPATCHED")) == (merge_receipts._REFUSED, "")
     assert merge_receipts.card_row_text(receipt("NOT_DISPATCHED")).partition("\n")[0].endswith(merge_receipts._REFUSED)
     ran = merge_receipts.coverage_reading(receipt("FAIL"))[0]

@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from ouroboros import plan_record
 from ouroboros.plan_intention_ledger import settle_ledger_seat, write_intention_record
+from ouroboros.review_execution_projection import plan_reply_name, plan_request_model
 from ouroboros.tools import plan_delivery, plan_packet
 from ouroboros.tools.plan_review_runtime import (
     PLAN_REVIEW_MAX_TOKENS,
@@ -66,7 +67,7 @@ _PARTICIPANT_FACT_KEYS = ("recovery_binding", "operation_id", "operation_state",
                           "capability_delta")
 # Receipts the substrate produced for this seat (absent when it produced none): the applied
 # account, the engine's resolved model, the room-read coverage and the host's read attestation.
-_PARTICIPANT_RECEIPT_KEYS = ("resolved_model", "applied_profile", "profile_continuity_receipt", "auth_route_receipt",
+_PARTICIPANT_RECEIPT_KEYS = ("applied_profile", "profile_continuity_receipt", "auth_route_receipt",
                              "room_read_coverage", "host_file_read_attestation")
 
 
@@ -522,6 +523,7 @@ def reply_facts_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
         "prompt_ref": row.get("prompt_ref") or {}, "response_ref": row.get("response_ref") or {},
         **{k: v for k, v in plan_row_typed_facts(dict(row)).items() if k in _PARTICIPANT_FACT_KEYS},
         **{k: row[k] for k in _PARTICIPANT_RECEIPT_KEYS if row.get(k)},
+        **{k: row[k] for k in ("reported_model", "resolved_model", "executions") if k in row},
         **({"review_controller": dict(row["review_controller"])} if isinstance(row.get("review_controller"), dict) and row["review_controller"] else {}),
         "earlier_report": row.get("earlier_report") or "", "earlier_report_gap": row.get("earlier_report_gap") or "",
     }
@@ -584,12 +586,12 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
                                            revision=revision)
     participants = []
     for participant in prepared.participants:
-        sid = participant.seat_id
+        sid, slot = participant.seat_id, frozen_seat(participant.slot)
         participants.append({
-            "seat_id": sid, "model": str(participant.slot.model), "route": frozen_seat(participant.slot)["route"],
+            "seat_id": sid, "model": slot["model"], "request_model": slot["model"], "route": slot["route"],
             "retrieves": bool(slot_retrieves(participant.slot)), "owner_marked": bool(participant.owner_marked),
             "host_added": bool(participant.host_added), "dispatched": sid in base_facts and base_facts[sid]["status"] == "pending",
-            "continued": bool(prepared.continued.get(sid)), "slot": frozen_seat(participant.slot),
+            "continued": bool(prepared.continued.get(sid)), "slot": slot,
             "delivery_ref": delivery_refs.get(sid), **base_facts[sid],
             **(_room_delivery(prepared.delivery.get("dialogue_delivery", {}).get(sid)) if base_facts[sid]["status"] == "pending" else {}),
         })
@@ -631,7 +633,7 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
         for sid in sent:
             record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts=unknown)
             settle_ledger_seat(state_root, task_id, record_id, sid, unknown)
-        _progress(ctx, f"📐 Plan: ask {prepared.ask_id} — dispatch outcome unknown ({type(exc).__name__}); the {len(sent)} sent "
+        _progress(ctx, f"📐 Plan: ask {prepared.ask_id} — dispatch outcome unknown ({type(exc).__name__}); the {len(sent)} offered "
                        f"participant{'' if len(sent) == 1 else 's'} stay pending, a reply may still arrive; a new ask may pay twice.")
         _reference(ctx, task_id, record, state_root)
         return record
@@ -684,7 +686,7 @@ def _ask_and_participant(record: Mapping[str, Any], ask_id: str, seat_id: str) -
 
 
 def _announce_reply(ctx: Any, participant: Mapping[str, Any], facts: Mapping[str, Any]) -> None:
-    who = str(facts.get("model") or participant.get("model") or participant.get("seat_id") or "a participant")
+    who = plan_reply_name(participant, facts)
     status = str(facts.get("status") or "")
     if status == "answered":
         reply = facts.get("reply") or {}
@@ -696,6 +698,8 @@ def _announce_reply(ctx: Any, participant: Mapping[str, Any], facts: Mapping[str
         _progress(ctx, f"📐 Plan: {who} answered, but the reply could not be read as the reply object; nothing changed.")
     elif status == "failed":  # typed facts, never the raw provider error with its retry coach
         _progress(ctx, f"📐 Plan: {who} didn't answer: {plan_packet.failure_tag({**participant, **facts})}.")
+    elif status == "not_dispatched":
+        _progress(ctx, f"📐 Plan: {who} was not sent the plan.")
 
 
 def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -733,13 +737,12 @@ def _keep_late_reply_in_view(state_root: pathlib.Path, task_id: str, ask: Mappin
     or a wake. The mark points at the ledger's retained reply and copies nothing else. A reply that lands
     while its author runs stays with the gate and ``plan_task()``."""
     from ouroboros import late_review_marks
-
     source, ended = reply_ref.get("ref"), late_review_marks.ended_task_row(state_root, task_id)
     if not isinstance(source, Mapping) or ended is None:
         return
-    who, seat = str(facts.get("model") or participant.get("model") or "a participant"), str(participant.get("seat_id") or "")
+    who, seat = plan_reply_name(participant, facts), str(participant.get("seat_id") or "")
     reply = facts.get("reply") or {}
-    lines = [f"Plan council reply from {who} (seat {seat}) to ask {ask.get('ask_id')} on "
+    lines = [f"Plan council reply from {who} to ask {ask.get('ask_id')} on "
              f"{plan_record.ask_subject(ask.get('revision'), plan=True)}, "
              "recorded after its task ended: advice for whoever continues this work, not a verdict; it holds nothing."]
     if facts.get("status") != "answered":
@@ -954,7 +957,7 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
         if not operation:
             continue
         seat = str(participant.get("seat_id") or "")
-        slot = SimpleNamespace(slot_id=seat, model=str(participant.get("model") or ""),
+        slot = SimpleNamespace(slot_id=seat, model=plan_request_model(participant),
                                route=ReviewRouteKind(str(participant.get("route") or "api_chat")))
         row = {**participant, "slot_id": seat,
                "usage": {key: participant[key] for key in ("review_controller", "pending_invocation_id", "delegated_run_id")

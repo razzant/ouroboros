@@ -487,7 +487,6 @@ def test_legacy_mcp_history_continuation_migration_and_128_failover_keep_custom_
     from ouroboros.continuation_tools import reconcile_restored_tools
     from ouroboros.openai_chat_custom import project_function_tool_request_to_openai_custom, project_messages_for_openai_custom
     from ouroboros.tool_policy import fit_tool_schemas_to_limit
-    from ouroboros.window_learning import RouteSchemas
 
     reg = _make_registry(tmp_path)
     legacy_frozen = list(reg.schemas())
@@ -506,7 +505,7 @@ def test_legacy_mcp_history_continuation_migration_and_128_failover_keep_custom_
     ]
     restored = reconcile_restored_tools(
         reg, {"tool_schemas": legacy_frozen}, messages, "max",
-        saved_mode="max", model="openai::gpt-5.6", limit=128, held=RouteSchemas(legacy_frozen, []),
+        saved_mode="max", model="openai::gpt-5.6", limit=128,
     )
     migrated_names = _names(restored.fitted.schemas)
     assert "call_tool" in migrated_names and "call_mcp_tool" in migrated_names

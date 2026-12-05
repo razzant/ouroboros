@@ -419,6 +419,59 @@ def test_the_sealed_send_carries_its_insertion_fact_to_the_layout(tmp_path, monk
     assert routed['wire_layout']['notice'] == {**notice, 'stable_blocks': len(blocks) - 1}
 
 
+@pytest.mark.parametrize('lane', ['anthropic', 'openrouter-anthropic'])
+def test_a_send_laid_out_for_its_cache_keeps_every_block_located(tmp_path, monkeypatch, lane):
+    """A send cached by explicit breakpoints cuts resident memory and the changing block in two and puts the latter's
+    opening before a narrowed story (``llm_messages._cache_declared_system_context``). The places its sender records
+    (``system_parts``) ride the per-call target into the sealed manifest, and the report locates each block by its two
+    ranges, which hold its text between them. The same bytes without that record locate only what stayed whole."""
+    from ouroboros.observability import read_call_manifest_ref
+    from tests._context_reports import _target
+    from tests.test_message_cache_boundary import _payload  # the request the lane itself builds
+
+    root = tmp_path / 'laid-out'
+    monkeypatch.setenv('OUROBOROS_DATA_DIR', str(root))
+    monkeypatch.setenv('OUROBOROS_SETTINGS_PATH', str(root / 'settings.json'))
+    monkeypatch.setattr(usage_accounting, 'estimate_cost_optional', lambda *args, **kwargs: 0.01)
+    core = ContextCore(base_prompt='Guide', bible_md='Constitution', body_map='Map text', development_md='',
+                       semi_stable_text='', dynamic_text='', user_content_json='null',
+                       semi_stable_sections=(HostSection('identity', 'Identity text'),),
+                       dynamic_head_sections=(HostSection('shared_understanding', 'Overview'),
+                                              HostSection('knowledge_index', 'Knowledge'),
+                                              HostSection('project_journal', 'Journal')),
+                       dynamic_sections=(HostSection('recent_tools', 'Tools ran'),))
+    governance = _governance_blocks(None, core, mode='low')
+    layout, shape = [], {}
+    blocks = _system_blocks(core, governance, 'Story', 'This room', 'low', story_whole=False, trace=lambda live: (
+        layout.extend(layout_witnesses(core, governance, {}, (), live, story_whole=False, room_pieces=[]))))
+    payload = _payload(lane, [{'role': 'system', 'content': blocks, STABLE_PREFIX_BLOCKS_KEY: len(blocks) - 1},
+                              {'role': 'user', 'content': 'My input', 'cache_control': {'type': 'ephemeral'}}],
+                       monkeypatch, shape)
+    assert shape['system_parts'] == [[0], [1, 3], [2, 4]]
+    body = {key: payload[key] for key in ('system', 'messages', 'tools') if key in payload}
+    fit = PhysicalAttemptContext(profile='owner_low', rendered_mode='low', measurement_basis='cold_estimate',
+        route_fp='', round_id='1', target_total_tokens=None, capacity_total_tokens=None, context_target_miss=False,
+        automatic_pass_used=False, assembly_witnesses=tuple(layout))
+    for parts in (shape['system_parts'], None, [[0], [1], [2, 4]], [[0], ['1', 3]]):
+        target = {**_target(), **({'wire_layout': {'system_parts': parts}} if parts else {})}
+        with usage_accounting.bind_physical_attempt_context(fit):
+            attempt = _dispatch(root, 'laid-out-test', target=target,
+                                payload={'model': 'fixture-model', **copy.deepcopy(body)})
+        facts, _request = context_attempt_reader.read_attempt(root, 'laid-out-test', attempt['attempt_id'],
+                                                              report_facts=True)
+        manifest = read_call_manifest_ref(root, attempt['candidate_manifest_ref'], task_id='laid-out-test')
+        assert manifest.get('system_parts') == parts
+        found = facts['assembly_source_map']
+        placed = {0: True, 1: parts == shape['system_parts'], 2: bool(parts) and len(parts) == 3}  # a record names each
+        assert [row['status'] == 'located' for row in found] == list(placed.values()), (parts, found)
+        if parts != shape['system_parts']:
+            continue
+        for row, block in zip(found, blocks):
+            spans = [row['prepared_text'], *([row['continued_text']] if 'continued_text' in row else [])]
+            assert len(spans) == (1 if row['block'] == 0 else 2)
+            assert ''.join(_at(body, span['path'])[span['start_char']:span['end_char']] for span in spans) == block['text']
+
+
 def _boundary_view(stable, head, common='A'):
     """One start's system rows and witnesses: the governance block ``common``, a stable block ``stable``, and C whose
     head is ``head`` and whose rest is the room (``capture_system_projection``)."""

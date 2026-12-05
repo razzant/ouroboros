@@ -46,9 +46,10 @@ RETURN_FACTS_KIND = "return_facts"
 HOST_TEXT_SHA_KEY = "_host_text_sha256"
 REPLY_SOURCE_SHA_KEY = "_reply_source_sha256"  # A selection depends on this exact full-source host row.
 OWNER_INPUT_STAMP_KEY = "_held_owner_input"  # My human's rendered input: its full source row and addressed standing.
+START_BOUND_KEY = "_completes_start"  # A return's row completes this start (``start_lease.KeptStart``).
 # Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
 # payloads, schemas or tool arguments, where same-named fields stay opaque.
-ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY})
+ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY})
 
 
 def bound_host_row(kind: str, text: str) -> Dict[str, Any]:
@@ -105,6 +106,11 @@ MAIN_REPLY_CEILING_TOKENS = 131_072
 # not a measured optimum; change it here and only here
 # (tests/test_context_budget_ssot.py pins it).
 RECLAIM_LOW_WATER_DIVISOR = 8
+# The room a size-refused round's retry must leave in its window for a long cached tail to be worth its price: one
+# ordinary next round. An hour's write costs twice plain input and pays only if the next request still extends those
+# bytes, while a view left at its ceiling is rewritten by the next refusal (``loop_messages.seal_refused_retry``).
+# Structural, not a setting: half the reply reserve is a disclosed design choice, not a measured optimum.
+REFUSED_RETRY_ROOM_TOKENS = 32_768
 #: An unknown reclaim target: the step takes everything its category can give (the refusal passes).
 WHOLE_CATEGORY = 2**31 - 1
 # The owner's order (7A, 09.10.2026), sized step by step: superseded host rows, then bodies already shown, oldest
@@ -196,6 +202,17 @@ def reply_allowance_tokens(
     if owner_nano:
         return min(ceiling, max(floor, OWNER_NANO_TARGET_TOKENS - int(input_tokens)))
     return ceiling
+
+
+def wire_frame_room(raw: int, complete: int, *, mode: str, preferred: str, reserve: int, window: int, record: Any,
+                    admitted: bool, output_reserve: int, ratio: float) -> int:
+    """What a wire frame leaves once its reply is priced (``reply_allowance_tokens``), for comparing frames: a walk's
+    ``raw`` estimate prices the reply, the ``complete`` request is charged; an input-only limit does not pay for it."""
+    reply = reply_allowance_tokens(caller_max_tokens=output_reserve, nano=mode == "nano", owner_nano=preferred == "nano",
+                                   input_tokens=math.ceil(raw * ratio), raw_input_tokens=raw, window_tokens=window,
+                                   window_record=record)
+    room = record.input_room(reply, under_way=admitted) if record else None
+    return (window - max(reserve, reply) if room is None else room) - math.ceil(complete * ratio)
 
 
 def main_reply_ceiling(reserve: int, proven_maximum: int, total_known: bool) -> int:

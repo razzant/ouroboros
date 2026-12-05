@@ -53,7 +53,7 @@ def _fresh(drive, *repos, owner="task-a"):
         review_ledger.write_record(drive, {
             "record_id": review_ledger.new_record_id(), "state": "settled", "surface": "preflight",
             "ts": "2026-09-28T00:00:00+00:00", "task_id": owner, "verdict": {"aggregate": "PASS"},
-            "subject": {"root": str(repo)}, "rows": []})
+            "subject": {"root": str(repo), "capture_started_at": "2026-09-28T00:00:00+00:00"}, "rows": []})
 
 
 def _reviewed(drive, repo, *, attempt=1):
@@ -485,16 +485,17 @@ def _git_checkout(tmp_path, name):
     return repo
 
 
-def _tree_look(drive, repo):
-    """The checkout's preflight look bound to its live tree, stamped when written."""
+def _tree_look(drive, repo, *, kind="worktree", tree=""):
+    """The checkout's preflight look bound to the tree it read (by default its live worktree), stamped when written."""
     from supervisor.update_candidate import worktree_snapshot_tree
 
-    tree, error = worktree_snapshot_tree("HEAD", cwd=str(repo))
-    assert tree and not error, error
+    if not tree:
+        tree, error = worktree_snapshot_tree("HEAD", cwd=str(repo))
+        assert tree and not error, error
     review_ledger.write_record(drive, {
         "record_id": review_ledger.new_record_id(), "state": "settled", "surface": "preflight",
-        "task_id": "task-look", "verdict": {"aggregate": "PASS"},
-        "subject": {"root": str(repo), "tree_sha": tree}, "rows": []})
+        "task_id": "task-look", "verdict": {"aggregate": "PASS"}, "rows": [],
+        "subject": {"root": str(repo), "kind": kind, "tree_sha": tree, "capture_started_at": review_ledger.utc_now_iso()}})
 
 
 def _mutate(drive, repo, task_id, text):
@@ -552,6 +553,31 @@ def test_restored_bytes_stay_marked_while_an_unrecorded_round_trip_reads_fresh(t
     _tree_look(drive, b)
     assert _status(drive, b, "task-reader")["latest_advisory_status"] == "fresh"
     assert _status(drive, a, "task-reader")["stale_task_id"] == "task-a"
+
+
+@pytest.mark.parametrize("kind", ["index", "base..head"])
+def test_an_index_or_range_look_never_reads_a_differing_worktree_as_moved(tmp_path, kind):
+    """``review_change`` also takes an ``index`` or ``base..head`` preflight, whose tree is the staged index or the
+    head commit: an unstaged edit already there when it was read differs from it without moving since. Freshness is
+    then unknown and says why; the same tree reads fresh, and a recorded mutation after the look still stales it."""
+    import subprocess
+
+    drive, repo = _drive(tmp_path), _git_checkout(tmp_path, "a")
+    (repo / "tracked.py").write_text("x = 2\n", encoding="utf-8")  # unstaged when the look reads
+    command = ["git", "rev-parse", "HEAD^{tree}"] if kind == "base..head" else ["git", "write-tree"]
+    tree = subprocess.run(command, cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    _tree_look(drive, repo, kind=kind, tree=tree)
+    differs = _status(drive, repo, "task-reader")
+    assert (differs["latest_advisory_status"], differs["stale_from_edit"], differs["stale_from_edit_ts"]) == (
+        "unknown", False, None)
+    assert (differs["preflight"]["tree_moved"], differs["preflight"]["freshness_gap"]) == (
+        False, f"the live worktree is not the {kind} tree this look read")
+    (repo / "tracked.py").write_text("x = 1\n", encoding="utf-8")  # the tree the look read, outside any tool
+    assert _status(drive, repo, "task-reader")["latest_advisory_status"] == "fresh"
+    _mutate(drive, repo, "task-a", "x = 3\n")
+    stale = _status(drive, repo, "task-reader")
+    assert (stale["latest_advisory_status"], stale["stale_task_id"], stale["preflight"]["tree_moved"]) == (
+        "stale", "task-a", False)
 
 
 @pytest.mark.parametrize("settle", ["commit", "new_look"])

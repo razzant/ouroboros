@@ -477,9 +477,9 @@ def look_saved(page, url, task_id, theme, tag, evidence):
     page.screenshot(path=str(evidence / f"saved-{tag}.png"))
     body.locator("dt", has_text=re.compile(r"^Participant inflight room$")).evaluate("el => el.scrollIntoView({block: 'center'})")
     page.screenshot(path=str(evidence / f"saved-rows-{tag}.png"))
-    seats = tuple(f"{seat} (synthetic/{seat})" for seat in SAVED)
+    seats = tuple(f"{seat} (" for seat in SAVED)
     view = {"theme": theme, "tag": tag, **seen, "facts": rows, "room_rows": room_rows(rows),
-            "seat_lines": {label: value for label, value, _color in rows if label in seats},
+            "seat_lines": {label: value for label, value, _color in rows if label.startswith(seats)},
             "saved_colors": sorted({color for label, _value, color in rows if label.startswith(("Participant unknown", "Participant inflight"))}),
             "overflow": card.evaluate("el => el.scrollWidth > el.clientWidth + 1") or page.evaluate(
                 "document.documentElement.scrollWidth > window.innerWidth + 1") or body.evaluate("el => el.scrollWidth > el.clientWidth + 1")}
@@ -502,8 +502,11 @@ def check_saved(view, ask, real_rooms):
     for seat in ("unknown", "inflight"):
         assert shown[f"Participant {seat} room"] == f"{prepared} · {MAY_NOT_HAVE_GONE}", shown
     status = {label: value for label, value, _color in view["facts"] if label in {f"Participant {seat}" for seat in SAVED}}
-    assert status == {f"Participant {seat}": f"status={facts['status']} · model=synthetic/{seat}" for seat, facts in SAVED.items()}, status
-    assert view["seat_lines"]["nosend (synthetic/nosend)"] == f"not sent — {SAVED['nosend']['not_dispatched_reason']}", view["seat_lines"]
+    assert status == {f"Participant {seat}": (
+        f"status={facts['status']} · observed_model=not reported · saved_label=synthetic/{seat}")
+        for seat, facts in SAVED.items()}, status
+    assert view["seat_lines"]["nosend (model not reported, saved label synthetic/nosend)"] == (
+        f"not sent — {SAVED['nosend']['not_dispatched_reason']}"), view["seat_lines"]
     assert not view["errors"].unexpected(), view["errors"].report()
     assert not view["overflow"] and view["facts_same_after_reload"], view
 

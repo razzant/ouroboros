@@ -353,6 +353,8 @@ def bind_execution_receipts(
 ) -> tuple[list[dict], list[str], list[dict]]:
     """Bind configured, dispatched and observed facts for every reviewer slot (``task_id``: the review's task,
     whose call records hold every seat's receipts, the packs reader's cost hint)."""
+    from ouroboros.review_execution_projection import api_reply_model
+
     requested: dict[tuple[str, str], dict] = {}
     for row in resolved_config.get("pool_slots") or []:
         requested[("pool", str(row.get("slot_id") or ""))] = dict(row)
@@ -413,7 +415,8 @@ def bind_execution_receipts(
             "agent_session" if delegated_route or provider == "claudexor"
             else "api_chat" if provider else ""
         )
-        observed_model = str(usage.get("resolved_model") or "")
+        response_target = str(usage.get("resolved_model") or "")
+        observed_model = api_reply_model(usage) if "api_chat" in (expected_kind, observed_kind) else response_target
         settlement = usage.get("settlement")
         settlement = dict(settlement) if isinstance(settlement, dict) else None
         observed = {
@@ -437,6 +440,7 @@ def bind_execution_receipts(
             "surface": surface, "slot_id": slot_id, "actor_status": status,
             "configured": row, "dispatched": dispatched, "observed": observed,
             "model_verification": "not_requested", "capability_delta": deltas,
+            **({"api_response_target": response_target or None} if expected_kind == "api_chat" else {}),
         }
         receipts.append(receipt)
 
@@ -480,12 +484,12 @@ def bind_execution_receipts(
                 f"route_kind_mismatch:{surface}:{slot_id}:"
                 f"{expected_kind}->{observed_kind or 'absent'}"
             )
-        if not observed_model:
+        if not response_target:
             mismatches.append(f"model_absent:{surface}:{slot_id}")
         if expected_kind == "agent_session":
             _session_evidence(
                 surface=surface, slot_id=slot_id, route=route, status=status,
-                observed_model=observed_model, usage=usage, transcript=transcript,
+                observed_model=response_target, usage=usage, transcript=transcript,
                 deltas=deltas, receipt=receipt, mismatches=mismatches,
             )
         elif expected_kind == "api_chat":
@@ -497,13 +501,19 @@ def bind_execution_receipts(
                     f"provider_mismatch:{surface}:{slot_id}:"
                     f"{expected_provider}->{provider or 'absent'}"
                 )
-            if observed_model and _api_model_identity(expected_target) != _api_model_identity(observed_model):
+            # This lane binds the configured and response-receipt targets; a missing answer label is
+            # not a routing failure. Keep contradictions about that target even if the reply names a model.
+            expected_identity = _api_model_identity(expected_target)
+            if response_target and expected_identity != _api_model_identity(response_target):
                 mismatches.append(
-                    f"model_mismatch:{surface}:{slot_id}:{expected_target}->{observed_model}"
+                    f"model_mismatch:{surface}:{slot_id}:{expected_target}->{response_target}"
                 )
                 receipt["model_verification"] = "mismatch"
-            elif observed_model:
-                receipt["model_verification"] = "exact"
+            elif response_target:
+                receipt["model_verification"] = (
+                    "not_reported" if not observed_model else
+                    "exact" if expected_identity == _api_model_identity(observed_model) else "reported_different"
+                )
         applied_effort = str(usage.get("applied_effort") or "")
         if applied_effort and applied_effort != str(row.get("effort") or ""):
             mismatches.append(

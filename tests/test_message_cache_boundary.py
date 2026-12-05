@@ -24,7 +24,7 @@ from ouroboros.context_fit import seal_task_transcript
 from ouroboros.context_source_view import _obsolete_host_rows
 from ouroboros.llm import LLMClient
 from ouroboros.llm_claudexor import _request as claudexor_request
-from ouroboros.llm_messages import SHARED_HEAD_KEY, STABLE_PREFIX_BLOCKS_KEY
+from ouroboros.llm_messages import COMMON_HEAD_KEY, SHARED_HEAD_KEY, STABLE_PREFIX_BLOCKS_KEY, whole_system_blocks
 from ouroboros.loop_messages import CONTEXT_FACTS_NAME
 from ouroboros.send_clock import CLOCK_ROW_NAME
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record, read_tool_result_record
@@ -59,14 +59,17 @@ _DIRECT = {"openai": {"provider": "openai", "resolved_model": "gpt-5.5", "usage_
                                  "supports_openrouter_extensions": False, "supports_generation_cost": False}}
 
 
-def _system(book: bool, whole_story: bool | None = None) -> dict:
-    """``whole_story`` given: resident memory declares its shared head, "identity and ", as the context builder does."""
+def _system(book: bool, whole_story: bool | None = None, common: str = "") -> dict:
+    """``whole_story`` given: resident memory declares its shared head, "identity and ", as the context builder does;
+    ``common`` given: the changing block declares that opening of it as every work's own."""
     stable = ["governance " * 900, *(["## DEVELOPMENT.md\nrules"] if book else []), "identity and story"]
     system = {"role": "system", STABLE_PREFIX_BLOCKS_KEY: len(stable), "content": [
         *({"type": "text", "text": text, "cache_control": {"type": "ephemeral"}} for text in stable),
         {"type": "text", "text": "runtime facts"}]}
     if whole_story is not None:
         system["content"][-2][SHARED_HEAD_KEY] = {"chars": len("identity and "), "story_whole": whole_story}
+    if common:
+        system["content"][-1][COMMON_HEAD_KEY] = {"chars": len(common)}
     return system
 
 
@@ -104,11 +107,13 @@ def _unmarked(messages: list) -> list:
     return [{key: value for key, value in m.items() if key != "cache_control"} for m in messages]
 
 
-def _payload(lane: str, messages: list, monkeypatch) -> dict:
+def _payload(lane: str, messages: list, monkeypatch, layout: dict | None = None) -> dict:
+    """The request ``lane`` itself builds; ``layout`` takes the shape its sender recorded for the send."""
     client = LLMClient(api_key="unused")
     if lane == "anthropic":
         payload, usage = _send_direct_anthropic(monkeypatch, messages, _TOOLS)  # the JSON requests posts
         assert usage.get("prompt_cache_breakpoints_reduced") is None
+        (layout if layout is not None else {}).update(usage.get("wire_layout") or {})
         return payload
     if lane == "claudexor":
         return claudexor_request({"source": "codex", "resolved_model": "model"}, messages, None,
@@ -122,6 +127,7 @@ def _payload(lane: str, messages: list, monkeypatch) -> dict:
                                           skip_capability_fetch=True)
     client._normalize_payload_cache_ttl(target, payload)
     assert client._cache_breakpoint_tls.pending is None
+    (layout if layout is not None else {}).update(target.get("wire_layout") or {})
     return payload
 
 
@@ -298,10 +304,40 @@ def test_user_send_copy_block_shapes_survive_boundary_moves_without_changing_cal
                 if isinstance(m.get("content"), list) else m for m in rows]
     for previous, current in zip(snapshots, snapshots[1:]):
         assert without_markers(current["messages"][:len(previous["messages"])]) == without_markers(previous["messages"])
-    # No semantic/canonical wrapping, and no change to an independent review caller.
+    # No semantic/canonical wrapping, and no change to an independent review caller, whose prompt declares no start.
     assert _unmarked(messages[:len(originals)]) == originals
-    unsealed = _payload("openrouter-anthropic", originals, None)
+    caller = [{key: value for key, value in originals[0].items() if key != STABLE_PREFIX_BLOCKS_KEY}, *originals[1:]]
+    unsealed = _payload("openrouter-anthropic", caller, None)
     assert unsealed["messages"][-1]["content"] == "host facts"
+
+
+def _without_marks(rows):
+    return [{**m, "content": [{k: v for k, v in b.items() if k != "cache_control"} for b in m["content"]]}
+            if isinstance(m.get("content"), list) else m for m in rows]
+
+
+@pytest.mark.parametrize("lane", ["openrouter-anthropic", "openai-compatible"])
+def test_a_request_without_the_rolling_mark_keeps_the_transcripts_row_shapes(monkeypatch, lane):
+    """A size-refused retry with no room for another round goes out without the rolling mark
+    (``loop_messages.seal_refused_retry``, its attempt naming ``bare_retry``). Its rows keep the shape the marked
+    requests gave them, so neither that retry nor the request after it sends an unchanged row in another form
+    (review r1, A1). Any other request without a mark sends what it sent before, a declared start or not."""
+    from ouroboros.usage_accounting import bind_physical_attempt_context
+    from tests.test_prefix_attempt_fact import _physical
+
+    messages = [_system(False), {"role": "user", "content": "owner words"}, {"role": "assistant", "content": "ACK"},
+                {"role": "user", "content": "host facts"}]
+    seal_task_transcript(messages)
+    marked = _payload(lane, messages, monkeypatch)
+    for row in messages:
+        row.pop("cache_control", None)
+    with bind_physical_attempt_context(_physical(prefix={"departs": "append", "bare_retry": True})):
+        bare = _payload(lane, messages, monkeypatch)
+    assert _without_marks(bare["messages"]) == _without_marks(marked["messages"])
+    assert isinstance(bare["messages"][-1]["content"], list)
+    caller = [{key: value for key, value in messages[0].items() if key != STABLE_PREFIX_BLOCKS_KEY}, *messages[1:]]
+    assert _payload(lane, caller, monkeypatch)["messages"][-1]["content"] == "host facts"
+    assert _payload(lane, messages, monkeypatch)["messages"][1:] == _payload(lane, caller, monkeypatch)["messages"][1:]
 
 
 @pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
@@ -310,9 +346,10 @@ def test_user_send_copy_block_shapes_survive_boundary_moves_without_changing_cal
     ("unsealed", False), ("unsealed-head", False), ("empty-tail", False), ("undeclared", False), ("all-stable", False),
 ])
 def test_system_context_endpoint_respects_declared_budget_and_uncached_inputs(monkeypatch, lane, shape, expected):
-    """The allocator changes cache metadata and never the input's bytes. Where C takes the spare breakpoint and
-    resident memory declares its shared head, that block goes as its head and its story and keeps its one breakpoint
-    where another work still agrees with it: the head's end for a narrowed story, its own end for a whole one."""
+    """The allocator changes cache metadata and never the input's bytes. C takes the spare breakpoint beside the
+    transcript's own. Where resident memory declares its shared head, that block goes as its head and its story and
+    keeps its one breakpoint where another work still agrees with it, whether or not this request marks its transcript:
+    the head's end for a narrowed story, its own end for a whole one."""
     declares = {"head": False, "whole-story": True, "handbook-head": False, "unsealed-head": False}.get(shape)
     messages = [_system(shape.startswith("handbook"), declares), {"role": "user", "content": "task"}]
     if shape == "empty-tail":
@@ -326,7 +363,7 @@ def test_system_context_endpoint_respects_declared_budget_and_uncached_inputs(mo
     original = copy.deepcopy(messages)
     actual = _payload(lane, messages, monkeypatch)
     with monkeypatch.context() as baseline:
-        baseline.setattr(LLMClient, "_cache_declared_system_context", lambda *_a: None)
+        baseline.setattr(LLMClient, "_cache_declared_system_context", lambda *_a: {})
         before = _payload(lane, messages, monkeypatch)
 
     def strip_marks(value):
@@ -345,18 +382,155 @@ def test_system_context_endpoint_respects_declared_budget_and_uncached_inputs(mo
     leaked = SHARED_HEAD_KEY in json.dumps(actual)  # a bare bool: a failure must not draw the whole payload
     assert not leaked, "the declaration is the host's own"
     system = actual.get("system", actual["messages"][0].get("content"))
-    if shape in {"head", "whole-story"}:
+    split = shape in {"head", "whole-story", "unsealed-head"}
+    if split:
         assert [block["text"] for block in system] == ["governance " * 900, "identity and ", "story", "runtime facts"]
-        assert ["cache_control" in block for block in system] == [True, shape == "head", shape == "whole-story", True]
-        assert len(LLMClient._payload_cache_breakpoints(actual)) == LLMClient._MAX_CACHE_BREAKPOINTS
+        assert ["cache_control" in block for block in system] == [True, shape != "whole-story", shape == "whole-story",
+                                                                  expected]
+        assert len(LLMClient._payload_cache_breakpoints(actual)) == len(LLMClient._payload_cache_breakpoints(before)) + (
+            0 if "cache_control" in before["tools"][-1] else expected)  # C takes the slot the tool list would
     else:
         assert strip_marks(actual) == strip_marks(before), "and every block boundary stays where it was"
     tail = next((b for b in system if b.get("text") == "runtime facts"), {})
     assert ("cache_control" in tail) == expected
     assert len(LLMClient._payload_cache_breakpoints(actual)) <= LLMClient._MAX_CACHE_BREAKPOINTS
     assert _marked_texts(actual) == _marked_texts(before), "rolling survives"
-    if not expected:
+    if not expected and not split:
         assert actual == before
+
+
+_GOVERNANCE = "governance " * 900
+_OPENING_FIRST = [_GOVERNANCE, "identity and ", "runtime ", "story", "facts"]
+
+
+@pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
+@pytest.mark.parametrize("shape,marked", [
+    ("first", (0, 1, 4)), ("later", (0, 2, 4)), ("first-unsealed", (0, 1)), ("later-unsealed", (0, 2)),
+    ("whole-story", None), ("handbook", None), ("all-of-it", None), ("blank", None),
+])
+def test_the_opening_every_work_repeats_goes_before_a_narrowed_story(monkeypatch, lane, shape, marked):
+    """A story narrowed for one work is seldom another's, so the changing block's declared opening is sent before it:
+    a new work's start then reads another's through that opening. The shared breakpoint stands at the shared head on a
+    work's first request, which another start still reads after the opening was rewritten, and at the opening's end on
+    every later one. Only a send's order and marks move: each block's text is whole again where the send recorded its
+    parts. A whole story, a separate handbook and a declaration that leaves nothing to move keep the canonical order."""
+    common = {"all-of-it": "runtime facts", "blank": " "}.get(shape, "runtime ")
+    system = _system(shape == "handbook", shape == "whole-story", common)
+    if shape == "blank":
+        system["content"][-1]["text"] = " runtime facts"
+    messages = [system, {"role": "user", "content": "task"}]
+    if shape.startswith("later"):
+        messages += [{"role": "assistant", "content": "answer"}, {"role": "user", "content": "next"}]
+    if not shape.endswith("unsealed"):
+        seal_task_transcript(messages)
+    original, layout = copy.deepcopy(messages), {}
+    payload = _payload(lane, messages, monkeypatch, layout)
+    assert messages == original, "canonical messages and their declarations stay intact"
+    leaked = COMMON_HEAD_KEY in json.dumps(payload)
+    assert not leaked, "the declaration is the host's own"
+    sent = payload.get("system", payload["messages"][0].get("content"))
+    assert len(LLMClient._payload_cache_breakpoints(payload)) <= LLMClient._MAX_CACHE_BREAKPOINTS
+    assert [block["text"] for block in whole_system_blocks(sent, layout.get("system_parts"))] == [
+        block["text"] for block in original[0]["content"]], "every block is whole where the send recorded its parts"
+    if marked is None:
+        messages[0]["content"][-1].pop(COMMON_HEAD_KEY)
+        assert _payload(lane, messages, monkeypatch) == payload, "nothing moves"
+        return
+    assert [block["text"] for block in sent] == _OPENING_FIRST
+    assert tuple(at for at, block in enumerate(sent) if "cache_control" in block) == marked
+    assert layout["system_parts"] == [[0], [1, 3], [2, 4]]
+
+
+@pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
+@pytest.mark.parametrize("departs,answered,marked", [
+    ("append", False, (0, 2, 4)), ("route", True, (0, 1, 4)), ("first", False, (0, 1, 4)),
+    ("unrecorded", True, (0, 2, 4)), (None, True, (0, 2, 4)), (None, False, (0, 1, 4)),
+], ids=["a_first_reply_spent_without_text", "another_routes_answers_in_view", "a_works_first_request",
+        "a_record_a_checkpoint_let_go", "a_send_without_mains_record", "a_send_without_mains_record_or_an_answer"])
+def test_the_routes_own_record_tells_a_first_request_from_a_later_one(monkeypatch, lane, departs, answered, marked):
+    """Whether this work's route already read a request is the host's own record of its answered sends on that route
+    (``transcript_prefix.attempt_prefix_fact``'s ``departs``, bound with Main's attempt), never whether an answer
+    stands in view: a first reply spent without text leaves a notice there, and a route entered later inherits the
+    other's answers (review r1, A0). A send without that record, or one it no longer holds, reads the transcript."""
+    from ouroboros.usage_accounting import bind_physical_attempt_context
+    from tests.test_prefix_attempt_fact import _physical
+
+    messages = [_system(False, False, "runtime "), {"role": "user", "content": "task"},
+                {"role": "assistant", "content": "answer"} if answered else {"role": "user", "content": "[reply spent]"},
+                {"role": "user", "content": "next"}]
+    seal_task_transcript(messages)
+    with bind_physical_attempt_context(_physical(prefix={"departs": departs}) if departs else None):
+        payload = _payload(lane, messages, monkeypatch)
+    sent = payload.get("system", payload["messages"][0].get("content"))
+    assert [block["text"] for block in sent] == _OPENING_FIRST
+    assert tuple(at for at, block in enumerate(sent) if "cache_control" in block) == marked
+
+
+@pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
+@pytest.mark.parametrize("handbook", [False, True], ids=["the_end_of_the_system_part", "a_separate_handbook"])
+def test_a_retry_that_buys_no_entry_keeps_only_the_marks_other_works_read(monkeypatch, lane, handbook):
+    """C goes beside the rolling row. A size-refused retry with no room for another round marks no row
+    (``loop_messages.seal_refused_retry``), so it carries neither: it buys no entry and reads none by a mark of its own.
+    The shared breakpoints stay. A separate handbook keeps its spare breakpoint: no C there either."""
+    from ouroboros.usage_accounting import bind_physical_attempt_context
+    from tests.test_prefix_attempt_fact import _physical
+
+    def send(messages, prefix):
+        original = copy.deepcopy(messages)
+        with bind_physical_attempt_context(_physical(prefix=prefix)):
+            payload = _payload(lane, messages, monkeypatch)
+        assert messages == original and len(LLMClient._payload_cache_breakpoints(payload)) <= LLMClient._MAX_CACHE_BREAKPOINTS
+        system = payload.get("system", payload["messages"][0].get("content"))
+        assert all("cache_control" in block for block in system[:-1]), "the parts other works read keep their marks"
+        return {part for part, at in (("system", "cache_control" in system[-1]), ("messages", _marked_texts(payload))) if at}
+
+    messages = [_system(handbook), {"role": "user", "content": "task"},
+                {"role": "assistant", "content": "answer"}, {"role": "user", "content": "next"}]
+    seal_task_transcript(messages)
+    assert send(messages, {"departs": "append"}) == ({"messages"} if handbook else {"system", "messages"})
+    for row in messages:
+        row.pop("cache_control", None)
+    assert send(messages, {"departs": "append", "bare_retry": True}) == set()
+
+
+@pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic", "openai-compatible"])
+def test_a_send_laid_out_for_its_cache_is_the_same_request(monkeypatch, lane):
+    """The request a route sends with the layout against the one it sends without: every row after the system text,
+    its role, its call and result links, its signed or provider-native blocks and the tool list are the same bytes, and
+    the system text is the same blocks once the moved ones are put back. A route with no such layout sends what it
+    sent before the declarations existed."""
+    from ouroboros.anthropic_native_custody import anthropic_replay_scope, retain_native_assistant_content
+    from tests.test_anthropic_native_custody import _canonical_message, _raw_content, _tool_results
+    from tests.test_reasoning_binding import signed
+
+    answer = {**_canonical_message(), "reasoning_details": [signed("thought")]}
+    if lane == "anthropic":
+        answer = retain_native_assistant_content(
+            {key: value for key, value in _canonical_message().items() if not key.startswith("_")}, _raw_content(),
+            LLMClient(api_key="unused")._resolve_remote_target("anthropic::claude-sonnet-4.6"))
+    messages = [_system(False, whole_story=False, common="runtime "), {"role": "user", "content": "task"}, answer,
+                *_tool_results(), {"role": "user", "content": "and the rest"}]
+    seal_task_transcript(messages)
+    layout = {}
+    with anthropic_replay_scope():
+        sent = _payload(lane, messages, monkeypatch, layout)
+        with monkeypatch.context() as plain:
+            plain.setattr(LLMClient, "_cache_declared_system_context", lambda *_a: {})
+            before = _payload(lane, messages, plain)
+    if lane == "openai-compatible":
+        undeclared = [_system(False), *messages[1:]]
+        assert sent == before == _payload(lane, undeclared, monkeypatch) and not layout
+        return
+    rows = [payload["messages"][payload["messages"][0]["role"] == "system":] for payload in (sent, before)]
+    signature = "sig-A" if lane == "anthropic" else "sig-thought"
+    assert rows[0] == rows[1] and signature in json.dumps(rows[0]), "the signed block is replayed as it was received"
+    assert {key: value for key, value in sent.items() if key not in {"messages", "system", "tools"}} == {
+        key: value for key, value in before.items() if key not in {"messages", "system", "tools"}}
+    assert [{k: v for k, v in tool.items() if k != "cache_control"} for tool in sent["tools"]] == [
+        {k: v for k, v in tool.items() if k != "cache_control"} for tool in before["tools"]]
+    blocks = [payload.get("system", payload["messages"][0].get("content")) for payload in (sent, before)]
+    assert [b["text"] for b in whole_system_blocks(blocks[0], layout["system_parts"])] == [b["text"] for b in blocks[1]]
+    assert [b["text"] for b in blocks[0]] == _OPENING_FIRST
 
 
 @pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])
@@ -389,6 +563,6 @@ def test_other_lanes_never_reallocate_system_context_cache_markers(monkeypatch, 
         raise AssertionError("Anthropic-only cache projection reached another route")
     monkeypatch.setattr(LLMClient, "_cache_declared_system_context", forbidden)
     assert _payload(lane, messages, monkeypatch) == before
-    declared = [_system(False, whole_story=False), {"role": "user", "content": "task"}]
+    declared = [_system(False, whole_story=False, common="runtime "), {"role": "user", "content": "task"}]
     seal_task_transcript(declared)
-    assert _payload(lane, declared, monkeypatch) == before, "resident memory's declaration reaches no other wire"
+    assert _payload(lane, declared, monkeypatch) == before, "no declaration reaches another wire"

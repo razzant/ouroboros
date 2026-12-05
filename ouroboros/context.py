@@ -698,29 +698,18 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         # Absent when none exists, so an ordinary Runtime block stays byte-identical.
         if candidates := body_candidate.context_fact(str(task.get("root_task_id") or task.get("id") or "")):
             runtime_data["body_candidates"] = candidates
-    out = ""
-    if declared:
-        return runtime_host_section(runtime_data)
-    try:
-        from ouroboros.task_tree_ledger import tree_ledger_tail_digest
+    try:  # the tree's holds bind a declared-input helper too, which is not shown its notes
+        from ouroboros.task_tree_ledger import TREE_NOTES_HEADING, tree_ledger_tail
         _root_id = str(task.get("root_task_id") or task.get("id") or "")
         from ouroboros.tool_access import canonical_data_root
         _tree_root = canonical_data_root(ctx) if ctx is not None else canonical_root.resolve(strict=False)
-        _tree_digest = tree_ledger_tail_digest(
-            _root_id, limit=40, data_root=_tree_root,
-        ) if _root_id else ""
-        if _tree_digest:
-            out += (
-                "\n\n## Task-tree coordination ledger (shared swarm blackboard)\n\n"
-                "Shared across this task tree via tree_note/tree_read. Before fanning out "
-                "INTERDEPENDENT children, publish the shared frame (contract/decision/fact); "
-                "children build against it and raise blocker/question/interface_contract or exact-hash "
-                "review_requested beacons for attention (interface_contract when the shared seam/contract must change).\n\n"
-                + _tree_digest
-            )
-    except Exception:
+        notes, binds = tree_ledger_tail(_root_id, limit=40, data_root=_tree_root) if _root_id else ((), ())
+    except Exception:  # what is not known of them never reads as what it was
         log.debug("Failed to inject task-tree ledger digest", exc_info=True)
-    return runtime_host_section(runtime_data, out)
+        notes, binds = (), (f"unread at {runtime_data['context_captured_at']}",)
+    if declared or not notes:
+        return runtime_host_section(runtime_data, binds=binds)
+    return runtime_host_section(runtime_data, TREE_NOTES_HEADING + "\n".join(notes), binds=binds, notes=notes)
 
 
 def _fresh_reply_owner(task: dict, metadata: dict, root: Any) -> Any:
@@ -747,7 +736,7 @@ from ouroboros.context_sections import (  # noqa: E402,F401 — existing public 
     _SHARED_UNDERSTANDING_GAP,
 )
 from ouroboros.context_sections import revision_line  # noqa: E402
-from ouroboros.section_floor import HostSection, capture_sections, labelled_section  # noqa: E402
+from ouroboros.section_floor import HostSection, capture_sections, labelled_section, report_text  # noqa: E402
 
 
 _SECTION_BUDGETS = {"scratchpad": SCRATCHPAD_SECTION_BUDGET_CHARS, "identity": 80_000, "registry": 30_000,
@@ -1081,7 +1070,7 @@ def _capture_context_core(
     if always_on := always_in_context_section(skills or []):  # a failure (empty, or None) is no skills here
         semi_stable_parts.append(HostSection("always_on_skills", always_on))  # skills the request carries (max_room_fact)
     from ouroboros.safety_config import owner_rules_section
-    semi_stable_parts.append(owner_rules_section())  # the Supervisor's read, for every focus and child
+    semi_stable_parts.append(report_text(owner_rules_section(), "owner_rules"))  # the Supervisor's read, for every focus and child
     # Knowledge leads the changing block (its edits never cost the cached story) and rides whole
     # only where the view holds it; a child or nanny starts with its outline (every note by address
     # and title) and meets the whole index with its first accepted delegation (delegation_knowledge_index).
@@ -1123,16 +1112,16 @@ def _capture_context_core(
     # A shelf that could not be listed names no omission (its outline names the gap); it is never listed twice.
     omitted = held_notes.claimed_topics(canonical_root, names, global_knowledge.get("inventory", ())) if declared else ()
     dynamic_parts = [*world]  # WORLD rides the changing block after its declared head, never the local system message
-    dynamic_parts += [declared_receipt_section(task, omitted)] if declared else [health_section] if health_section else []
-    dynamic_parts.extend(review_activity)
+    dynamic_parts += ([declared_receipt_section(task, omitted)] if declared else
+                      [report_text(health_section, "health")] if health_section else [])
+    dynamic_parts.extend(report_text(text, "review_activity") for text in review_activity)
     try:
         from ouroboros.subagent_runtime import review_records_block, subagent_supervision_fact_line
         from ouroboros.subagent_metrics import fact_line
-        dynamic_parts.extend(filter(None, (
-            timed("review_records", review_records_block, drive_root=canonical_root, task_id=str(task.get("id") or "")),
-            subagent_supervision_fact_line(task, ctx=ctx, catalog=subagent_catalog),
-            fact_line(task, drive_root=canonical_root),
-        )))
+        dynamic_parts.extend(report_text(text, family) for family, text in (
+            ("review_records", timed("review_records", review_records_block, drive_root=canonical_root, task_id=str(task.get("id") or ""))),
+            ("helper_facts", subagent_supervision_fact_line(task, ctx=ctx, catalog=subagent_catalog)),
+            ("helper_facts", fact_line(task, drive_root=canonical_root))) if text)
     except Exception:
         log.warning("Failed to build the Review records block", exc_info=True)
     if not declared:
@@ -1180,16 +1169,11 @@ def _capture_context_core(
     elif not declared:  # shared review history is a declared request's named omission
         try:
             from ouroboros.context_sections import review_status_host_section
-            from ouroboros.review_state import load_state, make_repo_key
-            advisory_state = load_state(canonical_root)
-            if advisory_state.latest_attempt() or advisory_state.earlier_open_obligations(
-                    make_repo_key(pathlib.Path(env.repo_dir))):
-                advisory_section = review_status_host_section(
-                    advisory_state,
-                    repo_dir=pathlib.Path(env.repo_dir), drive_root=canonical_root,
-                )
-                if advisory_section:
-                    dynamic_parts.append(advisory_section)
+            from ouroboros.review_state import load_state
+            advisory_section = review_status_host_section(load_state(canonical_root), pathlib.Path(env.repo_dir),
+                                                          canonical_root, execution_root=pathlib.Path(env.drive_root))
+            if advisory_section:
+                dynamic_parts.append(advisory_section)
         except Exception:
             log.debug("Failed to build advisory review status section", exc_info=True)
 

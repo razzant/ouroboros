@@ -402,14 +402,6 @@ def settings_receipt(changes: dict | None) -> dict:
     return {"receipt": "unavailable"}
 
 
-def merged_changes(changes: dict | None, followup: dict | None) -> dict | None:
-    """One receipt for a save and its own follow-up write: the save's old side, the follow-up's new side."""
-    if changes is None or followup is None:
-        return None
-    return {**changes, **{key: {**change, **{side: changes[key][side] for side in ("old", "old_absent")
-                                            if side in changes.get(key, ())}} for key, change in followup.items()}}
-
-
 def record_settings_change(request: Request | None, changes: Optional[Dict[str, Dict[str, Any]]], *,
                            origin: Dict[str, str] | None = None) -> None:
     """Record one committed settings write: the writer's receipt, never a second reading of the file.
@@ -648,6 +640,15 @@ def settings_roster_error(raw: Any, stored: dict, body: dict) -> str:
     return ""
 
 
+def settings_writer_fields(body):
+    """Separate the recipient answer in a write envelope from the settings decision it accompanies."""
+    from ouroboros.remote_recipients import CONFIRMATION_FIELD
+
+    if isinstance(body, dict) and CONFIRMATION_FIELD in body:
+        return {key: value for key, value in body.items() if key != CONFIRMATION_FIELD}
+    return body
+
+
 def settings_unset_keys(body: dict) -> tuple[str, ...]:
     """Undo may restore omission only for ordinary, non-secret settings; never owner controls."""
     from ouroboros.config import SETTINGS_DEFAULTS, ENDPOINT_AUTHORED_SETTINGS, ENDPOINT_WRITTEN_SETTINGS
@@ -798,6 +799,7 @@ def _owner_write_settings(
     if_unchanged: Optional[dict] = None,
     unset: Sequence[str] = (),
     receipt_choices: Sequence[str] = (),
+    commit_if_current: Optional[Callable[[Callable[[], None]], bool]] = None,
     drive_root: Optional[pathlib.Path] = None,
 ) -> Optional[Dict[str, Dict[str, Any]]]:
     """Write owner-controlled settings without applying the runtime-mode ratchet; returns the receipt.
@@ -825,7 +827,7 @@ def _owner_write_settings(
         precondition=precondition,
         boundary=boundary,
         whole_document=True, expected_digest=expected_digest, if_unchanged=if_unchanged, unset=unset,
-        drive_root=drive_root, receipt_choices=receipt_choices,
+        commit_if_current=commit_if_current, drive_root=drive_root, receipt_choices=receipt_choices,
     )
 
 
@@ -1083,8 +1085,8 @@ __all__ = [
     "SettingsDocumentUnreadable",
     "SettingsLockUnavailable",
     "SettingsPreconditionFailed", "SettingsChangedElsewhere",
-    "OWNER_SETTING_WRITERS", "CONNECTION_CONDITION", "connection_revision", "connection_revisions", "setting_tokens", "settings_receipt", "merged_changes", "settings_read_view", "settings_in_place_of",
-    "project_settings_changes", "settings_unset_keys", "settings_roster_error", "settings_write_refusal",
+    "OWNER_SETTING_WRITERS", "CONNECTION_CONDITION", "connection_revision", "connection_revisions", "setting_tokens", "settings_receipt", "settings_read_view", "settings_in_place_of",
+    "project_settings_changes", "settings_writer_fields", "settings_unset_keys", "settings_roster_error", "settings_write_refusal",
     "UNREADABLE_SETTINGS_REFUSAL",
     "settings_document_mutation",
     "_CONTEXT_MODE_KEYS",

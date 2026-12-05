@@ -118,7 +118,7 @@ def _regenerate(monkeypatch, seen):
     monkeypatch.setattr(ui_i18n.memory, "update_memory", update)
     monkeypatch.setattr(ui_i18n.memory, "current_language", lambda: "ru")
     monkeypatch.setattr(ui_i18n.memory, "stats", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(ui_i18n.memory, "pending_count", lambda *_args: 0)
+    monkeypatch.setattr(ui_i18n.memory, "pending_count", lambda *_args, **_kwargs: 0)  # ``ordinary=True``
     for name in ("_broadcast", "_notify", "_source_hashes"):
         monkeypatch.setattr(ui_i18n, name, lambda *_args: None)
 

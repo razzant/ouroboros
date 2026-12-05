@@ -207,6 +207,7 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
     Physical vision/provider projections remain in the existing request artifacts.
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
+    from ouroboros.section_floor import shown_core
 
     observed = copy.deepcopy(messages)
     plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
@@ -216,7 +217,7 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
         "messages": observed, "tool_schemas": copy.deepcopy(tool_schemas),
         # Continuations retain values, never the live plan. The same core can
         # render this captured selection even after another form was chosen.
-        "memory_core_sha256": plan.core_sha256 if memory else "",
+        "memory_core_sha256": shown_core(plan, mode) if memory else "",
         "memory_mode": mode if memory else None,
         "memory_facts": copy.deepcopy(plan.projection(mode).memory_facts) if memory else {},
         "fit_measurement": copy.deepcopy(fit_measurement),
@@ -546,11 +547,12 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
             row["exposed"] = (unit.unit_id, unit.raw_sha256) in exposed
         rows.append(row)
     from ouroboros.memory_floor import view_inventory
-    plan = getattr(ctx, "context_fit_plan", None)
-    memory_available = bool(observed.get("memory_core_sha256")) and (
-        observed["memory_core_sha256"] == getattr(plan, "core_sha256", None))
-    memory_rows = view_inventory(plan if memory_available else None, getattr(ctx, "active_context_mode", "") or "max",
-                                 memory_facts=observed.get("memory_facts"))
+    from ouroboros.section_floor import own_view, shown_core
+    plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
+    memory_available = bool(observed.get("memory_core_sha256")) and observed["memory_core_sha256"] == shown_core(plan, mode)
+    # A start sent again after a sleep shows an earlier capture; a chosen form is drawn from this process's own.
+    drawn_from = own_view(plan) if memory_available else None
+    memory_rows = view_inventory(drawn_from, mode, memory_facts=observed.get("memory_facts") if drawn_from is plan else None)
     rows.extend(memory_rows)
     counts['memory'] += 0
     tokens['memory'] += 0
@@ -574,7 +576,9 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         **({"review_decisions": decisions} if decisions else {}),
         "view_revision": observed["revision"],
         "restore_checkpoint": restore_checkpoint,
-        "memory_view_status": "observed_snapshot" if memory_available else "unavailable",
+        "memory_view_status": "unavailable" if not memory_available else "observed_snapshot" if drawn_from is plan else (
+            "captured_at_return: the memory in view was captured before this work's sleep; the forms listed here are of "
+            "the capture made at its return, and choosing one puts that capture in view"),
         "memory_re_read_price": "Changing a memory form rewrites the system prefix; later cached input may need re-reading.",
         "inventory": {"units": len(rows), "eligible": sum(row["eligible"] for row in rows),
                       "tokens": sum(tokens.values()),
@@ -708,12 +712,12 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
     review_notes = resolve_observed_review_notes(review_notes or [], observed)
     if view_address:
         from ouroboros.memory_floor import select_view
+        from ouroboros.section_floor import shown_core
         try:
-            plan = getattr(ctx, "context_fit_plan", None)
-            if plan is None or observed.get("memory_core_sha256") != plan.core_sha256:
+            plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
+            if plan is None or observed.get("memory_core_sha256") != shown_core(plan, mode):
                 raise ValueError("memory snapshot changed; inspect the current view")
-            select_view(plan, getattr(ctx, "active_context_mode", "") or "max", view_address,
-                        owner_note=bool(working_note.strip()))
+            select_view(plan, mode, view_address, owner_note=bool(working_note.strip()))
         except ValueError as exc:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=str(exc)))
     named = list(replace_note_ids or ())

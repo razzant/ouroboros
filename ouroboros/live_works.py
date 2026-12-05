@@ -167,6 +167,22 @@ def works_lines(works):
     return f"\n\n{WORKS_LINES_HEADING}{WORKS_LINES_LEGEND}\n" + "\n".join(map(work_line, works))
 
 
+def listed_works(text):
+    """``works_lines`` read back from the text it opens: ``({task_id: {key: value}}, what follows)``; raises for another
+    shape."""
+    _before, block = text.split(f"\n\n{WORKS_LINES_HEADING}", 1)
+    block, end, rest = block.partition("\n\n")
+    works, decode = {}, json.JSONDecoder().raw_decode
+    for line in block.split("\n")[1:]:
+        _dash, task_id, pairs = line.split(" ", 2)
+        facts, at = works.setdefault(task_id, {}), 0
+        while at < len(pairs):
+            key = pairs[at:pairs.index("=", at)]
+            facts[key], stop = decode(pairs, at + len(key) + 1)
+            at = stop + 1  # one space between two pairs
+    return works, end + rest
+
+
 def head_works(messages):
     """The list of running works the head in view carries, as the mind reads it there: ``(its exact text, {task_id:
     whole entry or line}, its observation's ``incomplete``)``, or None when no row in view holds a Runtime section that

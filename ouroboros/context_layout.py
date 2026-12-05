@@ -41,6 +41,9 @@ TIER0_ALWAYS_FULL = frozenset({
 # indexes and, last, the hand-written registry (owner 2.11.2026: whole in every mode).
 INDEX_STEPS = ("project_knowledge_index", "knowledge_index")
 WHOLE_OR_OUTLINE_STEPS = (*INDEX_STEPS, "registry")
+# The global shelf's navigation as an integrating view and a helper's start carry it: with the overview before it, the
+# opening of the changing block every work of that kind repeats (``section_floor._system_blocks``).
+GLOBAL_NAVIGATION = ("knowledge_index", "knowledge_outline")
 TIER0_WHOLE_OR_OUTLINE = frozenset(WHOLE_OR_OUTLINE_STEPS)
 
 

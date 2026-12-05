@@ -159,6 +159,15 @@ function planDoneWhenLines(revision) {
     return ['done_when:', ...rows.map((row) => `  ${text(row.id)}: ${text(row.claim)}${text(row.support) ? ` — shown by: ${text(row.support)}` : ''}`)];
 }
 
+// A model named by the reply is different from the target or an old label in the record.
+export function planParticipantModels(participant) {
+    const named = ['answered', 'unparseable'].includes(participant.status)
+        ? text(participant.route === 'agent_session' ? participant.resolved_model : participant.reported_model) : '';
+    const observed = named.toLowerCase() === 'unknown' ? '' : named;
+    const requested = text(participant.request_model) || text(participant.slot?.model);
+    return { observed, requested, legacy: requested || observed ? '' : text(participant.model) };
+}
+
 export function planRecordGroup(owner, record, detail) {
     const revisions = (Array.isArray(record.revisions) ? record.revisions : []).filter((r) => r && typeof r === 'object');
     const asks = (Array.isArray(record.asks) ? record.asks : []).filter((a) => a && typeof a === 'object');
@@ -208,7 +217,11 @@ export function planRecordGroup(owner, record, detail) {
                     ask.host_added.join(', ')}`] : []),
             ...planEvidenceLines(ask),
             ...participants.map((p) => {
-                const who = `${text(p.seat_id)} (${text(p.model) || '?'}${p.owner_marked ? '' : ', added — never holds'})`;
+                const { observed, requested, legacy } = planParticipantModels(p);
+                const identity = [observed || 'model not reported',
+                    requested && requested !== observed ? `requested ${requested}` : '', legacy ? `saved label ${legacy}` : '',
+                    p.owner_marked ? '' : 'added — never holds'];
+                const who = `${text(p.seat_id)} (${identity.filter(Boolean).join(', ')})`;
                 if (p.status === 'answered') {
                     const reply = p.reply || {};
                     const n = (Array.isArray(reply.objections) ? reply.objections : []).length;
