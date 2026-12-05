@@ -1515,14 +1515,18 @@ def _refused_child(monkeypatch, root, route_fp, mark_lines, notes, book):
 
 @pytest.mark.parametrize("mark_lines,notes", [(240, 80), (300, 100)], ids=["mark-240", "mark-300"])
 @pytest.mark.parametrize("book", [False, True], ids=["no-book", "required-book"])
-def test_a_child_its_instance_refused_sheds_in_that_counts_units_and_goes_out_whole(routes, monkeypatch, tmp_path,
-                                                                                    mark_lines, notes, book):
-    """Astra r39's first child (240 and 300 lines of a mark after a lighter parent): planned at the parent's density,
-    its request is counted at 83 400 against 80 000 and refused before dispatch. The current recovery pass measures at
-    that count over the same request's estimate (``refused_request_density``), so it sheds what the refusal asks in the
-    count's own units: one send carries the child's whole input, its required handbook where the task requires one,
-    and more of its room than the same recovery measured at the parent's density, which sheds that excess 1.25 / 0.75
-    times over (here every chronicle note but one)."""
+def test_a_child_its_stub_instance_refused_sheds_in_that_counts_units(routes, monkeypatch, tmp_path,
+                                                                      mark_lines, notes, book):
+    """Astra r39's first child (240 and 300 lines of a mark after a lighter parent), on a stub instance that counts
+    every request at 1.25 tokens per estimator token (``_uniform``) while the parent's density says 0.75: planned at the
+    parent's density, its request is counted at 83 400 against 80 000 and refused before dispatch. The current recovery
+    pass measures at that count over the same request's estimate (``refused_request_density``), so it sheds what the
+    refusal asks in the count's own units and keeps more of the child's room than the same recovery measured at the
+    parent's density, which sheds that excess 1.25 / 0.75 times over (here every chronicle note but one). On this stub
+    the shed leaves the request under 80 000 - 20 000, so one send carries the child's whole input and its required
+    handbook where the task requires one. That last part is the stub's: on the reference tokenizer a child whose task
+    requires a handbook short enough to fit near 80 000 can end its recovery with nothing sent at these sizes (a known
+    limit of #4528)."""
     from ouroboros import llm_attempt
     from ouroboros.context_layout import whole_development_book
 
