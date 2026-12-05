@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -133,6 +134,309 @@ def _live_operations():
 
     with _ACTIVE_LOCK:
         return {entry.operation_id for entry in _ACTIVE.values()}
+
+
+def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_session, monkeypatch):
+    from ouroboros import delegate_invocation, review_custody, review_execution, store, task_store
+    from ouroboros.tools.plan_review_runtime import checkpoint_participant
+    from tests.test_plan_organ_03_port import _persist_prompt
+    from tests.test_review_operation_collection import _observe
+
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx)  # the real plan_task record, without a paid ask yet
+    h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
+
+    class WorkerLost(BaseException):
+        pass
+
+    observed = {}
+    start = FakeGateway.start_thread_turn
+
+    def observe_send(self, *args, idempotency_key, **kwargs):
+        ask, seat = _participant(h)
+        assert not ask["participants"][1].get("pending_invocation_id")
+        assert seat.get("pending_invocation_id") == idempotency_key
+        observed.update(seat)
+        return start(self, *args, idempotency_key=idempotency_key, **kwargs)
+
+    def lose_reader(*_):
+        raise WorkerLost
+
+    def lose_before_barrier(*, request, slots, run_slot, **kwargs):
+        # Inline the physical worker; the real executor writes START_REQUESTED and binds the run.
+        # Death before the barrier or outcome retention leaves neither an actor row nor an in-process join.
+        _persist_prompt(h.drive, replace(request), slots[1], "unbound-old-operation")
+        run_slot(slots[0], "first-plan-operation", {}, None, None)
+        pytest.fail("the worker did not stop")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeGateway, "start_thread_turn", observe_send)
+        patch.setattr(review_custody, "run_custodied_review_slots", lose_before_barrier)
+        patch.setattr(review_execution, "_poll_session_terminal", lose_reader)
+        with pytest.raises(WorkerLost):
+            _call(ctx, ask=["s2", "s3"])
+
+    ask, seat = _participant(h)
+    token = observed["pending_invocation_id"]
+    assert seat["checkpoint_required"] is True
+    assert seat["status"] == "pending" and seat["operation_id"] == observed["operation_id"] == "first-plan-operation"
+    assert delegate_invocation.invocation_record(h.drive, token)["run_id"] == "run-1"
+    with store.open_store(h.drive, write=True) as txn:
+        txn.set_meta(delegate_invocation.COMPLETE, False)
+    assert delegate_invocation.operation_record(h.drive, seat["operation_id"], "s2")["state"] == "legacy_gap"
+    with pytest.raises(plan_record.PlanRecordInvalid, match="invocation conflicts"):
+        checkpoint_participant(h.drive, "task-1", ask["ask_id"], "s2", "different-operation", "not-this-token")
+    plan_record.update_participant(h.drive, "task-1", ask_id=ask["ask_id"], seat_id="s2",
+                                   facts={"status": "pending", "operation_id": "", "pending_invocation_id": ""})
+    assert (_participant(h)[1]["operation_id"], _participant(h)[1]["pending_invocation_id"]) == (seat["operation_id"], token)
+
+    # Seed the pre-checkpoint shape only for s3: a retained prompt/operation is not an invocation address.
+    def legacy_neighbor(row):
+        record = json.loads(json.dumps(row["plan_record"]))
+        saved_ask = next(a for a in record["asks"] if a["ask_id"] == ask["ask_id"])
+        legacy = next(p for p in saved_ask["participants"] if p["seat_id"] == "s3")
+        legacy.pop("checkpoint_required")
+        legacy["operation_id"] = "unbound-old-operation"
+        return {**row, "plan_record": record}
+
+    task_store.patch_document(h.drive, "task-1", legacy_neighbor)
+    reads = _observe(monkeypatch, _terminal_detail(CLEAN))
+    text, result = _call(h.make_ctx())
+    assert result.status == "ok", text
+    final, answered = _participant(h)
+    assert final["ask_id"] == ask["ask_id"] and final["record_id"] == ask["record_id"]
+    assert len(plan_record.load_plan_record(h.drive, "task-1")["asks"]) == 1
+    assert answered["status"] == "answered", (answered.get("failure_code"), answered.get("error"), reads)
+    assert answered["reply"]["prose"] == json.loads(CLEAN)["prose"]
+    legacy = final["participants"][1]
+    assert legacy["status"] == "pending" and legacy["failure_code"] == "review_custody_legacy_gap"
+    assert legacy["operation_id"] == "unbound-old-operation" and legacy["unresolved"] is True
+    assert not legacy.get("pending_invocation_id")
+    assert reads == [("handshake",), ("get_run", "run-1"), ("close",)]
+    assert len(h.engine.turns) == 1
+
+
+@pytest.mark.parametrize(("path", "case"), [
+    ("read", "dead"), ("maintenance", "dead"), ("read", "alive"), ("read", "unknown"),
+    ("read", "legacy"), ("read", "checkpoint_during_probe"),
+    ("read", "reserved_dead"), ("maintenance", "reserved_dead"), ("read", "reserved_alive"),
+    ("read", "reserved_unknown"), ("read", "reserved_legacy"), ("read", "reserved_checkpoint_during_probe"),
+])
+def test_collect_plan_session_seat_after_dispatcher_loss(plan_session, monkeypatch, path, case):
+    from ouroboros import late_review_marks, review_operation, task_store
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import plan_ask
+    from ouroboros.tools.plan_review_runtime import checkpoint_participant
+
+    class DispatcherLost(BaseException):
+        pass
+
+    h, task_id = plan_session, "task-1"
+    ctx = h.make_ctx()
+    _write(ctx)
+    h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
+    controller = {"pid": 123, "kernel_birth": "fixture", "birth": "fixture", "session": "test-dispatch"}
+    dispatches, collected, probed, barrier_rows = [], [], [], []
+    reserved = "reserved-operation" if case.startswith("reserved_") else ""
+    case = case.removeprefix("reserved_")
+    requested = h.state["slots"][0].model
+
+    async def dispatch(_ctx, slots, *, bind_pending_invocation, **_kw):
+        from dataclasses import asdict
+
+        from ouroboros.review_records import ReviewRequest
+        from ouroboros.review_substrate import ReviewCoordinator
+
+        dispatches.append([slot.slot_id for slot in slots])
+        bind_pending_invocation("s2", "bound-operation", "invocation-token")
+        if reserved:
+            # The released-barrier row as the producer writes it: a synthetic error
+            # response_ref and recovery_binding exist before any invocation checkpoint.
+            barrier_request = ReviewRequest(surface="plan_review", task_id=task_id, call_type="plan_review",
+                                            goal="Weigh the plan.")
+            barrier_slot = next(slot for slot in slots if slot.slot_id == "s3")
+            actor = ReviewCoordinator(llm=object(), drive_root=h.drive)._error_actor(
+                barrier_request, barrier_slot, "Pending dispatch; the physical review operation is in flight",
+                operation_id=reserved, operation_state="pending_dispatch")
+            actor.late_result_pending = True
+            barrier_rows.append(asdict(actor))
+            return barrier_rows
+        raise DispatcherLost  # process stopped before the second seat's checkpoint or the barrier
+
+    monkeypatch.setattr(review_operation, "controller_identity", lambda: dict(controller))
+    monkeypatch.setattr(plan_ask, "run_plan_review_slots", dispatch)
+    if reserved:
+        text, result = _call(ctx, ask=["s2", "s3"])
+        assert result.status == "ok", text
+    else:
+        with pytest.raises(DispatcherLost):
+            _call(ctx, ask=["s2", "s3"])
+    ask, first = _participant(h)
+    assert ask["dispatch_controller"] == controller
+    assert first["operation_id"] == "bound-operation"
+    [second] = [p for p in ask["participants"] if p["seat_id"] == "s3"]
+    assert second["checkpoint_required"] is True and str(second.get("operation_id") or "") == reserved
+    assert not second.get("pending_invocation_id")
+    if reserved:
+        # This is the barrier's real shape, not a simplified row: the synthetic error
+        # receipt and operation binding exist without an invocation token.
+        assert second["response_ref"] and second["recovery_binding"]
+        assert not second["recovery_binding"].get("pending_invocation_id")
+
+    if case == "legacy":
+        def without_dispatch_facts(row):
+            prior = json.loads(json.dumps(row["plan_record"]))
+            prior["asks"][-1].pop("dispatch_controller")
+            for seat in prior["asks"][-1]["participants"]:
+                seat.pop("checkpoint_required")
+            return {**row, "plan_record": prior}
+
+        task_store.patch_document(h.drive, task_id, without_dispatch_facts)
+
+    def observe_controller(identity):
+        assert identity == controller
+        probed.append(identity)
+        if case == "checkpoint_during_probe":
+            checkpoint_participant(h.drive, task_id, ask["ask_id"], "s3", reserved or "last-operation", "last-token")
+        return case if case in {"alive", "unknown"} else "dead"
+
+    def collect(_root, *, row, **_kw):
+        collected.append(row["operation_id"])
+        if row["operation_id"] == reserved and case == "legacy":
+            return {"slot_id": row["slot_id"], "operation_id": reserved, "operation_state": "custody_lost",
+                    "failure_code": "review_custody_legacy_gap", "error": "no invocation evidence"}
+        return {"slot_id": row["slot_id"], "operation_id": row["operation_id"],
+                "status": "ok", "operation_state": "settled", "raw_text": CLEAN}
+
+    monkeypatch.setattr(review_operation, "controller_state", observe_controller)
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", collect)
+    if path == "maintenance":
+        write_task_result(h.drive, task_id, "completed", chat_id=1, result="Author ended.")
+        assert late_review_marks._collect_ended_plan_asks(h.drive, None, candidates=[task_id]) == 2
+        assert late_review_marks._collect_ended_plan_asks(h.drive, None, candidates=[task_id]) == 0
+    else:
+        text, result = _call(h.make_ctx())
+        assert result.status == "ok", text
+
+    final, first = _participant(h)
+    assert first["status"] == "answered" and first["operation_id"] == "bound-operation"
+    [second] = [p for p in final["participants"] if p["seat_id"] == "s3"]
+    expected = "not_dispatched" if case == "dead" else "answered" if case == "checkpoint_during_probe" else "pending"
+    ledger_seats = {p["seat_id"]: p for p in load_record(h.drive, ask["record_id"])["rows"]}
+    assert second["status"] == expected
+    assert ledger_seats["s3"]["status"] == ("responded" if expected == "answered" else expected)
+    assert len(probed) == (0 if case == "legacy" else 1)
+    if case == "dead":
+        assert second["operation_state"] == "not_dispatched" and second["dispatched"] is False
+        assert second["cost"] == ledger_seats["s3"]["usd"] == 0.0
+        assert str(second.get("operation_id") or "") == reserved
+        assert second["model"] == requested and not second.get("resolved_model")
+        assert second["failure_code"] == "plan_dispatch_controller_lost_before_checkpoint"
+        if reserved:
+            # Barrier receipts stay evidence, but they must not be mistaken for a start.
+            assert second["response_ref"] == barrier_rows[0]["response_ref"]
+            assert second["recovery_binding"] == barrier_rows[0]["recovery_binding"]
+    expected_ops = ["bound-operation"]
+    if case == "checkpoint_during_probe" or (case == "legacy" and reserved):
+        expected_ops.append(reserved or "last-operation")
+    assert collected == expected_ops
+    assert dispatches == [["s2", "s3"]] and not h.engine.turns
+
+
+def test_collect_plan_participant_names_the_assignment_apart_from_its_label_and_billing(tmp_path, monkeypatch):
+    from ouroboros import review_operation
+    from ouroboros.tools.plan_review_runtime import collect_plan_participant
+
+    participant = {"seat_id": "s2", "route": "api_chat", "status": "pending", "operation_id": "op-1",
+                   "request_model": "requested-opus", "model": "old-label", "slot": {"model": "slot-model"}}
+    actor = {"slot_id": "s2", "operation_id": "op-1", "status": "ok", "operation_state": "settled", "raw_text": CLEAN,
+             "usage": {"resolved_model": "billing-target", "reported_model": "reply-opus"}}
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", lambda *_a, **_kw: dict(actor))
+    row = collect_plan_participant(tmp_path, "task-1", {"ask_id": "a1"}, participant, usage_ctx=None)
+    assert row["request_model"] == "requested-opus"
+    assert (row["resolved_model"], row["reported_model"]) == ("billing-target", "reply-opus")
+    assert "old-label" not in {row["request_model"], row["model"], row["resolved_model"], row["reported_model"]}
+
+
+@pytest.mark.parametrize("state", ["dead", "alive", "unknown"])
+def test_the_same_no_start_facts_stay_unknown_on_a_legacy_seat_and_settle_free_only_on_a_new_one(tmp_path, monkeypatch, state):
+    from ouroboros import review_operation
+    from ouroboros.tools.plan_ask import reply_facts_from_row
+    from ouroboros.tools.plan_review_runtime import collect_plan_participant
+
+    # A real legacy row's no-start facts: a reserved operation, its recovery binding, a synthetic
+    # error receipt and a controller stamp, but neither invocation nor run nor checkpoint_required.
+    controller = {"pid": 7, "kernel_birth": "fixture", "birth": "fixture", "session": "old-dispatch"}
+    no_start = {"seat_id": "s3", "route": "agent_session", "status": "pending", "operation_id": "op-reserved",
+                "request_model": "requested-opus", "model": "old-label",
+                "recovery_binding": {"operation_id": "op-reserved", "slot_id": "s3"},
+                "response_ref": {"kind": "review_dispatch_error", "sha256": "0" * 64},
+                "review_controller": dict(controller)}
+    legacy_ask = {"ask_id": "a1", "participants": [no_start]}
+    new_seat = {**no_start, "checkpoint_required": True}
+    new_ask = {"ask_id": "a2", "dispatch_controller": dict(controller), "participants": [new_seat]}
+    probes, reloads, collected = [], [], []
+
+    def collect(_root, *, row, **_kw):
+        collected.append(row["operation_id"])
+        return {"slot_id": row["slot_id"], "operation_id": row["operation_id"], "operation_state": "custody_lost",
+                "failure_code": "review_custody_legacy_gap", "error": "no invocation evidence"}
+
+    monkeypatch.setattr(review_operation, "controller_state", lambda identity: probes.append(identity) or state)
+    monkeypatch.setattr(plan_record, "load_plan_record",
+                        lambda *_a, **_kw: reloads.append(1) or {"asks": [legacy_ask, new_ask]})
+    monkeypatch.setattr(review_operation, "collect_recorded_review_actor", collect)
+
+    legacy = reply_facts_from_row(collect_plan_participant(tmp_path, "task-1", legacy_ask, no_start, usage_ctx=None))
+    assert (probes, reloads, collected) == ([], [], ["op-reserved"])  # never probed, never settled as unsent
+    assert legacy["status"] == "pending" and legacy["unresolved"] is True and legacy.get("dispatched") is not False
+
+    row = collect_plan_participant(tmp_path, "task-1", new_ask, new_seat, usage_ctx=None)
+    assert probes == [controller] and collected == ["op-reserved"]
+    if state != "dead":
+        assert row is None and reloads == []  # an alive or unknown dispatcher may still bind and send
+        return
+    assert reloads == [1]  # positive death is read again before the free settlement
+    facts = reply_facts_from_row(row)
+    assert facts["status"] == "not_dispatched" and facts["dispatched"] is False and facts["cost"] == 0.0
+    assert facts["model"] == "requested-opus" and facts["failure_code"] == "plan_dispatch_controller_lost_before_checkpoint"
+    assert facts["response_ref"] == no_start["response_ref"] and facts["recovery_binding"] == no_start["recovery_binding"]
+
+
+@pytest.mark.parametrize("open_error", [8, 87], ids=["unreadable", "absent"])
+def test_collect_plan_seat_requires_positive_windows_process_absence(tmp_path, monkeypatch, open_error):
+    from ouroboros import platform_layer
+    from ouroboros.tools.plan_ask import reply_facts_from_row
+    from ouroboros.tools.plan_review_runtime import collect_plan_participant
+
+    controller = {"pid": 2_000_000_001, "birth": "win-filetime:134058912345678901", "session": "test-dispatch"}
+    seat = {"seat_id": "s3", "route": "agent_session", "status": "pending", "checkpoint_required": True,
+            "operation_state": "pending_dispatch", "late_result_pending": True, "request_model": "requested-opus"}
+    ask = {"ask_id": "a1", "dispatch_controller": controller, "participants": [seat]}
+    reloads = []
+
+    def load(root, task_id):
+        reloads.append((root, task_id))
+        return {"asks": [{**ask, "participants": [dict(seat)]}]}
+
+    def query(pid, _read):
+        assert pid == controller["pid"]
+        return open_error, None
+
+    # Exercise the real Win32 classifiers without changing the OS used for test store I/O.
+    monkeypatch.setattr(plan_record, "load_plan_record", load)
+    with monkeypatch.context() as win:
+        win.setattr(platform_layer, "IS_WINDOWS", True)
+        win.setattr(platform_layer, "_windows_query", query)
+        row = collect_plan_participant(tmp_path, "task-1", ask, seat, usage_ctx=None)
+
+    if open_error == 8:
+        assert row is None and reloads == []  # no settlement (including no cost) while the controller may exist
+    else:
+        assert reloads == [(tmp_path, "task-1")]
+        facts = reply_facts_from_row(row)
+        assert (facts["status"], facts["dispatched"], facts["cost"]) == ("not_dispatched", False, 0.0)
 
 
 def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_the_same_ask(plan_session):

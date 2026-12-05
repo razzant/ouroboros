@@ -71,7 +71,7 @@ class _Barrier:
         self.drive, self.pending, self.settled, self.row_extra = drive, set(pending), dict(settled), dict(row_extra or {})
         self.calls, self.sent = [], {}
 
-    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None):
+    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None, bind_pending_invocation=None):
         self.calls.append([s.slot_id for s in slots])
         actors = []
         for slot in slots:
