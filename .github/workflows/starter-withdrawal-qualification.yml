@@ -1,0 +1,71 @@
+name: Verify the starter withdrawal fixture and size
+on:
+  push:
+    branches: ['qual/starter-check-95085d581991']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PRODUCT: '95085d58199147db58246b9f149ae0c54bc5c41d'
+      TREE: 'e357984c52358a0a272c2f9b91d85185c03af8f0'
+      PARENT: '4991e226bc11fdbbbdf376017d38982b8e33ebb4'
+      BASE: 'adf8b35875dd1acb74be14a591a6d447f65c9a5a'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Select the product without the qualification workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          git switch --detach "$PRODUCT"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+          test "$(git rev-parse HEAD^)" = "$PARENT"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          test -z "$(git status --porcelain)"
+          printf 'product=%s\ntree=%s\nparent=%s\nbase=%s\n' "$PRODUCT" "$TREE" "$PARENT" "$BASE"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Compare the known registry and the unknown origin controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/selection" --timeout 240 -- \
+            "$(command -v python)" -m pytest -q -o addopts= --tb=short --junitxml="$RUNNER_TEMP/selection.xml" \
+            tests/test_reset_starter_landing.py::test_removal_before_choice_binds_defaults_but_not_a_later_choice \
+            tests/test_reset_starter_landing.py::test_a_kept_copy_whose_sidecar_records_no_registry_uninstalls_and_defers_its_slug_choice
+      - name: Measure the product against its actual contribution base
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This is an explicit pairwise measurement, not a comparison with a QA branch's push base.
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/size" --timeout 350 -- \
+            env -u GITHUB_EVENT_NAME -u GITHUB_REF OURO_SIZE_RATCHET_BASE_REF="$BASE" "$(command -v python)" -m pytest -q -o addopts= --tb=short \
+            -m size_ratchet --junitxml="$RUNNER_TEMP/size.xml" tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py
+      - name: Test the two wizard JavaScript modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/node-checks" --timeout 150 -- \
+            "$(command -v node)" --test --test-reporter=tap --test-concurrency=1 web/tests/onboarding_completion_attempt.test.js web/tests/onboarding_starter_skills.test.js
+      - name: Account for every selected Python case
+        run: |
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          from pathlib import Path
+          for label, expected in [('selection', 3), ('size', 8)]:
+              cases = ET.parse(Path(os.environ['RUNNER_TEMP']) / (label + '.xml')).findall('.//testcase')
+              assert len(cases) == expected, (label, len(cases))
+              for case in cases:
+                  assert all(case.find(tag) is None for tag in ('failure', 'error', 'skipped')), case.attrib
+                  print(label, case.attrib['name'], 'passed')
+          PY
