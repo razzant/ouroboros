@@ -273,17 +273,23 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     dynamic = render_sections(core.dynamic_sections, core.dynamic_text, addressed)
     connections = core.connections[mode == "nano"]
     shared = "\n\n".join(part for part in (semi, connections) if part)
-    stable = (common, *handbook, "\n\n".join(part for part in (shared, story) if part))
+    identity = any(part.section_id == "identity" for part in core.semi_stable_sections)
+    shared_origin = ("my story and identity" if identity and story else "my story and shared context" if story
+                     else "identity and shared context" if identity else "shared context")
+    stable = ((common, "core and body map"), *((text, "development book") for text in handbook),
+              ("\n\n".join(part for part in (shared, story) if part), shared_origin))
     head = render_sections(core.dynamic_head_sections, core.dynamic_head_text, addressed)
     blocks = [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}, BLOCK_ROLE_KEY: role}
-              for text, role in zip(stable, stable_roles(handbook)) if text.strip()]
+              for (text, _origin), role in zip(stable, stable_roles(handbook)) if text.strip()]
     if shared.strip() and story.strip():
         from ouroboros.llm_messages import SHARED_HEAD_KEY  # here, as its sibling key is: no transport at import time
 
         blocks[-1][SHARED_HEAD_KEY] = {"chars": len(shared) + 2, "story_whole": bool(story_whole)}
     changing = "\n\n".join(part for part in (head, room, dynamic) if part)
     if trace is not None:
-        trace((common, handbook, (semi, connections), story, head, room, dynamic, stable, changing))
+        # C holds only the parts this focus received (a declared input may have no room or other conversations).
+        trace((common, handbook, (semi, connections), story, head, room, dynamic, stable,
+               (changing, "changing system context")))
     tail = {"type": "text", "text": changing, BLOCK_ROLE_KEY: "C"}
     if head.strip() and len(changing) > len(head):
         from ouroboros.llm_messages import STABLE_HEAD_KEY

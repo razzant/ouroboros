@@ -510,11 +510,11 @@ def test_rows_read_attributes_each_row_by_its_source_fields_as_text(tmp_path):
     text = _memory_read(ctx_for(tmp_path), rows=True)
     lines = text.split("\n")
     assert lines[0] == "room 1; rows" and lines[1].startswith("complete: no further rows")
-    assert lines[2].startswith(f"[{ts(1)}; Owner; {addr(rows[0])}] ") and "Beta" in lines[2]
-    assert lines[3] == (f"[{ts(2)}; host; {addr(rows[1])}] host facts for taskA001: status=completed; outcome=Done; "
+    assert lines[2].startswith(f"[Owner; {addr(rows[0])}] ") and "Beta" in lines[2]  # the time once, in the address
+    assert lines[3] == (f"[host; {addr(rows[1])}] host facts for taskA001: status=completed; outcome=Done; "
                         "phase=done; final=unknown; result: get_task_result(task_id=taskA001)")
-    assert lines[4].startswith(f"[{ts(3)}; child kid00001 of taskA001; ") and lines[4].endswith("child report")
-    assert lines[5] == f"[{ts(4)}; Ouroboros (task taskA001); {addr(rows[3])}] my answer"  # the work that sent it
+    assert lines[4].startswith(f"[child kid00001 of taskA001; {addr(rows[2])}] ") and lines[4].endswith("child report")
+    assert lines[5] == f"[Ouroboros (task taskA001); {addr(rows[3])}] my answer"  # the work that sent it
     assert "Ouroboros" not in "".join(lines[2:5])
     only = _memory_read(ctx_for(tmp_path), rows=True, task_id="kid00001").split("\n")
     assert only[0] == "room 1; rows; task_id kid00001" and len(only) == 3
@@ -604,12 +604,12 @@ def test_an_install_without_any_lineage_row_attributes_old_outgoing_rows_by_task
             SCHEMA_VERSION_KEY: TASK_RESULT_SCHEMA_VERSION, "task_id": task_id, "status": "completed", **fields})
     ctx = ctx_for(tmp_path)
     lines = _memory_read(ctx, rows=True).split("\n")[2:]
-    assert lines[1].startswith(f"[{ts(2)}; outgoing, author not recorded; {addr(rows[1])}]")
-    assert lines[2].startswith(f"[{ts(3)}; child kid00002 of root0001; ")
-    assert lines[3] == f"[{ts(4)}; Ouroboros (task root0001); {addr(rows[3])}] Done."
+    assert lines[1].startswith(f"[outgoing, author not recorded; {addr(rows[1])}]")
+    assert lines[2].startswith(f"[child kid00002 of root0001; {addr(rows[2])}]")
+    assert lines[3] == f"[Ouroboros (task root0001); {addr(rows[3])}] Done."
     assert ChronicleStore(tmp_path).activation()["metadata"]["lineage_epoch"]["pos"] == 4
     later = chat(tmp_path, [{"chat_id": 1, "direction": "out", "ts": ts(5), "task_id": "root0002", "text": "Next."}])
-    assert _memory_read(ctx, rows=True).split("\n")[-1] == f"[{ts(5)}; Ouroboros (task root0002); {addr(later[0])}] Next."
+    assert _memory_read(ctx, rows=True).split("\n")[-1] == f"[Ouroboros (task root0002); {addr(later[0])}] Next."
 
 
 def test_node_read_shows_stamp_original_and_corrections_with_the_acting_revision(tmp_path):
@@ -670,7 +670,7 @@ def test_every_read_mode_stays_within_the_limit_names_its_continuation_and_write
             break
         frm = re.match(r"next: from=(\S+) ", cont).group(1)
     assert pages > 5 and len(seen) == 10_000
-    assert [line.split("; ")[2].rstrip("]").split("] ")[0] for line in seen][:2] == [addr(room[0]), addr(room[1])]
+    assert [line.split("] ")[0].rpartition("; ")[2] for line in seen][:2] == [addr(room[0]), addr(room[1])]
     assert seen[-1].endswith(room[-1]["text"])
 
     gathered, start, fingerprint = "", 0, ""  # one row larger than a page, by character window
@@ -818,7 +818,7 @@ def test_a_tool_meeting_another_importer_waits_and_reads_the_imported_memory_wit
     assert listing.split("\n")[0] != "room 1; head 0" and "legacy legacy-b00-r1" in listing
     assert "complete: no records after seq 0" not in listing
     read = _memory_read(ctx_for(tmp_path), rows=True)
-    assert f"[{ts(2)}; outgoing, author not recorded; {addr(rows[1])}] Understood." in read
+    assert f"[outgoing, author not recorded; {addr(rows[1])}] Understood." in read
     assert "; Ouroboros;" not in read
     store = ChronicleStore(tmp_path)
     assert [r["kind"] for r in store.records(kinds=["activation"])] == ["activation"]
@@ -986,7 +986,7 @@ def test_registry_root_writes_to_the_canonical_data_root_and_reads_back(tmp_path
     assert "kept in the canonical root" in result.text
     rows = chat(canonical, [{"chat_id": 1, "direction": "in", "ts": ts(n), "text": f"words {n}"} for n in (1, 2)])
     ranged = registry.execute_result("memory_read", {"rows": True, "from": addr(rows[1]), "to": addr(rows[1])})
-    assert ranged.status == "ok" and ranged.text.split("\n")[2:] == [f"[{ts(2)}; User; {addr(rows[1])}] words 2"]
+    assert ranged.status == "ok" and ranged.text.split("\n")[2:] == [f"[User; {addr(rows[1])}] words 2"]
 
 
 # --- delegated children (both child sets; pages and parts only as the child's drafts) --------------

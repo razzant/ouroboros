@@ -270,6 +270,7 @@ ouroboros/ — agent core and shared runtime (§6)
   local_model_server.py — owned server: input measurement (with the Gemma 4 tail its prompt ends with), tool-argument retry (objects where a template fails on the text or, by a control call, leaves its value out of the text render and shows it in the object render (a call without arguments stays text); the Gemma 4 reader's calls as objects), a request's template arguments, child env
   local_reply_grammar.py — the built-in model's Gemma 4 calls and thought, read from a reply that starts in that grammar (where counted, only and wholly behind a prompt that ended as Gemma 4's template ends one), for its lane and Setup's Test
   context_compaction.py, context_source_view.py, context_renewal.py, context_health.py, arrival_notes.py — atomic compaction (transactional apply), source recovery, same-task renewal, health (own delegated obligations full, foreign work one exact-source pointer), dated arrival notes (§6 Context fitting)
+  context_review_menu.py — review-decision previews and exact menu files (§6 Context fitting)
   headless.py, history_retention.py — child-drive isolation, adoption, patches, memory export, typed `sensitive_blocked` (§10)
   task_custody.py — sole child-drive deletion owner (`settle_child_drive`), custody lock (§6 Headless finalization)
   owner_keep.py — task Keep (§6 Headless finalization)

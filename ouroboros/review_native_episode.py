@@ -709,14 +709,14 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         Only routing and provider-private continuation state change. The same
         inspection schemas and completed tool results remain on the call.
         """
-        from ouroboros.llm import LLMClient
+        from ouroboros.loop_routes import working_messages_on_model_switch
         from ouroboros.review_records import apply_review_model_override
 
         slot = self.assignment.slot
         updated = apply_review_model_override(slot, {slot.model_role: {
             "model": values["model"], "use_local": values.get("use_local", False),
             "model_account_override": values.get("model_account_override", slot.session_profile)}})
-        messages[:] = LLMClient.sanitize_reasoning_on_model_switch(messages, slot.model, updated.model)
+        messages[:] = working_messages_on_model_switch(messages, slot.model, updated.model)
         self.assignment = replace(self.assignment, slot=updated)
         self._refresh_window(values.pop("_model_observed_route", None))
         self._retire_reasoning(messages, values.get("tools"), self._rounds_used + 1)

@@ -821,7 +821,10 @@ if __name__ == "__main__":
 
 # Host-only fields never reach a provider (review 8, Fable): each key in ``HOST_ONLY_MESSAGE_KEYS`` is placed where the
 # host carries it, on a message row or inside a content block, and every send path's wire is read for it.
+from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY  # noqa: E402  (beside the test it parametrizes)
+
 _HOST_ROW_KEYS = frozenset({
+    NATIVE_TOOL_FOLD_HOLD_KEY,
     "_host_context_kind", "_host_text_sha256", "_tool_result_record", "_review_history_source", "_review_context_index",
     "_stable_prefix_blocks", "_context_capsule", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_review_image_id", "_display", "cache_control",
@@ -842,7 +845,7 @@ def _carrying(key: str, base: list) -> list:
     return [*base, {"role": "user", "content": [{"type": "text", "text": "An earlier block.", key: marker}]}]
 
 
-@pytest.mark.parametrize("key", sorted(HOST_ONLY_MESSAGE_KEYS))
+@pytest.mark.parametrize("key", sorted(HOST_ONLY_MESSAGE_KEYS | {NATIVE_TOOL_FOLD_HOLD_KEY}))
 def test_no_send_path_carries_a_host_only_field(key, monkeypatch, install_http):
     from ouroboros import llm_claudexor
     from tests.test_openai_responses import MODEL, _body, _install, _message

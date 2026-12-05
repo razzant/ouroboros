@@ -239,11 +239,41 @@ violation.
 | `transport_envelope` | HTTP headers, auth, SDK-added transport fields (user-agent, idempotency keys, `stream` flag where the SDK owns it) | Below the seam by construction; carries secrets and transport identity, not model-visible content | class-level row (no per-call enumeration) |
 | `provider_side_transform` | Server-side effects the host cannot observe pre-flight: prompt-cache application, provider truncation/normalization | Not host-controlled; the seam is the LAST host-controlled point, not the last point | class-level row |
 
-Delegated/harness model calls (`agent_session` executor lanes) are a
-lane-level instance of `provider_side_transform`: the host never holds the
-final wire bytes, so those lanes carry a disclosed
-`model_send_seal: unobserved` limit (same honesty pattern as the scope
-session's `read_provenance_expected` fact) rather than a fake seal.
+Delegated model calls lack wire evidence (`model_send_seal: unobserved`). The seal hashes in order, before
+redaction, what the final candidate shows: each assistant turn with its calls and bound results in the wire's own
+form (call IDs, the serial function lane's names and JSON results, or Responses items); on direct Anthropic its
+role/block stream, where adjacent roles coalesce and their blocks do not. Counts in older manifests prove no
+order: the reader checks their own retained projection, leaving masked rows and blocks unknown.
+Complete shown text, calls and every result prove a unit. A typed or bare part that says only its text is text;
+any other shown part is content. A route-only part neither proves nor withholds a unit: a reasoning carrier
+(native Ollama `thinking` counts as canonical `reasoning`; a flat copy of ordered OpenRouter text details is no
+carrier of its own), a known reasoning block or thought part, a consumed native turn's exact form. Inspect and
+an applied fold name one `replay_field` of a shown unit whose part was `omitted` from the send, `unbound` (an
+identical part of another row binds the sent copy to no one row) or `unknown` (the record counted none, or
+counted a text-bearing part under an older encoding). Units with identical shown parts prove together or not at
+all, and one sent copy that may be either a shown part or a route-only one of the same bytes proves neither.
+A consumed native reply is proven by its exact replay, or by its text and calls when they hold all it showed in
+its order: a server block, a citation, another filled field or text shown after a call exists only in the
+replay, and no identical row borrows that flat copy. A route change discards the replay but not this verdict: a
+host mark stays on the working row through a save, a restore and a return. An intact incomplete reply can prove
+the words actually kept, never an unfinished call or its missing ending. A host display can match its shown
+text or its exact intact container. An active native tool turn stays raw, yet claims its own sent copy beside
+an identical unit.
+When an adopted working view discards a bound native search receipt, `context_renewal._lost_native_source` saves
+supported result, source and citation fields in order as redacted, one-line JSON in its task's artifact store.
+This is an internal actor-readable projection, not a public, complete or unredacted copy of the provider reply.
+The working row keeps its source or a typed gap. `compact_context(inspect=true)` lists it beside its paged units,
+offering `read_file` only when the actual admitted arguments can reach the projection. An open cursor can page
+through the same line. A fixed zero cursor can request the whole file once; it cannot advance if delivery clips it.
+The file's positions precede the scrub; inspection locates the row in the observed view. Opaque content, replay IDs,
+signatures, queries and reasoning stay out. Unknown shapes and partial entries are disclosed, not reconstructed.
+Saving or listing the projection proves neither exposure nor replay and does not change folding or model sends.
+Restored older physical observations re-check the same attempt under its task ID;
+only verified working recovery can name the predecessor. Live delivery evidence
+already proves its own rows and is not replaced by an earlier send. An unproved
+explicit fold or note replacement leaves the view unchanged. A legacy queued keep
+list that might represent a tail fold requires the same complete tool evidence
+unless a unique acknowledged choice after the saved prefix proves it was ordinary; inspection alone selects nothing.
 
 ## 5. Divergence classes and their canonicalization contract
 

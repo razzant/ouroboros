@@ -33,6 +33,7 @@ _PRICE_ONLY = {
     "ouroboros.context_renewal.renewal_view",
     "ouroboros.context_source_view._emergency_host_copies",
     "ouroboros.context_source_view.fresh_room_rows",
+    "ouroboros.context_review_menu.bounded_review_menu",
     "ouroboros.section_floor.predicted_section",
     "ouroboros.tools.process_facts.check_output_views",
     "ouroboros.tools.review_brief_coupling._diff_page_preview",

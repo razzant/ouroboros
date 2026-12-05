@@ -91,7 +91,17 @@ def test_generation_boundary_is_length_not_successful_stop(install_http, stream)
     assert usage["completion_tokens"] == 310
 
 
-def test_stream_preserves_two_calls_and_keeps_thinking_out_of_content(install_http):
+def test_stream_preserves_two_calls_and_keeps_thinking_out_of_content(install_http, monkeypatch):
+    from ouroboros import llm_attempt
+    from ouroboros.context_compaction import context_units
+    from ouroboros.model_send_seal import replay_field_exposure
+
+    project = []
+    before_dispatch = llm_attempt._candidate_before_dispatch
+    def observe(candidate, request, *, exposure=None):
+        project.append(exposure)
+        return before_dispatch(candidate, request, exposure=exposure)
+    monkeypatch.setattr(llm_attempt, "_candidate_before_dispatch", observe)
     calls = [{"function": {"name": "get_value", "arguments": {"name": name}}, "index": index}
              for index, name in enumerate(("alpha", "beta"))]
     chunks = [{"message": {"role": "assistant", "thinking": "Read both "}, "done": False},
@@ -116,6 +126,15 @@ def test_stream_preserves_two_calls_and_keeps_thinking_out_of_content(install_ht
     chat(messages=history, tools=TOOLS)
     assert history == original, "native projection must not mutate canonical history"
     wire = server.posts[-1]["messages"]
+    unit, = context_units(history, scope="dialogue")
+    for thinking in (True, False):
+        candidate = copy.deepcopy(server.posts[-1])
+        if not thinking:
+            del candidate["messages"][1]["thinking"]
+        exposed = replay_field_exposure(history, project[-1](candidate)["exposure_atoms"])
+        # Native thinking is the canonical reasoning carrier: sent, it is replayed; absent, it is named, not required.
+        assert exposed == ({"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256,
+                            **({} if thinking else {"replay_field": "omitted"})},)
     assert [item["tool_name"] for item in wire if item["role"] == "tool"] == ["get_value", "get_value"]
     assert [call["function"]["arguments"] for call in wire[1]["tool_calls"]] == [{"name": "alpha"}, {"name": "beta"}]
 

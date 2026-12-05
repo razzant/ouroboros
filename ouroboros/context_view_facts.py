@@ -54,17 +54,32 @@ def memory_snapshot(plan):
     return mv.snapshot_from_json(core.memory_view_json) if core and core.memory_view_json else None
 
 
-def block_label(message, index, block, plan):
-    text = block.get("text", "") if isinstance(block, dict) else str(block)
-    if message.get("role") != "system":
-        return "assignment" if index == 1 else message.get("role", "message")
-    if "## My story" in text:
-        return "my story and identity"
-    if "## This room" in text or "## Other conversations" in text:
-        return "this room, my other conversations and runtime facts"
-    if text.startswith("## DEVELOPMENT.md"):
-        return "development book"
-    return "core and body map" if index == 0 else "runtime facts"
+def system_block_origins(message, plan, mode=""):
+    """The leading system row's producer kinds, witnessed at assembly and bound to its logical blocks."""
+    from ouroboros.context_assembly_trace import digest
+
+    project = getattr(plan, "projection", None)
+    if not callable(project) or message.get("role") != "system":
+        return []
+    witnesses = getattr(project(mode or getattr(plan, "initial_mode", "max")), "assembly_witnesses", ())
+    if not witnesses:
+        return []
+    content = message.get("content")
+    blocks = content if isinstance(content, list) else [content]
+    origins = [None] * len(blocks)
+    for row in witnesses:
+        kind, index = row.get("producer_kind"), row.get("block")
+        if row.get("source_kind") != "system_block" or not kind or type(index) is not int or not 0 <= index < len(blocks):
+            continue
+        block = blocks[index]
+        text = block.get("text") if isinstance(block, dict) else block
+        if isinstance(text, str) and len(text) == row.get("carrier_chars") and digest(text) == row.get("carrier_sha256"):
+            origins[index] = kind
+    return origins
+
+
+def block_label(origins, index):
+    return (origins[index] if index < len(origins) else None) or "system block (origin unrecorded)"
 
 
 def _producer_kind(messages, index, first_user):
@@ -98,6 +113,50 @@ def _producer_kind(messages, index, first_user):
     return "assignment" if index == first_user else "other delivered rows"
 
 
+def producer_parts(messages, tool_schemas, *, plan=None, active_effort="", density=1.0, provider=None,
+                   mode="", system_origins=None, raw_units=None, api_surface=None, schema_reference=None):
+    """Named contributions to one context estimate, as ``(kind, name, rows, tokens)``.
+
+    Group by the existing dialogue units and typed producers. An inspector supplies its already
+    inventoried units; their standalone fold prices do not enter this accounting. A system row
+    split into witnessed blocks counts as one row of each kind those blocks name.
+    """
+    from ouroboros.context_compaction import context_units
+    from ouroboros.context_measurement import producer_prompt_chars, reconcile_prompt_parts
+
+    first_user = next((i for i, row in enumerate(messages) if row.get("role") == "user"), -1)
+    units = context_units(messages, scope="dialogue") if raw_units is None else raw_units
+    if system_origins is None:
+        system_origins = system_block_origins(messages[0], plan, mode) if messages else []
+    surface = getattr(plan, "route_api_surface", "") if api_surface is None else api_surface
+    provider = getattr(plan, "provider", "") if provider is None else provider
+    weights, body, schemas, total = producer_prompt_chars(
+        messages, tool_schemas, provider=provider, reasoning_effort=active_effort, api_surface=surface,
+        base_url=getattr(plan, "route_base_url", ""), schema_reference=schema_reference)
+    covered = {i for unit in units for i in range(unit.start, unit.end + 1)}
+    parts = [(_producer_kind(messages, unit.start, first_user), unit.unit_id, range(unit.start, unit.end + 1),
+              sum(sum(weights[i]) for i in range(unit.start, unit.end + 1))) for unit in units]
+    for i, message in enumerate(messages):
+        if i in covered:
+            continue
+        for index, chars in enumerate(weights[i]):
+            kind = (block_label(system_origins if i == 0 else (), index) if message.get("role") == "system"
+                    else _producer_kind(messages, i, first_user))
+            parts.append((kind, kind, (i,), chars))
+    return reconcile_prompt_parts(parts, body, schemas, total, density)
+
+
+def part_kinds(parts):
+    """Each producer kind's tokens, unique transcript rows and parts, largest tokens first —
+    one accounting wherever a view names what fills the request, no part aggregated twice."""
+    kinds: Dict[str, list] = {}
+    for kind, _name, rows, tokens in parts:
+        total = kinds.setdefault(kind, [0, set(), 0])
+        total[0], total[2] = total[0] + tokens, total[2] + 1
+        total[1].update(rows)
+    return sorted(kinds.items(), key=lambda item: (-item[1][0], item[0]))
+
+
 LARGEST_SINGLE = "largest single "  # the label of the largest single part when its kind does not already name it
 
 
@@ -105,46 +164,24 @@ def largest_parts(view, *, measured):
     """The view's three largest parts by producer kind and its largest single part, as ``[label, tokens]`` pairs: the
     named sizes the facts row, the size terminal and the native room fact each frame and calibrate as their own
     (``measured``: the view's measured density, else raw estimates) in the request shape of the view's plan and
-    ``active_effort``. Kinds come from typed metadata its producer's binding vouches for (``_producer_kind``), system
-    blocks keep their block labels and the route's tool schemas are one part; ``kind ×N`` counts the transcript rows of
-    a kind that spans several. The single part is a unit's id (else its block or kind), said once: beside its kind when
-    it is that kind's only part, else as a last pair labelled ``LARGEST_SINGLE`` (pairs, the size terminal's stored form
-    that a same-task checkpoint carries across versions). Many small rows of one kind read as the one part they are, so
-    a resident kind that only grows is visible (BIBLE P1): facts, no advice (owner 09.10 5A). The review decisions say
+    ``active_effort``, over the one walk every named-size view shares (``producer_parts``; ``part_kinds``).
+    ``kind ×N`` counts the transcript rows of a kind that spans several. The single part is a unit's id (else its
+    block or kind), said once: beside its kind when it is that kind's only part, else as a last pair labelled
+    ``LARGEST_SINGLE`` (pairs, the size terminal's stored form that a same-task checkpoint carries across versions).
+    Many small rows of one kind read as the one part they are, so a resident kind that only grows is visible
+    (BIBLE P1): facts, no advice (owner 09.10 5A). The review decisions say
     their records and current/earlier split from the parts' typed meta (``review_resident_rows.decisions_split``)."""
-    from ouroboros.context_compaction import context_units
-    from ouroboros.context_measurement import estimate_context_prompt_tokens, tool_schema_tokens
-
     density = float(view.accumulated_usage.get("_context_measurement_density") or 1.0) if measured else 1.0
-    messages, plan = view.messages, view.context_fit_plan
-    first_user = next((i for i, row in enumerate(messages) if row.get("role") == "user"), -1)
-    units = context_units(messages, scope="dialogue", measurement_density=density)
-    covered = {i for unit in units for i in range(unit.start, unit.end + 1)}
-    parts = [(_producer_kind(messages, unit.start, first_user), unit.unit_id, range(unit.start, unit.end + 1),
-              unit.context_size_tokens) for unit in units]  # (kind, its name, its rows, tokens)
-    for i, message in enumerate(messages):
-        if i in covered:
-            continue
-        content, system = message.get("content"), message.get("role") == "system"
-        for chunk in [{**message, "content": [block]} for block in content] if system and isinstance(content, list) else [message]:
-            block = chunk.get("content")
-            kind = (block_label(message, i, block[0] if isinstance(block, list) and block else block, plan) if system
-                    else _producer_kind(messages, i, first_user))
-            parts.append((kind, kind, (i,), int(estimate_context_prompt_tokens([chunk]) * density)))
-    parts.append(("tool schemas", "tool schemas", (), int(tool_schema_tokens(view.tool_schemas,
-        provider=getattr(plan, "provider", ""), reasoning_effort=getattr(view, "active_effort", ""),
-        api_surface=getattr(plan, "route_api_surface", "")) * density)))
-    kinds: Dict[str, list] = {}
-    for kind, _name, rows, tokens in parts:  # each kind's tokens, transcript rows and parts
-        total = kinds.setdefault(kind, [0, set(), 0])
-        total[0], total[2] = total[0] + tokens, total[2] + 1
-        total[1].update(rows)
-    top = sorted(kinds.items(), key=lambda item: item[1][0], reverse=True)[:3]
+    parts = producer_parts(view.messages, view.tool_schemas, plan=view.context_fit_plan,
+                           active_effort=getattr(view, "active_effort", ""), density=density,
+                           mode=getattr(view, "active_context_mode", ""))
+    kinds = dict(part_kinds(parts))
+    top = list(kinds.items())[:3]
     own_kind, name, _rows, tokens = max(parts, key=lambda part: part[3])
     alone = kinds[own_kind][2] == 1 and own_kind in dict(top)  # the largest part is a named kind's only part
     from ouroboros.review_resident_rows import decisions_split  # the review parts' typed counts, never their text
 
-    split = decisions_split(messages) if "review decisions" in dict(top) else ""
+    split = decisions_split(view.messages) if "review decisions" in dict(top) else ""
     named = [[kind + (f" ×{len(rows)}" if len(rows) > 1 else "") + (f" ({split})" if split and kind == "review decisions"
               else "") + (f" ({name})" if alone and kind == own_kind != name else ""),
               total] for kind, (total, rows, _parts) in top]

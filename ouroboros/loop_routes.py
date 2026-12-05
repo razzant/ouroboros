@@ -54,6 +54,15 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     return candidates
 
 
+def working_messages_on_model_switch(messages: List[Dict[str, Any]], old_model: str, model: str, *,
+                                     source_target: tuple | None = None, trial: bool = False) -> List[Dict[str, Any]]:
+    """Adopt the sanitized history, retaining only the local marks of its discarded native replies."""
+    from ouroboros.context_renewal import preserve_native_fold_holds
+
+    return preserve_native_fold_holds(messages, LLMClient.sanitize_reasoning_on_model_switch(messages, old_model, model),
+                                      source_target=source_target, trial=trial)
+
+
 def pending_runtime_route(ctx: Any, model: str, use_local: bool, effort: str) -> tuple:
     """Read the next ordinary call's one-shot choices without consuming them."""
     local = getattr(ctx, "active_use_local_override", None)
@@ -159,7 +168,8 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
         record_primary_return_request(ctx, model, use_local, role)
     if model != previous[0]:
         # Price the destination's sanitized wire, not reasoning it cannot replay.
-        messages[:] = LLMClient.sanitize_reasoning_on_model_switch(messages, previous[0], model)
+        messages[:] = working_messages_on_model_switch(
+            messages, previous[0], model, source_target=(getattr(ctx, "drive_root", None), getattr(ctx, "task_id", "")))
     if ((model, use_local) != previous or role or switched
             or not request_fit_current(context_fit_plan, model, use_local, effort, previous_effort=route[2])):
         context_fit_plan, active_context_mode = _loop()._rebind_context_fit_plan(

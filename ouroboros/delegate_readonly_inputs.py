@@ -202,6 +202,33 @@ def require_selected_tool(ctx: Any, tool: str, args: dict) -> dict:
     return bound
 
 
+def selected_one_line_reader(ctx: Any, ref: dict, *, page_chars: int, complete_chars: int) -> tuple:
+    """Admit the named file's one-line view with the host's effective read arguments.
+
+    An open character cursor can page through a fixed line and page size. A fixed cursor
+    must permit one request for the whole source; later delivery can still shorten it.
+    """
+    from ouroboros.tools.core_file_tools import read_admission
+
+    root, path = ref["root"], ref["path"]
+    proposed = {"root": root, "path": path, "start_line": 1, "max_lines": 1}
+    try:
+        args = require_selected_tool(ctx, "read_file", proposed)
+    except PermissionError:
+        return None, None
+    args.setdefault("max_chars", complete_chars if "start_char" in args else page_chars)
+    if (args.get("root") != root or args.get("path") != path or args.keys() - (proposed.keys() | {"start_char", "max_chars"})
+            or type(args["start_line"]) is not int or args["start_line"] != 1
+            or type(args["max_lines"]) is not int or args["max_lines"] < 1
+            or type(args["max_chars"]) is not int or args["max_chars"] < 1):
+        return None, None
+    if "start_char" in args and (type(args["start_char"]) is not int or args["start_char"] != 0
+                                 or args["max_chars"] < complete_chars):
+        return None, None
+    _, binding, refusal = read_admission(ctx, root, path)
+    return (args, binding) if refusal is None else (None, None)
+
+
 def _dispatch_read_binding(reader: Any, args: dict, *, defer_reads=None) -> Any:
     from ouroboros.tool_access import build_resolved_resource_binding
     from ouroboros.tools.tool_resolution import _normalize_dispatch_path_args_result

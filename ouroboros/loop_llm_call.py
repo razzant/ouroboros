@@ -1180,6 +1180,7 @@ def _send_main_candidate(
     candidate_predicate: Optional[Callable[[Any], Any]],
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,
     send_clock_policy: Any = None, canonical_messages: Optional[List[Dict[str, Any]]] = None,
+    native_source_target: tuple | None = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     predicate = candidate_predicate if candidate_predicate is not None else physical_fit_predicate
     if candidate_predicate is not None and physical_fit_predicate is not None:
@@ -1202,9 +1203,8 @@ def _send_main_candidate(
     work_by = str(getattr(tool_ctx, "active_route_options_by", "mind") or "mind") if work_opts is not None else "mind"
     if work_opts is None and tool_ctx is not None:
         sub_cfg = (getattr(tool_ctx, "task_metadata", None) or {}).get("configured_subagent")
-        if isinstance(sub_cfg, dict) and isinstance(sub_cfg.get("route_options"), dict):
-            work_opts = sub_cfg["route_options"]
-            work_route = str(sub_cfg.get("route_options_route") or "")
+        if isinstance(sub_cfg, dict) and isinstance(child_opts := sub_cfg.get("route_options"), dict):
+            work_opts, work_route = child_opts, str(sub_cfg.get("route_options_route") or "")
     eff_rt_mode = effective_runtime_mode(get_runtime_mode(), getattr(tool_ctx, "task_metadata", None) or {}) if tool_ctx is not None else ""
     route_scope = (
         contextlib.nullcontext()
@@ -1212,7 +1212,8 @@ def _send_main_candidate(
         else with_work_route_options(work_opts, route=work_route, by=work_by, runtime_mode=eff_rt_mode)
     )
     # Main's clock line per physical send; the consumed one joins ``canonical_messages``.
-    with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, route_scope, main_send_scope(send_clock_policy, canonical_messages):
+    with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, route_scope, main_send_scope(
+            send_clock_policy, canonical_messages, source_target=native_source_target):
         return llm.chat(**kwargs)
 
 
@@ -1445,7 +1446,8 @@ def call_llm_with_retry(
                 msg, usage = _send_main_candidate(
                     llm, kwargs, model=model, use_local=use_local, deadline_ts=deadline_ts,
                     physical_context=physical_context, candidate_predicate=candidate_predicate if attempt == 0 else None,
-                    physical_fit_predicate=physical_fit_predicate, send_clock_policy=send_clock_policy, canonical_messages=messages)
+                    physical_fit_predicate=physical_fit_predicate, send_clock_policy=send_clock_policy,
+                    canonical_messages=messages, native_source_target=(drive_root, task_id))
             physical = _own_capture(last_physical_attempt_capture(), prior)
             included = letter.observe(physical, usage) if letter else None
             mark_last_answer(accumulated_usage)
@@ -1544,8 +1546,7 @@ def call_llm_with_retry(
                 "has_text": bool(content and str(content).strip()),
             })
             append_jsonl(drive_logs / "events.jsonl", _round_event)
-            _emit_main_llm_call_state(event_queue, call_identity, "finished",
-                                      capture=_own_capture(last_physical_attempt_capture(), prior))
+            _emit_main_llm_call_state(event_queue, call_identity, "finished", capture=physical)
             return msg, cost
         except UsageAccountingError as e:  # a known pre-send refusal keeps the letter; any other end retires it
             if letter: letter.settle(_own_capture(physical_attempt_capture_from_exception(e), prior))
