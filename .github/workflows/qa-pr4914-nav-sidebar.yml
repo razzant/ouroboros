@@ -1,0 +1,57 @@
+# One-shot qualification; this workflow is not part of the product PR.
+name: qa pr4914 nav and sidebar
+on:
+  push:
+    branches: [qa/pr4914-wave]
+permissions:
+  contents: read
+jobs:
+  qa-nav-sidebar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+      PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+      OUROBOROS_RUN_UI_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 1
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install pinned browsers and Node
+        timeout-minutes: 70
+        run: python -I -S scripts/ci_browser_install.py --pinned-node --pinned-chromium chromium webkit
+      - name: Allow Chromium sandbox on the disposable runner
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Check navigation and one sidebar case
+        timeout-minutes: 40
+        env:
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          OUROBOROS_UI_BROWSER_ENGINE: chromium
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-safe" "$RUNNER_TEMP/qa-evidence" "$RUNNER_TEMP/qa-junit"
+          xvfb-run -a python -I -S scripts/safe_test.py \
+            --evidence-dir "$RUNNER_TEMP/qa-safe" --timeout 1800 \
+            -- python -m pytest \
+            tests/test_status_marks_nav_browser.py \
+            'tests/test_sidebar_activity_browser.py::test_sidebar_activity_census_and_navigation[1360-dark-False]' \
+            -m ui_browser --require-ui-browser -vv --tb=short --timeout=900 \
+            --junitxml="$RUNNER_TEMP/qa-junit/results.xml" \
+            --ci-evidence-dir="$RUNNER_TEMP/qa-evidence"
+      - name: Retain synthetic qualification evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-pr4914-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qa-safe/
+            ${{ runner.temp }}/qa-evidence/
+            ${{ runner.temp }}/qa-junit/
+          retention-days: 30
+          if-no-files-found: error
