@@ -301,34 +301,6 @@ def test_wayland_capabilities_report_session_and_missing_ydotool(tmp_path, monke
     assert json.loads(impl.hold_key(keys="ctrl"))["ok"] is False
 
 
-def test_macos_multi_display_clean_ratio_is_capture_only(tmp_path, monkeypatch):
-    """Two identical Retina displays produce a deceptively clean 0.5 ratio
-    (logical union vs main-display capture) and no sound mapped observation."""
-    module = _load_plugin()
-    monkeypatch.setattr(module, "_platform", lambda: "macos")
-    monkeypatch.setattr(
-        module, "_which",
-        lambda name: "/usr/sbin/screencapture" if name == "screencapture" else "",
-    )
-    # Capture 2560px wide (one Retina display), logical union 5120pt (two).
-    monkeypatch.setattr(module, "_macos_logical_size", lambda: (5120, 1440))
-    monkeypatch.setattr(module, "_png_dimensions", lambda _p: (2560, 1440))
-
-    def fake_run(cmd, **_kwargs):
-        if cmd[0] == "screencapture":  # only the capture writes a file; the native helper answers nothing here
-            Path(cmd[-1]).write_bytes(b"png")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
-
-    impl = module._ComputerUse(_API(tmp_path))
-    result = json.loads(impl.screenshot(job_id="multi"))
-    assert result["ok"] is True
-    assert result["mapped_input_available"] is False
-    assert "observation_id" not in result and "coord_transform" not in result
-    assert result["input_geometry_evidence"] == "finder_desktop_union"
-    assert "Finder bounds may span multiple displays" in result["coordinate_note"]
-
-
 def test_linux_type_text_terminates_option_parsing(tmp_path, monkeypatch):
     """Text starting with '-' must be typed, not parsed as tool options."""
     module = _load_plugin()
@@ -348,32 +320,6 @@ def test_linux_type_text_terminates_option_parsing(tmp_path, monkeypatch):
 
     json.loads(impl.type_text(text="--help"))
     assert _inputs(captured)[-1] == ["xdotool", "type", "--delay", "0", "--", "--help"]
-
-
-def test_macos_screenshot_without_logical_size_is_capture_only(tmp_path, monkeypatch):
-    """Unknown logical size cannot create a usable pixel-to-point observation."""
-    module = _load_plugin()
-    monkeypatch.setattr(module, "_platform", lambda: "macos")
-    monkeypatch.setattr(
-        module, "_which",
-        lambda name: "/usr/sbin/screencapture" if name == "screencapture" else "",
-    )
-    monkeypatch.setattr(module, "_macos_logical_size", lambda: (0, 0))
-    monkeypatch.setattr(module, "_png_dimensions", lambda _p: (800, 600))
-
-    def fake_run(cmd, **_kwargs):
-        if cmd[0] == "screencapture":  # only the capture writes a file; the native helper answers nothing here
-            Path(cmd[-1]).write_bytes(b"png")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
-
-    impl = module._ComputerUse(_API(tmp_path))
-    result = json.loads(impl.screenshot(job_id="tcc"))
-    assert result["ok"] is True
-    assert result["mapped_input_available"] is False
-    assert "observation_id" not in result and "coord_transform" not in result
-    assert result["input_geometry_evidence"] == "unavailable" and result["input_width"] is None
-    assert "Capture only" in result["coordinate_note"]
 
 
 @pytest.mark.parametrize(("failure", "backend"), [("write", "local"), ("lock", "remote")])

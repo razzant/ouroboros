@@ -36,7 +36,7 @@ ClawHub lands atomically by file hash. Direct review precedes `ensure_skill_depe
 
 ### Desktop actions and result views
 
-`skills/unix_computer_use/`: macOS quiet AX/exposure/same-window `until_text`, capture-only ScreenCaptureKit exact-window `macos_capture.py`/`macos_stream.py` and local/SSH `paste_chord.js`/`input_events.js` (full targets/grants/receipts: `SKILL.md`).
+`skills/unix_computer_use/`: macOS quiet AX/exposure/same-window `until_text`, capture-only ScreenCaptureKit exact-window `macos_capture.py`/`macos_stream.py` and local/SSH `paste_chord.js`/`input_events.js` (targets/grants/receipts: `SKILL.md`). After a local System Events request, input requires a successful reply and a verified target in front. A successful targeted call reports any proven grant; without display bounds, the image is capture-only. An ordinary core Update cannot add the Automation declaration to an installed app.
 
 Composition/`PRODUCER_RESULT_SOURCE_JSON` vs `FULL_RESULT_SOURCE_JSON`: `tools/tool_result.py`, `loop_tool_execution.py`.
 
