@@ -201,7 +201,7 @@ test('the ownership check sees a second painter, a painted mark and a retired na
 });
 
 test('every moving mark rides one wave: its dots start on the document timeline, other animations are left alone', () => {
-    const wave = (startTime) => ({ animationName: 'status-mark-bounce', startTime });
+    const wave = (startTime, animationName = 'status-mark-bounce') => ({ animationName, startTime });
     const other = { animationName: 'chat-quote-target', startTime: 900 };
     const mark = { children: [0, 1, 2].map(() => ({ animations: [] })) };
     for (const dot of mark.children) dot.getAnimations = () => dot.animations;
@@ -223,6 +223,10 @@ test('every moving mark rides one wave: its dots start on the document timeline,
     listeners.get('animationstart').fn({ animationName: 'status-mark-bounce', target: { parentElement: mark } });
     assert.deepEqual(mark.children.map((dot) => dot.animations[0].startTime), [0, 0, 0], 'all three dots, delays kept');
     assert.equal(other.startTime, 900);
+    // Older engines interpolate the same wave with ordinary transforms, still on the same document clock.
+    mark.children[0].animations = [wave(800, 'status-mark-bounce-basic')];
+    listeners.get('animationstart').fn({ animationName: 'status-mark-bounce-basic', target: { parentElement: mark } });
+    assert.equal(mark.children[0].animations[0].startTime, 0);
     listeners.get('animationstart').fn({ animationName: 'thinking-pulse', target: { parentElement: mark } });
     dispose();
     assert.equal(listeners.has('animationstart'), false, 'the disposer removes the hook');

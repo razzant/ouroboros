@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -301,6 +302,13 @@ def test_cards_activity_logs_and_budget_speak_the_status_marks(tmp_path, engine)
                     }""", theme)
                     assert paint["actual"] == paint["expected"], paint
                     page.screenshot(path=str(evidence / f"cards-surfaces-{engine}-{theme}-{motion}.png"))
+                    if theme == "light" and motion != "reduce":
+                        # A WebKit that ignores @property must still interpolate fractional dot positions.
+                        basic_css = re.sub(r"@property\s+--[^{}]+\{[^{}]*\}", "", (WEB / "ui.css").read_text(encoding="utf-8"))
+                        page.route("**/ui.css", lambda route: route.fulfill(content_type="text/css", body=basic_css))
+                        page.reload()
+                        page.wait_for_function("window.ready === true")
+                        _check_sending_wave(page)
                     page.close()
             finally:
                 browser.close()
