@@ -1,0 +1,90 @@
+name: Scheduled assignments (one-off Ubuntu qualification)
+run-name: Scheduled assignment qualification / ${{ github.sha }}
+on:
+  push:
+    branches: [qual/scheduled-assignment-56b34e11]
+    paths: [.github/workflows/scheduled-assignment-qualification.yml]
+permissions:
+  contents: read
+jobs:
+  focused-ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Pin product checkout and carry only the verifier out of tree
+        id: bind
+        shell: bash
+        env:
+          EXPECTED_BASE: 79adffc308b2880d3d5e1ee1b19a13c804fdbf55
+          EXPECTED_TREE: 56b34e11bc3c9bc70e76cdcd77d2a2c9927e64c4
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          read -r qa product extra <<< "$(git rev-list --parents -n 1 HEAD)"
+          test "$qa" = "$GITHUB_SHA"
+          test -n "$product"
+          test -z "$extra"
+          test "$(git rev-list --parents -n 1 "$product")" = "$product 7fd2f00dfa5167d2b07df0f76e5c0b304e681493 $EXPECTED_BASE"
+          test "$(git rev-parse "$product^{tree}")" = "$EXPECTED_TREE"
+          expected=$'.github/workflows/scheduled-assignment-qualification.yml\nscripts/scheduled_assignment_qualification.py'
+          test "$(git diff --name-only "$product" "$qa")" = "$expected"
+          test "$(git cat-file -t "$EXPECTED_BASE:skills/telegram")" = tree
+          q="$RUNNER_TEMP/scheduled-assignment-qualification"
+          mkdir "$q"
+          mkdir "$q/public"
+          git show "$qa:scripts/scheduled_assignment_qualification.py" > "$q/check.py"
+          git switch --detach "$product"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          printf 'QUAL_DIR=%s\nPRODUCT_SHA=%s\nPRODUCT_BASE=%s\nPRODUCT_TREE=%s\n' "$q" "$product" "$EXPECTED_BASE" "$EXPECTED_TREE" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-python-env
+        id: python_env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        id: node_env
+        with:
+          node-version: '22'
+      - name: Check corrected consumers, Telegram upgrade and size
+        id: core
+        if: ${{ !cancelled() && steps.python_env.outcome == 'success' && steps.node_env.outcome == 'success' }}
+        run: python -B "$QUAL_DIR/check.py" core
+      - name: Install the pinned UI browser toolchain
+        id: browsers
+        if: ${{ !cancelled() && steps.python_env.outcome == 'success' && steps.node_env.outcome == 'success' }}
+        timeout-minutes: 60
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Activity journey in Chromium and WebKit
+        id: ui
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+        run: python -B "$QUAL_DIR/check.py" browser
+      - name: Export only the focused synthetic frames and outcome summary
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        env:
+          SETUP_PYTHON_OUTCOME: ${{ steps.python_env.outcome }}
+          SETUP_NODE_OUTCOME: ${{ steps.node_env.outcome }}
+          CORE_OUTCOME: ${{ steps.core.outcome }}
+          INSTALL_BROWSERS_OUTCOME: ${{ steps.browsers.outcome }}
+          BROWSER_OUTCOME: ${{ steps.ui.outcome }}
+        run: python3 -B "$QUAL_DIR/check.py" export
+      - name: Upload focused qualification evidence
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scheduled-assignment-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/scheduled-assignment-qualification/public/summary.json
+            ${{ runner.temp }}/scheduled-assignment-qualification/public/chromium-*.png
+            ${{ runner.temp }}/scheduled-assignment-qualification/public/webkit-*.png
+          if-no-files-found: error
+          retention-days: 7
