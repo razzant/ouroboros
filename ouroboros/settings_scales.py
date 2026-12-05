@@ -274,6 +274,8 @@ IMMEDIATE_SETTINGS = frozenset({
     "MCP_ENABLED",
     "MCP_SERVERS",
     "MCP_TOOL_TIMEOUT_SEC",
+    # Projected live by /api/state (remote_placement.state_view -> remote_server_ui.web_origin_for_row).
+    "OUROBOROS_ENGINE_WEB_ORIGINS",
 })
 
 RESTART_REQUIRED_SETTINGS = frozenset({

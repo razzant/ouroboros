@@ -96,7 +96,7 @@ def _show_legacy_setup_alert(window, *, missing_main: bool, reload: Callable[[],
     alert.beginSheetModalForWindow_completionHandler_(native, answered)
 
 
-def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
+def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader, *, reveal_local: Callable[[], None] | None = None) -> list:
     """macOS recovery outside the selected page; other hosts keep their existing chrome.
 
     pywebview 5.4 retains its application menu across GUI loops. Each normal
@@ -147,10 +147,15 @@ def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
                 return
             missing_main = legacy and status == 404
 
+            def navigate(path: str) -> None:
+                if reveal_local is not None:
+                    reveal_local()
+                window.load_url(f"http://127.0.0.1:{port}{path}")
+
             def reload() -> None:
                 try:
                     if active() and still_bound():
-                        window.load_url(f"http://127.0.0.1:{port}/")
+                        navigate("/")
                 except Exception:
                     log.warning("Could not reload setup in this window.", exc_info=True)
 
@@ -163,7 +168,7 @@ def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
                                  "its main page answers 404 too" if missing_main else "setup lives on its main page")
                         _show_legacy_setup_alert(window, missing_main=missing_main, reload=reload)
                     else:
-                        window.load_url(f"http://127.0.0.1:{port}/onboarding?builtin=1")
+                        navigate("/onboarding?builtin=1")
                 except Exception:
                     log.warning("Could not open setup in this window.", exc_info=True)
 

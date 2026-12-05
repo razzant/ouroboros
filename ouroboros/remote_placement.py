@@ -350,6 +350,7 @@ def placement_save_error(body: Dict[str, Any], stored: Mapping[str, Any], *, res
     save never depends on a host answering."""
     from ouroboros.remote_engines import (ENGINE_CONNECTIONS_KEY, TRUST_KEY, bind_saved_trust,
                                           normalize_engine_connections)
+    from ouroboros.remote_server_ui import ENGINE_WEB_ORIGINS_KEY, prune_saved_web_origins
 
     if ENGINE_CONNECTIONS_KEY in body and (error := normalize_engine_connections(body[ENGINE_CONNECTIONS_KEY])[1]):
         return error, "engine_connections_invalid"
@@ -358,6 +359,11 @@ def placement_save_error(body: Dict[str, Any], stored: Mapping[str, Any], *, res
         return said + " Nothing was saved.", "engine_trust_unproven"
     if trust is not None:
         body[TRUST_KEY] = trust
+    web_origins, web_error, web_code = prune_saved_web_origins(body, stored)
+    if web_error:
+        return web_error + " Nothing was saved.", web_code
+    if web_origins is not None:
+        body[ENGINE_WEB_ORIGINS_KEY] = web_origins
     if error := remote_route_error({**body, **restored} if restored else body, stored):
         return error, "remote_route_role_invalid"
     if COMPUTERS_KEY in body:
@@ -618,16 +624,28 @@ def state_view(settings: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     from ouroboros.remote_engines import engine_connection_rows, trust_store
     from ouroboros.remote_identity import this_computer_name
     from ouroboros.remote_recipients import engine_facts
+    from ouroboros.remote_server_ui import web_bindings_for_rows
 
     try:
         pending = engine_facts(settings)
     except Exception:  # a projection read: the engines stay listed, their pending scopes unread
         log.warning("Engine scopes unreadable for the computers projection", exc_info=True)
         pending = {}
-    engines = [{"name": str(row["name"]), "label": str(row.get("label") or "").strip() or str(row["name"]),
-                "enabled": row.get("enabled", True) is not False, "trusted": bool(trust_store(row)),
-                **pending.get(str(row["name"]), {})}
-               for row in engine_connection_rows(settings)]
+    rows = engine_connection_rows(settings)
+    bindings = web_bindings_for_rows(rows, settings)
+    engines = []
+    for row in rows:
+        name = str(row["name"])
+        entry: Dict[str, Any] = {
+            "name": name,
+            "label": str(row.get("label") or "").strip() or name,
+            "enabled": row.get("enabled", True) is not False,
+            "trusted": bool(trust_store(row)),
+            **pending.get(name, {}),
+        }
+        if name in bindings:
+            entry["ui_origin"], entry["ui_binding"] = bindings[name]
+        engines.append(entry)
     return {"this_computer": this_computer_name(), "new_sessions": new_sessions_computer(settings),
             "agents": subagent_computers(settings), "engines": engines, "order": ORDER_SENTENCE}
 

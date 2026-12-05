@@ -47,6 +47,7 @@ from ouroboros.desktop_autostart import BACKGROUND_ENV, keep_running_choice, set
 from ouroboros.desktop_notifications import UNAVAILABLE, capability, native_notifier, platform_name, refused
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_page_zoom import PageZoom
+from ouroboros.launcher_remote_view import RemoteServerView, bridge_remote_view
 from ouroboros.launcher_window_chrome import WindowChrome
 from ouroboros.platform_layer import request_native_attention, signal_pid
 
@@ -449,6 +450,8 @@ class Background:
         self.appearance = NativeAppearance()  # the window's caption tint follows its page (Windows)
         self.chrome = WindowChrome()  # the main window's title bar follows its document (macOS)
         self.zoom = PageZoom(on_changed=lambda: self.chrome.zoom_changed())  # the owner's Interface size here
+        self.remote_view = RemoteServerView(on_panic=self.request_panic, local_port=read_port,
+                                            on_guest_view=self.zoom.bind_guest)
         self.notifications = native_notifier(self.open_notification, self.indicator)
         self._asking = threading.Lock()
         self._poller = None
@@ -496,12 +499,18 @@ class Background:
         self.window = window
         self.appearance.attach(window)  # every window, indicator or not: its own before_show and close
         self.chrome.attach(window)
+        self.remote_view.attach(window)
         self.zoom.attach(window)
         window.events.closing += self.closing
         window.events.shown += self._window_shown  # set for a hidden window too (pywebview 5.4)
         if self.indicator is not None:
             window.events.before_show += self._attach_native
         return window
+
+    def reveal_local_for_setup(self) -> None:
+        """Called by AppKit only on a committed Help navigation, never while asking to discard a draft."""
+        if self.remote_view.status()['active']:
+            self.remote_view.show_local()
 
     def attach_setup(self, window):
         """A Git-setup, onboarding or Startup Failed window: the app's Quit is this launcher's Quit (``request_quit``),
@@ -797,6 +806,8 @@ class Background:
         """A system notification was clicked: open the window as it was left, then hand the page the
         token it chose; the page maps it to the source (an unknown token after a reload only opens)."""
         self.show_window()
+        if getattr(self, "remote_view", None) is not None and self.remote_view.supported:
+            self.remote_view.show_local()
         if not token or self.window is None:
             return
         try:
@@ -923,7 +934,29 @@ class DesktopApi:
         return {"shell_version": _SHELL_VERSION, **self._shell_facts, "persistent_storage": PERSISTENT_WEBVIEW_STORAGE,
                 "native_notifications": self._notifier_answer("status"), "interface_size": self._zoom_info(),
                 "panic_consciousness_confirm": callable(getattr(self, "request_panic_consciousness_start", None)),
-                "local_context_archive": webview2_renderer(sys.modules.get("webview"))}
+                "local_context_archive": webview2_renderer(sys.modules.get("webview")),
+                "in_app_server_view": self._remote_view_capability()}
+
+    def _remote_view_capability(self) -> dict:
+        rv = getattr(self._background, "remote_view", None)
+        if rv is None or not hasattr(rv, "capability"):
+            return {"supported": False, "ready": False, "reason": "no_remote_view"}
+        return rv.capability()
+
+    def open_server_view(self, url: str, label: str = "") -> dict:
+        return bridge_remote_view(self._background, "open", url, label)
+
+    def show_local_view(self) -> dict:
+        return bridge_remote_view(self._background, "local")
+
+    def resume_server_view(self) -> dict:
+        return bridge_remote_view(self._background, "resume")
+
+    def close_server_view(self) -> dict:
+        return bridge_remote_view(self._background, "close")
+
+    def server_view_status(self) -> dict:
+        return bridge_remote_view(self._background, "status")
 
     def open_local_context_report(self) -> dict:
         """Open the separate offline viewer; the ordinary page gets only its window status."""

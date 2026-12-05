@@ -1572,7 +1572,7 @@ def main(argv=()):
     enable_quote_menu(window, url)
     _webview_window = attach_media_permissions(background.attach(window), url)  # Persist cookies and website data (ouroboros.theme); rebuild/limits: ARCHITECTURE §3.
     webview.start(func=background.run, debug=False, private_mode=False,
-                  menu=setup_recovery_menu(window, _ready_setup_endpoint))
+                  menu=setup_recovery_menu(window, _ready_setup_endpoint, reveal_local=background.reveal_local_for_setup))
 
 
 if __name__ == "__main__":

@@ -433,8 +433,14 @@ def _is_owner_settings_self_elevation_post(request: Any) -> bool:
             return True
         from ouroboros.remote_engines import ENGINE_CONNECTIONS_KEY, TRUST_KEY
         from ouroboros.remote_placement import COMPUTERS_KEY, NEW_SESSIONS_KEY
+        from ouroboros.remote_server_ui import ENGINE_WEB_ORIGINS_KEY
 
-        if ({ENGINE_CONNECTIONS_KEY, TRUST_KEY, COMPUTERS_KEY, NEW_SESSIONS_KEY} & proposed.keys()
+        # A stored web destination is an owner's choice too. A precondition only reads it.
+        removed = proposed.get("unset", [])
+        if not isinstance(removed, list) or not all(isinstance(key, str) for key in removed):
+            return True
+        changed_keys = proposed.keys() | set(removed)
+        if ({ENGINE_CONNECTIONS_KEY, TRUST_KEY, COMPUTERS_KEY, NEW_SESSIONS_KEY, ENGINE_WEB_ORIGINS_KEY} & changed_keys
                 or _has_recipient_answer(proposed)):
             return True
         from ouroboros.repo_remotes import settings_keep_code_local

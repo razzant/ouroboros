@@ -3454,7 +3454,7 @@ trust <name> with this`, a test session, and `Add engine` once it answered; the 
 covers agents' sessions: their memory can include other rooms', and the card says that Main, a room's or a work's own
 model and the roles that follow Main send there only what is confirmed when they are chosen. An engine's page: `Accepts new
 sessions`, its state with Check, Accounts there, `What goes there` (its `Review what goes there` shows what Main and
-the roles that follow it already route there with no consent, and confirms it), its connection fields, Disconnect and Remove
+the roles that follow it already route there with no consent, and confirms it), its connection fields, Disconnect, optional `Ouroboros web address` (linking the engine in New project and Other servers, bound to its SSH destination, engine home and trust identity) and Remove
 (`web/modules/settings_engine_connections.js`, `settings_computers.js`).
 
 **What goes to a server engine** (`web/modules/recipient_disclosure.js`; rules: `ouroboros/remote_recipients.py`) is
@@ -3798,7 +3798,7 @@ while it says what waits for the owner, and only the chosen row is strong. Only 
 its ⋯'s menu open, do its ⋯ and Pin (no column) take a press and the time's place over the name's faded end; a pen that cannot hover keeps its ⋯ drawn at the row's end, in a column of its own. Its menu opens from its ⋯ (a fine pointer), a right-click, Shift+F10 or a long press;
 it first says the row's state as its mark and words and what its time is, then offers Pin or Unpin; pinning neither opens nor reads it. Its Working folder… shows and repairs
 missing, unusable or unset bindings. No folder stays until a folder is chosen. It names work keeping
-its folder before Save. Closing during Save reports an unknown outcome; reopening reads afresh. Pins lead the one list of rows `--space-1`
+its folder before Save. Closing during Save reports an unknown outcome; reopening reads afresh. Its Copy project link copies an exact versioned read-only permalink bound to this server's proven data profile, project id and room id; New project defaults to This computer, lists configured SSH engines directly beside it (opening linked trusted HTTPS or native-app loopback origins after rechecking current engine settings, linking unlinked or edited engines to Settings → Claudexor engines, and gating host-local loopback links strictly on the native desktop app), and keeps Another server (one address/link input and one combined device-local list for trusted HTTPS or loopback HTTP servers; reachable linked engines and saved destinations are also surfaced under Other servers below the Projects list, deduplicated by server origin, without adding a second scroller; on the native macOS app, opening stays inside the same window in an isolated unbridged view under a native bar outside the server page naming its origin, with ← This Mac and Local Panic while local work and drafts stay live; other clients open top-level without browsing local folders or creating work on reconnect). Pins lead the one list of rows `--space-1`
 apart, one `--space-2` more before the next shown row their only boundary: no caption, tint, rule or column. A pinned
 row keeps a quiet pin glyph at rest beside its shifted time where its Pin is drawn, swapping to Unpin in place only on
 the Pin's own hover or keyboard focus (mark-only on touch; chosen ink on the active row); its tooltip and accessible

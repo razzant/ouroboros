@@ -19,23 +19,25 @@
  * Ordinary writes use `writeEntry`; trusting saves the row and its checked store together, guarded by both settings
  * read tokens. Install is a separate explicit press for the preflight shown, and never starts the engine. */
 import { apiClient } from './api_client.js';
-import { ENGINE_TRUST_KEY, MAC_NAME, THIS_COMPUTER, adoptListing, engineTrustMap, readRemoteEngines, savedEngineStore,
-    savedEngineTrust } from './computers.js';
+import { DEFAULT_ENGINE_HOME, ENGINE_TRUST_KEY, ENGINE_WEB_ORIGINS_KEY, MAC_NAME, THIS_COMPUTER, adoptListing,
+    engineTrustMap, readRemoteEngines, savedEngineStore, savedEngineTrust, savedEngineWebOrigin } from './computers.js';
 import { runTestSession, testSessionHtml, testSessionWords, testable } from './computer_test_session.js';
 import { openConfirmDialog } from './confirm_dialog.js';
+import { ENGINE_CHANGED_OUTCOME, ENGINE_CONNECTIONS_KEY, engineRecipientIdentity,
+    engineWebOriginBasis, setEngineWebOrigin, trustRefusal } from './engine_connection_policies.js';
 import { installHtml } from './engine_install_card.js';
 import { harnessPresentation } from './harness_presentation.js';
+import { fmtInto } from './i18n.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
 import { controlIcon } from './page_icons.js';
 import { CONFIRMATION_FIELD, confirmRecipients, recipientsOf } from './recipient_disclosure.js';
 import { connectionNameFor } from './settings_connections.js';
 import { commitSetting, landed, outcomeLine, readSettings, setButtonBusy, writeConsent, writeEntry } from './settings_controls.js';
-import { HAND_WRITTEN } from './settings_rows.js';
 import { errorWords, setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
-export const ENGINE_CONNECTIONS_KEY = 'OUROBOROS_ENGINE_CONNECTIONS';
-export { readRemoteEngines };
+export { ENGINE_CONNECTIONS_KEY, ENGINE_TRUST_KEY, ENGINE_WEB_ORIGINS_KEY, engineRecipientIdentity,
+    engineWebOriginBasis, readRemoteEngines, setEngineWebOrigin };
 
 /** What the card says behind its More (DESIGN "Settings": a paragraph waits behind More). */
 export const engineDetails = () => 'Ouroboros attaches to the Claudexor engine already running there over SSH; it never '
@@ -259,17 +261,33 @@ export const mayConnect = (check, trusted, answered = true) => Boolean(takesSess
 
 /* ---- The list and the paths -------------------------------------------------------------------------------------- */
 
-/** The page of a saved computer (`engines/<name>`), or Add computer (`engines/new`); settings.js forwards the
- *  `accounts/engine/…` addresses they had before. */
-export const enginePath = (name = '') => `engines/${name ? encodeURIComponent(name) : 'new'}`;
+const ENGINE_DETAIL_PREFIX = 'entry';
 
-/** `engines/<name>` as `{ name, fresh: false }`, `engines/new` as `{ name: '', fresh: true }`; null for neither. A new
- *  computer is never named `new` (`engineNameFor`). */
+/** The page of a saved computer (`engines/<name>`, or `engines/entry/<name>` when `name` would collide with the
+ *  reserved `new` or `entry` segments), or Add computer (`engines/new`); settings.js forwards the
+ *  `accounts/engine/…` addresses they had before. */
+export const enginePath = (name = '') => {
+    if (!name) return 'engines/new';
+    const encoded = encodeURIComponent(name);
+    if (name === 'new' || name === ENGINE_DETAIL_PREFIX) return `engines/${ENGINE_DETAIL_PREFIX}/${encoded}`;
+    return `engines/${encoded}`;
+};
+
+/** `engines/<name>` or `engines/entry/<name>` as `{ name, fresh: false }`, `engines/new` as `{ name: '', fresh: true }`;
+ *  null for neither. A saved computer literally named `new` resolves through `engines/entry/new` to its own detail page. */
 export function parseEnginePath(path) {
-    const [family, name = '', ...rest] = String(path || '').split('/');
-    if (family !== 'engines' || !name || rest.length) return null;
-    if (name === 'new') return { name: '', fresh: true };
-    try { return { name: decodeURIComponent(name), fresh: false }; } catch { return { name, fresh: false }; }
+    const parts = String(path || '').split('/');
+    if (parts[0] !== 'engines') return null;
+    if (parts.length === 2) {
+        const segment = parts[1];
+        if (!segment) return null;
+        if (segment === 'new') return { name: '', fresh: true };
+        try { return { name: decodeURIComponent(segment), fresh: false }; } catch { return { name: segment, fresh: false }; }
+    }
+    if (parts.length === 3 && parts[1] === ENGINE_DETAIL_PREFIX && parts[2]) {
+        try { return { name: decodeURIComponent(parts[2]), fresh: false }; } catch { return { name: parts[2], fresh: false }; }
+    }
+    return null;
 }
 
 /** A new computer's stored name, minted once from its host like an added key's; never `default`, `local` or `new`. */
@@ -328,7 +346,7 @@ export async function readComputerFacts({ api = apiClient } = {}) {
 
 const GONE = new Error('The computer changed since this page read it.');
 const TAKEN = new Error('Another computer already has this name.');
-const CHANGED = { state: 'changed_elsewhere', effect: 'now', withheld: '', message: '', code: '' };
+const CHANGED = ENGINE_CHANGED_OUTCOME;
 
 /** One write of one computer entry (`change(before)` answers the entry to store, null removes it): a fresh read with
  *  that key's token. An entry gone or changed since its page read it answers `changed_elsewhere`, never written over. */
@@ -352,10 +370,6 @@ export function setEngineEnabled(name, on, label = '') {
         return next;
     }, label);
 }
-
-export { ENGINE_TRUST_KEY };
-
-const trustRefusal = (code, message) => ({ state: 'refused', effect: 'now', withheld: '', code, message });
 
 /** One write for the checked row and what its check proved (`proven`: the store and SSH principal). `bind_saved_trust`
  *  still checks both against what this installation proves. */
@@ -456,7 +470,6 @@ function consentHtml(label, check, adding) {
 /* ---- One computer's page, and Add computer ---------------------------------------------------------------------- */
 
 let pageSerial = 0;
-const DEFAULT_ENGINE_HOME = '~/.claudexor/v3';
 const FIELDS = [
     ['label', 'Name', 'e.g. Build box', ''],
     ['ssh_host', 'SSH destination', 'alias from ~/.ssh/config, or user@host',
@@ -493,6 +506,9 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     let busy = false;
     let gone = false;
     let said = null;
+    let webOriginBase = null;
+    let webOriginDraft = null;
+    let webOriginSaid = null;
     let generation = 0;     // a read, a Check or a Disconnect answers only the page state it was asked for
     let unbindChoosers = () => {};
     const find = (selector) => container.querySelector(selector);
@@ -551,17 +567,36 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         unbindChoosers = bindModelChoosers(container);
     }
 
+    function syncConnectionFields(row = stored()) {
+        if (!row) return;
+        asRead = JSON.stringify(row);
+        for (const [key] of FIELDS) {
+            const input = find(`[data-engine-field="${key}"]`);
+            if (input) input.value = String(row[key] || '');
+        }
+    }
+
+    function syncWebOriginInput(row = stored()) {
+        if (!row) return;
+        const webInput = find('[data-engine-web-origin]');
+        if (webInput) webInput.value = savedEngineWebOrigin(settings, name, row).origin;
+        webOriginBase = {
+            expectedIdentity: engineRecipientIdentity(settings, row),
+            expectedOrigin: engineWebOriginBasis(settings, name),
+        };
+    }
+
     function draw() {
         if (adding) { if (!find('[data-engine-add]')) drawAdd(); paint(); return; }
         const row = stored();
         asRead = JSON.stringify(row);
         if (!row) {
+            webOriginBase = null;
             container.innerHTML = '<p class="settings-page-lead">This computer is no longer saved.</p>';
             return;
         }
         NAMES.set(row.name, labelOf(row));
         const on = row.enabled !== false;
-        const label = escapeHtml(labelOf(row));
         container.innerHTML = `<p class="settings-page-lead" data-engine-lead><span class="computer-mark-glyph" aria-hidden="true">${controlIcon('server', 14)}</span>
                 <span data-engine-lead-text></span></p>
             <p class="settings-card-note" data-engine-owed data-tone="warn" hidden></p>
@@ -569,7 +604,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                 <h3 class="settings-card-title">In use</h3>
                 <div class="settings-rows"><div class="ui-row settings-row" data-kind="switch">
                     <p class="ui-row-title" id="${uid}-accepts">Accepts new sessions</p>
-                    <div class="ui-row-meta"><span id="${uid}-accepts-meta">Off: nothing new starts on ${label}, even where it is chosen. Running sessions finish.</span></div>
+                    <div class="ui-row-meta"><span id="${uid}-accepts-meta" data-engine-accepts-meta data-i18n-fmt></span></div>
                     <div class="ui-row-actions">${switchHtml(`data-engine-accepts aria-labelledby="${uid}-accepts" aria-describedby="${uid}-accepts-meta"`, on)}</div></div></div>
                 <p class="settings-card-note computer-reach"><span class="ui-status" data-engine-status></span> <span data-engine-meta></span>
                     <button type="button" class="btn btn-ghost btn-sm" data-engine-check>Check</button>
@@ -579,7 +614,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             <section class="ui-card settings-card" data-engine-install-card hidden></section>
             <section class="ui-card settings-card" data-computer-accounts-card>
                 <h3 class="settings-card-title">Accounts there</h3>
-                <p class="settings-card-lead">Accounts belong to ${label}; nothing is copied from ${escapeHtml(MAC_NAME)}.</p>
+                <p class="settings-card-lead" data-engine-accounts-lead data-i18n-fmt></p>
                 <div class="settings-rows" data-computer-accounts></div>
             </section>
             <section class="ui-card settings-card" data-computer-sends${row.trusted === true ? '' : ' hidden'}>
@@ -599,10 +634,33 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                 </div>
                 <p class="settings-card-note">Check reads the running engine over SSH; Disconnect closes this computer's tunnel to it. Neither starts or stops anything there.</p>
             </section>
+            <section class="ui-card settings-card accounts-key" data-engine-web-origin-card data-setting-row="${ENGINE_WEB_ORIGINS_KEY}">
+                <h3 class="settings-card-title">Ouroboros web address</h3>
+                <p class="settings-card-lead" data-engine-web-origin-lead data-i18n-fmt></p>
+                <div class="accounts-key-form">
+                    <div class="form-field ui-field">
+                        <label for="${uid}-web_origin">Server address</label>
+                        <input id="${uid}-web_origin" class="ui-control" type="url" data-engine-web-origin placeholder="https://server.example or http://127.0.0.1:9000" autocomplete="off" spellcheck="false">
+                        <div class="ui-field-help" data-engine-web-origin-help>Use https:// or a host-local loopback SSH tunnel (http://127.0.0.1:… or http://localhost:…). Retargeting or rebinding trust clears this link.</div>
+                    </div>
+                </div>
+                <div class="ui-action-row">
+                    <button type="button" class="btn btn-save" data-engine-web-origin-save>Save</button>
+                    <button type="button" class="btn btn-default" data-engine-web-origin-clear hidden>Clear</button>
+                    <span class="ui-result" data-engine-web-origin-result role="status" aria-live="polite"></span>
+                </div>
+            </section>
             <div class="ui-action-row settings-foot"><button type="button" class="btn btn-danger" data-editor-remove>Remove</button></div>`;
-        for (const [key] of FIELDS) find(`[data-engine-field="${key}"]`).value = String(row[key] || '');
+        syncConnectionFields(row);
+        if (webOriginDraft) {
+            const webInput = find('[data-engine-web-origin]');
+            if (webInput) webInput.value = webOriginDraft.value;
+        } else {
+            syncWebOriginInput(row);
+        }
         paint();
         if (said) setResult(find('[data-editor-result]'), said);
+        if (webOriginSaid) setResult(find('[data-engine-web-origin-result]'), webOriginSaid);
     }
 
     // The state line, the owed stops, what Check read and who is signed in there, and what the controls may do now.
@@ -611,6 +669,25 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         const row = stored();
         const mark = find('[data-engine-status]');
         if (!mark || (!adding && !row)) return;
+        if (row) {
+            const nameLabel = labelOf(row);
+            if (row.name) NAMES.set(row.name, nameLabel);
+            fmtInto(
+                find('[data-engine-accepts-meta]'),
+                'Off: nothing new starts on {name}, even where it is chosen. Running sessions finish.',
+                { name: nameLabel },
+            );
+            fmtInto(
+                find('[data-engine-accounts-lead]'),
+                'Accounts belong to {name}; nothing is copied from {computer}.',
+                { name: nameLabel, computer: MAC_NAME },
+            );
+            fmtInto(
+                find('[data-engine-web-origin-lead]'),
+                'Optional. Links {name} in New project and Other servers so you can open its Ouroboros interface directly.',
+                { name: nameLabel },
+            );
+        }
         const facts = engineRowFacts({ draft: adding && !row, dirty, enabled: row?.enabled !== false,
             observation: status?.observation || {}, check, owed: status ? status.owed_stops : undefined });
         const renewal = trustChanged(row);
@@ -703,7 +780,18 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         if (disconnect) disconnect.disabled = busy;
         const add = find('[data-engine-add]');
         if (add) add.disabled = busy;
-        for (const control of container.querySelectorAll('[data-engine-field], [data-editor-save], [data-editor-remove], [data-engine-accepts], [data-computer-sends-review]')) {
+        const webClear = find('[data-engine-web-origin-clear]');
+        const savedWeb = savedEngineWebOrigin(settings, name, row);
+        if (webClear) webClear.hidden = !savedWeb.origin;
+        const webHelp = find('[data-engine-web-origin-help]');
+        if (webHelp) {
+            webHelp.textContent = savedWeb.unreadable
+                ? 'Saved web address could not be read and is not used. Enter an https:// or host-local loopback address and press Save.'
+                : savedWeb.mismatched
+                    ? 'Saved web address belongs to another engine identity and is not used. Enter an https:// or host-local loopback address and press Save.'
+                    : 'Use https:// or a host-local loopback SSH tunnel (http://127.0.0.1:… or http://localhost:…). Retargeting or rebinding trust clears this link.';
+        }
+        for (const control of container.querySelectorAll('[data-engine-field], [data-editor-save], [data-editor-remove], [data-engine-accepts], [data-computer-sends-review], [data-engine-web-origin], [data-engine-web-origin-save], [data-engine-web-origin-clear]')) {
             control.disabled = busy;
         }
     }
@@ -737,17 +825,31 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         }
     }
 
-    async function reload({ keep = false } = {}) {
+    async function reload({ keep = false, syncWeb = !keep } = {}) {
         const asked = generation += 1;
         let next;
         try { next = await read(); } catch { return; }  // the form keeps what it shows
         if (gone || asked !== generation) return;
-        const changed = JSON.stringify(stored()) !== JSON.stringify(stored(next));
+        const nextRow = stored(next);
+        const changed = JSON.stringify(stored()) !== JSON.stringify(nextRow);
         settings = next;
         if (changed) { status = null; preflight = lastInstall = null; }
         if (!keep || changed) clearCheck();
-        if (keep && dirty) paint();
-        else draw();
+        if (!adding && nextRow && find('[data-engine-form]')) {
+            if (!dirty) syncConnectionFields(nextRow);
+            const accepts = find('[data-engine-accepts]');
+            if (accepts) {
+                accepts.checked = nextRow.enabled !== false;
+                accepts.setAttribute('aria-checked', String(nextRow.enabled !== false));
+            }
+            if (!webOriginDraft && (syncWeb || !dirty)) {
+                syncWebOriginInput(nextRow);
+            }
+            paint();
+        } else {
+            if (!nextRow) { dirty = false; webOriginDraft = null; webOriginBase = null; }
+            draw();
+        }
         await readStatus(asked);
     }
 
@@ -791,7 +893,10 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                 return value;
             }, label);
             if (gone) return;
-            if (landed(outcome) || outcome.state === 'changed_elsewhere') { dirty = false; await reload(); }
+            if (landed(outcome) || outcome.state === 'changed_elsewhere') {
+                dirty = false;
+                await reload({ keep: true, syncWeb: true });
+            }
             say(engineSaveWords(outcome));
         } finally {
             busy = false;
@@ -870,7 +975,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             const fresh = await read();
             if (gone || asked !== generation) return;
             if (JSON.stringify(stored(fresh)) !== basis) {
-                await reload();
+                await reload({ keep: true, syncWeb: true });
                 if (!gone) sayCheck({ text: 'The saved engine changed. Check it again.', tone: 'warn' });
                 return;
             }
@@ -919,7 +1024,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             const fresh = await read();
             if (!current()) return;
             if (JSON.stringify(stored(fresh)) !== basis) {
-                await reload();
+                await reload({ keep: true, syncWeb: true });
                 if (!gone) say({ text: 'The saved engine changed. Check it again before running a test session.', tone: 'warn' });
                 return;
             }
@@ -950,7 +1055,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             if (gone) return;
             if (landed(outcome) && adding) { left(`Added ${label}.`, name, outcome.message || ''); return; }
             if (landed(outcome) || ['unknown', 'changed_elsewhere'].includes(outcome.state)) {
-                await reload();
+                await reload({ keep: true, syncWeb: true });
                 if (!gone) say(engineSaveWords(outcome, 'Trust saved'));
             } else setResult(find('[data-consent-result]'), engineSaveWords(outcome));
         } finally {
@@ -1013,6 +1118,43 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         say(engineSaveWords(outcome, on ? 'Accepts new sessions' : 'Takes no new sessions'));
     }
 
+    async function saveWebOrigin(button, clear = false) {
+        if (busy) return;
+        const before = stored();
+        if (!before) return;
+        const input = find('[data-engine-web-origin]');
+        const value = clear ? '' : String(input?.value || '').trim();
+        const basisIdentity = webOriginDraft?.expectedIdentity || webOriginBase?.expectedIdentity || engineRecipientIdentity(settings, before);
+        const basisOrigin = webOriginDraft ? webOriginDraft.expectedOrigin : (webOriginBase ? webOriginBase.expectedOrigin : engineWebOriginBasis(settings, name));
+        const asked = generation;
+        busy = true;
+        paint();
+        setButtonBusy(button, true);
+        let outcome;
+        try {
+            outcome = await setEngineWebOrigin(name, value, labelOf(before), {
+                read,
+                expectedIdentity: basisIdentity,
+                expectedOrigin: basisOrigin,
+                stillShown: () => !gone && asked === generation,
+            });
+            if (!gone && (landed(outcome) || outcome.state === 'changed_elsewhere')) {
+                webOriginDraft = null;
+                await reload({ keep: true, syncWeb: true });
+            }
+        } finally {
+            busy = false;
+            if (!gone) { setButtonBusy(find(clear ? '[data-engine-web-origin-clear]' : '[data-engine-web-origin-save]') || button, false); paint(); }
+        }
+        if (gone) return;
+        webOriginSaid = engineSaveWords(outcome, value ? 'Saved' : 'Removed');
+        const currentInput = find('[data-engine-web-origin]') || input;
+        if (!landed(outcome) && currentInput) {
+            currentInput.setAttribute('aria-invalid', 'true');
+            currentInput.focus?.();
+        }
+        setResult(find('[data-engine-web-origin-result]'), webOriginSaid || {});
+    }
     async function remove(button) {
         const label = labelOf();
         const owed = owedStopsLine(status ? status.owed_stops : undefined);
@@ -1029,7 +1171,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         if (gone) return;
         if (landed(outcome)) { left(`Removed ${label}.`, '', outcome.message || ''); return; }
         setButtonBusy(find('[data-editor-remove]'), false);
-        if (outcome.state === 'changed_elsewhere') await reload();
+        if (outcome.state === 'changed_elsewhere') await reload({ keep: true, syncWeb: true });
         say(engineSaveWords(outcome));
     }
 
@@ -1132,6 +1274,8 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         else if (hit('[data-computer-test-run]')) void testSession(hit('[data-computer-test-run]'));
         else if (hit('[data-engine-disconnect]')) void disconnect(hit('[data-engine-disconnect]'));
         else if (hit('[data-editor-remove]')) void remove(hit('[data-editor-remove]'));
+        else if (hit('[data-engine-web-origin-save]')) void saveWebOrigin(hit('[data-engine-web-origin-save]'), false);
+        else if (hit('[data-engine-web-origin-clear]')) void saveWebOrigin(hit('[data-engine-web-origin-clear]'), true);
         else if (hit('[data-computer-sends-review]')) {
             const button = hit('[data-computer-sends-review]');
             setButtonBusy(button, true);
@@ -1155,6 +1299,25 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     // An edit ends what the last Check said: it spoke for the saved computer, not the fields as typed. Add computer's
     // host is checked as typed, so its edit only clears the refusal.
     const onInput = (event) => {
+        if (event.target?.matches?.('[data-engine-web-origin]')) {
+            event.target.removeAttribute('aria-invalid');
+            if (!webOriginDraft) {
+                const base = webOriginBase || {
+                    expectedIdentity: engineRecipientIdentity(settings, stored()),
+                    expectedOrigin: engineWebOriginBasis(settings, name),
+                };
+                webOriginDraft = {
+                    value: String(event.target.value || ''),
+                    expectedIdentity: base.expectedIdentity,
+                    expectedOrigin: base.expectedOrigin,
+                };
+            } else {
+                webOriginDraft.value = String(event.target.value || '');
+            }
+            webOriginSaid = null;
+            setResult(find('[data-engine-web-origin-result]'), {});
+            return;
+        }
         if (!event.target?.matches?.('[data-engine-field]')) return;
         event.target.removeAttribute('aria-invalid');
         generation += 1;
@@ -1173,7 +1336,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     container.innerHTML = `<p class="settings-page-lead">${adding ? 'Reading…' : 'Reading the computer…'}</p>`;
     // Add computer offers ~/.ssh/config's hosts from its first paint; a failed read offers none, and typing still works.
     const ready = adding ? readHosts().then(() => reload()) : reload();
-    return { ready, unsaved: () => dirty, unmount() {
+    return { ready, unsaved: () => dirty || Boolean(webOriginDraft), unmount() {
         gone = true;
         unbindChoosers();
         container.removeEventListener('click', onClick);

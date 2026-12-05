@@ -1209,15 +1209,18 @@ def _browse_page(ctx: ToolContext, url: str, output: str = "text",
         raise
 
 
+_OBSERVER_UI_PATHS = ("", "/", "/static/project-entry-v1.html")
+
+
 def _observer_url(url: Any, ctx: ToolContext) -> Any:
     """``url`` opened as an observer view when it is this installation's own UI page (DESIGN "Unread"):
-    what the builtin reads there is not the owner's read. Only the UI document (``/``) under a ``main``
-    proof from ``browser_policy.runtime_service_kind`` gets ``observer=1``, its spelling kept (an
-    ``observer=0`` it was given leaves no exit); an API or file path, any other target and an unknown or
-    unreadable identity open as given."""
+    what the builtin reads there is not the owner's read. Only the UI entry documents (``/`` and
+    ``/static/project-entry-v1.html``) under a ``main`` proof from ``browser_policy.runtime_service_kind``
+    get ``observer=1``, their spelling kept (an ``observer=0`` they were given leaves no exit); an API or
+    other static/file path, any other target and an unknown or unreadable identity open as given."""
     text = str(url)
     try:
-        if urlsplit(text).path not in ("", "/") or browser_policy.runtime_service_kind(text, ctx) != "main":
+        if urlsplit(text).path not in _OBSERVER_UI_PATHS or browser_policy.runtime_service_kind(text, ctx) != "main":
             return url
     except Exception:
         log.debug("Own-UI identity could not be read; the page opens as given", exc_info=True)

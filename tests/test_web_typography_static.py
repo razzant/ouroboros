@@ -210,9 +210,8 @@ def test_every_font_weight_is_on_the_published_scale(tmp_path) -> None:
 
 # Derive consumers from the real documents; a declaration in the SPA cannot
 # accidentally satisfy an unresolved wizard variable (or the reverse).
-ROOT_CONSUMERS = tuple(dict.fromkeys(
-    _document_stylesheets("web/index.html") + _document_stylesheets("web/onboarding_template.html")
-))
+STYLE_DOCUMENTS = ("web/index.html", "web/onboarding_template.html", "web/project-entry-v1.html")
+ROOT_CONSUMERS = tuple(dict.fromkeys(sheet for doc in STYLE_DOCUMENTS for sheet in _document_stylesheets(doc)))
 
 VAR_REFERENCE = re.compile(r"var\(\s*(--[a-z0-9-]+)")
 DECLARATION = re.compile(r"^\s*(--[a-z0-9-]+)\s*:", re.MULTILINE)
@@ -243,7 +242,7 @@ def test_every_css_variable_is_declared_somewhere() -> None:
     js_written = set(re.findall(r"""setProperty\(\s*['"`](--[\w-]+)|(?<![\w-])(--[a-z][\w-]*)\s*:""", _js_sources()))
     js_written = {name for pair in js_written for name in pair if name}
     dangling: list[str] = []
-    for document in ("web/index.html", "web/onboarding_template.html"):
+    for document in STYLE_DOCUMENTS:
         sheets = _document_stylesheets(document)
         declared = set().union(*(set(DECLARATION.findall(_decommented(_read(rel)))) for rel in sheets))
         for rel in sheets:

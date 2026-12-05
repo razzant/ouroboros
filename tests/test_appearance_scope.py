@@ -117,6 +117,7 @@ def test_the_builtin_entry_pages_name_the_scope_before_theme_js(gate, tmp_path):
     client = gate()
     scope = appearance_scope(tmp_path / "data")
     pages = {"index": (client.get("/", headers=OWNER).text, '<script src="/static/theme.js">'),
+             "project": (client.get("/static/project-entry-v1.html", headers=OWNER).text, '<script src="/static/theme.js">'),
              "onboarding": (client.get("/onboarding", headers=OWNER).text, '<script src="/onboarding/static/theme.js">'),
              "login": (client.get("/", headers={"Accept": "text/html"}).text, "<script>")}
     for name, (page, script) in pages.items():
@@ -127,6 +128,7 @@ def test_the_builtin_entry_pages_name_the_scope_before_theme_js(gate, tmp_path):
     telegram = {**OWNER, "X-Ouroboros-Telegram-MiniApp": "1"}
     assert META.findall(client.get("/", headers=telegram).text) == []
     assert META.findall(client.get("/onboarding", headers=telegram).text) == []
+    assert META.findall(client.get("/static/project-entry-v1.html", headers=telegram).text) == []
 
 
 def test_a_selected_directory_or_an_unminted_identity_names_no_scope(gate, tmp_path):

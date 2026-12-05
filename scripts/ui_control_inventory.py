@@ -72,7 +72,7 @@ _STRING = re.compile(r"^(['\"])((?:(?!\1).)*)\1$")
 def _sources() -> list[pathlib.Path]:
     web = REPO_ROOT / "web"
     shell = [path for path in sorted(web.glob("*.js")) if not path.name.endswith((".min.js", ".config.js"))]
-    return [*sorted((web / "modules").glob("*.js")), *shell, web / "index.html"]
+    return [*sorted((web / "modules").glob("*.js")), *shell, web / "index.html", web / "project-entry-v1.html"]
 
 
 def _clean(text: str) -> str:
