@@ -496,3 +496,104 @@ def test_the_leave_is_read_where_the_wire_request_is_built(main_call, monkeypatc
     assert seen == [False], seen
     assert server.posts[-1].get("tools"), [len(p.get("tools") or []) for p in server.posts]
     assert "Fallback did the work." in out and len(gateway.uploads[-1][0].get("tools", [])) > 0
+
+
+def _owner_saves_fallback(ctx, model):
+    """The owner saves a working Fallback in Settings (the real settings writer), while a send waits."""
+    import json
+
+    from ouroboros import config
+    from ouroboros.gateway.owner_settings import _owner_write_settings
+
+    key = "OUROBOROS_MODEL_FALLBACKS"
+    _owner_write_settings({**json.loads(config.SETTINGS_PATH.read_text()), key: model}, authored_keys=(key,),
+                          drive_root=ctx.drive_root)
+    return config.runtime_setting(key, "")
+
+
+def _tool_answer(result):
+    work, answer = result(), result()
+    work["message"] = {"role": "assistant", "content": "", "tool_calls": [{"id": "working-fallback", "type": "function",
+                       "function": {"name": "list_available_tools", "arguments": "{}"}}]}
+    answer["message"] = {"role": "assistant", "content": "Answer from the configured fallback."}
+    return work, answer
+
+
+def _ran_the_tool(gateway, out):
+    executed = [m.get("tool_call_id") for payload, _ in gateway.uploads for m in payload.get("messages", [])
+                if m.get("role") == "tool"]
+    return "working-fallback" in executed and "Answer from the configured fallback." in out
+
+
+@pytest.mark.parametrize("moment", ["the server's slot wait", "the inner alternating copy"])
+def test_a_switchs_send_reads_the_leave_after_its_wait(main_call, monkeypatch, install_http, moment):  # noqa: F811
+    """Astra (S5 r5, 2.1): the owner switches a waiting Main to a tool-less native Ollama model with no Fallback set,
+    then saves a working Fallback while the send waits for the server's one slot (or between #4770's ordinary copy and
+    its alternating copy). The send prepared again after the Switch hands the wire the reader, not a value: the copy
+    that leaves after that moment carries the catalogue, Ollama refuses it and the Fallback runs the tool, as on the
+    development branch."""
+    from contextlib import contextmanager
+    from ouroboros import loop_llm_call, model_concurrency as mc
+    from tests._native_model_testing import ROUTE, _loop_tools, _run_denial_loop, result
+    from tests._shared import saved_settings
+
+    ctx, gateway, owner, events, decide, _ = main_call
+    old, new, slot = ctx.active_model, "openai-compatible::mock-model", moment.endswith("slot wait")
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL=old, OUROBOROS_MODEL_FALLBACKS="",
+                   OPENAI_COMPATIBLE_BASE_URL="http://127.0.0.1:11434/v1", OPENAI_COMPATIBLE_API_KEY="test-only",
+                   OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_CONTEXT_MODE="max", MCP_ENABLED="false",
+                   OUROBOROS_MODEL_MAX_CONCURRENCY="1")
+    tools = _loop_tools(ctx, owner)
+    tools._ctx.task_metadata, tools._ctx.is_direct_chat, tools._ctx.model_wait_context = {"model_role": "main"}, True, owner
+    owner.worker_slot_held = False
+    saved, cards = [], []
+
+    def reply(body):
+        if not slot and not saved:
+            saved.append(_owner_saves_fallback(ctx, old))
+            return httpx.Response(500, json={"error": "read manifest: input/output error"})
+        return _refusing(body)
+    server = install_http(_Ollama(["completion"], reply=reply, template_source="gguf_chat_template"))
+    spent = result(outcome="failed", route=ROUTE, problem={"code": "subscription_window_exhausted",
+                                                           "message": "subscription_window_exhausted"})
+    work, answer = _tool_answer(result)
+    gateway.results, gateway.dispatch = [spent, work, answer, answer], ["not_started"] + ["response_received"] * 3
+    monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **kw: 0.0)
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_: 0)
+
+    def choose(*_args, **_kwargs):
+        rows = [row for row in events.queue if row.get("type") == "task_model_wait"]
+        if rows and not cards:
+            cards.append(decide({"request_id": "once", "decision_id": "model_wait:task-one:" + rows[-1]["wait_id"],
+                                 "revision": rows[-1]["revision"], "action": "switch", "model": new,
+                                 "credential_profile_id": "", "use_local": False, "persist_role": False}).status_code)
+        return {}
+    monkeypatch.setattr(ctx.llm, "claudexor_model_catalog", choose)
+    if slot:  # another holder takes the one slot; the owner saves, and it is released, while this send queues
+        real_slot, real_note, holder = mc.model_call_slot, mc._Waiter.note, []
+
+        def note(self, admitted=False):
+            if self.queued and not admitted and holder:
+                saved.append(_owner_saves_fallback(ctx, old))
+                holder.pop().__exit__(None, None, None)
+            return real_note(self, admitted)
+
+        @contextmanager
+        def occupied(*args, **kw):
+            if "11434" in str((kw.get("route") or {}).get("base_url", "")) or args[0] == new:
+                if not saved and not holder:
+                    holder.append(real_slot(*args, **kw))
+                    holder[0].__enter__()
+            try:
+                with real_slot(*args, **kw) as granted:
+                    yield granted
+            finally:
+                if holder:
+                    holder.pop().__exit__(None, None, None)
+        monkeypatch.setattr(mc._Waiter, "note", note)
+        monkeypatch.setattr(mc, "model_call_slot", occupied)
+    out, _usage, _trace = _run_denial_loop(ctx, tools, events)
+    assert cards == [202] and saved == [old]
+    assert server.posts and server.posts[-1].get("tools"), [len(p.get("tools") or []) for p in server.posts]
+    assert _ran_the_tool(gateway, out), out
+
