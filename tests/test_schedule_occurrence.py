@@ -238,6 +238,57 @@ def test_resource_intent_is_resolved_at_admission(q, tmp_path, case):
         "explicit_kept": "explicit_resource", "explicit_none": "explicit_none"}[case]
 
 
+@pytest.mark.parametrize(("named", "project_id"), [("source", "ledger"), ("workspace_root", "ledger"), ("workspace_root", "")],
+                         ids=["source", "workspace_root", "workspace_root-in-main"])
+def test_a_start_that_names_a_folder_and_opts_its_task_out_records_no_folder_for_its_followup(
+        q, tmp_path, monkeypatch, named, project_id):
+    """``workspace='none'`` outranks a folder the same start names: the task runs without one, so the choice recorded
+    for it, and carried by its follow-up, is no folder. An explicit folder with no address could never come due."""
+    import queue as bus
+
+    from ouroboros.projects_registry import get_project
+    from ouroboros.tools.control_routing import _start_task
+    from ouroboros.tools.followup import _handle_schedule_followup
+    from ouroboros.tools.registry import ToolContext
+    from supervisor import workers
+    from supervisor.events import _handle_promote_chat_to_task
+
+    folder, events, prepared = tmp_path / "ledger-folder", [], bus.Queue()
+    folder.mkdir()
+    monkeypatch.setattr(workers, "DRIVE_ROOT", q.root)
+    monkeypatch.setattr(workers, "WORKERS", {0: SimpleNamespace()})
+    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: prepared)
+    host = SimpleNamespace(DRIVE_ROOT=q.root, REPO_DIR=workers.REPO_DIR, WORKERS=workers.WORKERS, PENDING=q.pending,
+                           bridge=None, append_jsonl=lambda *_a, **_kw: None, enqueue_task=q.queue.enqueue_task,
+                           persist_queue_snapshot=lambda **_kw: True, load_state=lambda: {"owner_chat_id": 1})
+    caller = ToolContext(repo_dir=workers.REPO_DIR, drive_root=q.root, task_id="caller", current_chat_id=1,
+                         pending_events=events)
+    _start_task(caller, "Write the ledger report", title="Ledger report", project_id=project_id, workspace="none",
+                **{named: str(folder)})
+    [event] = events
+    outcome = _handle_promote_chat_to_task(event, host)
+    if named == "source":
+        assert outcome["status"] == "preparing", outcome
+        outcome = _handle_promote_chat_to_task(prepared.get(timeout=60), host)
+    assert outcome["status"] == "scheduled", outcome
+
+    [root] = q.pending
+    worker = ToolContext(repo_dir=workers.REPO_DIR, drive_root=q.root, task_id=root["id"], current_chat_id=root["chat_id"],
+                         task_metadata=root["metadata"], project_id=root.get("project_id") or "")
+    reply = _handle_schedule_followup(worker, objective="Check the ledger again", run_at="2000-01-01T00:00:00+00:00",
+                                      relation="independent")
+    assert reply.startswith("FOLLOWUP_SCHEDULED"), reply
+    q.queue.check_scheduled_tasks()
+    [row] = _rows(q).values()
+    assert not row.get("hold"), row["hold"]
+    [_root, due] = q.pending
+    assert not root.get("workspace_root") and not due.get("workspace_root")
+    assert root["metadata"]["resource_intent"] == due["metadata"]["resource_intent"] == (
+        {"kind": "explicit_none", "project_id": project_id} if project_id else {"kind": "system_repo"})
+    if named == "source":  # the Project still gets the folder its source names
+        assert get_project(q.root, project_id)["working_dir"] == str(folder.resolve())
+
+
 @pytest.mark.parametrize("origin", ["external_workspace", "missing", "bound_to_project"])
 def test_a_legacy_followup_recovers_only_from_its_origin_record(q, tmp_path, origin):
     from ouroboros.task_results import write_task_result

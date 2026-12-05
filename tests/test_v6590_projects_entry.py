@@ -440,6 +440,7 @@ def test_valid_git_url_forms():
     assert valid_git_url("ssh://git@github.com/user/repo.git")
     assert valid_git_url("git@github.com:user/repo.git")
     assert not valid_git_url("/local/path")
+    assert not valid_git_url("file:///local/path/repo.git")  # read as a local path, never cloned
     assert not valid_git_url("ftp://x/y")
     assert not valid_git_url("")
     assert derive_repo_dir_name("https://github.com/user/My-Repo.git") == "My-Repo"
