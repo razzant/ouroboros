@@ -1015,3 +1015,64 @@ def test_exact_local_measurement_rides_the_capture(tmp_path, monkeypatch):
                                          upstream="prompt is too long: 123 tokens > 456 maximum"))
     assert row["host"]["input"] == 123 and row["host"]["window"] == 456
     assert row["provider_counts"]["input"] == 123 and row["provider_counts"]["window"] == 456
+
+
+def _local_refusal(view="owner_turn", *, provider="local", instance="local-instance:42", images="text", exact=True,
+                   round_id="r1"):
+    """A pre-dispatch refusal of the built-in lane as both of its writers file it (``llm_attempt``:
+    ``main_context_fit_refusal``, ``window_reply_candidate``'s floor) and the round reads it
+    (``loop_model_call._refused_candidate``): the instance's exact count of 84 000 tokens for a request the estimator
+    sized at 60 000. ``images``: ``text`` (a known make-up without images), ``digests`` (the request's own image
+    digests), ``noted`` (images only in its raw hash's note) or ``unknown`` (no make-up known)."""
+    import hashlib
+
+    from ouroboros.llm_attempt import refused_candidate_facts
+    from ouroboros.vision_routing import note_candidate_images
+
+    physical = PhysicalAttemptContext("owner_low", "low", "cold_estimate", "route-a", round_id, 80_000, 80_000,
+                                      False, False, view_kind=view, dispatch_account=instance)
+    image = {"type": "image_url", "image_url": {"url": "https://fixture.invalid/image-a.png"}}
+    payload = {"messages": [{"role": "user", "content": [image] if images == "noted" else "fixture"}]}
+    raw = hashlib.sha256(json.dumps([payload, view, provider, instance, images, exact, round_id]).encode()).hexdigest()
+    if images in ("text", "noted"):
+        note_candidate_images(raw, payload)
+    request = ua.AttemptRequest("local-model", provider, physical_context=physical, candidate_raw_sha256=raw,
+                                prompt_tokens_bounded_estimate=60_000,
+                                candidate_image_digests=("fixture-digest",) if images == "digests" else None)
+    counted = {"input_tokens": 84_000, "context_window_tokens": 80_000} if exact else {"estimated_input_tokens": 84_000}
+    return lmc._refused_candidate(refused_candidate_facts(request, **counted))
+
+
+@pytest.mark.parametrize("refusal,reading,density", [
+    ({}, ("route-a", "r1"), 1.4),  # an owner's turn
+    ({"view": "focus"}, ("route-a", "r1"), 1.4),
+    ({"view": "child"}, ("route-a", "r1"), 1.4),
+    ({"view": "nanny"}, ("route-a", "r1"), 1.4),
+    ({"images": "digests"}, ("route-a", "r1"), None),  # the server counts an image's placeholder, the estimator its proxy
+    ({"images": "noted"}, ("route-a", "r1"), None),
+    ({"images": "unknown"}, ("route-a", "r1"), None),  # a make-up nobody recorded may hold one
+    ({}, ("route-a", "r2"), None),  # another round's refusal
+    ({}, ("route-b", "r1"), None),  # the round now measures another route
+    ({"round_id": ""}, ("route-a", ""), None),  # a refusal of no known round
+    ({"instance": ""}, ("route-a", "r1"), None),  # no instance confirmed the window it counted against
+    ({"instance": "connection:fixture"}, ("route-a", "r1"), None),  # an account, not a counting instance
+    ({"exact": False}, ("route-a", "r1"), None),  # a prediction counts nothing
+    ({"view": "own_wake"}, ("route-a", "r1"), None),
+    ({"view": "helper"}, ("route-a", "r1"), None),
+    ({"view": ""}, ("route-a", "r1"), None),  # an unclassified view
+    ({"provider": "openai-compatible"}, ("route-a", "r1"), None),  # an owner's own server
+], ids=["owner-turn", "focus", "child", "nanny", "image-digests", "image-noted", "make-up-unknown", "round-changed",
+        "route-changed", "round-unknown", "no-instance", "connection-account", "estimated", "own-wake", "helper",
+        "unclassified", "own-server"])
+def test_an_exact_local_refusal_measures_the_current_recovery_at_its_own_count(tmp_path, refusal, reading, density):
+    """A text request of a Main view the built-in lane's confirmed instance counted and refused before dispatch: the
+    current recovery pass measures at that count over the estimate of the same request (84 000 / 60 000), on its round
+    and route only (``refused_request_density``). Its own field carries the estimate, so the refusal window's reading
+    of ``prompt_tokens_bounded_estimate`` is untouched, and nothing is filed: ``capability_evidence.json`` stays as it
+    was (the density lives in the round's ``refused_density`` for one pass)."""
+    refused = _local_refusal(**refusal)
+    route, round_id = reading
+    measured = refused_request_density({}, refused, SimpleNamespace(route_fp=route, round_id=round_id))
+    assert measured == (pytest.approx(density) if density else None)
+    assert not getattr(refused, "prompt_tokens_bounded_estimate", 0)
+    assert not ce._read(tmp_path).get("token_density")

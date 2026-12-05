@@ -260,19 +260,29 @@ def refused_input(usage: Optional[Mapping[str, Any]], plan: Any) -> Optional[int
 
 
 def refused_request_density(usage: Optional[Mapping[str, Any]], refused: Any, measurement: Any) -> Optional[float]:
-    """Provider tokens per estimator token of the request a provider just refused by size, or None.
+    """Tokens per estimator token of the request just refused by size, or None.
 
     The provider's own stated input of that request (``_last_llm_provider_message``, stamped for this very
     failure) over the fit estimator's count of the bytes the same attempt sent (its capture's
-    ``prompt_tokens_bounded_estimate``: the pair the dispatch-usage witness reads for an accepted request).
-    A bare total, a refusal stating no count, a pre-dispatch or exact-local candidate, a capture without that
-    count, or a route the round's ``measurement`` no longer measures (a rebind) measures nothing. Recovery
-    receipts label it as refused input; it becomes neither an accepted anchor nor learned route density.
+    ``prompt_tokens_bounded_estimate``: the pair the dispatch-usage witness reads for an accepted request); or,
+    for the built-in lane's refusal before dispatch, its confirmed ``local-instance:`` count of a text request of a
+    Main view over that request's estimate (``llm_attempt.refused_candidate_facts``), refused in this round.
+    A bare total, a refusal stating no count, any other pre-dispatch candidate, a capture without that count, or a
+    route the round's ``measurement`` no longer measures (a rebind) measures nothing. Recovery receipts label it
+    as refused input; it lives in the round's ``refused_density`` for the current recovery pass
+    (``loop_model_call``), is never written to disk, and becomes neither an accepted anchor nor learned density.
     """
     from ouroboros.size_refusal import for_usage
     fact = for_usage(usage)
     stated = fact.requested if fact.units == "tokens" else 0
     estimate = int(getattr(refused, "prompt_tokens_bounded_estimate", 0) or 0)
+    physical = getattr(refused, "physical_context", None)
+    counted_estimate = int(getattr(refused, "counted_input_estimate_tokens", 0) or 0)
+    if (counted_estimate > 0 and getattr(refused, "refused_before_dispatch", False)
+            and getattr(physical, "round_id", "")
+            and physical.round_id == getattr(measurement, "round_id", None)):
+        stated = int(getattr(refused, "input_tokens", 0) or 0)
+        estimate = counted_estimate
     if stated <= 0 or estimate <= 0:
         return None
     sent = getattr(getattr(refused, "physical_context", None), "route_fp", None)

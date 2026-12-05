@@ -1487,6 +1487,62 @@ def test_review_density_and_pairs_are_the_development_branchs_for_own_wakes_and_
             else (ce.COLD_START_TOKEN_DENSITY, "cold_conservative"))
 
 
+def _refused_child(monkeypatch, root, route_fp, mark_lines, notes, book):
+    """A delegated child (``delegation_role``: subagent) on the built-in lane with an 80 000 window, its Low start
+    planned on a lighter parent's turn on its route (0.75 per estimator token, as the development branch reads a
+    child's density), its instance counting every request at 1.25, through its first round. ``book``: the task
+    requires the development handbook. Returns what was sent, the captured core and plan, and the memory's last lines."""
+    from ouroboros import config
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
+
+    def child(_env, task):
+        task["delegation_role"] = "subagent"
+        if book:
+            task["task_contract"] = {"context_requires_development": True}
+
+    env, core, task, lines = _seeded(root, mark_lines=mark_lines, notes=notes, shape=child)
+    _instance(monkeypatch, _exact(_uniform([], 1.25), window=80_000), window=80_000)
+    size = _start(env, core, task, route_fp, mode="low")().projection("low").estimated_tokens
+    ce.record_token_density(root, "local-model", prompt_chars=size * 4, prompt_tokens=int(size * 0.75), route_fp=route_fp,
+                            basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    plan = _start(env, core, task, route_fp, mode="low")()
+    _message, _passes, sent, _call = _first_round(env, task, plan, monkeypatch)
+    return sent, core, plan, lines
+
+
+@pytest.mark.parametrize("mark_lines,notes", [(240, 80), (300, 100)], ids=["mark-240", "mark-300"])
+@pytest.mark.parametrize("book", [False, True], ids=["no-book", "required-book"])
+def test_a_child_its_instance_refused_sheds_in_that_counts_units_and_goes_out_whole(routes, monkeypatch, tmp_path,
+                                                                                    mark_lines, notes, book):
+    """Astra r39's first child (240 and 300 lines of a mark after a lighter parent): planned at the parent's density,
+    its request is counted at 83 400 against 80 000 and refused before dispatch. The current recovery pass measures at
+    that count over the same request's estimate (``refused_request_density``), so it sheds what the refusal asks in the
+    count's own units: one send carries the child's whole input, its required handbook where the task requires one,
+    and more of its room than the same recovery measured at the parent's density, which sheds that excess 1.25 / 0.75
+    times over (here every chronicle note but one)."""
+    from ouroboros import llm_attempt
+    from ouroboros.context_layout import whole_development_book
+
+    local, _remote, _foreign = routes
+    original = llm_attempt.refused_candidate_facts
+    with monkeypatch.context() as parent_units:  # the refusal without its count's pair: the parent's density measures
+        parent_units.setattr(llm_attempt, "refused_candidate_facts", lambda *args, **kw: {
+            key: value for key, value in original(*args, **kw).items() if key != "counted_input_estimate_tokens"})
+        unpaired = _refused_child(monkeypatch, tmp_path / "unpaired", local, mark_lines, notes, book)
+    sent, core, plan, lines = _refused_child(monkeypatch, tmp_path / "paired", local, mark_lines, notes, book)
+    kept = []
+    for requests in (sent, unpaired[0]):
+        [request] = requests  # one send each, after one exact refusal and the recovery's passes
+        body = _flat(request["messages"])
+        assert json.loads(core.user_content_json) in body  # the child's whole input
+        assert (str(whole_development_book(plan.core.development_md)) in body) == book == plan.core.development_required
+        kept.append(sum(line in body for line in lines))
+    assert kept[0] > kept[1]
+
+
 CAPSULE = {"role": "assistant", "content": [{"type": "text", "text": "An earlier review's applied actor capsule."}]}
 
 
