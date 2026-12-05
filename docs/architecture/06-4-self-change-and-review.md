@@ -164,7 +164,7 @@ Structural gates enforce code size (BIBLE P3) over `ouroboros/review.py::iter_ga
 
 #### Prompt size, density and windows
 
-`review_helpers.REVIEW_PROMPT_TOKEN_BUDGET` sizes packet reviews, `review_native_transcript_bound` hints initial layout for retrieving/deep seats, and `reviewer_window.window_scaled_reserves` scales reply reserves to usable window and output max.
+`review_helpers.REVIEW_PROMPT_TOKEN_BUDGET` sizes packet reviews, `review_native_transcript_bound` hints initial layout for retrieving/deep seats (tools still reach exact sources above it), and `reviewer_window.window_scaled_reserves` scales reply reserves to usable window and output max.
 
 `usage_accounting.execute_physical_attempt` stores only settled density in `capability_evidence.json`; auxiliary/uncached calls teach none, and the count a fresh ordinary local start in the owner's Nano mode takes of its own request (`context_measurement.cold_start_witness`; never a restored start's, a Max or Low start's or an own wake's) is that start's fact alone, carried by its plan to its own send on that route at that effort and never filed. Main precedence: recovering refusal > route anchor (`context_anchor.py`) > exact route/account/view witness within 2× size > another account's newest Claudexor witness (`fresh_model_usage`) > the start's own cold local count on its route at its effort within 2× size > cold. Review uses the densest fresh exact-model witness or `COLD_START_TOKEN_DENSITY`, with `review_admission.density_probe_before_size_refusal` probing a bounded slice once before refusing irreducible cold packets.
 
