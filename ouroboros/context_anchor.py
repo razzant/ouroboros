@@ -20,6 +20,9 @@ import math
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+from ouroboros.context_fit import reclaim_low_water_margin
+
 #: This conversation's own size anchors (model key -> its last accepted request) and accepted-input floors in
 #: the task's usage (both survive a working checkpoint; a new execution starts without them). Each model keeps
 #: its own anchor: a fallback's acceptance never erases the primary's, so a return to it stays measured.
@@ -367,3 +370,70 @@ def _restore_context_fit_usage(
         if _route_fit_key(key):
             usage.pop(key, None)
     usage.update(snapshot)
+
+
+def _refusal_window(ctx: Any, fit: Any, refused: Any = None, *,
+                    own: bool = False) -> Tuple[Optional[int], int, int, int, int]:
+    """``(stated limit or None, the refused input, the return-after-fold slack, the reply it reserved, sent)``.
+
+    A provider's stated limit (OpenAI, OpenRouter, Anthropic and Gemini wordings) with its own count of the
+    refused request when it states one, or a local serving instance's exact window and input (``refused``:
+    its pre-send ``context_window_tokens`` and ``input_tokens``), measure it; otherwise the estimate of the
+    refused attempt's own bytes (``sent``: its capture's count, 0 without one), else the round's estimate,
+    stands. The return-after-fold eighth (L33 2=A) uses the stated window, else the admitted frame, then the
+    reading or acceptance. ``_refusal_target`` uses the physical boundary once a numberless excess is measured.
+    ``own`` reads only the refusal's number. A native load or a reply reservation may still size the passes.
+    """
+    from ouroboros.context_window import load_order, observation_scope
+    from ouroboros.size_refusal import refusal_measure
+
+    measurement = fit.measurement
+    plan = ctx.context_fit_plan
+    load = ((observation_scope(plan), load_order(plan))
+            if not own and getattr(getattr(plan, "window_record", None), "load", None) is not None else None)
+    allowance = sent_reply_tokens(refused) or measurement.reply_allowance_tokens
+    stated, reply, provider_size = refusal_measure(ctx.accumulated_usage, allowance, response_only=own, load_statement=load)
+    sent = int(getattr(refused, "prompt_tokens_bounded_estimate", 0) or 0)  # the refused attempt's own bytes, in this
+    sent = math.ceil(sent * measurement.measurement_density) if sent else 0  # measurement's units, never a rebound view
+    # A limit alone answers whether the provider named one. Sizing the excess also needs its input count
+    # or an anchored estimate of the refused request.
+    if not own and not provider_size and measurement.anchor_input_tokens is None:
+        stated = None
+    size = provider_size or sent or measurement.estimated_input_tokens
+    exact_window, exact_input = (int(getattr(refused, key, 0) or 0) for key in ("context_window_tokens", "input_tokens"))
+    if exact_window and exact_input:  # the instance's own counts, beside the reply its exact request reserved (above)
+        stated, size = exact_window, exact_input
+    if not stated and measurement.probes_reply_reservation and not own:  # numberless, inside the reply reservation:
+        stated = int(measurement.window["tokens"])  # the stated total's own refusal is measured against that total
+    window = stated or measurement.capacity_total_tokens or max(
+        measurement.window_reading_tokens or 0, measurement.accepted_input_tokens or 0) or None
+    return stated, size, reclaim_low_water_margin(None, window) if window else 0, reply, sent
+
+
+def _refusal_target(ctx: Any, fit: Any, refused: Any = None, *, rebound: bool = False) -> Tuple[Optional[int], int]:
+    """``(tokens the next candidate sheds, the slack in them)`` measured on this refusal; None: nothing measures it.
+
+    A stated limit L (``_refusal_window``) gives ``input + reply - L`` with the provider's own count of the
+    refused request, or an anchored estimate (a cold one beside a limit measures nothing). Without one, the
+    anchored estimate E over the largest input this model accepted here, A, gives ``E - A``; E at or below A
+    contradicts the reading, and a cold E compares with nothing: unknown. Both add the return-after-fold
+    slack. The refused input is recorded, so the facts state no optimistic room for this model again.
+    """
+    measurement = fit.measurement
+    ctx.refused_density = refused_request_density(ctx.accumulated_usage, refused, measurement)  # passes measure at it
+    predicted_free = getattr(refused, "predicted_free_tokens", None)
+    if predicted_free is not None:  # a prediction never becomes a provider-refused size in the task's history
+        slack = refused.predicted_slack_tokens
+        return max(0, -predicted_free) + slack, slack
+    stated, size, slack, reply, sent = _refusal_window(ctx, fit, refused)
+    record_refused_input(ctx.accumulated_usage, ctx.context_fit_plan, size,  # the provider's count when stated
+                         measured=measurement.anchor_input_tokens is not None, candidate=refused,
+                         round_id=getattr(measurement, "round_id", ""))
+    shed = max(0, sent - measurement.estimated_input_tokens) if rebound else 0  # a view rebound since already dropped it
+    if stated:
+        return max(0, size + min(reply, MAIN_REPLY_RESERVE_TOKENS) - stated - shed) + slack, slack  # memory pays no raised reply
+    accepted = measurement.accepted_input_tokens
+    if measurement.anchor_input_tokens is None or not accepted or size <= accepted:
+        return None, slack
+    slack = reclaim_low_water_margin(None, getattr(measurement, "window_boundary_tokens", None)) or slack
+    return max(0, size - accepted - shed) + slack, slack

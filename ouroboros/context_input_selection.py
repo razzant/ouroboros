@@ -442,7 +442,7 @@ def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str) -
 # A start view's receipt fact (``rescued_start``): the serving instance's exact count that admitted it whole.
 EXACT_VIEW_KEY = "exact_view_tokens"
 # The fact of a view a refused send walked for its exact input pointer (``exact_input_delivery``): the pointer is the
-# send's, never a rescue its start chose (``memory_floor.rescued_inputs``, Astra r13).
+# send's, never a rescue its start chose (``memory_counterfactual.rescued_inputs``, Astra r13).
 SENT_POINTER_KEY = "input_pointer_at_send"
 
 
@@ -501,7 +501,7 @@ def start_view(plan: Any, user_content_json: str, *, core: Any = None, governanc
     once for several walks), the tool schemas in the shape the start priced (``shape``: its density, tools and their
     observed price, ``context_measurement.counterfactual_start_shape``), window record, reply and working reserves,
     density and owner mode. ``retain`` prices a host step's section at the address its capture would publish and writes
-    nothing (``memory_floor.counterfactual_starts``)."""
+    nothing (``memory_counterfactual.counterfactual_starts``)."""
     from ouroboros import context_fit as cf
 
     core, record = core or plan.core, plan.window_record

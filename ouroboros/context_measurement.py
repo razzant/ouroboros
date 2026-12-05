@@ -158,7 +158,7 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     calibration (``context_timing.calibration``), never read there as work done again (``context_health``)."""
     route, forms, usable = local or ({}, None, None)
     # The owner's Nano: the rule of a send's ``owner_nano`` profile (``loop_model_call._main_context_profile``) and of
-    # ``context_fit._wire_room``, ``context_input_selection.rescued_start``, ``memory_floor.counterfactual_starts``.
+    # ``context_fit._wire_room``, ``context_input_selection.rescued_start``, ``memory_counterfactual.counterfactual_starts``.
     if (str((route or {}).get("provider") or "") != "local" or view_kind == "own_wake"
             or forms.preferred != "nano" or forms.core.held_note_resume is not None):
         return None

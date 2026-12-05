@@ -892,7 +892,7 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     records nothing at any size either, nor does a number the refusal leaves between an input limit and a total
     (#3334). Below an accepted input, a token limit teaches only a single-server route
     (local or custom OpenAI-compatible): that server may have restarted smaller. A gateway scope does not name the
-    serving endpoint; its smaller statement sizes only this round (``loop_model_call._refusal_window``).
+    serving endpoint; its smaller statement sizes only this round (``context_anchor._refusal_window``).
     False means the refusal did not qualify for a window observation or rebind."""
     from ouroboros import capability_evidence as ce
     from ouroboros.context_anchor import sent_reply_tokens

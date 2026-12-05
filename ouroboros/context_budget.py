@@ -101,7 +101,7 @@ MAIN_REPLY_CEILING_TOKENS = 131_072
 # The owner's return-after-fold slack (L33 2=A): a recovery pass after a size refusal
 # sheds the measured excess plus ceil(boundary / RECLAIM_LOW_WATER_DIVISOR), so the
 # next round's ordinary growth does not meet the same wall at once
-# (loop_model_call._refusal_target, context_fit.reclaim_low_water_margin). Structural
+# (context_anchor._refusal_target, context_fit.reclaim_low_water_margin). Structural
 # constant, not a setting: 8 (12.5 % of the boundary) is a disclosed design choice,
 # not a measured optimum; change it here and only here
 # (tests/test_context_budget_ssot.py pins it).

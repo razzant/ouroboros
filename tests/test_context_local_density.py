@@ -1802,7 +1802,7 @@ def _one_pointer_went(env, core, task, sent, said, ctx):
     my human's later words whole in one row typed as theirs, no exact receipt invented, and one facts line, of the
     round that was refused (r38: the rescue redials in its own round; a new round had left that round's unsent line
     beside its own). Returns its text."""
-    from ouroboros import memory_floor
+    from ouroboros import memory_counterfactual
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
     from ouroboros.context_input_selection import EXACT_VIEW_KEY, SENT_POINTER_KEY
@@ -1817,7 +1817,7 @@ def _one_pointer_went(env, core, task, sent, said, ctx):
     view = ctx.context_fit_plan.projection("nano")  # the loop adopted the view the pointer walked
     assert view.user_content_json.startswith('"[Exact task input source]') and EXACT_VIEW_KEY not in view.memory_facts
     assert view.memory_facts.get(SENT_POINTER_KEY)  # the send's pointer, never a rescue its start chose
-    assert memory_floor.rescued_inputs(ctx.context_fit_plan) == ([], False)  # (r36c re-rendered: mark lost, a rescue)
+    assert memory_counterfactual.rescued_inputs(ctx.context_fit_plan) == ([], False)  # (r36c re-rendered: mark lost, a rescue)
     return text
 
 
@@ -2326,14 +2326,14 @@ def test_a_refreshed_whole_input_is_compared_by_the_tokens_its_instance_counted(
 def test_the_pairwise_start_fit_reads_the_input_its_start_chose_after_a_send_moved_it(routes, monkeypatch, tmp_path):
     """Astra r13: after a refused send moved the input to its pointer, the pairwise start fit read that pointer as a
     rescue the start had chosen and said "input: rescued" of a start that went out whole; it reads the start's form."""
-    from ouroboros import memory_floor, memory_view as mv
+    from ouroboros import memory_counterfactual, memory_view as mv
 
     env, task, plan = _admitted_band_start(routes, monkeypatch, tmp_path)
     snapshots = {"now": mv.snapshot_from_json(plan.core.memory_view_json)}
-    before = memory_floor.counterfactual_starts(plan, snapshots)
+    before = memory_counterfactual.counterfactual_starts(plan, snapshots)
     _message, _passes, sent, call = _first_round(env, task, plan, monkeypatch)
     assert len(sent) == 1 and call.context_fit_plan.projection("nano").user_content_json  # the send's own pointer
-    assert memory_floor.counterfactual_starts(call.context_fit_plan, snapshots) == before
+    assert memory_counterfactual.counterfactual_starts(call.context_fit_plan, snapshots) == before
     assert before["arms"]["now"] == {
         "unmeasured": "a local route's exact count decides this view (rescued_start); this read asks no count"}
 
@@ -2342,7 +2342,7 @@ def test_the_pairwise_start_fit_never_says_an_exactly_admitted_start_did_not_fit
     """Opus r11 (3): the chronicle's next-start read refits the start's own memory by the estimate alone. Of a start its
     local exact count sent whole it said the whole input does not fit, the opposite of what was sent; it now names the
     exact count as what decides, a count this read never asks."""
-    from ouroboros import memory_floor, memory_view as mv
+    from ouroboros import memory_counterfactual, memory_view as mv
 
     local, _remote, _foreign = routes
     env, core, task, _refusals, view, usable = _refused_by_its_estimate(monkeypatch, tmp_path)
@@ -2350,7 +2350,7 @@ def test_the_pairwise_start_fit_never_says_an_exactly_admitted_start_did_not_fit
     _instance(monkeypatch, _exact(_dense_first(counted, density, density * 0.98)))
     plan = _start(env, core, task, local)()
     assert plan.projection("nano").user_content_json is None and len(counted) == 2  # sent whole by its count
-    fit = memory_floor.counterfactual_starts(plan, {"now": mv.snapshot_from_json(plan.core.memory_view_json)})
+    fit = memory_counterfactual.counterfactual_starts(plan, {"now": mv.snapshot_from_json(plan.core.memory_view_json)})
     assert fit["arms"]["now"] == {
         "unmeasured": "a local route's exact count decides this view (rescued_start); this read asks no count"}
     assert len(counted) == 2  # the read asked none
