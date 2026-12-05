@@ -33,7 +33,9 @@ discard the journal answered for good is asked again under a new key, any other 
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from posixpath import normpath
 from hashlib import sha256
@@ -41,8 +43,9 @@ import subprocess
 import uuid
 
 from ouroboros import delegate_custody as custody
+from ouroboros.artifact_storage import clone_file
 from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
-from ouroboros.artifacts import stream_artifact_file
+from ouroboros.artifacts import ArtifactIdentityError, stream_artifact_file
 from ouroboros.utils import atomic_write_json
 
 
@@ -424,7 +427,54 @@ def _files_manifest_ref(product, *, require_source=True):
     return source, digest
 
 
-def _fetch_manifest_files(gateway, run_id, original, cap_dir, *, secrets, direct, budget=None):
+def _clone_from_source(source_root, rel_path, destination, expected, *, secrets=()):
+    """Materialize a kept capture file as a verified block-sharing clone of ``source_root/rel_path``."""
+    if not source_root or not _manifest_relative(rel_path):
+        return None
+    root_path = Path(source_root)
+    candidate = root_path / Path(rel_path)
+    try:
+        root_resolved = root_path.resolve(strict=True)
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(root_resolved):
+            return None
+        st = os.lstat(candidate)
+        rst = os.stat(resolved)
+        if not stat.S_ISREG(st.st_mode) or (st.st_ino, st.st_dev) != (rst.st_ino, rst.st_dev):
+            return None
+        if isinstance(expected, dict) and expected.get("sizeBytes") is not None and st.st_size != expected["sizeBytes"]:
+            return None
+    except OSError:
+        return None
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{uuid.uuid4().hex}.tmp")
+    try:
+        if not clone_file(resolved, temporary) or not stat.S_ISREG(os.lstat(temporary).st_mode):
+            return None
+        os.chmod(temporary, 0o600)  # never broaden 0o600 secret permissions; EPERM falls back to _download
+        expected_id = {
+            "sha256": str(expected.get("sha256") or "").removeprefix("sha256:"),
+            "size": expected.get("sizeBytes") if expected.get("sizeBytes") is not None else expected.get("size"),
+        } if isinstance(expected, dict) else expected
+        # Verify SHA-256 before SecretScan so stale source_root bytes never falsely withhold a clean after file.
+        measured = stream_artifact_file(temporary, expected=expected_id)
+        if secrets:
+            from ouroboros.secret_masking import SecretScan
+
+            scan = SecretScan(secrets)
+            with temporary.open("rb") as fh:
+                if scan.read_from(fh):
+                    return {"reason": "installation_settings", "size": scan.size}
+        temporary.replace(destination)
+        return {"kind": "workspace_file_output", "name": destination.name,
+                "path": str(destination), **measured, "immutable": True}
+    except (OSError, ArtifactIdentityError):
+        return None
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _fetch_manifest_files(gateway, run_id, original, cap_dir, *, secrets, direct, budget=None, source_root=None):
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     records, retained, gaps = [], {}, []
@@ -440,13 +490,21 @@ def _fetch_manifest_files(gateway, run_id, original, cap_dir, *, secrets, direct
                 raise ValueError(f"file {side} has no complete reference: {row.get('path')}")
             identity = (state.get("sha256"), state.get("sizeBytes"))
             if identity not in retained:
-                try:
-                    retained[identity] = _download(gateway, run_id, source, cap_dir / f"{side}-{index}",
-                                                   state, secrets=secrets, budget=budget)
-                except (ClaudexorUnavailable, OSError) as exc:
-                    if budget is None:
-                        raise  # legacy local directory capture retains its existing retry path
-                    retained[identity] = {"reason": str(getattr(exc, "code", "") or type(exc).__name__)}
+                dest = cap_dir / f"{side}-{index}"
+                cloned = (
+                    _clone_from_source(source_root, row["path"], dest, state, secrets=secrets)
+                    if budget is None and source_root else None
+                )
+                if cloned is not None:
+                    retained[identity] = cloned
+                else:
+                    try:
+                        retained[identity] = _download(gateway, run_id, source, dest,
+                                                       state, secrets=secrets, budget=budget)
+                    except (ClaudexorUnavailable, OSError) as exc:
+                        if budget is None:
+                            raise  # legacy local directory capture retains its existing retry path
+                        retained[identity] = {"reason": str(getattr(exc, "code", "") or type(exc).__name__)}
             item = retained[identity]
             if "reason" in item:
                 gaps.append({"path": row["path"], "side": side, **item})
@@ -620,7 +678,9 @@ def capture_directory_result(drive, entry, gateway, *, publish=True):
         raise ValueError("engine directory strategy differs from the recorded request")
     if not direct and original.get("complete") is not True:
         raise ValueError("the selected execution copy was not completely captured")
-    file_records, gaps = _fetch_manifest_files(gateway, entry.run_id, original, cap_dir, secrets=secrets, direct=direct)
+    file_records, gaps = _fetch_manifest_files(
+        gateway, entry.run_id, original, cap_dir, secrets=secrets, direct=direct, source_root=source_root,
+    )
     records = [raw, *file_records]
     manifest = {
         "schema_version": 1, "capture_kind": "engine_directory", "status": "ready",

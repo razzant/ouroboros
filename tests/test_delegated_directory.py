@@ -1231,3 +1231,139 @@ def test_investigation_keeps_the_public_file_and_receipts_the_private_one(tmp_pa
     ]
     assert all("side" not in f for f in manifest["file_outputs"])
     assert directory.directory_capture_block(ctx.drive_root, held, manifest)["retained_bytes"] == 0
+
+
+def test_capture_clones_unchanged_source_files_when_clone_supported_and_falls_back_on_mismatch(tmp_path, monkeypatch):
+    import shutil
+    from ouroboros import delegate_directory as directory
+
+    ctx, target = context(tmp_path, monkeypatch)
+    (target / "out.bin").write_bytes(b"unchanged input bytes")
+    engine = DirectoryEngine(target, "copy", body=b"unchanged input bytes")
+    held = entry(ctx, target, "copy")
+    clone_calls = []
+
+    def fake_clone(src, dst):
+        clone_calls.append((Path(src), Path(dst)))
+        shutil.copyfile(src, dst)
+        return True
+
+    monkeypatch.setattr(directory, "clone_file", fake_clone)
+
+    def fail_stream(*_args, **_kwargs):
+        raise AssertionError("gateway.stream_run_artifact should not run for file when clone succeeds")
+
+    orig_stream = engine.stream_run_artifact
+    monkeypatch.setattr(
+        engine, "stream_run_artifact",
+        lambda run_id, source, sink, expected=None: (
+            orig_stream(run_id, source, sink, expected=expected)
+            if str(source).endswith(".json") else fail_stream()
+        ),
+    )
+    manifest = directory.capture_directory_result(ctx.drive_root, held, engine)
+    assert manifest["complete"] is True
+    assert any(p.name == "out.bin" for p, _ in clone_calls)
+
+    # If the source file changed on disk (SHA mismatch), fall back to gateway streaming.
+    (target / "out.bin").write_bytes(b"modified on disk after run")
+    clone_calls.clear()
+    streamed = []
+    monkeypatch.setattr(
+        engine, "stream_run_artifact",
+        lambda run_id, source, sink, expected=None: (
+            streamed.append(source), orig_stream(run_id, source, sink, expected=expected)
+        )[1],
+    )
+    held2 = entry(ctx, target, "copy")
+    held2.run_id = "run-2"
+    manifest2 = directory.capture_directory_result(ctx.drive_root, held2, engine)
+    assert manifest2["complete"] is True
+    assert any(not str(s).endswith(".json") for s in streamed)
+
+    # Same-size SHA mismatch triggers ArtifactIdentityError, cleans up temp, and falls back to gateway.
+    same_size_diff = b"X" * len(b"unchanged input bytes")
+    (target / "out.bin").write_bytes(same_size_diff)
+    streamed.clear()
+    held3 = entry(ctx, target, "copy")
+    held3.run_id = "run-3"
+    manifest3 = directory.capture_directory_result(ctx.drive_root, held3, engine)
+    assert manifest3["complete"] is True
+    assert any(not str(s).endswith(".json") for s in streamed)
+    cap3 = ctx.drive_root / "task_results" / "artifacts" / held3.task_id / "delegated_runs" / "run-3" / "capture"
+    assert not list(cap3.glob(".*.tmp"))
+
+
+def test_capture_clone_secret_scan_and_stale_preimage_control(tmp_path, monkeypatch):
+    import shutil
+    from ouroboros import config, delegate_directory as directory
+    from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY
+
+    settings = {"MCP_SERVERS": [{"headers": {"X-Api-Key": "super-secret-token"}}]}
+    secret_body = json.dumps(settings, indent=2).encode()
+    clean_body = b"{" + b" " * (len(secret_body) - 2) + b"}"
+    ctx, target = context(tmp_path, monkeypatch)
+    monkeypatch.setattr(config, "load_settings", lambda **kw: settings)
+    monkeypatch.setattr(directory, "clone_file", lambda src, dst: (shutil.copyfile(src, dst), True)[1])
+
+    # Secret hit on cloned evidence_only file withholds without calling gateway for the file.
+    (target / "out.bin").write_bytes(secret_body)
+    engine_secret = DirectoryEngine(target, "copy", body=secret_body)
+    orig_stream = engine_secret.stream_run_artifact
+    monkeypatch.setattr(
+        engine_secret, "stream_run_artifact",
+        lambda run_id, source, sink, expected=None: (
+            orig_stream(run_id, source, sink, expected=expected)
+            if str(source).endswith(".json")
+            else (_ for _ in ()).throw(AssertionError("gateway should not stream cloned secret file"))
+        ),
+    )
+    held = entry(ctx, target, "copy")
+    held.authority_source = INVESTIGATION_AUTHORITY
+    manifest = directory.capture_directory_result(ctx.drive_root, held, engine_secret)
+    assert manifest["gaps"] == [{"path": "out.bin", "side": "after", "reason": "installation_settings", "size": len(secret_body)}]
+    assert all("side" not in f for f in manifest["file_outputs"])
+
+    # Stale secret in source_root (same size as clean after) must verify SHA first and fall back to clean _download.
+    engine_clean = DirectoryEngine(target, "copy", body=clean_body)
+    held2 = entry(ctx, target, "copy")
+    held2.run_id = "run-clean"
+    held2.authority_source = INVESTIGATION_AUTHORITY
+    manifest2 = directory.capture_directory_result(ctx.drive_root, held2, engine_clean)
+    assert manifest2["complete"] is True and manifest2.get("gaps", []) == []
+
+
+def test_capture_clone_rejects_escaped_dir_and_works_in_direct_mode(tmp_path, monkeypatch):
+    import os
+    import shutil
+    from ouroboros import delegate_directory as directory
+
+    ctx, target = context(tmp_path, monkeypatch)
+    # Direct strategy: after clones from live workspace when unchanged.
+    (target / "out.bin").write_bytes(b"live direct bytes")
+    engine_direct = DirectoryEngine(target, "direct", body=b"live direct bytes")
+    monkeypatch.setattr(directory, "clone_file", lambda src, dst: (shutil.copyfile(src, dst), True)[1])
+    orig_stream = engine_direct.stream_run_artifact
+    monkeypatch.setattr(
+        engine_direct, "stream_run_artifact",
+        lambda run_id, source, sink, expected=None: (
+            orig_stream(run_id, source, sink, expected=expected)
+            if str(source).endswith(".json")
+            else (_ for _ in ()).throw(AssertionError("direct after should clone without streaming"))
+        ),
+    )
+    held = entry(ctx, target, "direct")
+    assert directory.capture_directory_result(ctx.drive_root, held, engine_direct)["complete"] is True
+
+    # Escaped intermediate symlink directory must fall back to gateway streaming.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "out.bin").write_bytes(b"live direct bytes")
+    try:
+        os.symlink(outside, target / "sub", target_is_directory=True)
+    except OSError:
+        return  # Windows host without symlink privilege
+    assert directory._clone_from_source(
+        target, "sub/out.bin", tmp_path / "dest.bin",
+        {"sha256": "sha256:" + sha256(b"live direct bytes").hexdigest(), "sizeBytes": len(b"live direct bytes")},
+    ) is None
