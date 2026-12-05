@@ -293,7 +293,7 @@ ouroboros/ — agent core and shared runtime (§6)
   route_spec.py — neutral route/effort normalization
   configured_subagents.py, subagent_runtime.py — `OUROBOROS_SUBAGENTS` SSOT; task-start snapshots, exact `subagent_id` selection (§6 Delegated subagents)
   subagent_route_health.py, claudexor_observations.py, subagent_inspection.py, subscription_census.py — route health, passive observations, actor inspection, census (PASSIVE_QUOTA_READ)
-  subagent_work_order.py, subagent_bootstrap.py, delegate_start_instructions.py — owner-word-preserving work orders, host pre-start, stable instructions (coordination appendix hashed apart) (§6 Delegated subagents)
+  subagent_work_order.py, delegated_owner_projection.py, subagent_bootstrap.py, delegate_start_instructions.py — owner words whole, each body once a request; host pre-start, stable instructions (appendix hashed apart) (§6)
   delegate_supervision.py — nanny sleep and owed wakes (§6 Supervision, activity and recovery)
   delegate_recovery.py, delegate_continuation.py, delegate_pending.py, delegate_accepted.py, delegate_resume.py — recovery, `continue_from`, replay/lookup Resume (§6 Delegated subagents)
   delegate_registration_policy.py, delegate_workspace_hold.py, delegate_result_taken.py, historical_retirement.py, delegate_readonly_inputs.py, delegate_git_range.py, delegate_documents.py, helper_receipt.py — holds, retirement, readonly inputs/ranges/docs, receipts (§6)

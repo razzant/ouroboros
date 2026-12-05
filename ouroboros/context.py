@@ -358,14 +358,15 @@ from ouroboros.context_runtime_facts import (  # noqa: E402,F401 — re-exported
 )
 
 
-def _task_authority_projection(env: Any, task: Dict[str, Any]) -> Dict[str, Any]:
-    """Exact active task/origin/plan authority, before route-specific fitting."""
+def _task_authority_projection(env: Any, task: Dict[str, Any], owner_rows: Any = None) -> Dict[str, Any]:
+    """Exact active task/origin/plan authority, before route-specific fitting; ``owner_rows``: the rows of my human's
+    words this request's view printed (``project_main_task_authority``)."""
     canonical_root = pathlib.Path(
         task.get("budget_drive_root") or getattr(env, "budget_drive_root", None) or env.drive_root
     )
     from ouroboros.main_context_authority import project_main_task_authority
 
-    projection = project_main_task_authority(task)
+    projection = project_main_task_authority(task, owner_rows=owner_rows)
     task_id = str(task.get("id") or "").strip()
     if not task_id:
         return projection
@@ -422,7 +423,7 @@ def _readers_of(ctx: Any, canonical_root: pathlib.Path, shown: Tuple[str, ...]) 
 @timed_section("runtime")
 def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, scheduled_tasks_digest_out: Optional[Dict[str, Any]] = None,
                           captured_at: str = "", supplementary_messages_out: Optional[List[Dict[str, Any]]] = None,
-                          canonical_readers: Tuple[str, ...] = ()) -> str:
+                          canonical_readers: Tuple[str, ...] = (), owner_rows: Any = None) -> str:
     declared = task_input_sources(task) == "declared"
     canonical_root = pathlib.Path(task.get("budget_drive_root") or getattr(env, "budget_drive_root", None) or env.drive_root)
     try:
@@ -494,7 +495,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
     runtime_data["effort_range"] = {**effort_range(), "binds": effort_range_binds(task.get("metadata"))}
     # What Ouroboros owns on disk and its body's dated facts: facts, no threshold.
     runtime_data.update(body_facts(canonical_root, observed_at=runtime_data["context_captured_at"]))
-    runtime_data.update(_task_authority_projection(env, task), **_readers_of(ctx, canonical_root, canonical_readers))
+    runtime_data.update(_task_authority_projection(env, task, owner_rows), **_readers_of(ctx, canonical_root, canonical_readers))
     from ouroboros.chat_references import reply_target
 
     _meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -1048,7 +1049,8 @@ def _capture_context_core(
         from ouroboros.return_facts import reach
 
         seen = reach(canonical_root)
-    view_spec, view, view_json = _capture_memory_view(task, canonical_root, ctx, declared=declared)
+    owner_rows: List[Dict[str, Any]] = []  # the rows its block of my human's words prints, for the brief beside it
+    view_spec, view, view_json = _capture_memory_view(task, canonical_root, ctx, declared=declared, rendered=owner_rows)
 
     semi_stable_parts, subagent_catalog = [], None
     try:
@@ -1149,8 +1151,8 @@ def _capture_context_core(
     dynamic_parts.extend([
         *([] if declared else [labelled_section(_drive_state_section(context_env),
                                                 lambda text: snapshot_labelled(text, captured_at))]),
-        build_runtime_section(env, task, ctx=ctx, captured_at=captured_at,
-                              supplementary_messages_out=supplementary_messages, canonical_readers=shown_readers),
+        build_runtime_section(env, task, ctx=ctx, captured_at=captured_at, supplementary_messages_out=supplementary_messages,
+                              canonical_readers=shown_readers, owner_rows=owner_rows),
         (
             "## Task Contract Discipline\n\n"
             "For non-trivial work, state your success criteria early in your plan or reasoning, "
@@ -1302,16 +1304,17 @@ def _deep_review_pointer(path: pathlib.Path, reader: Callable[[], str]) -> str:
 
 @timed_section("memory_view")
 def _capture_memory_view(task: Dict[str, Any], canonical_root: pathlib.Path, ctx: Any, *,
-                         declared: bool = False) -> Tuple[Any, Any, str]:
+                         declared: bool = False, rendered: Optional[list] = None) -> Tuple[Any, Any, str]:
     """``(ViewSpec, MemoryViewSnapshot, its canonical JSON)``, captured once from the canonical root.
 
-    A declared request's spec is the role's with its omissions (``_declared_omissions``)."""
+    A declared request's spec is the role's with its omissions (``_declared_omissions``). ``rendered`` receives the
+    rows of my human's words the view printed (``capture_memory_view``)."""
     from ouroboros.memory_view import capture_memory_view, snapshot_json
 
     spec = _view_spec(task, canonical_root, ctx)
     if declared:
         spec = _declared_omissions(task, spec)
-    snapshot = capture_memory_view(canonical_root, task, spec)
+    snapshot = capture_memory_view(canonical_root, task, spec, rendered=rendered)
     return spec, snapshot, snapshot_json(snapshot)
 
 

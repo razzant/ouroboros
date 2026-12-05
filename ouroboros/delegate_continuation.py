@@ -119,7 +119,8 @@ class ContinuationStart(NamedTuple):
     custody: Dict[str, Any] = {}     # START_REQUESTED/STARTED: lineage + same-tree capture identity
     snapshot: Optional[AdoptedSnapshot] = None
     note: str = ""                   # the caller's text, for the prompt once the run is bound
-    words: str = ""                  # my human's rows no START body of the line holds (``continuation_words``)
+    words: str = ""                  # my human's rows of the starter's set, all of them (``continuation_words``)
+    owner_rows: Dict[str, Any] = {}  # what ``words`` printed, for its START_REQUESTED (``start_owner_evidence``)
     folder: Optional[str] = None    # fixed read scope: thread folder ("" if unknown) or payload target
 
 
@@ -472,8 +473,8 @@ def continuation_prompt(facts: Dict[str, Any], caller_text: str, run_binding: st
     The engine puts its own notice (which carrier, what stopped) in front; this
     block states only what the host knows about the tree and the old result,
     ``run_binding`` this run's access and workspace (``with_run_binding``), and
-    ``words`` my human's rows no start of the line holds, a paragraph of their own
-    between the binding and the caller's text (``continuation_words``).
+    ``words`` my human's rows, a paragraph of their own between the binding and
+    the caller's text (``continuation_words``).
     """
     rid, workspace = facts.get("continuation_of"), str(facts.get("workspace") or "")
     disposition = str(facts.get("prior_patch_disposition") or "")
@@ -519,40 +520,43 @@ def continuation_prompt(facts: Dict[str, Any], caller_text: str, run_binding: st
     return f"{text}\n\n{note}" if note else text
 
 
-def continuation_words(ctx: Any, root: Any, run_id: str) -> str:
-    """The continuation tail: my human's rows of the starter's set (a continuation is a handoff: the room read
-    live) whose identity stands in no recorded START body of ``run_id`` and its ``continuation_of`` line (the
-    stamps' reference tokens, under either reference a row has printed), under the session heading with the
-    host's closing line (``subagent_work_order.unseen_words_section``). A body that cannot be read holds no row:
-    every row rides (a duplicate is the cheaper error). A row a live frame delivered rides once too: the host
-    cannot know whether the engine resumes the native session that holds that frame. "" when nothing is owed."""
-    from ouroboros.subagent_work_order import CONTINUATION_TAIL_FACT, unseen_words_section
+def continuation_words(ctx: Any, evidence: Optional[Dict[str, Any]] = None) -> str:
+    """The continuation tail: every row of my human's of the starter's set (a continuation is a handoff: the room read
+    live), each with the message it replies to, under the session heading with the host's closing line
+    (``subagent_work_order.continuation_words_tail``); ``evidence`` collects what it prints, so this request's own
+    instructions name each body shown here whole instead of printing it again. The continuing session must hold the
+    words in this very request whatever the engine then chooses: ``auto`` falls back from a native session to a fresh
+    one, and ``packet`` always starts one, that reads only the line's earlier prompts, cut to the engine's index budget
+    and without their instructions; a plan thread re-briefs a new lane from earlier prompts the same way. A START of
+    the line, or a live frame, may have given a row already: it rides again (in a resumed history a duplicate is the
+    cheaper error). "" when the set holds none."""
+    from ouroboros.subagent_work_order import continuation_words_tail
 
-    bodies = line_start_bodies(root, run_id)
-    return unseen_words_section(ctx, "\n".join(bodies) if bodies is not None else "", CONTINUATION_TAIL_FACT)
+    return continuation_words_tail(ctx, evidence)
 
 
-def line_start_bodies(root: Any, run_id: str) -> Optional[List[str]]:
-    """The recorded START bodies (prompt and instructions, as POSTed) of ``run_id`` and of every run its
-    ``continuation_of`` line names; ``None`` when any of them cannot be read."""
+def run_start_evidence(root: Any, run_id: str) -> Optional[Tuple[set, set, list]]:
+    """What ``run_id``'s own START records of my human's rows (``start_owner_evidence`` of its invocation record, the
+    first START_REQUESTED row's facts): the printed versions, the live frames and the bodies shown whole by stamp
+    (``start_bodies``: ``(event, words digest, stamp, proved)``). No earlier START of its ``continuation_of`` line
+    counts: a continuation prints every current row in its own request (``continuation_words``) because the engine may
+    give it a session holding no earlier one. A START from before that fact holds none: the stamps in its text prove no
+    body. ``None`` when the START cannot be read."""
     from ouroboros.delegate_custody_current import run as current_run
     from ouroboros.delegate_invocation import invocation_record
 
-    bodies: List[str] = []
-    seen: set = set()
-    while run_id and run_id not in seen:
-        seen.add(run_id)
-        try:
-            entry = current_run(root, run_id)
-            request = (invocation_record(root, entry.invocation_id) or {}).get("request") if entry else None
-        except Exception:  # noqa: BLE001 — an unreadable body is one typed answer: None
-            log.warning("START body of run %s unreadable; every row rides", run_id, exc_info=True)
-            return None
-        if not isinstance(request, dict):
-            return None
-        bodies.append(f"{request.get('prompt') or ''}\n{request.get('instructions') or ''}")
-        run_id = str(entry.continuation_of or "")
-    return bodies
+    try:
+        entry = current_run(root, run_id)
+        record = invocation_record(root, entry.invocation_id) if entry else None
+    except Exception:  # noqa: BLE001 — an unreadable START is one typed answer: None
+        log.warning("START of run %s unreadable; every row rides", run_id, exc_info=True)
+        return None
+    if not isinstance(record, dict) or not isinstance(record.get("request"), dict):
+        return None
+    fact = record.get("start_owner_evidence") if isinstance(record.get("start_owner_evidence"), dict) else {}
+    bodies = [tuple(body) for body in fact.get("bodies") or () if isinstance(body, list) and len(body) == 4
+              and all(isinstance(part, str) and part for part in body[:3])]
+    return (*({str(key) for key in fact.get(kind) or () if key} for kind in ("rows", "frames")), bodies)
 
 
 def with_run_binding(start: ContinuationStart, authority: Any, binding: str, workdir: str,
@@ -566,8 +570,8 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
     same renderers after provisioning, or, where none applies, the directory it starts
     in, plus this run's own selected ``input_files`` note. A new named-note selection
     is sent only in the current prompt, which is read by both the native and packet carriers.
-    A plan-thread turn (no ``workspace`` fact) keeps its own contract, plus my human's rows its line
-    lacks (``words``) and that note, even when the caller's text is empty. A turn owing either, or a
+    A plan-thread turn (no ``workspace`` fact) keeps its own contract, plus my human's rows (``words``)
+    and that note, even when the caller's text is empty. A turn owing either, or a
     promotion (whose access the thread's first instructions do not hold), restates this turn's typed
     access, without inventing a new binding or cwd; one owing none is returned untouched, as a fresh
     start (``NO_CONTINUATION``, no facts) always is.
@@ -609,8 +613,8 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
     no-run recorded as a start-blocked evidence row. The caller's continuation
     text is the configured session's coordination note, else the start prompt —
     never the canonical work order, which the old session (or the engine's
-    evidence packet) already holds; my human's rows no start of the line holds
-    ride beside it (``continuation_words``).
+    evidence packet, or the plan thread) already holds, on a plan turn too; my
+    human's rows ride beside it (``continuation_words``).
     """
     from ouroboros.delegate_custody_current import runs as current_runs
     from ouroboros.delegate_evidence import record_start_blocked
@@ -624,6 +628,7 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
         plan_promotion=plan_turn and requested_mode == "agent")
     if not code and override_plan_readiness is not None and not plan_turn:
         code, detail = "plan_override_conflict", "override_plan_readiness requires a recorded plan predecessor."
+    caller = coordination_context if bool(actor.get("compiled_work_order")) else text
     if not code and plan_turn:
         from ouroboros.delegate_plan import continuation
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -631,13 +636,14 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
         try:
             if route.route_id != prior.route_id or route.profile_id != prior.profile_id:
                 raise ClaudexorUnavailable("plan_thread_route_mismatch", "Use the plan thread's recorded route and account.")
-            bound = continuation(ctx, drive, prior, gateway, authority, actor, invocation_id, text,
+            bound = continuation(ctx, drive, prior, gateway, authority, actor, invocation_id, caller,
                 override=override_plan_readiness, answers=plan_answers, carrier=carrier)
             if bound.snapshot:
                 from ouroboros.delegate_source_coverage import inherit_source_obligations
 
                 inherit_source_obligations(prior, source_binding)
-            return bound._replace(words=continuation_words(ctx, drive, token)), None
+            owner_rows: Dict[str, Any] = {}
+            return bound._replace(words=continuation_words(ctx, owner_rows), owner_rows=owner_rows), None
         except ClaudexorUnavailable as exc:
             code, detail = exc.code, str(exc)
     adopted = None
@@ -665,7 +671,6 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
 
         inherit_source_obligations(entry, source_binding)
         record.update(capture_id=invocation_id, snapshot_task_id=entry.snapshot_task_id or entry.task_id)
-    caller = coordination_context if bool(actor.get("compiled_work_order")) else text
     request = {"continueFrom": token, **({"continueCarrier": preference} if preference else {})}
     if authority.access == "readonly" and entry.access != "readonly":
         from ouroboros.workspace_preflight import _route_row, route_grants_auxiliary_roots
@@ -678,10 +683,11 @@ def start_binding(ctx: Any, drive: Any, token: str, *, gateway: Any, actor: Dict
             execution["auxiliaryWritableRoots"] = []
         request["execution"] = execution
     read_scope = target_root if authority.access == "readonly" and entry.resource_ref.get("root") == "skill_payload" else None
+    owner_rows = {}
     return ContinuationStart(
-        facts=facts, prompt=continuation_prompt(facts, caller),
-        request=request,
-        custody=record, snapshot=adopted, note=caller, words=continuation_words(ctx, drive, token), folder=read_scope), None
+        facts=facts, prompt=continuation_prompt(facts, caller), request=request, custody=record, snapshot=adopted,
+        note=caller, words=continuation_words(ctx, owner_rows), owner_rows=owner_rows,
+        folder=read_scope), None
 
 
 def replayed_custody(record: Dict[str, Any]) -> ContinuationStart:
@@ -1079,6 +1085,6 @@ def settle_pre_admission_continuation_rejection(
 
 __all__ = ["AdoptedSnapshot", "ContinuationStart", "NO_CONTINUATION", "bind_continuation",
            "can_settle_pre_admission_rejection", "continuation_prompt", "continuation_words", "disposition_refusal",
-           "engine_continues", "inherited_access", "line_start_bodies", "prepare_pre_admission_rejection_binding",
-           "replayed_custody", "retry_matches_caller_text", "settle_pre_admission_continuation_rejection",
+           "engine_continues", "inherited_access", "prepare_pre_admission_rejection_binding", "replayed_custody",
+           "retry_matches_caller_text", "run_start_evidence", "settle_pre_admission_continuation_rejection",
            "snapshot_handover", "start_binding", "terminal_continuity", "unreturned_predecessor", "with_run_binding"]

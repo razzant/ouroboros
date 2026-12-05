@@ -7,6 +7,10 @@ import logging
 from hashlib import sha256
 from typing import Any, Iterator, Mapping, NamedTuple
 
+from ouroboros.delegated_owner_projection import (WORK_ORDER_PROJECTION, capture_rows, project_authority, project_objective,
+                                                  project_rows, start_anchors, start_bodies, told_rows, unseen_start_rows,
+                                                  with_card_facts)
+
 log = logging.getLogger(__name__)
 
 # Recorded beside the owner's words when a declared child is scheduled: its selection carries them
@@ -159,14 +163,16 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
-def assignment_instructions(ctx: Any) -> str:
+def assignment_instructions(ctx: Any, *, start_rows: dict | None = None, prompt_rows: dict | None = None) -> str:
     """Host-authored assignment with a predecessor brief for each direct start.
 
     My human's words for the work follow the contract: a root's own
     corpus, a child's inherited words, or the host's absence marker; a declared
     contract scheduled before ``DECLARED_WORDS_FACT`` keeps the selection it
     started with and carries none. Full predecessor reports are read through the
-    launching task, never claimed to be inline.
+    launching task, never claimed to be inline. ``prompt_rows``: what the same
+    request's prompt prints of those words (a continuation's, ``continuation_words``);
+    a body it shows whole is named here, never repeated.
     """
 
     contract = getattr(ctx, "task_contract", None)
@@ -182,7 +188,7 @@ def assignment_instructions(ctx: Any) -> str:
         return ""
     from ouroboros.contracts.task_contract import task_input_sources
     from ouroboros.main_context_authority import project_helper_predecessor_authority
-    from ouroboros.owner_words import owner_words_text
+    from ouroboros.owner_words import _data_root, render_owner_words, render_schedule_text, schedule_items, work_words
 
     # An older declared run's receipt names the words among omitted inputs, for the sessions it starts too.
     declared = task_input_sources({"task_contract": contract}) == "declared"
@@ -191,7 +197,23 @@ def assignment_instructions(ctx: Any) -> str:
             contract["predecessor_authority"], declared=declared)
     meta = getattr(ctx, "task_metadata", None)
     older = declared and not declared_inputs_carry_owner_words(meta if isinstance(meta, Mapping) else {})
-    words = "" if older else owner_words_text(ctx, audience="session")
+    words = ""
+    if not older:
+        rows, absent, gaps = work_words(ctx)
+        rows = with_bound_replies(ctx, rows, _data_root(ctx))  # read live, unlike a compiled order's captured card
+        metadata = meta if isinstance(meta, Mapping) else {}
+        root = str(metadata.get("root_task_id") or getattr(ctx, "task_id", "") or "")
+        anchors = start_anchors(prompt_rows or {}, rows)
+        contract["objective"] = project_objective(contract["objective"], metadata, rows, anchors=anchors)
+        if contract.get("predecessor_authority"):
+            contract["predecessor_authority"] = project_authority(contract["predecessor_authority"], rows, anchors=anchors)
+        shown = project_rows(rows, anchors=anchors, told=told_rows(prompt_rows or {}))
+        words = "\n\n".join(part for part in (
+            render_owner_words(shown, absent, audience="session", root_task_id=root, gaps=gaps),
+            render_schedule_text(schedule_items(ctx), audience="session"),
+        ) if part)
+        if start_rows is not None:
+            capture_rows(rows, start_rows, shown=shown)
     return (
         "HOST TASK CONTRACT AUTHORITY (normalized JSON; predecessor is a brief):\n"
         + json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -244,7 +266,8 @@ def work_order_room_words(task: Mapping[str, Any]) -> list | None:
     return list(rows) if isinstance(rows, list) else None
 
 
-def _owner_words_section(task: Mapping[str, Any], *, historical_forms: bool = False) -> str:
+def _owner_words_section(task: Mapping[str, Any], *, historical_forms: bool = False,
+                         start_rows: dict | None = None) -> str:
     """The owner's words carried into this task by value; "" for a task scheduled without them.
 
     Payload (nested ``metadata``) and flat metadata/record shapes render identical bytes for source-range digests.
@@ -261,14 +284,36 @@ def _owner_words_section(task: Mapping[str, Any], *, historical_forms: bool = Fa
     rows, absent, current = carried
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
     typed_stamps = task.get(TYPED_STAMPS_FACT) is True or metadata.get(TYPED_STAMPS_FACT) is True
-    words = render_owner_words(rows, absent, audience="session", root_task_id=str(task.get("root_task_id") or ""),
+    shown = project_rows(rows, typed_stamps=typed_stamps) if _projected(task) else rows  # its bytes were rendered so
+    if start_rows is not None and not historical_forms:
+        capture_rows(rows, start_rows, typed_stamps=typed_stamps, shown=shown)
+    words = render_owner_words(shown, absent, audience="session", root_task_id=str(task.get("root_task_id") or ""),
                                current=current, typed_stamps=typed_stamps,
                                form_text=_old_form_text if historical_forms else None)
     schedule = render_schedule_text(task_schedule_items(task), audience="session")
     return "\n\n".join(part for part in (words, schedule) if part)
 
 
-def _render_external_work_order(task: Mapping[str, Any], *, historical_forms: bool = False) -> str:
+def _projected(task: Mapping[str, Any]) -> bool:
+    """Whether the task was scheduled with ``WORK_ORDER_PROJECTION`` (top level or under ``metadata``)."""
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    return task.get(WORK_ORDER_PROJECTION) is True or metadata.get(WORK_ORDER_PROJECTION) is True
+
+
+def _order_texts(task: Mapping[str, Any], objective: Any, contract: dict, historical_forms: bool) -> tuple[Any, dict]:
+    """A projected order's objective and predecessor brief point at the full owner section below them."""
+    if not (_projected(task) and (carried := work_order_owner_rows(task, historical_forms=historical_forms))):
+        return objective, contract
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    if contract.get("predecessor_authority"):
+        contract = {**contract, "predecessor_authority": project_authority(contract["predecessor_authority"], carried[0])}
+    if isinstance(objective, str):
+        objective = project_objective(_text(objective), {**task, **metadata}, carried[0])
+    return objective, contract
+
+
+def _render_external_work_order(task: Mapping[str, Any], *, historical_forms: bool = False,
+                                start_rows: dict | None = None) -> str:
     contract = task.get("task_contract") if isinstance(task.get("task_contract"), dict) else {}
     assignment_context = "" if task.get("context") is None else str(task.get("context"))
     inherited_context = "" if contract.get("context") is None else str(contract.get("context"))
@@ -284,9 +329,11 @@ def _render_external_work_order(task: Mapping[str, Any], *, historical_forms: bo
     remaining_contract = {
         key: value for key, value in contract.items() if key not in represented_keys
     }
+    objective, remaining_contract = _order_texts(task, task.get("objective") or contract.get("objective")
+                                                 or task.get("description"), remaining_contract, historical_forms)
     sections: list[tuple[str, Any]] = [
         ("INPUT SOURCE SELECTION", input_source_selection_receipt(task)),
-        ("OBJECTIVE", task.get("objective") or contract.get("objective") or task.get("description")),
+        ("OBJECTIVE", objective),
         ("PARENT CONTEXT / REFERENCES", "\n\n".join(context_sections)),
         ("EXPECTED OUTPUT", task.get("expected_output") or contract.get("expected_output")),
         ("CONSTRAINTS / NON-GOALS", task.get("constraints") or contract.get("constraints")),
@@ -307,7 +354,7 @@ def _render_external_work_order(task: Mapping[str, Any], *, historical_forms: bo
         "deadline_at": str(contract.get("deadline_at") or ""),
         "origin_message_ref": task.get("origin_message_ref") if isinstance(task.get("origin_message_ref"), dict) else {},
     }
-    owner_words = _owner_words_section(task, historical_forms=historical_forms)
+    owner_words = _owner_words_section(task, historical_forms=historical_forms, start_rows=start_rows)
     rendered = []
     for title, value in sections:
         body = (
@@ -330,12 +377,43 @@ def _historical_forms(task: Mapping[str, Any]) -> bool:
     return task.get(FORM_AUTHORSHIP_FACT) is not True and metadata.get(FORM_AUTHORSHIP_FACT) is not True
 
 
-def work_order_versions(task: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+def work_order_versions(task: Mapping[str, Any], *, start_rows: dict | None = None) -> Iterator[tuple[str, str]]:
     """The current scheduled bytes and, when the scheduling record permits it, the legacy form rendering."""
     # A task queued before the change may have first started with the current renderer.
     for historical in ((False, True) if _historical_forms(task) else (False,)):
-        text = _render_external_work_order(task, historical_forms=historical)
+        text = _render_external_work_order(task, historical_forms=historical, start_rows=start_rows)
         yield sha256(text.encode("utf-8")).hexdigest(), text
+
+
+def compiled_start_rows(ctx: Any, prompt: str, fingerprint: str, coverage: str) -> dict:
+    """Only the full prompt the private bootstrap composed, not a prefix or a supplied canonical digest alone: a copy
+    of what its owner section printed (``capture_rows``), which this start's tail then extends."""
+    import copy
+
+    bootstrap = getattr(ctx, "_configured_actor_bootstrap", None)
+    if (coverage != "partial" and isinstance(bootstrap, dict) and fingerprint
+            and fingerprint == bootstrap.get("work_order_fingerprint") and prompt == bootstrap.get("canonical_work_order")):
+        return copy.deepcopy(bootstrap.get("start_owner_rows") or {})
+    return {}
+
+
+def start_assignment(ctx, prompt, actor, facts, prompt_rows=None):
+    """Return the host assignment and the versions carried either by it or the full compiled prompt. ``prompt_rows``:
+    what this request's own prompt prints of my human's rows (a continuation)."""
+    if actor.get("compiled_work_order"):
+        return "", compiled_start_rows(ctx, prompt, facts["work_order_fingerprint"], facts["work_order_coverage"])
+    rows = {}
+    return assignment_instructions(ctx, start_rows=rows, prompt_rows=prompt_rows), rows
+
+
+def start_owner_evidence(evidence: dict | None) -> dict:
+    """The fact a new START_REQUESTED row keeps of my human's rows its complete host blocks printed (``capture_rows``:
+    the assignment or full compiled order and its tail, or a continuation's words), read from those blocks alone: each
+    row's printed version, what a live frame of it would give, and each body shown whole by its stamp (``start_bodies``),
+    which a later frame of the same words names. {} for a retry, which keeps its first row's."""
+    return {} if evidence is None else {"start_owner_evidence": {
+        "rows": sorted(evidence.get("keys") or ()), "frames": sorted(evidence.get("frames") or ()),
+        "bodies": start_bodies(evidence)}}
 
 
 def _matching_work_orders(task: Mapping[str, Any], fingerprints: set[str], *,
@@ -442,10 +520,11 @@ def _source_task_from_context(ctx: Any, task_id: str) -> dict[str, Any]:
 
     metadata = getattr(ctx, "task_metadata", {})
     task = dict(metadata) if isinstance(metadata, Mapping) else {}
-    if task_id != str(getattr(ctx, "task_id", "") or "").strip():
-        task.pop(FORM_AUTHORSHIP_FACT, None)
+    if task_id != str(getattr(ctx, "task_id", "") or "").strip():  # this task's rendering facts are not another's
+        facts = (FORM_AUTHORSHIP_FACT, TYPED_STAMPS_FACT, WORK_ORDER_PROJECTION)
+        task = {key: value for key, value in task.items() if key not in facts}
         if isinstance(nested := task.get("metadata"), Mapping):
-            task["metadata"] = {key: value for key, value in nested.items() if key != FORM_AUTHORSHIP_FACT}
+            task["metadata"] = {key: value for key, value in nested.items() if key not in facts}
     task["id"] = task_id
     contract = getattr(ctx, "task_contract", {})
     task["task_contract"] = dict(contract) if isinstance(contract, Mapping) else {}
@@ -470,8 +549,6 @@ def _source_task_from_context(ctx: Any, task_id: str) -> dict[str, Any]:
     except Exception:
         stored = {}
     if isinstance(stored, Mapping) and stored:
-        if task_id != str(getattr(ctx, "task_id", "") or "").strip():
-            task.pop(TYPED_STAMPS_FACT, None)
         stored_nonempty = {
             key: value for key, value in stored.items() if value not in (None, "")
         }
@@ -690,33 +767,117 @@ def in_place_scratch(ctx: Any, gateway: Any, route: Any, authority: Any, invocat
 
 _ATTACHMENTS_HOLDER = (" An attachment named under a row is retained by the host: the task that started this "
                        "session holds it and can be asked for it.")
-START_TAIL_FACT = ("[Host fact: these rows of my human's were not in the work order or instructions above; "
-                   "the host carries them with this start, verbatim." + _ATTACHMENTS_HOLDER + "]")
-CONTINUATION_TAIL_FACT = ("[Host fact: these rows of my human's stand in no earlier start of this session; "
-                          "the host carries them with this continuation, verbatim." + _ATTACHMENTS_HOLDER + "]")
+START_TAIL_FACT = ("[Host fact: these rows of my human's bring new or updated information beyond the work order and "
+                   "instructions above, each with the message or card it answers; the host carries them with this start, "
+                   "their words verbatim or, where a block above showed the same recorded words whole, named by its stamp."
+                   + _ATTACHMENTS_HOLDER + "]")
+CONTINUATION_TAIL_FACT = ("[Host fact: the host carries all these rows of my human's with this continuation, each with "
+                          "the message or card it answers, verbatim: the engine may continue in a new session that holds no "
+                          "earlier start, so some may repeat what an earlier start of this work printed."
+                          + _ATTACHMENTS_HOLDER + "]")
 
 
-def unseen_words_section(ctx: Any, text: str, fact: str) -> str:
-    """My human's rows of the starter's set at this handoff (``words_unseen_in``: the room read live) whose
-    identity ``text`` does not hold, each with the reply target that follows it in the set (another author's
-    words beside theirs, under its own stamp), under the session heading, the gap line of a store that could
-    not be read (``work_words``) and ``fact`` as the host's closing lines; "" when ``text`` holds them all. A text
-    with no stamp holds none: every row rides."""
-    from ouroboros.owner_relay import words_unseen_in
-    from ouroboros.owner_words import REPLY_TARGET, render_owner_words, work_words
+def continuation_words_tail(ctx: Any, evidence: dict | None = None) -> str:
+    """Every row of my human's of the starter's set at this handoff (``work_words``: the room read live), each with the
+    message it replies to (a work card by its address and preview) or the card it answers closed by its answer's facts
+    (``with_bound_replies``), under the session heading with the gap lines of a store that could not be read; "" when the
+    set holds none. A row a live frame could not reach (``unsupported``) rides here."""
+    return _words_tail(ctx, CONTINUATION_TAIL_FACT, (), (), evidence, {})
 
-    unseen = words_unseen_in(ctx, text)
-    if not unseen:
+
+def start_words_tail(ctx: Any, evidence: dict) -> str:
+    """The current owner set minus the versions its fresh start's complete host blocks already print; a body they
+    showed whole is named by its stamp there (``start_anchors``), as are the authored words of a message they showed
+    whole by one view, now replied to by another (``views``), and ``evidence`` then holds the tail's rows too. An
+    answered card is compared as it is now read, with its answer's facts (``with_bound_replies``: the asker's table, else
+    the answer's own snapshot): a compiled order printed it as it was captured, so what the answer adds since rides
+    here, beside the name of the card printed there."""
+    return _words_tail(ctx, START_TAIL_FACT, evidence.get("keys") or (), (), evidence, evidence)
+
+
+def _bound_sources(ctx: Any, root: Any) -> list:
+    """The records this work holds that bind my human's rows to what they answer: its held chat rows and its own mail,
+    acknowledged included (``owner_mailbox.drain_owner_entries``, read only). A mail that cannot be read binds nothing."""
+    held = getattr(ctx, "_held_owner_messages", None)
+    sources = [row for row in (held.values() if isinstance(held, Mapping) else ()) if isinstance(row, Mapping)]
+    try:
+        from pathlib import Path
+
+        from ouroboros.owner_mailbox import drain_owner_entries
+
+        sources += [entry for entry in drain_owner_entries(Path(root), str(getattr(ctx, "task_id", "") or ""),
+                                                           include_acknowledged=True) if isinstance(entry, Mapping)]
+    except (OSError, ValueError):
+        log.debug("this work's mail is unreadable for what its rows answer", exc_info=True)
+    return sources
+
+
+def with_bound_replies(ctx: Any, rows: list, root: Any) -> list:
+    """``rows`` with what each row's own record binds of the message it answers, for every START and continuation as for
+    a live frame (``owner_words._chat_words``): a work card my human replied on, by its address and preview as acceptance
+    captured it (``reply_beside``, the very line a frame names it by), where the row stands without it; and each answered
+    card a row replies to closed by what its answer's frame gives beyond it (``with_card_facts``): as the asker's table
+    records the card, else, where the table no longer holds it answered, by the snapshot bound to the answer itself
+    (``answered_card_source``: a held row's quiz, a delivery's ``answer_snapshot``, a late answer's typed snapshot), so
+    its times, its return route and whether its asker went on under the assumption are told. A record binds a row by
+    its exact physical digest; nothing is inferred from text. No task is read and nothing granted. The work's records
+    are read only for a row that lacks what they bind: one whose own record names a work card (``REPLY_ADDRESS``) without
+    its line (a held or live row has it from its own reference, a corpus row from such a twin), or a card without its
+    answer's facts; rows that need neither read none."""
+    from ouroboros.delegated_owner_projection import CARD_FACTS, REPLY_ADDRESS
+    from ouroboros.dialogue_provenance import relation_text
+    from ouroboros.owner_quiz import STATE_ANSWERED, answer_card_facts, quiz_states
+    from ouroboros.owner_relay import owner_row_identity
+    from ouroboros.owner_words import REPLY_TARGET, answered_card_source
+
+    def card(row):
+        ref = str(row.get("ref") or "")
+        return row.get("source") == REPLY_TARGET and not row.get(CARD_FACTS) and ref.startswith("quiz ") and " of task " in ref
+    bare = {id(row) for row in rows if row.get("source") != REPLY_TARGET and not row.get("reply_beside")
+            and row.get("row_sha256") and str(row.get(REPLY_ADDRESS) or "").startswith("task:")}
+    if root is None or not (bare or any(card(row) for row in rows)):
+        return with_card_facts(rows, root)
+    cards, beside = {}, {}
+    for source in _bound_sources(ctx, root):
+        block, asker = answered_card_source(source, source.get("_owner_source_root") or root)
+        if isinstance(block, Mapping) and block.get("quiz_id") and asker:
+            cards.setdefault(f"quiz {block['quiz_id']} of task {asker}", (dict(block), str(asker)))
+        reference = source.get("reply_reference") if "reply_reference" in source else source.get("reply_to")
+        if isinstance(reference, Mapping) and str(reference.get("address") or "").startswith("task:"):
+            origin = source.get("origin_message_ref")
+            digest = (origin.get("row_sha256") if isinstance(origin, Mapping) and "reply_reference" in source
+                      else owner_row_identity(source).get("row_sha256") if source.get("direction") == "in" else "")
+            if digest:
+                beside.setdefault(str(digest), relation_text({"reply_to": dict(reference)}, model=True).strip())
+    states: dict = {}
+    closed = []
+    for row in rows:
+        ref = str(row.get("ref") or "")
+        if card(row) and ref in cards:
+            block, asker = cards[ref]
+            quiz = ref.removeprefix("quiz ").partition(" of task ")[0]
+            table = states[asker] if asker in states else states.setdefault(asker, quiz_states(root, asker))
+            if (table.get(quiz) or {}).get("state") != STATE_ANSWERED and (facts := answer_card_facts(block, asker)):
+                row = {**row, CARD_FACTS: facts}
+        elif id(row) in bare and (line := beside.get(str(row["row_sha256"]))):
+            row = {**row, "reply_beside": line}
+        closed.append(row)
+    return with_card_facts(closed, root)
+
+
+def _words_tail(ctx, fact, keys, frames, evidence, above):
+    from ouroboros.owner_words import _data_root, _earlier_refs, render_owner_words, work_words
+
+    every, _marker, gaps = work_words(ctx)
+    rows = unseen_start_rows(with_bound_replies(ctx, every, _data_root(ctx)), keys, _earlier_refs(ctx), frames)
+    if not rows:
         return ""
-    rows, take = [], False
-    rows_all, _marker, gaps = work_words(ctx)
-    for row in rows_all:
-        take = take if row.get("source") == REPLY_TARGET else row in unseen
-        if take:
-            rows.append(row)
+    shown = project_rows(rows, anchors=start_anchors(above, rows), told=told_rows(above), views=above.get("views"))
+    if evidence is not None:
+        capture_rows(rows, evidence, shown=shown)
     meta = getattr(ctx, "task_metadata", None)
     root = str((meta.get("root_task_id") if isinstance(meta, Mapping) else "") or getattr(ctx, "task_id", "") or "")
-    return render_owner_words(rows, audience="session", root_task_id=root, gaps=[*gaps, fact])
+    return render_owner_words(shown, audience="session", root_task_id=root, gaps=[*gaps, fact])
 
 
 NAMED_NOTES = "knowledge_notes"  # the notes the delegating mind names for a helper, by knowledge_read's address
@@ -1049,7 +1210,7 @@ def session_memory_references(ctx: Any, named: str = "") -> str:
 
 def session_host_references(ctx: Any, *, target_root: str, source_root: str,
                             private_copy: bool = False, payload_skill: str = "", service: Any = None,
-                            start_body: str | None = None, named_notes: str = "") -> str:
+                            start_owner_rows: dict | None = None, named_notes: str = "") -> str:
     """Host references pinned in a session's start request, computed once at first start.
 
     Own-body DESIGN (bible whole, the rest by headings) and BIBLE path, the owner's standing rules for every session
@@ -1059,10 +1220,9 @@ def session_host_references(ctx: Any, *, target_root: str, source_root: str,
     selection, and any other private copy its environment facts: dependency files read at the
     copy's repository root, the environment placed where the session may write (``source_root``,
     possibly a folder below that root, or the scratch ``service`` grants); a read-only session
-    has no copy, so it gets neither. A retry replays the recorded bytes. ``start_body`` (a start
-    that continues no run: the prompt and instructions composed so far) closes the text with the
-    start tail: my human's rows of the starter's set that body does not hold (``unseen_words_section``),
-    so the interval between a session task's scheduling and its first start loses nothing; a
+    has no copy, so it gets neither. A retry replays the recorded bytes. ``start_owner_rows`` (a fresh start's
+    versions in complete host blocks) excludes just those rows from the starter's set in ``start_words_tail``,
+    which adds its own, so the interval between a session task's scheduling and its first start loses nothing; a
     continuation's rows ride its own prompt instead (``delegate_continuation``)."""
     from ouroboros.safety_config import owner_rules_section
     from ouroboros.skill_catalogue import session_skill_index, skill_contract_references  # lazy skill reads
@@ -1071,7 +1231,7 @@ def session_host_references(ctx: Any, *, target_root: str, source_root: str,
             + session_constitution_pointer(ctx, target_root=target_root, source_root=source_root)
             + owner_rules_section(session=True) + session_memory_references(ctx, named_notes)
             + session_skill_index(ctx))
-    tail = unseen_words_section(ctx, start_body, START_TAIL_FACT) if start_body is not None else ""
+    tail = start_words_tail(ctx, start_owner_rows) if start_owner_rows is not None else ""
     tail = f"\n\n{tail}" if tail else ""
     if payload_skill:
         from ouroboros.body_candidate import serving_repo_dir_for
@@ -1162,5 +1322,5 @@ __all__ = [
     "assignment_instructions", "compile_external_work_order", "canonical_work_order_source",
     "work_order_source_projection", "work_order_versions",
     "validate_work_order_source_response",
-    "start_binding_fingerprints", "work_order_fingerprint", "work_order_room_words", "unseen_words_section",
+    "start_binding_fingerprints", "work_order_fingerprint", "work_order_room_words", "continuation_words_tail",
 ]

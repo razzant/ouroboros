@@ -313,6 +313,7 @@ def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
         **{key: str(row.get(key) or "") for key in ("continuation_of", "capture_id", "snapshot_task_id")},
         **{key: copy.deepcopy(row[key]) for key in ("execution_mode", "effective_access", "thread_id", "authority_ceiling", "promotion",
                                                   "input_files", "named_notes",  # the selected inputs' source map, notes sent
+                                                  "start_owner_evidence",  # my human's rows its host blocks printed
                                                   "review_subject_restore") if key in row},  # a released review checkout
         # A copy: the source rows may be the shared, read-only custody memo.
         "resource_ref": copy.deepcopy(row.get("resource_ref")) if isinstance(row.get("resource_ref"), dict) else {},
