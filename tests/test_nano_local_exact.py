@@ -19,7 +19,7 @@ import pytest
 from ouroboros import config, llm_local, local_model, model_concurrency as mc, send_clock as sc, task_pacing, usage_accounting as ua
 from ouroboros.context_budget import LocalContextTooLargeError
 from ouroboros.llm import LLMClient
-from ouroboros.local_model_server import input_fingerprint
+from ouroboros.local_model_server import LOCAL_WIRE_MODEL, input_fingerprint
 from tests.test_physical_candidate_capture import _Response, _rows, _scope, data_root as _data_root
 
 data_root = _data_root
@@ -308,3 +308,28 @@ def test_the_budget_lookahead_counts_once_under_the_free_slot(lane, monkeypatch)
     assert request.prompt_tokens_exact == 5_000 and request.context_window_tokens_exact == 16_384
     assert request.prompt_tokens_estimate > 0 and request.max_completion_tokens == 4_096
     assert not _queue_files(lane, "slot") and not _queue_files(lane, "ticket")
+
+
+@pytest.mark.parametrize(("outer_model", "expected"), [
+    (None, None), ("llama3.2:3b", "llama3.2:3b"), ("invalid\nmodel", None), (LOCAL_WIRE_MODEL, None),
+], ids=["missing", "named", "invalid", "wire-alias-echo"])
+def test_local_review_model_is_only_the_bounded_outer_reply_label(lane, monkeypatch, outer_model, expected):
+    response = _Response(text="local")
+    response._payload.update(model=outer_model)
+    response._payload["usage"]["reported_model"] = "spoofed-usage-label"
+
+    def create(**candidate):
+        lane["sent"].append(copy.deepcopy(candidate))
+        return response
+
+    monkeypatch.setattr(lane["client"], "_get_local_client", lambda: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    message, usage = _send(lane, _nano(16_384))
+    [sent] = lane["sent"]
+    assert sent["model"] == LOCAL_WIRE_MODEL and message["content"] == "local"
+    assert (usage["provider"], usage["resolved_model"], usage["cost"], usage["cost_final"]) == (
+        "local", LOCAL_WIRE_MODEL, 0.0, True)
+    if expected is None:
+        assert "reported_model" not in usage
+    else:
+        assert usage["reported_model"] == expected

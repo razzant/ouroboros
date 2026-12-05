@@ -6327,7 +6327,7 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
-.model-tier-sizer { display: grid; visibility: hidden; pointer-events: none; }
+.model-tier-sizer { display: contents; visibility: hidden; pointer-events: none; }
 /* A fact line in the shared confirm dialog's content: what an Ultrafast is asked for (processing_choice.js). */
 .chat-model-sheet-fact { margin: 0 0 2px; color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
 

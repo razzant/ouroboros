@@ -27,7 +27,7 @@ def cited_fields(carrier: Any) -> dict:
 
 
 def copied_fields(carrier: Any) -> dict:
-    """A room's model it only copied from the Main chat at registration, said on the fact as on its carrier."""
+    """The model a room started with, which its owner did not choose there: said on the fact as on its carrier."""
     return {"copied": True} if (isinstance(carrier, Mapping) and carrier.get("source") == "room"
                                 and carrier.get("copied") is True) else {}
 
@@ -165,12 +165,20 @@ def fallback_trial_choice(ctx: Any, model_call: Any, waiter: Any = None) -> dict
     return route_choice.after_fallback(ctx, bool(getattr(model_call, "fallback_is_primary", False)))
 
 
+def fallback_cause(failure: Mapping) -> str:
+    """Why a fallback took the work over: the failed call's class, or this computer's own refusal to send to a server
+    engine nobody confirmed here. That one's class says only that the route was unavailable, though nothing was sent."""
+    from ouroboros.remote_recipients import SEND_REFUSAL
+
+    return SEND_REFUSAL if failure.get("provider_code") == SEND_REFUSAL else str(failure.get("failure_code") or "configured fallback")
+
+
 def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choice: Mapping | None = None) -> None:
     """Publish after adoption, never while the chain is merely trying a row; an owner's ``choice`` stays the owner's."""
     ctx.route_choice = dict(choice) if choice else route_choice.after_fallback(ctx, is_primary)
     ctx._lead_return_from = None
     ctx._lead_role = role
-    ctx._lead_cause = str(failure.get("failure_code") or "configured fallback")
+    ctx._lead_cause = fallback_cause(failure)
     publish_lead(ctx, role=role)
 
 
@@ -308,7 +316,7 @@ def chooser_words(basis: str, carrier: Any = None) -> str:
             "circle": "inherited from this circle", "mind": "chosen by me",
             "fallback": "fallback from Settings"}.get(basis, "")
     if basis == "room" and copied_fields(carrier):
-        words = "copied from the Main chat's model when this chat was made"
+        words = "the initial model of this room; my human did not choose it here"
     cited = cited_fields(carrier).get("cited") if basis in route_choice.CITED_LEAD_SOURCES else None
     return words + (f": «{cited['text']}»" + (" [quote clipped]" if cited["clipped"] else "") if cited else "")
 

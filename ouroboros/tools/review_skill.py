@@ -867,12 +867,17 @@ def outcome_status(result: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], s
     PASS with an assigned finding → ``warnings``, without → ``clean``; QUORUM_FAILED / NOT_PERFORMED /
     NOT_DISPATCHED / a pending record → ``pending`` with the reason kept. Findings keep the ledger's attribution
     (seat, part) and an adviser's are tagged ``additional`` (heard, never counted)."""
+    from ouroboros.review_execution_projection import ledger_seat_model
     from ouroboros.skill_review_status import STATUS_BLOCKERS, STATUS_CLEAN, STATUS_PENDING, STATUS_WARNINGS
 
     found = dict(result.get("findings") or {})
     findings = [{**f, "verdict": "FAIL"} for f in [*(found.get("critical_findings") or []), *(found.get("advisory_findings") or [])]
                 if isinstance(f, dict)]
     findings += [{**f, "verdict": "FAIL", "additional": True} for f in (found.get("additional_findings") or []) if isinstance(f, dict)]
+    observed = {row.get("seat_id"): ledger_seat_model(row) for row in result.get("rows") or [] if isinstance(row, dict)}
+    for finding in findings:
+        if (seat_id := finding.get("slot_id") or finding.get("seat_id")) in observed:
+            finding["model"] = observed[seat_id]
     aggregate, state = str(result.get("aggregate") or ""), str(result.get("state") or "")
     if state == "pending" or aggregate not in ("PASS", "FAIL"):
         refusal = result.get("dispatch_refusal") or {}
@@ -889,14 +894,15 @@ def outcome_status(result: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], s
 def seat_facts(result: Dict[str, Any], delivery: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Per-seat facts of one wave for the projection (F5): who sat, how the payload reached the seat, what it
     read and what it cost — from the record's rows and the prepare step's delivery facts."""
+    from ouroboros.review_execution_projection import ledger_seat_model
+
     seats = []
     for row in result.get("rows") or []:
         seat_id = str(row.get("seat_id") or "")
         requested = dict(row.get("requested") or {})
-        model = str(row.get("observed_model") or "")
         facts = dict((delivery.get("seats") or {}).get(seat_id) or {})
         prompt_ref = next((ref for ref in row.get("source_refs") or [] if ref.get("role") == "prompt"), {})
-        seats.append({"seat_id": seat_id, "model": model if model and model != "unknown" else requested.get("model", ""),
+        seats.append({"seat_id": seat_id, "model": ledger_seat_model(row), "requested_model": requested.get("model", ""),
                       "route": requested.get("route", ""), "delivery": facts.get("delivery") or requested.get("delivery", ""),
                       "payload_form": facts.get("form", ""), "brief_chars": int(facts.get("brief_chars") or prompt_ref.get("chars") or 0),
                       "status": str(row.get("status") or ""), "coverage": str(row.get("coverage") or ""),
@@ -908,34 +914,36 @@ def seat_facts(result: Dict[str, Any], delivery: Dict[str, Any]) -> List[Dict[st
 def legacy_actor_records(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     """The record's rows in the shape today's readers of ``raw_actor_records`` expect (the history detail, the
     card's executions, the author finish's feedback check)."""
+    from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_model
     from ouroboros.review_ledger import PART_SKILL
 
     out = []
     for row in result.get("rows") or []:
         requested = dict(row.get("requested") or {})
-        model = str(row.get("observed_model") or "")
-        model = model if model and model != "unknown" else str(requested.get("model") or "")
         answer = dict((row.get("answers") or {}).get(PART_SKILL) or {})
-        usage = {"resolved_model": model}
-        if str(requested.get("route") or "") == "agent_session":
-            usage["delegated_route"] = str(requested.get("session_target") or requested.get("route") or "")
-        out.append({"model_id": model, "status": str(row.get("status") or ""), "slot_id": str(row.get("seat_id") or ""),
+        out.append({"model_id": ledger_seat_model(row), "requested_model": str(requested.get("model") or ""),
+                    "status": str(row.get("status") or ""), "slot_id": str(row.get("seat_id") or ""),
                     "additional": bool(row.get("additional")), "parsed_items": list(answer.get("findings") or []),
                     "operation_state": str(row.get("operation_state") or ""),
-                    "late_result_pending": bool(row.get("late_result_pending")), "usage": usage,
+                    "late_result_pending": bool(row.get("late_result_pending")), "executions": ledger_seat_executions(row),
                     "cost_usd": row.get("usd"), "cost_kind": str(row.get("cost_kind") or "unknown")})
     return out
 
 
 def reviewer_models(result: Dict[str, Any]) -> List[str]:
     """The assigned seats that answered, named as today's ``reviewer_models`` (``model [seat]``)."""
+    from ouroboros.review_execution_projection import ledger_seat_model
+
     names = []
     for row in result.get("rows") or []:
         if row.get("additional") or str(row.get("status") or "") not in ("responded", "partial"):
             continue
-        model = str(row.get("observed_model") or "")
-        model = model if model and model != "unknown" else str((row.get("requested") or {}).get("model") or "")
-        names.append(f"{model} [{row.get('seat_id')}]")
+        model = ledger_seat_model(row)
+        requested = (row.get("requested") or {}).get("model")
+        label = model or "model not reported"
+        if requested and requested != model:
+            label += f" (requested {requested})"
+        names.append(f"{label} [{row.get('seat_id')}]")
     return names
 
 

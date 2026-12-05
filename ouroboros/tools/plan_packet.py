@@ -279,7 +279,9 @@ def _render_delta(delta: Mapping[str, Any]) -> str:
 
 
 def _render_reply(entry: Mapping[str, Any]) -> str:
-    who = f"{entry.get('seat_id')}" + (f" ({entry.get('model')})" if entry.get("model") else "")
+    from ouroboros.review_execution_projection import plan_reply_name
+
+    who = plan_reply_name(entry)
     status = str(entry.get("status") or "")
     if status != "answered":
         detail = str(entry.get("error") or entry.get("parse_error") or entry.get("not_dispatched_reason") or "")
@@ -438,6 +440,7 @@ def settled_frame(ask_id: str, participants: Sequence[Mapping[str, Any]], object
     answered = sum(1 for p in participants if p.get("status") == "answered")
     unread = sum(1 for p in participants if p.get("status") == "unparseable")
     failed = sum(1 for p in participants if p.get("status") == "failed")
+    unsent = sum(1 for p in participants if p.get("status") == "not_dispatched")
     unresolved = [str(p.get("seat_id") or "?") for p in participants if p.get("status") == "pending" and p.get("unresolved")]
     held = [sid for sid, state in (custody or {}).items() if state and state != RELEASED_UNRESOLVED
             and (sid not in recorded or (recorded[sid].get("status") == "pending" and not recorded[sid].get("unresolved")))]
@@ -450,6 +453,7 @@ def settled_frame(ask_id: str, participants: Sequence[Mapping[str, Any]], object
             else f"Plan ask {ask_id}: every participant settled" if not unresolved and not waiting and not advisers and not held
             else f"Plan ask {ask_id}: custody has nothing more to deliver")
     return (f"{head} — {answered} answered" + (f", {unread} unreadable" if unread else "") + (f", {failed} failed" if failed else "")
+            + (f", {unsent} not sent" if unsent else "")
             + (f", {len(unresolved)} unresolved ({', '.join(unresolved)}: outcome unknown — neither a failure nor a reply; nothing waits on it, "
                "a new ask may pay twice)" if unresolved else "")
             + (f", {len(held)} settled in custody but not yet in the plan record ({', '.join(held)}: plan_task() collects them at $0)"

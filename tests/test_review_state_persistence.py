@@ -302,7 +302,8 @@ def test_marker_noop_keeps_first_editor_but_other_checkout_and_new_look_still_wr
         last_stale_reason="first mutation", last_stale_task_id="first-editor",
     )
     store.save_state(drive, state)
-    look = {"ts": "2026-10-09T08:00:00+00:00"}
+    look = {"subject": {"capture_started_at": "2026-10-09T08:00:00+00:00"}, "state": "settled",
+            "verdict": {"aggregate": "PASS"}}  # a completed dispatched look; bare ts is no fresh look
     monkeypatch.setattr(review_ledger, "latest_preflight_record", lambda *_a, **_kw: look)
     monkeypatch.setattr(store, "_utc_now", lambda: "2026-10-09T10:00:00+00:00")
     writes = _writes(monkeypatch)
@@ -327,7 +328,7 @@ def test_marker_noop_keeps_first_editor_but_other_checkout_and_new_look_still_wr
     assert (current.last_stale_repo_key, current.last_stale_task_id) == (key_a, "current-editor")
     assert len(writes) == 2  # the intervening writer and A's current locked predicate
 
-    look["ts"] = "2026-10-09T10:30:00+00:00"
+    look["subject"]["capture_started_at"] = "2026-10-09T10:30:00+00:00"
     monkeypatch.setattr(store, "_utc_now", lambda: "2026-10-09T11:00:00+00:00")
     store.invalidate_advisory_after_mutation(drive, mutation_root=repo_a, mutating_task_id="new-look-editor")
     assert len(writes) == 3 and store.load_state(drive).last_stale_task_id == "new-look-editor"

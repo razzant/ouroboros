@@ -21,7 +21,7 @@ import math
 import re
 import threading
 from dataclasses import asdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.anthropic_native_custody import is_replayed_native_content
 from ouroboros._usage_response import (
@@ -41,6 +41,7 @@ from ouroboros.transport_custody import (  # noqa: F401 -- consumers import thes
     is_processing_refusal, physical_attempt_tracker, single_physical_send,
     single_physical_send_active, track_physical_attempts)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
+from ouroboros.transcript_prefix import sent_tools
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
     AttemptRequest,
@@ -371,6 +372,37 @@ def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
     return "default" if breakpoints else None
 
 
+# What the sealed manifest keeps of how a send placed its system blocks, from the sender's ``target["wire_layout"]``: the
+# local projection's insertion fact, each block's range in a system message sent as one string, and the sent blocks that
+# hold each one where the send cut or moved some. Every reader of the sent copy locates a block by these alone.
+_SEALED_LAYOUT = {"notice": "local_notice", "system_spans": "system_spans", "system_parts": "system_parts"}
+
+
+def _sent_start(payload: Dict[str, Any], parts: Any) -> Dict[str, Any]:
+    """How a send cached by explicit breakpoints laid out its beginning, for whoever reads its bill.
+
+    ``marks``: where each breakpoint stands, in wire order. ``system``: for each sent system block a digest of the
+    request up to its end, the tool list first. Two requests of one model repeat each other exactly as far as these
+    agree, whichever works sent them, and the first unequal one is where the later departs. ``parts``: the sent blocks
+    holding each canonical one, where the transport cut or moved some (``wire_layout["system_parts"]``).
+    ``{}`` for a send without breakpoints."""
+    try:
+        marks = [place for place, _holder in _PayloadCachePolicyMixin._payload_cache_places(payload)]
+        if not marks:
+            return {}
+        system, rows = payload.get("system"), payload.get("messages") or []
+        if system is None and rows and rows[0].get("role") == "system":
+            system = rows[0].get("content")
+        seen, ends = hashlib.sha256(sent_tools(payload.get("tools"))), []
+        for block in system if isinstance(system, list) else ():
+            text = str(block.get("text") or "")
+            seen.update(f"\n{len(text)}\n{text}".encode("utf-8", "surrogatepass"))
+            ends.append(seen.hexdigest()[:12])
+        return {"marks": marks, "system": ends, **({"parts": copy.deepcopy(parts)} if parts else {})}
+    except Exception:  # a record of the send, never a condition of it
+        return {}
+
+
 def attach_processing_receipt(target: Dict[str, Any], usage: Dict[str, Any], *, attempt_ids: list[str] | None = None) -> None:
     """Project the matching terminal attempt; never reconstruct a pre-fallback mode."""
     from ouroboros._usage_response import processing_receipt
@@ -602,7 +634,7 @@ def _attempt_request(
         prompt_chars = len(str(prompt_payload or ""))
     from ouroboros.context_fit import bounded_prompt_tokens_for_payload
     from ouroboros.context_window import signed_first_contact
-    from ouroboros.physical_attempt_context import with_dispatch_account
+    from ouroboros.physical_attempt_context import with_dispatch_account, with_sent_start
 
     bounded_tokens = bounded_prompt_tokens_for_payload(image_context or prompt_payload, prompt_chars)
     request_source = source
@@ -625,7 +657,7 @@ def _attempt_request(
     # exactly, beside the other turn order a local server may be sent (``local_role_order``).
     clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target))
     alternate = alternating_form(clock_free, target) if image_context is None else clock_free
-    raw_sha256 = hashlib.sha256(raw).hexdigest()
+    raw_sha256, layout = hashlib.sha256(raw).hexdigest(), target.get("wire_layout") or {}
     record_candidate(raw_sha256, clock_note)
     if image_context is None:
         note_candidate_images(raw_sha256, payload)
@@ -638,9 +670,8 @@ def _attempt_request(
         max_completion_tokens=reply_cap,
         source=str(request_source or ""),
         prompt_count_basis="" if target.get("settings_test") else "prompt",
-        local_notice=copy.deepcopy((target.get("wire_layout") or {}).get("notice")),
-        system_spans=copy.deepcopy((target.get("wire_layout") or {}).get("system_spans")),
-        joined_turns=_joined_turns(target, payload, clock_free),
+        sealed_layout={**{name: copy.deepcopy(layout[key]) for key, name in _SEALED_LAYOUT.items() if layout.get(key)},
+                       **({"joined_turns": joined} if (joined := _joined_turns(target, payload, clock_free)) else {})},
         prompt_cache_ttl=_applied_payload_cache_ttl(payload) or "",
         candidate_raw_sha256=raw_sha256,
         candidate_image_digests=tuple(sorted(payload_image_digests(image_context))) if image_context is not None else None,
@@ -648,9 +679,10 @@ def _attempt_request(
         candidate_context_sha256=hashlib.sha256(context).hexdigest(),
         candidate_context_size_bytes=len(context),
         candidate_measurement_kind="canonical_json_v1",
-        physical_context=with_dispatch_account(
+        physical_context=with_sent_start(with_dispatch_account(
             signed_first_contact(current_physical_attempt_context(), target, payload, reply_cap)
             or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or "")),
+            _sent_start(payload, layout.get("system_parts"))),
         route_is_loopback=is_loopback_base_url(target.get("base_url")),
         prompt_tokens_bounded_estimate=bounded_tokens,
         prompt_tokens_exact=measured.get("input_tokens"),
@@ -819,9 +851,7 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
                 "bible_witness": getattr(request.physical_context, "bible_source", None),
                 "assembly_witnesses": getattr(request.physical_context, "assembly_witnesses", ()),
                 "contribution_input": getattr(request.physical_context, "contribution_input", None),
-                **({"local_notice": request.local_notice} if request.local_notice else {}),
-                **({"system_spans": request.system_spans} if request.system_spans else {}),
-                **({"joined_turns": request.joined_turns} if request.joined_turns else {}),
+                **(request.sealed_layout or {}),
             },
         )
         host_step("physical_candidate")
@@ -913,9 +943,12 @@ class _PayloadCachePolicyMixin:
     _MAX_CACHE_BREAKPOINTS = 4
 
     @staticmethod
-    def _payload_cache_breakpoints(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Blocks carrying a ``cache_control`` marker, in the real wire prefix order
-        ``tools -> system -> messages`` — NOT the order arguments happen to arrive in.
+    def _payload_cache_places(payload: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+        """Each block carrying a ``cache_control`` marker with the element it closes, in the real wire prefix
+        order ``tools -> system -> messages`` — NOT the order arguments happen to arrive in. The element is named
+        by its place: ``tools.<i>``, ``system.<block>`` (a leading system message's blocks too), ``messages.<i>`` for a
+        mark on a message itself, ``messages.<i>.<block>`` on one of its blocks and ``messages.<i>.<block>.<k>``
+        inside a result block (parallel results answer in one turn).
 
         Descends one level INTO a block's own ``content`` list: a direct-Anthropic
         ``tool_result`` block nests its blocks (``_anthropic_messages`` builds it from a
@@ -924,31 +957,31 @@ class _PayloadCachePolicyMixin:
         Missing it undercounts the cap and leaves that anchor out of TTL ordering exactly
         on the lane whose provider enforces both. ``tool_result`` is the only nested-content
         shape, and the descent is route-independent because no other payload nests."""
-        holders: List[Dict[str, Any]] = []
+        found: List[Tuple[str, Dict[str, Any]]] = []
         for key in ("tools", "system", "messages"):
             part = payload.get(key)
-            for item in (part if isinstance(part, list) else [part]):
+            for at, item in enumerate(part if isinstance(part, list) else [part]):
                 if not isinstance(item, dict):
                     continue
+                place, content = f"{key}.{at}", item.get("content")
+                leading = key == "messages" and at == 0 and item.get("role") == "system"
                 if isinstance(item.get("cache_control"), dict):
-                    holders.append(item)
-                content = item.get("content")
-                if isinstance(content, list):
-                    if is_replayed_native_content(content):
+                    found.append((place, item))
+                if not isinstance(content, list) or is_replayed_native_content(content):
+                    continue
+                for index, block in enumerate(content):
+                    if not isinstance(block, dict):
                         continue
-                    for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        if isinstance(block.get("cache_control"), dict):
-                            holders.append(block)
-                        nested = block.get("content")
-                        if isinstance(nested, list):
-                            holders.extend(
-                                inner for inner in nested
-                                if isinstance(inner, dict)
-                                and isinstance(inner.get("cache_control"), dict)
-                            )
-        return holders
+                    nested, named = block.get("content"), f"system.{index}" if leading else f"{place}.{index}"
+                    found.extend((name, holder) for name, holder in ((named, block), *(
+                        (f"{named}.{k}", item) for k, item in enumerate(nested if isinstance(nested, list) else ())))
+                        if isinstance(holder, dict) and isinstance(holder.get("cache_control"), dict))
+        return found
+
+    @staticmethod
+    def _payload_cache_breakpoints(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """The marked blocks alone, in the same order (``_payload_cache_places``)."""
+        return [holder for _place, holder in _PayloadCachePolicyMixin._payload_cache_places(payload)]
 
     def _normalize_payload_cache_ttl(
         self,

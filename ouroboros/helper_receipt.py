@@ -257,8 +257,9 @@ def run_result_line(ctx: Any, entry: Any, access_evidence: Optional[Mapping[str,
     """The repeat on a finished run's terminal ``delegate_wait`` payload, from that run's custody rows: the applied
     access against what THIS run's own recorded request asked, copies outside its folder, named knowledge notes its
     start could not read, and my human's later words whose last outcome is not ``delivered`` (``accepted`` is taken by
-    the engine, not read). ``looked_up`` False: the custody lookup itself failed, which proves nothing about the
-    record."""
+    the engine, not read): a row's last frame, the one that completes it with the source its words reply to included,
+    so a source that followed only ``accepted``, or not at all (``_frame_outcome``), is not read as delivered.
+    ``looked_up`` False: the custody lookup itself failed, which proves nothing about the record."""
     if entry is None:
         return f"no custody record of this run [{OBSERVED}]" if looked_up else (
             f"this run's custody record was unavailable at this read [{OBSERVED}]")
@@ -284,8 +285,8 @@ def run_result_line(ctx: Any, entry: Any, access_evidence: Optional[Mapping[str,
     try:
         from ouroboros.delegate_message_store import placed_words
 
-        last = {str(row["frame"]["owner_words"].get("address") or ""): str(row.get("outcome") or "")
-                for row in placed_words(ctx, entry.run_id)}
+        last = {str(row["frame"]["owner_words"].get("address") or ""): _frame_outcome(row)
+                for row in placed_words(ctx, entry.run_id)}  # oldest first: a row's last frame, a completion included
     except Exception:  # noqa: BLE001 — an unreadable journal is named, never read as delivered
         differences.append(f"my human's later words: delivery records unreadable [{OBSERVED}]")
         last = {}
@@ -293,6 +294,14 @@ def run_result_line(ctx: Any, entry: Any, access_evidence: Optional[Mapping[str,
     if unusual:
         differences.append("my human's later words: " + ", ".join(
             f"{unusual.count(outcome)} {outcome}"
-            + (" (taken by the engine, not read)" if outcome == "accepted" else "")
+            + (" (taken by the engine, not read)" if outcome.startswith("accepted") else "")
             for outcome in sorted(set(unusual))) + f" [{OBSERVED}]")
     return result_line(differences)
+
+
+def _frame_outcome(row: Mapping[str, Any]) -> str:
+    """A placed frame's outcome; a frame taken while the source its words reply to could not be shown (its marker's
+    ``unread``, ``delegate_message_store.completing``) says so until the frame completing it is the row's last."""
+    outcome = str(row.get("outcome") or "")
+    unread = row["frame"]["owner_words"].get("unread") and outcome in ("delivered", "accepted")
+    return f"{outcome} without the message it replies to" if unread else outcome

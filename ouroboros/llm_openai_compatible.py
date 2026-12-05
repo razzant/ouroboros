@@ -47,11 +47,11 @@ from ouroboros.request_wire_recovery import (
     finalize_wire_response,
     note_provider_metadata_drop_fields,
 )
-from ouroboros.utils import sanitize_tool_result_for_log
 from ouroboros.config import runtime_setting
 from ouroboros._usage_response import (
-    _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total, malformed_token_counts,
-    normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
+    _RESPONSE_METADATA_LABEL_MAX_CHARS,  # noqa: F401 -- retained for the llm facade
+    _bounded_response_metadata_label, _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total,
+    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
     sdk_choice_has_finish_reason, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
@@ -63,10 +63,6 @@ log = logging.getLogger("ouroboros.llm")
 
 
 _FALSE_LIKE_ENV_VALUES = {"", "0", "false", "no", "off"}
-
-# Response-only labels are diagnostic facts, not canonical assistant fields. Keep
-# provider-supplied values bounded and printable before they enter usage custody.
-_RESPONSE_METADATA_LABEL_MAX_CHARS = 160
 
 
 def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -247,20 +243,6 @@ def _joined_blocks_read_back(target: Dict[str, Any], messages: List[Dict[str, An
         return messages
     blocks = [{"type": "text", "text": content[span[0]:span[1]]} for span in spans]
     return [{**messages[0], "content": blocks}, *messages[1:]]
-
-
-def _bounded_response_metadata_label(value: Any) -> Optional[str]:
-    """Return a small printable response label, or omit an unsafe/unknown value."""
-    if not isinstance(value, str):
-        return None
-    label = value.strip()
-    if not label or len(label) > _RESPONSE_METADATA_LABEL_MAX_CHARS:
-        return None
-    if not label.isprintable():
-        return None
-    if sanitize_tool_result_for_log(label) != label:
-        return None
-    return label
 
 
 def _stage_effort_clamp_disclosure(
@@ -581,8 +563,9 @@ class _OpenAICompatibleLaneMixin:
                                                     if param not in supported and param in kwargs])
         apply_chat_compression_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
-        if allow_message_cache and cache_model.startswith("anthropic/"):
-            self._cache_declared_system_context(messages, kwargs)
+        if (allow_message_cache and cache_model.startswith("anthropic/")
+                and (layout := self._cache_declared_system_context(messages, kwargs))):
+            target["wire_layout"] = layout
         return kwargs
 
     def _responses_kwargs(self, target: Dict[str, Any], messages: List[Dict[str, Any]], max_tokens: int,
@@ -695,6 +678,12 @@ class _OpenAICompatibleLaneMixin:
             # This optional upstream serving label never replaces the accounting
             # provider assigned below.
             usage["response_provider"] = response_provider
+        reported_model = _bounded_response_metadata_label(resp_dict.get("model"))
+        if reported_model is not None:
+            # The model this reply names in its own outer field (a Responses reply's too, through
+            # ``completion_view``). It never replaces the accounting ``resolved_model`` assigned below:
+            # that is the request target the price and ledger row stay under, not what answered.
+            usage["reported_model"] = reported_model
         if resp_dict.get("id") and "response_id" not in msg:
             msg["response_id"] = resp_dict["id"]
 

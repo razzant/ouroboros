@@ -628,7 +628,7 @@ class ProjectEntry(TypedDict, total=False):
     no_folder: Dict[str, str]  # {at, by}: the recorded choice to keep no folder, until one is chosen
     pinned: bool  # absent on legacy rows means unpinned; no routing/activity effect
     cognition: ProjectCognition
-    model_choice: ChatModelChoice  # the room's own model for new owner work; a new room copies the Main chat's
+    model_choice: ChatModelChoice  # the room's own model for new owner work: a new room starts with one
     processing_choice: Literal["", "standard", "fast", "economy", "ultrafast"]  # the room's own tier for new owner work; '' = Default
     provenance: str
     clone_url: str

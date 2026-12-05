@@ -224,8 +224,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "supervisor/git_ops_remotes.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "REPO_DIR", "_configure_credential_helper",
-        "_git_network_bounded", "_has_remote", "configure_remote",
-        "ensure_official_update_remote", "git_capture",
+        "_git_network_bounded", "_has_remote", "_managed_remote_name", "configure_remote",
+        "ensure_official_update_remote", "git_capture", "managed_update_remote_url",
     })),
     "supervisor/git_ops_rescue.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "DRIVE_ROOT", "REPO_DIR", "_atomic_write_bytes",
@@ -391,6 +391,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_measure_round_main_fit",
         # #1748/#1129: the round's one tree observation and its round limit.
         "_TREE_ACCOUNTING_MAX_STALE_SEC", "_loop_tree_accounting", "_resolve_loop_max_rounds",
+        # A size-refused round's retry is marked once its rows are final, beside the facts row it must stand before.
+        "seal_task_transcript",
     })),
     "ouroboros/loop_model_call.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_RoundModelCallContext", "_append_or_merge_user_message",

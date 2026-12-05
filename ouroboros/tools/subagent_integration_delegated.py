@@ -20,7 +20,6 @@ from ouroboros.headless import (
     ARTIFACT_STATUS_READY_NO_CHANGES,
     ARTIFACT_STATUS_READY_WITH_CHANGES,
 )
-from ouroboros.review_state import invalidate_advisory_after_mutation
 from ouroboros.delegate_named_evidence import (
     retain_named as _retain_named_evidence, run_named_evidence,
 )
@@ -1218,16 +1217,9 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
             f"Verdict: {verdict_path or '(unwritten)'}."
         )
 
-    try:
-        invalidate_advisory_after_mutation(
-            pathlib.Path(getattr(ctx, "drive_root", ".")),
-            mutation_root=target,
-            changed_paths=touched,
-            source_tool="integrate_delegated_patch",
-            mutating_task_id=str(getattr(ctx, "task_id", "") or ""),
-        )
-    except Exception:
-        pass
+    from ouroboros.tools.commit_gate import _invalidate_advisory
+
+    _invalidate_advisory(ctx, mutation_root=target, changed_paths=touched, source_tool="integrate_delegated_patch")
     # A receipt-only retry's proof rides the verdict's custody row, apart from the optional verdict file.
     witness = {"apply_key": entry.patch_apply_key, "invocation_id": entry.invocation_id,
                "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),

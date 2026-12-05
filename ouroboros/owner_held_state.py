@@ -24,8 +24,8 @@ def owner_source_row(row) -> dict:
 
     if isinstance(row, SourceProjection):
         row = row.source_body
-    return {key: value for key, value in uncarried(row).items()
-            if key not in {"_owner_source_root", "_owner_reply_target", "_owner_corpus_rebuilt", "_owner_corpus_card"}}
+    return {key: value for key, value in uncarried(row).items() if key not in {
+        "_owner_source_root", "_owner_reply_target", "_owner_corpus_rebuilt", "_owner_corpus_card", "_owner_corpus_copy"}}
 
 
 def owner_row_identity(row) -> dict:

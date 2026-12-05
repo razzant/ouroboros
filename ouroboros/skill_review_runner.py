@@ -105,12 +105,16 @@ _UI_REVIEW_FIELDS = (
 )
 
 
-def _review_ui_row(value: Dict[str, Any]) -> Dict[str, Any]:
+def _review_ui_row(value: Dict[str, Any], *, legacy: bool = False) -> Dict[str, Any]:
     from ouroboros.review_execution_projection import normalize_review_executions
 
     row = {key: value[key] for key in _UI_REVIEW_FIELDS if key in value}
     if "executions" in row:
-        row["executions"] = normalize_review_executions(row["executions"])
+        executions = normalize_review_executions(row["executions"])
+        # An old flattened API badge cannot distinguish its pricing label from a reply's own name.
+        row["executions"] = normalize_review_executions([
+            {"kind": entry["kind"]} if entry["kind"] != "harness" else entry for entry in executions
+        ]) if legacy else executions
     return row
 
 
@@ -158,15 +162,22 @@ def skill_review_ui_projection(
         group_id = str(current.get("group_id") or "")
         if not group_id and legacy:
             group_id = str(legacy[-1].get("group_id") or "")
-        group_rows = [row for row in legacy if not group_id or row.get("group_id") == group_id]
-        group_rows += _ledger_history_rows(drive_root, skill_name)
+        group_rows = [_review_ui_row(row, legacy=True) for row in legacy if not group_id or row.get("group_id") == group_id]
+        ledger_rows = _ledger_history_rows(drive_root, skill_name)
+        # An upgraded job projection may still hold assignment-derived badges. Use the
+        # already-read canonical record only when it belongs to this physical job.
+        own = next((row for row in ledger_rows if current.get("record_id") == row["record_id"]
+                    and current.get("job_id") == row["job_id"]), None)
+        badge_source = ({**current, "executions": [] if current.get("reused") else own["executions"]}
+                        if current.get("reused") or own is not None else current)
+        shown = _review_ui_row(badge_source, legacy=own is None)
+        group_rows += [_review_ui_row(row) for row in ledger_rows]
         history = group_rows[-10:]
         if not current and not history:
             projection = {}
         else:
             projection = {
-                "current": _review_ui_row(current) if current else {},
-                "history": [_review_ui_row(row) for row in history],
+                "current": shown, "history": history,
                 # Group-scoped disclosed bound (BIBLE P1): the exact number of
                 # older rows the ten-row window left out, 0 included.
                 "history_omitted": max(0, len(group_rows) - len(history)),
@@ -260,9 +271,9 @@ def _ledger_history_rows(drive_root: pathlib.Path, skill_name: str) -> list[Dict
     and a Skills-page record's stopped seats the page itself may continue (``continuable_seats``)."""
     from ouroboros import review_ledger as ledger
     from ouroboros.review_continuation import continuable_seats
-    from ouroboros.review_execution_projection import review_executions_from_actor_usage
+    from ouroboros.review_execution_projection import ledger_seat_executions
     from ouroboros.tools.review_change import review_result
-    from ouroboros.tools.review_skill import legacy_actor_records, outcome_status, skill_record_rows
+    from ouroboros.tools.review_skill import outcome_status, skill_record_rows
 
     rows: list[Dict[str, Any]] = []
     for row in reversed(skill_record_rows(drive_root, skill_name, limit=10)):
@@ -285,7 +296,8 @@ def _ledger_history_rows(drive_root: pathlib.Path, skill_name: str) -> list[Dict
             "task_id": str(record.get("task_id") or ""), "root_task_id": str(record.get("root_task_id") or ""),
             "terminal_reason": reason, "started_at": str(record.get("ts") or ""), "finished_at": str(record.get("ts") or ""),
             "panel": dict(record.get("panel") or {}),
-            "executions": review_executions_from_actor_usage(legacy_actor_records(result)),
+            "executions": [execution for seat in record.get("rows") or [] if isinstance(seat, dict)
+                           for execution in ledger_seat_executions(seat)],
             # Only the page's own reviews (``gateway.extensions._ApiReviewCtx``): a task's are its own to continue.
             **({"continuable_seats": offers} if record.get("task_id") == "api_skill_review"
                and (offers := continuable_seats(record)) else {}),
@@ -323,17 +335,14 @@ def _skill_review_executions(
     skill_name: str,
     result: Any,
 ) -> list[Dict[str, str]]:
-    """Return compact execution receipts proved by the wave's own seat rows (the record's rows, rendered
-    as actor records with their usage facts). A reused record dispatched nothing: no execution of this attempt."""
-    from ouroboros.review_execution_projection import (
-        normalize_review_executions,
-        review_executions_from_actor_usage,
-    )
+    """The wave's seat execution receipts. A reused record dispatched nothing in this attempt."""
+    from ouroboros.review_execution_projection import normalize_review_executions
 
     if result is None or bool(getattr(result, "reused", False)) or str(getattr(result, "replayed_from_ts", "") or ""):
         return []
-    actors = list(getattr(result, "raw_actor_records", None) or [])
-    return normalize_review_executions(review_executions_from_actor_usage(actors))
+    actors = getattr(result, "raw_actor_records", None) or []
+    return normalize_review_executions([execution for actor in actors if isinstance(actor, dict)
+                                       for execution in actor.get("executions") or []])
 
 
 def _append_review_chat_summary(

@@ -34,6 +34,46 @@ def thinking_mode_from_show(shown):
     return "named"
 
 
+def tools_from_show(shown, model):
+    """What Ollama's ``/api/show`` for ``model`` (the exact requested tag) states of tools: ``True`` when its
+    ``capabilities`` list ``tools``; ``False`` for a chat model that runs on this server and lists no ``tools``, the
+    one statement a send may withhold its catalogue by (``llm_ollama_wire.payload_for``; Ollama itself refuses a
+    request with tools to such a model); ``None`` (unknown) for no list, an empty or malformed one, a model without
+    ``completion`` (embeddings), and a model whose chat does not run here: a cloud proxy or an answer that states no
+    file of its own (``server_window.ollama_chat_model``, the readiness check's facts), and an explicit cloud
+    reference, which Ollama forwards to its cloud for ``show`` and ``chat`` alike (its own ``:cloud`` and
+    ``:<tag>-cloud`` tags)."""
+    from ouroboros.server_window import ollama_chat_model
+
+    capabilities = shown.get("capabilities") if isinstance(shown, dict) else None
+    if not isinstance(capabilities, list) or not capabilities or not all(isinstance(item, str) and item
+                                                                         for item in capabilities):
+        return None
+    tag = str(model or "").rpartition(":")[2] if ":" in str(model or "") else ""
+    if "tools" in capabilities:
+        return True
+    return False if ollama_chat_model(shown) and tag != "cloud" and not tag.endswith("-cloud") else None
+
+
+def shown_manifest(shown):
+    """The digest of the manifest Ollama's ``/api/show`` says it selected for the requested tag (``manifests``, one row
+    ``selected``), ``""`` when it names none: a statement's own identity, never the loaded runner's ``/api/ps`` digest."""
+    rows = shown.get("manifests") if isinstance(shown, dict) else None
+    picked = [row["digest"] for row in rows if isinstance(row, dict) and row.get("selected") is True
+              and isinstance(row.get("digest"), str) and row["digest"]] if isinstance(rows, list) else []
+    return picked[0] if len(picked) == 1 else ""
+
+
+def held_without_tools(target):
+    """Whether the route's saved native record states its model takes no tools (``tools_from_show``), read without the
+    network: what a fit estimate prices for a call that may go without its catalogue (``loop_routes.priced_schemas``).
+    The send itself withholds only by its own fresh ``/api/show`` (``llm_ollama._load_window``)."""
+    from ouroboros import capability_evidence as ce
+
+    record = (ce._read(ce.canonical_evidence_root()).get("native_protocols") or {}).get(native_target_key(target))
+    return isinstance(record, dict) and record.get("protocol") == "ollama" and record.get("tools") is False
+
+
 def _window_route(target):
     """Use the capability address captured when this endpoint was resolved, as the planner does."""
     from ouroboros.capability_evidence import route_fingerprint

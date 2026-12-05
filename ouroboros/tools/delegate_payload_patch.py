@@ -76,10 +76,12 @@ def _finalize_payload_apply(
     )
 
     try:
+        from ouroboros.review_ledger import ledger_root
         from ouroboros.review_state import invalidate_advisory_after_mutation
 
         invalidate_advisory_after_mutation(
-            pathlib.Path(getattr(ctx, "drive_root", ".")), mutation_root=target,
+            pathlib.Path(getattr(ctx, "drive_root", ".")),
+            ledger_root=ledger_root(ctx), mutation_root=target,
             changed_paths=ordered, source_tool="integrate_delegated_patch",
             mutating_task_id=str(getattr(ctx, "task_id", "") or ""))
     except Exception:
@@ -748,10 +750,12 @@ def _integrate_payload_patch(
             f"Verdict: {verdict_path or '(unwritten)'}.")
     if result_hash and live_after != result_hash:
         try:
+            from ouroboros.review_ledger import ledger_root
             from ouroboros.review_state import invalidate_advisory_after_mutation
 
             invalidate_advisory_after_mutation(
                 pathlib.Path(str(getattr(ctx, "drive_root", "") or ".")),
+                ledger_root=ledger_root(ctx),
                 mutation_root=target, changed_paths=ordered,
                 source_tool="integrate_delegated_patch",
                 mutating_task_id=str(getattr(ctx, "task_id", "") or ""))

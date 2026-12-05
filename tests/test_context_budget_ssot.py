@@ -36,6 +36,8 @@ def test_agent_context_budget_values_pinned():
     # Structural low-water divisor of the automatic reclaim pass (12.5 % of the
     # binding boundary): a disclosed design choice, not a setting.
     assert cb.RECLAIM_LOW_WATER_DIVISOR == 8
+    # The room that makes a size-refused retry's long cached tail worth its price: half the reply reserve.
+    assert cb.REFUSED_RETRY_ROOM_TOKENS == 32_768 == cb.MAIN_REPLY_RESERVE_TOKENS // 2
 
 
 def test_reclaim_low_water_divisor_is_one_constant_read_at_call_time(monkeypatch):

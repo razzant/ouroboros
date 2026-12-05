@@ -204,7 +204,7 @@ def review_history_detail(
     the history file: findings are the already-normalized items, and degraded (non-responsive) reviewers are
     disclosed by model + status with a pointer instead of the raw body."""
     from ouroboros.skill_loader import _sanitize_skill_name
-    from ouroboros.skill_review import render_skill_review_block
+    from ouroboros.skill_review_output import render_skill_review_block, saved_skill_review_display
     from ouroboros.skill_review_status import (
         STATUS_BLOCKERS,
         STATUS_CLEAN,
@@ -239,43 +239,17 @@ def review_history_detail(
     if task_id and not _task_owns_review(record, task_id, skill_name):
         return {"error": "Review does not belong to this task.", "status_code": 404}
     raw_actors = [
-        actor for actor in (record.get("raw_actor_records") or [])
-        if isinstance(actor, dict)
+        {**actor, "slot_id": str(actor.get("slot_id") or f"legacy-actor-{i}"),
+         "raw_text": "(raw reviewer output withheld from chat; stored in review_history.jsonl)"}
+        for i, actor in enumerate(record.get("raw_actor_records") or [], 1) if isinstance(actor, dict)
     ]
-    actor_models = [
-        str(actor.get("model_id") or actor.get("model") or "reviewer")
-        for actor in raw_actors
-    ]
-    duplicate_models = {
-        model for model in actor_models if actor_models.count(model) > 1
-    }
-    duplicate_occurrences: Dict[str, int] = {}
-    labeled_actors = []
-    for actor in raw_actors:
-        model = str(actor.get("model_id") or actor.get("model") or "reviewer")
-        slot_id = str(actor.get("slot_id") or "")
-        duplicate_occurrences[model] = duplicate_occurrences.get(model, 0) + 1
-        qualifier = slot_id or f"legacy-actor-{duplicate_occurrences[model]}"
-        label = f"{model} [{qualifier}]" if model in duplicate_models else model
-        labeled_actors.append((actor, label))
     findings = [
-        {**item, "model": label}
-        for actor, label in labeled_actors
+        {**item, "slot_id": actor["slot_id"], **({"additional": True} if actor.get("additional") else {})}
+        for actor in raw_actors
         for item in (actor.get("parsed_items") or [])
         if isinstance(item, dict)
     ]
-    reviewer_models = [
-        label for _actor, label in labeled_actors
-    ]
-    degraded_actors = [
-        {
-            "model_id": label,
-            "status": str(actor.get("status") or "unknown"),
-            "raw_text": "(raw reviewer output withheld from chat; stored in review_history.jsonl)",
-        }
-        for actor, label in labeled_actors
-        if str(actor.get("status") or "") != "responded"
-    ]
+    reviewer_models = [f"{actor.get('model_id') or actor.get('model') or 'unknown'} [{actor['slot_id']}]" for actor in raw_actors]
     status = str(record.get("status") or "pending")
     terminal_reason = str(record.get("terminal_reason") or "")
     lifecycle_status = str(
@@ -294,7 +268,7 @@ def review_history_detail(
         } else (terminal_reason or status))
     )
     attempt = int(record.get("snapshot_attempt") or 1)
-    outcome = {
+    outcome = saved_skill_review_display(drive_root, {
         "skill": skill_name,
         "status": status,
         "content_hash": str(record.get("content_hash") or ""),
@@ -303,11 +277,11 @@ def review_history_detail(
         "review_round": int(record.get("review_round") or attempt),
         "snapshot_attempt": attempt,
         "snapshot_revised": bool(record.get("snapshot_revised")),
-        "raw_actor_records": degraded_actors,
+        "raw_actor_records": raw_actors,
         "error": error_note,
-    }
+    })
     markdown = sanitize_tool_result_for_log(render_skill_review_block(outcome, attempt_idx=attempt))
-    if degraded_actors:
+    if any(str(actor.get("status") or "") != "responded" for actor in raw_actors):
         markdown += (
             "\n\n_A terminal reviewer slot that never started or refused has no "
             "physical-attempt ledger row; incomplete attempt coverage can therefore be final._"

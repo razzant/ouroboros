@@ -278,7 +278,9 @@ def test_a_slot_settling_during_the_barrier_release_never_splits_the_wave_into_t
             event.set()
     frames = _mailbox_entries(tmp_path, request.task_id)
     assert len(frames) == 1, [f["text"] for f in frames]
-    assert frames[0]["text"].startswith("Plan ask a1: every participant settled — 1 answered; no open objection")
+    assert frames[0]["text"] == (
+        "Plan ask a1: every participant settled — 1 answered, 1 not sent; no open objection from this ask. "
+        "plan_task() reads the answers.")
     assert _statuses(tmp_path) == {"s1": "not_dispatched", "s2": "answered"}
     assert not custody._RELEASED_WAVES
 

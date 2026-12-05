@@ -37,6 +37,7 @@ THERE = "claudexor@orchard::nimbus=nimbus-large"  # the server engine, one provi
 THERE_TOO = "claudexor@orchard::nimbus=nimbus-medium"  # the same provider, another model
 CIRRUS = "claudexor@orchard::cirrus=cirrus-large"  # the same engine and store, another provider
 MEADOW = "claudexor@meadow::nimbus=nimbus-large"  # another engine
+FIRST = {"kind": "model", "model": HERE, "use_local": False}  # what a room made while Main is HERE starts with
 ROWS = [{"name": ENGINE, "label": "Orchard box", "ssh_host": "gardener@orchard.invalid", "trusted": True},
         {"name": OTHER, "label": "Meadow box", "ssh_host": "keeper@meadow.invalid", "trusted": True}]
 FOLLOWERS = {"light", "safety", "consciousness"}  # the slots _settings leaves empty (Vision has its own model)
@@ -661,11 +662,11 @@ def test_a_room_consent_lands_with_its_choice_and_covers_no_other_room_and_no_ro
     refused = client.post("/api/owner/chat-model", json=body)
     assert refused.status_code == 409 and refused.json()["code"] == recipients.UNCONFIRMED
     room = _room(root, "garden")
-    assert "model_choice" not in room and recipients.ROOM_KEY not in room, "nothing was saved: the room follows Main"
+    assert room["model_choice"] == FIRST and recipients.ROOM_KEY not in room, "nothing was saved: the room keeps its model"
     view = refused.json()["recipients"]
     assert _scopes(view) == {"Garden Room"} and "checker" not in view
     stale = client.post("/api/owner/chat-model", json={**body, recipients.CONFIRMATION_FIELD: {"fingerprint": "e" * 32}})
-    assert stale.status_code == 409 and "model_choice" not in _room(root, "garden")
+    assert stale.status_code == 409 and _room(root, "garden")["model_choice"] == FIRST
     saved = client.post("/api/owner/chat-model", json={**body, recipients.CONFIRMATION_FIELD: {
         "fingerprint": view["fingerprint"]}})
     assert saved.status_code == 200, saved.text
@@ -706,7 +707,7 @@ def test_a_request_in_chat_writes_through_the_same_judgements_and_confirms_nothi
                           origin={"surface": "tool", "actor": "ouroboros", "actor_task_id": "t1"})
     with pytest.raises(recipients.RecipientsUnconfirmed):
         update_project_model_choice(root, "atlas", {"kind": "model", "model": THERE, "use_local": False})
-    assert _disk() == before and "model_choice" not in _room(root, "atlas")
+    assert _disk() == before and _room(root, "atlas")["model_choice"] == FIRST
     refusal = recipients.work_choice_refusal(root, "chat-task", THERE, False)
     assert "cannot confirm" in refusal
     assert recipients.work_choice_refusal(root, "chat-task", HERE, False) == ""
@@ -833,7 +834,7 @@ def test_one_rooms_server_model_moves_no_checker_and_lends_neither_its_checks_no
         "fingerprint": view["fingerprint"]}})
     assert saved.status_code == 200, saved.text
     assert _disk() == before and following_route("safety", read=_disk().get) == (HERE, False)
-    assert recipients.ROOM_KEY not in _room(root, "atlas") and "model_choice" not in _room(root, "atlas")
+    assert recipients.ROOM_KEY not in _room(root, "atlas") and _room(root, "atlas")["model_choice"] == FIRST
     save_bindings(root, {"bindings": {"in-garden": {"project_id": "garden"},
                                       "in-atlas": {"project_id": "atlas"}}})
 
@@ -883,6 +884,239 @@ def test_who_receives_is_the_recipient_reached_and_a_refused_purpose_sends_nothi
     with pytest.raises(ClaudexorModelNotDispatched):
         send(THERE, "main", "a7")
     assert receivers[ENGINE].uploads == []
+
+
+def test_a_room_made_while_main_runs_on_a_server_starts_there_unconsented_and_its_fallback_answers(
+        isolated_runtime, monkeypatch, tmp_path):  # noqa: F811
+    """A room that starts on Main's server model takes no consent with it: through the real client and round loop its
+    send is refused before anything is uploaded and the configured fallback answers, its published cause that refusal
+    and not a class of failure; the room's own confirmation then opens its own model."""
+    import queue
+
+    import ouroboros.loop as loop_mod
+    from ouroboros import fallback_cooldown, llm_claudexor, loop_llm_call, route_choice, usage_accounting
+    from ouroboros.composer_cognition import _update_room
+    from ouroboros.llm import LLMClient
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.registry import ToolRegistry
+    from tests._native_model_testing import Gateway, result
+
+    def engine(model, **identity):
+        """One engine as this Mac reaches it: it answers on ``model`` and records every upload."""
+        route = {"source": "nimbus", "credentialProfileId": "", "accountFingerprint": "", "model": model}
+        answer = {**result(route=route), "message": {"role": "assistant", "content": f"from {model}"}}
+        gateway = Gateway(results=[answer])
+        for name, value in identity.items():
+            setattr(gateway, name, value)
+        return gateway
+
+    there, here = engine("nimbus-large", **vars(_Receiver())), engine("nimbus-small")
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda name, timeout_sec=None: there)
+    monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **_kw: here)
+    monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
+    monkeypatch.setattr(loop_llm_call.time, "sleep", lambda _sec: None)
+    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", HERE)
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
+
+    _write(_settings(THERE, grants=[_grant("main")], OUROBOROS_MODEL_FALLBACKS=HERE))
+    projects.create_project(isolated_runtime, "garden", name="Garden Room", origin="owner_ui")
+    row = _room(isolated_runtime, "garden")
+    assert row["model_choice"] == {"kind": "model", "model": THERE, "use_local": False} and row["model_choice_copied"] is True
+    assert recipients.ROOM_KEY not in row, "Main's grant is Main's and the rooms' that follow it"
+    task = {"id": "in-garden", "project_id": "garden"}
+    route_choice.capture_lead(task, isolated_runtime)
+    assert task["metadata"]["lead"] == {"source": "room", "model": THERE, "use_local": False, "copied": True}
+    assert recipients.STARTED_KEY not in task["metadata"], "nobody confirmed this room: no start confirmation is stamped"
+    write_task_result(isolated_runtime, "in-garden", "running", project_id="garden", metadata=task["metadata"])
+    save_bindings(isolated_runtime, {"bindings": {"in-garden": {"project_id": "garden"}}})
+
+    facts = queue.Queue()
+
+    def answer():
+        registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+        registry._ctx.task_metadata = dict(task["metadata"])
+        route_choice.bind_task_route(registry._ctx, task["metadata"], presence=False)
+        scope = usage_accounting.UsageScope(drive_root=isolated_runtime, task_id="in-garden", root_task_id="in-garden",
+                                            category="task", global_limit_usd=100)
+        with usage_accounting.usage_scope(scope):
+            return loop_mod.run_llm_loop(
+                messages=[{"role": "user", "content": "go"}], tools=registry, llm=LLMClient(), drive_logs=tmp_path,
+                emit_progress=lambda *_a, **_kw: None, incoming_messages=queue.Queue(), task_id="in-garden",
+                event_queue=facts, drive_root=tmp_path)[0]
+
+    assert answer() == "from nimbus-small" and len(here.uploads) == 1
+    assert (there.uploads, there.creates) == ([], []), "refused before anything left this Mac"
+    leads = [fact["lead"] for fact in facts.queue if fact["type"] == "work_lead"]
+    assert (leads[-1]["basis"], leads[-1]["model"], leads[-1]["cause"]) == ("fallback", HERE, recipients.SEND_REFUSAL), leads
+    _update_room(isolated_runtime, "garden", lambda project: project.update({recipients.ROOM_KEY: [_who()]}))
+    assert answer() == "from nimbus-large" and len(there.uploads) == 1 and len(here.uploads) == 1
+
+
+def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_engine(
+        isolated_runtime, monkeypatch, tmp_path):  # noqa: F811
+    """A work sending on Main's server model under Main's grant, then moved into a new room, takes no consent there:
+    the grant and its start stamp stay where they were given. With no fallback its next send is refused before upload,
+    and the existing wait (its routes and redials unchanged) says why and where to confirm instead of a provider
+    outage, in its entry, periodic, Stop and terminal words alike, each read from the real refusal's row."""
+    import queue
+    import time
+    from types import SimpleNamespace
+
+    import ouroboros.loop as loop_mod
+    from ouroboros import (
+        fallback_cooldown,
+        llm_claudexor,
+        loop_llm_call,
+        loop_transport,
+        route_choice,
+        usage_accounting,
+    )
+    from ouroboros.llm import LLMClient
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.registry import ToolRegistry
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
+    from tests._native_model_testing import Gateway, result
+
+    def engine(model, **identity):
+        route = {"source": "nimbus", "credentialProfileId": "", "accountFingerprint": "", "model": model}
+        answer = {**result(route=route), "message": {"role": "assistant", "content": f"from {model}"}}
+        gateway = Gateway(results=[answer, answer])
+        for name, value in identity.items():
+            setattr(gateway, name, value)
+        return gateway
+
+    there, here = engine("nimbus-large", **vars(_Receiver())), engine("nimbus-small")
+    monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda name, timeout_sec=None: there)
+    monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **_kw: here)
+    monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
+    monkeypatch.setattr(loop_llm_call.time, "sleep", lambda _sec: None)
+    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
+    _write(_settings(THERE, grants=[_grant("main")], OUROBOROS_MODEL_FALLBACKS=""))
+    task = {"id": "mover", "metadata": {}}
+    route_choice.capture_lead(task, isolated_runtime)
+    write_task_result(isolated_runtime, "mover", "running", metadata=task["metadata"])
+
+    class Waiting(BaseException):
+        """The wait's entry note is all the round loop is run for: nothing actually waits."""
+
+    notes = []
+
+    def note(text, *_a, **_kw):
+        notes.append(str(text))
+        if str(text).startswith("🌐"):
+            raise Waiting()
+
+    def answer(registry):
+        registry._ctx.task_metadata = dict(task["metadata"])
+        route_choice.bind_task_route(registry._ctx, task["metadata"], presence=False)
+        scope = usage_accounting.UsageScope(drive_root=isolated_runtime, task_id="mover", root_task_id="mover",
+                                            category="task", global_limit_usd=100)
+        with usage_accounting.usage_scope(scope):
+            return loop_mod.run_llm_loop(
+                messages=[{"role": "user", "content": "go"}], tools=registry, llm=LLMClient(), drive_logs=tmp_path,
+                emit_progress=note, incoming_messages=queue.Queue(), task_id="mover", event_queue=queue.Queue(),
+                drive_root=tmp_path)[0]
+
+    assert answer(ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)) == "from nimbus-large", "Main's grant sends it"
+    move_task_to_project(isolated_runtime, "mover", "moved-room", name="Moved Room",
+                         origin={"absent": "mid_task_no_origin"},
+                         basis=placement_basis(isolated_runtime, "mover", "moved-room"), running={}, pending=[],
+                         initiated_by="owner")
+    row = _room(isolated_runtime, "moved-room")
+    assert (row["model_choice"], row["model_choice_copied"], recipients.room_consents(row)) == (
+        {"kind": "model", "model": THERE, "use_local": False}, True, []), "the room copies Main's model, not its consent"
+    notes.clear()
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    with pytest.raises(Waiting):
+        answer(registry)
+    assert (len(there.uploads), here.uploads) == (1, []), "refused before anything left this Mac; no other route"
+    assert notes == [loop_transport.CONSENT_WAIT_WORDS + " Stop cancels."]
+    assert "its room's Model sheet" in notes[0] and "this work's card" in notes[0], "the doors that confirm it"
+    usage = registry._ctx._accumulated_usage
+    assert loop_transport.consent_unconfirmed(usage) and not loop_transport.engine_unanswered(usage)
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
+    now = time.monotonic()
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=now - 180, last_note_monotonic=now - 10_000.0,
+                                                  redials=4)
+    episode.note_unsent(usage)
+    assert loop_transport.transport_wait_step(
+        episode, tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage=usage, task_attempt=1)),
+        error_kind="transport_unavailable", drive_root=None, drive_logs=tmp_path, task_id="mover", model=THERE,
+        emit_progress=lambda text, *, incident=None: notes.append(text), incoming_messages=None, owner_msg_seen=None)
+    assert notes[-1] == ("🌐 Still waiting for a confirmation to send to its server engine — 3 min elapsed, 4 retries; "
+                         "the latest request was not sent; the work keeps its model; will resume automatically.")
+    words = dict(is_context_overflow=False, is_transport_wait=True, waited_sec=120.0, is_deadline_exhausted=False)
+    assert loop_transport.provider_terminal_fallback_text(usage, **words).startswith(
+        "⚠️ Sending to this work's server engine was not confirmed where the work runs now, or could not be checked: "
+        "the last request was not sent ($0 for it), and the task ended after 2.0 min of waiting without completing.")
+    assert loop_transport.provider_terminal_fallback_text(
+        usage, control_reason=REASON_OWNER_STOPPED_DIRECT_TURN, wait_cause="transport_unavailable", **words
+    ).startswith("⚠️ The owner requested Stop while sending to its server engine was not confirmed or could not be checked.")
+    # A wait the primary's refusals began says the same of this refusal, read in its own round: never a request the
+    # host merely could not send.
+    began = dict(words, wait_cause="rate_limit", round_idx=usage["_last_llm_failure"]["round"])
+    assert loop_transport.provider_terminal_fallback_text(usage, **began).startswith(
+        "⚠️ Sending to this work's server engine was not confirmed where the work runs now, or could not be checked: ")
+
+
+@pytest.mark.parametrize("readable", [True, False], ids=["absent", "unreadable"])
+def test_the_consent_wait_is_said_where_it_begins_and_claims_no_known_absence(
+        isolated_runtime, monkeypatch, tmp_path, readable):  # noqa: F811
+    """One refusal code answers a confirmation that is absent and one that cannot be read now, so the wait's words
+    claim neither and name the doors. They are said where the wait meets it first, where an outage it waited on turns
+    into it (once: the next refusal and the next note keep the wait's own words) and where a granted new attempt meets
+    it, never as a provider that could not be reached."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import loop_transport, route_choice
+
+    _write(_settings(THERE))  # Main on the server engine, nothing confirmed there
+    if not readable:  # the settings document cannot be read now: the product's own unreadable signal
+        monkeypatch.setattr(route_choice, "route_settings_view", lambda *_a, **_kw: None)
+    with pytest.raises(ClaudexorUnavailable) as refused:
+        recipients.admit_send(_Receiver(), _target(THERE), "lead")
+    assert refused.value.code == recipients.SEND_REFUSAL
+    assert ("is not confirmed for" if readable else "cannot be checked now for") in str(refused.value)
+    refusal = {"_last_llm_error_kind": "transport_unavailable",
+               "_last_llm_failure": {"provider_code": refused.value.code, "not_dispatched_provider": "claudexor"}}
+    outage = {"_last_llm_error_kind": "transport_unavailable", "_last_llm_failure": {"provider_code": "connect_error"}}
+    usage, notes = dict(outage), []
+    ctx = SimpleNamespace(exact_model_route=False, route_wait_on_primary=False, task_id="t-cw", _accumulated_usage=usage,
+                          task_metadata={})
+    say = dict(drive_logs=tmp_path, task_id="t-cw", model=THERE,
+               emit_progress=lambda text, *, incident=None: notes.append(text))
+    episode = loop_transport.reconcile_transport_wait(None, ctx, msg_present=False, error_kind="transport_unavailable", **say)
+    assert not episode.consent_unconfirmed and notes == [
+        "🌐 The request did not reach the provider — waiting and redialing automatically (failed attempts are $0). "
+        "Stop cancels."]
+    usage.update(refusal)  # the outage turns into the refusal: said at once, as at an entry
+    for _ in range(2):  # the next refusal says nothing new
+        assert loop_transport.reconcile_transport_wait(
+            episode, ctx, msg_present=False, error_kind="transport_unavailable", **say) is episode
+    assert episode.consent_unconfirmed and notes[1:] == [loop_transport.CONSENT_WAIT_WORDS]
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
+    episode.last_note_monotonic = time.monotonic() - 10_000.0  # its next note is due, whatever the host's uptime
+    assert loop_transport.transport_wait_step(
+        episode, tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage=usage, task_attempt=1)),
+        error_kind="transport_unavailable", drive_root=None, drive_logs=tmp_path, task_id="t-cw", model=THERE,
+        incoming_messages=None, owner_msg_seen=None, emit_progress=say["emit_progress"]) is True
+    assert notes[-1].startswith("🌐 Still waiting for a confirmation to send to its server engine — ")
+    first = loop_transport.reconcile_transport_wait(None, ctx, msg_present=False, error_kind="transport_unavailable", **say)
+    assert first.consent_unconfirmed and notes[-1] == loop_transport.CONSENT_WAIT_WORDS + " Stop cancels."
+    granted = loop_transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", continuation_granted=True,
+                                                  started_monotonic=time.monotonic(), outcome_custody={"operation_id": "op-1"})
+    assert loop_transport.reconcile_transport_wait(
+        granted, ctx, msg_present=False, error_kind="transport_unavailable", **say) is granted
+    assert (granted.consent_unconfirmed, granted.outcome_custody, notes[-1]) == (
+        True, {"operation_id": "op-1"}, loop_transport.CONSENT_WAIT_WORDS)
+    assert not any("could not reach the provider" in note for note in notes[1:])
 
 
 def test_a_works_own_model_is_its_rooms_consent_or_with_no_room_mains(isolated_runtime, monkeypatch):  # noqa: F811

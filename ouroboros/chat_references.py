@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable
+from hashlib import sha256
 from typing import Any, Dict, Mapping
 
 from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
 from ouroboros.chat_uploads import delivery_failures, web_attachment_caption
+from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 
 TELEGRAM_SOURCE = "skill:telegram"  # the bundled owner bridge's authenticated ingress identity
@@ -44,9 +46,35 @@ def _same_selection(prior: Mapping[str, Any], citation: Mapping[str, Any]) -> bo
     return all(prior.get(key) == citation.get(key) for key in ("address", "excerpt", actor))
 
 
-def reply_target(drive_root: Any, reference: Any) -> Dict[str, Any]:
+WORK_CARD_FIELDS = ("address", "chat_id", "role", "author_label", "kind", "snippet", "chars", "task_id")
+
+
+def accepted_work_card(reference: Any) -> Dict[str, Any]:
+    """The work card a Reply answers as its acceptance captured it (``resolve_reply``: address, author and preview), for
+    a reader holding the Reply's reference without its chat row; no task is read and nothing is granted. {} for any
+    other reference, an unresolved ``task:`` address included: it captured no card to name."""
+    reference = reference if isinstance(reference, Mapping) else {}
+    if not (str(reference.get("address") or "").startswith("task:") and reference.get("kind") == "work_card"
+            and not reference.get("unresolved")):
+        return {}
+    return {key: reference[key] for key in WORK_CARD_FIELDS if key in reference}
+
+
+def exact_row_address(address: Any) -> bool:
+    """Whether ``address`` names one chat row exactly (``row:<chat>@<ts>#<digest>``, ``chat_chain.parse_address``)."""
+    try:
+        parse_address(str(address or ""))
+    except ValueError:
+        return False
+    return True
+
+
+def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False) -> Dict[str, Any]:
     """One exact read of a Reply target as context, never my human's words. Late results keep a locator;
-    an ordinary selected passage keeps its captured source if the original is now unreadable."""
+    an ordinary selected passage keeps its captured source if the original is now unreadable. ``with_source``, for a
+    reader that tells a source it could not read from an empty one: ``source_available``, whether the addressed row
+    was read (even empty, or files alone) or a selected passage's captured source rides by value (no such key for a
+    late result's locator), and ``AUTHORED_SOURCE`` (``authored_source``) where the text opens with its row's words."""
     reference = reference if isinstance(reference, Mapping) else {}
     address = str(reference.get("address") or "")
     if not address or address.startswith("task:"):
@@ -56,7 +84,7 @@ def reply_target(drive_root: Any, reference: Any) -> Dict[str, Any]:
 
     base = {"address": address, "author": "", "text": ""}
     if reference.get("unresolved"):
-        return {**base, **citation}
+        return {**base, **citation, **({"source_available": False} if with_source else {})}
     try:
         from ouroboros import chat_chain
 
@@ -73,17 +101,57 @@ def reply_target(drive_root: Any, reference: Any) -> Dict[str, Any]:
         by_value = ({"text": held, **({"attachments": reference["attachments"]} if reference.get("attachments") else {})}
                     if citation and isinstance(held, str) and held else {})
         role = {"role": reference["role"]} if citation and reference.get("role") in REPLY_ROLES else {}
-        return {**base, "author": str(reference.get("author") or reference.get("author_label") or ""), **by_value, **citation, **role}
+        read = {"source_available": bool(by_value), **(_captured_source(reference, held) if by_value else {})} if with_source else {}
+        return {**base, "author": str(reference.get("author") or reference.get("author_label") or ""), **by_value, **citation, **role, **read}
+    read = {"source_available": True} if with_source else {}
     if display := card_reply_display(drive_root, row):
-        return {**base, "author": "System", "text": display, **citation}
+        return {**base, "author": "System", "text": display, **citation, **read}
     base["author"] = "Ouroboros" if citation and project_answer_text(row) else row_author(row)["label"]
     if citation or delivery_failures(row.get("attachments")):
         files = excerpt_source_attachments(row)
-        return {**base, "text": "" if row.get("text_placeholder") else excerpt_source_text(row), **citation,
-                **({"role": reply_role(row)} if citation else {}), **({"attachments": files} if files else {})}
+        text = "" if row.get("text_placeholder") else excerpt_source_text(row)
+        return {**base, "text": text, **citation, **({"role": reply_role(row)} if citation else {}),
+                **({"attachments": files} if files else {}), **read, **(authored_source(drive_root, row, text) if read else {})}
     own_reply = row.get("reply_to")
-    return {**base, "text": quote_words(row) if isinstance(own_reply, Mapping) and own_reply.get("excerpt")
-            else render_row_text(row, model_reply=True)}
+    text = (quote_words(row) if isinstance(own_reply, Mapping) and own_reply.get("excerpt")
+            else render_row_text(row, model_reply=True))
+    return {**base, "text": text, **read, **(authored_source(drive_root, row, text) if read else {})}
+
+
+def _proof(digest: str, text: str, chars: int) -> dict:
+    return {AUTHORED_SOURCE: {"row_sha256": digest, "chars": chars, "sha256": sha256(text[:chars].encode("utf-8")).hexdigest()}}
+
+
+def authored_source(root, row: dict, text: str) -> dict:
+    """``{AUTHORED_SOURCE: proof}`` where ``text``, a Reply view of ``row``, opens with the row's authored words (those a
+    selected passage of it quotes, ``excerpt_source_text``): the row's full digest, their length and their digest. Only a
+    row a passage may quote (``_quotable``), never a card answer's reading; the words are the whole view, or the view is
+    ``dialogue_provenance.dialogue_text``'s, which puts exactly them first and only the host's lines after them (the
+    exact file tail the web composer generated from the row's own files, ``web_attachment_caption``; a notice, a reaction,
+    the line naming what the row replies to). A prefix or a line that reads like the host's proves nothing: {} when
+    unproven or empty."""
+    from ouroboros.dialogue_provenance import agent_note_text, declared_author
+
+    words = excerpt_source_text(row)
+    first = agent_note_text(row) if declared_author(row) else str(row.get("text", ""))
+    # The row's text is its words, or a web row's words then the one tail its own files generated (removed once, exactly,
+    # by ``web_attachment_caption``); a line the author typed stays words, and no tail is matched by likeness.
+    opens = first == words or (row.get("direction") == "in" and web_attachment_caption(row) == words
+                                and not (declared_author(row) or project_answer_text(row) or media_caption(row)))
+    if (words.strip() and text.startswith(words) and (text == words or opens) and _quotable(root, row)
+            and not (row.get("card_press") or row.get("corpus_answer"))):
+        return _proof(row_address(row)["row_sha256"], text, len(words))
+    return {}
+
+
+def _captured_source(reference: Mapping[str, Any], text: str) -> dict:
+    """``authored_source`` of a selected passage's source as acceptance captured it (``ingress_reply``: an exact quotable
+    row's authored words), by the full digest its reference recorded and its address names; {} without one."""
+    digest = str(reference.get("row_sha256") or "")
+    if (text.strip() and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+            and str(reference.get("address") or "").endswith("#" + digest[:12])):
+        return _proof(digest, text, len(text))
+    return {}
 
 
 def selected_reply_target(root, source, matching_deliveries):
@@ -429,11 +497,25 @@ def excerpt_source_attachments(row: dict) -> list:
     return files
 
 
-def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_transient: bool = False,
-                  route_work: bool = False) -> dict:
-    """Fresh selections require a real authored row. A duplicate compares with its original acceptance."""
+def _quotable(root, row: dict) -> bool:
+    """Whether a passage of ``row`` may be selected: an authored message or an agent's note, never a relay, a card's
+    display, a host fact, a placeholder or a progress row; or a Project lifecycle answer (``project_answer_text``)."""
     from ouroboros.dialogue_provenance import agent_note_text
 
+    direction, kind = row.get("direction"), row.get("system_type")
+    plain = (kind or row.get("type")) in {
+        None, "", "message", "text", "main_notice", "relay_reply", "proactive_message"}
+    body = plain and (web_attachment_caption(row) if direction == "in" else row.get("text"))
+    note = kind == "agent_note_received" and agent_note_text(row).strip()
+    authored = note or (direction in {"in", "out"} and row.get("role") != "system" and (body or media_caption(row).strip()))
+    return bool(project_answer_text(row) or (
+        authored and not any(row.get(key) for key in ("relay", "quiz", "host_fact", "text_placeholder", "is_progress"))
+        and not _card_display_only(row, _card_display(root, row))))
+
+
+def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_transient: bool = False,
+                  route_work: bool = False) -> dict:
+    """Fresh selections require a real authored row (``_quotable``). A duplicate compares with its original acceptance."""
     ref = reply_identity(metadata)
     if accepted is not None:
         return ref  # rejoin_or_refuse compares it before using the saved resolution
@@ -455,15 +537,7 @@ def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_
         return _with_reply_work(root, row, reference_from_row(row, root))
     if row is None:  # resolve_row checks the room, timestamp and every supplied digest digit
         raise ReplyExcerptUnavailable("The quoted message is unavailable. Retry or clear the quote.")
-    direction, kind = row.get("direction"), row.get("system_type")
-    plain = (kind or row.get("type")) in {
-        None, "", "message", "text", "main_notice", "relay_reply", "proactive_message"}
-    body = plain and (web_attachment_caption(row) if direction == "in" else row.get("text"))
-    note = kind == "agent_note_received" and agent_note_text(row).strip()
-    authored = note or (direction in {"in", "out"} and row.get("role") != "system" and (body or media_caption(row).strip()))
-    if not project_answer_text(row) and not (
-        authored and not any(row.get(key) for key in ("relay", "quiz", "host_fact", "text_placeholder", "is_progress"))
-        and not _card_display_only(row, _card_display(root, row))):
+    if not _quotable(root, row):
         raise ReplyExcerptNotAuthored("Only a passage of an authored chat message can be quoted")
     reference = reference_from_row(row, root)
     reference.pop("chars", None)

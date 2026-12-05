@@ -57,10 +57,12 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
     from ouroboros.review_resident_rows import obsolete_review_index_positions
     from ouroboros.send_clock import CLOCK_ROW_NAME
     from ouroboros.skill_context_snapshot import obsolete_snapshot_positions
+    from ouroboros.start_lease import RETURN_CHANGES_NAME
 
-    obsolete = set()
+    obsolete: set[int] = set()
     for full_name, names in ((CONTEXT_FACTS_NAME, {CONTEXT_FACTS_NAME}), (CLOCK_ROW_NAME, {CLOCK_ROW_NAME}),
                              (ROSTER_SNAPSHOT_NAME, {ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME}),
+                             (RETURN_CHANGES_NAME, {RETURN_CHANGES_NAME}),
                              (HOST_STATE_RETIRED_NAME, {HOST_STATE_RETIRED_NAME})):
         latest = max((i for i, row in enumerate(messages)
                       if row.get("role") == "user" and row.get(HOST_CONTEXT_KIND_KEY) == full_name

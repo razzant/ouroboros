@@ -75,6 +75,7 @@ class Stand:
         self.room = {"id": "p7", "name": "Research", "chat_id": 7, "pinned": False, "lifecycle": "active",
                      "cognition": COGNITION, "model_choice": {"kind": "model", **_route(KIMI)}}
         self.writes: list = []
+        self.recents = [_route(GLM), _route(KIMI)]  # the owner's recent model routes, as the preferences read gives them
         rows = [{"activity_id": task, "kind": "managed_task", "chat_id": 1, "phase": phase, "task_name": name}
                 for task, name, phase, _ in self.TASKS]
         self.census = with_work_fields({"active_chat_activities": rows, "active_chat_activities_complete": True})
@@ -167,7 +168,7 @@ def _serve(page, stand: Stand) -> None:
     def preferences(route):
         if route.request.method != "GET":
             return route.continue_()
-        route.fulfill(json={**route.fetch().json(), "model_recents": [_route(GLM), _route(KIMI)]})
+        route.fulfill(json={**route.fetch().json(), "model_recents": stand.recents})
 
     def task(route):
         task_id = route.request.url.rstrip("/").split("/")[-2]
@@ -464,6 +465,95 @@ def test_a_works_model_on_its_card_the_fallback_and_a_changed_main(direct_server
                 _walk(page, url, shots, f"{engine}-{tag}", transcript)
             finally:
                 browser.close()
+
+
+VPS = "claudexor@vps::codex=gpt-6-astra"  # a route on a server engine (`remote:vps:codex`)
+_DIALOG = """() => {
+    const dialog = document.querySelector('.confirm-dialog');
+    return dialog && {sends: [...dialog.querySelectorAll('.recipient-send-name')].map((node) => node.textContent),
+        ok: dialog.querySelector('[data-confirm-ok]')?.textContent.trim(), cancel: Boolean(dialog.querySelector('[data-confirm-cancel]')),
+        inside: (() => { const box = dialog.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth + 0.5; })()};
+}"""
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_the_route_a_work_is_on_on_a_server_engine_asks_its_own_confirmation_on_its_card(
+        direct_server_with_data, engine, tmp_path):  # noqa: F811
+    """A work in a room runs on the room's model on a server engine without the room's answer (a new room copies the
+    model, never the consent), and its wait names this card. The route it is on, pressed again in the card's sheet, is
+    one `set`: the server's 409 preview opens the shared dialog for this work alone, Cancel sends nothing more and
+    changes nothing, and Confirm sends the same act once with the answer, after which the route is the work's own
+    choice (CLIENT_CONTRACT §5, DESIGN "A work's model on its card"). Synthetic: the stand answers in the published
+    shapes; nothing is confirmed on any engine."""
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    shots = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path)))
+    shots.mkdir(parents=True, exist_ok=True)
+    fingerprint, tag = "f" * 32, f"{engine}-desk581"
+    preview = {"needed": True, "fingerprint": fingerprint, "recipients": [{
+        "engine": "vps", "label": "vps", "ssh_host": "worker@vps.invalid", "engine_home": "~/.claudexor", "source": "codex",
+        "store": "store-vps-000001", "sends": [{"scope": "work", "role": "lead", "model": VPS,
+                                                 "carries": "This work's conversation"}]}]}
+    stand = Stand()
+    stand.leads["t-own"] = _lead(VPS, "room", copied=True)
+    stand.recents = [_route(VPS), _route(GLM)]
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport={"width": 1000, "height": 900})
+        try:
+            _serve(page, stand)
+
+            def task(route):  # registered last, so it answers this test's acts (Playwright's newest route wins)
+                body = json.loads(route.request.post_data or "{}")
+                act = {key: value for key, value in body.items() if key != "request_id"}
+                stand.writes.append(("task", route.request.url.rstrip("/").split("/")[-2], act))
+                if "recipient_confirmation" not in act:
+                    return route.fulfill(status=409, json={"ok": False, "reason_code": "remote_recipient_unconfirmed",
+                                                           "error": "Not confirmed for this work. Nothing changed.",
+                                                           "recipients": preview})
+                stand.leads["t-own"] = _lead(VPS, "owner")  # the same route: no pending arrow, now its own choice
+                route.fulfill(json={"ok": True, "task_id": "t-own", "applied": "next_step", "lead": stand.leads["t-own"]})
+
+            page.route("**/api/tasks/*/model", task)
+            _open(page, direct_server_with_data["url"], tag, 581)
+            assert page.evaluate(_CARDS)["cards"]["t-own"]["why"] == "this room's initial model"
+            row = f'.ui-popup.model-sheet .chat-model-row[data-row="route|{VPS}"] .chat-model-cell'
+
+            def choose_again() -> dict:
+                if not page.query_selector(".ui-popup.model-sheet .card-model-head"):
+                    _show(page, "t-own")
+                    page.click(_fact("t-own"))
+                    page.wait_for_selector(".ui-popup.model-sheet .card-model-head")
+                page.wait_for_selector(row, timeout=10_000)
+                page.click(row)
+                page.wait_for_selector(".confirm-dialog [data-confirm-ok]")
+                return page.evaluate(_DIALOG)
+
+            seen = choose_again()
+            assert seen == {"sends": ["This work · This work"], "ok": "Confirm and switch", "cancel": True, "inside": True}, seen
+            for theme in ("dark", "light"):
+                page.evaluate("(theme) => window.ouroTheme.set(theme)", theme)
+                page.wait_for_function("(theme) => document.documentElement.dataset.theme === theme", arg=theme)
+                page.wait_for_timeout(180)
+                page.screenshot(path=str(shots / f"20-card-remote-confirm-{tag}-{theme}.png"), animations="disabled")
+            page.click(".confirm-dialog [data-confirm-cancel]")
+            page.wait_for_function("() => !document.querySelector('.confirm-dialog')")
+            assert [act for kind, _task, act in stand.writes if kind == "task"] == [
+                {"action": "set", "model": VPS, "use_local": False}], stand.writes
+            # The dialog took the focus, so the floating sheet closed as for any press outside it; nothing changed.
+            assert page.evaluate(_CARDS)["cards"]["t-own"]["why"] == "this room's initial model"
+            choose_again()
+            page.click(".confirm-dialog [data-confirm-ok]")
+            _said(page, NEXT_STEP)
+            page.wait_for_function(_GONE)
+            set_ = {"action": "set", "model": VPS, "use_local": False}
+            assert [act for kind, _task, act in stand.writes if kind == "task"] == [
+                set_, set_, {**set_, "recipient_confirmation": {"fingerprint": fingerprint}}], stand.writes
+            page.wait_for_function(f"""() => document.querySelector('{_fact("t-own")}').closest('.card-model')
+                .querySelector('.card-model-why .card-model-words')?.innerText.includes('you chose it')""", timeout=10_000)
+            assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"), tag
+        finally:
+            browser.close()
 
 
 _CITATION = """() => {

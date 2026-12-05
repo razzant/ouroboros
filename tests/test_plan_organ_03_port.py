@@ -127,7 +127,7 @@ def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api
     assert barrier.calls == [["s1", "s2", "s3"]], "one physical dispatch, ever"
     assert [(o["seat_id"], o["id"]) for o in pr._decision(cold, _record(harness))["open_objections"]] == [("s1", "o1")], \
         "the late objection stands like any other"
-    assert "s2 (m/b): pending — outcome unknown" in text and "a new ask to it may pay twice" in text
+    assert "s2 (requested m/b): pending — outcome unknown" in text and "a new ask to it may pay twice" in text
     # Reading again changes nothing: the unknown seat is never cleaned and never re-sent.
     _call(cold)
     assert _rows(harness)["s2"]["unresolved"] is True and barrier.calls == [["s1", "s2", "s3"]]
@@ -369,7 +369,7 @@ def test_a_missing_original_assignment_keeps_that_seat_unknown_and_the_other_ans
     assert rows["s1"]["status"] == "pending" and rows["s1"]["unresolved"] is True
     assert "Original review assignment unavailable" in rows["s1"]["error"] and rows["s1"]["operation_id"] == barrier.sent["s1"][2]
     assert rows["s2"]["status"] == "answered" and rows["s3"]["status"] == "answered" and barrier.calls == [["s1", "s2", "s3"]]
-    assert "s1 (m/a): pending — outcome unknown" in text
+    assert "s1 (requested m/a): pending — outcome unknown" in text
     # Every original assignment missing: nothing settles, nothing re-binds, nothing is re-sent.
     other = harness.make_ctx(task_id="task-2", force_plan=True)
     _write(other, ask="council")

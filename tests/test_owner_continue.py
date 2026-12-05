@@ -1219,6 +1219,33 @@ def test_equal_unidentified_owner_and_peer_words_keep_both_sources(tmp_path, mon
     assert continuation["peer_context"][0]["text"] == "same words"
 
 
+def test_a_row_an_older_continue_listed_keeps_its_place_and_takes_the_event_its_mail_proves(tmp_path, monkeypatch):
+    """An earlier Continue listed my human's mail in ``owner_sources.later`` before copies named their event. The
+    predecessor's mailbox still holds that entry, whose words its source's hash proves: the listed row keeps its place
+    and its words, and the next Continue carries the proven event beside them (``COPY_EVENT``), never dropping it."""
+    from ouroboros import dialogue_store
+    from ouroboros.delegated_owner_projection import COPY_EVENT
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_relay import owner_row_source
+    from supervisor.continuation_admission import admit_continuation
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    said = {"chat_id": 7, "direction": "in", "ts": "2026-10-04T06:00:00+00:00", "text": "Also add the charts",
+            "client_message_id": "owner-2"}
+    dialogue_store.append(tmp_path, "chat", said)
+    ref = owner_row_source(said)[0]
+    listed = [{"source": "owner_mailbox", "content": "Also add the charts", "msg_id": "owner-2:pred-1"},
+              {"source": "owner_mailbox", "content": "And the summary", "msg_id": "owner-3"}]
+    _interrupted(tmp_path, metadata={"continuation": {"owner_sources": {
+        "original": {"source": "origin_message", "content": "Original words"}, "later": listed}}})
+    assert write_owner_message(tmp_path, "Also add the charts", "pred-1", msg_id="owner-2:pred-1",
+                               client_message_id="owner-2", origin_message_ref=ref)
+    assert admit_continuation("pred-1", action_nonce=NONCE)["ok"]
+    later = workers.PENDING[0]["metadata"]["continuation"]["owner_sources"]["later"]
+    assert [row["content"] for row in later] == ["Also add the charts", "And the summary"]
+    assert later[0][COPY_EVENT] == ref["row_sha256"] and COPY_EVENT not in later[1]
+
+
 @pytest.mark.parametrize("sent_at", [None, "2025-12-01T08:30:00+00:00"], ids=["source_time_absent", "source_time_present"])
 def test_a_predecessor_that_heard_my_human_mid_turn_continues_while_its_mailbox_is_kept(tmp_path, monkeypatch, sent_at):
     """#2811: the drain records my human's mid-turn place words under the opening's id, never under their context

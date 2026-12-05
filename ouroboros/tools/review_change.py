@@ -385,11 +385,10 @@ class _Wave:
     root_task_id: str
     record_id: str
     label: str
-    # The open attempt row of this same round on this task that the wave collects
-    # instead of paying again (review_change_custody.pending_round_attempt); None = new.
+    # The open attempt this wave collects. None for a new round.
     rejoin: Any = None
-    # The test execution exhibit an in-process caller supplied, bound to ``frozen``
-    # (preflight_receipts.bind_execution_exhibit); a tool call never supplies one.
+    capture_started_at: str = ""
+    # Test execution supplied by the in-process caller, bound to the frozen subject.
     execution: Dict[str, Any] = dataclasses.field(default_factory=lambda: {"status": "unobserved"})
 
 
@@ -722,6 +721,8 @@ def _assigned_verdict(record: Any, outcome: Dict[str, Any]) -> Dict[str, Any]:
 def _finish_record(record: Any, wave: _Wave, outcome: Dict[str, Any], *, reuse_key: str,
                    retention: Optional[Dict[str, Any]] = None) -> None:
     record.subject = {**dict(record.subject or {}), **subject_facts(wave.frozen, retention)}
+    if wave.capture_started_at:
+        record.subject["capture_started_at"] = wave.capture_started_at
     record.brief = {**dict(record.brief or {}), "author_questions": list(wave.request.author_questions),
                     "checklist": {"layer": wave.layer, "body_fact": str(wave.fact.body), "how": str(wave.fact.how),
                                   "treat_as_body": wave.request.treat_as_body,
@@ -811,9 +812,12 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
 def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
     """The tool's answer (contract item 3), read from one ledger record."""
     from ouroboros.review_continuation import continuable_seats
+    from ouroboros.review_execution_projection import ledger_seat_for_read, ledger_seat_model
+    from ouroboros.review_projection import panel_observations
 
     verdict = dict(record.get("verdict") or {})
     checklist = dict((record.get("brief") or {}).get("checklist") or {})
+    models, answers = panel_observations(record)
     return {
         "record_id": str(record.get("record_id") or ""), "state": str(record.get("state") or ""),
         "revision": record.get("revision", 1),
@@ -822,8 +826,10 @@ def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
                              "surface": record.get("surface") if record.get("surface") in SINGLE_QUESTION else "change"},
         "aggregate": str(verdict.get("aggregate") or ""), "per_question": dict(verdict.get("per_question") or {}),
         "per_row": dict(verdict.get("per_row") or {}),  # each seat's own verdict word, as the record reduced it
-        "quorum": dict(verdict.get("quorum") or {}), "panel": dict(record.get("panel") or {}),
-        "rows": list(record.get("rows") or []), "subject": dict(record.get("subject") or {}),
+        "quorum": dict(verdict.get("quorum") or {}), "panel": {**dict(record.get("panel") or {}), **models},
+        **({"panel_answers": answers} if answers else {}),
+        "rows": [{**ledger_seat_for_read(row), "observed_model": ledger_seat_model(row) or "unknown"} if isinstance(row, dict) else row
+                 for row in record.get("rows") or []], "subject": dict(record.get("subject") or {}),
         "checklist": {"layer": str(checklist.get("layer") or "core"),
                       "body_fact": str(checklist.get("body_fact") or "unknown"),
                       "how": str(checklist.get("how") or "unknown"),
@@ -1032,6 +1038,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
         "layer": layer_for(fact), "body_fact": str(fact.body), "body_how": str(fact.how),
         "enforcement": RECORDED_REVIEW_AUTHORITY,
         "structured": {"started_ts": started, "rows": [system_seat_plan(row)]},
+        "slot_executions": dict(getattr(ctx, "_last_review_slot_executions", {}) or {}),  # the model the review ran on
         "triad_raw": [] if refused else [{
             "slot_id": row.slot_id, "status": "error" if failed else "responded", "raw_text": "" if failed else report,
             "model_id": str(usage.get("resolved_model") or ""), "cost_usd": cost,
@@ -1181,6 +1188,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
         return keys.get(key, key)
     reading = (contextlib.nullcontext(result) if request.subject in SINGLE_QUESTION
                else _read_subject(ctx, spec, request, retention, task_id, unfrozen, round_key_of))
+    capture_started_at = utc_now_iso() if request.surface == "preflight" else ""
     with reading as frozen:
         if not str(getattr(frozen, "diff_text", "") or "").strip():
             raise ReviewChangeArgumentError(f"subject={request.subject} of {root} has no change to review")
@@ -1188,7 +1196,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
         # decided its advisers' round above). An absent or changed row cannot substitute a new operation for this one; a continuation
         # recorded on the round outranks its cached roster (projected first, then rejoined).
         round_key = rejoin_key or round_key_of(frozen)
-        from ouroboros.review_state import make_repo_key
+        from ouroboros.review_state import make_repo_key, replay_look_head
         from ouroboros.tools.review_collection import repair_round
         from ouroboros.tools.review_change_custody import review_state_root
 
@@ -1212,7 +1220,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
                                                      rejoin=rejoin),
                                        execution=bind_execution_exhibit(supplied_execution, frozen,
                                                                         public=public_execution))
-            wave = dataclasses.replace(wave, retry_key=round_key)
+            wave = dataclasses.replace(wave, retry_key=round_key, capture_started_at="" if rejoin else capture_started_at)
             if rejoin is not None:
                 record_id = str(rejoin.review_record_id or wave.record_id)
                 wave = dataclasses.replace(wave, rejoin=rejoin, record_id=record_id,
@@ -1220,6 +1228,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
             else:
                 prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions)
                 if prior is not None:
+                    replay_look_head(ledger_root(ctx), prior["record"])
                     return {**review_result(prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"]),
                             **_allowance(ctx, wave)}
                 exhausted = _cycles_exhausted(ctx, wave, cycles_held)

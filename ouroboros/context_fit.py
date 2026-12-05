@@ -37,7 +37,7 @@ from ouroboros.context_measurement import (
 
 from ouroboros.context_layout import reference_doc_sections, whole_development_book
 from ouroboros.section_floor import (HostSection, RequiredBookPlacement, _governance_blocks as _section_governance, _system_blocks,
-    capture_system_projection, predicted_section, projection_fields, render_governance, rendered_texts, section_views,
+    capture_system_projection, predicted_section, projection_fields, redrawn, render_governance, rendered_texts, section_views,
     with_program_history)
 from ouroboros.reference_books import ReferenceBook
 from ouroboros import context_budget
@@ -98,6 +98,10 @@ class ContextFitProjection:
             content = [block for block in content[:-1] if str(block.get("text") or "").strip()] + content[-1:]
         stable = max(1, len(content) - 1) if isinstance(content, list) else 1
         return {"role": "system", "content": content, STABLE_PREFIX_BLOCKS_KEY: stable}
+
+    def rows_of(self, rows: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+        """``rows`` as they follow this view: what completes another start leaves with it (``start_lease.KeptStart``)."""
+        return rows and [row for row in rows if context_budget.START_BOUND_KEY not in row]
 
 
 @dataclass(frozen=True)
@@ -227,6 +231,7 @@ class ContextFitPlan:
             retained = self.projection(start).continuation_messages_json
             if retained is not None:
                 current_messages = [self.projection(start).system_message(), *json.loads(retained)]
+        current_messages = current_messages and self.projection(start).rows_of(current_messages)
         tail_json = (json.dumps(_request_tail(current_messages), ensure_ascii=False, sort_keys=True)
                      if current_messages is not None else None)
         if self.core is not None:
@@ -261,6 +266,8 @@ class ContextFitPlan:
                 refit = restoring_held and (held_cost != shown.memory_facts.get("held_note_request_tokens")
                                             or ratio != shown.calibration_ratio)
             if walk or refit:
+                sent_plan = self  # what a rejected trial below leaves in place
+                self, ordinary, excess, deficit = redrawn(self, start, current_messages, ordinary, excess, deficit, units)
                 snapshot = snapshot_from_json(self.core.memory_view_json) if self.core.memory_view_json and not refit else None
                 contents, start = _view_projections(
                     self.core, {form: _governance_blocks(None, self.core, mode=form) for form in ("max", "low")},
@@ -270,7 +277,7 @@ class ContextFitPlan:
                     window_record=own, admitted=admitted,  # each mode's frame is read off the window (its reserve differs)
                     envelope_overhead_tokens=overhead, provider=self.provider, reasoning_effort=reasoning_effort,
                     start_work=start_work, base_url=self.route_base_url, api_surface=self.route_api_surface,
-                    resident=True, current_messages=current_messages,  # actual running tail, enable_tools included
+                    resident=True, current_messages=self.projection(start).rows_of(current_messages),  # actual running tail, enable_tools included
                     kept=None if refit else {mode: memory_floor.kept_level(snapshot, self.projection(mode).memory_facts) if snapshot else None
                           for mode in memory_floor.MODES},
                     kept_sections=None if refit else {mode: self.projection(mode).memory_facts.get("host_sections_addressed", ())
@@ -283,8 +290,9 @@ class ContextFitPlan:
                                    if telling_floor and deficit > 0 and not refit else None), unsent_start=unsent_start,
                     tellings_only=tellings_only)
                 held_cost = contents[start][1].get("held_note_request_tokens") if contents else None
-                if books_must_save and not contents:
-                    select_mode = None  # a rejected trial does not select a mode or publish a view
+                if books_must_save and not contents:  # a rejected trial does not select a mode or publish a view
+                    self = sent_plan
+                    select_mode = None
         elif books_must_save and select_mode:
             # Without a captured core, the only comparable change is between the two stored views: system rows and data.
             def stored_price(mode):
@@ -319,12 +327,12 @@ class ContextFitPlan:
                                      continuation_messages_json=tail_json, room_data=data,
                                      estimated_tokens=_request_tokens(system, projection.user_content_json or self.user_content_json,
                                          supplementary_messages_json=self.core.supplementary_messages_json,
-                                         current_messages=current_messages, room_data=data,
+                                         current_messages=projection.rows_of(current_messages), room_data=data,
                                          provider=self.provider, base_url=self.route_base_url))
             elif projection is not None and current_messages is not None:
                 projection = replace(projection, continuation_messages_json=tail_json,
                     estimated_tokens=_request_tokens(json.loads(projection.system_content_json),
-                        projection.user_content_json or self.user_content_json, current_messages=current_messages,
+                        projection.user_content_json or self.user_content_json, current_messages=projection.rows_of(current_messages),
                         room_data=projection.room_data, provider=self.provider, base_url=self.route_base_url))
             if projection is not None and projection.mode == start and held_cost is not None:
                 projection = replace(projection, memory_facts={**projection.memory_facts,
@@ -349,7 +357,7 @@ class ContextFitPlan:
             {"role": "user", "content": json.loads(projection.user_content_json or self.user_content_json)},
             *json.loads(self.core.supplementary_messages_json if self.core is not None else "[]"),
         ]
-        return [projection.system_message(), *with_program_history(tail, projection.room_data)]
+        return [projection.system_message(), *with_program_history(projection.rows_of(tail), projection.room_data)]
 
     def reproject_transcript(
         self,
@@ -360,7 +368,8 @@ class ContextFitPlan:
         if not messages:
             return self.messages_for(mode)
         projection = self.projection(mode)
-        return [projection.system_message(), *with_program_history(_request_tail(messages), projection.room_data)]
+        return [projection.system_message(),
+                *with_program_history(projection.rows_of(_request_tail(messages)), projection.room_data)]
 
     def projected_tokens_with_tools(
         self,
@@ -446,9 +455,9 @@ def seal_task_transcript(messages: List[Dict[str, Any]], min_prefix_tokens: int 
     waits outside it (#596) and a tool-free stretch advances it too (#1186).
     Assistant turns, replayed native content included, never carry it; an
     empty or opaque tool result is skipped (``logical_tool_result_text``). The
-    loop normally seals before fresh facts, clock and answer; a recovery
-    reseal can include existing facts. Until that prefix is worth a breakpoint the
-    task message is the anchor: without it everything after the SYSTEM markers
+    loop seals before fresh facts, clock and answer; a size-refused round's retry
+    is marked anew (``seal_refused_retry``). Until that prefix is worth a breakpoint
+    the task message is the anchor: without it everything after the SYSTEM markers
     -- the mutable context block and the task contract -- is re-sent uncached
     every round, the short-lived nanny and leaf shape. A message without text
     is never marked: Anthropic rejects a marker on an empty text block.
@@ -888,15 +897,6 @@ def _final_view(shown, snapshot, core, mode, room_fact, *, fixed, ratio, window,
     return story, room, room_data, receipt, book_note_chars
 
 
-def _wire_room(raw, complete, *, mode, preferred, reserve, window, record, admitted, output_reserve, ratio):
-    """Compare wire frames after the reply is priced; an input-only limit does not pay for that reply."""
-    reply = context_budget.reply_allowance_tokens(caller_max_tokens=output_reserve, nano=mode == "nano",
-        owner_nano=preferred == "nano", input_tokens=math.ceil(raw * ratio), raw_input_tokens=raw,
-        window_tokens=window, window_record=record)
-    room = record.input_room(reply, under_way=admitted) if record else None
-    return (window - max(reserve, reply) if room is None else room) - math.ceil(complete * ratio)
-
-
 def _integrating(core: ContextCore, role: Any) -> bool:
     """A view of a focus that integrates (BIBLE P1): no delegated capture, no delegated child's or nanny's ``role``."""
     return not core.delegated_focus and role not in DELEGATED_FOCUS_ROLES
@@ -1132,7 +1132,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
 
     def wire_room(fit):
         forms = section_views(sections[mode], receipts)
-        return _wire_room(measure(mode, sent, forms, fit.story_chars, fit.room_chars), complete_price(mode, sent, forms, fit),
+        return context_budget.wire_frame_room(measure(mode, sent, forms, fit.story_chars, fit.room_chars), complete_price(mode, sent, forms, fit),
             mode=mode, preferred=preferred, reserve=reserve, window=window, record=limits(mode)[3], admitted=admitted,
             output_reserve=output_reserve, ratio=ratio)
 

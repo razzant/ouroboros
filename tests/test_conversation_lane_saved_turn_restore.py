@@ -1550,7 +1550,9 @@ def test_a_room_turn_stopped_before_its_bound_frame_returns_on_the_basis_its_res
     assert [(frame["type"], sorted(frame["facts"])) for frame in turn.frames] == [
         ("direct_turn_bound", ["_project_admission", "project_id"])]
     assert "_project_admission" not in row
-    assert (row["metadata"]["lead"], row["metadata"]["processing"]) == ({"source": "main"}, {"source": "default"})
+    started_with = {key: room["model_choice"][key] for key in ("model", "use_local")}
+    assert (row["metadata"]["lead"], row["metadata"]["processing"]) == (
+        {"source": "room", **started_with, "copied": True}, {"source": "default"})
     assert (stored["task_attempt"], stored["execution_owner"]["kind"], row["project_id"]) == (0, "direct", "room")
     _save_work(tmp_path, turn)
     _door(system, monkeypatch, tmp_path, door)

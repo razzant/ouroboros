@@ -197,12 +197,15 @@ def open_entry(page, entry_id: str, *, timeout: float = 10_000):
     return settings_page(page, top_path(page))
 
 
-def press_editor_save(page, *, timeout: float = 10_000) -> str:
-    """Press the open editor's Save and return its result line once the write settled."""
+def press_editor_save(page, *, timeout: float = 10_000, answer=None) -> str:
+    """Press the open editor's Save and return its result line once the write settled; ``answer(page)`` first answers
+    the question that Save asks before it writes (a confirm dialog), as the owner would."""
     editor = settings_page(page, top_path(page))
     result = editor.locator("[data-editor-result]").first
     before = result.inner_text() if result.count() else ""
     editor.locator("[data-editor-save]").first.click()
+    if answer is not None:
+        answer(page)
     page.wait_for_function("""before => {
         const levels = [...document.querySelectorAll('#page-settings.active [data-settings-page], #page-skills.active [data-settings-page]')]
             .filter((e) => !e.hidden);

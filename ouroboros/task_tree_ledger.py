@@ -58,6 +58,14 @@ _CHILD_RESULT_DISPOSITION_FIELDS = frozenset({
     "child_result_sha256",
 })
 
+# What stands before the ledger's latest entries at the end of a task's Runtime context (``context.build_runtime_section``).
+TREE_NOTES_HEADING = (
+    "\n\n## Task-tree coordination ledger (shared swarm blackboard)\n\n"
+    "Shared across this task tree via tree_note/tree_read. Before fanning out "
+    "INTERDEPENDENT children, publish the shared frame (contract/decision/fact); "
+    "children build against it and raise blocker/question/interface_contract or exact-hash "
+    "review_requested beacons for attention (interface_contract when the shared seam/contract must change).\n\n"
+)
 _MAX_TEXT_CHARS = 4000
 # Bound runaway growth — this is a coordination ledger, not a bulk-data store.
 _MAX_LEDGER_BYTES = 2 * 1024 * 1024
@@ -613,11 +621,25 @@ def tree_ledger_tail_digest(
 ) -> str:
     """Recent ledger entries for context injection (no ctx needed). Each entry shown in
     full; older entries beyond the tail represented by a visible pointer to tree_read."""
+    return "\n".join(tree_ledger_tail(root_id, limit=limit, data_root=data_root)[0])
+
+
+def tree_ledger_tail(
+    root_id: str,
+    *,
+    limit: int = 40,
+    data_root: pathlib.Path | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``tree_ledger_tail_digest`` entry by entry, after what it says of the rest, and, from the same read, the identity
+    of each delegation constraint admission enforces now (open and not advisory, as ``effective_delegation_budget``
+    reads them), however old: what of the tree binds its works (``start_lease.stated_authority``)."""
     rows, snapshot, stable, unreadable = _tree_ledger_snapshot_rows(
         root_id, data_root=data_root,
     )
+    binds = tuple(sorted(tree_ledger_row_id(row) for row in _open_constraints(rows)
+                         if not (row.get("payload") if isinstance(row.get("payload"), dict) else {}).get("advisory")))
     if not rows and not unreadable:
-        return ""
+        return (), binds
     page_size = max(1, int(limit))
     take = rows[-page_size:]
     omitted = len(rows) - len(take)
@@ -639,8 +661,7 @@ def tree_ledger_tail_digest(
                 f"- …[{omitted} observed earlier ledger entries; ledger changed during "
                 f"capture; restart with tree_read(limit={page_size})]"
             )
-    lines.extend(_format_tree_ledger_row(row) for row in take)
-    return "\n".join(lines)
+    return (*lines, *map(_format_tree_ledger_row, take)), binds
 
 
 def tree_ledger_attention_after(
@@ -742,6 +763,7 @@ __all__ = [
     "tree_ledger_row_id",
     "tree_ledger_page",
     "tree_ledger_tail_digest",
+    "tree_ledger_tail",
     "tree_ledger_attention_after",
     "open_delegation_constraints",
     "delegation_constraint_emitters",

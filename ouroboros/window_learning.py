@@ -36,10 +36,13 @@ class RouteSchemas:
         return self.schemas, self.notice
 
     def adopt(self, slot, resident, messages, *, by):
-        from ouroboros.transcript_prefix import rewrite_view
+        """The seam is named where the list will go out as neither the resident one would nor the last one sent did."""
+        from ouroboros.transcript_prefix import TOOLS_DIGEST_ATTR, rewrite_view, same_tools, tools_digest
 
-        if resident != self.schemas:
-            resident[:] = self.schemas
+        changed = tools_digest(self.schemas) != tools_digest(resident) and not same_tools(
+            getattr(slot, TOOLS_DIGEST_ATTR, None), self.schemas)
+        resident[:] = self.schemas
+        if changed:
             rewrite_view(slot, getattr(slot, "task_id", ""), by, scope="tools")
         if self.left_out is not None:
             adopt_route_omissions(slot, self.left_out, purposes=self.purposes_shown)

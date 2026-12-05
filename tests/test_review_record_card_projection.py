@@ -9,9 +9,12 @@ Reviews section (``review_presentation.js``) print it. No hand-built projection.
 
 from tests import _dialogue as dialogue_test
 import json
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from ouroboros import review_ledger as rl
 from ouroboros.agent_task_pipeline import _store_task_result
@@ -39,11 +42,14 @@ def _answer(part, verdict, findings=()):
             "coverage": "n/a" if part == "change" else "full"}
 
 
-def _gate_record(task_id, *, root_task_id="", opus_findings=12, opus_pending=False):
+def _gate_record(task_id, *, root_task_id="", opus_findings=12, opus_pending=False, critic_answers=False,
+                 witnessed=()):
     """One composed commit-gate wave: ``sol`` retrieves (asked both parts), ``opus`` is a
     packet seat whose change answer FAILs with one critical among ``opus_findings`` (or, with
     ``opus_pending``, whose operation is still in flight), and ``critic`` was added beside the
-    pool and errored."""
+    pool and errored (``critic_answers``: it answered PASS, heard and not counted). Only the
+    ``witnessed`` seats have an execution row naming the model they ran; the others carry only
+    their request's label, which is no observation."""
     notes = [{"item": f"note {n}", "verdict": "FAIL", "severity": "advisory"} for n in range(opus_findings - 1)]
     opus = ({"slot_id": "opus", "model_id": "anthropic/claude-opus-5", "status": "pending", "parts": ["change"],
              "operation_state": "in_flight", "late_result_pending": True} if opus_pending else
@@ -54,7 +60,9 @@ def _gate_record(task_id, *, root_task_id="", opus_findings=12, opus_pending=Fal
          "answers": {"change": _answer("change", "PASS"),
                      "coupling": _answer("coupling", "PASS", [{"item": "doc drift", "verdict": "PASS"}])}},
         opus,
-        {"slot_id": "critic", "model_id": "", "status": "error", "parts": ["change"]},
+        ({"slot_id": "critic", "model_id": "google/gemini-3.6-flash", "status": "responded", "parts": ["change"],
+          "answers": {"change": _answer("change", "PASS")}} if critic_answers else
+         {"slot_id": "critic", "model_id": "", "status": "error", "parts": ["change"]}),
     ]
     plans = [
         {"slot_id": "sol", "model": "openai/gpt-5.6-sol", "route": "api_chat", "parts": ["change", "coupling"],
@@ -63,11 +71,15 @@ def _gate_record(task_id, *, root_task_id="", opus_findings=12, opus_pending=Fal
         {"slot_id": "critic", "model": "google/gemini-3.6-flash", "route": "api_chat", "parts": ["change"],
          "additional": True},
     ]
+    executions = {plan["slot_id"]: {"ts": "2026-10-08T00:00:01+00:00", "reported_model": plan["model"],
+                                    "effective": {"route": "api_chat", "model": plan["model"]}}
+                  for plan in plans if plan["slot_id"] in witnessed}
     return rl.build_commit_gate_record({
         "task_id": task_id, "root_task_id": root_task_id or task_id, "enforcement": "blocking",
         "enforcement_blocks": True, "composition": "composed", "chosen_by": "author",
         "composition_reason": "two engines are enough for a docs fix",
         "triad_raw": raws, "structured": {"rows": plans, "started_ts": "2026-10-08T00:00:00+00:00"},
+        "slot_executions": executions,
         "binding": {"tree_sha": "t" * 40, "parents": ["p" * 40], "diff_sha256": "d" * 64},
     })
 
@@ -91,12 +103,17 @@ def _render(task_id, projection):
 
 
 def test_ledger_record_reaches_the_task_card_with_panel_facts_and_per_part_answers(tmp_path):
-    record = rl.write_record(tmp_path, _gate_record("t-rev"))
+    # sol's execution row names its model; opus answered with only its request's label, which observes nothing.
+    record = rl.write_record(tmp_path, _gate_record("t-rev", witnessed=("sol",)))
     stored, event_projection, history = _terminal(tmp_path, "t-rev")
     projection = stored["review_projection"]
     assert event_projection == projection and history["review_projection"] == projection
     (panel,) = projection["panels"]
     assert panel["record_id"] == record["record_id"] and panel["panel_facts"] == record["panel"]
+    assert panel["panel_answers"] == {"counted_answers": 2, "adviser_answers": 0,
+                                      "known_answer_models": 1, "unknown_answer_models": 1}
+    assert {actor["slot_id"]: actor["observed_model"] for actor in panel["actors"]} == {
+        "sol": "openai/gpt-5.6-sol", "opus": "", "critic": ""}
     assert projection["review_records_omitted"] == 0
     # Bounded like every actor projection, and the bound loses no verdict: twelve
     # findings are counted, eight bodies ride, four are said to be omitted.
@@ -111,7 +128,9 @@ def test_ledger_record_reaches_the_task_card_with_panel_facts_and_per_part_answe
     assert "Panel reason: critical_findings" in lines
     composition = next(line for line in lines if line.startswith("Panel composition: "))
     assert composition.startswith("Panel composition: composed · chosen by author · seats=2")
-    assert "additional seats=1" in composition and "model not observed on 1 seat(s)" in composition
+    assert "additional seats=1" in composition and "model not observed on 2 seat(s)" in composition
+    assert "2 counted answers" in composition and "1 known model among answers" in composition
+    assert "model not observed for 1 answer" in composition and "repeated runs" not in composition
     assert composition.endswith("reason: two engines are enough for a docs fix")
     assert ("Reviewer sol answers: change=responded PASS (findings 0, critical 0)"
             " · coupling=responded PASS (findings 1, critical 0, coverage full)") in lines
@@ -270,3 +289,343 @@ def test_an_open_seat_reads_as_awaiting_and_a_preflight_keeps_its_pre_pool_line(
     assert not any(line.startswith(("Panel: ", "Why these reviewers", "Wave total", "Awaiting")) for line in lines)
     gate = ledger_record_panel(rl.write_record(tmp_path, _pool_record("t-gate")))
     assert "cost" in gate and gate["actors"][0]["cost"]["kind"] == "usd"
+
+
+@pytest.mark.parametrize("witnessed", [False, True], ids=["request-label-only", "execution-receipt"])
+@pytest.mark.parametrize("legacy_missing_keys", [False, True])
+def test_late_model_observation_updates_card_and_public_merge_receipt(tmp_path, legacy_missing_keys, witnessed):
+    """A late answer's model is known only through its execution receipt; the label its request carried stays
+    unknown. The saved panel snapshot is never rewritten: card and receipt read the current rows."""
+    from ouroboros.merge_receipts import load_review_record, public_block
+    from ouroboros.review_projection import ledger_record_panel
+
+    task_id = "t-late-model"
+    record = _pool_record(task_id, opus_pending=True)
+    for row in record.rows:
+        if legacy_missing_keys:
+            row.pop("observed_model", None)
+        else:
+            row["observed_model"] = ""
+    record.panel.update(rl.distinct_model_facts(row.get("observed_model") for row in record.rows))
+    saved = rl.write_record(tmp_path, record)
+
+    def show(source):
+        panel = ledger_record_panel(source)
+        card = _render(task_id, {"panels": [panel]})["card"]
+        receipt = public_block({"receipt_id": "synthetic", "outcome": {"status": "merged"},
+                                "requested": {"method": "merge", "expected_head_sha": "1" * 40},
+                                "review": {"record": load_review_record(tmp_path, saved["record_id"])}})
+        return card, receipt
+
+    old_card, old_receipt = show(saved)
+    receipt_facts = {"operation_state": "settled", "usage": {"physical_dispatch_observed": True, "provider": "anthropic",
+                     "resolved_model": "anthropic/claude-opus-5", "reported_model": "anthropic/claude-opus-5"}} if witnessed else {}
+    settled = rl.settle_from_collected(tmp_path, saved["record_id"], [{
+        "slot_id": "opus", "model_id": "anthropic/claude-opus-5", "status": "responded", "parts": ["change"],
+        "answers": {"change": _answer("change", "FAIL", [CRITICAL])}, **receipt_facts,
+    }])
+    assert settled and settled["revision"] > saved["revision"] and settled["state"] == "settled"
+    assert settled["panel"]["observed_unknown_seats"] == saved["panel"]["observed_unknown_seats"] == 3
+    assert settled["panel"]["distinct_models"] == saved["panel"]["distinct_models"] == 0
+    (opus,) = [row for row in settled["rows"] if row["seat_id"] == "opus"]
+    # A seat that stays unobserved (no receipt, or a receipt that named no model) keeps
+    # its sentinel '' — or no field at all, on a legacy row that never carried one —
+    # never the request's label standing in for what served: UNKNOWN is the ledger's
+    # own "never observed" word, and a late answer names what served or nothing.
+    assert opus.get("observed_model", "") == ("anthropic/claude-opus-5" if witnessed else "")
+    assert opus["requested"]["model"] == "anthropic/claude-opus-5", "the request's label stays the request's"
+    late_card, late_receipt = show(settled)
+
+    for old in (old_card, old_receipt):
+        assert "1 counted answer" in old and "model not observed on 3 seats" in old, old
+    for late in (late_card, late_receipt):
+        assert "2 counted answers" in late, late
+        if witnessed:
+            assert "model not observed for 1 answer" in late and "1 known" in late, late
+            assert "model not observed on 2 seats" in late and "model not observed on 3 seats" not in late, late
+        else:
+            # the card says "model not observed for 2 answers", the receipt "models not observed for the 2 answers"
+            assert re.search(r"models? not observed for (the )?2 answers", late) and "1 known" not in late, late
+            assert "model not observed on 3 seats" in late, late
+        assert "repeated runs" not in late and "0 distinct models" not in late, late
+    assert "Not reached: critic (" in late_card
+
+
+@pytest.mark.parametrize("served", [None, "claude-opus-5-20261101"], ids=["reply-names-none", "reply-names-another"])
+def test_a_late_answer_is_observed_only_as_the_model_its_reply_names(tmp_path, served):
+    """A late answer normalized by the native Messages adapter keeps the target it is priced under (spelled here like
+    the request's own label) and names what answered only in its own ``model``: none leaves the seat unknown on the
+    record, the card and the merge receipt, another model is observed as that model."""
+    from ouroboros.llm import LLMClient
+    from ouroboros.merge_receipts import load_review_record, public_block
+    from ouroboros.review_projection import ledger_record_panel
+
+    task_id, label = "t-late-reply-model", "anthropic/claude-opus-5"
+    saved = rl.write_record(tmp_path, _pool_record(task_id, opus_pending=True))
+    target = {"provider": "anthropic", "resolved_model": "claude-opus-5", "usage_model": label,
+              "base_url": "https://api.anthropic.example/v1", "contract_headers": {"anthropic-version": "2023-06-01"},
+              "api_key": "test-only", "default_headers": {}}
+    _message, usage = LLMClient(api_key="unused")._normalize_anthropic_response(
+        {"content": [{"type": "text", "text": "[]"}], "stop_reason": "end_turn", "usage": {}, "model": served}, target)
+    assert (usage["resolved_model"], usage["provider"]) == (label, "anthropic")
+    settled = rl.settle_from_collected(tmp_path, saved["record_id"], [{
+        "slot_id": "opus", "model_id": label, "status": "responded", "parts": ["change"],
+        "answers": {"change": _answer("change", "FAIL", [CRITICAL])},
+        "operation_state": "settled", "usage": {**usage, "physical_dispatch_observed": True},
+    }])
+    assert settled and settled["state"] == "settled"
+    (opus,) = [row for row in settled["rows"] if row["seat_id"] == "opus"]
+    assert opus["observed_model"] == (served or "unknown") and opus["requested"]["model"] == label
+    panel = ledger_record_panel(settled)
+    assert panel["panel_answers"] == {"counted_answers": 2, "adviser_answers": 0,
+                                      "known_answer_models": 1 if served else 0, "unknown_answer_models": 1 if served else 2}
+    (actor,) = [actor for actor in panel["actors"] if actor["slot_id"] == "opus"]
+    assert (actor["observed_model"], actor["requested_model"], actor["provider"]) == (served or "", label, "anthropic")
+
+    card = _render(task_id, {"panels": [panel]})["card"]
+    receipt = public_block({"receipt_id": "synthetic-reply-model", "outcome": {"status": "merged"},
+                            "requested": {"method": "merge", "expected_head_sha": "1" * 40},
+                            "review": {"record": load_review_record(tmp_path, saved["record_id"])}})
+    if served:
+        assert f"model={served} " in card and "1 known model among answers" in card, card
+        assert "model not observed for 1 answer" in card and "model not observed for 1 answer" in receipt, receipt
+        assert "1 known distinct model among answers" in receipt, receipt
+    else:
+        assert f"model=not reported · requested={label}" in card and f"model={label}" not in card, card
+        assert "model not observed for 2 answers" in card and "1 known" not in card, card
+        assert "models not observed for the 2 answers" in receipt and "1 known" not in receipt, receipt
+
+
+def test_upgrade_reads_each_answer_source_and_refreshes_equal_revision_without_writing(tmp_path):
+    from copy import deepcopy
+    from ouroboros.gateway.completion_gist import short_gist
+    from ouroboros.gateway.task_events import _event_from_log_entry
+    from ouroboros.gateway.tasks import _task_get_response
+    from ouroboros.task_results import write_task_result
+    from ouroboros.merge_receipts import load_review_record
+    from ouroboros.review_projection import current_ledger_panels, ledger_record_panel
+
+    task = "t-upgrade"
+    record = _gate_record(task, critic_answers=True, witnessed=("sol", "opus", "critic"))
+    sol, opus, critic = record.rows
+    # The old writer copied the API request even when its last execution named the billing target.
+    sol.pop("reported_model")
+    sol["effective"]["model"] = "priced-target"
+    opus.pop("reported_model")
+    opus["effective"].update(route="agent_session:claude", model="engine-final-model")
+    critic["reported_model"] = "provider-reply-model"
+    stored = rl.write_record(tmp_path, record)
+    record_path = rl.record_path(tmp_path, stored["record_id"])
+    original = record_path.read_bytes()
+    panel = ledger_record_panel(stored)
+    assert [a["observed_model"] for a in panel["actors"]] == ["", "engine-final-model", "provider-reply-model"]
+    assert "model" not in panel["actors"][0]["executions"][0]
+    assert panel["panel_answers"] == dict(counted_answers=2, adviser_answers=1, known_answer_models=2, unknown_answer_models=1)
+    receipt = load_review_record(tmp_path, stored["record_id"])["panel"]
+    assert {k: receipt[k] for k in panel["panel_answers"]} == panel["panel_answers"]
+    assert (receipt["distinct_models"], receipt["observed_unknown_seats"]) == (2, 1)
+
+    legacy = deepcopy(panel)
+    legacy.pop("models_from_receipts")
+    legacy["actors"][0].update(model=sol["requested"]["model"], observed_model=sol["requested"]["model"])
+    legacy["actors"][0]["executions"][0]["model"] = "priced-target"
+    legacy["panel_answers"].update(known_answer_models=3, unknown_answer_models=0)
+    legacy["panel_facts"].update(distinct_models=3, observed_unknown_seats=0)
+    projection = {"panels": [legacy]}
+    before = deepcopy(projection)
+
+    write_task_result(tmp_path, task, "completed", review_projection=projection)
+    frozen = load_task_result(tmp_path, task)
+    request = SimpleNamespace(path_params={"task_id": task}, app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path)))
+    response = _task_get_response(request)
+    assert response.status_code == 200 and json.loads(response.body)["review_projection"]["panels"] == [panel]
+    assert load_task_result(tmp_path, task) == frozen
+    detail = {"task_id": task, "review_projection": projection}
+    history = short_gist(detail)["review_projection"]
+    events = _event_from_log_entry("chat", 1, detail, tmp_path)["data"]["review_projection"]
+    assert history == events == current_ledger_panels(projection, tmp_path / "offline", task)
+    assert [a["observed_model"] for a in history["panels"][0]["actors"]] == ["", "engine-final-model", ""]
+    assert history["panels"][0]["panel_facts"]["distinct_models"] == 1
+    assert history["panels"][0]["panel_answers"] == dict(counted_answers=2, adviser_answers=1, known_answer_models=1, unknown_answer_models=2)
+    assert current_ledger_panels(history, tmp_path, task)["panels"] == [panel]
+    assert current_ledger_panels(projection, tmp_path, "another-task") == history
+    assert projection == before and record_path.read_bytes() == original
+
+
+def _plan_actor(slot_id, role, **fact):
+    return {"slot_id": slot_id, "actor_role": role, "parse_status": "valid", "transport_status": "success",
+            "quorum_contribution": True, "model": "", "observed_model": "", "executions": [], **fact}
+
+
+def _saved_plan_card(actors=None, **panel):
+    """A Plan ask as an older writer saved it on its task's card, its journal not on this root: a marked seat and an
+    adviser, both with a readable reply, and the tally that counted both (2 of 1)."""
+    return {"panel_id": "rl-plan", "record_id": "rl-plan", "surface": "intention", "authority": "review_ledger", "revision": 2,
+            "record_state": "settled", "aggregate_signal": "NOT_PERFORMED", "reason": "intention_no_verdict_question",
+            "quorum": {"required": 0, "contributed": 2, "configured": 1}, "panel_facts": {"seats": 1, "additional_seats": 1},
+            "actors": actors if actors is not None else [_plan_actor("s1", "intention reviewer"),
+                                                         _plan_actor("critic", "intention additional reviewer")], **panel}
+
+
+def _saved_tally(card):
+    from ouroboros.review_projection import saved_review_projection
+
+    return saved_review_projection({"panels": [card]})["panels"][0]["quorum"]
+
+
+def test_a_saved_plan_card_counts_only_its_marked_seats_from_its_actors(tmp_path):
+    from copy import deepcopy
+    from ouroboros.review_projection import current_ledger_panels, saved_review_projection
+
+    one_of_one = {"required": 0, "contributed": 1, "configured": 1}
+    projection = {"panels": [_saved_plan_card()]}
+    before = deepcopy(projection)
+    # Only the compact card survives: every saved path reads the older writer's 2 of 1 again from its actors.
+    for shown in (saved_review_projection(projection), current_ledger_panels(projection, tmp_path / "offline", "t-plan")):
+        (panel,) = shown["panels"]
+        assert panel["quorum"] == one_of_one
+        assert [(actor["slot_id"], actor["quorum_contribution"]) for actor in panel["actors"]] == [("s1", True), ("critic", True)]
+        assert (panel["aggregate_signal"], panel["record_state"]) == ("NOT_PERFORMED", "settled")
+    assert projection == before, "the saved card is read, never rewritten"
+    line = _render("t-plan", saved_review_projection(projection))["card"].splitlines()[0]
+    assert "quorum=1/1 (required 0)" in line and "quorum=2/1" not in line
+
+    # The same tally whichever way the adviser is said (the role the writer emits, the explicit flag, or both agreeing),
+    # with or without the receipts flag a current writer saves, with the panel facts' seat counts or without them.
+    for card in (_saved_plan_card(models_from_receipts=True),
+                 _saved_plan_card([_plan_actor("s1", "", additional=False), _plan_actor("critic", "", additional=True)]),
+                 _saved_plan_card([_plan_actor("s1", "intention reviewer", additional=False),
+                                   _plan_actor("critic", "intention additional reviewer", additional=True)]),
+                 _saved_plan_card(panel_facts={}),
+                 _saved_plan_card(quorum=one_of_one)):
+        assert _saved_tally(card) == one_of_one
+    # A marked seat's reply known unread is no contribution, whatever its saved `quorum_contribution` said: a known zero.
+    for word in ("malformed", "none", "awaiting", "unavailable"):
+        broken = _saved_plan_card([_plan_actor("s1", "intention reviewer", parse_status=word),
+                                   _plan_actor("critic", "intention additional reviewer")])
+        assert _saved_tally(broken) == {"required": 0, "contributed": 0, "configured": 1}, word
+    # Another surface keeps the tally its own record wrote, adviser or not.
+    assert _saved_tally(_saved_plan_card(surface="commit_gate", quorum={"required": 2, "contributed": 2, "configured": 2})) == {
+        "required": 2, "contributed": 2, "configured": 2}
+
+
+@pytest.mark.parametrize("card", [
+    {"actors": []},
+    {"actors": [_plan_actor("s1", ""), _plan_actor("critic", "")]},
+    {"actors": [_plan_actor("s1", "unknown"), _plan_actor("critic", "additional notes on the plan")]},
+    {"actors": [_plan_actor("s1", "intention reviewer"), _plan_actor("critic", "intention additional reviewer", additional=False)]},
+    {"panel_facts": {"seats": 2, "additional_seats": 0}},
+    {"panel_facts": {"seats": 1}},
+    {"actors": [_plan_actor("s1", "intention reviewer"), _plan_actor("s2", "intention reviewer")]},
+    {"actors": [_plan_actor("s1", "intention reviewer"), "lost", _plan_actor("critic", "intention additional reviewer")]},
+    {"actors": [_plan_actor("s1", "intention reviewer"), "lost", _plan_actor("critic", "intention additional reviewer")],
+     "models_from_receipts": True},
+], ids=["no-actors", "nobody-says-who-was-marked", "other-role-words-say-nothing", "flag-and-role-disagree",
+        "facts-count-the-adviser-as-a-seat", "facts-leave-the-adviser-out", "two-marked-seats-against-facts-of-one",
+        "a-member-was-lost", "a-member-was-lost-flagged"])
+def test_a_saved_plan_card_whose_actors_cannot_say_keeps_no_numeric_total(card):
+    assert _saved_tally(_saved_plan_card(**card)) == {"required": 0, "contributed": "unknown", "configured": "unknown"}
+
+
+@pytest.mark.parametrize("flagged", [False, True], ids=["old-card", "flagged-card"])
+def test_a_lost_plan_member_stays_unknown_on_every_repeated_read_and_known_tallies_stay(tmp_path, flagged):
+    """The task page reads a saved card three times (``public_task_result``, ``short_gist``, ``current_ledger_panels``);
+    the first read of an old card used to drop the lost member, so the next counted 1 of 1 without it. The ledger record
+    is not on this root and the saved task is never rewritten."""
+    from copy import deepcopy
+    from ouroboros.gateway.completion_gist import short_gist
+    from ouroboros.gateway.tasks import _task_get_response
+    from ouroboros.outcomes import public_task_result
+    from ouroboros.review_projection import current_ledger_panels
+    from ouroboros.task_results import write_task_result
+
+    receipts = {"models_from_receipts": True} if flagged else {}
+    marked, adviser = _plan_actor("s1", "intention reviewer"), _plan_actor("critic", "intention additional reviewer")
+    unknown = {"required": 0, "contributed": "unknown", "configured": "unknown"}
+    cases = (([marked, "lost", adviser], unknown), ([marked, ["raw", {"bytes": 1}], adviser], unknown),
+             ([marked, adviser], {"required": 0, "contributed": 1, "configured": 1}),
+             ([{**marked, "parse_status": "none", "transport_status": "error"}, adviser], {"required": 0, "contributed": 0, "configured": 1}))
+    for n, (actors, tally) in enumerate(cases):
+        task = f"t-plan-{n}"
+        data = {"task_id": task, "status": "completed", "review_projection": {"panels": [_saved_plan_card(actors, **receipts)]}}
+        before = deepcopy(data)
+        # The lost member's absence is kept as a null in its place; its saved bytes never reach the public payload.
+        held = [actor["slot_id"] if isinstance(actor, dict) else None for actor in actors]
+        first = public_task_result(data)
+        second = short_gist(first)
+        third = current_ledger_panels(second["review_projection"], tmp_path / "offline", task)
+        fourth = current_ledger_panels(third, tmp_path / "offline", task)
+        for shown in (first["review_projection"], second["review_projection"], third, fourth):
+            (panel,) = shown["panels"]
+            assert panel["quorum"] == tally, (actors, shown)
+            assert [actor and actor["slot_id"] for actor in panel["actors"]] == held
+        assert data == before, "the saved card is read, never rewritten"
+        write_task_result(tmp_path, task, "completed", review_projection=before["review_projection"])
+        frozen = load_task_result(tmp_path, task)
+        request = SimpleNamespace(path_params={"task_id": task}, app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path)))
+        response = _task_get_response(request)
+        (public,) = json.loads(response.body)["review_projection"]["panels"]
+        assert response.status_code == 200 and public["quorum"] == tally
+        assert [actor and actor["slot_id"] for actor in public["actors"]] == held
+        assert load_task_result(tmp_path, task) == frozen
+    # A neighbouring surface's old card keeps its own tally and only its actors, as before: no null, no saved bytes.
+    gate = _saved_plan_card([marked, "lost", ["raw"], adviser], surface="commit_gate", quorum={"required": 1, "contributed": 1, "configured": 1})
+    for shown in (public_task_result({"review_projection": {"panels": [gate]}})["review_projection"],
+                  short_gist(public_task_result({"review_projection": {"panels": [gate]}}))["review_projection"]):
+        (panel,) = shown["panels"]
+        assert [actor["slot_id"] for actor in panel["actors"]] == ["s1", "critic"] and panel["quorum"] == gate["quorum"]
+    line = _render("t-plan", short_gist(public_task_result(
+        {"review_projection": {"panels": [_saved_plan_card(cases[0][0], **receipts)]}}))["review_projection"])["card"].splitlines()[0]
+    assert "quorum=unknown/unknown (required 0)" in line and "quorum=1/1" not in line
+
+
+def test_a_marked_seat_with_no_recorded_reply_word_is_unknown_never_zero():
+    from ouroboros.review_projection import saved_review_projection
+
+    def card(**fact):
+        return _saved_plan_card([_plan_actor("s1", "intention reviewer", **fact), _plan_actor("critic", "intention additional reviewer")])
+
+    absent = card()
+    del absent["actors"][0]["parse_status"]
+    # The headcount is said by the roles and the facts, so it stays; only the contribution is not known.
+    for gap in (card(parse_status=None), card(parse_status=""), card(parse_status="unknown"), card(parse_status="garbled"),
+                card(parse_status=3), absent):
+        assert _saved_tally(gap) == {"required": 0, "contributed": "unknown", "configured": 1}
+    # An adviser's own missing reply word says nothing about the count.
+    adviser = _saved_plan_card([_plan_actor("s1", "intention reviewer"), _plan_actor("critic", "intention additional reviewer",
+                                                                                     parse_status=None)])
+    assert _saved_tally(adviser) == {"required": 0, "contributed": 1, "configured": 1}
+    # The card says so in words: no number for what is not known, and no zero for it.
+    nobody = _saved_plan_card([_plan_actor("s1", ""), _plan_actor("critic", "")], panel_id="rl-a", record_id="rl-a")
+    unread = {**absent, "panel_id": "rl-b", "record_id": "rl-b"}
+    shown = saved_review_projection({"panels": [nobody, unread]})
+    headers = {line.split(":")[0]: line for line in _render("t-plan", shown)["card"].splitlines() if line.startswith("Review panel")}
+    assert "quorum=unknown/unknown (required 0)" in headers["Review panel rl-a"]
+    assert "quorum=unknown/1 (required 0)" in headers["Review panel rl-b"]
+
+
+def test_legacy_nested_acceptance_keeps_only_witnessed_models():
+    from ouroboros.gateway.completion_gist import short_gist
+    from ouroboros.review_projection import merge_panel_words
+
+    panel = {"surface": "task_acceptance", "authority": "host_root", "panel_facts": {"seats": 2}, "actors": [
+        {"model": "pricing-only", "executions": [{"kind": "api", "model": "pricing-only"}]},
+        {"model": "engine-witness", "executions": [{"kind": "harness", "model": "engine-witness"}]},
+    ]}
+    historical = {"review_projection": {"panels": [panel]}}
+    row = {**historical, "current_outcome": historical, "task_outcome": historical}
+    projected = short_gist(row)
+    for container in (projected, projected["current_outcome"], projected["task_outcome"]):
+        [card] = container["review_projection"]["panels"]
+        assert [actor["observed_model"] for actor in card["actors"]] == ["", "engine-witness"]
+        assert (card["panel_facts"]["distinct_models"], card["panel_facts"]["observed_unknown_seats"]) == (1, 1)
+    assert panel["actors"][0]["model"] == "pricing-only"
+    assert "model diversity not established" in merge_panel_words({"seats": 2, "distinct_models": 2})
+
+
+def test_ollama_reply_tags_distinguish_model_sizes_but_free_alias_does_not():
+    from ouroboros.review_execution_projection import distinct_model_facts
+
+    assert distinct_model_facts(["llama3.2:1b", "ollama/llama3.2:3b", "llama3.2:3b:free"]) == {
+        "distinct_models": 2, "observed_unknown_seats": 0, "single_model_panel": False,
+    }

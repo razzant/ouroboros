@@ -46,7 +46,11 @@ class PhysicalAttemptContext:
     no_memory_tokens: Optional[int] = None
     # What this request did to its route's cached start, read from the host's own earlier sends on that route
     # (``transcript_prefix.attempt_prefix_fact``): never the provider's verdict, which is the row's measured counts.
-    # None on rows written before it existed and on sends without a Main candidate.
+    # Its ``sent`` is how a send with cache breakpoints laid that start out (``llm_attempt._sent_start``), on each send
+    # with a context: a task loop's, a helper task's too, and a call outside a loop on a route whose window is known,
+    # whose helper context (``view_kind`` "helper") then holds ``sent`` alone. None on rows written before it existed,
+    # on a send without a context (a native subscription lane, a Settings test, an unknown window) and on one with
+    # neither a fact nor a mark.
     prefix: Optional[dict] = field(default=None, compare=False)
     # The capture's prompt-file witness (``ContextCore.base_prompt_source``), unverified until the send seam matches
     # it against the leading system content (``model_send_seal``). Carried beside the record, never in it: it is no
@@ -102,6 +106,11 @@ class PhysicalAttemptContext:
 
 def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str) -> Optional[PhysicalAttemptContext]:
     return replace(context, dispatch_account=account) if context is not None and account else context
+
+
+def with_sent_start(context: Optional[PhysicalAttemptContext], sent: dict) -> Optional[PhysicalAttemptContext]:
+    """``context`` whose ``prefix`` also says how this send's beginning went out; as it is without a breakpoint."""
+    return replace(context, prefix={**(context.prefix or {}), "sent": sent}) if context is not None and sent else context
 
 
 _WIRE_ADMISSION = contextvars.ContextVar("physical_wire_admission", default=None)

@@ -16,7 +16,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from ouroboros.config import (
     DATA_DIR,
-    SAVED_CHOICE_SETTINGS,
+    GITHUB_LOCAL_REVISION, SAVED_CHOICE_SETTINGS,
     SETTINGS_DEFAULTS as _SETTINGS_DEFAULTS,
     apply_settings_to_env as _apply_settings_to_env,
     coerce_settings_raw, resolve_port_file,
@@ -30,9 +30,9 @@ from ouroboros.gateway.owner_settings import (
     CommitBoundary,
     SettingsDocumentBusy,
     SettingsPreconditionFailed, settings_write_refusal,
-    OWNER_SETTING_WRITERS, fields_on_saved_document,
-    settings_receipt, merged_changes, settings_read_view, settings_in_place_of, setting_tokens, settings_unset_keys,
-    connection_revisions, settings_roster_error, persisted_settings,
+    OWNER_SETTING_WRITERS,
+    settings_receipt, settings_read_view, settings_in_place_of, setting_tokens, settings_unset_keys,
+    connection_revisions, settings_roster_error, persisted_settings, settings_writer_fields,
     _CONTEXT_MODE_KEYS,
     _owner_audit,
     _owner_read_settings_raw,
@@ -360,8 +360,7 @@ async def _run_settings_writer(fn: Any, context: Any, body: Any) -> JSONResponse
         answer = remote_recipients.normalize_answer(body.get(field) if isinstance(body, dict) else None)
     except ValueError as exc:
         return unsaved_error(str(exc), 400, code="recipient_confirmation_invalid")
-    if isinstance(body, dict) and field in body:  # never a setting: the door's own body does not carry it
-        body = {key: value for key, value in body.items() if key != field}
+    body = settings_writer_fields(body)
     # The body runs in its own task so a timeout of the WAIT can be told apart from a
     # TimeoutError raised BY the body (asyncio.TimeoutError is the builtin on 3.11+).
     with remote_recipients.owner_answer(answer):  # the task copies it: the writer's thread judges with it
@@ -993,7 +992,7 @@ def _apply_settings_save_side_effects(
     old_effective_settings: Dict[str, Any],
     all_changed: list,
 ) -> list:
-    """Post-save hot-reload side effects (MCP, extensions, supervisor budgets/timeouts).
+    """Post-save hot-reload side effects (MCP, extensions, the code copy's token, supervisor budgets/timeouts).
 
     Returns warning strings for side effects that FAILED: an immediate-classed
     key whose hot apply broke must not let the save report "took effect
@@ -1046,6 +1045,9 @@ def _apply_settings_save_side_effects(
             f"{type(exc).__name__}: {exc}. The saved path is on disk and "
             "applies after a restart."
         )
+
+    from supervisor.git_ops_remotes import follow_settings_save
+    side_effect_warnings.extend(follow_settings_save(current, old_effective_settings, all_changed))
 
     try:
         from supervisor.state import refresh_budget_from_settings
@@ -1247,6 +1249,12 @@ def _local_fallback_choice(current: Dict[str, Any], document: dict, body: Dict[s
 
 def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True) -> JSONResponse:
     """Merge a patch; the boundary separates its durable commit from subsequent projection."""
+    from ouroboros.gateway.github_origin import (
+        LocalCodeChoiceFailure, code_copy_credential_effect_keys, commit_local_code_choice,
+        local_code_choice_refusal, local_code_fields,
+    )
+    from ouroboros.repo_remotes import settings_keep_code_local
+
     boundary = CommitBoundary()
     original_body = body
     try:
@@ -1344,6 +1352,16 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(str(exc), 409, code=exc.code)
             except ValueError as exc:
                 return unsaved_error(str(exc), 400, code="MCP_CONFIG_ERROR")
+        if body.get("GITHUB_REPO") is not None and not isinstance(body["GITHUB_REPO"], str):
+            return unsaved_error("GITHUB_REPO must be a repository name or empty.", 400)
+        code_local = settings_keep_code_local(original_body)
+        if code_local:
+            if (refusal := local_code_choice_refusal(request)) is not None:
+                return refusal
+            body["GITHUB_REPO"] = ""  # do not resurrect an operator environment value on the next boot
+            unset = tuple(key for key in unset if key != "GITHUB_REPO")
+        elif "GITHUB_REPO" in body and not str(body["GITHUB_REPO"] or "").strip():
+            body.pop("GITHUB_REPO")  # incidental blank in a mixed save
         without = settings_in_place_of({k: v for k, v in document.items() if k not in unset}) if unset else {}
         restored = {key: without[key] for key in unset}
         shown, judged = _judged_as_saved(old_effective_settings, body, document, restored)
@@ -1366,6 +1384,11 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
                 return unsaved_error(str(exc), 409, code=exc.code)
         current = _merge_settings_payload(old_effective_settings, body)
         current.update(restored)
+        # Clearing the code copy is the owner's choice like any other; naming one needs its GitHub preview first.
+        code_copy = str(current.get("GITHUB_REPO") or "").strip()
+        if code_copy and code_copy != str(old_settings.get("GITHUB_REPO") or "").strip():
+            return unsaved_error("Preview and confirm a GitHub code copy first: Settings › Accounts and keys, or "
+                                 "POST /api/settings/github-origin.", 409, code="github_origin_confirmation_required")
         from ouroboros.runtime_mode_policy import runtime_mode_at_least
         requested_runtime_mode = _norm_runtime_mode(current.get("OUROBOROS_RUNTIME_MODE"))
         runtime_authored = "OUROBOROS_RUNTIME_MODE" in body and runtime_mode_at_least(current_runtime_mode, "cyber_pro")
@@ -1406,16 +1429,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if runtime_changed:
             all_changed.append("OUROBOROS_RUNTIME_MODE")
 
-        # Snapshot BEFORE the save lands: only a task already started at that
-        # moment keeps the previous configuration. Measuring after the write
-        # would misreport a task that started in between (it re-reads the NEW
-        # settings in handle_task) as one that kept the old. Disclosed residual
-        # (adjudicated 2026-08-05): the opposite ms-interleaving exists too — a
-        # task that reads settings idle-side just before this save and flips
-        # busy just after it gets no warning; a silent miss in that window
-        # beats a false "keeps the old config" over a task that has the new.
-        # Linearizing properly would need a settings-generation handshake —
-        # machinery a warning string does not justify.
+        # Sample before the save so new readers are not told they kept the old settings. A task that reads just
+        # before the save and starts just after may miss the notice; a generation handshake would cost more than this warning.
         started_before_save = _has_started_agent_tasks()
         restart_settings = {key: value for key, value in current.items() if key not in unauthored} | fallback
         restart_settings[mode_key] = pending_runtime_mode
@@ -1425,19 +1440,22 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         network_error = _network_settings_error(request, current, old_settings, document=document, proposed=settings_to_save)
         if network_error is not None:
             return network_error
-        # Only an explicit Cyber context choice authors the pair; an unrelated save
-        # preserves omission and cannot change a running task's captured settings.
         authored_keys = tuple(key for key in ("OUROBOROS_SAFETY_MODE",) if key in all_changed)
-        # Presence in the request is the explicit choice, even when its value
-        # equals the environment/default. An unrelated merged save is not.
-        authored_keys += tuple(key for key in body if key in SAVED_CHOICE_SETTINGS)
+        # Author requested choices, including a blank, even when the effective value already matches.
+        authored_keys += tuple(key for key in body if key in SAVED_CHOICE_SETTINGS and (key != "GITHUB_REPO" or code_local))
         if runtime_mode_at_least(current_runtime_mode, "cyber_pro") and "OUROBOROS_CONTEXT_MODE" in body:
             authored_keys += tuple(_CONTEXT_MODE_KEYS)
+        if code_local:
+            settings_to_save.update(local_code_fields())
+            authored_keys += (GITHUB_LOCAL_REVISION,)
         receipt_choices = tuple(key for key in SUPERVISOR_AXES if key in body) if current_runtime_mode == "cyber_pro" else ()
         changes = _owner_write_settings(settings_to_save, authored_keys=authored_keys, boundary=boundary,
                                         expected_digest=digest, if_unchanged=body.get("if_unchanged"), unset=unset,
-                                        **({"receipt_choices": receipt_choices} if receipt_choices else {}))
+                                        **({"receipt_choices": receipt_choices} if receipt_choices else {}),
+                                        **({"commit_if_current": commit_local_code_choice} if code_local else {}))
         record_settings_change(request, changes)
+        if code_local:
+            _owner_audit(request, "github_origin", {"choice": "local_only"})
         from ouroboros.gateway.safety_settings import audit_safety_change
         audit_safety_change(request, old_effective_settings, current)
         carry_legacy_computers(current, old_settings)
@@ -1448,7 +1466,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
 
         boundary.at("hot-reload")
         side_effect_warnings = _apply_settings_save_side_effects(
-            request, current, old_effective_settings, all_changed)
+            request, current, old_effective_settings, code_copy_credential_effect_keys(body, unset, current, all_changed))
         boundary.at("post-save notices")
 
         # Tolerate stubbed side effects returning None (test harnesses).
@@ -1465,27 +1483,6 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         except Exception:
             pass
         warnings.extend(filter(None, [_network_exposure_warning(current)]))
-        _repo_slug = current.get("GITHUB_REPO", "")
-        _gh_token = current.get("GITHUB_TOKEN", "")
-        if _gh_token and any(k in all_changed for k in ("GITHUB_REPO", "GITHUB_TOKEN")):
-            boundary.at("GitHub remote configuration")
-            from supervisor.git_ops import configure_personal_remote
-            remote_ok, remote_msg, resolved_slug = configure_personal_remote(
-                _repo_slug,
-                _gh_token,
-                auto_fork=not bool(str(_repo_slug or "").strip()),
-                confirm_replace_origin=bool(body.get("GITHUB_REPLACE_ORIGIN_CONFIRMED")),
-            )
-            if not remote_ok:
-                log.warning("Remote configuration failed on settings save: %s", remote_msg)
-                warnings.append(f"Remote config failed: {remote_msg}")
-            elif resolved_slug and resolved_slug != _repo_slug:
-                current["GITHUB_REPO"] = resolved_slug
-                followup = _owner_update_settings(fields_on_saved_document({"GITHUB_REPO": resolved_slug}))
-                record_settings_change(request, followup)
-                changes = merged_changes(changes, followup)
-                boundary.receipt = settings_receipt(changes)
-                os.environ["GITHUB_REPO"] = resolved_slug
         warnings.extend(_retire_unsaved_engine_tunnels(old_effective_settings, current))  # a removed or re-pointed engine
         immediate_changed, next_task_changed = _effect_buckets(all_changed)
         # Owner decision (2026-08-05): the task-start snapshot boundary STAYS for reviewers, subagents, context and
@@ -1509,7 +1506,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             resp["ignored_keys"] = {k: _ENDPOINT_WRITERS.get(k, OWNER_SETTING_WRITERS.get(k, "its own endpoint")) for k in ignored}
         if agent_task_running:
             resp["agent_task_running"] = True
-        if not all_changed:
+        if not all_changed and not code_local:
             resp["no_changes"] = True
         restart_state = _build_restart_state(restart_settings)
         resp["restart_state"] = restart_state
@@ -1542,6 +1539,8 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             # the owner looking for changes that landed (BIBLE P1). This branch
             # comes FIRST so a post-commit lock refusal is not misread as one.
             return post_commit_failure_response(e, boundary)
+        if isinstance(e, LocalCodeChoiceFailure):
+            return e.response()
         if type(e) is SettingsPreconditionFailed and retry:
             return _api_settings_post_locked(request, original_body, retry=False)
         return settings_write_refusal(e) or unsaved_error(str(e), 400)

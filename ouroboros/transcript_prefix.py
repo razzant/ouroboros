@@ -61,7 +61,13 @@ ANSWER_KEY = "_prefix_answer"
 ANSWER_SEEN_KEY = "_prefix_answer_seen"
 #: Every seam that rewrote the view since the last answered request, in order (the stamps keep one per scope).
 ORIGINS_ATTR = "_transcript_prefix_origins"
+#: What a return from a cold sleep did with its answered start (``start_lease.rebind_kept``), until it is answered.
+START_LEASE_ATTR = "_transcript_prefix_start_lease"
 _ROUTES_KEPT = 4  # full records a checkpoint carries; an older route keeps its name and reads ``unrecorded``
+TOOLS_ENCODING = "t2:"  # the tag of ``tools_digest``'s encoding (``sent_tools``)
+#: How long after a request started its one-hour cache entries are counted on: the hour less what the next request may
+#: need to be prepared and dispatched (owner, 3 December 2026: a cold sleep under 55 minutes returns as a warm one).
+ENTRIES_KEPT_SEC = 55 * 60.0
 
 #: The observer's per-slot state a continuation checkpoint carries (``owner_wait``): the last
 #: sent digests, an unconsumed origin stamp, the rewrite count, a change already counted and the routes' records.
@@ -200,13 +206,69 @@ def message_digest(message: Mapping[str, Any]) -> str:
     return _sha(payload)
 
 
+def sent_tools(schemas: Any) -> bytes:
+    """``tools[]`` as a sender that sorts it puts it out, the one text a list's contracts are told apart by, before the
+    send and in its record (``llm_attempt._sent_start``): in name order, those a provider names itself last, each
+    schema's members in the order they stand in, without its outer cache mark. Where a sender keeps the order it is
+    handed, that order is ``sender_identity``'s."""
+    def place(schema: Mapping[str, Any]) -> tuple:
+        name = str((schema.get("function") or schema).get("name") or "")
+        return not name, name
+
+    rows = [{key: value for key, value in schema.items() if key != "cache_control"} for schema in schemas or ()]
+    return json.dumps(sorted(rows, key=place), ensure_ascii=False).encode("utf-8", "surrogatepass")
+
+
 def tools_digest(schemas: Any) -> str:
-    """Full schemas keyed by name; only the schema's top-level cache marker is ignored."""
-    rows = {}
-    for schema in schemas or ():
-        body = schema.get("function", schema)
-        rows[str(body.get("name") or "")] = {key: value for key, value in schema.items() if key != "cache_control"}
-    return _sha(rows)
+    """``sent_tools``'s digest, under its encoding's own tag (``same_tools`` reads a record in the encoding it has)."""
+    return TOOLS_ENCODING + hashlib.sha256(sent_tools(schemas)).hexdigest()
+
+
+def same_tools(recorded: Any, schemas: Any) -> bool:
+    """Whether a recorded list, whole or short (``_short``), is ``schemas`` in the encoding it was recorded in: a body
+    before ``TOOLS_ENCODING`` keyed whole schemas by name, so the first request after an update still tells its list."""
+    recorded = str(recorded or "")
+    digest = tools_digest(schemas) if recorded.startswith(TOOLS_ENCODING) else _sha({
+        str(schema.get("function", schema).get("name") or ""): {key: value for key, value in schema.items()
+                                                                if key != "cache_control"} for schema in schemas or ()})
+    return recorded in {digest, _short(digest)}
+
+
+# How a route's sender orders ``tools[]``, by its kind (``provider_models.parse_model_route``), as the code building its
+# payload does. By name: the Anthropic builder, every chat-completions or Responses body
+# (``openai_chat_dispatch.sanitize_function_tools``), and Claudexor (``llm_claudexor._wire_ordered_tools``). As handed:
+# GigaChat's ``functions`` (``LLMClient._gigachat_functions``) and the local lane (``llm_local``).
+NAME_ORDER_SENDERS = frozenset({"anthropic", "claudexor", "cloudru", "deepseek", "minimax", "openai",
+                                "openai-compatible", "openrouter", "zai"})
+HANDED_ORDER_SENDERS = frozenset({"gigachat", "local"})
+
+
+def sender_identity(slot: Any, route: str, tools: Any, use_local: Optional[bool] = None) -> str:
+    """What a route's sender makes of a tool list beyond its contracts (``sent_tools``), as a digest: the order it is
+    handed them in, where it keeps that order (``HANDED_ORDER_SENDERS``), and the search tool OpenRouter runs itself,
+    which OpenRouter's sender alone adds, with the settings it is sent with now (``llm_openai_compatible``).
+    ``use_local``: the lane the send takes, as the sender is given it; only a caller that states none reads the route's
+    `` (local)`` label (``provider_models.parse_model_route``). ``""`` where it cannot be told, and no start is then
+    kept on the route: a sender of neither kind, and a compatible server at a private address, whose own reads before
+    each send decide whether it goes to Ollama, which then decides by the model it reads whether the catalogue goes
+    (``llm_ollama._admit``, ``llm_ollama_wire.payload_for``)."""
+    try:
+        from ouroboros.llm_ollama import _discoverable
+        from ouroboros.llm_openai_compatible import _OpenAICompatibleLaneMixin
+        from ouroboros.llm_routing import resolve_target
+        from ouroboros.loop_budget import _server_web_allowed_by_task
+        from ouroboros.provider_models import parse_model_route
+
+        parts = parse_model_route(route, use_local=use_local)
+        if (not parts.valid or parts.kind not in NAME_ORDER_SENDERS | HANDED_ORDER_SENDERS
+                or parts.kind == "openai-compatible" and _discoverable(resolve_target(route))):
+            return ""
+        names = [str((schema.get("function") or schema).get("name") or "") for schema in tools or ()]
+        searched = names and parts.kind == "openrouter" and _server_web_allowed_by_task(slot)
+        server = _OpenAICompatibleLaneMixin._openrouter_main_web_search_tool() if searched else None
+        return _short(_sha([names if parts.kind in HANDED_ORDER_SENDERS else None, server]))
+    except Exception:  # a record of the send, never a condition of it
+        return ""
 
 
 def unsent_in_previous_send(slot: Any, message: Any) -> bool:
@@ -278,7 +340,7 @@ def observe_send(
         (i for i in range(min(len(previous), len(current))) if previous[i] != current[i]),
         None,
     )
-    if before_tools is not None and before_tools != current_tools:
+    if before_tools is not None and not same_tools(before_tools, tools):
         cause, index = "tools", 0
     elif index is None:
         if len(current) >= len(previous):
@@ -333,7 +395,7 @@ def departure(slot: Any, messages: Sequence[Mapping[str, Any]], tools: Any) -> O
     previous, before_tools = _baseline(slot)
     if not isinstance(previous, list):
         return 0, "no_baseline"
-    if before_tools is not None and tools_digest(tools) != before_tools:
+    if before_tools is not None and not same_tools(before_tools, tools):
         return 0, "tools"
     index = next((i for i, (old, message) in enumerate(zip(previous, messages))
                   if old != message_digest(message)), None)
@@ -360,6 +422,16 @@ def _system_block_name(message: Mapping[str, Any], index: int) -> str:
     return block_label(message, index, blocks[index], None)
 
 
+def route_key(model: Any, use_local: Any) -> str:
+    """The route a request is recorded under: a provider keeps one cache per model (``ROUTE_SENDS_ATTR``)."""
+    return str(model or "") + (" (local)" if use_local else "")
+
+
+def same_start(sent: Mapping[str, Any], system: Mapping[str, Any], tools: Any) -> bool:
+    """Whether ``sent``, a route's record, began with this tool list and this system row."""
+    return bool(sent.get("blocks")) and same_tools(sent.get("tools"), tools) and sent["blocks"] == _system_block_digests(system)
+
+
 def _route_record(messages: Sequence[Mapping[str, Any]], tools_identity: str, digests: Optional[List[str]] = None) -> dict:
     head = bool(messages) and str(messages[0].get("role") or "") == "system"
     later = digests[1 if head else 0:] if digests is not None else [message_digest(m) for m in messages[1 if head else 0:]]
@@ -380,9 +452,7 @@ def note_prefix_answer(usage: Any, response_usage: Any, model: Any, use_local: A
         return
     import time
 
-    count = _answer(usage)[0]
-    usage[ANSWER_KEY] = {"n": count + 1, "route": str(model or "") + (" (local)" if use_local else ""),
-                         "at": round(time.time(), 1)}
+    usage[ANSWER_KEY] = {"n": _answer(usage)[0] + 1, "route": route_key(model, use_local), "at": round(time.time(), 1)}
 
 
 def _answer(usage: Any) -> tuple:
@@ -403,11 +473,14 @@ def _promote(slot: Any, route: str, record: Mapping[str, Any], at: Any, carried:
     kept = getattr(slot, ROUTE_SENDS_ATTR, None)
     routes = {key: value for key, value in (kept if isinstance(kept, Mapping) else {}).items() if key != route}
     routes[route] = {"tools": record.get("tools"), "blocks": list(record.get("blocks") or ()),
-                     "messages": list(record.get("messages") or ()), "at": at}
+                     "messages": list(record.get("messages") or ()), "at": at, "sent_at": record.get("at"),
+                     "sender": record.get("sender")}
     for stale in [name for name, held in routes.items() if "messages" in held][:-_ROUTES_KEPT]:
         routes[stale] = {"dropped": True}  # its name stays: a later request on it has no base, and says so
     setattr(slot, ROUTE_SENDS_ATTR, routes)
     setattr(slot, LAST_ROUTE_ATTR, route)
+    if record.get("lease"):  # said once: by the first answered request after the return, never by an older candidate
+        setattr(slot, START_LEASE_ATTR, None)
     seams = getattr(slot, ORIGINS_ATTR, None)
     setattr(slot, ORIGINS_ATTR, list(seams[carried:]) if carried is not None and isinstance(seams, list) else [])
 
@@ -438,12 +511,12 @@ def _remember_route_send(slot: Any, messages: Sequence[Mapping[str, Any]], diges
         setattr(slot, ORIGINS_ATTR, [])  # a helper's answer on this slot: the candidate that waited was not answered
         return
     count, _route, at = _answer(usage)
-    _promote(slot, str(pending["route"]), record,
+    _promote(slot, str(pending["route"]), {**record, **{key: pending.get(key) for key in ("at", "lease", "sender")}},
              at if count > int(pending.get("seen") or 0) and at is not None else pending.get("at"))
 
 
 def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools: Any, route: str,
-                        now: Optional[float] = None, usage: Any = None) -> dict:
+                        now: Optional[float] = None, usage: Any = None, use_local: Optional[bool] = None) -> dict:
     """What the candidate does to its route's cached start, read from the host's own answered sends on that route.
 
     ``departs`` names the first place it differs from the last answered request on the same route, in the wire
@@ -452,15 +525,19 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
     count, the system row counted as ``prompt_prefix_break`` counts it), ``first`` (no answered request on this
     slot yet), ``route`` (answered requests, none on this route) or ``unrecorded`` (a slot restored from before
     this record existed, or a route whose record a checkpoint no longer carries). ``origins`` are the seams that
-    rewrote the view since the last answered request, in order, ``from_route`` the route of that request when it
+    rewrote the view since the last answered request, in order, ``start_lease`` what a return from a cold sleep did
+    with its answered start (``kept``, or why it captured the start again: ``start_lease.rebind_kept``), until it is
+    answered, ``from_route`` the route of that request when it
     was another one, ``base_at`` the epoch at which this route's last answered request was answered (its start was
     earlier: a reader measuring from it to an attempt's own dispatch gets at most the time between the two starts,
-    and a cache lifetime runs from a request's start). It is an observation of the AUTHORED
+    and a cache lifetime runs from a request's start); ``bare_retry`` a size-refused retry without room for another round,
+    which marks no row (``loop_messages.seal_refused_retry``). It is an observation of the AUTHORED
     prefix, by ``message_digest``'s identity (reasoning, outer whitespace and image detail are not in it), of what
     the host sent: it never says what the provider's cache did, and an ``append`` beside a large write is not a
     contradiction to resolve here; the attempt's measured counts are that fact. The candidate waits on the slot
     until an answer of its route makes it the base (``observe_send``, or the next measurement when the loop did not
-    accept that answer); a candidate never answered moves no base. A retry inside one call carries its call's fact."""
+    accept that answer); a candidate never answered moves no base. A retry inside one call carries its call's fact.
+    ``use_local`` is the send's lane, which its sender's record reads (``sender_identity``)."""
     if slot is None or not route:
         return {}
     import time
@@ -473,10 +550,10 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
     base = routes.get(route)
     fact: Dict[str, Any] = {}
     if isinstance(base, Mapping) and base.get("dropped"):
-        base, fact["departs"] = None, "unrecorded"
+        base, fact["departs"] = None, "unrecorded"  # its full record is gone
     elif not isinstance(base, Mapping):
         fact["departs"] = "route" if routes else ("unrecorded" if isinstance(_baseline(slot)[0], list) else "first")
-    elif base.get("tools") != record["tools"]:
+    elif not same_tools(base.get("tools"), tools):
         fact["departs"] = "tools"
     elif base.get("blocks") != record["blocks"]:
         old = base.get("blocks") or []
@@ -495,6 +572,8 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
     origins = list(dict.fromkeys(str(by) for by in (seams if isinstance(seams, list) else _stamps(slot).values()) if by))
     if origins:
         fact["origins"] = origins
+    if lease := getattr(slot, START_LEASE_ATTR, None):
+        fact["start_lease"] = str(lease)
     last = getattr(slot, LAST_ROUTE_ATTR, None)
     if last and last != route:
         fact["from_route"] = str(last)
@@ -502,8 +581,9 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
         fact["base_at"] = round(float(base["at"]), 1)
     # The answered request starts with this candidate (the send may add its own later rows, as its clock line);
     # ``seen`` tells a later answer from those before its measurement, ``seams`` how many seams it carries.
-    setattr(slot, PENDING_ROUTE_ATTR, {"route": route, "at": now, "seen": _answer(usage)[0],
-                                       "seams": len(seams) if isinstance(seams, list) else 0, **record})
+    setattr(slot, PENDING_ROUTE_ATTR, {"route": route, "at": now, "seen": _answer(usage)[0], "lease": lease,
+                                       "seams": len(seams) if isinstance(seams, list) else 0,
+                                       "sender": sender_identity(slot, route, tools, use_local), **record})
     return fact
 
 
@@ -517,7 +597,7 @@ def prefix_class(fact: Any, ttl: Any = "", dispatched_at: Any = None) -> tuple[s
     entry's lifetime. ``paused`` is arithmetic over recorded facts: from the answer of this route's previous
     request (``base_at``) to this attempt's own dispatch (``dispatched_at``, the row's) more than the lifetime
     ``ttl`` names, so that request's start was longer ago still; it says nothing of the provider's state, and
-    without a named lifetime or a dispatch time it is never derived. A row that carries no fact (written before
+    without a named lifetime or a dispatch time it is never derived. A row without a comparison (written before
     the record, or sent outside Main's own loop) is ``not_recorded``."""
     if not isinstance(fact, Mapping) or not fact.get("departs") or fact.get("departs") == "unrecorded":
         return "not_recorded", ""
@@ -547,9 +627,11 @@ def remember_attempt_prefix(ctx: Any, messages: Any = None) -> None:
     if slot is None or not isinstance(usage, dict):
         return
     try:
-        route = str(getattr(ctx, "active_model", "") or "") + (" (local)" if getattr(ctx, "active_use_local", False) else "")
+        local = bool(getattr(ctx, "active_use_local", False))
+        route = route_key(getattr(ctx, "active_model", ""), local)
         usage[ATTEMPT_PREFIX_KEY] = attempt_prefix_fact(slot, ctx.messages if messages is None else messages,
-                                                        getattr(ctx, "tool_schemas", None), route, usage=usage)
+                                                        getattr(ctx, "tool_schemas", None), route, usage=usage,
+                                                        use_local=local)
     except Exception:  # a record of the send, never a condition of it
         usage.pop(ATTEMPT_PREFIX_KEY, None)
         log.debug("attempt prefix fact unavailable", exc_info=True)
@@ -589,14 +671,14 @@ def refresh_attempt_prefix(physical: Any, usage: Any, model: Any, use_local: Any
     its fact was bound (a reply the loop retries), the retry extends that answered request, dated by its answer."""
     try:
         count, route, at = _answer(usage)
-        current = str(model or "") + (" (local)" if use_local else "")
-        if (getattr(physical, "prefix", None) is None or not isinstance(usage, dict) or at is None or route != current
-                or count <= int(usage.get(ANSWER_SEEN_KEY) or 0)):
+        if (getattr(physical, "prefix", None) is None or not isinstance(usage, dict) or at is None
+                or route != route_key(model, use_local) or count <= int(usage.get(ANSWER_SEEN_KEY) or 0)):
             return physical
         from dataclasses import replace
 
         usage[ANSWER_SEEN_KEY] = count
-        return replace(physical, prefix={"departs": "append", "base_at": at})
+        return replace(physical, prefix={"departs": "append", "base_at": at, **{
+            key: physical.prefix[key] for key in ("bare_retry",) if key in physical.prefix}})
     except Exception:  # a record of the send, never a condition of it
         log.debug("attempt prefix refresh unavailable", exc_info=True)
         return physical
@@ -844,6 +926,31 @@ def count_accepted_send(slot: Any, messages: list, tools: Any, *, round_idx: int
     logs = getattr(slot, "drive_logs", None)
     logs = logs() if callable(logs) else (Path(slot.drive_root) / "logs" if getattr(slot, "drive_root", None) else None)
     _emit_checkpoint_event(getattr(slot, "event_queue", None), task_id, logs, fact)
+
+
+def count_processed_send(ctx: Any, *, adopted: bool = False) -> None:
+    """The next request departs from the last one its provider read, whether or not a usable reply came of it.
+
+    An empty or output-limited reply is written to the cache and charged like any other. With the request before it
+    as the base, the same change reads as new once more, and a seam that works where a request departs rewrites rows
+    the provider has just been paid to read. Only the send's identity moves here: what a usable reply alone proves
+    (memory shown, a one-time offer spent) stays with ``loop._record_transcript_prefix``. An unknown outcome, a
+    candidate nobody answered and another route's answer move nothing. A walk's trial keeps what it sent until the
+    walk adopts its route (``adopted``); a route the walk leaves moves nothing."""
+    slot, usage = ctx.tools._ctx, ctx.accumulated_usage
+    if adopted:
+        sent = getattr(ctx, "_read_request", None)
+    else:
+        pending, (count, route, _at) = getattr(slot, PENDING_ROUTE_ATTR, None), _answer(usage)
+        if not isinstance(pending, Mapping) or count <= int(pending.get("seen") or 0) or route != pending.get("route"):
+            return
+        sent = list(ctx.messages), list(ctx.tool_schemas or ())  # before a rebind or a notice touches the rows
+        if getattr(ctx, "fallback_source", None) is not None:
+            ctx._read_request = sent
+            return
+    if sent:
+        count_accepted_send(slot, *sent, round_idx=ctx.round_idx, usage=usage)
+        usage.pop(_PENDING_KEY, None)  # this request carried the change; a later answer's counts are not its measure
 
 
 @functools.lru_cache(maxsize=1)

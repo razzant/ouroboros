@@ -6,7 +6,7 @@ Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
 from __future__ import annotations
 
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
-from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY
+from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY, size_refusal
 from ouroboros.config import runtime_setting
 
 import copy
@@ -237,7 +237,8 @@ def _record_owner_directive(
     author's words beside them, carried with the row, never counted as my human's.
     ``carried``: words that reached this run unaddressed (a relayed quote, a drafted objective's
     corpus, a place event), kept but owing no reply. One source is one row (the same id or owner
-    message); my human's direct delivery of words first carried makes that row owed.
+    message); my human's direct delivery of words first carried makes that row owed, and the row
+    keeps where a later copy's source proved its words end (``proved_words``).
     """
     if ctx is None:
         return
@@ -262,6 +263,8 @@ def _record_owner_directive(
                 known.pop("carried", None)
                 if direct_kind and known.get("source") == "owner_mailbox":
                     known["mail_kind"] = direct_kind
+            from ouroboros.delegated_owner_projection import proved_words
+            known.update(proved_words(known, words if isinstance(words, str) else content, origin or {}))
             return
         if isinstance(known, dict) and ((stable_id and str(known.get("msg_id") or "") == stable_id) or (
                 client and str(known.get("client_message_id") or "") == client
@@ -380,6 +383,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
     from ouroboros.answer_facts import answer_source, card_input, unrecorded_entry_input
+    from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, door_words
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.owner_quiz import late_answer_ref, late_answer_owner_text
     from ouroboros.owner_continue import ROW_IDS, verified_delivery
@@ -407,7 +411,11 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
     # the host's; the owner's exact words ride ``owner_corpus``).
     if isinstance(author, dict) and author.get("kind") in {"task", "continuation"}:
         from ouroboros.safety_evidence import trusted_mail_kind
-        for index, row in enumerate(metadata.get("owner_corpus") or []):
+        from ouroboros.delegated_owner_projection import continuation_line, with_cited_events
+        records = (metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", None)
+                   or getattr(ctx, "drive_root", None))
+        for index, row in enumerate(with_cited_events(metadata.get("owner_corpus") or [],
+                                                      continuation_line(records, metadata))):
             if isinstance(row, dict) and (row.get("source") in OWNER_SOURCES or row.get("source") in {PLACE_CONFIRMED, SCHEDULE_TEXT}):
                 # Continue seeded its original in slot zero, with the address on the task: named by its source as
                 # recorded, then read as the host reads it (a form whose typing went unrecorded is data).
@@ -420,7 +428,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
                 _loop()._record_owner_directive(
                     ctx, source=str(row["source"]), content=row.get("content"), words=row.get("words"),
                     msg_id=str(row.get("msg_id") or ""),
-                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, "ts", "received", "basis", "cited") if row.get(key)},
+                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, COPY_EVENT, COPY_WORDS, "ts", "received", "basis", "cited") if row.get(key)},
                             **({"mail_kind": mail_kind} if mail_kind else {}),
                             **({"delivered": delivered} if (delivered := verified_delivery(row)) else {})},
                     reply_to=row.get("reply_to") if isinstance(row.get("reply_to"), dict) else None, carried=True,
@@ -463,19 +471,23 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
                 content = ""
             elif snapshot.get("attachments") and isinstance(metadata.get("origin_message_text"), str):
                 content = metadata["origin_message_text"]
-            _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text",
-                                            content=content,
-                                            origin=({"row_sha256": metadata["origin_message_ref"]["row_sha256"]}
-                                                    if stamped and (metadata.get("origin_message_ref") or {}).get("row_sha256") else None),
+            door = metadata.get("origin_message_ref") or {}  # its hash proves where my human's words end in the content
+            _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text", content=content,
+                                            origin={"row_sha256": door["row_sha256"], **door_words(door, content)}
+                                            if stamped and door.get("row_sha256") else None,
                                             attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()
 
 
 def owner_source_sha256(ctx: Any) -> str:
-    """Address the retained exact owner corpus, independently of its meaning."""
+    """Address the retained exact owner corpus, independently of its meaning and of how a work order shows a copy."""
+    from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS
+
     rows = getattr(ctx, "_owner_directives", [])
-    return hashlib.sha256(json.dumps(rows if isinstance(rows, list) else [], ensure_ascii=False, sort_keys=True,
+    rows = [{k: v for k, v in row.items() if k not in (COPY_EVENT, COPY_WORDS)} if isinstance(row, dict) else row
+            for row in (rows if isinstance(rows, list) else [])]
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
 
 
@@ -1226,8 +1238,9 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     due = quota if pending is None else quota_part(ctx)[0]  # an unsent row's part is current when nothing more is due
     if tuple(usage.get("_context_facts_key") or ()) == key and visible and due is None:  # a due quota part is sent
         return refused_added
-    if pending is not None:
-        del ctx.messages[pending]  # before the measure and the superseded count this line states
+    if pending is not None:  # before the measure and the superseded count this line states
+        if "cache_control" in ctx.messages.pop(pending):  # a recovery sealed it: the mark goes to a row that is sent
+            _loop().seal_task_transcript(ctx.messages)
     measured = False
     if plan is not None:
         try:
@@ -1257,3 +1270,57 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     usage["_context_facts_key"] = key
     usage["_context_facts_line"] = line
     return True
+
+
+def seal_refused_retry(ctx: Any, disposition: Any) -> None:
+    """Where a size-refused round's retry marks its transcript, decided once its rows are final; any other request
+    keeps the mark its seal placed.
+
+    Its long tail is worth cache entries with the room of one more round left in the window
+    (``REFUSED_RETRY_ROOM_TOKENS``, ``_refused_retry_room``), and on a fallback's route until it refuses by size itself
+    (the round's latest size refusal names its route): the mark then stands before this round's facts row, as an ordinary
+    seal's does, and where a refused candidate already carried that row, it stays where the round's seal placed it, never
+    on the row's clock and money. Without that room the next request is most likely cut again, and an hour's write, twice
+    the price of plain input, is never read; an unknown window proves no room. The retry then marks no row and buys no
+    entry of its own (the builder leaves the end of the system part unmarked too): reading one its route's last request
+    wrote would take proof of the account, options, bytes and tier it was written under, for a rare and small saving.
+    Its rows keep the form its marked requests gave them (``bare_retry`` in its attempt's prefix fact).
+    """
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
+    from ouroboros.transcript_prefix import ATTEMPT_PREFIX_KEY
+
+    usage, measurement = ctx.accumulated_usage, getattr(disposition, "measurement", None)
+    if usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx:
+        return
+    end, refusal = _unsent_facts_row(ctx.messages, usage, ctx.round_idx), size_refusal(usage, ctx.round_idx) or {}
+    own = refusal.get("route_fp") and refusal["route_fp"] == getattr(measurement, "route_fp", None)
+    room = _refused_retry_room(ctx, measurement, refusal if own or not refusal.get("route_fp") else {})
+    if (getattr(ctx, "fallback_source", None) is None or own) and (room is None or room < REFUSED_RETRY_ROOM_TOKENS):
+        end = 0
+        if isinstance(fact := usage.get(ATTEMPT_PREFIX_KEY), dict):
+            fact["bare_retry"] = True
+    elif end is None:  # its facts row went out already: the mark the round's seal placed stays
+        return
+    for row in ctx.messages:
+        row.pop("cache_control", None)
+    _loop().seal_task_transcript(ctx.messages[:end])
+
+
+def _refused_retry_room(ctx: Any, measurement: Any, refusal: Dict[str, Any]) -> Optional[int]:
+    """The input a size-refused round's retry leaves before its route would refuse again, None for an unknown window.
+
+    What the route's own refusal just said (``remember_size_refusal``) outranks a wider record: the endpoint serving this
+    round may take less than another one took, and may count more tokens in the same bytes than the route's density says.
+    A provider's refusal that names no limit leaves the window unknown: it may refuse below a size it once took."""
+    import math
+
+    from ouroboros.send_clock import pending_clock_row_tokens
+
+    usable = getattr(getattr(measurement, "window_record", None), "usable", None)
+    if usable is None or refusal and refusal.get("basis") not in {"known_window_prediction", "exact_local_count"} and (
+            "input_limit" not in refusal):
+        return None
+    counted = math.ceil(int(getattr(measurement, "raw_input_tokens", 0) or 0) * float(refusal.get("density") or 0))
+    return min(usable, refusal.get("input_limit", usable)) - max(measurement.estimated_input_tokens, counted) - (
+        pending_clock_row_tokens(getattr(ctx.tools._ctx, "task_metadata", None), task_type=ctx.task_type))  # added after it

@@ -921,14 +921,15 @@ def test_an_ended_authors_late_plan_replies_become_one_mark_each_on_their_own_le
     raw = json.loads(read_actor_source_bytes(h.drive, s1["reply_ref"]["task_id"], s1["reply_ref"]["ref"]))
     assert raw["objections"] == [{"id": "o1", "text": "Add the rollback step."}], "the ledger's exact reply"
     text = first["text"]
-    assert "Plan council reply from m/a (seat s1) to ask a1 on plan revision 1" in text
+    assert "Plan council reply from s1 (model not reported; requested m/a) to ask a1 on plan revision 1" in text
     assert "advice for whoever continues this work, not a verdict; it holds nothing." in text
     assert "Prose: The rollback path is missing." in text and "- objection o1: Add the rollback step." in text
     assert "PASS" not in text and "FAIL" not in text
     transport.release("m/b")
     _until(lambda: len(_plan_marks(h.drive)) == 2)
     second = next(mark for mark in _plan_marks(h.drive) if mark["id"] != first["id"])
-    assert "(seat s2)" in second["text"] and "objection" not in second["text"]
+    assert "Plan council reply from s2 (model not reported; requested m/b) to ask a1 on plan revision 1" in second["text"]
+    assert "objection" not in second["text"]
     before = plan_record_now(h)
     record = plan_ask.collect_pending(None, before, state_root=h.drive, task_id=PLAN_TASK)  # a repeat
     assert len(_plan_marks(h.drive)) == 2 and [m["id"] for m in _plan_marks(h.drive)].count(first["id"]) == 1
@@ -966,8 +967,8 @@ def test_a_late_reply_reaches_its_rooms_next_view_and_consciousness_and_no_other
     transport.release("m/a")
     [mark] = _until(lambda: _plan_marks(h.drive))
     room = room_text(h.drive)
-    assert SECTION in room and "Plan council reply from m/a (seat s1)" in room and f"release_ids=['{mark['id']}']" in room
-    assert "Plan council reply from m/a" in room_text(h.drive, {"id": "wake1", "chat_id": 1, "metadata": WAKE})
+    assert SECTION in room and "Plan council reply from s1 (model not reported; requested m/a)" in room and f"release_ids=['{mark['id']}']" in room
+    assert "Plan council reply from s1 (model not reported; requested m/a)" in room_text(h.drive, {"id": "wake1", "chat_id": 1, "metadata": WAKE})
     other = room_text(h.drive, {"id": "alpha-turn", "chat_id": council.rooms["alpha"]})
     assert "Plan council reply" not in other
 
@@ -1098,7 +1099,7 @@ def test_a_late_plan_reply_is_told_in_its_own_terms_never_as_a_verdict(harness, 
     store_head, reviewed, head, *rest = mark["text"].splitlines()
     assert store_head.startswith(f"Late plan review of task {PLAN_TASK}") and reviewed.startswith("Reviewed: ask_id=a1;")
     assert reviewed.endswith("seat_id=s1") and "plan_revision=1" in reviewed
-    assert head.startswith("Plan council reply from m/a (seat s1) to ask a1 on plan revision 1, recorded after its task ended")
+    assert head.startswith("Plan council reply from s1 (model not reported; requested m/a) to ask a1 on plan revision 1, recorded after its task ended")
     assert "not a verdict; it holds nothing." in head and rest == lines
     assert all(word not in mark["text"] for word in ("PASS", "FAIL", "approved", "rejected"))
     # The list and the waiting count tell it in the same terms: advice, never an unperformed review with no findings.

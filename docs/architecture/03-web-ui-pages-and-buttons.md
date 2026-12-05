@@ -98,7 +98,7 @@ Child cards key on task id and collapse by default; parents keep lineage, never 
 
 #### Reviews projection
 
-Card `Reviews` keeps skill, plan, result and repository-review authorities distinct from lifecycle and enforcement. Skill/plan appear live; terminal `review_projection` carries five newest ledger records (`review_records_omitted` alone creates no row). §4 routes serve paged history and saved Read text without regeneration. `review_opinions.js`, `review_record_card.js`, `review_dom_patch.js` and `review_presentation.js` render keyed rows without synthesizing a task verdict or second state machine (`plan_record` stays authority; DESIGN "Reviews inside task cards"). `review_reference` routes to bound Project, else caller chat, else hidden partition, never default Main.
+Card `Reviews` keeps skill, plan, result and repository-review authorities distinct from lifecycle and enforcement. Skill/plan appear live; terminal `review_projection` carries five newest ledger records (`review_records_omitted` alone creates no row). §4 routes serve paged history and saved Read text without regeneration. `review_opinions.js`, `review_record_card.js`, `review_dom_patch.js` and `review_presentation.js` render keyed rows without synthesizing a task verdict or second state machine (`plan_record` stays authority; DESIGN "Reviews inside task cards"). Plan rows, Read and Record facts use `plan_record_presentation.js` for reply identity, not the requested model. If an earlier event moves the mounted card, `review_dom_patch.js` restores the scroll offsets of its open facts boxes. `review_reference` routes to bound Project, else caller chat, else hidden partition, never default Main.
 
 #### Card cost
 

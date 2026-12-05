@@ -293,6 +293,11 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
         return unsaved_error(str(exc), 400, code="chat_model_invalid")
     if refusal := _scope_refusal(body, project_id):
         return unsaved_error(refusal, 400, code="chat_model_invalid")
+    if not project_id:
+        try:  # the Main chat's own text holds the pair, or nothing is written (``main_chat_route_setting``)
+            main_chat_route_setting(choice)
+        except ValueError as exc:
+            return unsaved_error(str(exc), 400, code="chat_model_invalid")
     with settings_document_mutation():
         if project_id:
             try:  # its own model on a server engine: the owner's consent lands in this same room write
@@ -389,7 +394,9 @@ def _write_main_chat(request: Request | None, key: str, value: str, origin: dict
 
 
 def write_main_chat_model(request: Request | None, choice: dict, *, origin: dict | None = None) -> tuple[dict, dict]:
-    """Save the model new work in the Main chat starts on, which a new room copies; Main's reference follows Main.
+    """Save the model new work in the Main chat starts on, which a new room starts on unless its start set one (while
+    it follows Main, the room takes Main's route then: ``composer_cognition.new_room_choice``); Main's reference
+    follows Main.
     The composer's capsule and a cited ``switch_model(scope="new")`` share this writer. ``(previous, saved)``."""
     current = normalize_model_choice(choice)
     held = _write_main_chat(request, MAIN_CHAT_MODEL_KEY, main_chat_route_setting(current), origin)

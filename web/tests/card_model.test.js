@@ -10,6 +10,7 @@ import { APPLIED_WORDS, basisWords, causeWords, closeCardModel, disposeCardModel
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { applyCardWorkViews, emptyWorkState, reconcileWorkState } from '../modules/work_status.js';
+import { confirmRecipients } from '../modules/recipient_disclosure.js';
 import { modelSheetOutline, modelSheetRows, stubDocument } from './composer_controls_fixture.js';
 
 const ASTRA = 'claudexor::codex=gpt-6-astra';
@@ -27,8 +28,10 @@ const CATALOG = {
 };
 const flush = async () => { for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
-/* One card's meta line as chat_activity.js leaves it, with everything the fact's acts reach injected. */
-function card({ recents = [route(GLM)], pins = [], answer = null, catalog = CATALOG, settings = {}, processing = null, follow = true } = {}) {
+/* One card's meta line as chat_activity.js leaves it, with everything the fact's acts reach injected. `answer` is the
+   endpoint's reply (a function: per act); `confirm` answers the shared recipients dialog in place of the page's. */
+function card({ recents = [route(GLM)], pins = [], answer = null, catalog = CATALOG, settings = {}, processing = null, follow = true,
+    confirm = null } = {}) {
     const doc = stubDocument();
     doc.body = doc.createElement('body');
     const meta = doc.createElement('div');
@@ -67,14 +70,14 @@ function card({ recents = [route(GLM)], pins = [], answer = null, catalog = CATA
         } });
     const unfollow = follow ? followCardCatalogue({ store, records, viewport: (write) => write() }) : () => {};
     const deps = {
-        store, coarse: () => false, place: () => ({ reposition() {}, destroy() {} }),
+        store, coarse: () => false, place: () => ({ reposition() {}, destroy() {} }), ...(confirm ? { confirm } : {}),
         toast: (message, tone) => toasts.push([message, tone]),
         rerender: (seen) => rerenders.push(seen),
         act: async (taskId, requestId, act) => {
             calls.push([taskId, act]);
             ids.push(requestId);
             assert.ok(requestId, 'every act carries a request id');
-            const said = await reply.value;
+            const said = await (typeof reply.value === 'function' ? reply.value(act) : reply.value);
             if (said instanceof Error) throw said;
             if (said) return said;
             // The endpoint's own answers: a tier act's is the work's tier, every other act's its new fact.
@@ -127,9 +130,9 @@ test('the words of a fact follow its basis; a follower says nothing beside its m
     const words = (basis, extra) => leadView(lead(GLM, basis, extra)).why;
     assert.equal(words('main'), '');
     assert.equal(words('room'), 'this room\'s model');
-    // A room's model nobody chose there (a new room copies the Main chat's) is told apart from a choice made in it.
-    assert.equal(words('room', { copied: true }), 'copied from Main');
-    assert.equal(words('owner', { copied: true }), words('owner'), 'only a room\'s model is a copy');
+    // A room's model its owner did not choose there (the one the room started with) is told apart from their choice.
+    assert.equal(words('room', { copied: true }), 'this room\'s initial model');
+    assert.equal(words('owner', { copied: true }), words('owner'), 'only a room\'s model is an initial one');
     assert.equal(words('owner'), 'you chose it');
     assert.equal(words('owner_words'), 'you asked for it');
     assert.equal(words('owner_press'), 'you pressed this option');
@@ -459,6 +462,11 @@ test('the fact is a button where the server offers the model control and plain t
     assert.equal(c.fact().getAttribute('aria-label'), 'This work\'s model: glm-5.3, OpenRouter, you chose it');
     assert.equal(c.said('why'), 'you chose it');
     assert.equal(c.part().dataset.basis, 'own');
+    // A room's model nobody chose there is said as its initial one, to a screen reader as on the line.
+    c.paint({ lead: lead(GLM, 'room', { copied: true }) });
+    assert.equal(c.fact().getAttribute('aria-label'), 'This work\'s model: glm-5.3, OpenRouter, this room\'s initial model');
+    assert.equal(c.said('why'), 'this room\'s initial model');
+    c.paint({ lead: lead(GLM, 'owner') });
     c.paint({ lead: lead(GLM, 'owner'), target: '' });
     assert.equal(c.fact().tagName, 'SPAN', 'without the control it is text');
     assert.equal(c.fact().listeners.size, 0, 'and nothing to press');
@@ -581,6 +589,69 @@ test('a pick sets this work\'s model, Main\'s row follows Main, and the answer s
     assert.deepEqual([c.calls.length, c.popup()], [3, null]);
 });
 
+test('the route a work is on, on a server engine, chosen again is sent: the server asks this work\'s own answer, which rides the same act', async () => {
+    // A work in a room keeps the room's model, never the room's answer, and a wait for that answer names this card. The
+    // route it is on, pressed again, is a set: the server's preview is answered in the shared dialog and the answer is
+    // sent once with the same act, which makes the route this work's own choice, as any set does. Cancel sends nothing
+    // more. The same local or key route again is no act.
+    const VPS = 'claudexor@vps::codex=gpt-6-astra';
+    const FINGERPRINT = 'f'.repeat(32);
+    const asked = [];
+    const press = { value: true };
+    const shown = stubDocument();
+    const c = card({ recents: [route(VPS), route(GLM)], confirm: (preview) => confirmRecipients({ preview, doc: shown,
+        confirmLabel: 'Confirm and switch', dialog: async (options) => {
+            const content = shown.createElement('section');
+            options.content.mount(content);
+            asked.push([options.confirmLabel, content.querySelector('.recipient-send-name')?.textContent]);
+            return press.value;
+        } }) });
+    const unconfirmed = Object.assign(new Error('Not confirmed for this work. Nothing changed.'), { status: 409,
+        body: { ok: false, reason_code: 'remote_recipient_unconfirmed', recipients: { needed: true, fingerprint: FINGERPRINT,
+            recipients: [{ engine: 'vps', label: 'vps', source: 'codex', store: 'store-vps',
+                sends: [{ scope: 'work', role: 'lead', model: VPS, carries: 'This work\'s conversation' }] }] } } });
+    c.reply.value = (act) => (act.recipient_confirmation ? { ok: true, task_id: 't1', applied: 'next_step', lead: lead(VPS, 'owner') }
+        : unconfirmed);
+    c.paint({ lead: lead(VPS, 'room', { copied: true }) });
+    c.fact().click();
+    await flush();
+    await c.take(`route|${VPS}`);
+    await flush();
+    const set = { action: 'set', model: VPS, use_local: false };
+    assert.deepEqual(c.calls, [['t1', set], ['t1', { ...set, recipient_confirmation: { fingerprint: FINGERPRINT } }]]);
+    assert.deepEqual(asked, [['Confirm and switch', 'This work · This work']], 'the shared dialog, for this work alone');
+    assert.deepEqual([c.toasts, c.popup(), c.said('why')], [[[APPLIED_WORDS.next_step, 'ok']], null, 'you chose it']);
+    // Cancelled: one refused set, nothing more; the card says what it said before and closes nothing itself (on the
+    // page the dialog takes the focus, which closes the floating sheet as any press outside it does).
+    press.value = false;
+    c.paint({ lead: lead(VPS, 'room', { copied: true }) });
+    c.fact().click();
+    await flush();
+    await c.take(`route|${VPS}`);
+    await flush();
+    assert.deepEqual([c.calls.length, c.calls.at(-1), c.toasts.length, c.said('why')], [3, ['t1', set], 1, 'this room\'s initial model']);
+    assert.ok(c.popup(), 'a decline closes nothing by itself');
+    c.fact().click();  // closed by its control
+    // An already confirmed route, chosen again: one set the server accepts as it is.
+    c.reply.value = null;
+    c.paint({ lead: lead(VPS, 'room') });
+    c.fact().click();
+    await flush();
+    await c.take(`route|${VPS}`);
+    await flush();
+    assert.deepEqual([c.calls.length, c.calls.at(-1), c.said('why')], [4, ['t1', set], 'you chose it']);
+    // A key route and the local lane, chosen again: no act, the sheet closes.
+    for (const own of [route(GLM), route('qwen3-8b-q4_k_m.gguf', true)]) {
+        const plain = card({ recents: [own] });
+        plain.paint({ lead: lead(own.model, 'owner', { use_local: own.use_local }) });
+        plain.fact().click();
+        await flush();
+        await plain.take(`${own.use_local ? 'local' : 'route'}|${own.model}`);
+        await flush();
+        assert.deepEqual([plain.calls, plain.popup()], [[], null], own.model);
+    }
+});
+
 test('a pending switch is this work\'s choice in its sheet, and the route still serving cancels it before the next step', async () => {
     const c = card({ recents: [route(GLM), route(OPUS)] });
     const title = () => c.popup().querySelector('.card-model-pop-words').textContent;
@@ -696,6 +767,8 @@ test('a cause is said in the wait card\'s words where it has them, as its code w
     assert.equal(causeWords('quota_exhausted'), 'Waiting for quota');
     assert.equal(causeWords('auth_error'), 'Sign-in required');
     assert.equal(causeWords('connection_unavailable'), 'Key unavailable');
+    // No card waits for a server engine this computer may not send to yet: that cause has words of its own.
+    assert.equal(causeWords('remote_scope_unconfirmed'), 'Sending to the server engine is not confirmed here');
     assert.equal(causeWords('provider_transient'), 'provider_transient', 'a code this page has no words for is shown as it is');
     assert.equal(causeWords('configured fallback'), '', 'the amber line already says "fallback from Settings"');
     assert.equal(causeWords('switch_model'), '', 'the card already says "Ouroboros switched to it"');

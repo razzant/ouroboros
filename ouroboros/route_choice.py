@@ -447,7 +447,7 @@ def lead_snapshot(value: Any) -> Optional[dict]:
     if source in CITED_LEAD_SOURCES and isinstance(value.get("cited"), str) and value["cited"]:
         carrier["cited"] = value["cited"]
     if source == "room" and value.get("copied") is True:
-        carrier["copied"] = True  # the Main chat's model as the room took it at registration: nobody chose it there
+        carrier["copied"] = True  # the model the room started with: its owner did not choose it there
     return carrier
 
 
@@ -525,6 +525,25 @@ def task_lead(metadata: Any) -> Optional[dict]:
     return carrier if carrier and carrier["source"] != "main" else None
 
 
+#: An uncited start refused where my human's model choice binds (``control_models.start_choice``, ``start_refusal``).
+BINDING_REFUSAL = "Your human's model choice for {where} binds. Cite their words to change it for this work."
+
+
+def start_refusal(task: Mapping, room: Mapping | None) -> str:
+    """An uncited start's own refusal, judged again on the room row its fresh admission commits under Q: the start
+    named a model where no choice of my human's bound it (``mind``) or the one the room only began with (``room``), and
+    they may have chosen another there since, before or during its promotion, in a room another admission registered
+    or in the one the promotion did. "" in Main, where their choice does not bind, or where it binds that very model."""
+    from ouroboros.composer_cognition import model_choice_binds, project_model_choice
+
+    lead = lead_snapshot((task.get("metadata") or {}).get(LEAD_KEY)) if isinstance(task.get("metadata"), Mapping) else None
+    if room is None or lead is None or lead["source"] not in ("mind", "room") or not model_choice_binds(room):
+        return ""
+    chosen = project_model_choice(room)
+    return "" if (chosen["model"], chosen["use_local"]) == (lead["model"], lead["use_local"]) else BINDING_REFUSAL.format(
+        where="this room")
+
+
 def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
                  admitted: bool = False, settings: Mapping | None = None) -> None:
     """Stamp new owner roots once, from the canonical room, never an execution copy.
@@ -600,7 +619,7 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
         return
     if lead:
         metadata[LEAD_KEY] = ({"source": "room", "model": choice["model"], "use_local": choice["use_local"],
-                               **({"copied": True} if copied else {})}  # a copy is the room's, never called a choice
+                               **({"copied": True} if copied else {})}  # the room's, never called its owner's choice
                               if choice["kind"] == "model" else {"source": "main"})
     if tier:
         # The room's own tier, once: a later change of the room reaches only work admitted after it.
@@ -670,7 +689,8 @@ def new_work_carriers(assigned: Any) -> dict:
     choice = assigned.get("model_choice") if isinstance(assigned, Mapping) else None
     if not isinstance(choice, Mapping):
         return {}
-    lead = lead_snapshot({"source": "room", **choice}) if choice.get("kind") == "model" else {"source": "main"}
+    lead = (lead_snapshot({"source": "room", **choice, "copied": assigned.get("model_choice_copied")})
+            if choice.get("kind") == "model" else {"source": "main"})
     if lead is None:
         return {}
     tier = processing_snapshot({"source": "room", "tier": assigned.get("processing_choice"),

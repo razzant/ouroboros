@@ -177,6 +177,8 @@ def memory_facts(plan, mode, messages=()):
     snapshot = memory_snapshot(plan)
     if snapshot is None:
         return ""
+    if (told := getattr(plan.projection(mode), "memory_line", None)) is not None:
+        return _unseen(told, messages)  # a start sent again after a sleep: the measures of the capture it was drawn from
     if snapshot.spec.role in DELEGATED_FOCUS_ROLES:
         return _unseen(registry_fact(snapshot).removeprefix("; "), messages)
     receipt = plan.projection(mode).memory_facts or {}
@@ -443,11 +445,13 @@ def remember_size_refusal(ctx, refused, *, measured):
     that very request (``book``, as its own measurement counted it); only the host's known-window prediction before
     sending also keeps the window its admission judged (``capacity``), the one decomposition ``required_book_fact``
     subtracts from: a request the host sent was admitted with its book, and an exact local count is not in the units
-    of the book's estimate."""
+    of the book's estimate. A provider's own refusal keeps the input it takes beside the reply (``input_limit``) and its
+    count per token of the host's estimate (``density``), where it states them: this round's retry is sized by them."""
     import math
 
-    from ouroboros.size_refusal import for_usage
     from ouroboros.context_anchor import _anchor_model_key
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+    from ouroboros.size_refusal import for_usage, refusal_measure
 
     usage, plan = ctx.accumulated_usage, getattr(ctx, "context_fit_plan", None)
     physical = getattr(refused, "physical_context", None)
@@ -479,6 +483,10 @@ def remember_size_refusal(ctx, refused, *, measured):
         slot["reply_limit"] = int(getattr(refused, "max_completion_tokens", 0) or 0)
     elif measured and usage.get("_context_window"):
         slot["window"] = dict(usage["_context_window"])  # the projection this request was sized against
+    if basis not in {"known_window_prediction", "exact_local_count"}:  # the provider's own words, not the host's count
+        limit, reply, size = refusal_measure(usage, slot["reserve"])  # an input stated, or a total less its reply
+        slot.update({**({"input_limit": max(0, limit - min(reply, MAIN_REPLY_RESERVE_TOKENS))} if limit else {}),
+                     **({"density": size / sent} if size and sent else {})})
     if own and physical.required_book_tokens:  # that request's own book, never a later measure of its route
         slot["book"] = int(physical.required_book_tokens)
         if basis == "known_window_prediction" and tokens and getattr(refused, "capacity_total_tokens", None):

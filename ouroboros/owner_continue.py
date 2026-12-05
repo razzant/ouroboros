@@ -36,6 +36,8 @@ from ouroboros.answer_facts import (card_input, card_reference_view, has_living_
                                    submission_evidence_lines, unrecorded_entry_input, unrecorded_form_key)
 from ouroboros.api_continuation import accepted_api_opening, valid_api
 from ouroboros.chat_uploads import answer_evidence, stored_refs
+from ouroboros.delegated_owner_projection import (COPY_EVENT, COPY_WORDS, continuation_line, copy_facts, copy_fields,
+                                                 finish_spans, remember_span, with_cited_events)
 from ouroboros.owner_quiz import late_answer_owner_text, secret_outcome_block
 from ouroboros.owner_source import (_retained_start_quote as _retained_start_quote, start_answer as _start_answer,
                                     start_answer_source as _start_answer_source, start_citations as _start_citations)
@@ -762,7 +764,8 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
                 attached.append(entry)
             if same and kind in OWNER_SOURCE_KINDS and msg_id:
                 agreed.setdefault(msg_id, entry["_exact_row"])  # identity evidence even when there are no staged files
-                fill(msg_id, mail_kind=mailbox_mail_kind(entry, living))
+                copied = {} if living else copy_fields(entry)  # the event its source's hash proves, for a row listed before
+                fill(msg_id, mail_kind=mailbox_mail_kind(entry, living), copied=copied)
             continue
         if msg_id:
             exact[msg_id] = entry["_exact_row"]  # a late answer's frame, or an earlier rendering, is proven against it
@@ -771,6 +774,7 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
                    "content": str(entry.get("text") or ""), "msg_id": msg_id,
                    "ts": str(entry.get("ts") or ""), "exact_row": entry["_exact_row"],
                    **({"received": str(entry["ts"])} if entry.get("ts") else {}), **(living or {})}
+            row.update({} if living else copy_fields(entry))
             if mail_kind := mailbox_mail_kind(entry, living, source=row["source"]):
                 row["mail_kind"] = mail_kind
             if target := row.get("reply_to") or reply_target(root, entry.get("reply_reference")):  # the message these words reply to
@@ -929,7 +933,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
         later.append(item)
         later_by_id.update(dict.fromkeys(filter(None, ids), (item, raw)))
 
-    def fill(identity: str, delivery: str = "", *, mail_kind: Any = "", delivered: Any = None) -> None:
+    def fill(identity: str, delivery: str = "", *, mail_kind: Any = "", delivered: Any = None, copied: Any = None) -> None:
         """A repeat of a listed message (``named``) shows beside the listed row what only it kept, never touching that
         row's words, source, identity or the bytes a successor's quotes are built on: the kind a mailbox entry's writer
         recorded (trusted for the row's source), or, as ``delivered``, the chat row an already-delivered copy verified
@@ -939,6 +943,8 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
         row, _raw = found
         if (kind := trusted_mail_kind(mail_kind, source=row.get("source"))) and not row.get("mail_kind"):
             row["mail_kind"] = kind
+        if copied and not row.get("row_sha256") and not row.get(COPY_EVENT):  # a line listed it before COPY_EVENT existed
+            row.update(copied)  # the event and the length of the same words, as ``same`` held (``copy_facts``)
         if delivered and not row.get("row_sha256") and "delivered" not in row and all(
                 str(row.get(key) or "") in ("", str(delivered.get(key) or "")) for key in ("chat_id", "client_message_id")):
             row["delivered"] = dict(delivered)
@@ -1026,10 +1032,12 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
             if (same := named(identity, words, owner, row, raw=raw)) is not None or not identity and words in texts[owner] and not door:
                 if same and owner and row.get("row_sha256"):  # a delivered copy verified its chat row: shown, never adopted
                     fill(identity, msg_id, delivered={key: row[key] for key in DELIVERED_KEYS if row.get(key)})
+                elif same and owner and row.get(COPY_EVENT):  # the event this pass proved for the row a line listed
+                    fill(identity, msg_id, copied=copy_facts(row))
                 continue
             texts[owner].add(words)
             if owner:
-                ids = {key: row[key] for key in (*ROW_IDS[1:], "ts", "received", "reply_to", "attachments", "carried", "delivered") if row.get(key)}
+                ids = {key: row[key] for key in (*ROW_IDS[1:], COPY_EVENT, COPY_WORDS, "ts", "received", "reply_to", "attachments", "carried", "delivered") if row.get(key)}
                 # An answer to the predecessor's own card reads that card from its own record.
                 card = (answered_card(quizzes.get(ids.get("quiz_id", "")), text)
                         if source in CARD_ANSWER_SOURCES and ids.get("source_task_id") == task_id else None)
@@ -1048,7 +1056,8 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
 
     # The start's own corpus (``metadata.owner_corpus``, which the producer persisted) keeps
     # the owner words this root began with even when no terminal corpus was captured.
-    corpus_pass(container(metadata, "owner_corpus", list, "start_owner_corpus_malformed"),
+    corpus_pass(with_cited_events(container(metadata, "owner_corpus", list, "start_owner_corpus_malformed"),
+                                  continuation_line(root, metadata)),  # an older cite's event, while its line proves it
                 "start_owner_corpus_row_malformed", carried=True)
     rows, drives, live_by_drive, owner_held, unread_held, unread_complete = _predecessor_mail(
         root, task_id, result, container, gaps)
@@ -1197,7 +1206,7 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
             source = row.get("source") or "owner_mailbox"
             mail_kind = trusted_mail_kind(row.get("mail_kind"), source=source)
             rows.append({"source": source, "content": row["content"],  # a card wins
-                         **{key: row[key] for key in (*ROW_IDS, "ts", "received", "reply_to", "attachments", "carried", "basis", "cited", "delivered") if row.get(key)},
+                         **{key: row[key] for key in (*ROW_IDS, COPY_EVENT, COPY_WORDS, "ts", "received", "reply_to", "attachments", "carried", "basis", "cited", "delivered") if row.get(key)},
                          **({"mail_kind": mail_kind} if mail_kind else {}),
                          **({"reply_to": card} if card else {}),
                          **{key: row[key] for key in ("words",) if key in row}})  # exact, even empty
@@ -1274,7 +1283,8 @@ def recorded_system_checkout(result: Dict[str, Any]) -> Dict[str, str]:
 def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any], *,
                     deadline_at: str = "", authority_source: Optional[Dict[str, Any]] = None,
                     checkout: Optional[Dict[str, str]] = None, successor_task_id: str = "",
-                    drive_mode: str = "", stop_note: str = "", tree_note: str = "", work_name_open: bool = False) -> str:
+                    drive_mode: str = "", stop_note: str = "", tree_note: str = "", work_name_open: bool = False,
+                    owner_word_spans: Optional[list] = None) -> str:
     """The successor's first message: host-authored FACTS, the owner's words verbatim.
 
     It frames nothing as a decision: the model judges whether and how to go on and asks the owner in this
@@ -1352,6 +1362,7 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
             lines += ["", wording]
         else:
             lines += ["", "Owner's original instruction (verbatim):", str(wording)]
+            remember_span(owner_word_spans, lines, {**(original.get("origin_message_ref") or {}), **original}, wording)
     elif original and original.get("content") == "":
         lines += ["", "The owner opened this work with a file and wrote no words."]
     if original:
@@ -1418,7 +1429,7 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
             if isinstance(row.get("card"), dict):
                 lines.extend(_card_lines(row))
             else:
-                text = row["content"]
+                text, prefix = row["content"], f"- {_later_time(row)} "
                 if _host_notice(row):
                     text = "Host record: " + text
                 elif row.get("source") == OWNER_PRESS:
@@ -1427,7 +1438,8 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
                     text = "Mail of an unrecorded kind (my human's words or the host's record of an act of theirs): " + text
                 elif has_notice and text:
                     text = "Owner words (verbatim): " + text
-                lines.append(f"- {_later_time(row)} {text}")
+                lines.append(prefix + text)
+                remember_span(owner_word_spans, lines, row, row["content"], prefix + text.removesuffix(row["content"]))
             lines.extend(submission_evidence_lines(row))
     confirmed = [row for row in sources.get("confirmed_place") or [] if isinstance(row, dict) and row.get("content")]
     if confirmed:  # my human's words are never shortened to a count or a pointer
@@ -1458,7 +1470,10 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
         lines += ["", "This work has no subject name of its own yet. With your first update_focus, also pass work_name: "
                       "a short name for what the work is about that stays as it continues, not its status; the "
                       "tool's answer says whether it was taken."]
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    if owner_word_spans is not None:
+        finish_spans(owner_word_spans, lines, text)
+    return text
 
 
 def claim_on_predecessor(drive_root: Any, predecessor_task_id: str, nonce: str, binding: Dict[str, Any],

@@ -77,8 +77,8 @@ def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes:
 def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name: str = "",
                          origin: dict, basis: dict, running: Any, pending: Any,
                          initiated_by: str = "mind", automatic_name: bool = False,
-                         naming_refusal: str = "", adopt_work_room: bool = False) -> dict:
-    """The mind and owner button share this binding-first placement transaction."""
+                         naming_refusal: str = "", adopt_work_room: bool = False, settings: dict | None = None) -> dict:
+    """The mind and owner button share this binding-first placement transaction. ``settings``: ``create_project``'s."""
     from ouroboros.projects_registry import origin_claim_lock
     from ouroboros.project_lease import mark_task_project
     from supervisor.queue import _queue_lock, persist_queue_snapshot
@@ -99,7 +99,8 @@ def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name
                 naming_refusal = getattr(exc, "reason", "project_name_source_unavailable")
         with _queue_lock:
             project, binding, bound, renamed, pid = _place(drive_root, task_id, project_id, name, origin, basis,
-                                                          initiated_by, automatic_name, naming_refusal, episodes)
+                                                          initiated_by, automatic_name, naming_refusal, episodes,
+                                                          settings)
             # Only PENDING rows can acquire a new lease on their next assignment.
             if mark_task_project(running, pending, task_id, pid, authority="binding", project=project):
                 try:
@@ -125,7 +126,8 @@ def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name
             "handoff_receipt": receipt, "handoff_id": handoff_identity(pid, task_id, origin.get("ref"))}
 
 
-def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, automatic_name, naming_refusal, episodes):
+def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, automatic_name, naming_refusal, episodes,
+           settings):
     """The exact room and binding transaction under the placement and queue locks."""
     from ouroboros.projects_registry import (
         _validated_origin, bind_task_to_project, create_project, get_project, project_chat_id,
@@ -157,7 +159,7 @@ def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, a
             from ouroboros.project_admission import ProjectAdmissionError
 
             raise ProjectAdmissionError(naming_refusal, NAMING_REFUSALS.get(naming_refusal, naming_refusal))
-        project = create_project(drive_root, pid, name=name, origin=initiated_by, admission_basis=basis)
+        project = create_project(drive_root, pid, name=name, origin=initiated_by, admission_basis=basis, settings=settings)
         if basis["project"] is None:
             basis = project_admission_basis(pid, project)
     binding = bind_task_to_project(drive_root, task_id, pid, project.get("chat_id"), origin=origin,

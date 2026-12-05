@@ -49,7 +49,8 @@ def build_review_projection(
         state.attempts, canonical_root, drive_root_path, reader_task_id)
     if predecessor_rows or predecessor_ids:
         state.attempts = _with_predecessor_attempts(state.attempts, predecessor_rows, predecessor_ids)
-    repo_filter = repo_key or (make_repo_key(repo_dir_path) if repo_dir_path is not None else None)
+    checkout_key = make_repo_key(repo_dir_path) if repo_dir_path is not None else None
+    repo_filter = repo_key or checkout_key
     tool_filter = tool_name or None
     task_filter = task_id or None
     attempts = state.filter_attempts(
@@ -70,16 +71,20 @@ def build_review_projection(
                     and (predecessor_gap or selected_attempt.task_id in predecessor_unread))
     # Without a preflight look nothing is fresh or stale: a stale marker no look precedes
     # was written by the retired advisory lane and stays history in the file (owner decision).
-    stale_from_edit, effective_status, stale_ts, stale_reason, marker = False, "none", None, None, {}
-    look = _preflight_look(state, drive_root_path, repo_dir_path, repo_filter or "")
+    stale_from_edit, effective_status, stale_ts, stale_reason = False, "none", None, None
+    # The look is read where the ledger lives (the canonical root), the markers on this drive.
+    matching_checkout = repo_dir_path if repo_filter == checkout_key else None
+    # ``marker`` invalidated this checkout's look, never another scope's newer one.
+    look, marker = _preflight_look(state, pathlib.Path(canonical_root or drive_root_path), matching_checkout,
+                                   repo_filter or "")
     if look is not None:
         # The author's preflight is the checkout's look (D5-002): a
         # marker written before the look does not stale it; a worktree that moved
         # since the look does, with the editor named when a mutation was recorded.
         stale_from_edit = bool(look["stale_from_edit"])
         effective_status = "unknown" if look.get("unreadable") else "stale" if stale_from_edit else "fresh"
-        # The marker that invalidated this checkout's look, never another scope's newer one.
-        marker = state.stale_marker(repo_filter or "", str(look.get("ts") or "")) if look["marked"] else {}
+        if look.get("freshness_gap") and not stale_from_edit:
+            effective_status = "unknown"
         stale_ts = marker["ts"] if marker else ("now (worktree moved)" if look["tree_moved"] else None)
         stale_reason = marker["reason"] if marker else (_TREE_MOVED_REASON if look["tree_moved"] else None)
     try:
@@ -206,25 +211,31 @@ def with_canonical_change_attempts(attempts: List[Any], canonical_root: Any, dri
 _TREE_MOVED_REASON = "The worktree no longer matches the tree the preflight read."
 
 
-def _preflight_look(state: Any, drive_root: pathlib.Path, repo_dir: pathlib.Path | None, repo_key: str) -> Dict[str, Any] | None:
-    """The checkout's newest preflight look (a ``surface=preflight`` ledger record)
-    and whether the worktree moved since it: by the stale marker a recorded mutation
-    wrote after the look, or by the live tree against the tree the record bound.
-    ``None`` when the checkout has no look; a tree that cannot be read compares as
-    unmoved (the marker still speaks). A look that cannot be read is named
-    (``unreadable``), never read as no look: the checkout's marker still speaks."""
+def _preflight_look(state: Any, ledger_root: pathlib.Path, repo_dir: pathlib.Path | None,
+                    repo_key: str) -> Tuple[Dict[str, Any] | None, Dict[str, str]]:
+    """The checkout's newest preflight look (a ``surface=preflight`` ledger record that
+    answered, ``review_state.current_look``) and the marker that staled it (``{}`` when none
+    did). The worktree moved since the look by the stale marker a recorded mutation wrote
+    after its input was read (``review_state.look_marker``), or, for a ``worktree`` look, by
+    the live tree against the tree it read. An ``index`` or ``base..head`` look read another
+    tree, so a live worktree that differs from it shows no movement and leaves freshness
+    unknown. ``None`` when the checkout has no look; a tree that cannot be read leaves
+    freshness unknown unless a marker establishes an edit. A look that
+    cannot be read is named (``unreadable``), never read as no look: the checkout's
+    marker still speaks. A later wave that was refused, is still open or answered
+    nothing is no look and leaves the last answered one in place."""
     try:
-        from ouroboros.review_ledger import latest_preflight_record
+        from ouroboros.review_state import current_look, look_marker, look_time
 
-        record = latest_preflight_record(drive_root, repo_key=repo_key)
+        record = current_look(ledger_root, repo_key)
     except Exception as exc:
-        marked = bool(state.stale_marker(repo_key))
-        return {"unreadable": f"{type(exc).__name__}: {exc}", "marked": marked, "tree_moved": False,
-                "stale_from_edit": marked}
+        marker = state.stale_marker(repo_key)
+        return {"unreadable": f"{type(exc).__name__}: {exc}", "marked": bool(marker), "tree_moved": False,
+                "stale_from_edit": bool(marker)}, marker
     if not record:
-        return None
-    look_ts = str(record.get("ts") or "")
-    recorded_tree = str((record.get("subject") or {}).get("tree_sha") or "")
+        return None, {}
+    subject = record.get("subject") or {}
+    recorded_tree, kind = str(subject.get("tree_sha") or ""), str(subject.get("kind") or "")
     current_tree = ""
     if repo_dir is not None and recorded_tree:
         try:
@@ -233,20 +244,28 @@ def _preflight_look(state: Any, drive_root: pathlib.Path, repo_dir: pathlib.Path
             current_tree, _error = worktree_snapshot_tree("HEAD", cwd=str(repo_dir))
         except Exception:
             current_tree = ""
-    marked = bool(state.marker_postdates(look_ts, repo_key))
-    tree_moved = bool(current_tree and current_tree != recorded_tree)
+    marker, gap = look_marker(state, repo_key, record)
+    marker = {} if gap else marker  # an undated look no marker postdates: unknown, never stale by an earlier edit
+    if not (recorded_tree and current_tree):
+        gap = gap or "worktree comparison unavailable"
+    differs = bool(current_tree and current_tree != recorded_tree)
+    tree_moved = differs and kind == "worktree"
+    if differs and not tree_moved:
+        gap = gap or (f"the live worktree is not the {kind} tree this look read" if kind else
+                      "the live worktree is not the tree this look read, whose kind is not recorded")
     rows = [row for row in (record.get("rows") or []) if isinstance(row, dict)]
     return {
         "record_id": str(record.get("record_id") or ""),
-        "ts": look_ts,
+        "ts": look_time(record),
+        **({"freshness_gap": gap} if gap else {}),
         "state": str(record.get("state") or ""),
         "aggregate": str((record.get("verdict") or {}).get("aggregate") or ""),
         "reviewer": str(rows[0].get("seat_id") or "") if rows else "",
         "tree_sha": recorded_tree[:12],
-        "marked": marked,
+        "marked": bool(marker),
         "tree_moved": tree_moved,
-        "stale_from_edit": marked or tree_moved,
-    }
+        "stale_from_edit": bool(marker) or tree_moved,
+    }, marker
 
 
 def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, include_raw: bool = False) -> Dict[str, Any]:
