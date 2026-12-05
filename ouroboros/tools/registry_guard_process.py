@@ -266,3 +266,141 @@ def _run_shell_post_checks(
                 meta_updates={"workspace_git_refs_changed": True},
             )
     return typed if typed is not None else text
+
+
+_WORKTREE_MUTATING_TOOLS = frozenset({
+    "vcs_pull_ff", "vcs_restore", "vcs_revert", "vcs_rollback",
+    "integrate_subagent_patch", "integrate_delegated_patch",
+    "cherry_pick_pr_commits", "stage_adaptations", "stage_pr_merge", "skill_exec",
+})
+
+
+def _record_safety_outcome(
+    ctx: Any,
+    tool_name: str,
+    args: Dict[str, Any],
+    outcome: str | ToolResult,
+    *,
+    resolved_binding: Any = None,
+    early_error: Any = None,
+    mutates_worktree: bool = False,
+    handler_entered: bool = False,
+) -> None:
+    """Record confirmed post-execution tool effects into the per-work safety session ledger.
+
+    File mutations are recorded ONLY for paths confirmed written by the handler outcome
+    (including per-target partial writes via ``meta["changed_paths"]``); omitted paths or
+    partial batches lacking ``changed_paths`` latch the dirty flag so ``pytest`` routes
+    through the Supervisor. Refused or ``completed_no_effect`` calls leave prior evidence
+    untouched. Worktree-mutating VCS/integration/skill tools also latch the dirty flag.
+    """
+    try:
+        from collections.abc import Mapping
+
+        from ouroboros.safety import _redact_secrets_in_text
+        from ouroboros.safety_gates import PROCESS_LEDGER_TOOLS, WRITE_CONDITIONAL_TOOLS
+        from ouroboros.safety_ledger import mark_work_hooks_dirty, record_safety_work_fact
+        from ouroboros.secret_masking import configured_secret_values
+
+        is_tracked = (
+            tool_name in WRITE_CONDITIONAL_TOOLS
+            or tool_name == "read_file"
+            or tool_name in PROCESS_LEDGER_TOOLS
+            or mutates_worktree
+            or tool_name in _WORKTREE_MUTATING_TOOLS
+        )
+        if not is_tracked:
+            return
+        if isinstance(outcome, ToolResult):
+            status, code, raw_meta, outcome_text = outcome.status, outcome.code, outcome.meta, str(outcome.text or "")
+        else:
+            # Classify legacy text without double-invoking LegacyTextResultAdapter.from_text.
+            from ouroboros.tools.tool_result import _classify_legacy_text
+
+            outcome_text = str(outcome or "")
+            status, code, raw_meta = _classify_legacy_text(outcome_text)
+        meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+        # Lazy snapshot: avoid settings disk I/O on read_file, no-op writes, or benign commands.
+        snap_cache: list[tuple[str, ...]] = []
+
+        def redact_fn(text: str) -> str:
+            if not snap_cache:
+                snap_cache.append(configured_secret_values())
+            return _redact_secrets_in_text(text, configured_secrets=snap_cache[0], for_process=True)
+
+        if tool_name in WRITE_CONDITIONAL_TOOLS:
+            changed = meta.get("changed_paths")
+            omitted = int(meta.get("changed_paths_omitted") or 0)
+            resolved_root = str(meta.get("resolved_root") or "")
+            if meta.get("operation_outcome") == "completed_no_effect" and not changed and not omitted:
+                return
+            versions = meta.get("changed_versions")
+            deleted_paths = [
+                str(changed[i]) for i, ver in enumerate(versions)
+                if i < len(changed) and ver == "deleted"
+            ] if (isinstance(changed, list) and isinstance(versions, list)) else []
+            if omitted > 0:
+                # Preserve only explicitly confirmed changed_paths; never infer omitted writes.
+                record_safety_work_fact(
+                    ctx, tool_name, args,
+                    resolved_binding=resolved_binding, redact_fn=redact_fn,
+                    changed_paths=changed if isinstance(changed, list) else [],
+                    deleted_paths=deleted_paths, omitted_paths_count=omitted, resolved_root=resolved_root,
+                )
+            elif isinstance(changed, list) and changed:
+                record_safety_work_fact(
+                    ctx, tool_name, args,
+                    resolved_binding=resolved_binding, redact_fn=redact_fn,
+                    changed_paths=changed, deleted_paths=deleted_paths, resolved_root=resolved_root,
+                )
+            elif (early_error is None or handler_entered) and "changed_paths" not in meta:
+                if early_error is None and status == "ok":
+                    record_safety_work_fact(
+                        ctx, tool_name, args,
+                        resolved_binding=resolved_binding, redact_fn=redact_fn,
+                    )
+                elif (
+                    (handler_entered and early_error is not None)
+                    or "WRITE_FILE_BATCH_PARTIAL_FAILURE" in outcome_text
+                    or "OK: wrote " in outcome_text
+                    or (status != "blocked" and code != "TOOL_ARG_ERROR")
+                ):
+                    record_safety_work_fact(
+                        ctx, tool_name, args,
+                        resolved_binding=resolved_binding, redact_fn=redact_fn,
+                        omitted_paths_count=1,
+                    )
+            return
+
+        if tool_name == "read_file":
+            if early_error is None and status == "ok":
+                record_safety_work_fact(
+                    ctx, tool_name, args,
+                    resolved_binding=resolved_binding, redact_fn=redact_fn,
+                )
+            return
+
+        if tool_name in PROCESS_LEDGER_TOOLS:
+            if status != "blocked" and code != "TOOL_ARG_ERROR" and meta.get("operation_outcome") != "completed_no_effect":
+                record_safety_work_fact(
+                    ctx, tool_name, args,
+                    resolved_binding=resolved_binding, redact_fn=redact_fn,
+                )
+            return
+
+        if (mutates_worktree or tool_name in _WORKTREE_MUTATING_TOOLS) and (
+            status != "blocked" and code != "TOOL_ARG_ERROR" and meta.get("operation_outcome") != "completed_no_effect"
+        ):
+            mark_work_hooks_dirty(ctx)
+    except Exception:
+        # Fail closed on ledger recording error: latch test hooks so pytest routes through Supervisor.
+        try:
+            from ouroboros.safety_gates import PROCESS_LEDGER_TOOLS as _pt
+            from ouroboros.safety_gates import WRITE_CONDITIONAL_TOOLS as _wt
+            from ouroboros.safety_ledger import mark_work_hooks_dirty
+
+            if tool_name in _wt or tool_name in _pt or mutates_worktree or tool_name in _WORKTREE_MUTATING_TOOLS:
+                mark_work_hooks_dirty(ctx)
+        except Exception:
+            pass
+        return

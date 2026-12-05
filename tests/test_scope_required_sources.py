@@ -69,6 +69,9 @@ def test_only_protected_contract_and_prompt_paths_are_owed_in_full(tmp_path):
     owed = {row["path"]: row["disposition"] for row in rows}
     assert owed == {
         "ouroboros/safety.py": "modified",
+        "ouroboros/safety_gates.py": "family",
+        "ouroboros/safety_ledger.py": "family",
+        "ouroboros/secret_masking.py": "family",
         "prompts/SYSTEM.md": "modified",
         "ouroboros/contracts/tool_abi.py": "added",
     }

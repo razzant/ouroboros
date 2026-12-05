@@ -231,7 +231,7 @@ ouroboros/ — agent core and shared runtime (§6)
   skill_mcp.py — skill-declared MCP binding
   safety.py — Safety Supervisor call/policy (§6 Safety Supervisor outcomes)
   safety_config.py — work/consciousness coverage, checker, migration (§7)
-  safety_records.py, safety_evidence.py — verdict accounting, `tell_owner_over_flag`; evidence diet, row authorship, prompt fitting and size-hold causes
+  safety_records.py, safety_evidence.py, safety_gates.py, safety_ledger.py — verdict accounting, `tell_owner_over_flag`; evidence diet, row authorship, prompt fitting and size-hold causes; shell/write gate predicates and nonce framing; post-execution per-work session ledger
   ouroboros/gateway/safety_settings.py — owner Safety level/rules/checker endpoints (§4; §7)
   consciousness.py, consciousness_wake.py, consciousness_observation_views.py, consciousness_standing.py, consciousness_transitions.py, consciousness_view.py, consciousness_hold.py, consciousness_clock.py, own_time_seed.py — background alarm, wake input, its proved-copy and moved-work event views, what stands in it, accepted transition chain, `wake_task_metadata`, read-only view, held wake, named times and zones, `wake`-claiming seed (§6 Background consciousness)
   consciousness_authority.py, consciousness_allowance.py — autonomy ceilings (`observe`/`act`/`full`), rolling 24h allowance (§6 Background consciousness and Evolution)

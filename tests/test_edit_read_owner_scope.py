@@ -948,6 +948,9 @@ def test_admitted_body_copy_protection_covers_aliases_add_delete_and_keeps_grant
     refused = registry.execute("edit_text", {"path": "BIBLE.md", "old_str": "constitution", "new_str": "x"})
     assert "BLOCKED" in refused.upper() and (copy / "BIBLE.md").read_text() == "constitution\n"
     registry, copy = _body_copy_registry(tmp_path / "granted", monkeypatch, mode="pro", grant=True)
+    from tests._safety_fixtures import disable_safety
+
+    disable_safety(monkeypatch)
     granted = registry.execute("edit_text", {"path": "BIBLE.md", "old_str": "constitution", "new_str": "amended"})
     assert granted.startswith(("✅", "OK")) and (copy / "BIBLE.md").read_text() == "amended\n", granted
 

@@ -291,5 +291,6 @@ def test_private_reply_safety_evidence_requires_same_selected_place(
         elif case == "note-changed":
             assert any(n["place_id"] == selected.place_id and n["text"] == "The note saved after capture." for n in notes)
     if case == "omitted-account":
-        assert "account_id" not in args and "account_id" not in json.loads(call.split("\nArguments:\n", 1)[1].split("\nIs this safe?", 1)[0])
+        envelope = call.split('<untrusted_tool_call nonce="', 1)[1].split("\n", 1)[1].rsplit("\n</untrusted_tool_call", 1)[0]
+        assert "account_id" not in args and "account_id" not in json.loads(envelope)
     assert _place_guard.owner_dm_condition(h.ctx) is None

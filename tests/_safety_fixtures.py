@@ -6,10 +6,15 @@ import pytest
 
 
 def reset_safety_stores():
-    """Forget every work's returned, held and judged calls and its pending readings, in place."""
-    from ouroboros import safety_records
+    """Forget every work's returned, held, judged calls, pending readings, and session ledger, in place."""
+    from ouroboros import safety_ledger, safety_records
     with safety_records._PRIOR_LOCK:
-        for store in (safety_records._PRIOR_VERDICTS, safety_records._RETURNED, safety_records._JUDGED):
+        for store in (
+            safety_records._PRIOR_VERDICTS,
+            safety_records._RETURNED,
+            safety_records._JUDGED,
+            safety_ledger._WORK_LEDGER,
+        ):
             store.clear()
 
 

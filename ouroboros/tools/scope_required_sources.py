@@ -31,7 +31,7 @@ from ouroboros.runtime_mode_policy import (
 # Manifest policy identity. It rides the commit gate's review-contract
 # fingerprint, so a change to what a scope reviewer is owed lapses recorded
 # free-replay authority instead of surviving it.
-SCOPE_REQUIRED_SOURCES_POLICY = "v4"
+SCOPE_REQUIRED_SOURCES_POLICY = "v5"
 
 # The logical root every row addresses — ``read_file``'s own default root, so a
 # reviewer that opens a required source without naming a root already matches.
@@ -53,6 +53,10 @@ PROMPT_PATH_PREFIX = "prompts/"
 _DERIVED_FAMILIES: Tuple[frozenset, ...] = (
     GIT_OPS_FAMILY_PATHS,
     frozenset(path for path in SAFETY_CRITICAL_PATHS if path.startswith("ouroboros/tools/")),
+    frozenset(
+        path for path in SAFETY_CRITICAL_PATHS
+        if path in {"ouroboros/safety.py", "ouroboros/safety_gates.py", "ouroboros/safety_ledger.py", "ouroboros/secret_masking.py"}
+    ),
 )
 
 # Wire fields are declared once, in Python. The browser still carries the

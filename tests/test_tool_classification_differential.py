@@ -750,6 +750,15 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # #3981 control_storage._read_refusal: a task outside what the caller may read is refused before anything is read
     # or proposed. The bare line is a policy denial like every ACCESS_BLOCKED publication; the retired pair never saw it.
     "ACCESS_BLOCKED": (True, "blocked"),
+    # process_facts.py `secret_files_from_settings`: new markers after the retired golden source.
+    # Remote/Docker executor refusal publishes native CAPABILITY_UNAVAILABLE; temp-file OSError publishes native
+    # TOOL_ERROR; a standalone cleanup-failure marker classifies as an error through the legacy `_FAILED` rule
+    # (in live runs it trails the tool's own result, as OUTPUT_CAPTURE_FAILED above).
+    "SECRET_FILES_UNAVAILABLE": (True, "unavailable"),
+    "native:CAPABILITY_UNAVAILABLE:SECRET_FILES_UNAVAILABLE": (True, "unavailable"),
+    "SECRET_FILE_ERROR": (True, "error"),
+    "native:TOOL_ERROR:SECRET_FILE_ERROR": (True, "error"),
+    "SECRET_FILE_CLEANUP_FAILED": (True, "error"),
 }
 
 

@@ -193,9 +193,12 @@ def browser_request_block_reason(
     if mode_has_unrestricted_agency(runtime_mode):
         return ""
     if any(predicate(request) for predicate in (
-        _is_context_mode_owner_post, _is_effort_range_owner_post,
-        _is_safety_mode_owner_post, _is_owner_skill_attest_post, _is_owner_settings_self_elevation_post,
-        _is_model_wait_owner_post, _is_model_owner_post, _is_remote_engine_owner_post, _is_code_copy_owner_post,
+        _is_owner_api_write,
+        _is_remote_engine_owner_post,
+        _is_model_owner_post,
+        _is_model_wait_owner_post,
+        _is_owner_settings_self_elevation_post,
+        _is_code_copy_owner_post,
     )) and runtime_service_kind(request.url, ctx):
         return "BROWSER_OWNER_CONTROL_BLOCKED: this operation belongs to the owner"
     return ""
@@ -278,50 +281,70 @@ def _readable_body(request: Any) -> Any:
 
 
 
-def _is_model_owner_post(request: Any) -> bool:
+def _decoded_request_path(request: Any) -> str:
+    """Double-unquoted, slash-collapsed, dot-segment-normalized request path without trailing slash."""
+    import posixpath
     import urllib.parse
 
-    path = urllib.parse.unquote(urllib.parse.unquote(urlparse(str(request.url or "")).path)).rstrip("/")
+    raw = urllib.parse.unquote(urllib.parse.unquote(urlparse(str(request.url or "")).path))
+    cleaned = re.sub(r"/+", "/", raw.replace("\\", "/"))
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return norm.rstrip("/")
+
+
+def _is_owner_api_write(request: Any) -> bool:
+    """Any non-read browser request to ``/api/owner`` or ``/api/owner/*`` belongs to the owner."""
+    try:
+        method = str(request.method or "").strip().upper()
+        if method in {"GET", "HEAD", "OPTIONS"}:
+            return False
+        path = _decoded_request_path(request).lower()
+    except Exception:
+        return False
+    return path == "/api/owner" or path.startswith("/api/owner/")
+
+
+def _is_model_owner_post(request: Any) -> bool:
+    try:
+        path = _decoded_request_path(request).lower()
+        method = str(request.method or "").strip().upper()
+    except Exception:
+        return False
     parts = path.split("/")
-    return str(request.method or "").upper() == "POST" and (path in {"/api/owner/chat-model", "/api/owner/chat-processing"} or (
+    return method == "POST" and (path in {"/api/owner/chat-model", "/api/owner/chat-processing"} or (
         len(parts) == 5 and parts[1:3] == ["api", "tasks"] and bool(parts[3]) and parts[4] == "model"))
 
 
 def _is_context_mode_owner_post(request: Any) -> bool:
     try:
-        parsed = urlparse(str(request.url or ""))
-        method = str(request.method or "").upper()
+        method = str(request.method or "").strip().upper()
+        path = _decoded_request_path(request).lower()
     except Exception:
         return False
-    return method == "POST" and parsed.path.rstrip("/") == "/api/owner/context-mode"
-
+    return method == "POST" and path == "/api/owner/context-mode"
 
 
 def _is_effort_range_owner_post(request: Any) -> bool:
     """POST to the owner effort-range endpoint (the chat composer's control), decoded like safety-mode."""
-    import urllib.parse
-
     try:
-        parsed = urlparse(str(request.url or ""))
-        method = str(request.method or "").upper()
+        method = str(request.method or "").strip().upper()
+        path = _decoded_request_path(request).lower()
     except Exception:
         return False
-    path = urllib.parse.unquote(urllib.parse.unquote(parsed.path)).rstrip("/")
     return method == "POST" and path == "/api/owner/effort-range"
 
 
 def _is_safety_mode_owner_post(request: Any) -> bool:
-    """POST to the owner safety-mode endpoint — decoded, so a percent-encoded
-    path cannot slip past (the broad ``**/api/owner/**`` route registration
-    feeds RAW URLs here; Starlette decodes server-side, so we must too)."""
-    import urllib.parse
-
+    """POST to the owner safety-mode endpoint — normalized and decoded like the server router."""
     try:
-        parsed = urlparse(str(request.url or ""))
-        method = str(request.method or "").upper()
+        method = str(request.method or "").strip().upper()
+        path = _decoded_request_path(request).lower()
     except Exception:
         return False
-    path = urllib.parse.unquote(urllib.parse.unquote(parsed.path)).rstrip("/")
     return method == "POST" and path in {"/api/owner/safety-mode", "/api/owner/safety-model", "/api/owner/safety-rules"}
 
 
@@ -377,11 +400,10 @@ def _has_recipient_answer(body: dict) -> bool:
 def _is_model_wait_owner_post(request: Any) -> bool:
     """Keeping a waiting role's model or confirming a remote recipient is an owner act."""
     import json
-    import urllib.parse
 
     try:
-        path = urllib.parse.unquote(urllib.parse.unquote(urlparse(str(request.url)).path)).rstrip("/")
-        if str(request.method).upper() != "POST" or path != "/api/decisions":
+        path = _decoded_request_path(request).lower()
+        if str(request.method or "").strip().upper() != "POST" or path != "/api/decisions":
             return False
         if (text := _readable_body(request)) is None:
             return True
@@ -392,45 +414,39 @@ def _is_model_wait_owner_post(request: Any) -> bool:
         return False
 
 
-
 def _is_owner_skill_attest_post(request: Any) -> bool:
     """An actual browser POST to the owner-only skill attestation endpoint."""
     try:
-        import urllib.parse
-        parsed = urlparse(str(request.url or ""))
-        method = str(request.method or "").upper()
-        # Decode so a percent-encoded path (which the server decodes before routing) is
-        # matched the same way the route is registered.
-        path = urllib.parse.unquote(urllib.parse.unquote(parsed.path)).rstrip("/").lower()
+        method = str(request.method or "").strip().upper()
+        path = _decoded_request_path(request).lower()
     except Exception:
         return False
     return method == "POST" and path.startswith("/api/owner/skills/") and path.endswith("/attest-review")
 
 
-
 def _is_owner_settings_self_elevation_post(request: Any) -> bool:
-    """An actual browser POST /api/settings carrying an owner-only setting."""
-    import urllib.parse
-
+    """An actual browser non-read request to /api/settings carrying an owner-only setting."""
     try:
-        if str(request.method or "").upper() != "POST":
+        method = str(request.method or "").strip().upper()
+        if method in {"GET", "HEAD", "OPTIONS"}:
             return False
-        parsed = urlparse(str(request.url or ""))
-        path = urllib.parse.unquote(urllib.parse.unquote(parsed.path)).rstrip("/")
-        if path != "/api/settings":
+        if _decoded_request_path(request).lower() != "/api/settings":
             return False
     except Exception:
         return False
     if (text := _readable_body(request)) is None:
         return True
     body = text.lower()
+    import json
+
     from ouroboros import config
     from ouroboros.server_runtime import repropose_unedited_slots
-    import json
+    decoded_keys: set[str] = set()
     try:
         proposed = json.loads(text or "{}")
         if not isinstance(proposed, dict):
             return True
+        decoded_keys = {str(k).lower() for k in proposed}
         from ouroboros.remote_engines import ENGINE_CONNECTIONS_KEY, TRUST_KEY
         from ouroboros.remote_placement import COMPUTERS_KEY, NEW_SESSIONS_KEY
 
@@ -450,14 +466,12 @@ def _is_owner_settings_self_elevation_post(request: Any) -> bool:
             return True
     except (TypeError, ValueError):
         return True
-    return (
-        "ouroboros_post_task_evolution" in body
-        or "ouroboros_allow_mutative_subagents" in body
-        or "ouroboros_evolution_persistent_objective" in body
+    owner_keys = (
+        "ouroboros_post_task_evolution",
+        "ouroboros_allow_mutative_subagents",
+        "ouroboros_evolution_persistent_objective",
         # v6.88: the delegated-executor POLICY. D1 makes the executor axis the OWNER's,
         # and this key is the whole of it — which route answers, on whose subscription.
-        # It rides the generic settings path deliberately (the Settings UI sets a route
-        # string often, and a dedicated endpoint would be ceremony for nothing), so it
-        # joins the keys already guarded here rather than getting a mechanism of its own.
-        or "ouroboros_subagent_harness" in body
+        "ouroboros_subagent_harness",
     )
+    return any(key in decoded_keys or key in body for key in owner_keys)

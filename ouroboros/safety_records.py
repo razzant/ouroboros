@@ -140,10 +140,13 @@ def _work_key(ctx):
 
 
 def clear_safety_work(root_task_id: str) -> None:
-    """Root terminal hook: audit persists, retry authority and returned readings do not."""
+    """Root terminal hook: audit persists, retry authority, returned readings, and session ledger do not."""
+    from ouroboros.safety_ledger import clear_safety_work_ledger
+
     with _PRIOR_LOCK:
         for store in (_PRIOR_VERDICTS, _RETURNED, _JUDGED):
             store.pop(str(root_task_id), None)
+        clear_safety_work_ledger(root_task_id)
 
 
 def _drop(key, rows, digest, judged=True):
@@ -202,7 +205,9 @@ def tell_owner_over_flag(ctx, tool_name, arguments, subject, verdicts, level) ->
 
         said, destinations, exact, _labels = subject()
         if exact:  # any call that declares no words and place: the exact call is its destination
-            shown = " ".join(_render_subject_json(redact_projection(arguments or {}).value).split())
+            shown = " ".join(
+                _render_subject_json(redact_projection(arguments or {}).value, tool_name=tool_name).split()
+            )
             call, identity = (f"Call: {tool_name} {shown[:240]}{'…' if len(shown) > 240 else ''}",
                               json.dumps(["call", said], ensure_ascii=False))
         else:

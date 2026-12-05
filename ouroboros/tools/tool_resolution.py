@@ -509,7 +509,7 @@ def _normalize_tool_call_args(entry: "ToolEntry", args: dict[str, Any]) -> None:
         args.pop("root")
 
 
-def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ctx: Any, registry: Any = None) -> str:
+def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ctx: Any, registry: Any = None) -> str | ToolResult:
     """Normalize and validate only the model-visible builtin argument surface.
 
     This runs after capability/lineage availability checks but before path
@@ -556,6 +556,17 @@ def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ct
         from ouroboros.tools.verify import verify_command_argument_error
 
         return verify_command_argument_error(ctx, args)
+    if entry.name == "browser_action" and isinstance(args.get("action"), str):
+        norm_action = args["action"].strip().lower()
+        if norm_action in {"click", "fill", "select", "evaluate", "screenshot", "scroll", "wait"}:
+            args["action"] = norm_action
+        if norm_action == "evaluate":
+            from ouroboros.browser_policy import browser_script_block_reason
+
+            if block_reason := browser_script_block_reason(ctx):
+                return ToolResult(status="blocked", code="ACCESS_BLOCKED", text=f"⚠️ {block_reason}")
+    elif entry.name in {"manage_schedules", "manage_project_folder"} and isinstance(args.get("action"), str):
+        args["action"] = args["action"].strip().lower()
     return ""
 
 
