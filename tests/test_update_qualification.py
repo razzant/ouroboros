@@ -245,6 +245,39 @@ def test_coverage_requires_reading_through_the_range(ending, monkeypatch):
     assert pages == (list(range(1, 11)) if ending == "budget" else [1, 2])
 
 
+def _pages(listings):
+    """A `get` answering page n of a listing from ``listings[n - 1]``: (total_count, rows)."""
+    def get(path):
+        total, rows = listings[int(parse_qs(urlparse(path).query)["page"][0]) - 1]
+        return {"total_count": total, "workflow_runs": rows}
+    return get
+
+
+def test_a_run_created_while_the_history_is_read_moves_the_listing_and_keeps_it_whole():
+    """#4863: on a busy branch a merge creates a run during the minutes a long history takes to read. GitHub lists
+    newest first, so the new run moves every older row one place down and the next page opens with the last row already
+    read. The listing stays whole for the runs it had at its first page: nothing is read twice, none is skipped, and the
+    new run is not read."""
+    old = [{"id": n} for n in range(250, 100, -1)]  # 150 runs, newest first
+    new = [{"id": 251}, *old]  # one run created after the first page was read
+    read = list(qualification.actions_pages(_pages([(150, old[:100]), (151, new[100:200])]), "runs", "workflow_runs"))
+    assert [left for _, left in read] == [50, 0]
+    assert [row["id"] for rows, _ in read for row in rows] == [row["id"] for row in old]
+
+
+@pytest.mark.parametrize("second", ["shrank", "repeat elsewhere", "grew without a repeat"])
+def test_a_listing_that_changed_otherwise_while_read_is_not_whole(second):
+    old = [{"id": n} for n in range(250, 100, -1)]
+    page2 = {"shrank": (149, old[101:150]),
+             "repeat elsewhere": (150, [*old[100:149], old[3]]),
+             "grew without a repeat": (151, [{"id": 999}, *old[100:150]])}[second]
+    read = qualification.actions_pages(_pages([(150, old[:100]), page2]), "runs", "workflow_runs")
+    assert next(read)[1] == 50
+    assert next(read)[1] is None
+    with pytest.raises(ValueError, match="incomplete workflow_runs listing"):
+        next(read)
+
+
 def test_refresh_preserves_proven_absence_until_a_direct_run_is_observed(monkeypatch):
     newest, earlier, oldest, base = (x * 40 for x in "dcba")
     commits = [{"sha": sha, "subject": sha} for sha in (newest, earlier, oldest)]

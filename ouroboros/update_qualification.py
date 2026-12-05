@@ -96,21 +96,33 @@ def _get_json(url: str):
 
 
 def actions_pages(get, path: str, key: str):
-    """GitHub's named array inside a paginated Actions response. Stop fetching when the reader stops."""
-    seen, first_total, ids = 0, None, set()
+    """GitHub's named array inside a paginated Actions response, newest first. Stop fetching when the reader stops.
+
+    A row created while the listing is read goes to its head and moves every older row one place down, so the next page
+    opens with rows already read, exactly as many as the total grew meanwhile (#4863: on a busy branch a merge lands
+    during the minutes a long history takes to read). Those repeats are left out and the listing stays whole for the
+    rows it had when its first page was read; the new rows are not read. A total that shrank, a repeat anywhere else or
+    a page that does not fill leaves the listing not whole."""
+    seen, first_total, grown, ids = 0, None, 0, set()
     for page in count(1):
         data = get(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
         rows, total = data[key], data["total_count"]
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows) or type(total) is not int:
             raise ValueError(f"invalid {key} page")
-        seen += len(rows)
         if first_total is None:
             first_total = total
-        left = total - seen
+        moved = total - first_total - grown  # rows created at the head since the previous page
+        repeats = rows[:moved] if 0 < moved <= len(rows) else []
+        shifted = moved > 0 and len(repeats) == moved and all(row.get("id") in ids for row in repeats)
+        if shifted:
+            rows, grown = rows[moved:], grown + moved
+        seen += len(rows)
+        left = first_total - seen
         page_ids = [row["id"] for row in rows if type(row.get("id")) is int]
         unique = not ids.intersection(page_ids) and len(set(page_ids)) == len(page_ids)
         ids.update(page_ids)
-        exact = unique and total == first_total and left >= 0 and len(rows) <= 100 and (not left or len(rows) == 100)
+        exact = (unique and (moved == 0 or shifted) and left >= 0 and len(rows) + len(repeats) <= 100
+                 and (not left or len(rows) + len(repeats) == 100))
         # Positive rows from an incomplete listing survive. Only an exhaustive page can prove absence.
         yield rows, left if exact else None
         if not exact:
