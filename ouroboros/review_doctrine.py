@@ -597,6 +597,15 @@ def _without_revision(fact: Dict[str, Any]) -> Dict[str, Any]:  # the ledger rev
     return {key: value for key, value in fact.items() if key != "revision"}
 
 
+def latest_review_revision(record: Dict[str, Any], since: int) -> Optional[int]:
+    """The record's latest revision after ``since`` that no note names, else ``None``: a merge kept on the record and
+    the author's word on its change each name the revision they wrote, and neither is a later review (merge card)."""
+    noted = {item.get("revision") for key in (MERGED_UNDER_KEY, CONCLUSIONS_KEY) for item in record.get(key) or []
+             if isinstance(item, dict)}
+    return max((revision for revision in range(since + 1, int(record.get("revision") or 0) + 1)
+                if revision not in noted), default=None)
+
+
 def _when(text: Any) -> Optional[Any]:
     """An ISO time as an aware UTC moment (a naive one read as UTC), else ``None``: unknown."""
     from datetime import datetime, timezone
