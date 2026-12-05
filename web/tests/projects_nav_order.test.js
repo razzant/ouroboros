@@ -146,7 +146,8 @@ test('pressing an already open Project closes its drawer, while callers may keep
         setMobileDrawerOpen: (open) => { calls.push(open); context.navState.mobileDrawerOpen = open; },
         closeProjectPanel: () => calls.push('project'),
     });
-    vm.runInContext(liftApp('openProjectPanel'), context);
+    vm.runInContext(`let bootProjectIntentConsumed = true, pendingBootAbort = null;
+        ${liftApp('supersedeBootProjectIntent')}\n${liftApp('openProjectPanel')}`, context);
     await context.openProjectPanel({ id: 'p1' }, { openOnly: true });
     assert.equal(context.navState.mobileDrawerOpen, false);
     assert.deepEqual(calls, [false]);

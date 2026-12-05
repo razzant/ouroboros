@@ -452,7 +452,9 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
         },
         mainUnreadCount: () => unread,
     });
-    vm.runInContext(`${['showPage', 'commitPage', 'mainOnScreen', 'enterMain', 'syncMainLifetime'].map(lift).join('\n')}
+    // The local page is already open; no boot permalink is in flight.
+    vm.runInContext(`let bootProjectIntentConsumed = true, pendingBootAbort = null;
+        ${['supersedeBootProjectIntent', 'showPage', 'commitPage', 'mainOnScreen', 'enterMain', 'syncMainLifetime'].map(lift).join('\n')}
         Object.assign(globalThis, { show: showPage, syncMainLifetime, enterMain });`, context);
     return { context, claims };
 }

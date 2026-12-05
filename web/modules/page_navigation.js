@@ -1,4 +1,5 @@
 import { pageLabel } from './pages.js';
+import { hasProjectBootIntent } from './server_projects.js';
 
 /** A jump is a page layer, never another history. The shell supplies the current retained place, the leave guard
  * and `leave`, which keeps what the room on screen holds (its selection) before a jump's blur would end it; the
@@ -95,6 +96,7 @@ export function capturePagePlace({ state, navState, settingsControls, dashboardC
 
 /** The boot fragment names an injected page, once; navigation never writes a route back into the address. */
 export function openInitialPage(showPage, current, win = window, doc = document) {
+    if (hasProjectBootIntent(win)) return;
     const name = String(win.location.hash || '').replace(/^#/, '').trim();
     if (name && name !== current && doc.getElementById(`page-${name}`)) showPage(name, { map: true });
 }

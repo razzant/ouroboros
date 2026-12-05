@@ -71,6 +71,7 @@ class PageZoom:
         self._store_lock = threading.Lock()  # writers queue, and each writes the newest size
         self._window: Any = None
         self._view: Any = None   # the engine's web view, once before_show found it
+        self._guest: Any = None  # optional unbridged macOS server view in the same physical window
         self._form: Any = None   # Windows: the form whose UI thread owns the control
         self._kind = ""          # the backend that applies it ("" = no capability)
         self._percent = 100
@@ -116,7 +117,17 @@ class PageZoom:
     def _close(self) -> None:
         with self._lock:
             self._closed = True
-            self._view = self._form = None
+            self._view = self._form = self._guest = None
+
+    def bind_guest(self, view: Any) -> None:
+        """AppKit-thread lifecycle hook. The server shares this window's scale, never its JS bridge."""
+        with self._lock:
+            if self._closed:
+                return
+            self._guest = view
+            factor = self._percent / 100
+        if view is not None:
+            view.setPageZoom_(factor)
 
     # -- the View menu (macOS) -------------------------------------------------------------------------------------
     def _shown(self) -> None:
@@ -220,9 +231,12 @@ class PageZoom:
             if self._closed:
                 return False
             factor = self._percent / 100
+            guest = self._guest
         try:
             if kind == "cocoa":
                 view.setPageZoom_(factor)
+                if guest is not None:
+                    guest.setPageZoom_(factor)
             elif kind == "edgechromium":
                 view.ZoomFactor = factor
             elif kind == "gtk":

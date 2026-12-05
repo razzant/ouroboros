@@ -1,7 +1,7 @@
 /** Web UI orchestrator: shared state, navigation, page init, WS startup. */
 
 import { createWS } from './modules/ws.js';
-import { apiClient, apiFetch, fetchJson } from './modules/api_client.js';
+import { apiClient, apiFetch, fetchJson, openSignIn } from './modules/api_client.js';
 import { documentScope, forgetProjectPreviews, forgetUnlistedProjectPreviews, previewsRefused, provenScope } from './modules/chat_preview.js';
 import { loadVersion } from './modules/utils.js';
 import { bindScrollFade, replaceScrollFade } from './modules/scroll_fade.js';
@@ -26,6 +26,10 @@ import { createNotificationActivation, getNotifier } from './modules/notificatio
 import { showToast } from './modules/toast.js';
 import { captureObserverMode, noteReadAhead, onReadAheadChange, ownerReads, readAheadFor, unreadCount } from './modules/read_ahead.js';
 import { openNewProjectDialog, openProjectRowMenu, repositionProjectRowMenu } from './modules/project_create.js';
+import { computersOf } from './modules/computers.js';
+import { mountServerNav } from './modules/server_nav.js';
+import { enginePath } from './modules/settings_engine_connections.js';
+import { buildSignInReturnHref, clearProjectBootParams, copyProjectPermalink, parseProjectBootIntent, readProjectForEntry, retainProjectPermalinkAddress } from './modules/server_projects.js';
 
 import { initLogs } from './modules/logs.js';
 import { initEvolution } from './modules/evolution.js';
@@ -180,6 +184,7 @@ const projectsNav = createProjectsNav({ header: navProjectsHeader, list: navProj
     onShown: () => { patchProjectActivityMarkers(); },
     open: (project, { pointer }) => openProjectPanel(project, { openOnly: true, pointer, map: true }), openMenu: openProjectMenu,
     pin: setProjectPin, isPinPending: (id) => pendingProjectPins.has(id) });
+const serverNav = mountServerNav(navProjects, () => { void openNewProjectFromTrigger({ initialLocation: 'server' }); }, { refreshState: () => refreshProjectsNav(true) });
 const projectInstances = new Map();
 const projectPaintRequests = new Map();
 // The question reveal the current showing is still making (revealProjectQuestion):
@@ -228,6 +233,7 @@ async function showPage(name, options = {}) {
 }
 
 function commitPage(pageName, options = {}) {
+    supersedeBootProjectIntent();
     const changingPage = state.activePage !== pageName;
     if (changingPage) {
         // Main behind another page: a document it opened closes, what it plays goes on; a Project over it keeps its
@@ -389,9 +395,39 @@ function handoverBetween(from, to) {
     return { leaving: [room(from, to)].filter(Boolean), arriving, breathe: breathe.filter(Boolean) };
 }
 
+let retainedProjectPermalink = null;
+let bootProjectIntentConsumed = false;
+let pendingBootAbort = null;
+
+// Put a verified permalink only on the active layer's history entry: layers.onChange runs inside settle()
+// right AFTER reconcileHistory() queues history.pushState(LAYER_STATE), so our microtask always lands on
+// the pushed layer entry (or the current entry when no layer entry exists), leaving the base entry clean.
+layers.onChange(() => {
+    const retained = retainedProjectPermalink;
+    if (!retained || state.activePage !== 'chat' || navState.activeProjectId !== retained.id) return;
+    Promise.resolve().then(() => {
+        if (retainedProjectPermalink !== retained || state.activePage !== 'chat' || navState.activeProjectId !== retained.id) return;
+        retainProjectPermalinkAddress(retained.intent, window);
+    });
+});
+
+function supersedeBootProjectIntent() {
+    const pending = pendingBootAbort;
+    pendingBootAbort = null;
+    pending?.abort();
+    if (!bootProjectIntentConsumed || pending) {
+        bootProjectIntentConsumed = true;
+        clearProjectBootParams(window, { resetEntryPath: true });
+    }
+}
+
 function syncNavigationState() {
     const focused = document.activeElement; // before a closing layer hides or restores its focus
     const activeProjectId = navState.activeProjectId;
+    if (retainedProjectPermalink && (state.activePage !== 'chat' || activeProjectId !== retainedProjectPermalink.id)) {
+        retainedProjectPermalink = null;
+        clearProjectBootParams(window, { resetEntryPath: true });
+    }
     syncMainLifetime();
     const drawerOpen = Boolean(navState.mobileDrawerOpen);
     // A place chosen in the open drawer changes inside the room card as the drawer closes (owner 20.10, 4A; 21.10).
@@ -635,6 +671,7 @@ const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generati
     evolution?.hydrateStateSnapshot(null);
 });
 projectHeader?.followState(stateSnapshots);  // its failed reads and retired bodies, beside the bodies applied above
+serverNav.followState(stateSnapshots, computersOf);
 
 const ctx = {
     ws,
@@ -760,6 +797,7 @@ document.addEventListener('visibilitychange', () => {
 let projectNavigationGeneration = 0;
 function closeProjectPanel({ sync = true, reveal = false } = {}) {
     projectNavigationGeneration += 1;
+    supersedeBootProjectIntent();
     projectReveals.clear();
     const activeId = navState.activeProjectId;
     navState.activeProjectId = null;
@@ -781,6 +819,7 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
     // registry before we decide whether to stay put; rejecting it here would skip the exact lookup and hide the reason.
     if (!project?.id) return;
     const navigation = ++projectNavigationGeneration;
+    supersedeBootProjectIntent();
     if (navState.activeProjectId === project.id) {
         if (map) layers.batch(() => pageNavigation.clear());
         if (closeDrawer && navState.mobileDrawerOpen) setMobileDrawerOpen(false);
@@ -1244,6 +1283,11 @@ function openProjectMenu(item, { anchor = null, point = null } = {}) {
         ...said(project), follow: () => { const row = projectsNav.row(id); return row && said(row); },
         isPinPending: () => pendingProjectPins.has(project.id),
         onPin: (pinned) => setProjectPin(project, pinned),
+        onCopyLink: (row) => copyProjectPermalink(row, {
+            apiClient,
+            scope: registryScope(),
+            foreignProfile: ws.foreignProfile?.() === true,
+        }),
         onChanged: (change = {}) => {
             if (change.optimistic && change.projectId) {
                 const row = lastProjectRows.find(p => p.id === change.projectId);
@@ -1306,19 +1350,67 @@ async function setProjectPin(project, pinned) {
     }
 }
 
-document.getElementById('nav-projects-add')?.addEventListener('click', async (event) => {
-    event.stopPropagation();
+async function openNewProjectFromTrigger({ serverHost = '', initialLocation = 'local' } = {}) {
     const project = await openNewProjectDialog({
-        apiClient,
+        apiClient, serverHost, initialLocation, stateSnapshots, readComputers: computersOf,
+        refreshState: () => refreshProjectsNav(true),
+        openEngineSettings: (name) => { void openSettings(enginePath(name)); },
         onCreated: () => { knownProjectsJson = ''; refreshProjectsNav(); },
     });
+    serverNav.refresh();
     if (project?.id) {
-        // Fan-out learns the new thread immediately; then open its room.
         if (Number(project.chat_id)) state.projectChatIds.add(Number(project.chat_id));
         await refreshProjectsNav();
         openProjectPanel(project);
     }
+}
+
+document.getElementById('nav-projects-add')?.addEventListener('click', async (event) => {
+    event.stopPropagation();
+    await openNewProjectFromTrigger();
 });
+
+// A link opens a room, not a second task. An intervening navigation wins over this read.
+async function consumeProjectBootIntent() {
+    if (bootProjectIntentConsumed) return;
+    const intent = parseProjectBootIntent(window.location.href);
+    if (!intent) return;
+    bootProjectIntentConsumed = true;
+    if (intent.kind === 'new_project') {
+        clearProjectBootParams(window, { resetEntryPath: true });
+        await openNewProjectFromTrigger({ serverHost: window.location.host });
+        return;
+    }
+    const navigation = ++projectNavigationGeneration;
+    const abort = new AbortController();
+    pendingBootAbort = abort;
+    const isCurrent = () => navigation === projectNavigationGeneration;
+    let project;
+    try {
+        project = await readProjectForEntry(intent, { apiClient, ws, isCurrent, signal: abort.signal });
+    } catch (err) {
+        if (pendingBootAbort === abort) pendingBootAbort = null;
+        if (err?.status !== 401) throw err;
+        bootProjectIntentConsumed = false;
+        if (isCurrent()) openSignIn(buildSignInReturnHref(window.location.href, !ownerReads()));
+        return;
+    }
+    if (pendingBootAbort === abort) pendingBootAbort = null;
+    if (!project || !isCurrent()) {
+        if (!isCurrent()) clearProjectBootParams(window, { resetEntryPath: true });
+        return;
+    }
+    state.projectChatIds.add(project.chat_id);
+    void refreshProjectsNav();
+    // Derive the clean base address BEFORE pushing the room's layer so leaving via ×/Escape/Settings/Back settles cleanly.
+    clearProjectBootParams(window, { resetEntryPath: true });
+    retainedProjectPermalink = { id: project.id, intent };
+    await openProjectPanel(project, { openOnly: true, map: true });
+    if (navState.activeProjectId !== project.id || state.activePage !== 'chat') {
+        if (retainedProjectPermalink?.id === project.id) retainedProjectPermalink = null;
+        clearProjectBootParams(window, { resetEntryPath: true });
+    }
+}
 
 // Callers that must observe a read taken AFTER their own change (or after a
 // socket open) force one, coalesced behind an in-flight read; the boot prefetch
@@ -1479,7 +1571,7 @@ loadVersion();
 syncNavigationState();
 openInitialPage(showPage, state.activePage);
 // A new, unconfigured profile keeps the tab's About handback through the setup reload.
-initOnboardingOverlay({ onReady: () => { void settingsControls.returnResetAbout(); } });
+initOnboardingOverlay({ onReady: () => { void settingsControls.returnResetAbout(); void consumeProjectBootIntent(); } });
 
 releaseMobileKeyboardForDrawer = bindKeyboardViewport({ telegramHost, shownRoom });
 

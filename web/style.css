@@ -9643,6 +9643,108 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     display: none;
 }
 
+/* Saved remote server destinations below local Projects (server_nav.js): never a second scroller, hidden when empty. */
+.nav-server-destinations {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    flex: 0 0 auto;
+    width: 100%;
+    margin-top: var(--space-3);
+}
+.nav-server-destinations[hidden] { display: none; }
+.nav-server-heading {
+    padding: 0 var(--space-3) var(--space-1);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    font-weight: 500;
+    line-height: var(--line-meta);
+}
+.nav-server-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    width: 100%;
+}
+.nav-server-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    width: 100%;
+    border-radius: var(--radius-object);
+}
+.nav-server-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 6px var(--space-3);
+    border: 0;
+    border-radius: var(--radius-object);
+    background: transparent;
+    color: var(--text-meta);
+    font-size: var(--type-body);
+    text-align: start;
+    cursor: pointer;
+    transition: background var(--motion-tone), color var(--motion-tone);
+}
+@media (hover: hover) {
+    .nav-server-row:hover { background: var(--tone-quiet-hover); color: var(--text-primary); }
+}
+.nav-server-row:focus { outline: none; }
+.nav-server-row:focus-visible {
+    outline: 2px solid var(--focus-accent-border);
+    outline-offset: -2px;
+    color: var(--text-primary);
+}
+.nav-server-icon {
+    display: inline-flex;
+    flex: 0 0 auto;
+    color: var(--text-meta);
+}
+.nav-server-item.is-open .nav-server-icon { color: var(--tone-crimson-word); }
+.nav-server-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+.nav-server-name, .nav-server-meta {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.nav-server-name { color: var(--text-meta); font-weight: 400; line-height: 18px; }
+.nav-server-item.is-open .nav-server-name { color: var(--text-primary); font-weight: 500; }
+.nav-server-meta { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
+.nav-server-item.is-open .nav-server-meta { color: var(--tone-crimson-word); }
+.nav-server-ext { display: inline-flex; flex: 0 0 auto; color: var(--text-meta); }
+.nav-server-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    margin-inline-end: var(--space-1);
+    border: 0;
+    border-radius: var(--pill-radius);
+    background: transparent;
+    color: var(--text-meta);
+    cursor: pointer;
+    transition: background var(--motion-tone), color var(--motion-tone);
+}
+@media (hover: hover) {
+    .nav-server-close:hover { background: var(--tone-quiet-hover); color: var(--text-primary); }
+}
+.nav-server-close:focus { outline: none; }
+.nav-server-close:focus-visible {
+    outline: 2px solid var(--focus-accent-border);
+    outline-offset: -2px;
+}
+
 /* Find a project (owner 4.11, A1 refined; projects_nav.js): the one search capsule (ui.css .ui-search) a Project row
    high (32 on the desk, 44 on touch, 28 in a short window). Its words' row is its own: the magnifier on the Project
    names' line, the words, and × (while there is a query) closing the field flush at its end, before +; × wears its own
@@ -10224,6 +10326,38 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
 .new-project-dialog {
     max-width: 560px;
     width: min(560px, 94vw);
+}
+
+.new-project-location { display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--type-body); }
+.new-project-location .ui-segment { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); }
+.new-project-local, .new-project-engine, .new-project-server, .server-project-list-wrap {
+    display: flex; flex-direction: column; gap: var(--space-3);
+}
+.server-project-list-wrap { gap: var(--space-2); }
+.new-project-local[hidden], .new-project-engine[hidden], .new-project-server[hidden], .server-project-list-wrap[hidden] { display: none; }
+.new-project-engine-card {
+    display: flex; flex-direction: column; gap: var(--space-2);
+    padding: var(--space-3);
+    border-radius: var(--radius-inner);
+    background: var(--surface-tray);
+}
+.new-project-engine-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2);
+}
+.new-project-engine-id {
+    display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 12rem;
+}
+.new-project-engine-name {
+    color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-title); font-weight: 600;
+    overflow-wrap: anywhere;
+}
+.new-project-engine-host {
+    color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta);
+    overflow-wrap: anywhere;
+}
+.server-project-section-title { color: var(--text-meta); font-size: var(--type-meta); font-weight: 600; line-height: var(--line-meta); }
+.new-project-dialog .ui-row-actions .btn, .new-project-dialog .ui-modal-actions .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: var(--space-1);
 }
 
 /* The dialog body's gap parts its fields; none adds a margin of its own. */

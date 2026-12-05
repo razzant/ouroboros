@@ -104,6 +104,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # The store each trusted engine proved when the owner confirmed it {name: store} (remote_engines.trust_store):
     # beside the rows, so an older body that reads the rows strictly still reads them.
     "OUROBOROS_ENGINE_TRUST": "{}",
+    # Optional Ouroboros web UI origin linked to a configured SSH engine {name: {origin, target}}
+    # (remote_server_ui): beside the rows so older bodies still read OUROBOROS_ENGINE_CONNECTIONS strictly.
+    "OUROBOROS_ENGINE_WEB_ORIGINS": "{}",
     # What the owner consented may go to a server engine's recipient beyond its sessions: [{engine, ssh_host,
     # engine_home, store, source, scope}], minted by the settings writers' own judgement, never by a request
     # (remote_recipients).

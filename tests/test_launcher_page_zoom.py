@@ -93,6 +93,29 @@ def test_only_the_newest_request_of_the_newest_page_is_kept(mac):
     assert [factor for _kind, factor in queued] == [1.5, 1.1]
 
 
+def test_cocoa_guest_starts_at_window_size_and_follows_view_menu_without_a_bridge(mac):
+    zoom, local, _, _, _ = mac
+    window = _Window()
+    zoom.attach(window)
+    window.events.before_show.handlers[0]()
+    assert zoom.request(150, 1.0, 1)['ok']
+    guest = _CocoaView()  # no page JS or bridge methods; only the public engine zoom setter
+    zoom.bind_guest(guest)
+    assert guest.zooms == [1.5]
+
+    # The local page still owns the stepped/persisted choice for the whole window.
+    def local_command(script, _handler):
+        assert 'zoomIn()' in script
+        assert zoom.request(160, 1.0, 2)['ok']
+
+    local.evaluateJavaScript_completionHandler_ = local_command
+    zoom._run_page('zoomIn')
+    assert guest.zooms[-1] == local.zooms[-1] == 1.6
+    zoom.bind_guest(None)
+    assert zoom.request(100, 1.0, 3)['ok']
+    assert guest.zooms == [1.5, 1.6] and local.zooms[-1] == 1.0
+
+
 def test_two_requests_that_overlap_on_their_threads_leave_the_newest_size(mac, monkeypatch):
     """Bridge calls run on pywebview's worker threads: the older one may finish its write after the newer one."""
     zoom, view, _queued, _changed, root = mac

@@ -115,9 +115,9 @@ export function signInUrl(href = window.location.href) {
     return `/auth/login?next=${encodeURIComponent(`${here.pathname}${here.search}${here.hash}`)}`;
 }
 
-export function openSignIn() {
+export function openSignIn(href = window.location.href) {
     clearChatPreviews();
-    window.location.replace(signInUrl());
+    window.location.replace(signInUrl(href));
 }
 
 export const isStoreMigrating = error => error?.status === 503 && error?.body?.reason_code === 'migrating';

@@ -1491,7 +1491,7 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
     assert docked['hitRow']['hitSelf'] and not docked['hitRow']['hitCallMark'], facts
     assert docked['hitKebab']['hitSelf'] and not docked['hitKebab']['hitCallMark'], facts
     assert facts['docked_menu']['label'].startswith('Actions for Project 9: a descriptive project name'), facts
-    assert facts['docked_menu']['actions'] == ['pin', 'rename', 'folder', 'delete'], facts
+    assert facts['docked_menu']['actions'] == ['pin', 'rename', 'folder', 'copy-link', 'delete'], facts
     assert facts['docked_menu']['pinHit'] and not facts['docked_menu']['pinHitMark'], facts
     assert facts['docked_menu']['ended'] == 0 and facts['docked_menu']['revealed'] == 0, facts
 

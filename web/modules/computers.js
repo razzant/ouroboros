@@ -29,6 +29,8 @@ export const computersLead = () => 'An engine runs Claude Code, Codex, Cursor an
 export const NEW_SESSIONS_KEY = 'OUROBOROS_NEW_SESSIONS_COMPUTER';
 export const AGENT_COMPUTERS_KEY = 'OUROBOROS_SUBAGENT_COMPUTERS';
 export const ENGINE_TRUST_KEY = 'OUROBOROS_ENGINE_TRUST';
+export const ENGINE_WEB_ORIGINS_KEY = 'OUROBOROS_ENGINE_WEB_ORIGINS';
+export const DEFAULT_ENGINE_HOME = '~/.claudexor/v3';
 
 export const isLocal = (name) => !name || name === LOCAL;
 
@@ -38,11 +40,22 @@ export function computersOf(state) {
     if (!raw || typeof raw !== 'object') return null;
     adoptThisComputer(raw.this_computer);
     return {
+        this_computer: String(raw.this_computer || ''),
         new_sessions: String(raw.new_sessions || ''),
         agents: raw.agents && typeof raw.agents === 'object' ? raw.agents : {},
         engines: (Array.isArray(raw.engines) ? raw.engines : []).filter((entry) => entry?.name)
-            .map((entry) => ({ name: String(entry.name), label: String(entry.label || entry.name),
-                enabled: entry.enabled !== false, trusted: entry.trusted === true })),
+            .map((entry) => {
+                const uiOrigin = typeof entry.ui_origin === 'string' ? entry.ui_origin.trim() : '';
+                const uiBinding = typeof entry.ui_binding === 'string' ? entry.ui_binding.trim() : '';
+                return {
+                    name: String(entry.name),
+                    label: String(entry.label || entry.name),
+                    enabled: entry.enabled !== false,
+                    trusted: entry.trusted === true,
+                    ...(uiOrigin ? { ui_origin: uiOrigin } : {}),
+                    ...(uiOrigin && uiBinding ? { ui_binding: uiBinding } : {}),
+                };
+            }),
         order: String(raw.order || ORDER_SENTENCE),
     };
 }
@@ -70,13 +83,91 @@ export function savedEngineStore(settings, row) {
     return savedEngineTrust(settings, row)?.store || '';
 }
 
+const validTrustPart = (value) => typeof value === 'string' && value.length > 0 && value.length <= 200
+    && [...value].every((ch) => ch.charCodeAt(0) >= 33 && ch.charCodeAt(0) !== 127);
+const validTargetPart = (value) => typeof value === 'string' && value.length > 0 && value === value.trim()
+    && [...value].every((ch) => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127);
+
+/** Exact stable target identity `{ ssh_host, engine_home, store, principal }` for one engine row. */
+export function engineWebTarget(settings, row) {
+    if (!row || typeof row !== 'object') return null;
+    const sshHost = String(row.ssh_host || '').trim();
+    if (!sshHost) return null;
+    const engineHome = String(row.engine_home || DEFAULT_ENGINE_HOME).trim() || DEFAULT_ENGINE_HOME;
+    const trust = savedEngineTrust(settings, row);
+    return {
+        ssh_host: sshHost,
+        engine_home: engineHome,
+        store: trust?.store || '',
+        principal: trust?.principal || '',
+    };
+}
+
+export const sameEngineWebTarget = (a, b) => Boolean(a && b
+    && a.ssh_host === b.ssh_host && a.engine_home === b.engine_home
+    && a.store === b.store && a.principal === b.principal);
+
+function normalizeWebOriginTarget(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const keys = Object.keys(raw);
+    if (keys.length !== 4 || keys.some((key) => !['ssh_host', 'engine_home', 'store', 'principal'].includes(key))) return null;
+    const { ssh_host: sshHost, engine_home: engineHome, store, principal } = raw;
+    if (!validTargetPart(sshHost) || !validTargetPart(engineHome)) return null;
+    if (typeof store !== 'string' || typeof principal !== 'string') return null;
+    if (store === '' && principal === '') return { ssh_host: sshHost, engine_home: engineHome, store: '', principal: '' };
+    if (!validTrustPart(store) || !validTrustPart(principal)) return null;
+    return { ssh_host: sshHost, engine_home: engineHome, store, principal };
+}
+
+/** Parsed `OUROBOROS_ENGINE_WEB_ORIGINS` object, `{}` when absent/empty, or `null` when malformed. */
+export function engineWebOriginsMap(settings) {
+    const raw = settings?.[ENGINE_WEB_ORIGINS_KEY];
+    if (raw === undefined || raw === null || raw === '') return {};
+    let value = raw;
+    if (typeof value === 'string') {
+        try { value = JSON.parse(value.trim() || '{}'); } catch { return null; }
+    }
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/** One engine's saved Ouroboros web UI origin; fails closed to `''` when unreadable or bound to another identity. */
+export function savedEngineWebOrigin(settings, name, row = null) {
+    const map = engineWebOriginsMap(settings);
+    if (!map) return { origin: '', target: null, unreadable: true, mismatched: false };
+    if (!name || !Object.hasOwn(map, name)) return { origin: '', target: null, unreadable: false, mismatched: false };
+    const entry = map[name];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return { origin: '', target: null, unreadable: true, mismatched: false };
+    }
+    if (Object.keys(entry).some((key) => key !== 'origin' && key !== 'target')) {
+        return { origin: '', target: null, unreadable: true, mismatched: false };
+    }
+    const origin = typeof entry.origin === 'string' ? entry.origin.trim() : '';
+    const target = normalizeWebOriginTarget(entry.target);
+    if (!origin || !target) {
+        return { origin: '', target: null, unreadable: true, mismatched: false };
+    }
+    const engineRow = row || savedRows(settings).find((each) => each.name === name) || null;
+    const current = engineWebTarget(settings, engineRow);
+    if (!current || !sameEngineWebTarget(target, current)) {
+        return { origin: '', target, unreadable: false, mismatched: true };
+    }
+    return { origin, target, unreadable: false, mismatched: false };
+}
 /** The same shape from a settings document (Settings pages read no `/api/state`). */
 export function computersFromSettings(settings = {}) {
     const rows = parsed(settings?.OUROBOROS_ENGINE_CONNECTIONS, []);
     return computersOf({ computers: { new_sessions: settings?.[NEW_SESSIONS_KEY],
         agents: parsed(settings?.[AGENT_COMPUTERS_KEY], {}),
         engines: (Array.isArray(rows) ? rows : []).filter((row) => row && typeof row === 'object')
-            .map((row) => ({ ...row, trusted: Boolean(savedEngineStore(settings, row)) })) } });
+            .map((row) => {
+                const web = savedEngineWebOrigin(settings, row.name, row);
+                return {
+                    ...row,
+                    trusted: Boolean(savedEngineStore(settings, row)),
+                    ...(web.origin ? { ui_origin: web.origin } : {}),
+                };
+            }) } });
 }
 
 const savedRows = (settings) => { const rows = parsed(settings?.OUROBOROS_ENGINE_CONNECTIONS, []);

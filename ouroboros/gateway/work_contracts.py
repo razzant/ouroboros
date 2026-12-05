@@ -29,6 +29,8 @@ class ComputerEntry(TypedDict):
     enabled: bool  # false: "Accepts new sessions" is off; running sessions finish
     trusted: bool  # the owner's consent, bound to the store its check proved (``remote_engines.trust_store``)
     unconfirmed: NotRequired[List[str]]  # scopes Main and its following roles reach there now with no consent
+    ui_origin: NotRequired[str]  # optional Ouroboros web UI origin linked to this engine (``remote_server_ui``)
+    ui_binding: NotRequired[str]  # opaque digest binding ui_origin to the engine's current identity
 
 
 class RecipientConfirmation(TypedDict, total=False):

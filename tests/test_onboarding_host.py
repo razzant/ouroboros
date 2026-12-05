@@ -399,7 +399,7 @@ def test_launcher_binds_both_recovery_menus_to_its_generation_endpoint():
 
     source = inspect.getsource(launcher.main)
     assert "read_endpoint=_ready_setup_endpoint" in source
-    assert "menu=setup_recovery_menu(window, _ready_setup_endpoint)" in source
+    assert "menu=setup_recovery_menu(window, _ready_setup_endpoint, reveal_local=background.reveal_local_for_setup)" in source
 
 
 def test_a_ready_setup_endpoint_keeps_the_process_identity_and_excludes_stop(monkeypatch):
@@ -511,8 +511,10 @@ def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, ca
             assert webview.app_menu == []  # no menu was bound to a terminal notice
         main = webview.create_window("Ouroboros", url=f"http://127.0.0.1:{port}")
         main.typed = "sk-typed-not-saved"
-        (help_action,) = host.setup_recovery_menu(main, read_endpoint)[0].items
+        visible = []
+        (help_action,) = host.setup_recovery_menu(main, read_endpoint, reveal_local=lambda: visible.append('Mac'))[0].items
         help_action.function()
+        assert visible == (['Mac'] if core == 'current' else []), 'only navigation reveals the local view'
         if core != "current":
             title, message, buttons = main.dialogs[0]
             assert (main.loaded_urls, main.typed) == ([], "sk-typed-not-saved")
@@ -570,10 +572,12 @@ def test_help_retries_an_old_overlay_that_failed_its_only_read(monkeypatch):
 
         main.load_url = load
         load(origin + "/")  # starts the page; its first and only overlay read fails
-        (help_action,) = host.setup_recovery_menu(main, lambda: (port, process))[0].items
+        revealed = []
+        (help_action,) = host.setup_recovery_menu(main, lambda: (port, process), reveal_local=lambda: revealed.append(True))[0].items
         help_action.function()
-        assert page == [500] and setup_reads == ["GET"]
+        assert page == [500] and setup_reads == ["GET"] and not revealed
         main.answer_sheet(True)
+        assert revealed == [True]
         assert main.loaded_urls == [origin + "/", origin + "/"]
         assert page == [500, b"legacy wizard"] and setup_reads == ["GET", "GET"]
 

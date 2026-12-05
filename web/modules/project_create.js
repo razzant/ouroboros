@@ -10,7 +10,10 @@
 // its Working folder… dialog (project_folder.js), whose folder browser this dialog shares.
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, translateNow } from './i18n.js';
+import { fluentIcon } from './page_icons.js';
+import { SERVER_HELP_EXTERNAL, createNewProjectDestinations } from './project_create_destinations.js';
 import { mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
+import { copyProjectPermalink, openServerDestination } from './server_projects.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { errorWords, setResult } from './ui_primitives.js';
 import { bindDialogFocus, bindMenu } from './ui_interactions.js';
@@ -30,52 +33,96 @@ const failureWords = (e) => (e?.body?.error_code === 'auth_required'
         details: errorWords(e).details }
     : errorWords(e));
 
-export function openNewProjectDialog({ apiClient, onCreated }) {
+export function openNewProjectDialog({
+    apiClient,
+    onCreated,
+    storage,
+    openDestination = openServerDestination,
+    serverHost = '',
+    inAppServerView = null,
+    initialLocation = 'local',
+    computers = null,
+    subscribeComputers = null,
+    refreshComputers = null,
+    stateSnapshots = null,
+    readComputers = null,
+    refreshState = null,
+    openEngineSettings = null,
+    win = globalThis.window,
+}) {
     const maxNameLength = PROJECT_NAME_MAX;
+    const hostLabel = String(serverHost || '').trim();
     return new Promise((resolve) => {
         const backdrop = document.createElement('div');
         backdrop.className = 'ui-modal-backdrop new-project-backdrop';
+        const openGlyph = fluentIcon('open', 14, 'regular');
         backdrop.innerHTML = `
             <div class="ui-modal new-project-dialog" role="dialog" aria-modal="true" aria-labelledby="new-project-title">
                 <div class="ui-modal-head">
-                    <h3 id="new-project-title">New project</h3>
+                    <h3 id="new-project-title" data-np-title>New project</h3>
                 </div>
                 <div class="ui-modal-body">
-                    <label class="new-project-field ui-field">
-                        <span>Name</span>
-                        <input class="files-modal-input ui-control" data-np-name name="project-name" type="text" placeholder="My project" maxlength="${maxNameLength}">
-                    </label>
-                    <fieldset class="new-project-sources new-project-field">
-                        <legend>Working folder</legend>
-                        <div class="new-project-source-choices">${SOURCES.map(([value, label], index) => `
-                            <label><input class="ui-radio" type="radio" name="np-source" value="${value}"${index ? '' : ' checked'}> ${label}</label>`).join('')}
-                        </div>
-                        <p class="ui-field-help" data-np-help>${SOURCES[0][2]}</p>
-                    </fieldset>
-                    <div class="new-project-attach" data-np-attach hidden>
-                        <div data-np-browser></div>
-                        <div class="ui-field">
-                            <label class="local-toggle ui-field-inline">
-                                <input class="ui-checkbox" type="checkbox" name="project-init-git" data-np-initgit aria-describedby="new-project-init-git-help">
-                                Initialize Git and commit current files
-                            </label>
-                            <p class="ui-field-help" id="new-project-init-git-help">If this folder is not a Git repository yet, creates one and saves a snapshot of the current files using a local author identity. An existing repository is left as it is.</p>
-                        </div>
+                    <div class="new-project-location ui-field">
+                        <span id="new-project-location-label">Where</span>
+                        <div class="ui-segment-group" role="radiogroup" aria-labelledby="new-project-location-label" data-np-location></div>
                     </div>
-                    <div data-np-clone hidden>
+                    <div class="new-project-local" data-np-local>
+                        ${hostLabel ? '<p class="ui-field-help" data-np-server-context></p>' : ''}
                         <label class="new-project-field ui-field">
-                            <span>Git URL</span>
-                            <input class="files-modal-input ui-control" data-np-giturl name="project-git-url" type="text" placeholder="https://github.com/user/repo.git or git@github.com:user/repo.git">
+                            <span>Name</span>
+                            <input class="files-modal-input ui-control" data-np-name name="project-name" type="text" placeholder="My project" maxlength="${maxNameLength}">
                         </label>
+                        <fieldset class="new-project-sources new-project-field">
+                            <legend>Working folder</legend>
+                            <div class="new-project-source-choices">${SOURCES.map(([value, label], index) => `
+                                <label><input class="ui-radio" type="radio" name="np-source" value="${value}"${index ? '' : ' checked'}> ${label}</label>`).join('')}
+                            </div>
+                            <p class="ui-field-help" data-np-help>${SOURCES[0][2]}</p>
+                        </fieldset>
+                        <div class="new-project-attach" data-np-attach hidden>
+                            <div data-np-browser></div>
+                            <div class="ui-field">
+                                <label class="local-toggle ui-field-inline">
+                                    <input class="ui-checkbox" type="checkbox" name="project-init-git" data-np-initgit aria-describedby="new-project-init-git-help">
+                                    Initialize Git and commit current files
+                                </label>
+                                <p class="ui-field-help" id="new-project-init-git-help">If this folder is not a Git repository yet, creates one and saves a snapshot of the current files using a local author identity. An existing repository is left as it is.</p>
+                            </div>
+                        </div>
+                        <div data-np-clone hidden>
+                            <label class="new-project-field ui-field">
+                                <span>Git URL</span>
+                                <input class="files-modal-input ui-control" data-np-giturl name="project-git-url" type="text" placeholder="https://github.com/user/repo.git or git@github.com:user/repo.git">
+                            </label>
+                        </div>
+                        <p class="new-project-trust-note" data-np-trust hidden>
+                            The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
+                        </p>
+                        <div class="new-project-error ui-result" data-np-error role="alert"></div>
                     </div>
-                    <p class="new-project-trust-note" data-np-trust hidden>
-                        The agent gets <strong>read, write and shell</strong> in this folder when working on this project's tasks.
-                    </p>
-                    <div class="new-project-error ui-result" data-np-error role="alert"></div>
+                    <div class="new-project-engine" data-np-engine hidden></div>
+                    <div class="new-project-server" data-np-server hidden>
+                        <label class="new-project-field ui-field">
+                            <span>Server address or project link</span>
+                            <input class="files-modal-input ui-control" data-sp-input name="server-destination" type="url" placeholder="https://server.example or copied project link">
+                        </label>
+                        <label class="new-project-field ui-field">
+                            <span>Label (optional)</span>
+                            <input class="files-modal-input ui-control" data-sp-label name="server-destination-label" type="text" placeholder="Name on this device" maxlength="${maxNameLength}">
+                        </label>
+                        <p class="ui-field-help" data-sp-help>${SERVER_HELP_EXTERNAL}</p>
+                        <div class="server-project-list-wrap" data-sp-saved-wrap hidden>
+                            <span class="server-project-section-title">Saved on this device</span>
+                            <div class="server-project-list" data-sp-saved-list></div>
+                        </div>
+                        <div class="new-project-error ui-result" data-sp-error role="alert"></div>
+                    </div>
                 </div>
                 <div class="ui-modal-actions">
                     <button type="button" class="btn btn-default" data-np-cancel>Cancel</button>
-                    <button type="button" class="btn" data-primary data-np-create>Create project</button>
+                    <button type="button" class="btn btn-default" data-sp-secondary hidden><span>New project on server</span> ${openGlyph}</button>
+                    <button type="button" class="btn btn-default" data-sp-primary hidden><span>Open server</span> ${openGlyph}</button>
+                    <button type="button" class="btn btn-default" data-primary data-np-create>Create project</button>
                 </div>
             </div>
         `;
@@ -83,11 +130,50 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         let settled = false;
         let disposeFocus = () => {};
 
-        const setError = (result) => setResult(q('[data-np-error]'), typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
+        const setError = (result, { formatted = false } = {}) => {
+            const el = q('[data-np-error]');
+            if (el) {
+                if (formatted) el.dataset.i18nFmt = '1';
+                else el.removeAttribute?.('data-i18n-fmt');
+            }
+            setResult(el, typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
+        };
         const browser = mountFolderBrowser(q('[data-np-browser]'), {
             apiClient,
             onSelect: () => { q('[data-np-trust]').hidden = false; },
             onError: (e) => setError(failureWords(e)),
+        });
+
+        let destinations = null;
+        const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            destinations?.dispose();
+            browser.dispose();
+            disposeFocus();
+            backdrop.remove();
+            resolve(value);
+        };
+
+        destinations = createNewProjectDestinations({
+            backdrop,
+            q,
+            hostLabel,
+            storage,
+            openDestination,
+            inAppServerView,
+            initialLocation,
+            computers,
+            subscribeComputers,
+            refreshComputers,
+            stateSnapshots,
+            readComputers,
+            refreshState,
+            openEngineSettings,
+            win,
+            setError,
+            isSettled: () => settled,
+            finish,
         });
 
         function syncSource() {
@@ -98,23 +184,14 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             q('[data-np-trust]').hidden = !(
                 (source === 'attach' && browser.selected()) || source === 'clone' || source === 'genesis'
             );
-            if (source === 'attach' && !browser.current()) browser.open('');
+            if (destinations.isLocal() && source === 'attach' && !browser.current()) browser.open('');
         }
         backdrop.querySelectorAll('input[name="np-source"]').forEach((radio) => {
             radio.addEventListener('change', syncSource);
         });
 
-        const finish = (value) => {
-            if (settled) return;
-            settled = true;
-            browser.dispose();
-            disposeFocus();
-            backdrop.remove();
-            resolve(value);
-        };
-
         async function create() {
-            if (settled || q('[data-np-create]').disabled) return;
+            if (settled || !destinations.isLocal() || q('[data-np-create]').disabled) return;
             setError('');
             const name = (q('[data-np-name]').value || '').trim();
             const source = backdrop.querySelector('input[name="np-source"]:checked')?.value || 'fileless';
@@ -148,12 +225,16 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
             }
         }
         backdrop.addEventListener('click', (event) => {
-            if (event.target === backdrop || event.target.closest('[data-np-cancel]')) finish(null);
-            else if (event.target.closest('[data-np-create]')) create();
+            const target = event.target;
+            if (target === backdrop || target.closest('[data-np-cancel]')) { finish(null); return; }
+            if (target.closest('[data-np-create]')) { void create(); return; }
+            destinations.handleClick(target);
         });
+        destinations.mount();
         document.body.appendChild(backdrop);
+        translateNow(backdrop);
         disposeFocus = bindDialogFocus(q('[role="dialog"]'), {
-            initialFocus: q('[data-np-name]'),
+            initialFocus: destinations.initialFocusTarget(),
             onEscape: () => finish(null),
         });
     });
@@ -247,7 +328,7 @@ export const pinWords = (pinned, pending = false) => (pending ? (pinned ? 'Unpin
 // Returns true: the menu is open.
 export function openProjectRowMenu(project, {
     apiClient, anchorEl, point = null, menuButton = null, status = null, when = '', follow = null, fallbackFocus = null,
-    onChanged, onPin, isPinPending = () => false,
+    onChanged, onPin, onCopyLink = null, isPinPending = () => false,
 }) {
     const pinPending = isPinPending();
     const maxNameLength = PROJECT_NAME_MAX;
@@ -271,6 +352,7 @@ export function openProjectRowMenu(project, {
             pinWords(pinned, pinPending)}</button>
         <button type="button" role="menuitem" data-prm="rename">Rename…</button>
         <button type="button" role="menuitem" data-prm="folder">Working folder…</button>
+        <button type="button" role="menuitem" data-prm="copy-link">Copy project link</button>
         <button type="button" role="menuitem" class="danger" data-prm="delete">Delete project…</button>
         <span id="${MENU_NAME}" hidden data-i18n-skip></span>
     `;
@@ -314,6 +396,9 @@ export function openProjectRowMenu(project, {
             focusBack();
         } else if (action === 'folder') {
             if (await openProjectFolderDialog({ apiClient, project })) onChanged?.();
+            focusBack();
+        } else if (action === 'copy-link') {
+            await (onCopyLink ? onCopyLink(project) : copyProjectPermalink(project, { apiClient }));
             focusBack();
         } else if (action === 'delete') {
             const ok = await openConfirmDialog({

@@ -386,7 +386,7 @@ class ServedUI:
         return self._current.profile_scope
 
     def appearance_meta(self, headers: Mapping[str, str]) -> str:
-        """The appearance scope's meta for a builtin entry page (``/``, ``/onboarding``, the network login form), else ``""``.
+        """The appearance scope's meta for a builtin entry page (home, onboarding, Project entry or login), else ``""``.
 
         Offered only while this generation serves the builtin interface, so every page of one origin keeps the
         choice in one place, and never to the Telegram Mini App: its proxy origin does not move with the port, and
@@ -497,7 +497,16 @@ class ServedUI:
         return HTMLResponse(_NO_MAIN_UI_PAGE, status_code=404, headers=_NO_STORE)
 
     async def static(self, scope, receive, send):
-        app = self._current.static
+        current = self._current
+        app = current.static
+        # This versioned file is an entry document, not merely an asset: its loading/error view uses the same
+        # appearance scope as home. A missing file still follows StaticFiles' ordinary 404; never substitute Main.
+        if (current.selection.source == "builtin" and scope.get("path") == "/static/project-entry-v1.html"
+                and scope.get("method") in {"GET", "HEAD"}):
+            entry = self.builtin_dir / "project-entry-v1.html"
+            if entry.is_file():
+                html = _core_owned(entry.read_bytes().decode("utf-8"), self.appearance_meta(Headers(scope=scope)))
+                app = HTMLResponse(html, headers=_NO_STORE)
         if app is None:
             app = PlainTextResponse("Not Found", status_code=404)
         await app(scope, receive, send)

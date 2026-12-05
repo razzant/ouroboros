@@ -25,6 +25,7 @@ import { defaultChoices } from '../modules/settings_computers.js';
 import { MAC_NAME, THIS_COMPUTER, adoptListing, adoptThisComputer } from '../modules/computers.js';
 
 adoptThisComputer('MacBook Pro');  // the host's name, as /api/state carries it (remote_identity.this_computer_name)
+import { applyPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, HOME_ROWS } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
@@ -429,6 +430,7 @@ const settle = async (rounds = 16) => { for (let i = 0; i < rounds; i += 1) awai
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const KEY = 'OUROBOROS_ENGINE_CONNECTIONS';
 const TRUST = 'OUROBOROS_ENGINE_TRUST';
+const WEB_ORIGINS = 'OUROBOROS_ENGINE_WEB_ORIGINS';
 
 /** The settings server with its computers: the document with each key's token, a 409 for a list that changed since its
  *  token was read, and the engine endpoints (`status`: GET /api/engine-connections, `null` = unreadable; `checks` and
@@ -437,11 +439,11 @@ function server(t, { rows = [], status = [], checks = {}, catalogs = {}, disconn
     forgetSettingRows();
     const env = setup(t);
     const state = { calls: [], revision: 1, rows: structuredClone(rows), status: structuredClone(status), checks, catalogs, disconnect,
-        answer: true, extra: { [TRUST]: '{}', ...structuredClone(extra) } };
+        answer: true, extra: { [TRUST]: '{}', [WEB_ORIGINS]: '{}', ...structuredClone(extra) } };
     const documentNow = () => ({ OUROBOROS_MODEL: 'claudexor@vps::codex=gpt-6', OUROBOROS_CONNECTIONS: [], [KEY]: structuredClone(state.rows),
         ...state.extra,
-        _meta: { connections: [], effects: { [KEY]: 'next_call', [TRUST]: 'next_call' },
-            tokens: { [KEY]: `engines-${state.revision}`, [TRUST]: `trust-${state.revision}`, OUROBOROS_CONNECTIONS: 'list-1' },
+        _meta: { connections: [], effects: { [KEY]: 'next_call', [TRUST]: 'next_call', [WEB_ORIGINS]: 'now' },
+            tokens: { [KEY]: `engines-${state.revision}`, [TRUST]: `trust-${state.revision}`, [WEB_ORIGINS]: `web-${state.revision}`, OUROBOROS_CONNECTIONS: 'list-1' },
             setup_contract: { modelSlots: [{ slot: 'main', settingKey: 'OUROBOROS_MODEL', label: 'Main Model' }] } } });
     globalThis.fetch = async (url, init = {}) => {
         const path = String(url).split('?')[0];
@@ -452,7 +454,8 @@ function server(t, { rows = [], status = [], checks = {}, catalogs = {}, disconn
         if (path === '/api/settings') {
             const { if_unchanged: wanted, ...changed } = body;
             if ((wanted?.[KEY] && wanted[KEY] !== `engines-${state.revision}`)
-                || (wanted?.[TRUST] && wanted[TRUST] !== `trust-${state.revision}`)) {
+                || (wanted?.[TRUST] && wanted[TRUST] !== `trust-${state.revision}`)
+                || (wanted?.[WEB_ORIGINS] && wanted[WEB_ORIGINS] !== `web-${state.revision}`)) {
                 return response({ saved: false, code: 'settings_changed_elsewhere', error: 'Changed on another device. Reload the current value before saving.' }, 409);
             }
             if (KEY in changed) state.rows = structuredClone(changed[KEY]);
@@ -1222,4 +1225,157 @@ test('without Claudexor\'s install command an empty server says so and offers no
     assert.match(world.text('[data-engine-install-card]'), /has no command to install an engine on a server yet/);
     assert.equal(world.find('[data-engine-install]'), null, 'no Install while the CLI cannot do it');
     page.unmount();
+});
+
+test('a saved engine literally named new opens its actual Settings detail page instead of Add engine', async (t) => {
+    assert.equal(enginePath(), 'engines/new');
+    assert.deepEqual(parseEnginePath('engines/new'), { name: '', fresh: true });
+    assert.equal(enginePath('vps'), 'engines/vps');
+    assert.deepEqual(parseEnginePath('engines/vps'), { name: 'vps', fresh: false });
+    assert.equal(enginePath('new'), 'engines/entry/new');
+    assert.deepEqual(parseEnginePath(enginePath('new')), { name: 'new', fresh: false });
+    assert.equal(enginePath('entry'), 'engines/entry/entry');
+    assert.deepEqual(parseEnginePath('engines/entry'), { name: 'entry', fresh: false });
+    assert.deepEqual(parseEnginePath('engines/entry/entry'), { name: 'entry', fresh: false });
+    assert.equal(parseEnginePath('engines/entry/'), null);
+    assert.equal(parseEnginePath('engines/other/new'), null);
+
+    const target = { ssh_host: 'new-alias', engine_home: '~/.claudexor/v3', store: 'store-new', principal: WHO };
+    const world = server(t, {
+        rows: [{ name: 'new', label: 'New Cluster', ssh_host: 'new-alias', trusted: true }],
+        status: [{ name: 'new', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: {
+            [TRUST]: trustOf({ new: 'store-new' }),
+            [WEB_ORIGINS]: JSON.stringify({ new: { origin: 'https://new-cluster.example', target } }),
+        },
+    });
+    const heads = computerHeads(await readSettings(), []);
+    assert.equal(heads[0].path, 'engines/entry/new');
+    assert.equal(engineTitle(heads[0].path), 'New Cluster');
+
+    const page = await world.mount(enginePath('new'));
+    t.after(() => page.unmount());
+    assert.equal(world.find('[data-engine-add]'), null, 'must not open Add engine for saved engine named new');
+    assert.ok(world.find('[data-engine-form]'));
+    assert.equal(world.find('[data-engine-field="label"]').value, 'New Cluster');
+    assert.equal(world.find('[data-engine-web-origin]').value, 'https://new-cluster.example');
+});
+
+test('mounted engine page preserves edit-start web-origin identity on repoint, keeps dirty drafts across label save, and formats labels via fmtInto without i18n leaks', async (t) => {
+    const ACCEPTS_META_KEY = 'Off: nothing new starts on {name}, even where it is chosen. Running sessions finish.';
+    const ACCOUNTS_LEAD_KEY = 'Accounts belong to {name}; nothing is copied from {computer}.';
+    const WEB_ORIGIN_LEAD_KEY = 'Optional. Links {name} in New project and Other servers so you can open its Ouroboros interface directly.';
+    const seenMisses = new Set();
+    setMissTransport((payload) => {
+        for (const item of payload?.items || []) seenMisses.add(item.key);
+        return Promise.resolve({ ok: true });
+    });
+    // Hide any leftover dashboard_dom_fixture document during language setup/reset so applyPayload
+    // updates language state without walking or restoring against a minimal stub without TreeWalker/documentElement.
+    const applyWithoutDocument = (payload) => {
+        const previousDocument = globalThis.document;
+        globalThis.document = undefined;
+        try {
+            applyPayload(payload);
+        } finally {
+            globalThis.document = previousDocument;
+        }
+    };
+    applyWithoutDocument({ language: 'ru', english: false, revision: 91, entries: {} });
+    t.after(() => {
+        void flushMisses();
+        applyWithoutDocument({ language: '', english: true, revision: 0, entries: {} });
+        setMissTransport(() => Promise.resolve({ ok: true }));
+    });
+
+    const oldTarget = { ssh_host: 'old-host', engine_home: '~/.claudexor/v3', store: 'store-a', principal: WHO };
+    const world = server(t, {
+        rows: [{ name: 'vps', label: 'Secret Lab Box', ssh_host: 'old-host', trusted: true }],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: {
+            [TRUST]: trustOf({ vps: 'store-a' }),
+            [WEB_ORIGINS]: JSON.stringify({ vps: { origin: 'https://old.example', target: oldTarget } }),
+        },
+    });
+    const page = await world.mount('engines/vps');
+    t.after(() => page.unmount());
+    assert.equal(world.find('[data-engine-web-origin]').value, 'https://old.example');
+    assert.equal(world.find('[data-engine-accepts-meta]').dataset.i18nFmt, ACCEPTS_META_KEY);
+    assert.equal(world.find('[data-engine-accounts-lead]').dataset.i18nFmt, ACCOUNTS_LEAD_KEY);
+    assert.equal(world.find('[data-engine-web-origin-lead]').dataset.i18nFmt, WEB_ORIGIN_LEAD_KEY);
+
+    // Dirty Connection draft + engine repointed elsewhere -> clicking Web Origin Save (without typing) refuses with ZERO POSTs.
+    await world.type('label', 'Unsaved Label');
+    world.state.rows = [{ name: 'vps', label: 'Secret Lab Box', ssh_host: 'new-host', trusted: true }];
+    world.state.extra[TRUST] = trustOf({ vps: 'store-b' });
+    world.state.revision += 1;
+    globalThis.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'engines/vps' } });
+    await settle();
+    assert.equal(world.find('[data-engine-web-origin]').value, 'https://old.example');
+    await world.click('[data-engine-web-origin-save]');
+    assert.equal(world.posts().length, 0, 'stale displayed address must never POST to repointed target');
+    assert.equal(world.text('[data-engine-web-origin-result]'), 'Changed on another device. This is the current value.');
+    assert.equal(world.find('[data-engine-web-origin]').value, '');
+    assert.equal(world.find('[data-engine-field="label"]').value, 'Unsaved Label');
+    page.unmount();
+
+    // Even typing into a stale web-origin input after repoint + page-shown still preserves edit-start identity (zero POSTs).
+    const world2 = server(t, {
+        rows: [{ name: 'vps', label: 'Secret Lab Box', ssh_host: 'old-host', trusted: true }],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: {
+            [TRUST]: trustOf({ vps: 'store-a' }),
+            [WEB_ORIGINS]: JSON.stringify({ vps: { origin: 'https://old.example', target: oldTarget } }),
+        },
+    });
+    const page2 = await world2.mount('engines/vps');
+    t.after(() => page2.unmount());
+    await world2.type('label', 'Unsaved Label 2');
+    world2.state.rows = [{ name: 'vps', label: 'Secret Lab Box', ssh_host: 'new-host', trusted: true }];
+    world2.state.extra[TRUST] = trustOf({ vps: 'store-b' });
+    world2.state.revision += 1;
+    globalThis.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'engines/vps' } });
+    await settle();
+    const staleInput = world2.find('[data-engine-web-origin]');
+    staleInput.value = 'https://edited-stale.example';
+    await world2.container.fire('input', { target: staleInput });
+    await world2.click('[data-engine-web-origin-save]');
+    assert.equal(world2.posts().length, 0);
+    assert.equal(world2.text('[data-engine-web-origin-result]'), 'Changed on another device. This is the current value.');
+    page2.unmount();
+
+    // Unrelated Connection label save keeps a dirty web-origin draft intact and refreshes fmtInto labels without leaking private names.
+    const world3 = server(t, {
+        rows: [{ name: 'vps', label: 'Secret Lab Box', ssh_host: 'new-host', trusted: true }],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: { [TRUST]: trustOf({ vps: 'store-b' }), [WEB_ORIGINS]: '{}' },
+    });
+    const page3 = await world3.mount('engines/vps');
+    t.after(() => page3.unmount());
+    const webInput = world3.find('[data-engine-web-origin]');
+    webInput.value = 'https://draft.example';
+    await world3.container.fire('input', { target: webInput });
+    await world3.type('label', 'Renamed Private Box');
+    await world3.click('[data-editor-save]');
+    assert.equal(world3.find('[data-engine-web-origin]').value, 'https://draft.example');
+    assert.equal(page3.unsaved(), true);
+    assert.match(world3.text('[data-engine-accepts-meta]'), /Renamed Private Box/);
+    assert.match(world3.text('[data-engine-accounts-lead]'), /Renamed Private Box.*MacBook Pro/);
+    assert.match(world3.text('[data-engine-web-origin-lead]'), /Renamed Private Box/);
+    assert.equal(world3.find('[data-engine-accepts-meta]').dataset.i18nFmt, ACCEPTS_META_KEY);
+    assert.equal(world3.find('[data-engine-accounts-lead]').dataset.i18nFmt, ACCOUNTS_LEAD_KEY);
+    assert.equal(world3.find('[data-engine-web-origin-lead]').dataset.i18nFmt, WEB_ORIGIN_LEAD_KEY);
+    await world3.click('[data-engine-web-origin-save]');
+    assert.deepEqual(JSON.parse(world3.state.extra[WEB_ORIGINS]), {
+        vps: { origin: 'https://draft.example', target: { ssh_host: 'new-host', engine_home: '~/.claudexor/v3', store: 'store-b', principal: WHO } },
+    });
+    assert.equal(page3.unsaved(), false);
+
+    while (pendingMisses().length) await flushMisses();
+    const misses = [...seenMisses];
+    assert.ok(misses.includes(ACCEPTS_META_KEY));
+    assert.ok(misses.includes(ACCOUNTS_LEAD_KEY));
+    assert.ok(misses.includes(WEB_ORIGIN_LEAD_KEY));
+    const leaked = misses.filter((key) => /Secret Lab Box|Renamed Private Box|MacBook Pro/.test(key));
+    assert.deepEqual(leaked, [], `private labels/computer name must never leak to i18n misses: ${leaked}`);
 });

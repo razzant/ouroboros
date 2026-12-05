@@ -1652,10 +1652,13 @@ def test_project_sources_keep_selected_target(direct_server_with_data, engine): 
                 expect(name).to_be_focused()
                 # The foot's Cancel is the one way out (no head Close, U024); the focus still wraps inside the dialog.
                 expect(page.locator('.new-project-dialog [aria-label="Close"]')).to_have_count(0)
+                first_stop = page.locator('[data-np-where="local"]')
+                page.keyboard.press("Shift+Tab")
+                expect(first_stop).to_be_focused()
                 page.keyboard.press("Shift+Tab")
                 expect(page.locator("[data-np-create]")).to_be_focused()
                 page.keyboard.press("Tab")
-                expect(name).to_be_focused()
+                expect(first_stop).to_be_focused()
                 page.locator("[data-np-name]").fill("Scoped project")
                 page.locator(f'input[name="np-source"][value="{source}"]').check()
                 expected = {"name": "Scoped project"}
@@ -2106,7 +2109,7 @@ def _working_folder(ui, project_id):
     ui.expect(menu).to_be_visible()
     menu.evaluate("m => Promise.all(m.getAnimations().map((a) => a.finished.catch(() => null)))")
     items = menu.locator('[role="menuitem"]').all_inner_texts()
-    assert items[-3:] == ["Rename…", "Working folder…", "Delete project…"], items
+    assert items[-4:] == ["Rename…", "Working folder…", "Copy project link", "Delete project…"], items
     _shot(ui, f"menu-{project_id}")
     menu.locator('[data-prm="folder"]').click()
     dialog = ui.page.locator(DIALOG)

@@ -203,14 +203,18 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
     ``(direct turns, complete)``, so the census starts from the rows the revision stamped, and ``checkout`` its one
     observation of the core and builtin checkouts (``state_publication.checkout_identities``; read here when absent).
     """
+    from ouroboros import config
     from ouroboros.tools.github import github_token_from_env_or_settings
-    from ouroboros.config import load_settings
     from ouroboros.composer_cognition import main_chat_choice, main_cognition
     from ouroboros.model_slots import processing_tiers
     from ouroboros.route_choice import configured_references
+    from ouroboros.settings_integrity import skill_settings
     from ouroboros.subagent_runtime import subagents_availability
 
-    settings = load_settings()
+    # One coherent committed snapshot: strip this process's own env mirrors when a document exists so
+    # cleared/unset keys (e.g. OUROBOROS_NEW_SESSIONS_COMPUTER) cannot resurrect pre-env-projection;
+    # keep plain load_settings() when no document exists.
+    settings = skill_settings() if config.SETTINGS_PATH.exists() else config.load_settings()
     from ouroboros.usage_accounting import usage_projection, usage_writer_snapshot
     from supervisor.queue import get_evolution_status_snapshot
     from supervisor.state import TOTAL_BUDGET_LIMIT, control_value, load_state
@@ -373,7 +377,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         "subagents_mode": main_cognition(settings)["subagents_mode"],
         "subagents_availability": subagents_availability(settings),
         "main_route": configured_references()["main"],
-        "computers": _computers(),
+        "computers": _computers(settings),
         "processing_tiers": processing_tiers(settings),
         # The page reads the choice and whether a saved Ultrafast is withheld; the destination stays with the host.
         "main_chat": {key: value for key, value in main_chat_choice(settings, withheld=True).items()
@@ -399,12 +403,12 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
     }
 
 
-def _computers() -> Optional[Dict[str, Any]]:
+def _computers(settings: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Where new sessions start (``remote_placement.state_view``); None when unreadable, never "this computer"."""
     from ouroboros.remote_placement import state_view
 
     try:
-        return state_view()
+        return state_view(settings)
     except Exception:
         log.warning("Computers projection unavailable", exc_info=True)
         return None

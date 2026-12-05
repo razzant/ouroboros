@@ -13,6 +13,8 @@ import {
     APPLIES_NOW, changeWords, createRemoteSessions as mountRemoteSessions, endWords, failedPressWords, fileSizeWords, hhmm, outageWords, panicLines,
     pressWords, sessionLine, sessionRows, sizeWords, stillToComeWords,
 } from '../modules/remote_sessions.js';
+import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
+import { engineRecipientIdentity, engineWebOriginBasis, setEngineWebOrigin } from '../modules/settings_engine_connections.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 
@@ -925,4 +927,136 @@ test('a mounting room paints the computers\' labels at once; a Panic after the l
     const before = s.reads;
     await new Promise((resolve) => setTimeout(resolve, 1600));
     assert.equal(s.reads, before, 'the Panic read waits for no room');
+});
+
+test('computersOf and computersFromSettings project validated engine ui_origin and ui_binding and fail closed on 4-field target mismatch', () => {
+    const projected = computersOf({
+        computers: {
+            this_computer: 'MacBook Pro',
+            new_sessions: '',
+            agents: {},
+            engines: [
+                { name: 'vps', label: 'Lab VPS', enabled: true, trusted: true, ui_origin: 'http://127.0.0.1:19443', ui_binding: '0123456789abcdef' },
+                { name: 'lab', label: 'Lab GPU', enabled: true, trusted: false },
+            ],
+        },
+    });
+    assert.equal(projected.this_computer, 'MacBook Pro');
+    assert.equal(projected.engines[0].ui_origin, 'http://127.0.0.1:19443');
+    assert.equal(projected.engines[0].ui_binding, '0123456789abcdef');
+    assert.equal('ui_origin' in projected.engines[1], false);
+    assert.equal('ui_binding' in projected.engines[1], false);
+
+    const pairA = { store: 'store-1', principal: 'SHA256:host-key-1/1000' };
+    const pairB = { store: 'store-2', principal: 'SHA256:host-key-2/1000' };
+    const fromSettings = computersFromSettings({
+        OUROBOROS_ENGINE_CONNECTIONS: JSON.stringify([
+            { name: 'vps', label: 'Lab VPS', ssh_host: 'vps-alias', trusted: true },
+            { name: 'untrusted', label: 'Untrusted Box', ssh_host: 'u-alias', trusted: false },
+            { name: 'retrusted', label: 'Retrusted Box', ssh_host: 'r-alias', trusted: true },
+            { name: 'legacy', label: 'Legacy Target', ssh_host: 'l-alias', trusted: false },
+        ]),
+        OUROBOROS_ENGINE_TRUST: JSON.stringify({ vps: pairA, retrusted: pairB }),
+        OUROBOROS_ENGINE_WEB_ORIGINS: JSON.stringify({
+            vps: { origin: 'http://127.0.0.1:19443', target: { ssh_host: 'vps-alias', engine_home: '~/.claudexor/v3', ...pairA } },
+            untrusted: { origin: 'https://untrusted.example', target: { ssh_host: 'u-alias', engine_home: '~/.claudexor/v3', store: '', principal: '' } },
+            retrusted: { origin: 'https://retrusted.example', target: { ssh_host: 'r-alias', engine_home: '~/.claudexor/v3', ...pairA } },
+            legacy: { origin: 'https://legacy.example', target: { ssh_host: 'l-alias', engine_home: '~/.claudexor/v3' } },
+        }),
+    });
+    assert.equal(fromSettings.engines[0].ui_origin, 'http://127.0.0.1:19443');
+    assert.equal(fromSettings.engines[1].ui_origin, 'https://untrusted.example');
+    assert.equal('ui_origin' in fromSettings.engines[2], false, 'untrust->retrust to different (store, principal) must fail closed');
+    assert.equal('ui_origin' in fromSettings.engines[3], false, 'incomplete 2-field target must fail closed');
+});
+
+test('setEngineWebOrigin writes with 3-key CAS tokens, guards edit-start identity and origin, and surfaces 409 conflicts', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    const pairA = { store: 'store-1', principal: 'SHA256:host-key-1/1000' };
+    const state = {
+        version: 1,
+        values: {
+            OUROBOROS_ENGINE_CONNECTIONS: JSON.stringify([{ name: 'vps', label: 'Lab VPS', ssh_host: 'vps-alias', trusted: true }]),
+            OUROBOROS_ENGINE_TRUST: JSON.stringify({ vps: pairA }),
+            OUROBOROS_ENGINE_WEB_ORIGINS: '{}',
+        },
+        tokens: {
+            OUROBOROS_ENGINE_CONNECTIONS: 'conn@1',
+            OUROBOROS_ENGINE_TRUST: 'trust@1',
+            OUROBOROS_ENGINE_WEB_ORIGINS: 'web@1',
+        },
+        posts: [],
+        forceConflict: false,
+    };
+    const jsonResp = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    env.routes.set('/api/settings', async (_url, init = {}) => {
+        if (init.method !== 'POST') {
+            return jsonResp({
+                ...state.values,
+                _meta: {
+                    effects: { OUROBOROS_ENGINE_WEB_ORIGINS: 'now' },
+                    tokens: { ...state.tokens },
+                },
+            });
+        }
+        const body = JSON.parse(init.body);
+        state.posts.push(body);
+        if (state.forceConflict) {
+            state.forceConflict = false;
+            return jsonResp({ error: 'Changed on another device.', saved: false, code: 'settings_changed_elsewhere' }, 409);
+        }
+        const stale = Object.keys(body.if_unchanged || {}).filter((k) => body.if_unchanged[k] !== state.tokens[k]);
+        if (stale.length) {
+            return jsonResp({ error: 'Changed on another device.', saved: false, code: 'settings_changed_elsewhere' }, 409);
+        }
+        state.version += 1;
+        const oldVal = state.values.OUROBOROS_ENGINE_WEB_ORIGINS;
+        state.values.OUROBOROS_ENGINE_WEB_ORIGINS = body.OUROBOROS_ENGINE_WEB_ORIGINS;
+        state.tokens.OUROBOROS_ENGINE_WEB_ORIGINS = `web@${state.version}`;
+        return jsonResp({
+            status: 'saved',
+            changes: {
+                OUROBOROS_ENGINE_WEB_ORIGINS: { old: oldVal, new: body.OUROBOROS_ENGINE_WEB_ORIGINS, token: state.tokens.OUROBOROS_ENGINE_WEB_ORIGINS },
+            },
+        });
+    });
+
+    const initial = await readSettings();
+    const row = JSON.parse(initial.OUROBOROS_ENGINE_CONNECTIONS)[0];
+    const expectedIdentity = engineRecipientIdentity(initial, row);
+    const expectedOrigin = engineWebOriginBasis(initial, 'vps');
+
+    // 1. Valid save binds full 4-field target and sends all 3 CAS tokens.
+    const saved = await setEngineWebOrigin('vps', 'http://127.0.0.1:19443/', 'Lab VPS', { expectedIdentity, expectedOrigin });
+    assert.equal(saved.state, 'saved');
+    assert.equal(state.posts.length, 1);
+    assert.deepEqual(state.posts[0].if_unchanged, {
+        OUROBOROS_ENGINE_CONNECTIONS: 'conn@1',
+        OUROBOROS_ENGINE_TRUST: 'trust@1',
+        OUROBOROS_ENGINE_WEB_ORIGINS: 'web@1',
+    });
+    assert.deepEqual(JSON.parse(state.values.OUROBOROS_ENGINE_WEB_ORIGINS), {
+        vps: {
+            origin: 'http://127.0.0.1:19443',
+            target: { ssh_host: 'vps-alias', engine_home: '~/.claudexor/v3', ...pairA },
+        },
+    });
+
+    // 2. Stale edit-start expectedOrigin is refused client-side without POSTing.
+    const staleOriginRes = await setEngineWebOrigin('vps', 'https://vps.example', 'Lab VPS', { expectedIdentity, expectedOrigin });
+    assert.equal(staleOriginRes.state, 'changed_elsewhere');
+    assert.equal(state.posts.length, 1);
+
+    // 3. Server 409 conflict surfaces cleanly as changed_elsewhere.
+    const afterSave = await readSettings();
+    const nextOriginBasis = engineWebOriginBasis(afterSave, 'vps');
+    state.forceConflict = true;
+    const conflictRes = await setEngineWebOrigin('vps', 'https://vps.example', 'Lab VPS', { expectedIdentity, expectedOrigin: nextOriginBasis });
+    assert.equal(conflictRes.state, 'changed_elsewhere');
+
+    // 4. Clearing with fresh basis deletes the engine key cleanly.
+    const cleared = await setEngineWebOrigin('vps', '', 'Lab VPS', { expectedIdentity, expectedOrigin: nextOriginBasis });
+    assert.equal(cleared.state, 'saved');
+    assert.deepEqual(JSON.parse(state.values.OUROBOROS_ENGINE_WEB_ORIGINS), {});
 });

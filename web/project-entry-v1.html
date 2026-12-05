@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en" class="ouro-ui">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Ouroboros — Project entry</title>
+    <script src="/static/theme.js"></script>
+    <link rel="stylesheet" href="/static/ui.css">
+    <link rel="icon" href="/static/favicon.png" type="image/png">
+    <style>
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: var(--space-4);
+            box-sizing: border-box;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            font-family: var(--font-sans);
+        }
+        .project-entry-card {
+            width: min(460px, 100%);
+            display: flex;
+            flex-direction: column;
+            gap: var(--space-3);
+        }
+        .project-entry-card h1 {
+            margin: 0;
+            font-size: var(--type-section);
+            font-weight: 600;
+            line-height: var(--line-title);
+        }
+        .project-entry-card p {
+            margin: 0;
+            font-size: var(--type-body);
+            line-height: var(--line-body);
+            color: var(--text-secondary);
+            overflow-wrap: anywhere;
+        }
+        .project-entry-actions {
+            justify-content: flex-end;
+        }
+        .project-entry-card [hidden] {
+            display: none;
+        }
+        .project-entry-card a.btn {
+            text-decoration: none;
+        }
+    </style>
+</head>
+<body>
+    <main class="ui-card project-entry-card" role="main" aria-live="polite" data-entry-root>
+        <h1 data-entry-title>Checking project…</h1>
+        <p data-entry-status>Verifying this server and project identity.</p>
+        <div class="ui-section-actions project-entry-actions" data-entry-actions hidden>
+            <a class="btn btn-default" href="/" data-entry-home>Open server home</a>
+            <button type="button" class="btn btn-default" data-entry-retry hidden>Try again</button>
+            <a class="btn btn-default" href="/" data-entry-setup hidden>Open setup</a>
+        </div>
+    </main>
+    <script type="module" src="/static/modules/project_entry_page.js"></script>
+</body>
+</html>
