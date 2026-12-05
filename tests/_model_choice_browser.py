@@ -5,6 +5,7 @@ import datetime
 import json
 import re
 import threading
+import time
 
 from ouroboros import dialogue_store
 
@@ -237,8 +238,22 @@ def _post(page, path: str, data: dict) -> dict:
 
 
 def _idle(page) -> None:
-    page.wait_for_function("""async () => { const s = await (await fetch('/api/state', { cache: 'no-store' })).json();
-        return s.active_chat_activities_complete && s.active_chat_activities.length === 0; }""", timeout=90_000)
+    """Waits, for 90 s of wall clock as before, until `/api/state` lists no chat activity in a complete census.
+    Polled here: `wait_for_function` settles on an async predicate's first promise, true or not. A read still
+    unanswered when the 90 s end is aborted, and its error is the census reported."""
+    deadline = time.monotonic() + 90
+    census = None
+    while (left := deadline - time.monotonic()) > 0:
+        census = page.evaluate("""async (ms) => { try {
+                const s = await (await fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout(ms) })).json();
+                return { complete: s.active_chat_activities_complete, count: s.active_chat_activities.length,
+                    activities: s.active_chat_activities };
+            } catch (error) { if (error.name !== 'TimeoutError' && error.name !== 'AbortError') throw error;
+                return { unanswered: `${error.name}: ${error.message}` }; } }""", max(1, round(left * 1000)))
+        if census.get("complete") and census["count"] == 0:
+            return
+        page.wait_for_timeout(min(250, max(0, (deadline - time.monotonic()) * 1000)))
+    raise AssertionError(("chat activity never ended", census))
 
 
 def _asked(page, provider, marker: str, timeout: float = 90) -> None:
