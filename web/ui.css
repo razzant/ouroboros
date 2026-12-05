@@ -2709,7 +2709,11 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
 }
 /* The moving dots type: a wave 150 ms apart that lifts each dot 4px and a little larger (owner 20.10 2A). A sheet
    that hides marks rests their wave with `--mark-wave: none` (the closed phone drawer), never by painting them. */
-.status-mark[data-shape="moving"] > i { animation: var(--mark-wave) 1.15s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
+.status-mark[data-shape="moving"] > i {
+    transform: translateY(calc(-4px * var(--mark-beat))) scale(calc(1 + 0.18 * var(--mark-beat)));
+    opacity: calc(0.55 + 0.45 * var(--mark-beat));
+    animation: var(--mark-wave) 1.15s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
 .status-mark[data-shape="moving"] > i:nth-child(2) { animation-delay: 0.15s; }
 .status-mark[data-shape="moving"] > i:nth-child(3) { animation-delay: 0.3s; }
 .status-mark[data-shape="still"] { opacity: 0.4; }
@@ -2728,12 +2732,23 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
 .status-mark[data-hue="ok"] { color: var(--mark-ok); }
 .status-mark[data-hue="failed"] { color: var(--red); }
 .status-mark[data-hue="neutral"] { color: var(--text-meta); }
+/* Let the style timeline drive the lift: a compositor-only transform could freeze in a live macOS project card.
+   Translate retains fractional positions; moving a layout box by `top` snapped the wave to pixel steps. */
+@property --mark-beat {
+    syntax: "<number>";
+    inherits: false;
+    initial-value: 0;
+}
 @keyframes status-mark-bounce {
-    0%, 52%, 100% { transform: translateY(0) scale(1); opacity: 0.55; }
-    26% { transform: translateY(-4px) scale(1.18); opacity: 1; }
+    0%, 100% {
+        --mark-beat: 0;
+    }
+    50% {
+        --mark-beat: 1;
+    }
 }
 @media (prefers-reduced-motion: reduce) {
-    .status-mark[data-shape="moving"] > i { animation: none; }
+    .status-mark[data-shape="moving"] > i { animation: none; transform: none; opacity: 1; }
 }
 /* Fluent glyphs (page_icons.js fillIcon) are filled 20x20 geometry: a selector that strokes the hand-drawn Lucide
    svgs must never outline them, so they stay filled with the text colour and unstroked wherever they sit. */

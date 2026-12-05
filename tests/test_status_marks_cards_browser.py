@@ -48,6 +48,7 @@ applyCardWorkViews(new Map([['parent', parent]]), reconcileWorkState(emptyWorkSt
         turn: [{ kind: 'question', task_id: 'helper', quiz_id: 'q1' }], controls: [] }] }, 1));
 const rows = {
     working: census({ phase: 'working' }),
+    sending: census({ phase: 'working', model_activity: { phase: 'awaiting_response' } }),
     preparing: census({ phase: 'preparing' }),
     finalizing: census({ phase: 'finalizing' }),
     queued: census({ phase: 'queued' }),
@@ -96,6 +97,7 @@ window.ready = true;
 # Every row of the approved chip sheet: the chip's body tone and its mark's shape and hue.
 SHEET = {
     "working": ("Working", "live", "moving", "ink"),
+    "sending": ("Sending", "live", "moving", "ink"),
     "preparing": ("Preparing", "live", "moving", "ink"),
     "finalizing": ("Finalizing…", "live", "moving", "ink"),
     "queued": ("Queued", "neutral", "still", "ink"),
@@ -158,6 +160,28 @@ def _serve():
     return server
 
 
+def _check_sending_wave(page):
+    """Sample actual dot centres on the CSS clock, not a CI runner's frame rate. No simultaneous rest between waves."""
+    poses = page.locator('[data-row="sending"] .status-mark').evaluate("""mark => {
+        const dots = Array.from(mark.children);
+        const animations = dots.map(dot => dot.getAnimations()[0]);
+        const period = animations[0].effect.getTiming().duration;
+        animations.forEach(a => a.pause());
+        try {
+            return Array.from({length: 65}, (_, i) => {
+                animations.forEach(a => { a.currentTime = period * (1 + i / 64); });
+                return dots.map(d => { const r = d.getBoundingClientRect(); return r.y + r.height / 2; });
+            });
+        } finally { animations.forEach(a => a.play()); }
+    }""")
+    # A stepwise (unregistered) length or an integer-only lift is not the continuous four-pixel wave.
+    first = [row[0] for row in poses]
+    assert max(first) - min(first) == pytest.approx(4, abs=0.1)
+    assert len({round(y, 1) for y in first}) > 16
+    for before, after in zip(poses, poses[1:]):
+        assert any(abs(a - b) > 0.05 for a, b in zip(before, after)), (before, after)
+
+
 def _api(route):
     """Activity's three reads and the Logs backfill: one census-only direct turn, nothing queued or logged."""
     path = route.request.url.split("/api/", 1)[1]
@@ -216,6 +240,8 @@ def test_cards_activity_logs_and_budget_speak_the_status_marks(tmp_path, engine)
                     assert abs(chips["parent"]["width"] - chips["working"]["width"]) <= 0.5, (chips["parent"], chips["working"])
                     # The unconfirmed ring is faint.
                     assert chips["unconfirmed"]["opacity"] == "0.55", chips["unconfirmed"]
+                    if motion != "reduce":
+                        _check_sending_wave(page)
 
                     # Activity: a census row says the chip's word; Stop… is the neutral trigger, never danger red.
                     sub = page.locator('[data-activity-section="queue"] .activity-sub').first
