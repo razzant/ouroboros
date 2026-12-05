@@ -512,7 +512,7 @@ def _route_calibration_ratio(
         root = drive_root if drive_root is not None else canonical_evidence_root()
         sample = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens) or sample
         return float(start_density(root, route_fp, (local or ({},))[0].get("provider", provider), model, view_kind,
-                                   estimate_tokens, sample, effort)[0])
+                                   estimate_tokens, sample, effort, plan=True)[0])
     except Exception:
         log.debug("Fresh route token calibration unavailable", exc_info=True)
         return 1.0

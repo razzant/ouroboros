@@ -228,7 +228,7 @@ def own_count(sample: Any, route_fp: Any, effort: Any) -> Any:
 
 
 def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind: Any, size: Optional[int],
-                  sample: Any = None, effort: Any = "") -> Tuple[float, str]:
+                  sample: Any = None, effort: Any = "", plan: bool = False) -> Tuple[float, str]:
     """A request's density at ``size``: the newest comparable witness its bucket (``density_model``) holds, else its
     start's own private count where it is that request's (``own_count``), for this view at a comparable size, else the
     cold estimate of the family the route's model names, as the development branch reads it for a local route under
@@ -238,7 +238,8 @@ def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind
     own = bool(view_kind) and density_model(provider, "", view_kind) == LOCAL_DENSITY_MODEL  # its provider's (r40)
     if own and (mine := route_receipts(root, route_fp, {view_kind}, size)):
         return mine[0], "fresh_route_usage"  # an ordinary local Main's own receipts first (r39)
-    parent = own and view_kind in _SUBAGENT_TREE_VIEWS and route_receipts(root, route_fp, {"owner_turn"}, size)
+    # A local child takes its parent's turn only to plan: here that turn went out whole, of another make-up (r40b)
+    parent = own and view_kind in _SUBAGENT_TREE_VIEWS and (route_receipts(root, route_fp, {"owner_turn"}, size) if plan else None)
     resolved = resolve_main_token_density(root, route_fp, density_model(provider, model, view_kind),
                                           estimate_tokens=size, view_kind=view_kind, parent_receipt=parent and parent[0])
     if resolved[1] != "cold_estimate":
@@ -282,7 +283,7 @@ def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable):
     if not route_fp or not sendable or sendable * 4 < _TOKEN_DENSITY_MIN_CHARS:
         return None  # an observation this small is never recorded, so every start would ask again
     known = getattr(forms, "cold_sample", None)
-    if start_density(root, route_fp, "local", "", view_kind, sendable, known, forms.effort)[1] != "cold_estimate":
+    if start_density(root, route_fp, "local", "", view_kind, sendable, known, forms.effort, True)[1] != "cold_estimate":
         return known  # warm at the size the start consumes
     shown = []
 

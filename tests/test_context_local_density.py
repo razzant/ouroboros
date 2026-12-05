@@ -1892,25 +1892,54 @@ def test_the_start_bound_reads_every_receipt_the_full_plan_can_choose(routes, mo
             pytest.approx(0.669))
 
 
-def test_a_child_on_a_returning_route_inherits_its_parents_receipt_of_that_route(routes, monkeypatch, tmp_path):
-    """Astra r39 (2.3; ``case.sh child``): a first ``subagent`` (and by the same code a nanny) on a route whose parent
-    turn survives only in the route's own place took the cold family estimate and ended ``MinimumViewUnfit`` where the
-    development branch sends the task whole (68 795, 8 192 for the reply). The development branch's order holds from
-    plan to send: the child's own view in both places, then the same route's comparable ``owner_turn``."""
+def test_a_child_on_a_returning_route_inherits_its_parents_receipt_only_when_it_plans(routes, monkeypatch, tmp_path):
+    """Astra r39 (2.3; ``case.sh child 240|300``, ``child_route.sh``): a first ``subagent`` (and by the same code a
+    nanny) on a route whose parent turn survives only in the route's own place took the cold family estimate and ended
+    ``MinimumViewUnfit``. Inheriting the parent's row from plan to send (r40) sent the 185-record history (59 778) but
+    nothing at 240 and 300: here the parent's first request goes out whole and measures lighter (0.748) than the child's
+    (~1.25), so every round and recovery pass priced the child by it and the exact count refused twice. The child plans
+    by the parent's comparable ``owner_turn`` and measures its rounds by its own receipt or the cold estimate (her
+    control: 240 sent 65 599, 300 68 605, 185 59 785, r40b)."""
     world, route = _returning_route(monkeypatch, tmp_path)
+    cold = (ce.cold_family_density(OPUS), "cold_estimate")
     for view in ("child", "nanny"):
-        assert context_measurement.start_density(tmp_path, route, "local", OPUS, view, 50_000) == (
-            0.669, "fresh_route_usage")
-    world.settled("local", "child", 50_000, 45_000, name=OPUS)  # the child's own row: in both places
-    assert context_measurement.start_density(tmp_path, route, "local", OPUS, "child", 50_000) == (
-        0.9, "fresh_route_usage")
+        for size in (40_000, 50_000, 68_000):  # every size at which the parent's row is comparable
+            assert context_measurement.start_density(tmp_path, route, "local", OPUS, view, size, plan=True) == (
+                0.669, "fresh_route_usage")  # the plan: 185-like (and 240/300-like) histories plan by the parent
+            assert context_measurement.start_density(tmp_path, route, "local", OPUS, view, size) == cold
+    world.settled("local", "child", 50_000, 45_000, name=OPUS)  # the child's own row: in both places, at plan and send
+    for plan in (True, False):
+        assert context_measurement.start_density(tmp_path, route, "local", OPUS, "child", 50_000, plan=plan) == (
+            0.9, "fresh_route_usage")
     with ce._store_transaction(tmp_path):  # in the lane's bucket alone, it still comes before the parent's
         data = ce._load(tmp_path)
         data[ce.LOCAL_ROUTE_DENSITY][route] = [row for row in data[ce.LOCAL_ROUTE_DENSITY][route]
                                                if row["view_kind"] != "child"]
         ce._save(tmp_path, data)
-    assert context_measurement.start_density(tmp_path, route, "local", OPUS, "child", 50_000) == (
-        0.9, "fresh_route_usage")
+    for plan in (True, False):
+        assert context_measurement.start_density(tmp_path, route, "local", OPUS, "child", 50_000, plan=plan) == (
+            0.9, "fresh_route_usage")
+
+
+def test_a_local_child_measures_its_rounds_without_the_parents_row_wherever_that_row_is_kept(routes, monkeypatch,
+                                                                                               tmp_path):
+    """r40b: the rule holds for the parent's row in the lane's bucket too (a parent turn not yet evicted), and only for
+    a local route: a cloud child inherits its parent's comparable turn at plan and send, as the development branch."""
+    from datetime import datetime, timezone
+
+    world = _review_world(monkeypatch, tmp_path, "local-model", datetime(2026, 8, 1, tzinfo=timezone.utc),
+                          local_seat=True)
+    world.settled("local", "owner_turn", 50_000, 33_450, name=OPUS)
+    local = ce.route_fingerprint(provider="local", base_url="", model=OPUS)
+    assert context_measurement.start_density(tmp_path, local, "local", OPUS, "child", 50_000, plan=True) == (
+        0.669, "fresh_route_usage")
+    assert context_measurement.start_density(tmp_path, local, "local", OPUS, "child", 50_000) == (
+        ce.cold_family_density(OPUS), "cold_estimate")
+    world.settled("openrouter", "owner_turn", 50_000, 42_500, name=OPUS)
+    cloud = ce.route_fingerprint(provider="openrouter", base_url="", model=OPUS)
+    for plan in (True, False):
+        assert context_measurement.start_density(tmp_path, cloud, "openrouter", OPUS, "child", 50_000, plan=plan) == (
+            0.85, "fresh_route_usage")
 
 
 def test_only_a_local_provider_and_a_main_view_use_a_routes_own_place(routes, monkeypatch, tmp_path):

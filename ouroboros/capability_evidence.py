@@ -798,7 +798,7 @@ def resolve_main_token_density(
                                     for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind))
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
-        if view_kind in _SUBAGENT_TREE_VIEWS:
+        if view_kind in _SUBAGENT_TREE_VIEWS and parent_receipt is not None:  # None: no parent's turn (r40b)
             if parent_receipt:  # its local route's own (``context_measurement.start_density``, r40)
                 return parent_receipt, "fresh_route_usage"
             parent_route, parent_model = (
