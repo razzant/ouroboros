@@ -502,8 +502,8 @@ def counterfactual_start_shape(plan):
 
 def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, tool_frames,
                    window_record, window_tokens, admitted, preferred, output_reserve, working_reserve_tokens,
-                   standing_pins=None):
-    """Resolve per-frame tools and admissible window before pricing any memory; alternative tools stay lazy."""
+                   standing_pins=None, charge_tool_schemas=True):
+    """Resolve the frame's tool names and window. Price schema bytes only if this request can carry them."""
     from ouroboros.context_budget import context_mode_limits
     from ouroboros.tool_policy import passthrough_tool_schemas, select_tool_schemas
 
@@ -528,7 +528,14 @@ def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, 
                   if record and record.usable is not None else window_tokens)
         return target, reserve, window, record
 
-    return tools_for, limits
+    if charge_tool_schemas:
+        return tools_for, limits
+
+    @cache
+    def without_schema_bytes(mode):
+        return replace(tools_for(mode), schemas=())  # keep chosen names for the memory reader's paths
+
+    return without_schema_bytes, limits
 
 
 def required_book_addition(plan: Any, mode: str) -> int:

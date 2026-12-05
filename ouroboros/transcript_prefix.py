@@ -690,6 +690,7 @@ def retire_unbound_reasoning(slot: Any, messages: List[Dict[str, Any]], tools: A
     Cold continuations already carry messages and schemas in their context
     observation. Without either baseline nothing vouches for the signatures.
     Repeated preparation is idempotent and never advances the recorded baseline.
+    Nothing is reported here: only its record (``count_reasoning_retirement``).
     """
     found = departure(slot, messages, tools)
     if found is None:
@@ -699,12 +700,7 @@ def retire_unbound_reasoning(slot: Any, messages: List[Dict[str, Any]], tools: A
 
     counts = [retire_prefix_bound_reasoning(message) for message in messages[index:]]
     blocks, turns = sum(counts), sum(bool(count) for count in counts)
-    if not blocks:
-        return None
-    fact = {"index": index, "cause": cause, "turns": turns, "blocks": blocks}
-    log.warning("Earlier reasoning not replayed: conversation changed at message %s (%s); %s turns, %s blocks retired",
-                index, cause, turns, blocks)
-    return fact
+    return {"index": index, "cause": cause, "turns": turns, "blocks": blocks} if blocks else None
 
 
 def _break_identity(fact: Mapping[str, Any]) -> tuple:
@@ -1026,41 +1022,49 @@ def reasoning_retirement_fact(usage: dict, round_idx: Any) -> str:
 
 def prepare_reasoning_for_send(slot: Any, messages: list, tools: Any, *, round_idx: Any,
                                usage: dict, context: Any = None) -> Optional[dict]:
-    """Retire and record one Logs checkpoint; only Main supplies a round context.
-
-    Reporting happens before dispatch, including on a later failed send. The
-    answered-send observer consumes the same break identity without emitting it twice.
-    A Main round context also supplies its callback for the one updating task row.
-    """
+    """Retire and record one Logs checkpoint; only Main supplies a round context. Reporting happens before dispatch,
+    including on a later failed send; a Max I asked back counts its own once it went (``loop_routes._went_max``), as
+    does a Low prepared in place of a sent Max, bound to its own dispatch (``loop_routes._FirstContactHint``)."""
     fact = retire_unbound_reasoning(slot, messages, tools)
-    if fact is None:
-        return None
-    from pathlib import Path
-    from ouroboros.loop_messages import _emit_checkpoint_event
+    if fact is not None:
+        count_reasoning_retirement(slot, fact, *reasoning_retirement(slot, fact, messages, round_idx=round_idx,
+                                                                     usage=usage), usage=usage, context=context)
+    return fact
 
-    for key, count in (("reasoning_retired", 1), ("reasoning_retired_turns", fact["turns"]),
-                       ("reasoning_retired_blocks", fact["blocks"])):
-        usage[key] = int(usage.get(key) or 0) + count
+
+def reasoning_retirement(slot: Any, fact: Mapping[str, Any], messages: list, *, round_idx: Any, usage: dict) -> tuple:
+    """``(the round's fact, its Logs checkpoint)`` for ``fact`` as the send's observer names it; nothing is recorded."""
     earlier = usage.get("_reasoning_retired_round") or {}
     previous, _ = _baseline(slot)
-    details = _break_details(fact["index"], fact["cause"], len(previous) if isinstance(previous, list) else 0,
-                             _stamps(slot))
+    sent = len(previous) if isinstance(previous, list) else None
+    details = _break_details(fact["index"], fact["cause"], sent or 0, _stamps(slot))
     current = {**fact, "round": round_idx, "sanctioned_by": details["sanctioned_by"]}
     if earlier.get("round") == round_idx:
         current.update(turns=earlier["turns"] + fact["turns"], blocks=earlier["blocks"] + fact["blocks"])
         if earlier["index"] < fact["index"]:
             current.update(index=earlier["index"], cause=earlier["cause"], sanctioned_by=earlier.get("sanctioned_by"))
+    return current, {"checkpoint_kind": CHECKPOINT_KIND, "round": round_idx, "index": fact["index"],
+                     "previous_messages": sent, "current_messages": len(messages), **details, "reasoning_retired": fact}
+
+
+def count_reasoning_retirement(slot: Any, fact: Mapping[str, Any], current: dict, checkpoint: dict, *, usage: dict,
+                               context: Any = None) -> None:
+    """Record and log a retirement whose request goes (``reasoning_retirement``) once: the answered-send observer
+    consumes the same break identity; a Main round context also supplies its callback for the one updating task row."""
+    from ouroboros.loop_messages import _emit_checkpoint_event
+    from ouroboros.preflight_receipts import canonical_data_root
+
+    log.warning("Earlier reasoning not replayed: conversation changed at message %s (%s); %s turns, %s blocks retired",
+                fact["index"], fact["cause"], fact["turns"], fact["blocks"])
+    for key, count in (("reasoning_retired", 1), ("reasoning_retired_turns", fact["turns"]),
+                       ("reasoning_retired_blocks", fact["blocks"])):
+        usage[key] = int(usage.get(key) or 0) + count
     usage["_reasoning_retired_round"] = current
-    checkpoint = {"checkpoint_kind": CHECKPOINT_KIND, "round": round_idx, "index": fact["index"],
-                  "previous_messages": len(previous) if isinstance(previous, list) else None,
-                  "current_messages": len(messages), **details, "reasoning_retired": fact}
     if slot is not None:
         slot._reasoning_retirement_break = _break_identity(checkpoint)
     main_context = context
     context = main_context if main_context is not None else slot
     task_id = str(getattr(context, "task_id", "") or "")
-    from ouroboros.preflight_receipts import canonical_data_root
-
     count_history_change(usage, checkpoint, drive_root=canonical_data_root(slot), task_id=task_id)
     progress = (getattr(main_context, "emit_progress", None) or getattr(slot, "_reasoning_retirement_progress", None)
                 if main_context is not None else None)
@@ -1076,7 +1080,6 @@ def prepare_reasoning_for_send(slot: Any, messages: list, tools: Any, *, round_i
     elif main_context is None or drive_logs is None:
         drive_logs = Path(slot.drive_root) / "logs" if getattr(slot, "drive_root", None) else None
     _emit_checkpoint_event(getattr(context, "event_queue", None), task_id, drive_logs, checkpoint)
-    return fact
 
 
 def retire_main_reasoning(ctx: Any, messages: Optional[list] = None) -> Optional[dict]:

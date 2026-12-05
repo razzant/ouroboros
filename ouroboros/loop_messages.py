@@ -1265,6 +1265,8 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     line = context_facts_line(ctx, money=money, measured=measured, focus_fact=focus_fact, subagents_fact=subagents_fact,
                               now=now)
     ctx.messages.append(row := bound_host_row(CONTEXT_FACTS_NAME, line))
+    if (trial := getattr(ctx, "unsent_max", None)) is not None:
+        trial.rows.append(row)  # it states a Max not sent yet: one that never goes takes it along (``loop_routes.leave_max``)
     usage[FRESH_FACTS_KEY] = row[HOST_TEXT_SHA_KEY]  # new: no candidate has carried it yet
     usage["_context_facts_round"] = ctx.round_idx
     usage["_context_facts_key"] = key

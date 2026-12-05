@@ -310,8 +310,10 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any, *,
             from ouroboros.llm_attempt import ConnectionUnavailable
 
             raise ConnectionUnavailable(f"openai@{connection}" if connection else "openai", "invalid_api_surface")
+        from ouroboros.net_transport import openai_sdk_account
+
         return {"api_key": get("api_key", ""), "base_url": "https://api.openai.com/v1", "default_headers": {},
-                "api_surface": surface, **_DIRECT_LANE}
+                "api_surface": surface, "sdk_account": openai_sdk_account(), **_DIRECT_LANE}
     if provider == "anthropic":
         return {"api_key": get("api_key", ""), "base_url": "https://api.anthropic.com/v1", "default_headers": {},
                 "contract_headers": {"anthropic-version": "2023-06-01"}, **_DIRECT_LANE}
@@ -737,7 +739,7 @@ class _ProviderRoutingMixin:
         # The keepalive transport carries SDK-equivalent pool limits (an
         # explicit transport ignores the Client-level limits); proxy-routed
         # installs keep their proxy mounts (see keepalive_http_client).
-        from ouroboros.net_transport import openai_client_class
+        from ouroboros.net_transport import new_openai_client
 
         kwargs: Dict[str, Any] = {
             "api_key": str(target.get("api_key") or ""),
@@ -751,7 +753,7 @@ class _ProviderRoutingMixin:
             kwargs["base_url"] = base_url
         if headers:
             kwargs["default_headers"] = headers
-        return openai_client_class(target)(**kwargs)
+        return new_openai_client(target, **kwargs)
 
     def _get_remote_client(self, target: Dict[str, Any]):
         base_url = str(target.get("base_url") or "")
@@ -762,7 +764,8 @@ class _ProviderRoutingMixin:
         from ouroboros.net_transport import extra_ca_bundle
 
         cache_key = (str(target.get("provider") or ""), base_url, api_key, headers, extra_ca_bundle(),
-                     bool(target.get("keyless")), single_physical_send_active())
+                     bool(target.get("keyless")), single_physical_send_active(),
+                     tuple(sorted((target.get("sdk_account") or {}).items())))
         if cache_key not in self._remote_clients:
             self._remote_clients[cache_key] = self._new_remote_client(target)
         return self._remote_clients[cache_key]
@@ -816,11 +819,12 @@ class _ProviderRoutingMixin:
         from ouroboros.net_transport import extra_ca_bundle
 
         cache_key = (str(target.get("provider") or ""), base_url, api_key, headers, extra_ca_bundle(),
-                     bool(target.get("keyless")), single_physical_send_active())
+                     bool(target.get("keyless")), single_physical_send_active(),
+                     tuple(sorted((target.get("sdk_account") or {}).items())))
 
         client = self._async_remote_clients.get(cache_key)
         if client is None:
-            from ouroboros.net_transport import openai_client_class
+            from ouroboros.net_transport import new_openai_client
 
             kwargs: Dict[str, Any] = {
                 "api_key": api_key,
@@ -833,7 +837,7 @@ class _ProviderRoutingMixin:
                 kwargs["base_url"] = base_url
             if sent_headers:
                 kwargs["default_headers"] = sent_headers
-            client = openai_client_class(target, async_client=True)(**kwargs)
+            client = new_openai_client(target, async_client=True, **kwargs)
             self._async_remote_clients[cache_key] = client
         return client
 

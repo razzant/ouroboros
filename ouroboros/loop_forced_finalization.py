@@ -220,10 +220,14 @@ def _timeout_repeat_notice(usage: Dict[str, Any], task_id: str) -> str:
 
         rail = str(usage.get("reason_code") or "")
         forced_rail = rail in BEST_EFFORT_REASON_CODES  # it ended the round before the repeat could go
-        cause = ("this call's retry budget was already spent" if record.get("budget_spent") else
+        restored = record.get("recovered") and record.get("state") == "granted" and record.get("max_ask")
+        cause = (last["error"] if last.get("failure_code") == "timeout_repeat_changed" else  # ``exact_repeat_admission``
+                 "this call's retry budget was already spent" if record.get("budget_spent") else
                  "owner requested finalization" if rail == "owner_requested_finalization" else
                  "the task deadline left no room" if kind == "deadline_exhausted" or rail in {"deadline_local", "finalization_grace"}
-                 or same and not forced_rail else rail if forced_rail else last.get("failure_code") or kind or "unrecorded")
+                 or same and not (forced_rail or restored) else rail if forced_rail else
+                 "it continued from its working checkpoint, where the Max it had asked for is prepared anew, so the "
+                 "request that timed out cannot be resent" if restored else last.get("failure_code") or kind or "unrecorded")
         repeat = f"The one same-model repeat it earned was not sent ({cause})."
     code = first.get("status_code")
     status = f"status {code}" if isinstance(code, int) and code >= 400 else "typed as a timeout"
@@ -889,6 +893,7 @@ def _call_forced_model_once(
     admission: Optional[Dict[str, Any]] = None, parameter_predicate: Any = None,
 ) -> str:
     from ouroboros.context_view_facts import append_refused_sends
+    from ouroboros.loop_routes import final_send
     from ouroboros.subagent_bootstrap import is_configured_api_child
 
     if admitted_request is None and _loop()._retire_main_reasoning(ctx):
@@ -914,9 +919,10 @@ def _call_forced_model_once(
     # The forced call owns the same write-ahead allowance as an ordinary round.
     # Named residual: reads refused-image memory, never recovers a first refusal.
     previous_call = ctx.accumulated_usage.get("_last_llm_call_meta")
+    # Only the round-limit send decides a Max I asked back (final_send).
     from ouroboros.local_role_order import walking_no_list
     with model_call_scope(ctx), carried_once_dispatched(ctx, messages=initial_messages), walking_no_list():
-        final_msg, _final_cost = _loop().call_llm_with_retry(
+        final_msg, _final_cost = final_send(ctx, physical, lambda physical, **seam: _loop().call_llm_with_retry(
             ctx.llm,
             ctx.messages,
             ctx.active_model,
@@ -933,9 +939,7 @@ def _call_forced_model_once(
             deadline_ts=ctx.deadline_ts,
             response_meta_out=response_meta,
             transport_reserve_sec=0.0,
-            allow_server_web_search=_loop()._server_web_allowed_by_task(
-                getattr(getattr(ctx, "tools", None), "_ctx", None)
-            ),
+            allow_server_web_search=_loop()._server_web_allowed_by_task(owner_ctx),
             initial_messages=initial_messages,
             physical_context=physical,
             candidate_predicate=task_pacing.forced_candidate_predicate(admitted_request, admission),
@@ -944,7 +948,7 @@ def _call_forced_model_once(
             send_clock_policy=main_clock_policy(
                 getattr(owner_ctx, "task_metadata", {}), task_type=str(getattr(ctx, "task_type", "") or "")),
             configured_api_child=is_configured_api_child(owner_ctx),  # a forced call is still that actor's call
-        )
+            **seam))
     from ouroboros.loop_transport import emit_route_notice
     emit_route_notice(ctx.accumulated_usage, getattr(ctx, "emit_progress", None))  # its route's words, as a round's
     # The reply's calls as data for the one completion request this rail may read; none executes and
@@ -1414,8 +1418,11 @@ def _forced_final_answer(
             else:
                 parameter_predicate = (recap_parameter_predicate(parameter_failure, model=ctx.active_model,
                                        use_local=ctx.active_use_local) if parameter_failure else None)
-                forced = (_loop()._call_forced_model_once(ctx, parameter_predicate=parameter_predicate)
-                          if parameter_predicate else _loop()._call_forced_model_once(ctx))
+                if parameter_predicate:  # a received parameter refusal keeps its own candidate check
+                    forced = _loop()._call_forced_model_once(ctx, parameter_predicate=parameter_predicate)
+                else:
+                    with _loop().final_request(reason_code):  # only the round limit's own request decides my Max ask
+                        forced = _loop()._call_forced_model_once(ctx)
             extracted, response_meta = forced_response_parts(forced, ctx.accumulated_usage)
         except ModelWaitInterrupted as error:
             # Rejoin the loop's control rails; Pause is not a failed final draft

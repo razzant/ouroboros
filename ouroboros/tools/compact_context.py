@@ -198,13 +198,15 @@ def _standing_unit_ids(units, standing: dict, named=()) -> list:
 
 
 def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONICAL_OBSERVATION,
-                        fit_measurement=None) -> None:
+                        fit_measurement=None, answer=None) -> None:
     """Capture a usable turn's canonical source; prospective pricing never calls this.
 
     Nothing is added to the prompt or cache identity. Inspect pins this one
     observation for a later authored request, so its own tool pair and newer
     owner messages cannot make that request stale by construction.
     Physical vision/provider projections remain in the existing request artifacts.
+    ``answer`` is that turn's message and its operation's route: on Claudexor
+    only it names the recipient of a view Max may return to (``answered_recipient``).
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.section_floor import shown_core
@@ -228,6 +230,11 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
     ref = getattr(physical_capture, "candidate_manifest_ref", None)
     observation["chronicle_lead_rule"] = ref.get("chronicle_lead_rule") if isinstance(ref, dict) else None
     observation.update(exposed_units=[], physical_source_status="unavailable")
+    sent_mode = getattr(getattr(physical_capture, "physical_context", None), "rendered_mode", None)
+    if memory and sent_mode == mode:  # whom this very view went to: a Max asked on it is theirs (``max_recipient``)
+        observation["recipient"] = (  # a plan prepared since (a rotation's) names none
+            bound_for(physical_capture) if getattr(physical_capture, "provider", "") != "claudexor" else
+            [] if max_return_refusal(plan, mode) else answered_recipient(physical_capture, answer, plan))
     if physical_capture is None or not physical_capture.candidate_manifest_ref:
         return
     from ouroboros.context_compaction import exposed_context_units, exposed_context_units_from_atoms, physical_message_rows
@@ -478,6 +485,137 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
         return unavailable("metadata_source_unavailable")
 
 
+MAX_RETURN = "mode:max"  # the one view_address naming a frame: my human's Max, asked back from a Low the window took
+_MAX_RETURN_RULE = (
+    "The window took this view from my human's Max to Low. view_address mode:max, alone or beside a fold, asks that Max "
+    "back for the recipient this view was sent to: my next request on my own route decides it once, and carries it "
+    "where a start's own frame of Max, with the memory forms I chose, leaves the work's room beside the whole reply "
+    "reserve on that very request and still does as it goes out. If that request goes to another recipient, or Max "
+    "does not fit, the ask is spent: it stays Low and a host line says why, and I may ask again. Beside a fold it is "
+    "asked only if the fold applies. Unasked, the room this view leaves stays free.")
+_MAX_ASKED = (" Max asked back{}: my next request on my own route decides it once, by a start's own frame of Max there. "
+              "Going to another recipient than this view's spends the ask, as a Max that does not fit does; a host line "
+              "says why it is not taken.")
+
+
+def bound_for(attempt) -> list:
+    """The recipient a request, or the capture of its send, was bound for, as that very request resolved it: provider,
+    model, the account it names (``dispatch_account``: a saved connection's revision; the local runtime's is in its
+    binding, as a send that could not count its input names none) and the opaque binding of its physical target
+    (``recipient``: ``llm_attempt.recipient_scope``). No key, URL or earlier window measurement is in it. Where nothing
+    binds the target (no credential, no keyless route) it names none (``[]``), which matches no ask: two unknowns are
+    not one recipient. On Claudexor neither a pinned profile, which may be signed in anew, nor Auto names the account
+    and its window: the binding is the row of an answer a Max seeks, where the request's final messages carry it
+    (``llm_substitution.sought_continuation``) to an engine known to send it to that row's account or to none
+    (``binds_continuations``), beside the window it was measured in (one witnessed for an account), as the answer named
+    its recipient (``answered_recipient``)."""
+    physical, provider = getattr(attempt, "physical_context", None), str(getattr(attempt, "provider", "") or "")
+    binding, engine = str(getattr(physical, "recipient", "") or ""), provider == "claudexor"
+    named = [provider, str(getattr(attempt, "model", "") or ""),
+             "" if engine or provider == "local" else str(getattr(physical, "dispatch_account", "") or ""), binding]
+    if engine:
+        bound = getattr(physical, "window_witness_bound", False)
+        named.append(str(getattr(physical, "window_observation_fp", "") or "") if bound else "")
+    return named if binding else []
+
+
+def answered_recipient(attempt, answer, plan) -> list:
+    """The recipient of a Claudexor send, pinned or Auto, whose usable answer is ``answer`` (its message and the route of
+    the operation that produced it): the account and model that operation names whole and the answer's own continuation
+    names alike, in the form the engine binds (``llm_substitution.answered_continuation``: that row binds my next
+    request there), and the window this plan holds for that very account and model (``llm_substitution.plan_account``).
+    What the send carried proves nothing: a first Low after a switch may have gone without any continuation. ``[]``
+    where any of the three is missing or they disagree."""
+    from ouroboros.context_window import observation_scope
+    from ouroboros.llm_substitution import _identity, answered_continuation, plan_account
+    from ouroboros.provider_models import claudexor_engine, parse_claudexor_model
+
+    message, route = answer if isinstance(answer, tuple) and len(answer) == 2 else (None, None)
+    row = answered_continuation(message, route)
+    if not row:
+        return []
+    model = str(getattr(plan, "model", "") or "")
+    try:
+        source, resolved = parse_claudexor_model(model)
+    except ValueError:  # a plan of another route prices nothing of this one
+        return []
+    target = {"connection": claudexor_engine(model, use_local=False), "source": source, "resolved_model": resolved}
+    if plan_account(plan, target, str(getattr(plan, "model_role", "") or "")) != _identity(route):
+        return []  # no fresh window witnessed for that very account: the pool's largest prices nothing here
+    return [str(getattr(attempt, "provider", "") or ""), str(getattr(attempt, "model", "") or ""), "", row,
+            observation_scope(plan)]
+
+
+def max_return_refusal(plan, mode: str) -> str:
+    """Why this view has no Max to ask back, "" where it has one: a Low the window took from my human's Max, in a view
+    that captured its memory. My human's own Low or Nano stays theirs, a call's view follows its own window."""
+    if not getattr(getattr(plan, "core", None), "memory_view_json", ""):
+        return "this actor has no captured memory view"
+    if getattr(plan, "window_basis", ""):
+        return "a call's view follows its own conversation window"
+    if (preferred := str(getattr(plan, "preferred_mode", "") or "unknown")) != "max":
+        return f"my human's mode is {preferred.capitalize()}"
+    if mode == "low":
+        return ""
+    return {"max": "this view already runs in Max",
+            "nano": "this view runs in Nano; only a Low the window took returns"}.get(
+                mode, "this view does not run in a temporary Low")
+
+
+def _max_recipient(observed: dict, plan, mode: str) -> tuple:
+    """Wish, refusal text, and whether only the recipient of an eligible observed Low is missing."""
+    from ouroboros.section_floor import shown_core
+
+    why = max_return_refusal(plan, mode)
+    if why:
+        return None, why, False
+    core = observed.get("memory_core_sha256")
+    if not core or core != shown_core(plan, mode) or observed.get("memory_mode") != mode:
+        return None, "the view I saw is another memory capture or mode than this one; inspect the current view", False
+    sent = observed.get("recipient")
+    if not sent:
+        return None, ("no send of the view I saw, in the mode it runs now, recorded the recipient it went to (on "
+                      "Claudexor only an answer to it names one: the account that answered, its window known, and the "
+                      "continuation that binds my next request to it)"), True
+    return {"sent": list(sent)}, "", False
+
+
+def max_recipient(observed: dict, plan, mode: str) -> tuple:
+    """The observed Low's recipient or why it cannot receive a Max ask (``loop_routes.max_unfit``)."""
+    wish, why, _ = _max_recipient(observed, plan, mode)
+    return wish, why
+
+
+def _ask_max(ctx, observed: dict, view_address, *, alone: bool, has_note_or_restore: bool) -> tuple:
+    """Forms, wish, terminal reply, and any refusal of just the optional Max."""
+    from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
+
+    forms = [address for address in view_address or () if address != MAX_RETURN]  # mode:max names a frame, not a form
+    if len(forms) == len(view_address or ()):
+        return forms, None, None, ""
+    wish, why, missing_recipient = _max_recipient(observed, getattr(ctx, "context_fit_plan", None),
+                                                  getattr(ctx, "active_context_mode", "") or "max")
+    if missing_recipient and (forms or (not alone and has_note_or_restore)):
+        return forms, None, None, why
+    if why:
+        return forms, None, _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
+            text=f"{MAX_RETURN} cannot be asked here: {why}. Current context is unchanged.")), ""
+    if forms or not alone:
+        return forms, wish, None, ""
+    queued = getattr(ctx, "_pending_compaction", None)
+    if isinstance(queued, dict):
+        queued["max_return"] = wish
+    else:
+        ctx._max_wish = wish
+    reply = _MAX_ASKED.format(" with the fold queued before it, only if that fold applies"
+                             if isinstance(queued, dict) else "").strip()
+    return forms, wish, reply, ""
+
+
+_REQUESTED = ("Working view requested. The next complete tool boundary preserves exact sources and checks the full "
+              "candidate before applying it; the resulting receipt reports actual changes.")
+
+
 _LATER_PAGE_FIELDS = frozenset({"view_revision", "restore_checkpoint", "ordinary_memory"})  # beside units and paging
 
 
@@ -564,7 +702,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     if measurement is None and not start:
         from ouroboros.loop_model_call import _measure_main_context_view
         measurement = _measure_main_context_view(plan, messages, observed['tool_schemas'],
-            getattr(ctx, 'active_context_mode', '') or 'max', getattr(ctx, 'active_effort', ''), 'inspect')
+            mode, getattr(ctx, 'active_effort', ''), 'inspect')
     body = {"view_revision": observed["revision"], "restore_checkpoint": restore_checkpoint,
             "ordinary_memory": _ordinary_memory(ctx, observed, continuation_page=True)} if start else {
         "fit_measurement": measurement,
@@ -574,6 +712,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         "ordinary_memory": _ordinary_memory(ctx, observed, continuation_page=start > 0),
         **({"review_attachment_transfer": transfers} if transfers else {}),
         **({"review_decisions": decisions} if decisions else {}),
+        **({"max_return": {"view_address": MAX_RETURN, "rule": _MAX_RETURN_RULE}} if max_recipient(observed, plan, mode)[0] else {}),
         "view_revision": observed["revision"],
         "restore_checkpoint": restore_checkpoint,
         "memory_view_status": "unavailable" if not memory_available else "observed_snapshot" if drawn_from is plan else (
@@ -683,6 +822,7 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
                 text="Standalone restore_unit_refs keeps current units, schemas and review accounts. "
                      "Omit other selectors, or supply working_note to combine restoration with an authored view."))
         working_note = ""
+    has_note_or_restore = working_note is not None  # before mode:max can supply its own empty placeholder
     if working_note is None and view_address:
         working_note = ""
     if working_note is None or fold_last_n is not None and not (isinstance(working_note, str) and working_note.strip()):
@@ -708,16 +848,21 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
                 or not all(isinstance(ref, dict) for ref in restore_unit_refs))):
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
             text="Invalid context view request: use a prose working_note, arrays of exact unit/schema names and checkpoint reference objects."))
+    forms, wish, reply, max_declined = _ask_max(ctx, observed, view_address, has_note_or_restore=has_note_or_restore,
+        alone=not (working_note.strip() or restore_unit_refs or review_transfers or review_notes) and all(
+            value is None for value in (keep_last_n, keep_unit_ids, replace_note_ids, schema_names, fold_last_n)))
+    if reply is not None:
+        return reply
     from ouroboros.review_history_view import resolve_observed_review_notes
     review_notes = resolve_observed_review_notes(review_notes or [], observed)
-    if view_address:
+    if forms:
         from ouroboros.memory_floor import select_view
         from ouroboros.section_floor import shown_core
         try:
             plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
             if plan is None or observed.get("memory_core_sha256") != shown_core(plan, mode):
                 raise ValueError("memory snapshot changed; inspect the current view")
-            select_view(plan, mode, view_address, owner_note=bool(working_note.strip()))
+            select_view(plan, mode, forms, owner_note=bool(working_note.strip()))
         except ValueError as exc:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=str(exc)))
     named = list(replace_note_ids or ())
@@ -771,10 +916,15 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
         keep_unit_ids = [*keep_unit_ids, *(unit_id for unit_id in stand if unit_id not in keep_unit_ids)]
     from ouroboros.utils import utc_now_iso
 
+    queued = getattr(ctx, "_pending_compaction", None)
+    # A standalone ask can join the first fold. Once attached, it belongs to that fold, not its replacement.
+    if wish is None and not max_declined:
+        wish = getattr(ctx, "_max_wish", None)
+    ctx._max_wish = None
     ctx._pending_compaction = {
         "observed": observed, "working_note": working_note, "review_transfers": list(review_transfers or []),
         "review_notes": list(review_notes or []),
-        "view_address": tuple(view_address or ()),
+        "view_address": tuple(forms),
         "expected_view_revision": observed["revision"],
         "keep_unit_ids": None if keep_unit_ids is None else tuple(keep_unit_ids),
         "replace_note_ids": tuple(named),
@@ -782,8 +932,15 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
         "schema_names": None if schema_names is None else tuple(schema_names),
         # When the mind wrote its note: the boundary that applies it may come later (a pause keeps it queued).
         "written_at": utc_now_iso(timespec="seconds"),
+        **({"max_return": wish} if wish is not None else {}),  # stands only if this fold applies (``settle_max_ask``)
     }
-    return "Working view requested. The next complete tool boundary preserves exact sources and checks the full candidate before applying it; the resulting receipt reports actual changes."
+    if max_declined:
+        return f"{_REQUESTED} {MAX_RETURN} declined: {max_declined}."
+    if wish is not None:
+        return _REQUESTED + _MAX_ASKED.format(" with it, only if it applies")
+    if isinstance(queued, dict) and queued.get("max_return") is not None:
+        return _REQUESTED + " This replaces the queued fold without its Max ask."
+    return _REQUESTED
 
 
 def get_tools() -> List[ToolEntry]:
@@ -810,7 +967,7 @@ def get_tools() -> List[ToolEntry]:
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "view_address": {"type": "array", "items": {"type": "string"}, "description": "Exact inspected memory forms; restore_view_address: whole note; next boundary. Main: no note with selectors except fold_last_n/untold owner duties. Native-review bars view_address: ToolContext lacks memory fit snapshot. Receipt estimates reread; later uncached input."},
+                        "view_address": {"type": "array", "items": {"type": "string"}, "description": "Exact inspected memory forms (none in native review); restore_view_address: whole note; next boundary. mode:max asks Max back from a window's Low. Main: no note with selectors except fold_last_n/untold owner duties. Receipt estimates reread; later uncached input."},
                         "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, one page of unit IDs/eligibility, restore_checkpoint, schema names; no mutation."},
                         "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset names the rest."},
                         "expected_view_revision": {"type": "string", "description": "Exact inspected revision; omitted binds this call's send."},
@@ -821,7 +978,7 @@ def get_tools() -> List[ToolEntry]:
                             "checkpoint_ref": {"type": "object"}, "unit_id": {"type": "string"}, "raw_sha256": {"type": "string"}},
                             "required": ["checkpoint_ref", "unit_id", "raw_sha256"]},
                             "description": "Restore sources, no protocol replay; checkpoint_ref is restore_checkpoint (emergency records list members). Main: no note alone; native: explicit working_note (empty ok); selectors need note."},
-                        "schema_names": {"type": "array", "items": {"type": "string"}, "description": "Nano schema residency, not permissions; Low/Max keep the full envelope."},
+                        "schema_names": {"type": "array", "items": {"type": "string"}, "description": "Select resident schemas in Nano; grants no permissions."},
                         "review_notes": {"type": "array", "items": {"type": "object", "properties": {
                             "bound_decision": {"anyOf": [{"type": "object"}, {"type": "string"}]},
                             "bound_decisions": {"type": "array", "items": {"anyOf": [{"type": "object"}, {"type": "string"}]}},

@@ -407,6 +407,41 @@ def test_a_soft_work_room_shortfall_starts_with_the_real_room_in_its_notice(tmp_
     assert "Start room at planning was smaller than" not in plain and "Start room is smaller than requested" not in plain
 
 
+def test_cold_form_replay_keeps_the_required_book_notice_and_its_wire_placement(tmp_path, fixed_density):
+    from ouroboros import memory_floor as floor
+    from ouroboros.context_measurement import BOOK_NOTE_KEY, measured_book_placement
+    from ouroboros.primary_route_observation import restored_selection
+
+    tokens = 40_000
+    window = _tight_window(tmp_path, "max", headroom=math.ceil(tokens * RATIO) - 40_000 + 5_000)
+    tail = "Fresh facts follow the room."
+    core = replace(_core(tmp_path, required=True, book_tokens=tokens), dynamic_text=tail)
+    capture = _plan(tmp_path, core, "max", window)
+    shown = capture.max_projection
+    start, end = shown.book_placement.note_span
+    notice = _blocks(capture, "max")[-1]["text"][start:end]
+    assert "Start room at planning was smaller than" in notice
+
+    snap = memory_view.snapshot_from_json(core.memory_view_json)
+    address = snap.room["lane1"][0]["address"]
+    assert address not in dict(floor.kept_level(snap, shown.memory_facts).addressed).get("F2", ())
+    owner, messages = SimpleNamespace(_view_forms=[f"F2:{address}"]), []
+    restored = restored_selection(owner, capture, messages)
+    chosen = restored.max_projection
+    assert address in dict(floor.kept_level(snap, chosen.memory_facts).addressed)["F2"]
+    assert messages == [] and _book_blocks(restored, "max") == _book_blocks(capture, "max")
+    system = _blocks(restored, "max")
+    placement = measured_book_placement(restored, "max", restored.messages_for("max"))
+    first, last = placement.note_span
+    assert first < start and system[-1]["text"][first:last] == notice
+    assert system[-1]["text"].count(notice) == 1 and system[-1]["text"][last:] == "\n\n" + tail
+    assert chosen.memory_facts[BOOK_NOTE_KEY] == shown.memory_facts[BOOK_NOTE_KEY] > 0
+    assert required_book_addition(restored, "max") == required_book_addition(capture, "max")
+    ordinary = placement.ordinary_system(system)
+    assert not any(block["text"].startswith("## DEVELOPMENT.md\n") for block in ordinary)
+    assert notice not in ordinary[-1]["text"] and ordinary[-1]["text"].endswith(tail)
+
+
 def test_a_low_start_line_does_not_call_the_required_book_a_map(tmp_path, fixed_density):
     from ouroboros.context_view_facts import low_start_line
 

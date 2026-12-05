@@ -1,13 +1,16 @@
 """Physical-attempt and processing-tier facts for a resolved target. The strict one-send scope also carries an
 old round's explicit Resume claim: it is persisted before dispatch, reusable only on that attempt's release, and
-cleared on a usable reply. Nothing here resolves a route or sends; sharing this code keeps llm_routing and llm_attempt from importing each other."""
+cleared on a usable reply. A timeout repeat granted over my Max ask passes its wire only as the exact request that
+timed out (``exact_repeat_admission``). Nothing here resolves a route or sends; sharing this code keeps llm_routing and llm_attempt from importing each other."""
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
 from dataclasses import dataclass
+import hashlib
 import ipaddress
+import json
 import logging
 import socket
 from typing import Any, Dict, Mapping
@@ -412,6 +415,67 @@ class LegacyResumeSend:
     def owns_attempt(self, task_id: str, attempt_id: str, capture: Any) -> bool:
         return bool(attempt_id and task_id == self.task_id
                     and getattr(capture, "attempt_id", None) == self.record.get("attempt_id") == attempt_id)
+
+
+# A same-model repeat granted over my Max ask (``loop_llm_call.TIMEOUT_REPEAT_KEY`` with ``max_ask``) pays for one
+# exact resend: the candidate its seam admitted, rendered in Max, to the recipient its timed-out attempt was bound for.
+REPEAT_CHANGED = "timeout_repeat_changed"  # the spent repeat's failure code where its seam refused anything else
+
+
+def exact_repeat_grant(asked: Any, sent: Any, attempt_id: Any) -> Dict[str, Any]:
+    """What a repeat granted over my Max ask must match: ``asked``, its admitted candidate's digest, and the recipient
+    of ``sent`` where that is the timed-out attempt's own capture (else none, which matches nothing). {} without an ask."""
+    own = sent if attempt_id and getattr(sent, "attempt_id", None) == attempt_id else None
+    return {"max_ask": asked, "recipient": _recipient_digest(own)} if asked else {}
+
+
+def _recipient_digest(attempt: Any) -> str:
+    """One digest of ``compact_context.bound_for`` (provider, model, account, opaque target binding); "" binds none."""
+    from ouroboros.tools.compact_context import bound_for
+
+    bound = bound_for(attempt)
+    return hashlib.sha256(json.dumps(bound, separators=(",", ":")).encode("utf-8")).hexdigest() if bound else ""
+
+
+def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None) -> Any:
+    """The final wire copy's admission while ``record`` is a repeat granted over my Max ask: its request goes only as
+    the candidate that timed out, rendered in Max, bound for the same recipient. Any other is never sent: the grant is
+    spent and saved before the seam releases its reservation, and the refusal hands the round over
+    (``changed_repeat_handover``). ``then``, the caller's own admission, follows it; with no such grant it is returned
+    as the whole admission, unchanged."""
+    if not isinstance(record, dict) or not record.get("max_ask"):
+        return then
+
+    def admit(request: Any, candidate: Any, reservation: Any) -> None:
+        rendered = getattr(getattr(request, "physical_context", None), "rendered_mode", "")
+        why = ("it was no longer prepared in Max" if rendered != "max"
+               else "its prepared request was no longer the one that timed out"
+               if request.candidate_raw_sha256 != record["max_ask"]
+               else "it was not bound for the recipient that timed out"
+               if not record.get("recipient") or _recipient_digest(request) != record["recipient"] else "")
+        if why:
+            from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
+            from ouroboros.working_checkpoint import save_model_call
+
+            record.update(state="spent", repeat={**(call_ids or {}), "physical_attempt_id": reservation.attempt_id,
+                                                 "failure_code": REPEAT_CHANGED, "error": why})
+            save_model_call()  # before the seam's release: no restart reads this grant as still open
+            refusal = PhysicalAttemptPreconditionFailed(why, attempt_id=reservation.attempt_id)
+            refusal.timeout_repeat_changed = True
+            raise refusal
+        if then is not None:
+            then(request, candidate, reservation)
+
+    return admit
+
+
+def changed_repeat_handover(error: BaseException, blocked: Any) -> Any:
+    """Where a send rail ends its call: re-raised (a money or ledger rail is no provider failure), except the refusal
+    of ``exact_repeat_admission``. Nothing more is sent for it: once ``blocked()``, the record owner's terminal facts,
+    holds, the call returns no answer, ``(None, None)``, and its round hands its parent the timeout."""
+    if getattr(error, "timeout_repeat_changed", False) and blocked():
+        return None, None
+    raise error
 
 
 def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None) -> bool:
