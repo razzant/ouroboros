@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import re
+import traceback
 
 import pytest
 
@@ -53,9 +54,13 @@ MARK = "ROOM_WIRE_TIER"
 _SEG = '.ui-popup.model-sheet .model-tier-seg[data-tier="{}"]'
 _LEGACY_OFFERED = ["economy", "standard", "fast"]
 _PINNED = "() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-row[data-pinned=\"true\"]')].map((row) => row.dataset.row)"
-# The tier words after a work's model on its card: the words alone (the line's separator rides at their end).
+# The tier words after a work's model on its card: the words alone. The line's separator rides at their end, and after
+# the words of why or what comes next (`this room's initial model`) one leads them (card_model.js paintCardModel).
 _CARD_TIER = """(sel) => { const node = document.querySelector(sel + ' .card-model-tier');
-    return node && !node.hidden ? node.querySelector('.card-model-words').innerText.replace(/\\s+/g, ' ').trim() : ''; }"""
+    return node && !node.hidden ? node.querySelector('.card-model-words').innerText.replace(/\\s+/g, ' ').trim()
+        .replace(/^· /, '') : ''; }"""
+# The card's whole model line as it reads, kept when a check fails.
+_CARD_LINE = "(sel) => document.querySelector(sel + ' .card-model')?.innerText ?? null"
 _PINS = """() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-pin')].filter((pin) => pin.getClientRects().length)
     .map((pin) => { const box = pin.getBoundingClientRect(); return { row: pin.closest('.chat-model-row').dataset.row,
         width: box.width, height: box.height, opacity: getComputedStyle(pin).opacity }; })"""
@@ -340,6 +345,20 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             # served as only when it was served otherwise. An omission leaves the explicit Standard request unsubmitted.
             assert (seen["standard_words"], seen["standard_scope"]) == ("Standard asked · sent with no tier", f"Standard · {WORK_SCOPE_OWN}"), \
                 ("the unsent Standard request stays visible", seen["standard_words"], seen["standard_scope"])
+        except Exception as failure:
+            # A failed check leaves its words, its line, the page and the card's line as they then read in this
+            # case's evidence; the case keeps its own failure.
+            lines = [frame.lineno for frame in traceback.extract_tb(failure.__traceback__)
+                     if pathlib.Path(frame.filename).name == pathlib.Path(__file__).name]
+            seen["failed"] = {"line": lines[-1] if lines else None,
+                              "error": f"{type(failure).__name__}: {failure}"[:4000]}
+            try:
+                _shot(page, evidence, f"tier-failed-{engine}")
+                seen["failed"]["card"] = {"line": page.evaluate(_CARD_LINE, card),
+                                          "tier": page.evaluate(_CARD_TIER, card)}
+            except Exception as unread:
+                seen["failed"]["unread"] = f"{type(unread).__name__}: {unread}"[:1000]
+            raise
         finally:
             provider.release_all()
             (evidence / f"tier-seen-{engine}.json").write_text(json.dumps(seen, indent=1, default=str), encoding="utf-8")
