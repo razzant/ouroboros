@@ -4,7 +4,7 @@ Imperative rules per change class: tool registration, skill payloads, live E2E, 
 
 ### Tool registration and guard surfaces
 
-- New tools export a `ToolEntry` from `get_tools()` with one safety policy (`safety_policy` or outranking `ouroboros/safety.py::TOOL_POLICY`: `skip` trusted built-ins, `check` opaque/outward-facing), declare capability class in `ouroboros/tool_capabilities.py`, and join child profiles only if that narrower principal needs them.
+- New tools export a `ToolEntry` from `get_tools()` with one safety policy (`safety_policy` or outranking `ouroboros/safety.py::TOOL_POLICY`: `skip` trusted built-ins, `check_conditional` risk-tiered process/workspace-write tools, `check` opaque/outward-facing), declare capability class in `ouroboros/tool_capabilities.py`, and join child profiles only if that narrower principal needs them.
 - Repo working-tree writers join `_ROOT_ARG_REPO_WRITE_TOOLS` and `_PATH_NORMALIZED_TOOLS`, with `_payload_write_paths` returning all targets (omitted-root inference uses it; `protected_repo_write_paths` tests each bound target for body membership, falling back to payload paths on unbound repo writes). Visibility passes without the write guard, so test through the real guard chain (ARCHITECTURE §6 "Tool capability and execution").
 - Forwarding wrappers take own args positional-only and never rename or denylist public keywords (`tests/test_pause_forwarding_names.py`).
 - Read-only producers return typed misses for admitted absent targets only after query, confinement, runtime and protected-artifact checks; denials and bad content stay errors (`tests/test_discovery_miss_warnings.py`).

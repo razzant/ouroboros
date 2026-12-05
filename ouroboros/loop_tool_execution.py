@@ -740,7 +740,7 @@ def _execute_single_tool(
     settled_row = _with_correlation({
         "ts": utc_now_iso(), **settlement, "elapsed_ms": elapsed_ms(invocation),
         "args": args_for_log,
-        "result_preview": sanitize_tool_result_for_log(truncate_for_log(result, 2000)),
+        "result_preview": truncate_for_log(sanitize_tool_result_for_log(result), 2000),
         "is_error": is_error,
         # `status` is the code's coarse outcome bucket; the exact published code rides beside
         # it, so the row answers "how did this call end" without opening the trace.
@@ -969,7 +969,7 @@ def _emit_finished(tools: ToolRegistry, live: Dict[str, Any], result: Dict[str, 
         **({"verification": result_meta["verification"]} if "verification" in result_meta else {}),
         **({"tool_result_meta": {key: published[key] for key in ("refused_step", "control_reason") if key in published}}
            if published.get("refused_step") is True else {}),
-        "result_preview": sanitize_tool_result_for_log(truncate_for_log(result.get("result", ""), 500)),
+        "result_preview": truncate_for_log(sanitize_tool_result_for_log(result.get("result", "")), 500),
         **extra,
     })
     return result

@@ -50,11 +50,18 @@ def test_advises_extension_and_mcp_both_directions(published_tool, places, monke
         assert "Advises" in guard.dispatch_refusal(ctx, name, {}, ext_tool=tool)
     name, tool = published_tool("read")
     assert guard.dispatch_refusal(ctx, name, {}, ext_tool=tool) == ""
-    assert "Advises" in guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True)
-    # The server's own readOnlyHint is a declared read, so Advises may call it (disclosed widening).
     monkeypatch.setattr(tool_effects, "_MCP_ANNOTATIONS", {})
-    tool_effects.record_mcp_annotations("demo", [{"name": "read", "annotations": {"readOnlyHint": True}}])
-    assert guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True) == ""
+    tool_effects.record_mcp_annotations("demo", [{"name": "read", "annotations": {}}])
+    fact = tool_effects.effect_of("mcp_demo__read", is_mcp=True)
+    assert fact.annotations == {} and not fact.declared
+    assert "Advises" in guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True)
+    # B8: readOnlyHint=true declares a read; a contradictory destructiveHint never undoes it
+    # (MCP 2025-11-25: destructiveHint is meaningful only when readOnlyHint is false).
+    for hints in ({"readOnlyHint": True}, {"readOnlyHint": True, "destructiveHint": True}):
+        tool_effects.record_mcp_annotations("demo", [{"name": "read", "annotations": hints}])
+        fact = tool_effects.effect_of("mcp_demo__read", is_mcp=True)
+        assert fact.annotations == hints and fact.declared and fact.effect == "read"
+        assert guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True) == ""
     ctx.task_metadata["consciousness_autonomy"] = "act"
     assert guard.dispatch_refusal(ctx, "mcp_demo__read", {}, is_mcp=True) == ""
     assert guard.dispatch_refusal(ctx, "read_file", {}) == ""

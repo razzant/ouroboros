@@ -2466,7 +2466,7 @@ unavailable amount is “spend unknown”; known parts retain “Tracked:” and
 Open accounting keeps “so far”; it is no final total.
 The allowance's “Some calls have no price” and “next check at” promise no admission.
 Visible and accessible words agree. Edit the allowance only in Costs › Budget; its row opens that page.
-The Safety row opens Permissions and checks; at + Commands its caption distinguishes checking commands from reading files or restricting access.
+The Safety row opens Permissions and checks. The + Commands caption names selected commands and edits; it does not promise inspection of files a command loads or limits on program access.
 
 A held own wake is its own block, apart from the switch: a tray directly under the headline card's head, which keeps
 the position, money and Turn off and leaves the held wake's state to the block (`consciousness_held_wake.js`; the chip's
@@ -2583,7 +2583,7 @@ where it was confirmed.
 Empty notes ask: “Who am I here? What may I do? What calls me at once? What matters
 here? What must I never do? What do you want to see afterwards?” Hints are never saved.
 Below notes, say Ouroboros reads the words every time. The Supervisor reads them during outgoing checks (Outgoing)
-or outgoing and selected command checks (+ Commands); Off says it is off. All add “Silent and Paused are locks;
+or outgoing and selected command and edit checks (+ Commands); Off says it is off. All add “Silent and Paused are locks;
 words are not.” With no known level, explain what Ouroboros reads without naming a Supervisor state. Notes retain authorship.
 
 “What calls it here” lists supported kinds, connector suggestions at Connect and each saved kind with its author:

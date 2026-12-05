@@ -70,10 +70,12 @@ does not save wizard choices; what the wizard would have asked keeps its factory
 
 | | Factory value | After completing the wizard on fresh data |
 |---|---|---|
-| Safety coverage | `full`: checks outgoing actions plus selected commands as submitted, without opening the files they run | `light`: checks outgoing actions (background consciousness keeps `full`) |
+| Safety coverage | `full`: checks outgoing actions plus selected commands and edits, without inspecting files a command loads or restricting program access | `light`: checks outgoing actions (background consciousness keeps `full`) |
 | Access level | `advanced` | the level chosen |
 | Limits | $200 in total, $50 for one task and its helpers, of known spend | the limits entered |
 | Consciousness | off ($15 over 24 hours once started); on when a copied settings document carries the setup choice | on unless switched off |
+
+In `full`, routine reads, test runs and ordinary edits in the workspace or home usually need no model check. Some harmless calls still reach the checker because of their arguments or where they run. See [Safety and runtime mode](architecture/06-1-loop-tools-and-safety.md#safety-and-runtime-mode) for coverage.
 
 Reviewers and helpers are proposed from the reachable Main at each read (none while
 the keys present do not settle which provider serves Main) until they are edited on

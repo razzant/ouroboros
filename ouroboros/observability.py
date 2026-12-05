@@ -25,7 +25,7 @@ from ouroboros.finalization_timing import (  # noqa: F401 — compatibility expo
     emit_finalization_timing, mark_last_answer, stamp_finalization_enqueue,
     task_timing, task_timing_scope, timed_phase, without_finalization_timing,
 )
-from ouroboros.redaction import RedactionResult, redact_projection
+from ouroboros.redaction import RedactionResult, redact_call_record, redact_projection
 from ouroboros.utils import (
     atomic_write_json,
     extract_trailing_json_object,
@@ -216,6 +216,8 @@ def write_shared_blob(drive_root: pathlib.Path, payload: Any, parts: Dict[str, D
 #: by every call of the task. Their elements are stored once (``write_shared_blob``); every other
 #: record (tool calls, responses, reviews) is written whole.
 SHARED_ELEMENT_CALL_TYPES = frozenset({"llm_request", "physical_llm_candidate", "llm_claudexor_request"})
+#: One tool call's own records, whose arguments are masked as a call (``redaction.redact_call_record``).
+TOOL_CALL_TYPES = frozenset({"tool_dispatch", "tool_call", "tool_timeout"})
 #: (drive root, task) -> (the parts a manifest of this process listed, their redaction facts: ``redaction.part_fact``)
 _TASK_PARTS: Dict[Tuple[str, str], Tuple[set, dict]] = {}
 _TASK_PARTS_TASKS = 16  # tasks this process remembers; forgetting one costs a fuller manifest and its parts' scans again
@@ -1045,8 +1047,9 @@ def persist_call(
 
     shared = call_type in SHARED_ELEMENT_CALL_TYPES
     listed, facts = task_parts(drive_root, task_id)
-    redacted = timed(f"{call_type}.redact", lambda: redact_projection(observability_custody_projection(payload),
-                                                                      facts=facts if shared else None))
+    public = observability_custody_projection(payload)
+    redacted = timed(f"{call_type}.redact", lambda: redact_call_record(public) if call_type in TOOL_CALL_TYPES
+                     else redact_projection(public, facts=facts if shared else None))
     effective_keep_raw = keep_raw
     if effective_keep_raw is None:
         effective_keep_raw = (

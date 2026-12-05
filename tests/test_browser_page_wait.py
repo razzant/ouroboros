@@ -18,6 +18,7 @@ from ouroboros.tools import browser, vision
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
 from tests._browser_fakes import run_on
+from tests._safety_fixtures import disable_safety
 
 
 async def _url(page):
@@ -35,8 +36,9 @@ def test_wait_schema_preserves_evaluate_and_exposes_selector_states():
 
 @pytest.mark.browser
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_real_current_page_waits_and_timeout_observations(tmp_path, engine):
+def test_real_current_page_waits_and_timeout_observations(tmp_path, monkeypatch, engine):
     pytest.importorskip("playwright.sync_api")
+    disable_safety(monkeypatch)
     # Readonly startup must use an installed browser; this test never installs.
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / "data", workspace_root=str(tmp_path),
                       task_constraint=TaskConstraint(mode="local_readonly_subagent", allow_enable=False))

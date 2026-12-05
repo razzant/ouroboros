@@ -916,14 +916,14 @@ from ouroboros.tools.process_facts import describe_returncode as _describe_retur
 
 
 def _format_process_output(stdout: str, stderr: str) -> str:
-    """The complete labelled output with its diagnostic copies masked.
+    """The complete labelled output with its diagnostic copies masked, each stream as it was written.
 
     No bound is applied here: the producer's whole text reaches the exact-source delivery
     (``tool_result_delivery``), which keeps it readable and bounds only what the mind is shown."""
     from ouroboros.tools.process_facts import redact_process_data
 
-    stdout_text = redact_process_data(str(stdout or ""))
-    stderr_text = redact_process_data(str(stderr or ""))
+    stdout_text = redact_process_data(str(stdout or ""), stream=True)
+    stderr_text = redact_process_data(str(stderr or ""), stream=True)
     parts: List[str] = []
     if stdout_text.strip():
         parts.append(f"STDOUT:\n{stdout_text}")

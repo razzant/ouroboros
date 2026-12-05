@@ -25,6 +25,7 @@ from ouroboros.tool_result_delivery import FULL_SOURCE_MARKER, FULL_SOURCE_UNAVA
 from ouroboros.tools import browser
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._browser_fakes import close_generations
+from tests._safety_fixtures import disable_safety
 from tests._tool_result_delivery_shared import measured_fit
 
 HEAD, MIDDLE, TAIL = "HEAD_MARKER_41d2", "MIDDLE_MARKER_7f3a", "TAIL_MARKER_9c1d"
@@ -243,6 +244,7 @@ def test_browse_page_output_is_whole_and_its_middle_and_tail_are_readable(tmp_pa
 
 
 def test_browser_evaluate_output_is_whole_and_retained(tmp_path, monkeypatch, _browser_ctx_closing):
+    disable_safety(monkeypatch)  # the handler itself, outside a call Safety reads
     ctx = _browser_ctx_closing
     text = _large(25_000)
     _bind_page(monkeypatch, _LargePage(evaluated=text))
@@ -693,6 +695,43 @@ def test_a_timeout_whose_wait_returned_no_stream_says_its_output_is_unknown(regi
     for text in (content, receipt["summary"]):  # unknown, never "nothing captured"
         assert "whether it wrote any is unknown" in text and "No captured output" not in text
     assert "read_file(" not in content and not {"output_source", "output_source_unavailable"} & set(receipt)
+
+
+@pytest.mark.parametrize("ending", ["timeout", "stop"])
+def test_verify_masks_an_ambiguous_join_before_receipt_reply_and_retention(registry, tmp_path, monkeypatch, ending):
+    import subprocess
+
+    from ouroboros.tools import shell
+    from ouroboros.tools.shell_process import CommandStopped
+
+    # Each stream alone contains only diagnostic text. The combined view resembles a complete key, directly on
+    # timeout and after receipt line folding on Stop. The conservative omission belongs in every copy of the output.
+    stdout = "stdout: command started\n-----BEGIN PRIVATE KEY-----"
+    end = "-----END PRIVATE KEY-----"
+    ordinary = "stderr: ordinary diagnostic\n" + "continued diagnostic\n" * 220 + TAIL_LINE
+    ambiguous = "word" * 8  # invented text, not a private key
+    separator = "\n" if ending == "timeout" else "\u2028"
+    stderr = f"{ambiguous}{separator}{end}\n{ordinary}"
+
+    def interrupted(cmd, **_kwargs):
+        if ending == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 5, output=stdout.encode(), stderr=stderr.encode())
+        raise CommandStopped(cmd, stdout, stderr, exit_observed=True)
+
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", interrupted)
+    _errors, content, _row = _run(registry, tmp_path, "verify_and_record", {"contract_kind": "explicit_command", "check": ["true"]})
+    receipt = _receipts(registry)[-1]
+    assert (receipt["status"], receipt["returncode"], receipt["matched"]) == ("fail", None, None)
+    assert ("timed out" if ending == "timeout" else "Stop now") in content
+    note = "[Part of the combined output was masked because it resembles credential material.]"
+    safe = f"{note}\n{stdout}\n[REDACTED_PRIVATE_KEY]\n{end}\n{ordinary}"
+    captured = "Captured masked output:\n"
+    assert receipt["summary"].split("\n", 1)[1] == captured + safe
+    assert captured + safe[:4000] + "\n…[truncated " in content and ambiguous not in content
+    source = receipt["output_source"]
+    stored = artifacts.read_actor_source_bytes(registry._ctx.drive_root, registry._ctx.task_id, {**source, "kind": "task_source"})
+    assert stored.decode() == safe and hashlib.sha256(stored).hexdigest() == source["sha256"]
+    assert TAIL_LINE in registry.execute("read_file", _reader_args(content, source["path"]))
 
 
 # --- the offered call is this task's own dispatch: Presence bindings and grants, consulted once, never executed -----

@@ -100,6 +100,7 @@ class _DispatchPathNormalization:
 
     text: str = ""
     required_root: Literal["active_workspace", "mixed"] | None = None
+    checked_entries: frozenset[str] = frozenset()
 
 
 def _payload_write_paths(name: str, args: Dict[str, Any]) -> List[str]:
@@ -246,7 +247,7 @@ def _normalize_dispatch_path_args_result(
     result = _normalize_dispatch_paths(ctx, name, args)
     if not shared_note or result.required_root:
         return result
-    return _DispatchPathNormalization(text="\n\n".join(part for part in (result.text, shared_note) if part))
+    return replace(result, text="\n\n".join(part for part in (result.text, shared_note) if part))
 
 
 def _normalize_dispatch_paths(
@@ -254,27 +255,12 @@ def _normalize_dispatch_paths(
     name: str,
     args: Dict[str, Any],
 ) -> _DispatchPathNormalization:
-    """ROOT-FIX (v6.35.0): normalize an absolute / redundant-root-basename
-    active_workspace|system_repo path arg IN PLACE at the dispatch boundary, so
-    the handler AND every downstream guard (protected-path, protected-artifact,
-    accidental-truncation shrink guard) resolve the SAME target. One authoritative
-    normalization point is what makes a guard unable to desync from the operation.
+    """Normalize repo path arguments in place before binding for guards and handlers alike.
 
-    v6.54.3 root-label fix: returns a dispatch note ("" when nothing rerouted).
-    When ``root='user_files'`` carries an ABSOLUTE path that resolves under the
-    ACTIVE WORKSPACE root, the root label is wrong, not the intent: reads
-    (read_file/list_files/search_code) are auto-routed to
-    ``root='active_workspace'`` with a visible note appended AFTER the result
-    (trailing, so first-line failure classification is never masked),
-    and all file editors return an actionable
-    ROOT_REQUIRED_ACTIVE_WORKSPACE redirect instead of a generic access denial.
-    The destination root still passes every downstream gate (profile access
-    decision, protected-path guards, subagent filters) — only the label is
-    corrected, never the authority. ``query_code`` is excluded: its
-    root=user_files external-target contract handles absolute paths natively.
-    Owner 7A: an absolute path with NO ``root`` runs under the permitted root
-    that physically contains it (``_root_containing_absolute_path``), the path
-    itself untouched; a NAMED root is never re-rooted."""
+    Omitted roots infer the permitted containing root. Explicit ``user_files`` paths under the workspace
+    get a trailing redirect note for reads, an actionable refusal for writes; ``query_code`` owns its
+    external-target contract. Correcting a label grants no authority. A write entry's Safety role is
+    kept even if normalization resolves an absolute spelling to a different name."""
     if name not in _PATH_NORMALIZED_TOOLS:
         return _DispatchPathNormalization()
     root_arg = str(args.get("root") or "")
@@ -297,8 +283,10 @@ def _normalize_dispatch_paths(
             args["root"] = root_arg = selected
     root_arg = root_arg or "active_workspace"
     if root_arg in ("active_workspace", "system_repo"):
+        checked_entries = set()
         try:
             from ouroboros.body_candidate import serving_alias_root
+            from ouroboros.safety_gates import _is_high_risk_write_path
 
             norm_root = active_repo_dir_for(ctx) if root_arg == "active_workspace" else system_repo_dir_for(ctx)
             # A bound candidate keeps the serving spelling of a body path (`repo/x`, the
@@ -310,6 +298,8 @@ def _normalize_dispatch_paths(
                 relative = _registry().normalize_root_relative(norm_root, text)
                 if serving_alias is not None and relative == text:
                     relative = _registry().normalize_root_relative(serving_alias, text)
+                if name in _ROOT_ARG_REPO_WRITE_TOOLS and relative != text and _is_high_risk_write_path(text):
+                    checked_entries.add(relative)
                 return relative
 
             for _key in ("path", "dir"):
@@ -325,7 +315,7 @@ def _normalize_dispatch_paths(
                 args["patch"] = normalize_patch_paths(args["patch"], _normalize)
         except Exception:
             pass
-        return _DispatchPathNormalization()
+        return _DispatchPathNormalization(checked_entries=frozenset(checked_entries))
     if root_arg != "user_files" or name == "query_code":
         return _DispatchPathNormalization()
     try:
@@ -509,7 +499,7 @@ def _normalize_tool_call_args(entry: "ToolEntry", args: dict[str, Any]) -> None:
         args.pop("root")
 
 
-def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ctx: Any, registry: Any = None) -> str:
+def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ctx: Any, registry: Any = None) -> str | ToolResult:
     """Normalize and validate only the model-visible builtin argument surface.
 
     This runs after capability/lineage availability checks but before path
@@ -555,11 +545,28 @@ def _prepare_public_builtin_args(entry: "ToolEntry", args: dict[str, Any], *, ct
     if entry.name == "verify_and_record":
         from ouroboros.tools.verify import verify_command_argument_error
 
-        return verify_command_argument_error(ctx, args)
+        if command_error := verify_command_argument_error(ctx, args):
+            return command_error
+    if args.get("env_from_settings") is not None or args.get("secret_files_from_settings") is not None:
+        from ouroboros.tools.process_facts import settings_reference_refusal  # before any model reads the call
+
+        if (refusal := settings_reference_refusal(ctx, entry.name, args)) is not None:
+            return refusal
+    if entry.name == "browser_action" and isinstance(args.get("action"), str):
+        norm_action = args["action"].strip().lower()
+        if norm_action in {"click", "fill", "select", "evaluate", "screenshot", "scroll", "wait"}:
+            args["action"] = norm_action
+        if norm_action == "evaluate":
+            from ouroboros.browser_policy import browser_script_block_reason
+
+            if block_reason := browser_script_block_reason(ctx):
+                return ToolResult(status="blocked", code="ACCESS_BLOCKED", text=f"⚠️ {block_reason}")
+    elif entry.name in {"manage_schedules", "manage_project_folder"} and isinstance(args.get("action"), str):
+        args["action"] = args["action"].strip().lower()
     return ""
 
 
-def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any]) -> Any:
+def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, checked_entries=frozenset()) -> Any:
     """Build the one private physical-target carrier for a builtin call."""
 
     operation = _target_binding_operation(name, args)
@@ -599,7 +606,7 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any]) -> 
     skill_name = str(args.get("skill_name") or "")
 
     def _one(path: str, selected_operation: str = operation) -> Any:
-        return _registry().build_resolved_resource_binding(
+        binding = _registry().build_resolved_resource_binding(
             ctx,
             root=root,
             operation=selected_operation,
@@ -607,6 +614,7 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any]) -> 
             bucket=bucket,
             skill_name=skill_name,
         )
+        return replace(binding, checked_write_entry=True) if path in checked_entries else binding
 
     # Repository selection is a dispatch fact, shared by the handler and every
     # guard. A path filter is resolved inside that selected repository; it must

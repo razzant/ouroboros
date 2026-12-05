@@ -67,7 +67,7 @@ export function cardWords(settings, route = null) {
         'consciousness-allowance': { value: !Number.isFinite(allowance) ? '' : Number.isInteger(allowance) ? `$${allowance}` : usdText(allowance) },
         'consciousness-model': { value: modelRouteWords(route) },
         'consciousness-safety': { value: safety?.label || '',
-            ...(safety?.value === 'full' ? { caption: 'Checks selected commands without inspecting the files they run or limiting program access.' } : {}) },
+            ...(safety?.value === 'full' ? { caption: 'Checks selected commands and edits. It does not inspect files a command loads or restrict program access.' } : {}) },
         'consciousness-evolution': { value: 'OUROBOROS_POST_TASK_EVOLUTION' in settings ? whenName(CODECS.evolutionWhen.read(settings)) : '' },
     };
 }

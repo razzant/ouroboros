@@ -102,6 +102,9 @@ def _evaluated(ctx, value):
 @pytest.mark.browser
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_live_evaluate_reads_policy_words_and_cyber_posts_once(control_page, tmp_path, monkeypatch, engine):
+    from tests._safety_fixtures import disable_safety
+
+    disable_safety(monkeypatch)  # the handler itself, outside a call Safety reads
     url, hits = control_page
     monkeypatch.setattr(config, "_BOOT_RUNTIME_MODE", "pro")
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)

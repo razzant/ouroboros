@@ -9,10 +9,12 @@ diagnostic projections; file-tool results preserve their source content.
 
 from __future__ import annotations
 
+import base64
 import bisect
 import json
+import os
 import re
-from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from ouroboros.utils import OUROBOROS_INVITE_PATTERN
@@ -52,6 +54,62 @@ PASSWORD_SECRET_SETTING_KEYS = frozenset(
 _CUSTOM_SECRET_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
 
 
+UNVERIFIED_SETTING_REFERENCE = "[MASKED: not a verified setting name]"
+PROCESS_SETTING_TOOLS = frozenset({"run_command", "run_script", "start_service", "verify_and_record"})
+_SETTING_REFERENCE_FIELDS = ("env_from_settings", "secret_files_from_settings")
+
+
+def opaque_argument(tool: str, arguments: Any, key: Any) -> str:
+    """The mask a call's TOOL gives one of its top-level arguments: ``"form_value"`` (the text a browser fill types),
+    ``"setting_references"`` (a process call's map naming Settings), else ``""``. The one owner of these field rules:
+    the checker's copy (``safety._redact_secrets_in_arguments``) and each copy a call keeps or previews
+    (``redact_call_projection``) apply them, so no field name tells a copy what such a value is; the call executes
+    with its arguments as they were."""
+    if not isinstance(arguments, dict) or key not in opaque_field_names(tool):
+        return ""
+    if tool == "browser_action":
+        return "form_value" if str(arguments.get("action") or "").strip().lower() == "fill" else ""
+    return "setting_references"
+
+
+def opaque_field_names(tool: str) -> Tuple[str, ...]:
+    """The top-level argument names ``opaque_argument`` can mask for this tool."""
+    if tool == "browser_action":
+        return ("value",)
+    return _SETTING_REFERENCE_FIELDS if tool in PROCESS_SETTING_TOOLS else ()
+
+
+def unique_shown_key(taken: Dict[str, Any], name: str) -> str:
+    """``name``, or ``name#2``, ``name#3``... when an earlier key of the same map is already shown so."""
+    unique, number = name, 2
+    while unique in taken:
+        unique, number = f"{name}#{number}", number + 1
+    return unique
+
+
+def masked_form_value(value: Any) -> Any:
+    """A typed form value as a copy shows it: its length, never its text."""
+    if value in (None, "", 0, False):
+        return value
+    return f"[MASKED_FORM_VALUE: {len(value)} chars]" if isinstance(value, str) else "[MASKED_FORM_VALUE]"
+
+
+def masked_setting_references(value: Any, names: Collection[str], *, key: Callable[[Any], Any],
+                              name: Callable[[str], str] = str) -> Tuple[Any, int]:
+    """``(shown map, references hidden)``: each environment or file key as ``key`` shows it (two shown alike stay two),
+    a reference named only when ``names`` holds it (as ``name`` shows it); any other value, or a map that is not one,
+    is ``UNVERIFIED_SETTING_REFERENCE`` without an echo (a credential pasted where a name belongs)."""
+    if not isinstance(value, dict):
+        return UNVERIFIED_SETTING_REFERENCE, 1
+    out: Dict[Any, Any] = {}
+    hidden = 0
+    for field_name, reference in value.items():
+        known = isinstance(reference, str) and reference in names
+        hidden += not known
+        out[unique_shown_key(out, key(field_name))] = name(reference) if known else UNVERIFIED_SETTING_REFERENCE
+    return out, hidden
+
+
 def is_custom_secret_setting_key(key: Any, *, known_setting_keys: Collection[str]) -> bool:
     """Whether ``key`` is an owner-defined top-level Settings secret."""
     text = str(key or "").strip()
@@ -62,16 +120,15 @@ def is_custom_secret_setting_key(key: Any, *, known_setting_keys: Collection[str
     )
 
 
-def installation_secret_bytes():
-    """Each configured secret beside its own setting name, as the settings file writes it (``"NAME": "value"``,
-    also compact, ASCII-escaped, or quoted inside a JSON string): a copy of that file, or of its connection or MCP
-    section, carries these bytes, while a report that only mentions a value (a local server's key may be
-    ``ollama``) does not. Other forms (an env line, a printed bare value) are not a copy of the file."""
+def _configured_secret_pairs(*, strict: bool) -> set[Tuple[str, str]]:
+    """Collect configured ``(name, value)`` secret pairs from Settings, typed connections, and MCP servers."""
     from ouroboros.config import SETTINGS_DEFAULTS, load_settings
     from ouroboros.gateway.secret_rows import typed_connection_secret_fields
     from ouroboros.utils import is_credential_header_name
 
-    settings = load_settings(strict=True)
+    settings = load_settings(strict=strict)
+    if not isinstance(settings, dict):
+        return set()
     pairs = {(k, v) for k, v in settings.items() if isinstance(v, str) and (
         k in MASKED_SECRET_SETTING_KEYS or is_custom_secret_setting_key(k, known_setting_keys=SETTINGS_DEFAULTS))}
     pairs.update(typed_connection_secret_fields(settings.get("OUROBOROS_CONNECTIONS")))
@@ -88,6 +145,76 @@ def installation_secret_bytes():
         url = str(server.get("url") or "")
         if url != mask_mcp_url(url):
             pairs.add(("url", url))
+    return pairs
+
+
+_NON_SECRET_LOCAL_PLACEHOLDERS = frozenset({
+    "ollama", "lmstudio", "lm-studio", "vllm", "local", "localhost",
+    "not-needed", "none", "empty", "dummy", "default", "placeholder", "changeme",
+})
+_PAT_USERNAME_SENTINEL_PASSWORDS = frozenset({
+    "x-oauth-basic", "x-access-token", "oauth2", "token", "blank",
+})
+
+
+def configured_secret_values(*, min_len: int = 6) -> Tuple[str, ...]:
+    """Best-effort snapshot of configured secret values for checker/diagnostic redaction.
+
+    Shares the exact secret inventory with ``installation_secret_bytes`` (top-level secrets,
+    ``OUROBOROS_CONNECTIONS`` typed fields, MCP ``auth_token``/credential headers, and MCP URL
+    credentials including percent-decoded forms), while skipping local stub tokens like
+    ``ollama`` so bare substring masking never blinds the Supervisor.
+    """
+    from urllib.parse import unquote
+
+    try:
+        pairs = _configured_secret_pairs(strict=False)
+    except Exception:
+        return ()
+
+    def _add(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        stripped = raw.strip()
+        if len(stripped) < min_len or stripped == CONFIGURED_SECRET_PLACEHOLDER:
+            return
+        if stripped.lower() in _NON_SECRET_LOCAL_PLACEHOLDERS:
+            return
+        values.add(stripped)  # trimmed, as a command carries it: a value saved with a final newline is the same secret
+
+    values: set[str] = set()
+    for key, val in pairs:
+        if not isinstance(val, str):
+            continue
+        stripped = val.strip()
+        if not stripped or stripped == CONFIGURED_SECRET_PLACEHOLDER:
+            continue
+        if key == "url":
+            try:
+                parsed = urlsplit(val)
+                # Redact password; also redact username when password is absent or a PAT sentinel (e.g. x-oauth-basic).
+                creds = []
+                if parsed.password:
+                    creds.append(parsed.password)
+                if parsed.username and (not parsed.password or parsed.password.lower() in _PAT_USERNAME_SENTINEL_PASSWORDS):
+                    creds.append(parsed.username)
+                for cred in creds:
+                    _add(cred)
+                    _add(unquote(cred))
+            except ValueError:
+                pass
+            _add(val)
+        else:
+            _add(val)
+    return tuple(sorted(values))
+
+
+def installation_secret_bytes():
+    """Each configured secret beside its own setting name, as the settings file writes it (``"NAME": "value"``,
+    also compact, ASCII-escaped, or quoted inside a JSON string): a copy of that file, or of its connection or MCP
+    section, carries these bytes, while a report that only mentions a value (a local server's key may be
+    ``ollama``) does not. Other forms (an env line, a printed bare value) are not a copy of the file."""
+    pairs = _configured_secret_pairs(strict=True)
     written = {json.dumps(k, ensure_ascii=ascii_only) + separator + json.dumps(v, ensure_ascii=ascii_only)
                for k, v in pairs if v.strip() and v != CONFIGURED_SECRET_PLACEHOLDER
                for ascii_only in (False, True) for separator in (": ", ":")}
@@ -195,7 +322,7 @@ def selected_value_walk(text: str, secrets: Collection[str]) -> Optional["MaskWa
     Only the positions a variant can begin at are scanned, and every one is tried, so a value starting inside another
     value's occurrence is found too; overlapping occurrences become one span."""
     echoes = known_value_echoes(secrets)
-    if not echoes:
+    if not any(echo in text for echo in echoes):
         return None
     beginnings = re.compile("[" + re.escape("".join(sorted({echo[0] for echo in echoes}))) + "]")
     matcher, spans = _value_matcher(echoes), []
@@ -209,6 +336,22 @@ def selected_value_walk(text: str, secrets: Collection[str]) -> Optional["MaskWa
         else:
             spans.append((start, end))
     return MaskWalk(text, spans) if spans else None
+
+
+def call_mask_walk(text: str, secrets: Collection[str]) -> "MaskWalk":
+    """The walk over one text of a tool CALL (the checker's, card's, notice's or retained copy): always a walk, with or
+    without an occurrence, and one whose rules keep the ordinary text they re-emit beside a masked value (a header
+    name, a URL scheme, a key), so the call stays readable around the mask."""
+    found = selected_value_walk(text, secrets)
+    return MaskWalk(text, found.spans if found is not None else (), keeps_framing=True)
+
+
+def _changed_core(start: int, original: str, replacement: str) -> Tuple[int, int, int]:
+    """The ``(start, end, replacement length)`` a rule really changed: the text both sides share at either end is the
+    original's own, unchanged, so a value's occurrence reaching into it keeps its place there."""
+    head = len(os.path.commonprefix((original, replacement)))
+    tail = len(os.path.commonprefix((original[head:][::-1], replacement[head:][::-1])))
+    return start + head, start + len(original) - tail, len(replacement) - head - tail
 
 
 def _remapped_spans(spans: Sequence[Tuple[int, int]], matches: Sequence[Tuple[int, int, int]]) -> List[Tuple[int, int]]:
@@ -248,10 +391,12 @@ class MaskWalk:
     misattribute an occurrence. A match that meets an occurrence makes that occurrence's span swallow the match's WHOLE
     replacement — the marker it emitted, a kept scheme, key or suffix included — so no byte of that replacement is
     attributed to the occurrence and none of it survives ``finish``. ``finish`` renders each remaining occurrence
-    once; a text this walk did not produce refuses (``MaskingFailed``)."""
-    def __init__(self, text: str, spans: Sequence[Tuple[int, int]]):
+    once; a text this walk did not produce refuses (``MaskingFailed``). ``keeps_framing`` (``call_mask_walk``) narrows
+    each match to what its rule changed; an occurrence still keeps its whole extent."""
+    def __init__(self, text: str, spans: Sequence[Tuple[int, int]], *, keeps_framing: bool = False):
         self.text = text
         self.spans = list(spans)
+        self.keeps_framing = keeps_framing
 
     def substitute(self, pattern: re.Pattern, repl: Any, text: str) -> str:
         """``pattern`` applied once over ``text`` (this walk's own current text, as the caller holds it).
@@ -268,16 +413,30 @@ class MaskWalk:
         matches: List[Tuple[int, int, int]] = []
 
         def replacement(match: Any) -> str:
-            out = repl(match) if callable(repl) else repl
+            out = repl(match) if callable(repl) else match.expand(repl)
             if out == match.group(0):   # a rule that re-emits its own match unchanged changed nothing here either
                 return out
-            matches.append((match.start(), match.end(), len(out)))
+            matches.append(_changed_core(match.start(), match.group(0), out) if self.keeps_framing
+                           else (match.start(), match.end(), len(out)))
             return out
 
         produced = pattern.sub(replacement, text)
         self.spans = _remapped_spans(self.spans, matches)
         self.text = produced
         return produced
+
+    def splice(self, edits: Sequence[Tuple[int, int, str]], text: str) -> str:
+        """``text`` with a scanner's own ordered, disjoint ``(start, end, replacement)`` edits, its spans kept as
+        ``substitute`` keeps them: for a rule no single expression states."""
+        if text != self.text:
+            raise MaskingFailed("the selected-value walk was handed a text it did not produce")
+        parts, position = [], 0
+        for start, end, replacement in edits:
+            parts.extend((text[position:start], replacement))
+            position = end
+        self.spans = _remapped_spans(self.spans, [(start, end, len(new)) for start, end, new in edits])
+        self.text = "".join(parts + [text[position:]])
+        return self.text
 
     def finish(self, text: str) -> str:
         """``text`` (this walk's own produced text) with every remaining occurrence rendered as one mask."""
@@ -392,7 +551,7 @@ SECRET_TOKEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("ouroboros_invite", re.compile(OUROBOROS_INVITE_PATTERN)),
     (
         "url_credentials",
-        re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/@\s:]+):([^/@\s]+)@"),
+        re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://)([^/@\s:]+):([^/@\s]+)@"),
     ),
 )
 
@@ -403,6 +562,240 @@ _PEM_PRIVATE_KEY_RE = re.compile(
     r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|.*\Z)",
     re.DOTALL,
 )
+
+# Bounded PEM/OpenSSH/PGP private-key matchers for Safety Supervisor prompts/ledger:
+# separate raw-newline, escaped-newline, and space-joined expressions guarantee uniform
+# newline style by construction (preventing mixed-newline collapse), accept arbitrary key
+# lengths (1,200+ line rewraps and multi-packet GPG keyrings), disallow interior spaces
+# on multi-line body lines, require uniform blockquote (`>`) or unified-diff (`+`/`-`)
+# line prefixes, and handle CR-only (`\r`/`\\r`) or space-joined bodies.
+_RAW_PEM_PRIVATE_KEY_RE = re.compile(
+    r"(?<![ \t>])(?P<pem_begin>(?P<pem_q>[ \t>]*)[+-]?-----BEGIN (?P<pem_kind>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----)[ \t]*(?P<pem_nl>\r\n|\n|\r(?!\n))"
+    r"(?P<pem_hdr>(?:[ \t>]*(?:[+-][ \t]*)?[A-Za-z0-9][A-Za-z0-9-]{0,31}:[^\r\n]{0,500}(?:\r\n|\n|\r(?!\n))){0,16}"
+    r"(?:[ \t>]*(?:[+-][ \t]*)?(?:\r\n|\n|\r(?!\n))){0,2})"
+    r"(?P<pem_body>(?:[ \t>]*-?[A-Za-z0-9+/=]+[ \t]*(?:\r\n|\n|\r(?!\n)))+)"
+    r"(?P<pem_end>[ \t>]*[+-]?-----END (?P=pem_kind)-----)"
+)
+_ESC_PEM_PRIVATE_KEY_RE = re.compile(
+    r"(?<![ \t>])(?P<pem_begin>(?P<pem_q>[ \t>]*)[+-]?-----BEGIN (?P<pem_kind>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----)[ \t]*(?P<pem_nl>\\r\\n|\\n|\\r(?!\\n))"
+    r"(?P<pem_hdr>(?:[ \t>]*(?:[+-][ \t]*)?[A-Za-z0-9][A-Za-z0-9-]{0,31}:(?:[^\r\n\\]|\\[^rn\r\n]){0,500}(?:\\r\\n|\\n|\\r(?!\\n))){0,16}"
+    r"(?:[ \t>]*(?:[+-][ \t]*)?(?:\\r\\n|\\n|\\r(?!\\n))){0,2})"
+    r"(?P<pem_body>(?:[ \t>]*-?[A-Za-z0-9+/=]+[ \t]*(?:\\r\\n|\\n|\\r(?!\\n)))+)"
+    r"(?P<pem_end>[ \t>]*[+-]?-----END (?P=pem_kind)-----)"
+)
+_SPACED_PEM_PRIVATE_KEY_RE = re.compile(
+    r"(?P<pem_begin>-----BEGIN (?P<pem_kind>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----)[ \t]+"
+    r"(?P<pem_body>[A-Za-z0-9+/=][A-Za-z0-9+/= \t]{30,}[A-Za-z0-9+/=])[ \t]+"
+    r"(?P<pem_end>-----END (?P=pem_kind)-----)"
+)
+_PEM_LINE_SPLIT_RE = re.compile(r"\\r\\n|\\n|\\r|\r\n|\n|\r")
+# A private-key header whose block never ends (output cut by a timeout or a byte cap), read only where the caller asks
+# (one process stream as written), never in a call the checker reads. Its armor headers (``Proc-Type:``, ``DEK-Info:``,
+# ``Comment:``) are skipped line by line, bounded as in the complete matchers above. ``diff`` is set when the BEGIN line
+# is an added diff line: one ``+`` among indent and quote marks from the line's start (tried only there: one pass).
+_PEM_PRIVATE_KEY_BEGIN_RE = re.compile(r"(?P<diff>(?:^|(?<=[\r\n])|(?<=\\[rn]))[ \t>]*\+[ \t>]*)?"
+                                       r"-----BEGIN (?P<pem_kind>[A-Z0-9 ]{0,64}PRIVATE KEY(?: BLOCK)?)-----")
+_CUT_PEM_HEADERS_RE = tuple(re.compile(
+    rf"[ \t]*(?:{line})(?:[ \t>+-]{{0,16}}[A-Za-z0-9][A-Za-z0-9-]{{0,31}}:(?:{value}){{0,500}}(?:{line})){{1,16}}"
+) for line, value in ((r"\r\n|\n|\r", r"[^\r\n]"), (r"\\r\\n|\\n|\\r", r"[^\r\n\\]|\\[^rn\r\n]")))
+# One reading of a line for the whole cut-key scan, between raw or escaped line breaks: blank (indent, quote and diff
+# marks alone), a body line (a prefix that shares no character with the armor, one run of armor characters, trailing
+# blanks: one linear pass) or any other line. ``+`` is armor: a diff's added-line ``+`` counts in each body line
+# alike, as the complete matchers read it. Only in a block whose BEGIN line is an added diff line (``framed``) is one
+# ``+`` among a blank line's marks that line's own diff marker; a second ``+``, or one in any other block, is armor.
+_CUT_PEM_BREAK_RE = re.compile(r"\r\n|\n|\r|\\r\\n|\\n|\\r")
+_CUT_PEM_LINE_RE = tuple(re.compile(rf"[ \t>-]*{plus}|[ \t>-]*(?P<run>[A-Za-z0-9+/=]+)[ \t]*")
+                         for plus in ("", r"(?:\+[ \t>-]*)?"))  # indexed by ``framed``
+_CUT_PEM_JOIN_RE = re.compile(r"(?:[ \t>+-]|\r|\n|\\[rn])*")  # what lies between two lines of one masked group
+
+
+def _cut_pem_lines(text: str, start: Optional[int], until: int) -> Iterator[Tuple[int, int, Optional[int]]]:
+    """``(start, end, after)`` of each line from ``start`` (a line's start or the rest of a BEGIN line) up to
+    ``until``; ``after`` is where the next line starts, ``None`` after the last one."""
+    while start is not None:
+        brk = _CUT_PEM_BREAK_RE.search(text, start, until)
+        end, after = (brk.start(), brk.end()) if brk is not None else (until, None)
+        yield start, end, after
+        start = after
+
+
+def _cut_pem_run(text: str, start: int, end: int, framed: bool) -> Tuple[int, int] | bool | None:
+    """``text[start:end]`` read as a line of a key: the span of its armor run for a body line, ``None`` for a blank
+    line, ``False`` for any other; ``framed`` when the key's BEGIN line is an added diff line."""
+    line = _CUT_PEM_LINE_RE[framed].fullmatch(text, start, end)
+    return False if line is None else line.span("run") if line.group("run") is not None else None
+
+
+def _cut_private_keys(text: str) -> List[Tuple[int, int, str]]:
+    """Ordered, disjoint ``(start, end, mask)`` edits for each private key in ``text`` whose block no complete matcher
+    closed; one pass over the BEGIN lines. A key is recognized by the first line after its BEGIN line and headers that
+    is not blank: a body line of 16 armor characters or more (the rest of the BEGIN line too), or, on a line of its
+    own, one with short lines wrapped alike after it (``_wrapped_body``) or one the text ends inside. A path, a word, a
+    count or a sentence there is no key's. Its extent is ``_cut_key_lines``."""
+    begins, edits = list(_PEM_PRIVATE_KEY_BEGIN_RE.finditer(text)), []
+    for index, begin in enumerate(begins):
+        until = begins[index + 1].start() if index + 1 < len(begins) else len(text)
+        framed = begin.group("diff") is not None
+        kept = next((found.end() for pattern in _CUT_PEM_HEADERS_RE
+                     if (found := pattern.match(text, begin.end(), until))), begin.end())
+        for start, end, after in _cut_pem_lines(text, kept, until):
+            if (first := _cut_pem_run(text, start, end, framed)) is not None:
+                break
+        if not first:
+            continue  # blank lines alone, or another line first (a block a complete matcher masked included)
+        width = first[1] - first[0]
+        if not (width >= 16 or start > begin.end() and (
+                end == len(text) or _wrapped_body(text, after, until, width, framed) >= 16)):
+            continue
+        groups: List[List[int]] = []
+        for run_start, run_end in _cut_key_lines(text, first, after, begin.group("pem_kind"), until, framed):
+            if groups and _CUT_PEM_JOIN_RE.fullmatch(text, groups[-1][1], run_start):
+                groups[-1][1] = run_end  # the next line of the same run of body lines
+            else:
+                groups.append([run_start, run_end])
+        for number, (start, end) in enumerate(groups):
+            if number == 0:  # the first run keeps the BEGIN line's own line break, as a complete block does
+                start = kept
+                mask = ("[REDACTED_PRIVATE_KEY]" if text.endswith(("\n", "\r", r"\n", r"\r"), 0, kept)
+                        else "\n[REDACTED_PRIVATE_KEY]")
+            else:
+                mask = "[REDACTED_PRIVATE_KEY]"
+            edits.append((start, end, mask))
+    return edits
+
+
+def _cut_key_lines(text: str, first: Tuple[int, int], after: Optional[int], kind: str,
+                   until: int, framed: bool) -> List[Tuple[int, int]]:
+    """The body lines of a key whose first armor run is ``first`` (its next line starts at ``after``): every one up to
+    its own END line, the next BEGIN (``until``) or the end of the text, whatever its width and whatever stands between.
+    Blank and other lines (a sentence, a path, a cut marker, another writer's line) stay as written; a word or a digest
+    alone on its line cannot be told from armor and goes with the key. A block its own END line closes with no other
+    line inside is judged as the complete matchers judge one, whatever its shape: ``[]`` when its body is no key's."""
+    spans, other = [first], False
+    end_line = re.compile(rf"[ \t>+-]*?-----END {re.escape(kind)}-----[ \t]*")
+    for start, end, _ in _cut_pem_lines(text, after, until):
+        if end_line.fullmatch(text, start, end):
+            body = "\n".join(text[left:right] for left, right in spans)
+            return spans if other or _is_valid_pem_body(kind, body) else []
+        run = _cut_pem_run(text, start, end, framed)
+        if run:
+            spans.append(run)
+        elif run is False:
+            other = True
+    return spans
+
+
+def _wrapped_body(text: str, after: Optional[int], until: int, width: int, framed: bool) -> int:
+    """The armor characters of a short-wrapped body whose first line holds ``width`` of them (its next line starts at
+    ``after``): the body lines after it, each filling that width (only a last one shorter), counted when at least two
+    share it; 0 otherwise, so a listing or prose after a quoted BEGIN line (words of other widths, other characters, a
+    blank line) stays as written."""
+    total, lines = width, 1
+    for start, end, _ in _cut_pem_lines(text, after, until):
+        run = _cut_pem_run(text, start, end, framed)
+        if not run or run[1] - run[0] > width:
+            break
+        total += run[1] - run[0]
+        if run[1] - run[0] < width:
+            break  # the last, shorter line
+        lines += 1
+    return total if lines >= 2 else 0
+
+
+def _strip_pgp_crc(parts: List[str], pem_kind: str) -> List[str]:
+    if "PGP" in pem_kind and len(parts) >= 2 and len(parts[-1]) == 5 and parts[-1][0] == "=" and "=" not in parts[-1][1:]:
+        return parts[:-1]
+    return parts
+
+
+def _decode_pem_lines(lines: List[str]) -> bool:
+    joined = "".join(lines)
+    if len(joined) % 4 != 0 or len(joined) < 32:
+        return False
+    try:
+        return len(base64.b64decode(joined, validate=True)) >= 24
+    except Exception:
+        return False
+
+
+def _is_valid_pem_body(pem_kind: str, pem_body: str, *, begin_quoted: bool = False, spaced: bool = False) -> bool:
+    """Validate strict RFC 4648 base64 payload (>= 24 decoded bytes) with uniform blockquote/diff prefixes."""
+    if spaced:
+        parts = _strip_pgp_crc(pem_body.split(), pem_kind)
+        return bool(parts) and _decode_pem_lines(parts)
+    lines = [ln.strip(" \t") for ln in _PEM_LINE_SPLIT_RE.split(pem_body) if ln.strip(" \t")]
+    if not lines:
+        return False
+    if begin_quoted and all(ln.startswith(">") for ln in lines):
+        lines = [ln.lstrip("> \t") for ln in lines]
+        lines = [ln for ln in lines if ln]
+        if not lines:
+            return False
+    if any(ln.startswith(">") for ln in lines):
+        return False
+    plain = _strip_pgp_crc(lines, pem_kind)
+    if plain and _decode_pem_lines(plain):
+        return True
+    # Unified-diff / patch '+'- or '-'-prefixed key bodies (uniform prefix on every line).
+    for prefix in ("+", "-"):
+        if all(ln.startswith(prefix) for ln in lines):
+            stripped = _strip_pgp_crc([ln[1:] for ln in lines if len(ln) > 1], pem_kind)
+            if stripped and _decode_pem_lines(stripped):
+                return True
+    return False
+
+
+def redact_pem_private_keys_ex(
+    text: str, *, walk: Optional[MaskWalk] = None, unterminated: bool = False,
+) -> Tuple[str, bool]:
+    """Redact PEM/OpenSSH/PGP private-key bodies in O(N) time and report whether any block matched.
+
+    ``unterminated`` (one process stream as written, never a copy that joins streams) also masks the body lines of a key
+    whose block never closed (``_cut_private_keys``); blank and other lines stay readable."""
+    if "-----BEGIN " not in text:
+        return text, False
+    matched = False
+
+    def _sub(match: re.Match[str]) -> str:
+        nonlocal matched
+        if not _is_valid_pem_body(
+            match.group("pem_kind"), match.group("pem_body"), begin_quoted=">" in match.group("pem_q"),
+        ):
+            return match.group(0)
+        matched = True
+        nl = match.group("pem_nl")
+        return f"{match.group('pem_begin')}{nl}{match.group('pem_hdr')}[REDACTED_PRIVATE_KEY]{nl}{match.group('pem_end')}"
+
+    def _sub_spaced(match: re.Match[str]) -> str:
+        nonlocal matched
+        if not _is_valid_pem_body(match.group("pem_kind"), match.group("pem_body"), spaced=True):
+            return match.group(0)
+        matched = True
+        return f"{match.group('pem_begin')} [REDACTED_PRIVATE_KEY] {match.group('pem_end')}"
+
+    replace = walk.substitute if walk is not None else (lambda pattern, repl, value: pattern.sub(repl, value))
+    out = replace(_RAW_PEM_PRIVATE_KEY_RE, _sub, text)
+    if r"\n" in out or r"\r" in out:
+        out = replace(_ESC_PEM_PRIVATE_KEY_RE, _sub, out)
+    if "-----BEGIN " in out:
+        out = replace(_SPACED_PEM_PRIVATE_KEY_RE, _sub_spaced, out)
+    if unterminated and (edits := _cut_private_keys(out)):
+        matched = True
+        if walk is not None:
+            out = walk.splice(edits, out)
+        else:
+            parts, position = [], 0
+            for start, end, mask in edits:
+                parts.extend((out[position:start], mask))
+                position = end
+            out = "".join(parts + [out[position:]])
+    return out, matched
+
+
+def redact_pem_private_keys(text: str, *, walk: Optional[MaskWalk] = None, unterminated: bool = False) -> str:
+    """Redact verified PEM/OpenSSH/PGP private-key bodies in O(N) time while preserving framing and headers."""
+    return redact_pem_private_keys_ex(text, walk=walk, unterminated=unterminated)[0]
+
 
 def strip_masked_secrets(settings: Dict[str, Any], *, known_setting_keys: Collection[str]) -> Dict[str, Any]:
     """Blank recognized top-level placeholders before read or persistence.

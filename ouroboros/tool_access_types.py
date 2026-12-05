@@ -86,6 +86,8 @@ class ResolvedResourceBinding:
     repository_path: pathlib.Path | None = None
     # The address a READ asked for when a re-anchor opened ``target_path`` elsewhere: its policy holds too.
     requested_path: pathlib.Path | None = None
+    # Dispatch normalized away a Safety-relevant write entry name. Never retain the original spelling here.
+    checked_write_entry: bool = False
 
 
 _ALL_ROOTS: frozenset[str] = frozenset({
