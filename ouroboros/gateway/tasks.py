@@ -911,6 +911,9 @@ def _task_get_response(request: Request) -> JSONResponse:
     if not data:
         return json_error("task result is unavailable", 503)
     payload = short_gist(public_task_result(data))
+    if "review_projection" in payload:  # a record the ledger settled after the task saved its card reads current
+        from ouroboros.review_projection import current_ledger_panels
+        payload["review_projection"] = current_ledger_panels(payload["review_projection"], drive_root, task_id)
     from ouroboros.gateway.main_decisions import question_display_rooms
     payload["question_rooms"] = question_display_rooms(drive_root, task_id, payload.get("owner_quiz"))
     from ouroboros.owner_continue import continuation_offer  # Batch4: a Continue, or its accepted successor

@@ -708,9 +708,12 @@ def _pr_merge(ctx: ToolContext, number: int, expected_head_sha: str, method: str
             "letters, digits, spaces, '_' or '-' (e.g. PASS, PASS_WITH_ADVISORIES). The "
             f"{len(review_verdict)}-character value was refused, not shortened; nothing was merged."), no_effect=True)
     record_id = str(review_record_id or "").strip()
+    # Any stated review fact is the caller's declaration, a bound record's narrower scope included: a record supplies
+    # the reviewed subject, never the scope the merging agent states it reviewed.
     declared = ({"reviewed_head_sha": _sha(reviewed_head_sha), "reviewed_base_sha": _sha(reviewed_base_sha),
                  "scope": review_scope, "verdict": review_verdict}
-                if (reviewed_head_sha or review_verdict or (review_task_ids and not record_id)) else None)
+                if (reviewed_head_sha or reviewed_base_sha or review_verdict or review_scope != "full"
+                    or (review_task_ids and not record_id)) else None)
     receipt = run_pr_merge(
         ctx, lambda args, **kw: _gh_run(args, ctx, repo=repo, diagnostic_only=True, **kw),
         lambda args, **kw: _gh_run(args, ctx, diagnostic_only=True, **kw),

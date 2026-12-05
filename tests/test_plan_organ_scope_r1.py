@@ -39,7 +39,7 @@ def test_a_reply_behind_a_quoted_done_when_row_keeps_its_objection(harness):
     assert result.meta["plan_open_objections"] == 1 and "s1 / o1" in text and "nothing holds it" in text
     s1 = next(p for p in _record(harness)["asks"][0]["participants"] if p["seat_id"] == "s1")
     assert s1["status"] == "answered" and s1["reply"]["prose"] == "Too thin." and s1["reply"]["objections"] == [{"id": "o1", "text": "no story arc"}]
-    assert any("s1 answered" in line or "m/a answered — 1 objection" in line for line in harness.progress)
+    assert "📐 Plan: s1 (model not reported; requested m/a) answered — 1 objection." in harness.progress
 
 
 # ---------------------------------------------------------------- F1: a $0 pre-dispatch refusal never counts as a reached reviewer

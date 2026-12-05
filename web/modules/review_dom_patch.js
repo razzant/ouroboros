@@ -1,3 +1,13 @@
+/** Moving a mounted card detaches its subtree; the browser can keep an open disclosure but lose its scroll. */
+export function insertWithReviewReadingPlace(parent, node, before) {
+    const boxes = node.isConnected && node.parentNode === parent && node.classList?.contains('chat-live-card')
+        ? node.querySelectorAll('[data-review-facts][open] > [data-review-attempt-detail]') : [];
+    const places = Array.from(boxes, box => [box, box.scrollTop]);
+    if (before) parent.insertBefore(node, before);
+    else parent.appendChild(node);
+    for (const [box, top] of places) if (box.scrollTop !== top) box.scrollTop = top;
+}
+
 function reviewNodeKey(node) {
     const dataset = node?.dataset || {};
     if (Object.hasOwn(dataset, 'reviewSection')) return 'section';

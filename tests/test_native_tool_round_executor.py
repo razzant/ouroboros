@@ -181,6 +181,25 @@ def test_pre_send_refusal_never_projects_a_native_execution(subject_repo, tmp_pa
     ]
 
 
+def test_a_malformed_tool_call_is_a_sent_look_without_an_answer(subject_repo):
+    """The counted round proves the send the ledger keeps; nothing readable came back, so no look was completed."""
+    from ouroboros.review_execution_projection import api_review_dispatch_evidence
+    from ouroboros.review_ledger import build_rows
+    from ouroboros.review_state import completed_preflight_look, review_participation
+
+    llm = _ScriptedLLM([{"tool_calls": ["junk"]}])
+    executor = NativeToolRoundReviewExecutor(_assignment(subject_repo, llm), llm=llm)
+    with pytest.raises(ReviewRouteUnavailable):
+        executor.execute()
+    sent = executor.failure_custody()
+    for usage, expected in ((sent, "sent"), ({"delivery": "native_tool_rounds", "native_rounds": 0}, "unknown")):
+        rows = build_rows({"triad_raw": [{"slot_id": "reader", "model_id": "m", "status": "error",
+                                          "operation_state": "settled", "usage": usage}]})
+        record = {"state": "settled", "rows": rows, "verdict": {"aggregate": "QUORUM_FAILED"}}
+        assert review_participation(record) == expected and not completed_preflight_look(record)
+    assert api_review_dispatch_evidence(sent, operation_state="not_dispatched") is False
+
+
 def test_registry_failure_records_its_own_end_reason(subject_repo, tmp_path, monkeypatch):
     """A pre-loop end preserves the actual inspection-registry failure."""
     def broken_registry(self, root, drive_root):
@@ -1273,3 +1292,24 @@ def test_a_commentary_only_report_reaching_its_bound_has_no_draft_but_a_usable_o
     assert result.raw_text == _DRAFT and len(llm.calls) == 4
     assert (result.usage["native_incomplete"], result.usage["native_end_reason"]) == ("budget_exhausted", "budget_exhausted")
     assert result.usage["native_tool_calls"] == 1
+
+
+def test_an_answer_names_only_the_model_its_own_reply_named(subject_repo, tmp_path):
+    """The episode's answer is identified by the reply that wrote it: an earlier round's name never reaches a final
+    reply that names none, the accounting target (``resolved_model``) and the row's label never stand in for it, and
+    a report's draft keeps the name of the round that wrote the draft."""
+    early = {**_TOOLS_DONE, "reported_model": "served/early"}
+    done = {"response_finish_reason": "stop", "response_status": "completed", "resolved_model": "openai::fake-reviewer"}
+    unnamed = _TerminalLLM([({"tool_calls": [_tool_call("read_file", {"path": "greeting.txt"})]}, early),
+                            ({"content": _VERDICT}, done)])
+    usage = NativeToolRoundReviewExecutor(_assignment(subject_repo, unnamed), llm=unnamed).execute().usage
+    assert (usage["reported_model"], usage["resolved_model"]) == ("", "openai::fake-reviewer")
+    named = _TerminalLLM([({"tool_calls": [_tool_call("read_file", {"path": "greeting.txt"})]}, early),
+                          ({"content": _VERDICT}, {**done, "reported_model": "served/final"})])
+    assert NativeToolRoundReviewExecutor(_assignment(subject_repo, named), llm=named).execute().usage[
+        "reported_model"] == "served/final"
+    drafted = _TerminalLLM([({"content": _DRAFT, "tool_calls": [_tool_call("read_file", {"path": "greeting.txt"}, "c1")]},
+                             {**_TOOLS_DONE, "reported_model": "served/draft"}),
+                            ({"content": ""}, {**done, "reported_model": "served/empty"})])
+    result = _report(subject_repo, tmp_path, drafted, "named-draft").execute()
+    assert result.raw_text == _DRAFT and result.usage["reported_model"] == "served/draft"

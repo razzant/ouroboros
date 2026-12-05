@@ -161,7 +161,7 @@ def test_normalize_text_response():
     completion = ChatCompletion(
         choices=[Choices(message=Messages(role="assistant", content="Hello"), index=0, finish_reason="stop")],
         created=1,
-        model="GigaChat-3-Ultra",
+        model="GigaChat-3-Ultra-reply",
         usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, precached_prompt_tokens=4),
         object="chat.completion",
     )
@@ -174,6 +174,7 @@ def test_normalize_text_response():
     assert usage["cached_tokens"] == 4
     assert usage["provider"] == "gigachat"
     assert usage["resolved_model"] == "gigachat/GigaChat-3-Ultra"
+    assert usage["reported_model"] == "GigaChat-3-Ultra-reply"
     assert usage["cost"] is None
     assert usage["cost_final"] is False
 

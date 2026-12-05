@@ -21,6 +21,7 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Dict, List, TYPE_CHECKING
 
+from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_for_read, ledger_seat_model, plan_ledger_quorum, plan_panel_availability, plan_saved_tally, saved_compact_actor
 from ouroboros.review_records import review_slot_awaiting, review_slot_unresolved
 
 # A slot released at the dispatch barrier has no transport or parse event:
@@ -235,6 +236,26 @@ def _review_actor_projection(actor: Any, surface: str) -> Dict[str, Any]:
     return projection
 
 
+def _raw_row_actor(row: Dict[str, Any], surface: str) -> Dict[str, Any]:
+    """One saved run row as a card reviewer, its request told apart from its model as on a ledger seat.
+
+    The row's own label is the request: for an API send the target it is priced under (``finalize_seat_outcome``
+    writes ``_review_actor_projection``'s there). The model is what a readable API reply names for itself
+    (``api_reply_model``) or what a session's engine reported; that report replaces a finalized session's label,
+    so the row no longer says its request. ``executions`` stays the route that was sent."""
+    from ouroboros.review_execution_projection import api_reply_model
+
+    actor = _review_actor_projection(row, surface)
+    usage = row.get("usage") if isinstance(row.get("usage"), dict) else {}
+    requested = str(row.get("model") or "")
+    if usage.get("observed_attempt") or any(run["kind"] == "harness" for run in actor["executions"]):
+        model = str(usage.get("resolved_model") or "")
+        requested = "" if requested == model else requested
+    else:
+        model = api_reply_model(usage) if actor["parse_status"] == "valid" else ""
+    return {**actor, "model": model, "requested_model": requested}
+
+
 def _response_ref_projection(ref: Any) -> Dict[str, str]:
     if not isinstance(ref, dict):
         return {}
@@ -297,37 +318,23 @@ LEDGER_RECORD_PANELS = 5
 _LEDGER_PARSE = {"responded": "valid", "partial": "partial"}
 
 
-def _ledger_seat_executions(seat: Dict[str, Any]) -> List[Dict[str, str]]:
-    """What actually ran for one seat, when the reviewer row's own last execution proved it
-    (``review_ledger._apply_execution``); a requested route alone proves nothing, and an
-    explicitly empty recorded route — the slot projection's "send never left", a released
-    reservation — proves no actor at all. A session route whose harness nobody observed (a
-    start that was refused or never reported) proves none either, and is never an API run."""
-    from ouroboros.review_execution_projection import normalize_review_executions
-
-    effective = seat.get("effective") if isinstance(seat.get("effective"), dict) else {}
-    if effective.get("source") != "reviewer_slot_last_execution":
-        return []
-    route, model = str(effective.get("route") or ""), str(effective.get("model") or "")
-    head, _, harness = route.partition(":")
-    session = head == "agent_session"
-    if not route or (session and not harness):
-        # Nothing was witnessed sending: no harness, no delivery, no executed actor.
-        return []
-    kind = "harness" if session else ("native" if effective.get("delivery") == "retrieving" else "api")
-    return normalize_review_executions([{"kind": kind, "harness_id": harness if session else "", "model": model}])
+def _ledger_status(seat: Dict[str, Any]) -> str:
+    intention = seat.get("intention")
+    if isinstance(intention, dict) and intention.get("parse_error"):
+        return "parse_failure"  # earlier Plan writers stored a malformed reply as responded
+    return str((seat.get("outcome") or {}).get("status") or seat.get("status") or "")
 
 
 def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, Any]:
     """One ledger seat as a card reviewer: the parts it was asked, each part's answer
     with its findings COUNTED (the bodies ride once, bounded, in ``findings``), and the
     observed model, with requested identity kept separately when execution is unknown."""
+    seat = ledger_seat_for_read(seat)
     outcome = seat.get("outcome") or {}
-    status, surface = str(outcome.get("status") or seat.get("status") or ""), str(record.get("surface") or "review")
+    status, surface = _ledger_status(seat), str(record.get("surface") or "review")
     requested = seat.get("requested") if isinstance(seat.get("requested"), dict) else {}
     effective = seat.get("effective") if isinstance(seat.get("effective"), dict) else {}
-    observed = str(seat.get("observed_model") or "")
-    model = observed if observed not in ("", "unknown") else ""
+    model = ledger_seat_model(seat)
     answers = outcome.get("answers") or (seat.get("answers") if isinstance(seat.get("answers"), dict) else {})
     parts = [str(part) for part in seat.get("parts") or [] if part in answers] or list(answers)
     findings: List[Dict[str, Any]] = []
@@ -349,7 +356,7 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
                      else _sub().provider_for_model(model) if model else "unknown"),
         "actor_role": f"{surface} {'additional ' if seat.get('additional') else ''}reviewer",
         "transport_status": str(outcome.get("transport") or seat.get("transport_status") or ("success" if status in _LEDGER_PARSE else status or "unknown")),
-        "parse_status": outcome.get("parse") or _LEDGER_PARSE.get(status, "none"),
+        "parse_status": outcome.get("parse") or _LEDGER_PARSE.get(status, "malformed" if status == "parse_failure" else "none"),
         "semantic_verdict": str(outcome.get("verdict") or "") if outcome else str(((record.get("verdict") or {}).get("per_row") or {}).get(seat.get("seat_id")) or ""),
         "quorum_contribution": contributes,
         "enforcement_impact": str(record.get("enforcement") or "unknown") if contributes else "abstains",
@@ -357,7 +364,7 @@ def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str
         "parts": parts, "answers": counted, "response_ref": _response_ref_projection(ref),
         "reason": _actor_reason(seat, str(seat.get("raw_text") or seat.get("failure_code") or "")
                                 if status not in _LEDGER_PARSE else ""),
-        "executions": _ledger_seat_executions(seat),
+        "executions": ledger_seat_executions(seat),
     }
     actor.update({key: _sub().redact_projection(seat[key]).value for key in _sub().TYPED_FAILURE_FACT_KEYS if seat.get(key) not in (None, "")})
     # The browser gets a selector, never a filesystem path. The source door
@@ -486,20 +493,75 @@ def _landed_panel(record: Dict[str, Any]) -> Dict[str, Any]:
     return {"commit_landings": shown, **omitted} if landed else {}
 
 
+def panel_observations(record: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, int]]:
+    """Current seat-model facts and answer counts, kept separate from the saved panel snapshot."""
+    from ouroboros.review_ledger import ANSWERED_STATUSES, distinct_model_facts
+
+    rows, panel = record.get("rows"), record.get("panel") or {}
+    seats, additional = panel.get("seats"), panel.get("additional_seats", 0)
+    if not isinstance(rows, list) or not rows:
+        return {key: "unknown" for key in ("distinct_models", "observed_unknown_seats", "single_model_panel") if key in panel}, {}
+    if any(not isinstance(row, dict) for row in rows) or (type(seats) is type(additional) is int and len(rows) != seats + additional):
+        return dict.fromkeys(("distinct_models", "observed_unknown_seats", "single_model_panel"), "unknown"), {}
+    current = distinct_model_facts(map(ledger_seat_model, rows))
+    if any(row.get("status") in (None, "", "unknown") for row in rows):
+        return current, {}
+    answers = [row for row in rows if _ledger_status(row) in ANSWERED_STATUSES]
+    advisers = sum(bool(row.get("additional")) for row in answers)
+    models = distinct_model_facts(map(ledger_seat_model, answers))
+    return current, {"counted_answers": len(answers) - advisers, "adviser_answers": advisers,
+                     "known_answer_models": models["distinct_models"], "unknown_answer_models": models["observed_unknown_seats"]}
+
+
+def _panel_count(value: Any) -> int | str:
+    return value if type(value) is int and value >= 0 else "unknown"
+
+
+def merge_panel_words(panel: Dict[str, Any]) -> str:
+    """Render public panel evidence without names, treating older answer counts as unknown. Seats read as counted
+    only beside their advisers' count; a receipt that kept the total alone names only that total."""
+    def n(key: str, term: str) -> str:
+        count = _panel_count(panel.get(key))
+        return f"{count} {term}{'' if count == 1 else 's'}"
+
+    planned = n("seats", "counted seat" if type(panel.get("additional_seats")) is int else "seat") + " planned"
+    if _panel_count(panel.get("additional_seats")) not in (0, "unknown"):
+        planned += f", {n('additional_seats', 'adviser')} planned"
+    if "counted_answers" not in panel:
+        # Older compact receipts did not preserve the provenance of their model total.
+        return f"panel: {planned}; model diversity not established; answer count not established"
+    answered = f"{n('counted_answers', 'counted answer')}, {n('adviser_answers', 'adviser answer')}"
+    known, unknown = _panel_count(panel.get("known_answer_models")), _panel_count(panel.get("unknown_answer_models"))
+    if known == 0 and isinstance(unknown, int) and unknown:
+        models = f"models not observed for the {n('unknown_answer_models', 'answer')}"
+    else:
+        models = n("known_answer_models", "known distinct model") + " among answers" if known else "no readable answers"
+        if isinstance(unknown, int) and unknown:
+            models += f"; model not observed for {n('unknown_answer_models', 'answer')}"
+    missing_seats = _panel_count(panel.get("observed_unknown_seats"))
+    if isinstance(missing_seats, int) and missing_seats > 0 and missing_seats != unknown:
+        models += f"; model not observed on {n('observed_unknown_seats', 'seat')} across the panel"
+    return f"panel: {planned}; {answered}; {models}"
+
+
 def ledger_record_panel(record: Dict[str, Any]) -> Dict[str, Any]:
     """One review-ledger record (``review_ledger.build_wave_record``) as a card panel:
     the record's ``panel`` facts (who sat and why) and every seat's answer per brief
     part. The aggregate is the record's own; the record file stays the full source.
     A record carrying the pool's facts also gives each actor ``additional`` (an
     adviser, never counted) and ``cost``, and the panel its wave ``cost``."""
+    from ouroboros.review_execution_projection import commit_preflight_fact, commit_preflight_words
     from ouroboros.review_ledger import LEDGER_SUBDIR
 
     verdict = record.get("verdict") if isinstance(record.get("verdict"), dict) else {}
-    quorum = verdict.get("quorum") if isinstance(verdict.get("quorum"), dict) else {}
     seats = [seat for seat in record.get("rows") or [] if isinstance(seat, dict)]
+    quorum = plan_ledger_quorum(seats) if record.get("surface") == "intention" else (verdict.get("quorum") or {})
+    quorum = quorum if isinstance(quorum, dict) else {}
     actors = [_ledger_seat_actor(seat, record) for seat in seats]
     parsed = {actor["parse_status"] for actor in actors}
     facts = dict(record.get("panel") or {}) if isinstance(record.get("panel"), dict) else {}
+    current_models, answers = panel_observations(record)
+    facts.update(current_models, **(plan_panel_availability(facts, seats) if record.get("surface") == "intention" else {}))
     if facts.get("reason"):
         facts["reason"] = _public_review_reason(facts["reason"])
     recorded = {key: facts.pop(key) for key in _POOL_FACT_KEYS if key in facts}
@@ -525,8 +587,11 @@ def ledger_record_panel(record: Dict[str, Any]) -> Dict[str, Any]:
                    "configured": int(quorum.get("assigned") or 0)},
         "reason": "" if aggregate == "PASS" else str(verdict.get("reason") or ""),
         "enforcement_impact": str(record.get("enforcement") or "unknown"),
-        "panel_facts": facts, "actors": actors, "superseded": False,
+        "panel_facts": facts, "actors": actors, "models_from_receipts": True, "superseded": False,
         "source_ref": {"kind": "review_ledger_record", "path": f"state/{LEDGER_SUBDIR}/{record_id}.json"},
+        **({"preflight": commit_preflight_fact(record), "preflight_detail": commit_preflight_words(record)}
+           if record.get("surface") == "commit_gate" else {}),
+        **({"panel_answers": answers} if answers else {}),
         **({"cost": _wave_cost(costs)} if pooled else {}),
         **_wave_failures_panel(verdict),
         **_doctrine_panel(record),
@@ -552,6 +617,78 @@ def task_ledger_records(task: Dict[str, Any], drive_root: Any) -> tuple:
         logging.getLogger(__name__).debug("Review ledger records unavailable for task %s", task_id, exc_info=True)
         return [review_record_gap("", "index_unavailable")], "unknown"
     return [record for record in reversed(records) if record], more
+
+
+def _saved_ledger_panel(panel: Any) -> Any:
+    """Old compact actors kept the execution kind but API names could be request labels, and an old Plan card's tally counted
+    its advisers. Each actor is read by ``saved_compact_actor``; the tally is read again. A Plan member that is no actor stays
+    a ``None`` gap, so a second read of this copy (``short_gist`` over ``public_task_result``) still finds it; elsewhere it leaves."""
+    if (not isinstance(panel, dict) or (panel.get("authority") != "review_ledger" and panel.get("surface") != "task_acceptance")
+            or isinstance(panel.get("models_from_receipts"), bool)):
+        return plan_saved_tally(panel)
+    from ouroboros.review_ledger import distinct_model_facts
+
+    plan = panel.get("surface") == "intention"
+    actors = [saved_compact_actor(actor, panel.get("authority") == "review_ledger") if isinstance(actor, dict) else None
+              for actor in (panel["actors"] if isinstance(panel.get("actors"), list) else []) if plan or isinstance(actor, dict)]
+    members = [actor for actor in actors if isinstance(actor, dict)]
+    facts = dict(panel["panel_facts"]) if isinstance(panel.get("panel_facts"), dict) else {}
+    for key in ("distinct_models", "observed_unknown_seats", "single_model_panel"):
+        facts.pop(key, None)
+    if type(facts.get("seats")) is int and type(facts.get("additional_seats", 0)) is int:
+        if len(members) == facts["seats"] + facts.get("additional_seats", 0):
+            facts.update(distinct_model_facts(actor["observed_model"] for actor in members))
+    saved = {**plan_saved_tally(panel), "actors": actors, "panel_facts": facts, "models_from_receipts": False}
+    if isinstance(panel.get("panel_answers"), dict):
+        answers = {k: v for k, v in panel["panel_answers"].items()
+                   if k not in ("known_answer_models", "unknown_answer_models")}
+        # Every counted answer contributes. Adviser status on older cards can be
+        # ambiguous, so only reconstruct counts when the saved totals match.
+        answered = [actor for actor in members if actor.get("quorum_contribution") is True]
+        advisers = [actor for actor in members if actor.get("additional") and actor.get("parse_status") in ("valid", "partial")]
+        counted, extra = answers.get("counted_answers"), answers.get("adviser_answers")
+        witnesses = members if type(counted) is int and type(extra) is int and counted + extra == len(members) else None
+        if (len(answered), len(advisers)) == (counted, extra):
+            witnesses = answered + advisers
+        if witnesses is not None:
+            models = distinct_model_facts(actor["observed_model"] for actor in witnesses)
+            answers.update(known_answer_models=models["distinct_models"], unknown_answer_models=models["observed_unknown_seats"])
+        saved["panel_answers"] = answers
+    return saved
+
+
+def saved_review_projection(projection: Any) -> Any:
+    if not isinstance(projection, dict) or not isinstance(projection.get("panels"), list):
+        return projection
+    return {**projection, "panels": [_saved_ledger_panel(panel) for panel in projection["panels"]]}
+
+
+def current_ledger_panels(projection: Any, drive_root: Any, task_id: str) -> Any:
+    """A task's saved card projection with each review-ledger panel read again by its record id on the
+    canonical root: a later revision of that same task's record (a late settlement the ledger wrote after
+    the task saved its card) replaces its panel. A passive read: the saved task is never rewritten, no other
+    record is listed and nothing is collected or reduced again; the record's own verdict and quorum show. A
+    record of another task, an older record or one that cannot be read keeps the saved evidence. An old
+    projection at the same revision is rebuilt under the current attribution rules."""
+    from ouroboros import review_ledger as ledger
+
+    if not isinstance(projection, dict) or not isinstance(projection.get("panels"), list):
+        return projection
+    panels = []
+    for panel in projection["panels"]:
+        current = _saved_ledger_panel(panel)
+        if isinstance(panel, dict) and panel.get("authority") == "review_ledger" and type(panel.get("revision")) is int:
+            try:
+                record = ledger.load_record(drive_root, str(panel.get("record_id") or ""))
+                if (isinstance(record, dict) and record.get("task_id") == task_id
+                        and record.get("record_id") == panel.get("record_id") and type(record.get("revision")) is int
+                        and (record["revision"] > panel["revision"] or
+                             (record["revision"] == panel["revision"] and panel.get("models_from_receipts") is not True))):
+                    current = ledger_record_panel(record)
+            except Exception:
+                logging.getLogger(__name__).debug("Review record %s not read again", panel.get("record_id"), exc_info=True)
+        panels.append(current)
+    return {**projection, "panels": panels}
 
 
 def _read_record_rows(root: Any, rows: list) -> list:
@@ -611,7 +748,7 @@ def compact_review_projection(review_runs: Any, records: Any = ()) -> Dict[str, 
             continue  # a result run binds a ledger record, which projects as its own panel below
         request = raw_run.get("request") if isinstance(raw_run.get("request"), dict) else {}
         surface = str(request.get("surface") or "review")
-        actors = [_review_actor_projection(actor, surface) for actor in (raw_run.get("actors") or []) if isinstance(actor, dict)]
+        actors = [_raw_row_actor(actor, surface) for actor in (raw_run.get("actors") or []) if isinstance(actor, dict)]
         policy = request.get("policy") if isinstance(request.get("policy"), dict) else {}
         min_successful = max(1, int(policy.get("min_successful_slots") or 1))
         contributing = sum(1 for actor in actors if actor["quorum_contribution"])
@@ -656,7 +793,7 @@ def compact_review_projection(review_runs: Any, records: Any = ()) -> Dict[str, 
             "quorum": {"required": min_successful, "contributed": contributing, "configured": len(actors)},
             "reason": _public_review_reason(reason),
             "enforcement_impact": _review_enforcement_impact(raw_run),
-            "actors": actors,
+            "actors": actors, "models_from_receipts": True,
             "superseded": bool(raw_run.get("superseded_by_revision")),
         }
         if raw_run.get("single_reviewer_no_diversity"):

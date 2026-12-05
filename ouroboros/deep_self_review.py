@@ -261,15 +261,15 @@ def deep_review_error(exc: BaseException, usage: Optional[Dict[str, Any]] = None
 # ---------------------------------------------------------------------------
 
 
-def _record_execution(slot: Any, usage: Dict[str, Any], *, status: str, error: str = "") -> None:
-    """«Выполняется как» (D22) for the deep-review row — disclosure, best-effort."""
+def _record_execution(slot: Any, usage: Dict[str, Any], *, status: str, error: str = "", keep_on: Any = None) -> None:
+    """«Выполняется как» (D22) for the deep-review row — disclosure, best-effort; ``keep_on`` holds it for a record."""
     try:
         from ouroboros.review_substrate import ReviewActorRecord
         from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
 
         actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status=status,
                                   usage=dict(usage or {}), error=error)
-        record_reviewer_slot_executions("deep_self_review", [actor], {slot.slot_id: slot})
+        record_reviewer_slot_executions("deep_self_review", [actor], {slot.slot_id: slot}, keep_on=keep_on)
     except Exception:
         log.debug("deep self-review last-execution write failed", exc_info=True)
 
@@ -780,7 +780,7 @@ def _run_retrieving_review(
         # execution stays visible). BudgetExceeded is recorded, then propagates
         # to the agent's budget rail like every other budget refusal.
         custody = {**executor.failure_custody(), "deep_review_memory": memory}
-        _record_execution(slot, custody, status="error", error=f"{type(exc).__name__}: {exc}")
+        _record_execution(slot, custody, status="error", error=f"{type(exc).__name__}: {exc}", keep_on=usage_ctx)
         from ouroboros.triad_review import emit_review_execution_error
 
         emit_review_execution_error(usage_ctx, assignment, exc, usage=custody, prompt_ref=prompt_ref)  # #1578
@@ -824,7 +824,7 @@ def _run_retrieving_review(
         # engine never served whole keeps its earlier report addressable as evidence, never as the report.
         gap = str(earlier.get("official_final_unavailable") or "")
         error = f"the report could not be read whole ({gap})" if gap else "empty response"
-        _record_execution(slot, usage, status="error", error=error)
+        _record_execution(slot, usage, status="error", error=error, keep_on=usage_ctx)
         from ouroboros.triad_review import emit_review_execution_error
 
         emit_review_execution_error(usage_ctx, assignment, error, usage=usage, prompt_ref=prompt_ref)
@@ -860,7 +860,7 @@ def _run_retrieving_review(
     else:
         coverage = {source["path"]: ("delivered_inline" if source.get("coverage_basis") == "delivered_inline"
                                     else "unobserved") for source in task_facts["required_sources"]}
-    _record_execution(slot, usage, status="responded")
+    _record_execution(slot, usage, status="responded", keep_on=usage_ctx)
     response_ref = keep_response()
     if not usage.get("capability_delta"):
         usage.pop("capability_delta", None)  # an empty list is not a disclosure

@@ -180,7 +180,8 @@ def test_native_row_runs_the_inspection_episode_over_repo_and_memory(review_repo
     # «Выполняется как» for the deep-review row, and the progress names the delivery.
     last = reviewer_slot_last_executions()[_DEEP_SLOT_ID]
     assert last["surface"] == "deep_self_review" and last["status"] == "responded"
-    assert last["requested"]["subagent_id"] == "api-critic" and last["effective"]["model"] == "openai/fake-deep"
+    # The scripted replies name no model: what answered stays unknown, never the row's own label.
+    assert last["requested"]["subagent_id"] == "api-critic" and last["effective"]["model"] == ""
     assert any("native_tool_rounds" in line for line in progress)
 
 

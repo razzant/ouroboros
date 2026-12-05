@@ -2374,15 +2374,15 @@
                       }
                     ],
                     "findings_omitted": 0,
-                    "model": "openai/gpt-5.6-sol",
-                    "observed_model": "openai/gpt-5.6-sol",
+                    "model": "",
+                    "observed_model": "",
                     "operation_state": "settled",
                     "parse_status": "valid",
                     "parts": [
                       "change",
                       "coupling"
                     ],
-                    "provider": "openrouter",
+                    "provider": "unknown",
                     "quorum_contribution": true,
                     "reason": "",
                     "requested_model": "openai/gpt-5.6-sol",
@@ -2449,14 +2449,14 @@
                       }
                     ],
                     "findings_omitted": 4,
-                    "model": "anthropic/claude-opus-5",
-                    "observed_model": "anthropic/claude-opus-5",
+                    "model": "",
+                    "observed_model": "",
                     "operation_state": "settled",
                     "parse_status": "valid",
                     "parts": [
                       "change"
                     ],
-                    "provider": "openrouter",
+                    "provider": "unknown",
                     "quorum_contribution": true,
                     "reason": "",
                     "requested_model": "anthropic/claude-opus-5",
@@ -2507,6 +2507,13 @@
                 },
                 "enforcement_impact": "blocking",
                 "goal": "Compare the rendering of the project summary before and after moving its supporting material into the reader",
+                "models_from_receipts": true,
+                "panel_answers": {
+                  "adviser_answers": 0,
+                  "counted_answers": 2,
+                  "known_answer_models": 0,
+                  "unknown_answer_models": 2
+                },
                 "panel_facts": {
                   "additional": [
                     "critic"
@@ -2519,21 +2526,25 @@
                   "chosen_by": "author",
                   "composition": "composed",
                   "distinct_engines": 3,
-                  "distinct_models": 2,
+                  "distinct_models": 0,
                   "not_reached": [
                     {
                       "cause": "error",
                       "seat_id": "critic"
                     }
                   ],
-                  "observed_unknown_seats": 1,
+                  "observed_unknown_seats": 3,
                   "reason": "two engines are enough for a docs fix",
                   "reason_missing": false,
                   "seats": 2,
-                  "single_model_panel": false
+                  "single_model_panel": "unknown"
                 },
                 "panel_id": "rl-fixture-failure",
                 "parse_status": "partial",
+                "preflight": {
+                  "status": "not_performed"
+                },
+                "preflight_detail": "not performed",
                 "quorum": {
                   "configured": 2,
                   "contributed": 2,
@@ -2601,15 +2612,15 @@
                   }
                 ],
                 "findings_omitted": 0,
-                "model": "openai/gpt-5.6-sol",
-                "observed_model": "openai/gpt-5.6-sol",
+                "model": "",
+                "observed_model": "",
                 "operation_state": "settled",
                 "parse_status": "valid",
                 "parts": [
                   "change",
                   "coupling"
                 ],
-                "provider": "openrouter",
+                "provider": "unknown",
                 "quorum_contribution": true,
                 "reason": "",
                 "requested_model": "openai/gpt-5.6-sol",
@@ -2676,14 +2687,14 @@
                   }
                 ],
                 "findings_omitted": 4,
-                "model": "anthropic/claude-opus-5",
-                "observed_model": "anthropic/claude-opus-5",
+                "model": "",
+                "observed_model": "",
                 "operation_state": "settled",
                 "parse_status": "valid",
                 "parts": [
                   "change"
                 ],
-                "provider": "openrouter",
+                "provider": "unknown",
                 "quorum_contribution": true,
                 "reason": "",
                 "requested_model": "anthropic/claude-opus-5",
@@ -2734,6 +2745,13 @@
             },
             "enforcement_impact": "blocking",
             "goal": "Compare the rendering of the project summary before and after moving its supporting material into the reader",
+            "models_from_receipts": true,
+            "panel_answers": {
+              "adviser_answers": 0,
+              "counted_answers": 2,
+              "known_answer_models": 0,
+              "unknown_answer_models": 2
+            },
             "panel_facts": {
               "additional": [
                 "critic"
@@ -2746,21 +2764,25 @@
               "chosen_by": "author",
               "composition": "composed",
               "distinct_engines": 3,
-              "distinct_models": 2,
+              "distinct_models": 0,
               "not_reached": [
                 {
                   "cause": "error",
                   "seat_id": "critic"
                 }
               ],
-              "observed_unknown_seats": 1,
+              "observed_unknown_seats": 3,
               "reason": "two engines are enough for a docs fix",
               "reason_missing": false,
               "seats": 2,
-              "single_model_panel": false
+              "single_model_panel": "unknown"
             },
             "panel_id": "rl-fixture-failure",
             "parse_status": "partial",
+            "preflight": {
+              "status": "not_performed"
+            },
+            "preflight_detail": "not performed",
             "quorum": {
               "configured": 2,
               "contributed": 2,
@@ -2860,15 +2882,15 @@
                       }
                     ],
                     "findings_omitted": 0,
-                    "model": "openai/gpt-5.6-sol",
-                    "observed_model": "openai/gpt-5.6-sol",
+                    "model": "",
+                    "observed_model": "",
                     "operation_state": "settled",
                     "parse_status": "valid",
                     "parts": [
                       "change",
                       "coupling"
                     ],
-                    "provider": "openrouter",
+                    "provider": "unknown",
                     "quorum_contribution": true,
                     "reason": "",
                     "requested_model": "openai/gpt-5.6-sol",
@@ -2951,6 +2973,13 @@
                 },
                 "enforcement_impact": "blocking",
                 "goal": "Compare the two reports",
+                "models_from_receipts": true,
+                "panel_answers": {
+                  "adviser_answers": 0,
+                  "counted_answers": 1,
+                  "known_answer_models": 0,
+                  "unknown_answer_models": 1
+                },
                 "panel_facts": {
                   "additional": [
                     "critic"
@@ -2963,14 +2992,14 @@
                   "chosen_by": "author",
                   "composition": "composed",
                   "distinct_engines": 3,
-                  "distinct_models": 1,
+                  "distinct_models": 0,
                   "not_reached": [
                     {
                       "cause": "error",
                       "seat_id": "critic"
                     }
                   ],
-                  "observed_unknown_seats": 2,
+                  "observed_unknown_seats": 3,
                   "reason": "two engines are enough for a docs fix",
                   "reason_missing": false,
                   "seats": 2,
@@ -2978,6 +3007,10 @@
                 },
                 "panel_id": "rl-fixture-waiting",
                 "parse_status": "partial",
+                "preflight": {
+                  "status": "not_performed"
+                },
+                "preflight_detail": "not performed",
                 "quorum": {
                   "configured": 2,
                   "contributed": 1,
@@ -3045,15 +3078,15 @@
                   }
                 ],
                 "findings_omitted": 0,
-                "model": "openai/gpt-5.6-sol",
-                "observed_model": "openai/gpt-5.6-sol",
+                "model": "",
+                "observed_model": "",
                 "operation_state": "settled",
                 "parse_status": "valid",
                 "parts": [
                   "change",
                   "coupling"
                 ],
-                "provider": "openrouter",
+                "provider": "unknown",
                 "quorum_contribution": true,
                 "reason": "",
                 "requested_model": "openai/gpt-5.6-sol",
@@ -3136,6 +3169,13 @@
             },
             "enforcement_impact": "blocking",
             "goal": "Compare the two reports",
+            "models_from_receipts": true,
+            "panel_answers": {
+              "adviser_answers": 0,
+              "counted_answers": 1,
+              "known_answer_models": 0,
+              "unknown_answer_models": 1
+            },
             "panel_facts": {
               "additional": [
                 "critic"
@@ -3148,14 +3188,14 @@
               "chosen_by": "author",
               "composition": "composed",
               "distinct_engines": 3,
-              "distinct_models": 1,
+              "distinct_models": 0,
               "not_reached": [
                 {
                   "cause": "error",
                   "seat_id": "critic"
                 }
               ],
-              "observed_unknown_seats": 2,
+              "observed_unknown_seats": 3,
               "reason": "two engines are enough for a docs fix",
               "reason_missing": false,
               "seats": 2,
@@ -3163,6 +3203,10 @@
             },
             "panel_id": "rl-fixture-waiting",
             "parse_status": "partial",
+            "preflight": {
+              "status": "not_performed"
+            },
+            "preflight_detail": "not performed",
             "quorum": {
               "configured": 2,
               "contributed": 1,

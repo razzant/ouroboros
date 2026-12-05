@@ -143,7 +143,8 @@ def test_compact_continuity_uses_current_preflight_freshness(tmp_path, monkeypat
     state = shape.review_state(tmp_path)
     monkeypatch.setattr('ouroboros.review_state.load_state', lambda *_: state)
     monkeypatch.setattr('ouroboros.review_ledger.latest_preflight_record',
-                        lambda *_a, **_kw: {'ts': look} if look else None)
+                        lambda *_a, **_kw: ({'subject': {'capture_started_at': look}, 'state': 'settled',
+                                              'verdict': {'aggregate': 'PASS'}} if look else None))
     part = build_review_context(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path))
     assert ('stale_marker=' in part.full_text) == expected
     assert ('stale_marker=' in part.operative_view) == expected

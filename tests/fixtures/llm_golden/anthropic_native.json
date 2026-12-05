@@ -142,6 +142,7 @@
             "cache_write_tokens": 25,
             "provider": "anthropic",
             "resolved_model": "anthropic/claude-sonnet-4-6",
+            "reported_model": "claude-sonnet-4-6",
             "reported_tokens": {
               "prompt_tokens": 165,
               "completion_tokens": 6,

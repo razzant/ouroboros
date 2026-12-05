@@ -736,6 +736,7 @@ def _author_finish_existing_skill_review(
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY, build_author_disposition
     from ouroboros.skill_loader import load_review_state, save_review_state
     from ouroboros.skill_review import _run_deterministic_preflight
+    from ouroboros.skill_review_output import saved_skill_review_display
     from ouroboros.tools.review_helpers import cyber_review_authority
 
     cyber = cyber_review_authority()
@@ -792,7 +793,7 @@ def _author_finish_existing_skill_review(
     extension = setup() if extension is None else extension
     if (load_bound_skill(binding) or loaded).enabled:  # on now, and accepted by its author without a passed review: named on the work's card
         note_skill_over_review(ctx, skill_name, review_state.gate_for(current_hash), "author_finish")
-    return {
+    return saved_skill_review_display(drive_root, {
         "skill_name": skill_name,
         "status": review_state.status,
         "content_hash": current_hash,
@@ -808,7 +809,7 @@ def _author_finish_existing_skill_review(
         "review_stale": review_state.is_stale_for(current_hash),
         "review_gate": review_state.gate_for(current_hash),
         **({"author_preflight": preflight_facts} if preflight_facts is not None else {}),
-    }
+    })
 
 
 def _review_attempt_index(drive_root: pathlib.Path, skill_name: str, content_hash: str) -> int:

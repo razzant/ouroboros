@@ -40,21 +40,26 @@ def _fail(root, record):
         "rows": [{"seat_id": "critic", "status": "responded", "source_refs": [source]}]})
 
 
-@pytest.mark.parametrize("case", ["merged", "changed_head", "absent"])
+@pytest.mark.parametrize("case", ["merged", "changed_head", "changed_head_delta", "queued", "other_record", "absent"])
 def test_only_an_observed_merge_under_the_same_record_is_selected_without_writes(world, case):
-    record = _record(world.root, "merge-task", head="e" * 40 if case == "changed_head" else merges.HEAD)
+    changed, delta = case.startswith("changed_head"), case == "changed_head_delta"
+    record = _record(world.root, "merge-task", head="e" * 40 if changed else merges.HEAD)
     if case != "absent":
         world.gh.merge = "queued" if case == "queued" else "ok"
-        merges._merge(world, review_record_id=record["record_id"])
+        merges._merge(world, review_record_id=record["record_id"], review_scope="delta" if delta else "full")
     before = load_task_result(world.root, "merge-task")
     asked = "another-review" if case == "other_record" else record["record_id"]
     found = merge_receipts.merged_under_record(world.root, "merge-task", asked)
-    assert len(found) == (1 if case in {"merged", "changed_head"} else 0)
+    assert len(found) == (1 if changed or case == "merged" else 0)
     if found:
         assert found[0]["outcome"]["merge_sha"] == merges.MERGE
-        if case == "changed_head":
-            words = merge_receipts.review_settlement_words(found, "7", 2)[0]
-            assert "changes_after_review" in words and "earlier code" in words
+        words = merge_receipts.review_settlement_words(found, "7", 2)[0]
+        assert "review dispatch unconfirmed." in words
+        assert ("declared review scope: latest changes only" in words) is delta
+        assert ("The head in the review record is another commit." in words) is changed
+        assert "earlier code" not in words and "This review was for" not in words
+        if changed:
+            assert words.endswith("Coverage: delta_only." if delta else "Coverage: unknown.")
         found[0]["number"] = 999  # returned values cannot mutate the stored receipt
     assert load_task_result(world.root, "merge-task") == before
 

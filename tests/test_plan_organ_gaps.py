@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 
+from ouroboros import plan_record
 from ouroboros.review_records import ReviewActorRecord
 from ouroboros.tools import plan_ask, plan_packet
 from ouroboros.utils import append_jsonl
@@ -159,10 +160,10 @@ def test_a_failed_seats_typed_facts_and_receipts_reach_the_record_the_ledger_and
     assert ledger["s2"]["receipts"]["profile_continuity_receipt"]["verdict"] == "same_profile"
     assert ledger["s2"]["receipts"]["auth_route_receipt"]["route"] == "oauth"
     assert ledger["s2"]["observed_model"] == UNKNOWN, "a session that reported no resolved model is not dressed up as its request"
-    assert ledger["s1"]["observed_model"] == "m/a" and ledger["s1"]["capability_delta"] == [] and "receipts" in ledger["s1"]
+    assert ledger["s1"]["requested"]["model"] == "m/a" and ledger["s1"]["observed_model"] == UNKNOWN and ledger["s1"]["capability_delta"] == [] and "receipts" in ledger["s1"]
     # The read view: typed code, reported cause and reset — never the engine's retry coach.
     text, _ = _call(ctx)
-    assert f's2 (m/b): failed[run_failed] — reported cause: "{CAUSE}" (reset at 2026-10-16T00:00:00+00:00)' in text
+    assert f's2 (requested m/b): failed[run_failed] — reported cause: "{CAUSE}" (reset at 2026-10-16T00:00:00+00:00)' in text
     for coach in ("nextActions", "Retry the run", "Inspect the run", "safeMessage", "harness_error"):
         assert coach not in text, coach
 
@@ -185,7 +186,7 @@ def test_a_session_that_resolved_its_model_is_observed_as_that_model_and_a_wordl
     tag = plan_packet.failure_tag(record["asks"][0]["participants"][0])
     assert tag.startswith("failed[run_failed] — delegated review session run-e23 ended failed:") and "reported cause" not in tag
     assert len(tag) < 260 and "(reset at 2026-10-16T00:00:00+00:00)" in tag
-    assert "s1 (m/a): failed[run_failed] — delegated review session" in text
+    assert "s1 (requested m/a): failed[run_failed] — delegated review session" in text
 
 
 # ---------------------------------------------------------------- (E) the «runs as» row of a settled seat
@@ -199,13 +200,79 @@ def test_a_seat_that_settles_after_the_barrier_gets_its_runs_as_row(harness):
     ctx = harness.make_ctx()
     _write(ctx, ask="council")
     assert "runs-as-seat" not in reviewer_slot_last_executions(), "released at the barrier: nothing ran yet"
+    pending = plan_record.read_view(_record(harness))["asks"][0]["participants"][0]
+    assert pending["status"] == "pending" and pending["request_model"] == "m/r" and not pending["reported_model"]
     request, slots = sub.calls[0]["request"], {s.slot_id: s for s in sub.calls[0]["slots"]}
     actor = ReviewActorRecord(slot_id="runs-as-seat", model="m/r", status="ok", raw_text=_reply("Late answer."),
                               operation_id="op-r-1", operation_state="late_settled",
-                              usage={"cost": 0.02, "resolved_model": "m/r", "verdict_method": "plan_reply"})
+                              usage={"cost": 0.02, "resolved_model": "m/r", "reported_model": "m/served",
+                                     "verdict_method": "plan_reply"})
     plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=actor, slot=slots["runs-as-seat"],
                                    settled_wave={"runs-as-seat": "ok"}, roster_size=1)
     row = reviewer_slot_last_executions()["runs-as-seat"]
     assert row["surface"] == "plan_review" and row["status"] == "ok"
-    assert row["effective"]["model"] == "m/r" and row["effective"]["verdict_method"] == "plan_reply"
-    assert _record(harness)["asks"][0]["participants"][0]["status"] == "answered"
+    assert row["effective"]["model"] == "m/served" and row["effective"]["verdict_method"] == "plan_reply"
+    from ouroboros.review_ledger import load_record
+    from ouroboros.review_projection import ledger_record_panel
+
+    ask = _record(harness)["asks"][0]
+    assert ask["participants"][0]["status"] == "answered"
+    panel = ledger_record_panel(load_record(harness.drive, ask["record_id"]))
+    assert panel["actors"][0]["observed_model"] == "m/served" and panel["actors"][0]["requested_model"] == "m/r"
+    assert panel["panel_answers"]["known_answer_models"] == 1
+    assert panel["aggregate_signal"] == "NOT_PERFORMED" and panel["reason"] == "intention_no_verdict_question"
+    expected = "runs-as-seat (m/served; requested m/r)"
+    assert expected + ": answered" in _call(ctx)[0]
+    assert any(expected + " answered" in line for line in harness.progress)
+    history = plan_record.record_history(harness.drive, "task-1", _record(harness))
+    assert history["rounds"][0]["reviewers"][0]["reported_model"] == "m/served"
+    assert history["rounds"][0]["reviewers"][0]["request_model"] == "m/r"
+    harness.state["slots"] = _slots(("runs-as-seat", "m/r"), ("peer", "m/peer"))
+    _call(ctx, ask=["peer"])
+    assert expected + " answered:" in str(sub.calls[-1]["request"].slot_messages["peer"])
+
+
+def test_unparseable_plan_reply_reached_the_host_without_casting_a_vote(harness):
+    from ouroboros.review_ledger import load_record, read_source
+    from ouroboros.review_projection import ledger_record_panel
+
+    raw = "The plan is fine, but not a structured answer."
+    harness.state["slots"] = _slots(("malformed", "m/target"))
+    harness.install({"malformed": {"raw_text": raw, "usage": {"reported_model": "m/speaker", "cost": 0.03}}})
+    text, _ = _write(harness.make_ctx(), ask="council")
+    ask = _record(harness)["asks"][0]
+    saved, = ask["participants"]
+    record = load_record(harness.drive, ask["record_id"])
+    assert saved["status"] == "unparseable" and saved["reported_model"] == "m/speaker"
+    assert "malformed (m/speaker; requested m/target): unparseable" in text
+    assert read_source(harness.drive, "task-1", saved["reply_ref"]).decode() == raw
+    assert record["rows"][0]["usd"] == 0.03 and not record["panel"]["not_reached"]
+    assert record["verdict"]["quorum"] == {"required": 0, "responded": 0, "assigned": 1}
+    record["panel"]["not_reached"] = [{"seat_id": "malformed", "cause": "settled"}]  # stale earlier projection
+    record["rows"][0]["status"] = "responded"  # legacy writer, with the parse_error preserved
+    record["verdict"]["quorum"]["responded"] = 1
+    panel = ledger_record_panel(record)
+    assert panel["panel_facts"]["not_reached"] == [] and panel["actors"][0]["parse_status"] == "malformed"
+    assert panel["panel_answers"]["counted_answers"] == 0 and panel["aggregate_signal"] == "NOT_PERFORMED"
+    assert panel["quorum"] == {"required": 0, "contributed": 0, "configured": 1}
+
+
+def test_plan_counts_the_marked_reply_but_keeps_the_advisers_reply_visible(harness):
+    from ouroboros.review_ledger import load_record
+    from ouroboros.review_projection import ledger_record_panel
+
+    critic = _slots(("critic", "m/critic"))[0]
+    harness.monkeypatch.setattr("ouroboros.reviewer_slot_config.catalog_review_row", lambda *_: critic)
+    harness.monkeypatch.setattr("ouroboros.reviewer_slot_config._delivery_slot", lambda *_a, **_kw: critic)
+    harness.install({"s2": CLEAN, "critic": _reply("Advice.", objections=[("c", "What about the alternative?")])})
+    _write(harness.make_ctx(), ask=["s2", "critic"])
+    record = load_record(harness.drive, _record(harness)["asks"][0]["record_id"])
+    assert record["verdict"]["quorum"] == {"required": 0, "responded": 1, "assigned": 1}
+    assert plan_record.open_objections(_record(harness))[0]["owner_marked"] is False
+
+    record["verdict"]["quorum"]["responded"] = 2  # an old record may already have been saved like this
+    shown = ledger_record_panel(record)
+    assert shown["quorum"] == {"required": 0, "contributed": 1, "configured": 1}
+    assert shown["panel_answers"]["counted_answers"] == 1
+    assert shown["panel_answers"]["adviser_answers"] == 1
+    assert shown["aggregate_signal"] == "NOT_PERFORMED"

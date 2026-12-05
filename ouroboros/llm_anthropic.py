@@ -53,8 +53,9 @@ from ouroboros.request_wire_recovery import (
 
 from ouroboros.usage_accounting import UsageAccountingError, last_physical_attempt_capture, UsageScope, usage_scope
 from ouroboros._usage_response import (
-    cache_pricing_usage, cache_write_split, cache_write_total, malformed_token_counts, native_prompt_tokens,
-    observed_processing_mode, preserve_round_finish, reported_price, text_token_counts,
+    _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
+    malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
+    text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, anthropic_token_counts, token_count
 
@@ -383,6 +384,8 @@ class _AnthropicLaneMixin:
             "provider": "anthropic",
             "resolved_model": str(target.get("usage_model") or target.get("resolved_model") or ""),
         }
+        if (reported_model := _bounded_response_metadata_label(resp_dict.get("model"))) is not None:
+            usage["reported_model"] = reported_model  # the reply's own ``model``; ``resolved_model`` stays the priced target
         # The counters above keep their billing shape; events read what was REPORTED (#1578).
         usage[REPORTED_TOKENS_KEY] = anthropic_token_counts({**raw_usage, "cache_creation_input_tokens": reported_written})
         for key in ("speed", "service_tier", "processing"):

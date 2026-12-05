@@ -29,8 +29,9 @@ const RECORD = {
     ],
     asks: [
         { ask_id: 'a1', ts: '2026-10-15T01:05:00+00:00', revision: 1, message: 'First look.', host_added: [], participants: [
-            answered('triad_a', 'm/a', { prose: 'The bar is low.', objections: [{ id: 'o1', text: 'five slides is not the bar' }] }),
-            answered('triad_b', 'm/b', { prose: 'Fine.' }),
+            answered('triad_a', 'm/a', { prose: 'The bar is low.', objections: [{ id: 'o1', text: 'five slides is not the bar' }] },
+                { request_model: 'm/a', reported_model: 'answer/a' }),
+            answered('triad_b', 'm/b', { prose: 'Fine.' }, { request_model: 'm/b', resolved_model: 'accounting/b' }),
             { seat_id: 'triad_c', model: 'm/c', route: 'api_chat', owner_marked: true, dispatched: false, status: 'not_dispatched',
               not_dispatched_reason: 'health_skip[window_exhausted]' },
         ] },
@@ -59,13 +60,15 @@ test('the plan record renders its revisions, participants, contributions, open o
     assert.match(revision.detailText, /done_when:\n  c1: a five-slide story — shown by: read it/);
     assert.match(revision.detailText, /earlier revision 1 .*: c1: five slides/);
     const first = group.attempts[1];
-    assert.match(first.detailText, /triad_a \(m\/a\): answered — 1 objection: The bar is low\./);
-    assert.match(first.detailText, /triad_c \(m\/c\): not sent — health_skip\[window_exhausted\]/);
+    assert.ok(first.detailText.split('\n').includes('triad_a (answer/a, requested m/a): answered — 1 objection: The bar is low.'));
+    assert.ok(first.detailText.split('\n').includes('triad_b (model not reported, requested m/b): answered — 0 objections: Fine.'));
+    assert.doesNotMatch(first.detailText, /accounting/);
+    assert.ok(first.detailText.split('\n').includes('triad_c (model not reported, saved label m/c): not sent — health_skip[window_exhausted]'));
     assert.equal(first.verdict, 'no objection');  // o1 no longer stands
     const second = group.attempts[2];
-    assert.match(second.detailText, /critic_x \(m\/x, added — never holds\): answered — 1 objection: No\./);
+    assert.ok(second.detailText.split('\n').includes('critic_x (model not reported, saved label m/x, added — never holds): answered — 1 objection: No.'));
     assert.match(second.detailText, /objection critic_x\/k1 \(never holds\): wrong shape/);
-    assert.match(second.detailText, /triad_a \(m\/a\): answered — 0 objections, 1 withdrawn: Better\./);
+    assert.ok(second.detailText.split('\n').includes('triad_a (model not reported, saved label m/a): answered — 0 objections, 1 withdrawn: Better.'));
     const html = renderReviewsSection([group], { sectionExpanded: true, expandedGroups: new Set([group.id]),
         expandedAttempts: new Set(group.attempts.map((a) => `${group.id}:${a.id}`)) });
     assert.match(html, /a five-slide story/);
@@ -81,13 +84,14 @@ test('an ask before any plan is shown as the reading of the request, never as "r
     const [ask] = group.attempts;
     assert.equal(ask.label, 'ask a1 · the reading of the request');
     assert.match(ask.detailText, /^ask a1 on the reading of the request — «How do you read it\?»/);
-    assert.match(ask.detailText, /triad_a \(m\/a\): answered: A story, not slides\./);
+    assert.ok(ask.detailText.split('\n').includes('triad_a (model not reported, saved label m/a): answered: A story, not slides.'));
     assert.doesNotMatch(ask.detailText, /objections?:|advice/);
     // A reading's points stay out of the fold, so the card shows them as advice with their text, never a bare count.
     const pointed = { ...reading, asks: [{ ...reading.asks[0], participants: [answered('triad_a', 'm/a', {
-        prose: 'A story.', objections: [{ id: 'o1', text: 'The brief narrows the ask' }] })] }] };
+        prose: 'A story.', objections: [{ id: 'o1', text: 'The brief narrows the ask' }] },
+        { request_model: 'm/a', reported_model: 'm/a' })] }] };
     const pointedAsk = planReviewGroupFromTaskDetail({ task_id: 'root', status: 'running', plan_record: pointed, plan_objections: fold() }, 'root').attempts[0];
-    assert.match(pointedAsk.detailText, /answered: A story\. — advice, never holds: The brief narrows the ask/);
+    assert.ok(pointedAsk.detailText.split('\n').includes('triad_a (m/a): answered: A story. — advice, never holds: The brief narrows the ask'));
     assert.doesNotMatch(pointedAsk.detailText, /1 objection/);
     assert.doesNotMatch(ask.detailText + ask.label, /revision (null|undefined|0)/);
     assert.equal(group.verdict, 'no open objection');

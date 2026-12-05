@@ -45,7 +45,7 @@ def plan_session(harness, fake_route, monkeypatch):
         slot_id="s2", model="fake-review=fake-small", effort="high", role_hint="plan reviewer", subagent_id="s2",
         route=ReviewRouteKind.AGENT_SESSION, session_target="fake-review=fake-small",
         max_tokens=PLAN_REVIEW_MAX_TOKENS, default_temperature=0.2)]
-    engine = SimpleNamespace(threads=[], turns=[], keys={}, fates={"run-1": "stop"}, runs=[])
+    engine = SimpleNamespace(threads=[], turns=[], keys={}, fates={"run-1": "stop"}, runs=[], observed_models={})
 
     def create_thread(self, request, *, idempotency_key):
         engine.threads.append(dict(request))
@@ -62,8 +62,16 @@ def plan_session(harness, fake_route, monkeypatch):
             detail = _terminal_detail("PARTIAL PLAN NOTES", state="failed")
             detail["summary"].update(failure={"code": "vendor_limit", "safeMessage": "Vendor window reached"},
                                      resumable=dict(RESUMABLE))
-            return detail
-        return _terminal_detail(CLEAN)
+        else:
+            detail = _terminal_detail(CLEAN)
+        if run_id in engine.observed_models:  # the same final-attempt file used in an actual session
+            final = self.run_dir / "final"
+            final.mkdir(parents=True, exist_ok=True)
+            (final / "telemetry.yaml").write_text(json.dumps({"run_id": run_id, "final_attempt_id": "a01", "attempts": [{
+                "attempt_id": "a01", "harness_id": "fake-review", "observed_model": engine.observed_models[run_id],
+            }]}), encoding="utf-8")
+            detail["summary"]["runDir"] = str(self.run_dir)
+        return detail
 
     monkeypatch.setattr(FakeGateway, "create_thread", create_thread, raising=False)
     monkeypatch.setattr(FakeGateway, "start_thread_turn", start_thread_turn, raising=False)
@@ -130,11 +138,16 @@ def _live_operations():
 def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_the_same_ask(plan_session):
     h = plan_session
     ctx = h.make_ctx()
+    h.engine.observed_models = {"run-1": "old-physical-model", "run-2": ""}
     _write(ctx, ask=["s2"])
     stopped, offers = _offered(h, ctx)
     ask, _ = _participant(h)
     assert len(h.engine.turns) == 1 and h.engine.turns[0][0] == "thread-1"
     assert stopped["failure_details"]["resumable"]["cause"] == "vendor_limit"
+    assert stopped["resolved_model"] == "old-physical-model"
+    assert stopped["executions"] == [
+        {"kind": "harness", "harness_id": "fake-review", "model": "old-physical-model"},
+    ]
     assert not stopped.get("review_thread_id")  # a first ask that stopped records no answered thread
     assert [(o["seat_id"], o["operation_id"], o["ask_id"]) for o in offers] == [("s2", stopped["operation_id"], ask["ask_id"])]
 
@@ -149,10 +162,20 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
     record = plan_record.load_plan_record(h.drive, "task-1")
     assert len(record["asks"]) == 1 and record["asks"][0]["ask_id"] == ask["ask_id"]  # no new ask
     assert answered["operation_id"] != stopped["operation_id"] and answered["superseded_operation_ids"] == [stopped["operation_id"]]
-    assert answered["prior_operations"][0]["failure_code"] == "vendor_limit"
+    prior = answered["prior_operations"][0]
+    assert prior["failure_code"] == "vendor_limit" and prior["resolved_model"] == "old-physical-model"
+    assert prior["cost"] == stopped["cost"] and prior.get("response_ref") == stopped.get("response_ref")
+    assert prior["executions"] == stopped["executions"]
+    if reply_ref := prior.get("reply_ref"):
+        assert plan_record.read_reply_source(h.drive, "task-1", ask["ask_id"], "s2", role="response", part="",
+                                             sha256=reply_ref["ref"]["sha256"])
+    assert not answered.get("resolved_model") and answered["request_model"] == "fake-review=fake-small"
+    shown, _ = _call(ctx)
+    assert "s2 (model not reported; requested fake-review=fake-small): answered" in shown
+    assert "old-physical-model" not in shown
     seat = _eventually(lambda: load_record(h.drive, ask["record_id"])["rows"][0],
                        lambda row: row["status"] == "responded", "the ledger seat settling")
-    assert seat["continuations"][0]["invocation_id"] == key1
+    assert seat["observed_model"] == "unknown" and seat["continuations"][0]["invocation_id"] == key1
     assert seat["continuations"][0]["thread_id"] == "thread-1" and seat["continuations"][0]["continues_run"] == "run-1"
     from ouroboros.owner_mailbox import drain_owner_entries
 

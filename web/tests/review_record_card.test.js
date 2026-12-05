@@ -6,6 +6,9 @@ import {
     actorOwed,
     actorUnresolved,
     formatReviewProjection,
+    inheritReviewRecordPhase,
+    mergeReviewRecordAttempt,
+    mergeReviewTaskPhase,
     panelComposition,
     panelFactsText,
     panelPoolLines,
@@ -14,7 +17,84 @@ import {
     seatCostText,
     waveTotalText,
 } from '../modules/review_record_card.js';
-import { formatReviewProjection as presentationFormatter } from '../modules/review_presentation.js';
+import {
+    formatReviewProjection as presentationFormatter, reviewRecordGroupFromTaskDetail,
+} from '../modules/review_presentation.js';
+
+test('a history echo without liveness does not turn a running review terminal', () => {
+    const panel = {
+        record_id: 'rl-pending', revision: 2, models_from_receipts: true, record_state: 'pending',
+        aggregate_signal: 'NOT_PERFORMED', actors: [{ operation_state: 'in_flight' }],
+    };
+    const attempt = (status) => reviewRecordGroupFromTaskDetail({
+        task_id: 'task',
+        ...(status ? { status } : {}),
+        review_projection: { panels: [panel] },
+    }).attempts[0];
+    const running = attempt('running');
+    const unknown = attempt();
+    const terminal = attempt('completed');
+    assert.deepEqual([running.state, unknown.state, terminal.state], ['running', 'unknown', 'terminal']);
+    assert.deepEqual(mergeReviewRecordAttempt(running, unknown).state, 'running');
+    assert.deepEqual(mergeReviewRecordAttempt(unknown, running).state, 'running');
+    assert.deepEqual(mergeReviewRecordAttempt(terminal, running).state, 'terminal');
+});
+
+test('a record first shown without a task status takes the finished phase its group knows, and no other', () => {
+    const panel = {
+        record_id: 'older', revision: 1, record_state: 'pending',
+        aggregate_signal: 'NOT_PERFORMED', actors: [{ parse_status: 'valid' }, { operation_state: 'in_flight' }],
+    };
+    const attempt = (status) => reviewRecordGroupFromTaskDetail({
+        task_id: 'task',
+        ...(status ? { status } : {}),
+        review_projection: { panels: [panel] },
+    }).attempts[0];
+    const [unknown, running] = [attempt(), attempt('running')];
+    const finished = inheritReviewRecordPhase(unknown, 'terminal');
+    assert.deepEqual([finished.state, finished.live, finished.taskPhase, finished.progress],
+        ['terminal', false, 'terminal', 'no verdict · 1 of 2 answered']);
+    assert.equal(unknown.state, 'unknown');  // a copy: the attempt as read is not rewritten
+    // A group with no phase, an unknown one or a running one lends nothing: as read, never invented.
+    for (const phase of ['', undefined, 'unknown', 'running', 'queued']) {
+        assert.equal(inheritReviewRecordPhase(unknown, phase), unknown);
+    }
+    // A status of its own wins, and a gap has no record to rephase.
+    const gap = { id: 'gap:x', gap: true };
+    assert.equal(inheritReviewRecordPhase(running, 'terminal'), running);
+    assert.equal(inheritReviewRecordPhase(gap, 'terminal'), gap);
+});
+
+test('a review-record group keeps its last explicit task phase, which only something newer reopens once finished', () => {
+    const held = new Map([['record:a', { panel: { revision: 2 } }], ['record:b', { panel: {} }]]);
+    const read = (taskPhase, ...attempts) => ({ taskPhase, attempts });
+    const record = (id, revision) => ({ id, panel: { revision } });
+    // A read without a status leaves the phase alone, whatever it lists.
+    assert.equal(mergeReviewTaskPhase('terminal', read('', record('record:new', 1)), held), 'terminal');
+    assert.equal(mergeReviewTaskPhase('running', read(''), held), 'running');
+    // A finish needs no newer panel, but a strictly older replay of the same panel cannot end the task.
+    assert.equal(mergeReviewTaskPhase('running', read('terminal'), held), 'terminal');
+    assert.equal(mergeReviewTaskPhase('running', read('terminal', record('record:a', 1)), held), 'running');
+    assert.equal(mergeReviewTaskPhase('running', read('terminal', record('record:a', 2)), held), 'terminal');
+    assert.equal(mergeReviewTaskPhase('running', read('terminal', record('record:new', 1)), held), 'terminal');
+    assert.equal(mergeReviewTaskPhase('', read('running'), held), 'running');
+    assert.equal(mergeReviewTaskPhase('running', read('queued', record('record:a', 2)), held), 'queued');
+    // A finished phase meets a delayed replay of what the group holds (same, older or unorderable revision): it stays.
+    for (const replay of [record('record:a', 2), record('record:a', 1), record('record:a'), record('record:b')]) {
+        assert.equal(mergeReviewTaskPhase('terminal', read('running', replay), held), 'terminal', JSON.stringify(replay));
+    }
+    // It yields to a record the group lacks, or a strictly newer revision of one it holds; a gap proves nothing.
+    for (const newer of [record('record:new'), record('record:new', 1), record('record:a', 3), record('record:b', 1)]) {
+        assert.equal(mergeReviewTaskPhase('terminal', read('running', newer), held), 'running', JSON.stringify(newer));
+    }
+    assert.equal(mergeReviewTaskPhase('terminal', read('running', { id: 'gap:x' }), held), 'terminal');
+});
+
+test('the open commit card separates the optional preflight from the panel', () => {
+    const panel = { surface: 'commit_gate', aggregate_signal: 'PASS', preflight_detail: 'skipped' };
+    assert.match(formatReviewProjection({ panels: [panel] }), /Commit preflight: skipped/);
+    assert.match(formatReviewProjection({ panels: [{ ...panel, preflight_detail: undefined }] }), /Commit preflight: not recorded/);
+});
 
 const POOL_FACTS = {
     seats: 3, distinct_models: 3, observed_unknown_seats: 0, distinct_engines: 3, single_model_panel: false,
@@ -68,6 +148,29 @@ test('three runs of one model are said to be repeats, not independent reviewers'
     assert.match(text, /distinct models=1/);
     assert.match(text, /one model on every seat \(repeated runs, not independent reviewers\)/);
     assert.doesNotMatch(panelFactsText(POOL_FACTS), /repeated runs/);
+});
+
+test('answer facts do not replace seat observations or the repeated model warning', () => {
+    const legacy = { seats: 3, distinct_models: 0, single_model_panel: 'unknown', observed_unknown_seats: 3 };
+    const answers = { counted_answers: 2, adviser_answers: 0, known_answer_models: 1, unknown_answer_models: 1 };
+    assert.match(panelFactsText(legacy), /model diversity unknown/);
+    assert.doesNotMatch(panelFactsText(legacy), /distinct models=0|repeated runs|counted answers/);
+    const partial = panelFactsText({ ...legacy, distinct_models: 1 }, answers);
+    assert.match(partial, /distinct models=1.*model not observed on 3 seat\(s\).*2 counted answers.*model not observed for 1 answer/);
+    const unknownCritic = panelPoolLines({ panel_facts: { ...POOL_FACTS, observed_unknown_seats: 1 },
+        panel_answers: { ...answers, known_answer_models: 2, unknown_answer_models: 0 } });
+    assert.match(unknownCritic.join(' '), /model not observed on 1 seat.*Panel answers: 2 counted answers/);
+    assert.doesNotMatch(unknownCritic.join(' '), /model not observed for 1 answer/);
+    const repeated = { ...POOL_FACTS, distinct_models: 1, single_model_panel: true };
+    assert.match(panelFactsText(repeated, { ...answers, counted_answers: 3, unknown_answer_models: 0 }), /repeated runs/);
+});
+
+test('one named reviewer who answered once repeats nothing', () => {
+    // A preflight seats one row: one model on its only seat is no repetition, on either line.
+    const single = { seats: 1, additional_seats: 0, distinct_models: 1, observed_unknown_seats: 0, single_model_panel: true };
+    assert.doesNotMatch(panelFactsText(single), /repeated runs|one model on every seat/);
+    assert.doesNotMatch(panelPoolLines({ panel_facts: { ...POOL_FACTS, ...single } }).join(' '), /repeated runs/);
+    assert.match(panelFactsText({ ...single, seats: 2 }), /repeated runs/);
 });
 
 test('a composed panel shows its reason, or says the reason is missing', () => {

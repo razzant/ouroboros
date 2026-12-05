@@ -5,10 +5,11 @@
 import { escapeHtmlAttr as escape, formatMsgTime } from './utils.js';
 import { taskReviewSourceUrl, taskSkillReviewSourceUrl } from './api_client.js';
 import {
-    actorAnswered, landingWords, panelPoolLines, panelPoolRecorded, reviewStateWords, seatAdviser, seatCauseText, seatCostText, seatLimitText,
+    actorAnswered, landingWords, panelPoolLines, panelPoolRecorded, planCountUnknown, reviewStateWords, seatAdviser, seatCauseText, seatCostText, seatLimitText,
     seatOwed, seatStateView,
 } from './review_record_card.js';
 import { statusMarkHtml } from './status_mark.js';
+import { planParticipantModels } from './plan_record_presentation.js';
 import { fluentIcon } from './page_icons.js';
 
 const text = value => String(value ?? '').trim();
@@ -63,6 +64,7 @@ export function reviewViews(groups) {
 }
 
 const ledgerTally = (panel) => {
+    if (planCountUnknown(panel)) return 'answer count not established';
     const actors = list(panel.actors), counted = actors.filter(actor => !seatAdviser(actor));
     // A wave of advisers alone (Cyber Pro) tallies them as advisers: none of them is counted.
     const seats = counted.length || text(panel.surface) === 'preflight' ? counted : actors;
@@ -232,12 +234,15 @@ function planRows(view, attempt, format, live) {
             ? line({ sev: standing.holds ? 'May hold' : 'Never holds', sevTone: standing.holds ? 'warn' : 'neutral', words: standing.text })
             : (text(reply.prose) ? line({ words: text(reply.prose) }) : (cause ? line({ words: cause, wrap: true }) : ''));
         const ref = participant.reply_ref?.ref || participant.reply_ref;
-        const name = text(participant.model) || seatId || 'Participant';
+        const { observed, requested } = planParticipantModels(participant);
+        const name = observed || requested || seatId || 'Participant';
+        const note = observed ? '' : requested ? 'requested · not reported' : 'model not reported';
         return seatRow({
-            key: `${attempt.id}:${seatId}`, identity: format.executions?.(participant, { showModel: false }) || '', name,
+            key: `${attempt.id}:${seatId}`, identity: format.executions?.(participant, { showModel: false }) || '', name, note,
             role: participant.owner_marked ? 'counts' : 'added — never holds', state, said,
             read: readButtons(text(ref?.sha256) ? [{ role: 'response', part: '', status: 'retained', sha256: text(ref.sha256) }] : [],
-                { owner: view.presentationOwnerTaskId, recordId: text(attempt.id).replace(/^ask:/, ''), seatId, name, domain: 'plan' }),
+                { owner: view.presentationOwnerTaskId, recordId: text(attempt.id).replace(/^ask:/, ''), seatId,
+                    name: note ? `${name} (${note})` : name, domain: 'plan' }),
         });
     }).join('');
 }
@@ -344,7 +349,9 @@ function participantFacts(attempt) {
         const seat = text(participant.seat_id) || '?';
         const ref = participant.reply_ref?.ref || participant.reply_ref;
         const executions = [...list(participant.executions), ...(participant.execution ? [participant.execution] : [])];
-        const rows = [[`Participant ${seat}`, describe({ status: participant.status, model: participant.model, reply_sha256: ref?.sha256 })]];
+        const { observed, requested, legacy } = planParticipantModels(participant);
+        const rows = [[`Participant ${seat}`, describe({ status: participant.status, observed_model: observed || 'not reported',
+            requested_model: requested, saved_label: legacy, reply_sha256: ref?.sha256 })]];
         for (const objection of Array.isArray(participant.reply?.objections) ? participant.reply.objections : []) {
             rows.push([`Objection ${seat}/${text(objection?.id) || '?'}`, typeof objection === 'object' ? text(objection.text) : text(objection)]);
         }

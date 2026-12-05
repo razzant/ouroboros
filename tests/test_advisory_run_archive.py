@@ -139,7 +139,7 @@ def _look(drive: pathlib.Path, repo: pathlib.Path) -> dict:
     return review_ledger.write_record(drive, {
         "record_id": review_ledger.new_record_id(), "state": "settled", "surface": "preflight",
         "ts": "2026-01-01T00:00:00+00:00", "task_id": "task-look", "verdict": {"aggregate": "PASS"},
-        "subject": {"root": str(repo)}, "rows": []})
+        "subject": {"root": str(repo), "capture_started_at": "2026-01-01T00:00:00+00:00"}, "rows": []})
 
 
 @pytest.fixture
@@ -283,9 +283,9 @@ def test_a_preflight_look_still_stales_on_edit_beside_fresh_archive_rows(ctx):
     original = _inject_archive(drive, _archive_rows(make_repo_key(repo)), [])
     record = _look(drive, repo)
 
-    fresh = json.loads(_handle_review_status(ctx))
-    assert (fresh["stale_from_edit"], fresh["latest_advisory_status"]) == (False, "fresh")
-    assert fresh["preflight"]["record_id"] == record["record_id"]
+    before = json.loads(_handle_review_status(ctx))
+    assert (before["stale_from_edit"], before["latest_advisory_status"]) == (False, "unknown")
+    assert before["preflight"]["record_id"] == record["record_id"]
 
     (repo / "tracked.py").write_text("x = 2\n", encoding="utf-8")
     _invalidate_advisory(ctx, changed_paths=["tracked.py"], source_tool="edit_text")
