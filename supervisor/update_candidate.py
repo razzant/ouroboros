@@ -1,8 +1,8 @@
 """Managed-update CANDIDATE primitives: private-index tree serialization, the
 pinned mechanical-merge baseline's merge flags, the deterministic failed-update
 preservation branch, the single-run tests-evidence contract (Q10), and the assisted
-resolver's workers (the pool start it is owed, the apply flow's readiness proof, boot
-recovery's import barrier and its unwind).
+resolver's workers (the pool start it is owed, that start's right to warm its children's
+code, the apply flow's readiness proof, boot recovery's import barrier and its unwind).
 
 Split out of ``supervisor.update_merge`` by the module-size discipline; the
 import direction is one-way (``update_merge`` imports THIS module and re-exports
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -879,61 +880,90 @@ def resolver_slot_owed() -> bool:
         return False
 
 
-def ensure_assisted_resolver_ready(expected_sha: str, timeout_sec: float = 90.0) -> bool:
-    """Prove every child of the resolver's start imported the exact clean tree before conflicts go live.
+def resolver_start_base() -> str:
+    """The clean base a boot's resolver start tells its children (#2988; each checks it in Git before warming its
+    code, ``worker_process._clean_base_refusal``): a valid assisted transaction's ``pre_update_sha``, read strictly.
+    A future, corrupt or absent marker tells nothing, and the start then runs exactly as an untold one."""
+    from supervisor.update_merge import _ASSISTED_PHASES, read_update_tx_strict
 
-    The whole-pool start (``RESOLVER_POOL``) is the one start the marker window allows, on an empty pool while
-    this tree is still clean. The project slot's own ``worker_ready`` at the expected sha proves the resolver
-    (assignment gives queued work to project slots alone; the lane's spare proves nothing here), and no marker
-    lands while another child of this start still imports: each live one reported its own row too."""
+    try:
+        status, tx = read_update_tx_strict()
+        return str(tx.get("pre_update_sha") or "") if status == "valid" and tx.get("phase") in _ASSISTED_PHASES else ""
+    except Exception:
+        return ""
+
+
+@contextmanager
+def _acquired_before(deadline: float, *locks):
+    with ExitStack() as acquired:
+        for lock in locks:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not lock.acquire(timeout=remaining):
+                yield False
+                return
+            acquired.callback(lock.release)
+        yield time.monotonic() < deadline
+
+
+def ensure_assisted_resolver_ready(expected_sha: str, timeout_sec: float = 90.0) -> bool:
+    """Start the update's empty pool; prove readiness and close the window under its start serializer."""
     from supervisor import workers
     from supervisor.queue import _queue_lock
-    from supervisor.worker_pool_lifecycle import _worker_events_since, is_project_slot
+    from supervisor.worker_chat_lane import hold_marker_window
+    from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK, _worker_events_since, is_project_slot
 
-    with _queue_lock:
-        if workers.WORKERS:
-            return False  # update quiescence must leave no ambiguous prior generation
+    deadline = time.monotonic() + max(float(timeout_sec), 0.1)
     events_cursor = workers.events_log_cursor()
     try:
-        if not workers.ensure_worker_pool_started(n=RESOLVER_POOL, allow_disabled_restart=True):
-            return False
+        with _acquired_before(deadline, _WORKER_LIFECYCLE_LOCK) as acquired:
+            if not acquired:
+                return False
+            with _acquired_before(deadline, _queue_lock) as observed:
+                if not observed or workers.WORKERS:
+                    return False  # update quiescence must leave no ambiguous prior generation
+            if not workers.ensure_worker_pool_started(n=RESOLVER_POOL, allow_disabled_restart=True,
+                                                      preload_base=expected_sha):
+                return False
     except Exception:
         _g.log.warning("assisted resolver worker start failed", exc_info=True)
         return False
-    deadline = time.monotonic() + max(float(timeout_sec), 0.1)
     while time.monotonic() < deadline:
-        with _queue_lock:
-            live = {str(worker.proc.pid): is_project_slot(worker) for worker in workers.WORKERS.values()
-                    if worker.proc.pid and worker.proc.is_alive()}
-        if not any(live.values()):
-            return False  # the resolver's project child is gone
         ready = {str(row.get("pid") or "") for row in _worker_events_since(events_cursor, "worker_ready")
                  if str(row.get("git_sha") or "") == expected_sha}
-        if set(live) <= ready:  # a stopped child imports nothing more
-            return True
-        time.sleep(0.05)
+        with _acquired_before(deadline, _WORKER_LIFECYCLE_LOCK, _queue_lock) as acquired:
+            if not acquired:
+                return False
+            live = {str(worker.proc.pid): is_project_slot(worker) for worker in workers.WORKERS.values()
+                    if worker.proc.pid and worker.proc.is_alive()}
+            if time.monotonic() >= deadline or not any(live.values()):
+                return False
+            if set(live) <= ready:  # a stopped child imports nothing more
+                return hold_marker_window()
+        time.sleep(max(0, min(0.05, deadline - time.monotonic())))
     return False
 
 
 def _boot_resolver_ready(timeout_sec: float) -> bool:
-    """Whether, within ``timeout_sec``, no live custodied child of the boot's start still imports (the readiness
-    seam opened each on its own ``worker_ready``) and the resolver's project slot is ready among them. A pool
-    with no child has nothing to wait for: the resolver's enqueue starts one, as before."""
+    """Prove the boot's live children ready; an empty boot pool keeps its unproven enqueue path."""
     from supervisor import workers
     from supervisor.queue import _queue_lock
-    from supervisor.worker_pool_lifecycle import is_project_slot, is_worker_slot, worker_ready
+    from supervisor.worker_chat_lane import hold_marker_window
+    from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK, is_project_slot, is_worker_slot, worker_ready
 
     deadline = time.monotonic() + max(float(timeout_sec), 0.1)
-    while True:
-        with _queue_lock:
+    while time.monotonic() < deadline:
+        with _acquired_before(deadline, _WORKER_LIFECYCLE_LOCK, _queue_lock) as acquired:
+            if not acquired:
+                return False
             children = [slot for slot in workers.WORKERS.values() if is_worker_slot(slot)]
             importing = any(slot.proc.is_alive() and not worker_ready(slot) for slot in children)
             resolver = any(is_project_slot(slot) and worker_ready(slot) for slot in children)
-        if not importing and (resolver or not children):
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.05)
+            if time.monotonic() >= deadline:
+                return False
+            if not importing and (resolver or not children):
+                return hold_marker_window() or not children
+        time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+    return False
 
 
 def refuse_unready_boot_resolver(timeout_sec: float = 0.0) -> Dict[str, Any]:

@@ -25,8 +25,11 @@ from typing import Iterable, Sequence
 # this process (PYTHONDONTWRITEBYTECODE is read only at interpreter startup); only
 # sys.dont_write_bytecode stops the current process's own imports. _set_global_
 # bytecode_suppression() below additionally sets the env vars for child spawns.
-sys.dont_write_bytecode = True
-os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+# Only this entry's own process: an import (the installer's, which sets its own, or
+# a first-party import walk) leaves the importer's policy and its children's env.
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 from ouroboros.launcher_windows_runtime import refuse_while_setup_changes
 
