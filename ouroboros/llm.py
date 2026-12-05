@@ -222,18 +222,40 @@ def _parse_tool_call_block(body: str, tool_schemas: Optional[Dict[str, Any]]) ->
         if not isinstance(obj, dict):
             raise ValueError("tool_call payload must be an object")
         return str(obj.get("name", "")).strip(), obj.get("arguments", {})
-    function = re.fullmatch(r"<function=([^>\s]+)>(.*?)</function>", body, re.DOTALL)
-    if not function:
+    if not body.startswith("<function=") or not body.endswith("</function>"):
         raise ValueError("tool_call is neither a JSON object nor a <function=...> block")
-    parameter = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
-    if parameter.sub("", function.group(2)).strip():
-        raise ValueError("text outside <parameter> blocks")
-    name = function.group(1).strip()
+    gt = body.find(">", len("<function="))
+    if gt < 0 or gt >= len(body) - len("</function>"):
+        raise ValueError("tool_call is neither a JSON object nor a <function=...> block")
+    name = body[len("<function="):gt]
+    if not name or any(ch.isspace() for ch in name):
+        raise ValueError("tool_call is neither a JSON object nor a <function=...> block")
+    inner = body[gt + 1:-len("</function>")]
+    param_open = re.compile(r"<parameter=([^>\s]+)>")
+    params: List[Tuple[str, str]] = []
+    pos, n = 0, len(inner)
+    while pos < n:
+        while pos < n and inner[pos].isspace():
+            pos += 1
+        if pos == n:
+            break
+        om = param_open.match(inner, pos)
+        if om is None:
+            raise ValueError("text outside <parameter> blocks")
+        close_pos = inner.find("</parameter>", om.end())
+        if close_pos < 0:
+            raise ValueError("text outside <parameter> blocks")
+        val = inner[om.end():close_pos]
+        if val.startswith("\n"):
+            val = val[1:]
+        if val.endswith("\n"):
+            val = val[:-1]
+        params.append((om.group(1), val))
+        pos = close_pos + len("</parameter>")
     schema = (tool_schemas or {}).get(name) if isinstance(tool_schemas, dict) else None
     properties = schema.get("properties") if isinstance(schema, dict) else None
     properties = properties if isinstance(properties, dict) else {}
-    return name, {key: _xml_tool_argument(value, properties.get(key))
-                  for key, value in parameter.findall(function.group(2))}
+    return name, {key: _xml_tool_argument(value, properties.get(key)) for key, value in params}
 
 
 def _one_shot_result(result: Tuple[Dict[str, Any], Dict[str, Any]],

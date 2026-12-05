@@ -237,6 +237,32 @@ class TestParseToolCallsWithThink(unittest.TestCase):
         self.assertIsNone(parsed["content"])
         self.assertEqual(parsed["reasoning"], "I need to read the file first.")
 
+    def test_repeated_unclosed_xml_parameter_tags_are_linear(self):
+        import time
+        from ouroboros.llm import LLMClient
+
+        for prefix in ("", "<parameter=ok>1</parameter>"):
+            for bad in ("<parameter=a>", "<parameter=a", "<parameter="):
+                content = "<tool_call><function=f>" + prefix + (bad * 25_000) + "</function></tool_call>"
+                msg = {"content": content, "tool_calls": []}
+                start = time.process_time()
+                parsed = LLMClient._parse_tool_calls_from_content(msg, {"f"})
+                elapsed = time.process_time() - start
+                self.assertEqual(parsed["tool_calls"], [])
+                self.assertEqual(parsed["content"], content)
+                self.assertLess(elapsed, 2.0)
+
+        nested = "<tool_call><function=f>" + ("<parameter=a>" * 25_000) + "</parameter></function></tool_call>"
+        start = time.process_time()
+        parsed_nested = LLMClient._parse_tool_calls_from_content({"content": nested, "tool_calls": []}, {"f"})
+        self.assertLess(time.process_time() - start, 2.0)
+        self.assertEqual(len(parsed_nested["tool_calls"]), 1)
+
+        unclosed_fn = "<tool_call><function=f</function></tool_call>"
+        parsed_unclosed_fn = LLMClient._parse_tool_calls_from_content({"content": unclosed_fn, "tool_calls": []}, {"f"})
+        self.assertEqual(parsed_unclosed_fn["tool_calls"], [])
+        self.assertEqual(parsed_unclosed_fn["content"], unclosed_fn)
+
     def test_reasoning_preserved_beside_the_calls(self):
         """The think-text is kept in ``reasoning``; content holds no reasoning."""
         from ouroboros.llm import LLMClient
