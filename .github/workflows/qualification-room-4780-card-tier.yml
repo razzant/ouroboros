@@ -1,0 +1,423 @@
+# One-off verification for #4780 / PR #4871 only; never part of the product PR (artifact of task 3b2dc68ba8239cbf).
+# It runs the two original card consumer cases on the final product tree, and after them one composer-lane case:
+#   tests/test_model_sheet_browser.py::test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_control
+#   [chromium] and [webkit], in that order, on one runner. Run 47483338074 failed both at their first wait for the card's
+#   tier words: a new room's work runs on `this room's initial model`, so card_model.js leads the tier words with the
+#   line's separator, and the test's reader compared `· Standard asked · sent with no tier` with the words alone. The
+#   product tree carries the reader that drops that one leading separator. If a check fails, the case's own declared
+#   synthetic evidence keeps its words: frames/card/tier-seen-<engine>.json `failed` (the error, its line in the test,
+#   the card's model line and tier words as they then read) and frames/card/tier-failed-<engine>.png; the passing
+#   case's pictures stay as before (tier-card-sheet/-fast/-paused-<engine>.png). Raw JUnit stays private.
+# Second version (task 1437b07a93c8f188): the final tree also changes web/modules/composer_model.js, so a room that
+#   follows a Main on a network id ending in ` (local)` (Local box unticked) pins that route, not the local lane.
+#   LANE_TEST checks it in Chromium and WebKit on the real server: a new room starts on the pair, the follower's pin
+#   writes it as it is, the server keeps it and the next message stays ordinary. Its file is never product: the step
+#   "The composer-lane case" writes it from this recipe (LANE_SHA256) into the product clone after the card cases,
+#   so HEAD still adds only this recipe. Its records: frames/lane/lane-pin-seen-<engine>.json and
+#   lane-pin-last-<engine>.png; its verdict: proof/lane-verdict.json.
+# HEAD must be PRODUCT_COMMIT (tree PRODUCT_TREE) plus one commit that adds exactly WORKFLOW_FILE.
+# The parent fills both placeholders before pushing; the first step refuses an unfilled one.
+name: Room model 4780 card tier words and composer lane
+on:
+  push:
+    branches: ['verify/room-model-4780-card-tier']
+permissions:
+  contents: read
+env:
+  PRODUCT_COMMIT: '035222bed9e683dcb62735fe346c450f58cd146f'  # the final product commit (HEAD^)
+  PRODUCT_TREE: 'f8c729a42c3e798e7b6d335e22e91b8c4a065c3f'      # its tree
+  WORKFLOW_FILE: .github/workflows/qualification-room-4780-card-tier.yml
+  CARD_TEST: tests/test_model_sheet_browser.py::test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_control
+  LANE_TEST: tests/test_qa4780_composer_lane_browser.py::test_a_follower_pins_mains_network_id_ending_in_local
+  LANE_SHA256: 015fbcec5765dbfcfd9d13f53f2d5bf72ff7d8553d5c4d26094ceaff69354be0
+defaults:
+  run:
+    shell: bash
+jobs:
+  card-tier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: HEAD is the product commit plus this recipe only
+        run: |
+          set -euo pipefail
+          case "$PRODUCT_COMMIT$PRODUCT_TREE" in *FILL_*) echo "::error::PRODUCT_COMMIT / PRODUCT_TREE are not filled"; exit 1;; esac
+          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 2 ] || { echo "::error::HEAD must have one parent"; exit 1; }
+          changed="$(git diff --no-renames --name-status HEAD^ HEAD)"
+          [ "$changed" = "$(printf 'A\t%s' "$WORKFLOW_FILE")" ] || { echo "::error::HEAD must add this recipe only"; printf '%s\n' "$changed"; exit 1; }
+          [ "$(git rev-parse HEAD^)" = "$PRODUCT_COMMIT" ] || { echo "::error::HEAD^ is not PRODUCT_COMMIT"; exit 1; }
+          [ "$(git rev-parse 'HEAD^^{tree}')" = "$PRODUCT_TREE" ] || { echo "::error::HEAD^ is not PRODUCT_TREE"; exit 1; }
+          {
+            printf 'product %s, tree %s\n' "$PRODUCT_COMMIT" "$PRODUCT_TREE"
+            for path in tests/test_model_sheet_browser.py web/modules/card_model.js web/modules/processing_choice.js \
+                web/modules/composer_model.js; do
+              printf '%s blob %s\n' "$path" "$(git rev-parse "HEAD^:$path")"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install locked browser toolchain
+        id: browsers
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 70
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      # As ui-browser.yml "Let Chromium's sandbox start on this runner".
+      - name: Let Chromium's sandbox start on this runner
+        id: chromium_sandbox
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      # One plain clone (no linked worktree) of the product commit on its own local branch, as the earlier recipes ran
+      # their product leg: the browser fixture copies that tree's bytes (tests/candidate_checkout.py).
+      - name: The product tree
+        id: trees
+        if: ${{ !cancelled() && steps.chromium_sandbox.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          tree="$RUNNER_TEMP/qa4780-trees/product"
+          mkdir -p "$(dirname "$tree")"
+          git clone -q --no-local --no-hardlinks "$GITHUB_WORKSPACE" "$tree"
+          git -C "$tree" checkout -q -b qa4780/product "$PRODUCT_COMMIT"
+          [ "$(git -C "$tree" rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE" ] || { echo "::error::product tree"; exit 1; }
+          [ -z "$(git -C "$tree" status --porcelain)" ] || { echo "::error::product tree is not clean"; exit 1; }
+          printf 'product clone: HEAD %s, tree %s, playwright %s\n' "$(git -C "$tree" rev-parse HEAD)" \
+            "$(git -C "$tree" rev-parse 'HEAD^{tree}')" \
+            "$(python -c 'import importlib.metadata as m; print(m.version("playwright"))' 2>/dev/null || echo unknown)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Final composed size and documentation checks
+        id: invariants
+        if: ${{ !cancelled() && steps.trees.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: e5b61b99fb92f6bf73e315a9e7c89a6c128b300b
+        run: |
+          set -euo pipefail
+          tree="$RUNNER_TEMP/qa4780-trees/product"
+          out="$RUNNER_TEMP/qa4780"
+          mkdir -p "$out/private"
+          cd "$tree"
+          python -I -S scripts/safe_test.py --timeout 480 --evidence-dir "$out/raw/invariants" -- \
+            python -m pytest -q -o addopts="" \
+            tests/test_smoke.py::test_no_oversized_modules \
+            tests/test_smoke.py::test_size_ratchet_manifest_matches_live_tree \
+            tests/test_smoke.py::test_size_ratchet_transition_against_explicit_base \
+            tests/test_smoke.py::test_no_extremely_oversized_functions \
+            tests/test_reference_book_budgets.py::test_a_change_does_not_grow_the_body_map \
+            tests/test_reference_book_budgets.py::test_every_book_chapter_fits_one_default_read \
+            tests/test_reference_book_budgets.py::test_a_change_does_not_grow_bible_or_the_prompts \
+            tests/test_repo_health_smoke.py::test_checked_in_manifest_generator_check_is_exact \
+            tests/test_docs_sync.py --junitxml="$out/private/invariants.xml" --ci-evidence-dir="$out/proof/invariants"
+      - name: The two card cases, sequentially
+        id: legs
+        if: ${{ !cancelled() && steps.trees.outcome == 'success' }}
+        timeout-minutes: 40
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -uo pipefail
+          tree="$RUNNER_TEMP/qa4780-trees/product"
+          out="$RUNNER_TEMP/qa4780"
+          mkdir -p "$out/private"
+          printf '%s\n' "$CARD_TEST[chromium]" "$CARD_TEST[webkit]" > "$out/private/card.nodes"
+          ( cd "$tree" && OUROBOROS_UI_EVIDENCE_DIR="$out/frames/card" \
+              python -I -S scripts/safe_test.py --timeout 1800 --evidence-dir "$out/raw/card" \
+              -- python -m pytest -vv -o addopts="" -m ui_browser --timeout=840 "$CARD_TEST[chromium]" "$CARD_TEST[webkit]" \
+              --junitxml="$out/private/card.xml" --ci-evidence-dir="$out/proof/card" )
+          code=$?
+          echo "card $code" > "$out/private/exits.txt"
+          echo "card: exit $code" | tee -a "$GITHUB_STEP_SUMMARY"
+      # The composer-lane case after the card cases, so those ran on the clean product clone exactly as before.
+      - name: The composer-lane case
+        id: lane
+        if: ${{ !cancelled() && steps.trees.outcome == 'success' }}
+        timeout-minutes: 20
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -uo pipefail
+          tree="$RUNNER_TEMP/qa4780-trees/product"
+          out="$RUNNER_TEMP/qa4780"
+          case_path="${LANE_TEST%%::*}"
+          mkdir -p "$out/private"
+          printf '%s\n' "$LANE_TEST[chromium]" "$LANE_TEST[webkit]" > "$out/private/lane.nodes"
+          [ ! -e "$tree/$case_path" ] || { echo "::error::the product tree already has $case_path"; exit 1; }
+          cat > "$tree/$case_path" <<'PY'
+          """Diagnostic case of the #4780 + G11 composition's qualification, written by its recipe into the product clone and
+          never part of the product tree.
+
+          Main runs on a network model whose provider-native id itself ends in ` (local)` (`openai-compatible::mock-main (local)`,
+          the Local box unticked). A room made while Main stands there starts on that very pair. Made to follow Main, the room
+          pins the model it runs on from its Model sheet: the row is that route (not the local lane), the press writes the pair
+          as it is, the label part of the id and the lane network, the server saves it so, and the next message stays ordinary
+          (no model moved). One real server on its own port and data root; the loopback provider lists the model and is never
+          called."""
+          from __future__ import annotations
+
+          import json
+          import os
+          import pathlib
+
+          import pytest
+
+          from tests import fixtures_mock_llm
+          from tests._model_choice_browser import (
+              _SHEET,
+              SOURCE,
+              Provider,
+              _capsule_ready,
+              _open_project,
+              _open_sheet,
+              _post,
+              _row,
+              _state,
+          )
+          from tests.test_effort_range_browser import _launch
+          from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 -- fixture
+
+          pytestmark = [pytest.mark.ui_browser]
+
+          LABELLED = f"{SOURCE}::mock-main (local)"
+          PAIR = {"kind": "model", "model": LABELLED, "use_local": False}
+          # What the page reads the next press as: '1' a new task, 'reply' a Reply, '0' ordinary (test_new_work_browser).
+          _READING = "(prefix) => document.querySelector('#' + prefix + '-send').closest('.chat-send-group').dataset.newWork"
+          _OWN = "([sel, own]) => document.querySelector(sel)?.dataset.own === own"
+
+
+          @pytest.mark.parametrize("engine", ["chromium", "webkit"])
+          def test_a_follower_pins_mains_network_id_ending_in_local(direct_server_with_data, monkeypatch, tmp_path, engine):  # noqa: F811
+              pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+              from playwright.sync_api import sync_playwright
+
+              server = direct_server_with_data
+              server["stop_server"]()
+              settings_path = server["data_dir"] / "settings.json"
+              settings = json.loads(settings_path.read_text(encoding="utf-8"))
+              settings.update(OUROBOROS_MODEL=LABELLED, USE_LOCAL_MAIN=False, OUROBOROS_MODEL_LIGHT=f"{SOURCE}::mock-light",
+                              OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_SAFETY_MODE="off", OUROBOROS_MAX_WORKERS=2,
+                              OUROBOROS_SUBAGENTS=json.dumps({"enabled": False, "items": []}))
+              settings_path.write_text(json.dumps(settings), encoding="utf-8")
+              provider = Provider(models=("mock-main (local)", "mock-light"))
+              monkeypatch.setattr(fixtures_mock_llm._Handler, "do_POST", lambda handler: provider.post(handler))
+              monkeypatch.setattr(fixtures_mock_llm._Handler, "do_GET", lambda handler: provider.get(handler), raising=False)
+              server["start_server"]()
+              evidence = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path)))
+              evidence.mkdir(parents=True, exist_ok=True)
+              seen: dict = {"engine": engine}
+              writes: list = []
+
+              def written(request) -> None:
+                  if request.method == "POST" and request.url.split("?")[0].endswith("/api/owner/chat-model"):
+                      try:
+                          writes.append(request.post_data_json)
+                      except Exception as exc:  # noqa: BLE001 - recorded, judged below
+                          writes.append({"unreadable": repr(exc)})
+
+              with sync_playwright() as pw:
+                  browser, page = _launch(pw, engine, viewport={"width": 1512, "height": 949})
+                  try:
+                      page.on("request", written)
+                      page.goto(server["url"], wait_until="domcontentloaded", timeout=30_000)
+                      _capsule_ready(page, "#chat-model-mode")
+                      seen["main_route"] = _state(page)["main_route"]
+                      assert seen["main_route"] == {"model": LABELLED, "use_local": False}, seen
+                      room = _post(page, "/api/projects", {"name": "Lane"})["project"]
+                      def saved():
+                          return page.evaluate("""async id => {
+                              const response = await fetch('/api/projects?id=' + encodeURIComponent(id));
+                              if (!response.ok) throw new Error('Project read: ' + response.status);
+                              return (await response.json()).projects.find(row => row.id === id).model_choice;
+                          }""", room["id"])
+                      seen["new_room"] = saved()
+                      assert seen["new_room"] == PAIR, ("a new room starts on Main's pair as it stands", seen)
+                      _post(page, "/api/owner/chat-model", {"kind": "main", "project_id": room["id"]})
+                      seen["following"] = saved()
+                      assert seen["following"] == {"kind": "main"}, seen
+                      prefix = _open_project(page, room)
+                      capsule = f"#{prefix}-model-mode"
+                      page.wait_for_function(_OWN, arg=[capsule, "false"], timeout=20_000)
+                      _open_sheet(page, capsule)
+                      page.wait_for_selector(_row(LABELLED), timeout=20_000)
+                      said = page.evaluate(_SHEET)
+                      seen["sheet_rows"] = [(row["row"], row["id"], row["selected"]) for group in said["groups"] for row in group["rows"]]
+                      recent = [group for group in said["groups"] if group["heading"] == "Recent"]
+                      seen["recent_rows"] = [row["row"] for group in recent for row in group["rows"]]
+                      assert seen["recent_rows"] and seen["recent_rows"][0] == f"route|{LABELLED}", (
+                          "Recent must offer the followed network model itself, not merely a catalog row", seen)
+                      page.screenshot(path=str(evidence / f"lane-pin-sheet-{engine}.png"))
+                      del writes[:]
+                      page.click(f"{_row(LABELLED)} .chat-model-cell")
+                      page.wait_for_function(_OWN, arg=[capsule, "true"], timeout=20_000)
+                      page.wait_for_timeout(300)  # the landed pick's own settling
+                      seen["writes"] = list(writes)
+                      seen["pinned"] = saved()
+                      seen["reading"] = page.evaluate(_READING, prefix)
+                      picks = [{key: body.get(key) for key in ("kind", "model", "use_local", "project_id")}
+                               for body in seen["writes"] if isinstance(body, dict) and body.get("kind") == "model"]
+                      assert picks == [{**PAIR, "project_id": room["id"]}], ("the press writes the route as it is", seen)
+                      assert seen["pinned"] == PAIR, ("the server keeps the pair", seen)
+                      assert seen["reading"] == "0", ("a pin moves no model: the next message stays ordinary", seen)
+                  except BaseException as exc:
+                      seen["failed"] = f"{type(exc).__name__}: {exc}"[:2000]
+                      raise
+                  finally:
+                      (evidence / f"lane-pin-seen-{engine}.json").write_text(json.dumps(seen, indent=1, default=str), encoding="utf-8")
+                      try:
+                          page.screenshot(path=str(evidence / f"lane-pin-last-{engine}.png"))
+                      except Exception:  # noqa: BLE001 - diagnostics only: the page may be gone
+                          pass
+                      browser.close()
+          PY
+          echo "$LANE_SHA256  $tree/$case_path" | sha256sum -c - || { echo "::error::the case's bytes"; exit 1; }
+          [ "$(git -C "$tree" status --porcelain)" = "?? $case_path" ] || { echo "::error::only the case may stand beside the product"; exit 1; }
+          ( cd "$tree" && OUROBOROS_UI_EVIDENCE_DIR="$out/frames/lane" \
+              python -I -S scripts/safe_test.py --timeout 1200 --evidence-dir "$out/raw/lane" \
+              -- python -m pytest -vv -o addopts="" -m ui_browser --timeout=600 "$LANE_TEST[chromium]" "$LANE_TEST[webkit]" \
+              --junitxml="$out/private/lane.xml" --ci-evidence-dir="$out/proof/lane" )
+          code=$?
+          echo "lane $code" >> "$out/private/exits.txt"
+          echo "composer lane: exit $code" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Judge the two cases
+        if: ${{ !cancelled() && steps.trees.outcome == 'success' }}
+        env:
+          OUT: ${{ runner.temp }}/qa4780
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, re, xml.etree.ElementTree as ET
+          out = pathlib.Path(os.environ["OUT"])
+          name = "test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_control[{}]"
+          engines = ("chromium", "webkit")
+          outcomes, locations, problems, gaps = {}, {}, [], []
+          nodes_file, junit = out / "private" / "card.nodes", out / "private" / "card.xml"
+          if not nodes_file.exists():
+              problems.append("card: not run")
+          else:
+              wanted = sorted(line.split("::", 1)[1] for line in nodes_file.read_text().split() if line)
+              try:
+                  cases = ET.parse(junit).getroot().findall(".//testcase") if junit.exists() else []
+              except ET.ParseError as exc:  # a run cut off mid-write: its cases count as not run
+                  cases = []
+                  problems.append(f"card: unreadable JUnit ({exc})")
+              seen = sorted(case.get("name") for case in cases)
+              if seen != wanted:
+                  problems.append(f"card: ran {seen} instead of {wanted}")
+              for case in cases:
+                  kind = next((kind for kind in ("failure", "error", "skipped") if case.find(kind) is not None), "passed")
+                  outcomes[case.get("name")] = kind
+                  if kind != "passed":
+                      # Only the derived places of the test file a failure passed through; the raw text stays private.
+                      text = "".join(node.text or "" for node in case if node.tag in ("failure", "error", "skipped"))
+                      locations[case.get("name")] = sorted(set(re.findall(r"tests/test_model_sheet_browser\.py:\d+", text)))[:20]
+          cards = {}
+          frames = out / "frames" / "card"
+          for engine in engines:
+              case = name.format(engine)
+              outcome = outcomes.get(case, "missing")
+              if outcome != "passed":
+                  problems.append(f"{case}: {outcome}")
+              seen_file = frames / f"tier-seen-{engine}.json"
+              try:
+                  record = json.loads(seen_file.read_text(encoding="utf-8")) if seen_file.exists() else None
+              except ValueError as exc:  # a record cut off mid-write decides nothing
+                  record = None
+                  gaps.append(f"{engine}: unreadable {seen_file.name} ({exc})")
+              shots = sorted(path.name for path in frames.glob(f"*-{engine}.png")) if frames.exists() else []
+              failed = (record or {}).get("failed")
+              cards[engine] = {"outcome": outcome, "junit_locations": locations.get(case, []), "failed": failed,
+                               "standard_words": (record or {}).get("standard_words"),
+                               "processing_detail": (record or {}).get("processing_detail"), "shots": shots}
+              if outcome != "passed" and (not failed or f"tier-failed-{engine}.png" not in shots):
+                  gaps.append(f"{engine}: the failure left no `failed` record or no tier-failed picture (failed outside the case's body?)")
+          result = {"cases": cards, "problems": problems, "gaps": gaps}
+          (out / "proof").mkdir(parents=True, exist_ok=True)
+          (out / "proof" / "verdict.json").write_text(json.dumps(result, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n| engine | outcome | failed at | error | card words then | Standard words |\n| --- | --- | --- | --- | --- | --- |\n")
+              for engine, card in cards.items():
+                  failed = card["failed"] or {}
+                  error = (failed.get("error") or "").splitlines()[0][:160] if failed.get("error") else ""
+                  words = (failed.get("card") or {}).get("tier") or ""
+                  error, words = (text.replace("|", "\\|") for text in (error, words))
+                  summary.write(f"| {engine} | {card['outcome']} | {failed.get('line') or ', '.join(card['junit_locations'])} | "
+                                f"{error} | {words} | {card['standard_words'] or ''} |\n")
+              summary.write("\n" + ("Problems: " + "; ".join(problems) if problems else "Both card cases passed.") + "\n")
+              if gaps:
+                  summary.write("\nGaps: " + "; ".join(gaps) + "\n")
+          print(json.dumps(result, indent=1, ensure_ascii=False, default=str))
+          raise SystemExit(1 if problems else 0)
+          PY
+      - name: Judge the composer-lane case
+        if: ${{ !cancelled() && steps.trees.outcome == 'success' }}
+        env:
+          OUT: ${{ runner.temp }}/qa4780
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, xml.etree.ElementTree as ET
+          out = pathlib.Path(os.environ["OUT"])
+          name = "test_a_follower_pins_mains_network_id_ending_in_local[{}]"
+          engines = ("chromium", "webkit")
+          problems, cases, found = [], {}, {}
+          junit = out / "private" / "lane.xml"
+          if not (out / "private" / "lane.nodes").exists():
+              problems.append("lane: not run")
+          try:
+              for case in (ET.parse(junit).getroot().findall(".//testcase") if junit.exists() else []):
+                  found[case.get("name")] = next((kind for kind in ("failure", "error", "skipped") if case.find(kind) is not None), "passed")
+          except ET.ParseError as exc:  # a run cut off mid-write: its cases count as not run
+              problems.append(f"lane: unreadable JUnit ({exc})")
+          if sorted(found) != sorted(name.format(engine) for engine in engines):
+              problems.append(f"lane: ran {sorted(found)}")
+          for engine in engines:
+              outcome = found.get(name.format(engine), "missing")
+              seen_file = out / "frames" / "lane" / f"lane-pin-seen-{engine}.json"
+              try:
+                  seen = json.loads(seen_file.read_text(encoding="utf-8")) if seen_file.exists() else None
+              except ValueError:  # a record cut off mid-write decides nothing
+                  seen = None
+              cases[engine] = {"outcome": outcome, "seen": seen}
+              if outcome != "passed":
+                  problems.append(f"{name.format(engine)}: {outcome}")
+          result = {"cases": cases, "problems": problems}
+          (out / "proof").mkdir(parents=True, exist_ok=True)
+          (out / "proof" / "lane-verdict.json").write_text(json.dumps(result, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n| engine | composer lane | new room | pinned | next press | failed |\n| --- | --- | --- | --- | --- | --- |\n")
+              for engine, case in cases.items():
+                  seen = case["seen"] or {}
+                  cells = [json.dumps(seen.get("new_room")), json.dumps(seen.get("pinned")), str(seen.get("reading")), (seen.get("failed") or "")[:160]]
+                  summary.write(f"| {engine} | {case['outcome']} | " + " | ".join(cell.replace("|", "\\|") for cell in cells) + " |\n")
+              summary.write("\n" + ("Problems: " + "; ".join(problems) if problems else "The composer-lane case passed in both engines.") + "\n")
+          print(json.dumps(result, indent=1, ensure_ascii=False, default=str))
+          raise SystemExit(1 if problems else 0)
+          PY
+      - name: Export declared diagnostics only
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: >-
+          python -m ouroboros.test_evidence export-diagnostics
+          "${{ runner.temp }}/qa4780/raw"
+          "${{ runner.temp }}/qa4780/diagnostics"
+      - name: Upload the verdict, the cases' records and frames
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: room-model-4780-card-tier-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qa4780/proof/
+            ${{ runner.temp }}/qa4780/frames/
+            ${{ runner.temp }}/qa4780/diagnostics/
+          retention-days: 30
+          if-no-files-found: error
