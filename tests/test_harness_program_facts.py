@@ -410,3 +410,330 @@ def test_owned_acquisition_spends_ready_only_after_recovery_ends(monkeypatch, mo
     monkeypatch.setattr(daemon, "get_owned_daemon", lambda: SimpleNamespace(_remember_stop_targets=lambda _: None))
     with daemon.read_owned_gateway() as gateway:
         assert calls == ([] if mode == "recovery_only" else [gateway])
+
+
+def test_program_updates_snapshot_reads_canonical_local_facts_only(tmp_path):
+    empty = facts.program_updates_snapshot(tmp_path, machine="Test workstation", remote_machines=[])
+    assert empty == {
+        "machine": "Test workstation",
+        "remote_machines": [],
+        "observed": False,
+        "complete": False,
+        "complete_observed_at": "",
+        "programs": [],
+    }
+    data = {
+        "observedAt": "2026-12-04T08:00:00Z",
+        "harnesses": [
+            {
+                "harness": "claude",
+                "observedAt": "2026-12-04T08:00:00Z",
+                "selection": {"path": "/usr/local/bin/claude", "version": "2.1.319"},
+                "updateAvailable": "yes",
+                "newest": {"status": "available", "version": "2.1.321", "observedAt": "2026-12-04T07:55:00Z"},
+            },
+            {
+                "harness": "agy",
+                "observedAt": "2026-12-04T08:00:00Z",
+                "selection": {"path": "/usr/local/bin/agy", "version": "1.5.0"},
+                "updateAvailable": "no",
+                "newest": {"status": "available", "version": "1.5.0", "observedAt": "2026-12-04T07:55:00Z"},
+            },
+            {
+                "harness": "codex",
+                "observedAt": "2026-12-04T08:00:00Z",
+                "selection": {"path": "/usr/local/bin/codex", "version": "0.50.0"},
+                "updateAvailable": "cannot_tell",
+                "newest": {"status": "available", "version": "0.51.0", "observedAt": "2026-12-04T07:55:00Z"},
+            },
+            {
+                "harness": "cursor",
+                "observedAt": "2026-12-04T08:00:00Z",
+                "selection": {"path": None, "version": None},
+                "updateAvailable": "yes",
+                "newest": {"status": "available", "version": "1.0.0", "observedAt": "2026-12-04T07:55:00Z"},
+            },
+        ],
+    }
+    assert facts.record_inventory(data, root=tmp_path) is True
+    assert facts.record_inventory(data, root=tmp_path) is False
+    snap = facts.program_updates_snapshot(
+        tmp_path, machine="Test workstation", remote_machines=[{"name": "test-server", "label": "Test server"}]
+    )
+    assert snap["machine"] == "Test workstation"
+    assert snap["remote_machines"] == [{"name": "test-server", "label": "Test server"}]
+    assert snap["observed"] is True and snap["complete"] is True
+    assert snap["complete_observed_at"] == "2026-12-04T08:00:00Z"
+    assert "available" not in snap, "single canonical programs projection avoids duplicate available copies"
+    by_name = {row["harness"]: row for row in snap["programs"]}
+    assert by_name["claude"] == {
+        "harness": "claude",
+        "installed": True,
+        "version": "2.1.319",
+        "update_available": "yes",
+        "newest_status": "available",
+        "newest_version": "2.1.321",
+        "observed_at": "2026-12-04T08:00:00Z",
+        "newest_observed_at": "2026-12-04T07:55:00Z",
+        "release_observed_at": "2026-12-04T07:55:00Z",
+    }
+    assert "path" not in by_name["claude"], "public snapshot never publishes local binary paths"
+    assert by_name["agy"]["update_available"] == "no"
+    assert by_name["codex"]["update_available"] == "cannot_tell"
+    assert by_name["cursor"]["installed"] is False
+
+
+@pytest.mark.parametrize("broken", ["io", "json", "shape"])
+def test_program_updates_unreadable_is_not_a_successful_empty_read(tmp_path, broken):
+    path = tmp_path / facts.OBSERVATION_FILE
+    path.parent.mkdir()
+    if broken == "io":
+        path.mkdir()  # read_text cannot read a directory, even when running as root
+    else:
+        path.write_text("{" if broken == "json" else '{"programs":[]}', encoding="utf-8")
+    assert facts.program_updates_snapshot(tmp_path, machine="Workstation", remote_machines=[]) is None
+
+
+def test_later_release_check_with_the_same_verdict_notifies_open_cards(tmp_path):
+    first = inventory()
+    later = deepcopy(first)
+    later["harnesses"][0]["newest"]["observedAt"] = "2026-11-10T11:30:00Z"
+    assert facts.record_inventory(first, root=tmp_path, checked_latest=True)
+    assert facts.record_inventory(later, root=tmp_path, checked_latest=True)
+    assert not facts.record_inventory(later, root=tmp_path, checked_latest=True)
+
+
+def test_observe_inventory_notifies_only_when_snapshot_changes_and_never_fails_response(monkeypatch, tmp_path):
+    notified = []
+    monkeypatch.setattr(facts, "_root", lambda *_: tmp_path)
+    monkeypatch.setattr(facts, "_notify_program_updates", lambda: notified.append(1))
+    first = inventory("2026-12-04", version="2.1.319", verdict="yes", newest="2.1.321")
+    assert facts.observe_inventory(first) is first
+    assert len(notified) == 1
+    assert facts.observe_inventory(first) is first
+    assert len(notified) == 1, "identical snapshot does not broadcast a duplicate invalidation"
+    second = inventory("2026-12-05", version="2.1.321", verdict="no", newest="2.1.321")
+    assert facts.observe_inventory(second) is second
+    assert len(notified) == 2
+
+    def broken_notify():
+        raise RuntimeError("ws unavailable")
+
+    monkeypatch.setattr(facts, "_notify_program_updates", broken_notify)
+    third = inventory("2026-12-06", version="2.1.322", verdict="no", newest="2.1.322")
+    assert facts.observe_inventory(third) is third
+    assert "2.1.322" in facts.vendor_programs_line(tmp_path)
+
+
+def test_update_status_response_contract_declares_program_updates():
+    import typing
+    from ouroboros.gateway.management_contracts import UpdateStatusResponse
+
+    hints = typing.get_type_hints(UpdateStatusResponse)
+    assert "program_updates" in hints
+
+
+def test_worker_forwards_changes_but_passive_read_retains_same_selections_release(monkeypatch, tmp_path):
+    from queue import Queue
+
+    q = Queue()
+    monkeypatch.setattr(facts, "_worker_queue", None)
+    facts.bind_worker_notifications(q)
+    monkeypatch.setattr(facts, "_root", lambda *_: tmp_path)
+    def read(day, version, explicit=False):
+        data = inventory(day, version=version, verdict="cannot_tell")
+        data['harnesses'][0]['newest'] = {"status": "not_read"}
+        facts.observe_inventory(data, checked_latest=explicit)
+        return saved(tmp_path)['programs']['future-program']
+
+    facts.observe_inventory(inventory(), checked_latest=True)
+    assert q.get_nowait() == {"type": "update_progress_changed"}
+    later = read('2026-11-11', '2.1.319')
+    assert (later['updateAvailable'], later['newestVersion'], later['newestObservedAt']) == ('yes', '2.1.321', '2026-11-10T11:00:00Z')
+    assert q.empty()
+    assert read('2026-11-12', '2.1.320')['updateAvailable'] == 'cannot_tell'
+    assert q.get_nowait() == {"type": "update_progress_changed"}
+    facts.observe_inventory(inventory('2026-11-13'))
+    assert read('2026-11-14', '2.1.319', explicit=True)['newestStatus'] == 'not_read'
+
+
+def _row(name, at, *, path="/vendor/program", version="1.0", verdict="cannot_tell", newest=None):
+    return {
+        "harness": name,
+        "observedAt": at,
+        "selection": None if path is None else {"path": path, "version": version},
+        "updateAvailable": verdict,
+        "newest": newest if newest is not None else {"status": "not_read"},
+    }
+
+
+def test_delayed_explicit_yes_after_passive_read_surfaces_offer_and_notifies(monkeypatch, tmp_path):
+    notified = []
+    monkeypatch.setattr(facts, "_root", lambda *_: tmp_path)
+    monkeypatch.setattr(facts, "_notify_program_updates", lambda: notified.append(1))
+    t0, t1, t2, t3 = (
+        "2026-12-05T10:00:00Z", "2026-12-05T10:01:00Z",
+        "2026-12-05T10:02:00Z", "2026-12-05T10:03:00Z",
+    )
+    facts.observe_inventory({"observedAt": t0, "harnesses": [
+        _row("claude", t0, version="1.0", verdict="no",
+             newest={"status": "available", "version": "1.0", "observedAt": t0}),
+    ]}, checked_latest=True)
+    assert len(notified) == 1
+
+    # 10:02 passive selection read lands before the 10:01 explicit check persists.
+    facts.observe_inventory({"observedAt": t2, "harnesses": [
+        _row("claude", t2, version="1.0", verdict="cannot_tell", newest={"status": "not_read"}),
+    ]}, checked_latest=False)
+    after_passive = saved(tmp_path)["programs"]["claude"]
+    assert after_passive["observedAt"] == t2
+    assert after_passive["updateAvailable"] == "no"
+    assert len(notified) == 1
+
+    # 10:01 explicit yes must still update release evidence for the unchanged path+version.
+    facts.observe_inventory({"observedAt": t1, "harnesses": [
+        _row("claude", t1, version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.1", "observedAt": t1}),
+    ]}, checked_latest=True)
+    after_explicit = saved(tmp_path)["programs"]["claude"]
+    assert after_explicit["observedAt"] == t2
+    assert after_explicit["updateAvailable"] == "yes"
+    assert after_explicit["newestVersion"] == "1.1"
+    assert after_explicit["newestObservedAt"] == t1
+    assert len(notified) == 2
+
+    # A stale 10:00:30 explicit check or 10:03 passive read with cached 10:00 release cannot revert 10:01 yes.
+    t_mid = "2026-12-05T10:00:30Z"
+    facts.observe_inventory({"observedAt": t_mid, "harnesses": [
+        _row("claude", t_mid, version="1.0", verdict="no",
+             newest={"status": "available", "version": "1.0", "observedAt": t_mid}),
+    ]}, checked_latest=True)
+    facts.observe_inventory({"observedAt": t3, "harnesses": [
+        _row("claude", t3, version="1.0", verdict="no",
+             newest={"status": "available", "version": "1.0", "observedAt": t0}),
+    ]}, checked_latest=False)
+    final = saved(tmp_path)["programs"]["claude"]
+    assert final["observedAt"] == t3
+    assert final["updateAvailable"] == "yes"
+    assert final["newestVersion"] == "1.1"
+    assert final["newestObservedAt"] == t1
+    assert len(notified) == 2
+
+
+def test_explicit_not_read_and_unavailable_order_independently_of_passive_reads(tmp_path):
+    t0, t_mid, t1, t2 = (
+        "2026-12-05T10:00:00Z", "2026-12-05T10:00:30Z",
+        "2026-12-05T10:01:00Z", "2026-12-05T10:02:00Z",
+    )
+    # Explicit not_read at 10:01 clears 10:00 yes even after 10:02 passive saved, and blocks older 10:00:30 yes.
+    facts.record_inventory({"observedAt": t0, "harnesses": [
+        _row("claude", t0, version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.1", "observedAt": t0}),
+    ]}, root=tmp_path, checked_latest=True)
+    facts.record_inventory({"observedAt": t2, "harnesses": [
+        _row("claude", t2, version="1.0"),
+    ]}, root=tmp_path, checked_latest=False)
+    assert facts.record_inventory({"observedAt": t1, "harnesses": [
+        _row("claude", t1, version="1.0", verdict="cannot_tell", newest={"status": "not_read"}),
+    ]}, root=tmp_path, checked_latest=True) is True
+    row = saved(tmp_path)["programs"]["claude"]
+    assert row["observedAt"] == t2
+    assert row["newestStatus"] == "not_read"
+    assert row["updateAvailable"] == "cannot_tell"
+    assert row["newestVersion"] is None
+    assert row["newestObservedAt"] is None
+    assert facts.record_inventory({"observedAt": t_mid, "harnesses": [
+        _row("claude", t_mid, version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.2", "observedAt": t_mid}),
+    ]}, root=tmp_path, checked_latest=True) is False
+    assert saved(tmp_path)["programs"]["claude"]["newestStatus"] == "not_read"
+
+    # Explicit unavailable at 10:01 updates over 10:00 yes after 10:02 passive, and blocks older 10:00:30 yes.
+    facts.record_inventory({"observedAt": t0, "harnesses": [
+        _row("codex", t0, version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.1", "observedAt": t0}),
+    ]}, complete=False, root=tmp_path, checked_latest=True)
+    facts.record_inventory({"observedAt": t2, "harnesses": [
+        _row("codex", t2, version="1.0"),
+    ]}, complete=False, root=tmp_path, checked_latest=False)
+    assert facts.record_inventory({"observedAt": t1, "harnesses": [
+        _row("codex", t1, version="1.0", verdict="cannot_tell",
+             newest={"status": "unavailable", "observedAt": t1}),
+    ]}, complete=False, root=tmp_path, checked_latest=True) is True
+    codex = saved(tmp_path)["programs"]["codex"]
+    assert codex["observedAt"] == t2
+    assert codex["newestStatus"] == "unavailable"
+    assert codex["newestObservedAt"] == t1
+    assert codex["updateAvailable"] == "cannot_tell"
+    assert facts.record_inventory({"observedAt": t_mid, "harnesses": [
+        _row("codex", t_mid, version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.2", "observedAt": t_mid}),
+    ]}, complete=False, root=tmp_path, checked_latest=True) is False
+    assert saved(tmp_path)["programs"]["codex"]["newestStatus"] == "unavailable"
+
+
+def test_program_updates_snapshot_projects_release_clock_without_paths(tmp_path):
+    t1, t2 = "2026-12-05T10:01:00Z", "2026-12-05T10:02:00Z"
+    facts.record_inventory({"observedAt": t1, "harnesses": [
+        _row("passive-only", t1, path="/private/local/passive", version="1.0"),
+        _row("explicit-unread", t1, path="/private/local/explicit", version="1.0"),
+    ]}, root=tmp_path, checked_latest=False)
+    facts.record_inventory({"observedAt": t2, "harnesses": [
+        _row("explicit-unread", t2, path="/private/local/explicit", version="1.0",
+             verdict="cannot_tell", newest={"status": "not_read"}),
+    ]}, complete=False, root=tmp_path, checked_latest=True)
+    snap = facts.program_updates_snapshot(tmp_path, machine="Test workstation", remote_machines=[])
+    by_name = {row["harness"]: row for row in snap["programs"]}
+    assert by_name["passive-only"]["release_observed_at"] == ""
+    assert by_name["passive-only"]["newest_observed_at"] == ""
+    assert by_name["explicit-unread"]["release_observed_at"] == t2
+    assert by_name["explicit-unread"]["newest_observed_at"] == ""
+    assert "/private/local" not in json.dumps(snap)
+
+
+def test_install_changes_and_removed_rows_block_delayed_release_updates(tmp_path):
+    t0, t1, t2 = "2026-12-05T10:00:00Z", "2026-12-05T10:01:00Z", "2026-12-05T10:02:00Z"
+    facts.record_inventory({"observedAt": t0, "harnesses": [
+        _row("ver-changed", t0, path="/vendor/v", version="1.0", verdict="no",
+             newest={"status": "available", "version": "1.0", "observedAt": t0}),
+        _row("path-changed", t0, path="/vendor/a", version="1.0", verdict="no",
+             newest={"status": "available", "version": "1.0", "observedAt": t0}),
+        _row("uninstalled", t0, path="/vendor/u", version="1.0", verdict="no",
+             newest={"status": "available", "version": "1.0", "observedAt": t0}),
+        _row("kept", t0, path="/vendor/k", version="1.0", verdict="no",
+             newest={"status": "available", "version": "1.0", "observedAt": t0}),
+        _row("removed", t0, path="/vendor/r", version="1.0", verdict="no",
+             newest={"status": "available", "version": "1.0", "observedAt": t0}),
+    ]}, root=tmp_path, checked_latest=True)
+
+    # At 10:02 complete passive read observes version upgrade, path move, uninstall, unchanged kept, and removed absent.
+    facts.record_inventory({"observedAt": t2, "harnesses": [
+        _row("ver-changed", t2, path="/vendor/v", version="1.1"),
+        _row("path-changed", t2, path="/vendor/b", version="1.0"),
+        _row("uninstalled", t2, path=None, version=None),
+        _row("kept", t2, path="/vendor/k", version="1.0"),
+    ]}, root=tmp_path, checked_latest=False)
+    assert "removed" not in saved(tmp_path)["programs"]
+
+    # Delayed 10:01 explicit yes for the old selections arrives after 10:02.
+    facts.record_inventory({"observedAt": t1, "harnesses": [
+        _row("ver-changed", t1, path="/vendor/v", version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.1", "observedAt": t1}),
+        _row("path-changed", t1, path="/vendor/a", version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.1", "observedAt": t1}),
+        _row("uninstalled", t1, path="/vendor/u", version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.1", "observedAt": t1}),
+        _row("kept", t1, path="/vendor/k", version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.1", "observedAt": t1}),
+        _row("removed", t1, path="/vendor/r", version="1.0", verdict="yes",
+             newest={"status": "available", "version": "1.1", "observedAt": t1}),
+    ]}, root=tmp_path, checked_latest=True)
+
+    state = saved(tmp_path)
+    rows = state["programs"]
+    assert state["completeObservedAt"] == t2
+    assert "removed" not in rows, "delayed explicit check must not resurrect removed row"
+    assert rows["ver-changed"]["version"] == "1.1" and rows["ver-changed"]["updateAvailable"] == "cannot_tell"
+    assert rows["path-changed"]["path"] == "/vendor/b" and rows["path-changed"]["updateAvailable"] == "cannot_tell"
+    assert rows["uninstalled"]["path"] is None and rows["uninstalled"]["updateAvailable"] == "cannot_tell"
+    assert rows["kept"]["observedAt"] == t2 and rows["kept"]["updateAvailable"] == "yes" and rows["kept"]["newestVersion"] == "1.1"

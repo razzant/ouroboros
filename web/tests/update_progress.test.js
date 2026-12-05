@@ -1859,3 +1859,162 @@ test('an unoffered install\'s static reason is authored once, not re-announced o
             'repeat visits author the same reason and announce nothing');
     });
 });
+
+test('CLI-only rail door by Dashboard stays independent from app-only version-row pill across all states', async () => {
+    const opened = [];
+    const env = installDomDouble();
+    globalThis.window.dispatchEvent = (event) => globalThis.window.emit(event.type, { detail: event?.detail });
+    const store = new Map();
+    const prevStorage = globalThis.localStorage;
+    globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
+    try {
+        const { sidebar } = mountSidebar(env);
+        const dashboard = sidebar.querySelector('.nav-rail .nav-rail-system [data-nav-page="dashboard"]');
+        assert.ok(dashboard, 'Dashboard rail button exists in .nav-rail-system');
+
+        // 1. CLI-only (app up to date): #nav-rail-update shows by Dashboard; version-row #update-pill stays hidden.
+        let status = {
+            managed: true, available: false, checked_at: '2026-12-04T08:00:00Z',
+            program_updates: {
+                machine: 'Test workstation',
+                observed: true,
+                complete: true,
+                programs: [
+                    {
+                        harness: 'claude', installed: true, version: '2.1.319',
+                        update_available: 'yes', newest_status: 'available', newest_version: '2.1.321',
+                    },
+                    {
+                        harness: 'codex', installed: true, version: '0.50.0',
+                        update_available: 'cannot_tell', newest_status: 'available', newest_version: '0.51.0',
+                    },
+                    {
+                        harness: 'cursor', installed: false, version: '',
+                        update_available: 'yes', newest_status: 'available', newest_version: '1.0.0',
+                    },
+                ],
+            },
+        };
+        const listeners = new Map();
+        const ws = { on(name, fn) { listeners.set(name, fn); return () => listeners.delete(name); } };
+        const controller = initUpdateStatus({
+            ws, openDashboardTab: (tab, options) => opened.push([tab, options?.row]), readStatus: async () => status,
+            checkNow: async () => ({ managed: true, check_ok: true, available: false, program_updates: { programs: [] } }),
+        });
+        await settle();
+        const pill = env.doc.getElementById('update-pill');
+        const railDoor = env.doc.getElementById('nav-rail-update');
+        const railSystem = sidebar.querySelector('.nav-rail .nav-rail-system');
+        assert.equal(pill.hidden, true, 'version-row #update-pill stays app-only and hidden when only CLI updates wait');
+        assert.equal(env.doc.getElementById('nav-version-check').hidden, false, 'managed version-row check stays at rest');
+        assert.ok(railDoor, 'rail foot exposes independent CLI updates door beside Dashboard');
+        assert.equal(railSystem.firstElementChild, railDoor, 'CLI rail door sits at the top of .nav-rail-system above Dashboard');
+        assert.equal(railDoor.hidden, false);
+        assert.equal(railDoor.textContent, 'Program update');
+        assert.equal(pillGlyph(railDoor), OFFER_GLYPH);
+        assert.equal(railDoor.dataset.tone, undefined);
+        assert.equal(railDoor.title, 'View agent program updates');
+        railDoor.click();
+        assert.deepEqual(opened, [['updates', 'agent-programs']]);
+        env.doc.getElementById('nav-version-check').click(); await settle();
+        assert.equal(railDoor.hidden, false, 'an application check cannot withdraw a known program update');
+
+        // Unmanaged checkout with multiple CLI updates: pill stays hidden, rail door shows plural label/tooltip.
+        status = {
+            managed: false, available: false,
+            program_updates: {
+                machine: 'Test workstation',
+                programs: [
+                    {
+                        harness: 'claude', installed: true, version: '2.1.319',
+                        update_available: 'yes', newest_status: 'available', newest_version: '2.1.321',
+                    },
+                    {
+                        harness: 'codex', installed: true, version: '0.52.0',
+                        update_available: 'yes', newest_status: 'available', newest_version: '0.53.0',
+                    },
+                ],
+            },
+        };
+        listeners.get('update_progress_changed')();
+        await settle();
+        assert.equal(pill.hidden, true);
+        assert.equal(railDoor.hidden, false);
+        assert.equal(railDoor.textContent, 'Program updates');
+        assert.equal(railDoor.title, 'View agent program updates');
+
+        // 2. Both present (app terminal outcome / app offer AND CLI updates): coexist independently; neither impersonates the other.
+        status = {
+            ...status, managed: true, available: true, safe_to_apply: true, local_changes: 'absent',
+            current_version: '7.12.0', latest_version: '7.13.0',
+            update_progress: { ...refusal, operation_id: 'attempt-program-coexist' },
+        };
+        listeners.get('update_progress_changed')();
+        await settle();
+        assert.equal(pill.hidden, false);
+        assert.equal(pill.textContent, 'Update not applied');
+        assert.equal(pill.dataset.tone, 'error');
+        assert.equal(railDoor.hidden, false);
+        assert.equal(railDoor.textContent, 'Program updates', 'rail door keeps CLI-only name while app error shows in version row');
+        assert.equal(railDoor.dataset.tone, undefined, 'rail door never borrows app error tone');
+        assert.equal(pillGlyph(railDoor), OFFER_GLYPH);
+
+        // Dismissing app failure reveals app offer ONLY in #update-pill (app-only title); rail door remains CLI-only.
+        sidebar.querySelector('.update-notice-close').click();
+        await settle();
+        assert.equal(pill.hidden, false);
+        assert.equal(pill.textContent, 'Update');
+        assert.equal(pill.title, 'Update 7.12.0 → 7.13.0', 'app pill title stays strictly application-only');
+        assert.equal(railDoor.hidden, false);
+        assert.equal(railDoor.textContent, 'Program updates');
+        assert.equal(railDoor.title, 'View agent program updates');
+
+        // 3. App-only (CLI updates clear while app offer remains): rail door hides and lands focus on Dashboard; app pill stays.
+        railDoor.focus();
+        assert.equal(env.doc.activeElement, railDoor);
+        status = {
+            managed: true, available: true, safe_to_apply: true, local_changes: 'absent',
+            current_version: '7.12.0', latest_version: '7.13.0',
+            program_updates: { machine: 'Test workstation', programs: [] },
+        };
+        listeners.get('update_progress_changed')();
+        await settle();
+        assert.equal(railDoor.hidden, true, 'rail door hides when no confirmed local CLI updates exist');
+        assert.equal(env.doc.activeElement, dashboard, 'focused rail door disappearing lands focus on nearest rail button (Dashboard)');
+        assert.equal(pill.hidden, false, 'app offer stays visible in version-row #update-pill');
+        assert.equal(pill.textContent, 'Update');
+
+        // App status_error with valid program_updates keeps the CLI rail door; a response missing program_updates preserves it.
+        status = {
+            managed: true, available: false, warnings: ['status_error:git status failed'],
+            program_updates: {
+                machine: 'Test workstation',
+                programs: [{ harness: 'claude', installed: true, version: '2.1.319', update_available: 'yes', newest_status: 'available', newest_version: '2.1.321' }],
+            },
+        };
+        listeners.get('update_progress_changed')();
+        await settle();
+        assert.equal(railDoor.hidden, false, 'app status_error with valid program_updates still shows CLI rail door');
+        status = { managed: true, available: false, warnings: ['status_error:offline'] };
+        listeners.get('update_progress_changed')();
+        await settle();
+        assert.equal(railDoor.hidden, false, 'failed program read without program_updates preserves CLI rail door');
+        status = { managed: true, available: false };
+        listeners.get('update_progress_changed')();
+        await settle();
+        assert.equal(railDoor.hidden, false, 'absent program_updates without status_error also preserves CLI rail door');
+
+        // 4. Neither present (authoritative empty programs list): both #update-pill and #nav-rail-update stay hidden.
+        status = { managed: false, available: false, program_updates: { machine: 'Test workstation', programs: [] } };
+        listeners.get('update_progress_changed')();
+        await settle();
+        assert.equal(pill.hidden, true);
+        assert.equal(railDoor.hidden, true);
+
+        controller.dispose();
+        assert.equal(env.doc.getElementById('nav-rail-update'), null);
+    } finally {
+        globalThis.localStorage = prevStorage;
+        env.restore();
+    }
+});

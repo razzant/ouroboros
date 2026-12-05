@@ -187,6 +187,33 @@ test('Host computer and Updates answer on every host: who can open it where the 
     const waiting = { managed: true, check_ok: true, available: true, safe_to_apply: true, current_version: '7.10.2' };
     assert.deepEqual(homeAnswers({ update: { ...waiting, latest_version: '7.10.2', behind: 163 } })['dashboard:updates'], { text: '163 new changes', owner: true });
     assert.equal(updates({ update: { ...waiting, latest_version: '7.11.0' } }), '7.10.2 → 7.11.0');
+    // Local agent-program updates surface on Dashboard › Updates even when Ouroboros itself is up to date.
+    assert.deepEqual(homeAnswers({
+        update: {
+            managed: true, check_ok: true, available: false, current_version: '7.10.2',
+            program_updates: {
+                programs: [
+                    { harness: 'claude', installed: true, version: '2.1.319', update_available: 'yes', newest_status: 'available', newest_version: '2.1.321' },
+                ],
+            },
+        },
+    })['dashboard:updates'], { text: 'Claude Code 2.1.319 → 2.1.321', owner: true });
+    assert.deepEqual(homeAnswers({
+        update: {
+            managed: true, check_ok: true, available: false, current_version: '7.10.2',
+            program_updates: {
+                programs: [
+                    { harness: 'claude', installed: true, version: '2.1.319', update_available: 'yes', newest_status: 'available', newest_version: '2.1.321' },
+                    { harness: 'agy', installed: true, version: '1.0.0', update_available: 'yes', newest_status: 'available', newest_version: '1.1.0' },
+                ],
+            },
+        },
+    })['dashboard:updates'], { text: '2 program updates', owner: true });
+    const restart = { update_progress: { operation_id: 'op-1', result: 'restart_required' } };
+    assert.deepEqual(homeAnswers({ update: { ...restart, program_updates: { programs: [
+        { harness: 'codex', installed: true, update_available: 'yes' },
+    ] } } })['dashboard:updates'], homeAnswers({ update: restart })['dashboard:updates'],
+    'a program update must not hide a needed restart');
 });
 
 test('the card says who it is and its state, never that nothing waits', () => {

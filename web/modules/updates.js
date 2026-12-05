@@ -10,6 +10,7 @@ import { remoteImpactText, updateEffectsText } from './update_effects.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
 import { mountTabSettings } from './dashboard.js';
 import { bindScrollFade, restoreFocusWithoutReveal, syncFoldStops } from './scroll_fade.js';
+import { mountUpdatePrograms } from './update_programs.js';
 
 // Known non-state warnings are folded into their verdict states; everything
 // else is surfaced verbatim so a backend warning class can never vanish.
@@ -168,8 +169,7 @@ export function updateVerdict(data = {}, phase = '', appVersion = '') {
     if (phase === 'restarting') return { ...base, state: 'restarting', tone: 'ok', headline: 'Restarting the server…', hint: 'This page updates itself when the server is back.', action: { id: 'restart', label: 'Restarting…', disabled: true } };
     if (data.lastObservedAttempt?.guidance) {
         return { ...base, state: 'status_unavailable', tone: 'neutral', codes: warnings, warnings: [],
-            headline: 'Could not refresh update status.', hint: '',
-            action: { id: 'check', label: 'Check again' } };
+            headline: 'Could not refresh update status.', hint: '', action: { id: 'check', label: 'Check again' } };
     }
     if (phase === 'restart_required') return { ...base, state: 'restart_required', tone: 'warn', headline: 'The update needs a restart that could not be requested automatically.', hint: 'Restart Ouroboros to finish.', action: { id: 'restart', label: 'Restart now' } };
     // Distinct from restart_required (the update is applied, or recorded for the restart exit when its target lacks the
@@ -714,7 +714,7 @@ export function factValueHtml(value) {
     }).join('');
 }
 
-export function initUpdates({ mount, state, ws }) {
+export function initUpdates({ mount, state, ws, openSettings = null }) {
     // The tab's one root and scroller (style.css "The Dashboard tab body"): the state of the channel leads as the
     // tab's headline with its facts and one next action; the last attempt, the record's facts, the description and
     // Recovery follow, each behind its own disclosure. The channel itself is chosen in the card below.
@@ -782,9 +782,12 @@ export function initUpdates({ mount, state, ws }) {
                     <div id="updates-official-tags" class="updates-restore-list scroll-fade-y"></div>
                 </details>
             </section>
+            <div class="dashboard-settings-cards" data-updates-programs></div>
             <div class="dashboard-settings-cards" data-updates-settings></div>
     `;
     mount.appendChild(page);
+    const programs = mountUpdatePrograms({ host: page.querySelector('[data-updates-programs]'), openSettings,
+        onCheckComplete: () => loadStatus({ fetchRemote: false, preservePhase: true }) });
     // The channel: a card of choices drawn once, out of every repaint below. Each settings read marks the chosen one.
     const channelCard = page.querySelector('[data-updates-settings]');
     mountTabSettings(channelCard, 'updates', { state, cards: [{ label: 'Which updates', solo: true }], onSaved: () => loadStatus({ fetchRemote: false }),
@@ -1259,6 +1262,7 @@ export function initUpdates({ mount, state, ws }) {
         ].includes(verdict.state);
         renderAttempt(verdict);
         renderLetter();
+        programs.update(latestStatus, { failed: statusReadFailed(latestStatus) });
     }
 
     function setPhase(next) {
@@ -1580,18 +1584,13 @@ export function initUpdates({ mount, state, ws }) {
         }
     });
 
-    // The panel is mounted once for the whole app lifetime (app.js), so this
-    // binding deliberately lives for that same installation lifetime.
+    // Panel-lifetime bindings (app.js mounts Updates once).
     const restartRefresh = bindUpdateRefreshEvents({
-        ws,
-        getPhase: () => phase,
-        reconcileRestart: reconcileRestartStatus,
-        loadStatus,
-        // The original request can own a Pause while a retry owns execution; a late receipt also names its own task.
+        ws, getPhase: () => phase, reconcileRestart: reconcileRestartStatus, loadStatus,
         getRequestTaskIds: () => [latestStatus?.letter?.request?.task_id, latestStatus?.letter?.request?.current_task_id,
             unrefreshedReceipt?.taskId].filter(Boolean),
     });
-    bindAppVersionRender({ getStatus: () => latestStatus, render });  // same lifetime as the panel
+    bindAppVersionRender({ getStatus: () => latestStatus, render });
     window.addEventListener('ouro:dashboard-subtab-shown', (event) => {
         if (event.detail?.tab !== 'updates' || state.activePage !== 'dashboard') return;
         loadStatus({ fetchRemote: false });

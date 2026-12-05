@@ -99,7 +99,7 @@ def inspect_harnesses(harnesses=(), *, fresh=False, check_latest=False, ctx=None
     with read_owned_gateway() as gateway:
         try:
             return observe_inventory(gateway.maintenance_harnesses(harnesses, fresh=fresh, check_latest=check_latest),
-                                     complete=not harnesses)
+                                     complete=not harnesses, checked_latest=check_latest)
         except ClaudexorUnavailable as exc:
             _explain_missing_executable(exc, gateway)
             raise
