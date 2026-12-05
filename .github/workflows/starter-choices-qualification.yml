@@ -1,0 +1,110 @@
+name: Verify the starter choices screen
+on:
+  push:
+    branches: ['qual/starter-choices-4991e226bc11']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      PRODUCT: '4991e226bc11fdbbbdf376017d38982b8e33ebb4'
+      PRODUCT_TREE: 'db6a34f261ab36253ad3b403cbf7e340afdfa02e'
+      PRODUCT_BASE: 'adf8b35875dd1acb74be14a591a6d447f65c9a5a'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Check out the exact product, without the test workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          git switch --detach "$PRODUCT"
+          test "$(git rev-parse HEAD^{tree})" = "$PRODUCT_TREE"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_BASE"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/results/screens"
+          printf 'product=%s\ntree=%s\nbase=%s\nworkflow=%s\n' "$PRODUCT" "$PRODUCT_TREE" "$PRODUCT_BASE" "$GITHUB_SHA" > "$RUNNER_TEMP/results/identity.txt"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install the test engines
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Check the source, withdrawal, consent and their contract readers
+        id: functional
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/functional" --timeout 900 -- \
+            "$(command -v python)" -m pytest -q -o addopts= --tb=short --junitxml="$RUNNER_TEMP/functional.xml" \
+            tests/test_onboarding_starter_choices.py tests/test_reset_starter_landing.py tests/test_skill_starter.py \
+            tests/test_onboarding_connections.py tests/test_telegram_pairing.py tests/test_telegram_settings.py \
+            tests/test_skill_uninstall_tombstone.py tests/test_onboarding_complete_endpoint.py \
+            tests/test_builtin_skill_source.py::test_a_bundled_skill_payload_changes_only_with_its_version \
+            tests/test_contracts.py tests/test_gateway_parity.py tests/test_docs_sync.py tests/test_generated_inventories.py \
+            tests/test_domain_manifest.py tests/test_domain_report.py tests/test_architecture_facts.py
+      - name: Check size against the contribution base and run the two wizard unit modules
+        if: ${{ !cancelled() && (steps.functional.outcome == 'success' || steps.functional.outcome == 'failure') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/size" --timeout 350 -- \
+            env OURO_SIZE_RATCHET_BASE_REF="$PRODUCT_BASE" "$(command -v python)" -m pytest -q -o addopts= --tb=short -m size_ratchet \
+            --junitxml="$RUNNER_TEMP/size.xml" tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/node-checks" --timeout 150 -- \
+            "$GITHUB_WORKSPACE/node-standalone/bin/node" --test --test-concurrency=1 web/tests/onboarding_completion_attempt.test.js web/tests/onboarding_starter_skills.test.js
+      - name: Check only source reselection and the adjacent catalog refresh
+        if: ${{ !cancelled() && (steps.functional.outcome == 'success' || steps.functional.outcome == 'failure') }}
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -euo pipefail
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/raw" --timeout 450 -- \
+            env OUROBOROS_RUN_UI_SMOKE=1 PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH" PLAYWRIGHT_NODEJS_PATH="$PLAYWRIGHT_NODEJS_PATH" OUROBOROS_UI_EVIDENCE_DIR="$RUNNER_TEMP/results/screens" \
+            "$(command -v python)" -m pytest -q -o addopts= --tb=short \
+            tests/test_onboarding_starter_skills_browser.py \
+            -k 'test_a_tick_whose_source_changed_is_asked_again_and_the_rest_of_the_draft_stays or (test_the_hub_arrives_on_the_step_keeping_ticks_focus_and_place and 1280 and light)' \
+            --junitxml="$RUNNER_TEMP/cases.xml"
+      - name: Reconcile the six cases and eight screen captures
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, xml.etree.ElementTree as ET
+          from pathlib import Path
+          r = Path(os.environ['RUNNER_TEMP'])
+          for name in ('functional', 'size'):
+              p = r / (name + '.xml')
+              if p.is_file():
+                  rows = ET.parse(p).getroot().findall('.//testcase')
+                  facts = [{'module': c.get('classname'), 'name': c.get('name'), 'status': next((k for k in ('failure','error','skipped') if c.find(k) is not None), 'passed')} for c in rows]
+                  (r / 'results' / (name + '.json')).write_text(json.dumps(facts, indent=1) + '\n')
+          cases = ET.parse(r / 'cases.xml').getroot().findall('.//testcase')
+          actual = {c.attrib['name']: ('passed' if all(c.find(k) is None for k in ('failure','skipped','error')) else 'did not pass') for c in cases}
+          (r / 'results/cases.json').write_text(json.dumps(actual, indent=2) + '\n')
+          names = {p.name for p in (r / 'results/screens').glob('*.png') if p.is_file() and p.stat().st_size > 0}
+          expected = {f'skills-step-recheck-{en}-{w}.png' for en in ('chromium','webkit') for w in (1360,390)} | {f'skills-{en}-1280-light-{state}.png' for en in ('chromium','webkit') for state in ('reading','ready')}
+          assert len(cases) == len(actual) == 6 and set(actual.values()) == {'passed'}, actual
+          assert names == expected, (sorted(expected - names), sorted(names - expected))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: starter-choices-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/results/identity.txt
+            ${{ runner.temp }}/results/cases.json
+            ${{ runner.temp }}/results/functional.json
+            ${{ runner.temp }}/results/size.json
+            ${{ runner.temp }}/results/screens/skills-*.png
+          if-no-files-found: error
+          retention-days: 7
