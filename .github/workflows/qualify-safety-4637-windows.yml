@@ -1,0 +1,75 @@
+name: Safety qualification on Windows
+on:
+  push:
+    branches: ['qualification/safety-4637-6923ceb5e3bc']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Bind the test to the product, not the qualification commit
+        shell: pwsh
+        run: |
+          git switch --detach 'HEAD^1'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0 -or $tree -ne '6923ceb5e3bc975019cd150be2e230595a9988ed') { throw 'Unexpected product tree' }
+          Write-Output "Tested product tree: $tree"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+      - name: Check source size budgets against the product base
+        shell: pwsh
+        run: |
+          $python = (Get-Command python).Source
+          $setBase = "import os,subprocess,sys; os.environ['OURO_SIZE_RATCHET_BASE_REF']='6b72e362e2c2e5c41706d0841c39bd83ffd3368b'; sys.exit(subprocess.call([sys.executable,'-m','pytest',*sys.argv[1:]]))"
+          & $python -I -S scripts/safe_test.py --timeout 180 --temp-parent $env:RUNNER_TEMP --evidence-dir "$env:RUNNER_TEMP/size-checks" -- $python -c $setBase -q -o addopts= -p no:xdist -m size_ratchet tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py
+          exit $LASTEXITCODE
+      - name: Check local editing, foreground file policy and diagnostic output
+        shell: pwsh
+        run: |
+          $python = (Get-Command python).Source
+          $probe = 'tests/test_qualification_4637_native_calls.py'
+          if (Test-Path -LiteralPath $probe) { throw 'Qualification probe would overwrite a file' }
+          @'
+          import os
+          import sys
+          import pytest
+          from tests.test_settings_files import FILE_ARGS, KEY, _notes, _owner_home, local
+
+          @pytest.mark.parametrize('tool,args', [
+              ('run_command', {'cmd': [sys.executable, '--version']}),
+              ('run_script', {'interpreter': sys.executable, 'script': 'print(3)'}),
+              ('verify_and_record', {'contract_kind': 'explicit_command', 'check': [sys.executable, '--version']}),
+          ])
+          def test_supported_call_shape_on_real_windows(local, monkeypatch, tool, args):
+              assert os.name == 'nt' and sys.platform == 'win32'
+              registry, _, drive = local
+              def unexpected(*a, **kw):
+                  pytest.fail('Unsupported file selection must stop before this stage')
+              monkeypatch.setattr('ouroboros.safety.check_safety', unexpected)
+              monkeypatch.setattr('ouroboros.config.selection_settings', unexpected)
+              result = registry.execute_result(tool, {**args, **FILE_ARGS})
+              assert (result.status, result.code) == ('unavailable', 'CAPABILITY_UNAVAILABLE'), result.text
+              assert 'SECRET_FILES_UNAVAILABLE' in result.text and KEY not in result.text
+              assert result.meta['process_not_started'] and result.meta['operation_outcome'] == 'completed_no_effect'
+              assert not _owner_home(drive).exists() and not _notes(drive)
+          '@ | Set-Content -LiteralPath $probe -Encoding utf8
+          $cases = @(
+            'tests/test_safety_gates.py::test_writes_through_the_users_own_spelling_and_runtime_data'
+            'tests/test_safety_gates.py::test_node_build_manifest_routes_to_supervisor'
+            'tests/test_safety_gates.py::test_settings_files_are_offered_only_by_the_foreground_process_tools'
+            'tests/test_settings_files.py::test_a_call_that_cannot_run_is_refused_before_a_model_or_a_setting_is_read'
+            'tests/test_settings_files.py::test_unsupported_target_or_access_refuses_before_writing[windows]'
+            'tests/test_safety_call_masking.py'
+            'tests/test_tool_output_source_retention.py::test_verify_masks_an_ambiguous_join_before_receipt_reply_and_retention'
+            $probe
+          )
+          & $python -I -S scripts/safe_test.py --timeout 240 --temp-parent $env:RUNNER_TEMP --evidence-dir "$env:RUNNER_TEMP/safety-checks" -- $python -m pytest -v -o addopts= -p no:xdist @cases
+          exit $LASTEXITCODE
