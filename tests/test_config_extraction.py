@@ -151,6 +151,9 @@ _ADDED_OWNERS = {
     "send_processing_options": model_slots,
     "processing_on_target": model_slots,
     "moved_send_processing_options": model_slots,
+    # The role whose work one send serves: a fallback row's is the work's own binding, so the built-in lane's
+    # template switch and a fresh start's count follow the work, not the fallback slot (context_fit, llm_local).
+    "served_work_role": model_slots,
     "normalize_processing_preference": model_slots,
     "resolve_processing_preference": model_slots,
     # Main and call tiers, including Ultrafast, and their /api/state projection.
