@@ -514,7 +514,7 @@ def _rebind_context_fit_plan(
         None,  # canonical evidence root (one observation store)
         str(getattr(evidence, "route_fp", "") or ""), str(route.get("model") or model),
         min(estimate_context_prompt_tokens(plan.reproject_transcript(fit_rows, mode), schemas, **shape), window.usable or math.inf),
-        view_kind=plan.view_kind, provider=shape["provider"], sample=previous.cold_sample, effort=shape["reasoning_effort"]), None  # at the size that can be sent
+        view_kind=plan.view_kind, sample=previous.cold_sample, effort=shape["reasoning_effort"]), None  # at the size that can be sent
     if anchor is not None and route_window_kwargs(evidence)["window_basis"] != "estimator":  # that stays raw, as in a round
         ratio, carried = anchor.view_terms(estimate_context_prompt_tokens(  # the view sized below, not the one last shown
             plan.reproject_transcript(fit_rows, mode), schemas, **shape))

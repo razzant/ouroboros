@@ -131,57 +131,6 @@ def messages_carry_native_images(messages: Any) -> bool:
     return False
 
 
-#: The built-in lane's usage model (``llm_local``): the bucket its settled witnesses take (``observe_token_density``).
-#: A local route still carries the configured cloud model's name, whose bucket a review or Claudexor Main reads.
-LOCAL_DENSITY_MODEL = "local-model"
-#: The views whose density this branch leaves exactly as the development branch reads and files it (owner 02.12, Astra
-#: r19-r21): an own wake. No local-lane bucket (``density_model``), no cold sample (``cold_start_witness``) and no
-#: local-route exclusion (``capability_evidence._main_density_witnesses``): its witnesses go under the configured
-#: model's name, and are read there by route, then by that model's bucket, then its family estimate.
-TARGET_DENSITY_VIEWS = frozenset({"own_wake"})
-
-
-def density_model(provider: Any, model: Any, view_kind: Any = "") -> str:
-    """The witness bucket a route's density is recorded and resolved in: the local lane's own, else the model's; a
-    ``TARGET_DENSITY_VIEWS`` view's is always the model's (Astra r20: a cold local wake under a Claude name priced
-    its start at 1.0 and sent nothing where 4 / 2.7 sends the pointer; r21: one filed in the lane's was lost)."""
-    local = str(provider or "") == "local" and view_kind not in TARGET_DENSITY_VIEWS
-    return LOCAL_DENSITY_MODEL if local else str(model or "")
-
-
-def local_twin_fps(model: Any) -> frozenset:
-    """The fingerprints a local Main serving under ``model``'s name, or under the configured Main's, has, as
-    ``_active_main_route`` builds that route: provider ``local``, the name, its capability endpoint, no options. An
-    older release filed their density in that name's bucket; the lane's own row beside one may be gone (r6). Each name
-    bare and with its " (local)" suffix, with its endpoint and without one (another connection setting since)."""
-    from ouroboros.capability_evidence import route_fingerprint
-    from ouroboros.provider_models import capability_base_url
-    from ouroboros.settings_integrity import runtime_setting
-
-    try:
-        configured = str(runtime_setting("OUROBOROS_MODEL", "") or "").strip()
-    except Exception:  # an unreadable settings view: the asked name's alone
-        configured = ""
-    fps = set()
-    for name in {str(model or "").strip(), configured} - {""}:
-        for spelled in (name.removesuffix(" (local)"), name.removesuffix(" (local)") + " (local)"):
-            try:
-                endpoints = {"", capability_base_url(spelled)}
-            except Exception:  # an unreadable connection: the fingerprint without an endpoint
-                endpoints = {""}
-            fps |= {route_fingerprint(provider="local", base_url=url, model=spelled) for url in endpoints}
-    return frozenset(fps)
-
-
-def local_route_fps(store: Dict[str, Any], model_id: Any) -> frozenset:
-    """Local routes' fingerprints: those the built-in lane's own bucket holds and a local Main's under ``model_id``'s
-    or the configured name (``local_twin_fps``). Their rows that an older release filed under the configured cloud or
-    Claudexor model's name measured the local tokenizer, never that model's, with or without the lane's row beside."""
-    entry = store.get(LOCAL_DENSITY_MODEL)
-    return local_twin_fps(model_id) | frozenset(str(pair.get("route_fp")) for pair in (
-        entry.get("pairs") or [] if isinstance(entry, dict) else []) if isinstance(pair, dict) and pair.get("route_fp"))
-
-
 def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, local: Any = None,
                        sendable: Optional[int] = None) -> Optional[Tuple[str, str, int, float, str]]:
     """A cold local start's private count of what it sends: ``(route_fp, view_kind, size, density, effort)``, or None.
@@ -191,14 +140,13 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     as the development branch does (r36b, four reviewers of four): a Max or Low start (a count of a dense uncut
     request priced, and lowered, a folded view of another make-up), a restored one (``ContextCore.held_note_resume``,
     the mark of a cold return, held notes or none: it sends its saved dialogue, which a fresh sample cannot measure)
-    and an own wake (it plans on the density its route has accumulated, else its model's estimate, ``density_model``;
-    owner 02.12; Astra r19: a sample's density priced the wake's whole request of another make-up).
+    and an own wake (it plans on the density its route has accumulated, else its model's estimate; owner 02.12;
+    Astra r19: a sample's density priced the wake's whole request of another make-up).
     ``local`` is a start's ``(route, forms, usable)``: ``forms.rows(mode, texts)`` renders its uncut request in a
     mode (``texts``: the story and room the memory view stands in, one-letter markers without), ``forms.schemas(mode)``
     its tools, ``forms.core`` its capture, ``forms.preferred`` and ``forms.effort`` its mode and effort; ``sendable``
-    the size the start's density then multiplies. A local route's density is the built-in lane's own, never the
-    configured cloud model's. With no fresh witness at that size the instance counts, once and without generating,
-    the Nano request with its story and room up to ``sendable``. The count is this start's own fact, kept on
+    the size the start's density then multiplies. With no fresh witness at that size the instance counts, once and
+    without generating, the Nano request with its story and room up to ``sendable``. The count is this start's own fact, kept on
     ``forms.cold_sample`` and carried by its plan to its first send while that is the request it measured
     (``own_count``: its route and effort); no other start reads it (council 04.12, four of four: r31-r34 found a
     count of a request the send did not carry reaching a second start through the shared store). Only a send's own
@@ -211,12 +159,12 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     route, forms, usable = local or ({}, None, None)
     # The owner's Nano: the rule of a send's ``owner_nano`` profile (``loop_model_call._main_context_profile``) and of
     # ``context_fit._wire_room``, ``context_input_selection.rescued_start``, ``memory_floor.counterfactual_starts``.
-    if (str((route or {}).get("provider") or "") != "local" or view_kind in TARGET_DENSITY_VIEWS
+    if (str((route or {}).get("provider") or "") != "local" or view_kind == "own_wake"
             or forms.preferred != "nano" or forms.core.held_note_resume is not None):
         return None
     try:
         with calibration():
-            return _count_cold_start(root, route_fp, view_kind, forms, usable, sendable)
+            return _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable)
     except Exception:  # a count is advice: the start keeps its estimate
         return None
 
@@ -227,63 +175,27 @@ def own_count(sample: Any, route_fp: Any, effort: Any) -> Any:
     return sample if sample and (sample[0], sample[4]) == (route_fp, effort) else None
 
 
-def start_density(root: Any, route_fp: str, provider: Any, model: Any, view_kind: Any, size: Optional[int],
-                  sample: Any = None, effort: Any = "", plan: bool = False) -> Tuple[float, str]:
-    """A request's density at ``size``: the newest comparable witness its bucket (``density_model``) holds, else its
-    start's own private count where it is that request's (``own_count``), for this view at a comparable size, else the
-    cold estimate of the family the route's model names, as the development branch reads it for a local route under
-    a cloud name (Astra, council 04.12), never another route's measurement."""
-    from ouroboros.capability_evidence import _SUBAGENT_TREE_VIEWS, cold_family_density, resolve_main_token_density, route_receipts
+def start_density(root: Any, route_fp: str, model: Any, view_kind: Any, size: Optional[int],
+                  sample: Any = None, effort: Any = "") -> Tuple[float, str]:
+    """A request's density at ``size``: the comparable witness ``capability_evidence.resolve_main_token_density``
+    reads for this route and view, else its start's own private count where it is that request's (``own_count``),
+    for this view at a comparable size, else that resolver's cold estimate."""
+    from ouroboros.capability_evidence import resolve_main_token_density
 
-    own = bool(view_kind) and density_model(provider, "", view_kind) == LOCAL_DENSITY_MODEL  # its provider's (r40)
-    if own and (mine := route_receipts(root, route_fp, {view_kind}, size)):
-        return mine[0], "fresh_route_usage"  # an ordinary local Main's own receipts first (r39)
-    # A local child takes its parent's turn only to plan: here that turn went out whole, of another make-up (r40b)
-    parent = own and view_kind in _SUBAGENT_TREE_VIEWS and (route_receipts(root, route_fp, {"owner_turn"}, size) if plan else None)
-    resolved = resolve_main_token_density(root, route_fp, density_model(provider, model, view_kind),
-                                          estimate_tokens=size, view_kind=view_kind, parent_receipt=parent and parent[0])
-    if resolved[1] != "cold_estimate":
-        return resolved
-    if (own := own_count(sample, route_fp, effort)) and own[1] == view_kind and size and size / 2 <= own[2] <= size * 2:
+    observed = resolve_main_token_density(root, route_fp, model, estimate_tokens=size, view_kind=view_kind)
+    if (observed[1] == "cold_estimate" and (own := own_count(sample, route_fp, effort)) and own[1] == view_kind
+            and size and size / 2 <= own[2] <= size * 2):
         return float(own[3]), "fresh_route_usage"
-    return cold_family_density(model), "cold_estimate"
+    return observed
 
 
-def file_route_receipt(data: Dict[str, Any], bucket: str, row: Dict[str, Any]) -> bool:
-    """In the lane's write (``record_token_density``, one transaction): drop every local route's own rows past the TTL,
-    then empty routes; file an ordinary local Main's ``row`` under its route, per view its densest and four newest."""
-    from ouroboros.capability_evidence import (LOCAL_ROUTE_DENSITY, _TOKEN_DENSITY_MAX_PAIRS, _TOKEN_DENSITY_TTL_SEC,
-                                               _age_seconds, _density_of, _density_recency_key, _no_drift)
-    if bucket != LOCAL_DENSITY_MODEL:
-        return False
-    fresh = ((route, [r for r in rows if isinstance(r, dict)
-                      and _age_seconds(str(r.get("observed_at") or "")) < _TOKEN_DENSITY_TTL_SEC])
-             for route, rows in (data.get(LOCAL_ROUTE_DENSITY) or {}).items())
-    places = data[LOCAL_ROUTE_DENSITY] = {route: rows for route, rows in fresh if rows}
-    route, view = str(row.get("route_fp") or ""), str(row.get("view_kind") or "")
-    if route and view and view not in TARGET_DENSITY_VIEWS:
-        rows = [*places.get(route, []), dict(row)]
-        same = [r for r in rows if r.get("view_kind") == view]
-        last = max((r for r in same[:-1] if r.get("basis") == row.get("basis")), key=_density_recency_key, default=None)
-        if last and _no_drift(_density_of(row["prompt_chars"], row["prompt_tokens"]), row["prompt_chars"],  # own repeat
-                              _density_of(last["prompt_chars"], last["prompt_tokens"]), last["observed_at"], last["prompt_chars"]):
-            return False
-        densest = max(same, key=lambda r: (_density_of(r["prompt_chars"], r["prompt_tokens"]),
-                                           *_density_recency_key(r)))
-        newest = sorted((r for r in same if r is not densest), key=_density_recency_key, reverse=True)
-        places[route] = [*(r for r in rows if r.get("view_kind") != view), densest,
-                         *newest[:_TOKEN_DENSITY_MAX_PAIRS - 1]]
-        return True
-    return False
-
-
-def _count_cold_start(root, route_fp, view_kind, forms, usable, sendable):
+def _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable):
     from ouroboros.capability_evidence import _TOKEN_DENSITY_MIN_CHARS, _density_of
 
     if not route_fp or not sendable or sendable * 4 < _TOKEN_DENSITY_MIN_CHARS:
         return None  # an observation this small is never recorded, so every start would ask again
     known = getattr(forms, "cold_sample", None)
-    if start_density(root, route_fp, "local", "", view_kind, sendable, known, forms.effort, True)[1] != "cold_estimate":
+    if start_density(root, route_fp, model, view_kind, sendable, known, forms.effort)[1] != "cold_estimate":
         return known  # warm at the size the start consumes
     shown = []
 
@@ -830,7 +742,7 @@ def measure_main_fit(
     density, basis = ((1.0, "cold_estimate") if plan.window_basis == "estimator" else
                       (float(refused_density), "refused_input") if refused_density else
                      (float(anchor.density), "fresh_route_usage") if anchor is not None else
-                      start_density(canonical_evidence_root(), plan.route_fp, plan.provider, plan.model,  # its own count
+                      start_density(canonical_evidence_root(), plan.route_fp, plan.model,  # its own count
                                     plan.view_kind, raw_input, getattr(plan, "cold_sample", None), reasoning_effort))
     # The anchor carries its accepted U: a send's image preparation stays counted, never priced twice.
     price = anchor.measure if anchored else lambda raw: math.ceil(raw * density)

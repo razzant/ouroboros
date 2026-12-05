@@ -31,7 +31,7 @@ from ouroboros.context_measurement import (
     _frame_choices as _frame_choices, resolved_api_surface, cold_start_witness, start_density, own_count as own_count,
     StartToolPrice, start_schema_observer, counterfactual_start_shape as counterfactual_start_shape,
     UncapturedStartToolShape as UncapturedStartToolShape,
-    BOOK_NOTE_KEY, rebind_request_sizes, _physical_context_for_fit as _physical_context_for_fit, density_model as density_model,
+    BOOK_NOTE_KEY, rebind_request_sizes, _physical_context_for_fit as _physical_context_for_fit,
 )
 
 from ouroboros.context_layout import reference_doc_sections, whole_development_book
@@ -502,7 +502,7 @@ def _route_calibration_ratio(
     route_fp: str,
     model: str,
     estimate_tokens: Optional[int] = None,
-    *, view_kind: Optional[str] = "", local: Any = None, provider: str = "", sample: Any = None, effort: str = "",
+    *, view_kind: str = "", local: Any = None, sample: Any = None, effort: str = "",
 ) -> float:
     """Fresh comparable-input exact-route/model witness, never an orphan maximum. ``None`` reads the canonical host
     evidence root (one observation store); ``local``: a start's request forms, whose request a cold local route's
@@ -511,8 +511,7 @@ def _route_calibration_ratio(
         from ouroboros.capability_evidence import canonical_evidence_root
         root = drive_root if drive_root is not None else canonical_evidence_root()
         sample = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens) or sample
-        return float(start_density(root, route_fp, (local or ({},))[0].get("provider", provider), model, view_kind,
-                                   estimate_tokens, sample, effort, plan=True)[0])
+        return float(start_density(root, route_fp, model, view_kind, estimate_tokens, sample, effort)[0])
     except Exception:
         log.debug("Fresh route token calibration unavailable", exc_info=True)
         return 1.0

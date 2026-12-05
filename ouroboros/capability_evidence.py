@@ -532,7 +532,6 @@ _TOKEN_DENSITY_SANE_RANGE = (0.5, 4.0)
 # "raw"; this is the witness ``basis`` string, never the physical context's
 # ``measurement_basis`` literals.
 MAIN_DENSITY_BASIS = "bounded_proxy_v2"
-LOCAL_ROUTE_DENSITY = "local_route_density"
 
 # Review cold floor from the measured code-heavy pack; Main never consumes it.
 COLD_START_TOKEN_DENSITY = 1.65
@@ -570,12 +569,6 @@ def _density_of(prompt_chars: Any, prompt_tokens: Any) -> float:
     return density if low <= density <= high else 0.0
 
 
-def _no_drift(density: float, chars: Any, known: float, observed_at: Any, known_chars: Any) -> bool:
-    """The write throttle's repeat: a row of this route, basis and view, fresh, within the drift, of a comparable size."""
-    return (_age_seconds(str(observed_at or "")) < _TOKEN_DENSITY_FRESH_SEC and abs(density - known)
-            <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known and int(chars) / 2 <= int(known_chars) <= int(chars) * 2)
-
-
 def record_token_density(
     drive_root: Any,
     fingerprint: str,
@@ -606,8 +599,11 @@ def record_token_density(
     # upgraded store (final-lane finding, probe-reproduced).
     memo_key = f"{drive_root}\0{fp}\0{route}\0{basis}\0{view_kind}"
     memo = _DENSITY_MEMO.get(memo_key)
-    from ouroboros.context_measurement import LOCAL_DENSITY_MODEL, file_route_receipt  # its route's own five too (r39)
-    if (repeat := bool(memo) and _no_drift(density, prompt_chars, *memo)) and fp != LOCAL_DENSITY_MODEL:
+    if (
+        memo and _age_seconds(memo[1]) < _TOKEN_DENSITY_FRESH_SEC
+        and abs(density - memo[0]) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * memo[0]
+        and int(prompt_chars) / 2 <= memo[2] <= int(prompt_chars) * 2
+    ):
         return
     try:
         with _store_transaction(drive_root):
@@ -634,10 +630,14 @@ def record_token_density(
             known = _density_of(
                 (newest or {}).get("prompt_chars"), (newest or {}).get("prompt_tokens"),
             )
-            if not repeat and newest is not None and _no_drift(density, prompt_chars, known, newest.get("observed_at"),
-                                                               newest["prompt_chars"]):
+            if (
+                newest is not None
+                and _age_seconds(str(newest.get("observed_at") or "")) < _TOKEN_DENSITY_FRESH_SEC
+                and abs(density - known) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known
+                and int(prompt_chars) / 2 <= int(newest["prompt_chars"]) <= int(prompt_chars) * 2
+            ):
                 _DENSITY_MEMO[memo_key] = (known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]))
-                repeat = True
+                return
             observed_at = utc_now_iso()
             observation_seq = max(
                 (_density_observation_seq(pair) for pair in pairs), default=0,
@@ -652,11 +652,6 @@ def record_token_density(
                 "basis": str(basis or "raw"),
                 "view_kind": view_kind,
             })
-            filed = file_route_receipt(data, fp, pairs[-1])  # its route's own five too (r39), by its own repeat (r40)
-            if repeat:  # the lane's bucket decides as round 36
-                if filed:
-                    _save(drive_root, data)
-                return
             other_views = [pair for pair in pairs if str(pair.get("view_kind") or "") != view_kind]
             indexed_pairs = list(enumerate(pair for pair in pairs if str(pair.get("view_kind") or "") == view_kind))
             densest_index, densest = max(
@@ -737,25 +732,18 @@ _SUBAGENT_TREE_VIEWS = frozenset({"child", "nanny"})
 
 
 def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
-                            view_kind: Optional[str], *, include_parent_turn: bool = False) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
-    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of ``view_kind`` (plus ``owner_turn`` when ``include_parent_turn``; None:
-    any view of this exact route), of any size: ``(this exact route's, its model bucket's)``. Only a Claudexor model
-    has a bucket: its accounts share one engine, serializer and tokenizer; a local route's row in it is not one of them,
-    except for a view the development branch's rules read (``context_measurement.TARGET_DENSITY_VIEWS``)."""
-    from ouroboros.context_measurement import TARGET_DENSITY_VIEWS, local_route_fps
+                            view_kind: str, *, include_parent_turn: bool = False) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
+    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of ``view_kind`` (plus ``owner_turn`` when ``include_parent_turn``)."""
     route = str(route_fp or "").strip()
     allowed = {view_kind, "owner_turn"} if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
 
-    def same_view(item):  # None: any view of this exact route
-        return view_kind is None or str(item[0].get("view_kind") or "") in allowed
+    def same_view(item):
+        return str(item[0].get("view_kind") or "") in allowed
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
                    if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
-    local = (local_route_fps(store, model_id) if _engine_route(model_id) and view_kind not in TARGET_DENSITY_VIEWS
-             else frozenset())
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
-                   if _engine_route(model_id) and item[0].get("route_fp") and same_view(item)
-                   and str(item[0]["route_fp"]) not in local]
+                   if _engine_route(model_id) and item[0].get("route_fp") and same_view(item)]
     return route_pairs, model_pairs
 
 
@@ -773,18 +761,10 @@ def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, 
 
 def resolve_main_token_density(
     drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
-    view_kind: Optional[str] = "", parent_receipt: Any = 0.0,
+    view_kind: str = "",
 ) -> Tuple[float, str]:
-    """Newest comparable witness (0.5x..2x raw input) of this exact route and view, else the cold family estimate.
-
-    ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8): unclassified legacy rows never calibrate a
-    classified view; ``child``/``nanny`` fall back only to ``owner_turn``; ``None`` reads every view of the exact route
-    (a local route's Light calls, which write none of their own). A small helper cannot calibrate a large conversation.
-    A Claudexor model's accounts share one engine, serializer and tokenizer, and a witness is written under the account
-    that served while a start asks under the one advertised: without an exact-route witness the newest comparable one of
-    the same model bucket, view and basis serves (``fresh_model_usage``), a density estimate only, never a window or an
-    account's anchor.
-    """
+    """Newest comparable witness (0.5x..2x raw input) of this exact route/view, else cold estimate.
+    ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8); ``child``/``nanny`` fall back only to ``owner_turn``."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
 
@@ -798,9 +778,7 @@ def resolve_main_token_density(
                                     for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind))
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
-        if view_kind in _SUBAGENT_TREE_VIEWS and parent_receipt is not None:  # None: no parent's turn (r40b)
-            if parent_receipt:  # its local route's own (``context_measurement.start_density``, r40)
-                return parent_receipt, "fresh_route_usage"
+        if view_kind in _SUBAGENT_TREE_VIEWS:
             parent_route, parent_model = (
                 [item for item in pairs if comparable(item)]
                 for pairs in _main_density_witnesses(store, route_fp, model_id, "owner_turn")
@@ -812,24 +790,10 @@ def resolve_main_token_density(
             return newest(model_pairs), "fresh_model_usage"
     except Exception:
         pass
-    return cold_family_density(model_id), "cold_estimate"
-
-
-def route_receipts(drive_root: Any, route_fp: Any, views: Any, size: Optional[int] = None) -> List[float]:
-    """Densities, newest first, of the fresh ``MAIN_DENSITY_BASIS`` receipts a local route filed of ``views`` in its own
-    place (``LOCAL_ROUTE_DENSITY``), comparable at ``size`` as ``resolve_main_token_density`` compares (None: any)."""
-    rows = [r for r in (_read(drive_root).get(LOCAL_ROUTE_DENSITY) or {}).get(str(route_fp or ""), []) if
-            isinstance(r, dict) and r.get("view_kind") in views and r.get("basis") == MAIN_DENSITY_BASIS
-            and _age_seconds(str(r.get("observed_at") or "")) < _TOKEN_DENSITY_TTL_SEC
-            and (size is None or size / 2 <= int(r["prompt_chars"]) / 4 <= size * 2)]
-    return [_density_of(r["prompt_chars"], r["prompt_tokens"]) for r in sorted(rows, key=_density_recency_key, reverse=True)]
-
-
-def cold_family_density(model_id: Any) -> float:
-    """The cold estimate of the tokenizer family ``model_id`` names (audit D8), never a per-model window table."""
+    # Empirical tokenizer classes (audit D8), never a per-model window table.
     from ouroboros.provider_models import parse_model_route
     native = parse_model_route(str(model_id).lower(), use_local=False).model
-    return 4 / 2.7 if "claude" in native else 1.0
+    return (4 / 2.7 if "claude" in native else 1.0), "cold_estimate"
 
 
 def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float, str]:
@@ -857,7 +821,9 @@ def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float,
     return COLD_START_TOKEN_DENSITY, "cold_conservative"
 
 
-resolve_token_density = resolve_review_token_density  # the older name extensions import (#4528 r15, Astra r14)
+def resolve_token_density(drive_root: Any, model_id: str) -> Tuple[float, str]:
+    """Compatibility alias for the conservative review reducer."""
+    return resolve_review_token_density(drive_root, model_id)
 
 
 # --- Owner acknowledgement (asserted) -----------------------------------------
