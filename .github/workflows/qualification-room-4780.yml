@@ -1,0 +1,254 @@
+# One-off verification branch only; not part of the product PR.
+# Includes the Python contract floor and all flat UI static witnesses; nine authored Node homes remain a targeted set.
+# One job for the whole delta of #4780. It replaces the three earlier proposals (targeted, its fourth revision and the
+# settlement supplement) and drops only what tested the deleted ordinary-send protocol.
+# Before pushing, the integrator writes PRODUCT_TREE (the product commit's tree) and BASE_SHA (the pull request's base
+# commit) below. The branch's HEAD must be the product commit plus this one file, at WORKFLOW_FILE.
+name: Room model 4780 qualification
+on:
+  push:
+    branches: ['verify/room-model-4780']
+permissions:
+  contents: read
+env:
+  PRODUCT_TREE: '814277867b0a9a2aa70c869c5dec7a7cfee4b586'
+  BASE_SHA: 'e7b55849b97ed2523501c6fe0bfbe36dd304f3b3'
+  WORKFLOW_FILE: .github/workflows/qualification-room-4780.yml
+defaults:
+  run:
+    shell: bash
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: The tested tree is the product tree plus this file only
+        id: tree
+        run: |
+          set -euo pipefail
+          hex40='^[0-9a-f]{40}$'
+          [[ "$PRODUCT_TREE" =~ $hex40 ]] || { echo "::error::PRODUCT_TREE is not a 40-hex tree id"; exit 1; }
+          [[ "$BASE_SHA" =~ $hex40 ]] || { echo "::error::BASE_SHA is not a 40-hex commit id"; exit 1; }
+          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 2 ] || { echo "::error::HEAD must have one parent"; exit 1; }
+          added="$(git diff --no-renames --name-status HEAD^ HEAD)"
+          if [ "$added" != "$(printf 'A\t%s' "$WORKFLOW_FILE")" ]; then
+            echo "::error::HEAD must add only $WORKFLOW_FILE"; printf '%s\n' "$added"; exit 1
+          fi
+          tested="$(git rev-parse 'HEAD^^{tree}')"
+          [ "$tested" = "$PRODUCT_TREE" ] || { echo "::error::HEAD^ tree $tested is not PRODUCT_TREE"; exit 1; }
+          git merge-base --is-ancestor "$BASE_SHA" HEAD^ || { echo "::error::BASE_SHA is not an ancestor of HEAD^"; exit 1; }
+          printf 'product tree %s\nproduct commit %s\nbase %s\n' "$tested" "$(git rev-parse HEAD^)" "$BASE_SHA" \
+            >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      # Python runs before the browser toolchain lands in the workspace (node-standalone/).
+      - name: Domains, lint, contracts, docs, source inventories and the size lane
+        id: cheap
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 40
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/room-4780"
+          status=0
+          python scripts/check_domains.py || status=1
+          # The release's F-rule lint gate (ci.yml "Lint"), over the whole tree as there.
+          python -m ruff check --no-cache . --select F || status=1
+          python -I -S scripts/safe_test.py --timeout 1500 --evidence-dir "$out/raw/cheap" \
+            -- python -m pytest -q -o addopts="" --timeout=300 \
+            tests/test_docs_sync.py tests/test_domain_manifest.py tests/test_domain_report.py \
+            tests/test_architecture_facts.py tests/test_generated_inventories.py \
+            tests/test_persistence_inventory.py tests/test_persistence_lifetimes.py \
+            tests/test_remote_recipients_contract.py tests/test_tool_description_schemas.py \
+            tests/test_client_contract_doc.py tests/test_contracts.py tests/test_gateway_parity.py \
+            tests/test_gateway_ingress_schema.py tests/test_cancel_protocol_inventory_s6.py \
+            tests/test_dialogue_threads_once.py \
+            tests/test_appearance_static.py tests/test_available_subagents_ui_static.py tests/test_chat_lazy_rows_static.py \
+            tests/test_design_quantities_static.py tests/test_design_system_css_static.py tests/test_floating_material_static.py \
+            tests/test_hermetic_data_root.py tests/test_mcp_ui_static.py tests/test_modal_surfaces_static.py \
+            tests/test_motion_static.py tests/test_packaging_sync.py tests/test_page_chrome_static.py \
+            tests/test_pages_registry_static.py tests/test_preflight_process_containment.py tests/test_process_custody.py \
+            tests/test_safety_policy.py tests/test_settings_addresses_static.py tests/test_settings_zero_survives_static.py \
+            tests/test_shell_layout_static.py tests/test_shell_tokens_static.py tests/test_smoke.py \
+            tests/test_status_marks_static.py tests/test_web_dialogs_static.py tests/test_web_source_picker_static.py \
+            tests/test_web_typography_static.py tests/test_widgets_ui_static.py tests/test_words_glossary_static.py \
+            --ci-evidence-dir="$out/proof/cheap" || status=1
+          # The size lane as the product's pull request meets it (ci.yml "size-ratchet lane"): its base, the binding
+          # book mode, and one change measured (a push to this branch would skip the pairwise book rule).
+          GITHUB_EVENT_NAME=pull_request OURO_SIZE_RATCHET_BASE_REF="$BASE_SHA" OURO_BOOK_GROWTH_MODE=block \
+            python -m pytest tests/ -m size_ratchet -q --tb=short --ci-evidence-dir="$out/proof/size" || status=1
+          exit "$status"
+      # A room's own model, the acceptance of new work, the lead a work starts with, and the message custody they keep.
+      - name: Room model, new work and message custody
+        id: composition
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 30
+        run: >-
+          python -I -S scripts/safe_test.py --timeout 1680
+          --evidence-dir "${{ runner.temp }}/room-4780/raw/python"
+          -- python -m pytest -q -o addopts="" --timeout=180
+          tests/test_chat_model_choice.py tests/test_new_work_choice.py
+          tests/test_promote_event_transport.py tests/test_owner_model_custody.py
+          tests/test_remote_recipients.py tests/test_v6590_projects_entry.py tests/test_control_models.py
+          tests/test_new_work_intent.py tests/test_work_lead.py tests/test_working_checkpoint.py
+          tests/test_routing_receipts_wave1.py tests/test_openai_chat_custom_contract.py
+          tests/test_processing_tier_choice.py tests/test_conversation_lane_saved_turn_restore.py
+          tests/test_chat_references.py tests/test_ingress_undispatched_boundary.py tests/test_message_ingress_index.py
+          --ci-evidence-dir="${{ runner.temp }}/room-4780/proof/python"
+      # A new room's settings are read before its Git, clone or folder.
+      - name: Homes of the two doors that create a room
+        id: doors
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 30
+        run: >-
+          python -I -S scripts/safe_test.py --timeout 1680
+          --evidence-dir "${{ runner.temp }}/room-4780/raw/doors"
+          -- python -m pytest -q -o addopts="" --timeout=180
+          tests/test_project_folder.py tests/test_project_http_custody.py tests/test_projects_plain_admission.py
+          tests/test_projects_v6640.py tests/test_promote_chat_flow.py tests/test_project_protocol_closure.py
+          tests/test_project_semantic_admission.py tests/test_project_admission_repair.py
+          tests/test_presence_private_start.py tests/test_state_authority.py
+          --ci-evidence-dir="${{ runner.temp }}/room-4780/proof/doors"
+      # "Turn into project" is the third door: the same read, before the work's naming.
+      - name: Homes of the door that turns a work into a room
+        id: conversion
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 30
+        run: >-
+          python -I -S scripts/safe_test.py --timeout 1680
+          --evidence-dir "${{ runner.temp }}/room-4780/raw/conversion"
+          -- python -m pytest -q -o addopts="" --timeout=180
+          tests/test_one_work_placement.py tests/test_work_placement_races.py
+          tests/test_project_conversion_continue_family.py tests/test_project_conversion_rehome.py
+          tests/test_project_lease_ui_conversion.py tests/test_queue_lock_io_inventory.py
+          tests/test_project_admission_integration.py tests/test_task_room_rule.py
+          tests/test_ui_historical_outcomes.py tests/test_continue_converted_room.py tests/test_store_bindings.py
+          --ci-evidence-dir="${{ runner.temp }}/room-4780/proof/conversion"
+      # The changed wait and its words, also after an unknown answer and in a forced final answer; then the other readers.
+      - name: Wait homes and consumers of the changed readers
+        id: consumers
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 30
+        run: >-
+          python -I -S scripts/safe_test.py --timeout 1680
+          --evidence-dir "${{ runner.temp }}/room-4780/raw/consumers"
+          -- python -m pytest -q -o addopts="" --timeout=180
+          tests/test_loop_transport_wait.py tests/test_loop_transport_wait_interactive.py
+          tests/test_transport_unknown_continuation.py tests/test_unknown_fallback_first.py
+          tests/test_delivery_forced_finalization.py tests/test_forced_model_binding.py
+          tests/test_provider_terminal_notice.py tests/test_provider_unknown_terminal_text.py
+          tests/test_claudexor_engine_wait_first.py tests/test_capacity_narration.py
+          tests/test_consciousness_observe_dispatch.py tests/test_cost_cap_dialogue.py tests/test_owner_words_carried.py
+          tests/test_promote_admission_pending.py tests/test_task_settings_snapshot.py tests/test_work_cost_cap.py
+          tests/test_project_surface_admission.py tests/test_subagents_mode_messages.py
+          tests/test_scheduled_subagents_auto.py
+          --ci-evidence-dir="${{ runner.temp }}/room-4780/proof/consumers"
+      - name: Install locked browser toolchain
+        id: browsers
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 70
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      # As ui-browser.yml "Let Chromium's sandbox start on this runner".
+      - name: Let Chromium's sandbox start on this runner
+        id: chromium_sandbox
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Changed Node suites, their message-custody neighbours and the browser no-undef gate
+        id: node
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 8
+        run: >-
+          python -I -S scripts/safe_test.py --timeout 420
+          --evidence-dir "${{ runner.temp }}/room-4780/raw/node"
+          -- ./node-standalone/bin/node --test
+          web/tests/composer_model.test.js web/tests/composer.test.js
+          web/tests/card_model.test.js web/tests/model_list.test.js
+          web/tests/owner_input_saved.test.js web/tests/chat_send_custody.test.js
+          web/tests/chat_addressing_card.test.js web/tests/chat_activity_block.test.js
+          web/tests/no_undef.test.js
+      - name: Selected browser scenarios, sequentially
+        id: ui
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' && steps.chromium_sandbox.outcome == 'success' }}
+        timeout-minutes: 80
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          OUROBOROS_UI_EVIDENCE_DIR: ${{ runner.temp }}/room-4780/frames
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/room-4780"
+          mkdir -p "$out/private"
+          # The one list of selected cases: pytest runs it and the next step checks the JUnit against it.
+          cat > "$out/private/browser-nodes.txt" <<'NODES'
+          tests/test_new_work_browser.py::test_a_pick_is_read_against_the_saved_model_and_plain_words_reach_the_running_work[chromium]
+          tests/test_new_work_browser.py::test_a_pick_is_read_against_the_saved_model_and_plain_words_reach_the_running_work[webkit]
+          tests/test_new_work_browser.py::test_a_room_keeps_its_first_model_until_it_follows_main[chromium]
+          tests/test_new_work_browser.py::test_a_room_keeps_its_first_model_until_it_follows_main[webkit]
+          tests/test_new_work_browser.py::test_a_remembered_model_starts_new_work_and_two_windows_never_send_on_a_stale_pick
+          tests/test_chat_model_wire_browser.py::test_a_rooms_model_mains_write_and_a_queued_works_model_reach_the_provider
+          tests/test_model_sheet_browser.py::test_a_pin_reaches_every_window_survives_a_reload_and_chooses_nothing[chromium]
+          tests/test_model_sheet_browser.py::test_a_pin_reaches_every_window_survives_a_reload_and_chooses_nothing[webkit]
+          tests/test_model_sheet_browser.py::test_the_main_chat_a_finger_and_the_keyboard[chromium]
+          tests/test_model_sheet_browser.py::test_the_main_chat_a_finger_and_the_keyboard[webkit]
+          tests/test_model_sheet_browser.py::test_unavailable_inherited_ultrafast_can_be_left_by_keyboard
+          tests/test_model_choice_browser.py::test_a_rooms_sheet_at_the_narrow_widths_on_its_own_model_and_following_main
+          tests/test_model_choice_browser.py::test_model_choice_on_the_real_server
+          tests/test_card_model_browser.py::test_a_works_model_on_its_card_the_fallback_and_a_changed_main[chromium]
+          tests/test_card_model_browser.py::test_a_works_model_on_its_card_the_fallback_and_a_changed_main[webkit]
+          tests/test_card_model_browser.py::test_the_route_a_work_is_on_on_a_server_engine_asks_its_own_confirmation_on_its_card[chromium]
+          tests/test_card_model_browser.py::test_the_route_a_work_is_on_on_a_server_engine_asks_its_own_confirmation_on_its_card[webkit]
+          NODES
+          mapfile -t nodes < "$out/private/browser-nodes.txt"
+          python -I -S scripts/safe_test.py --timeout 4500 --evidence-dir "$out/raw/browser" \
+            -- python -m pytest -vv -o addopts="" -m ui_browser --timeout=840 "${nodes[@]}" \
+            --junitxml="$out/private/browser.xml" --ci-evidence-dir="$out/proof/browser"
+      - name: Every selected browser case ran and passed, and nothing else
+        if: ${{ !cancelled() && steps.ui.outcome == 'success' }}
+        env:
+          NODES: ${{ runner.temp }}/room-4780/private/browser-nodes.txt
+          JUNIT: ${{ runner.temp }}/room-4780/private/browser.xml
+        run: |
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          wanted = set()
+          for line in open(os.environ['NODES'], encoding='utf-8'):
+              if line.strip():
+                  path, name = line.strip().split('::', 1)
+                  wanted.add((path[:-3].replace('/', '.'), name))
+          cases = ET.parse(os.environ['JUNIT']).getroot().findall('.//testcase')
+          seen = [(c.get('classname'), c.get('name')) for c in cases]
+          assert len(seen) == len(wanted) == len(set(seen)), (len(seen), len(wanted))
+          assert set(seen) == wanted, sorted(set(seen) ^ wanted)
+          bad = [c.get('name') for c in cases if any(c.find(t) is not None for t in ('skipped', 'failure', 'error'))]
+          assert not bad, bad
+          print(f'All {len(wanted)} selected browser cases executed and passed')
+          PY
+      - name: Export declared diagnostics only
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: >-
+          python -m ouroboros.test_evidence export-diagnostics
+          "${{ runner.temp }}/room-4780/raw"
+          "${{ runner.temp }}/room-4780/diagnostics"
+      - name: Upload proof and synthetic screenshots
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: room-model-4780-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/room-4780/proof/
+            ${{ runner.temp }}/room-4780/frames/
+            ${{ runner.temp }}/room-4780/diagnostics/
+          retention-days: 30
+          if-no-files-found: error
