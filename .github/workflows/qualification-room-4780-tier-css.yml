@@ -4,13 +4,14 @@
 # press's hit test and its release. The candidate fix is one CSS token (`.model-tier-sizer { display: contents }`).
 #   - origin: one identical short probe of the Main chat's first Fast press on BASE_SHA and on the product tree
 #     (the consumer's click timing; geometry at the pointer's arrival before any preview, at each pointer event of
-#     the real click, after; the real click and its POST);
+#     the real click, after; the real click and its POST). The product tree's probe ran in run 47477830608 attempt 1
+#     (chromium passed, webkit failed its assertion) and is not rerun: this run has the other nine cases;
 #   - fix: the same probe, the unchanged consumer case in both engines and the nearest room/card tier path in both
 #     engines, on the product tree plus the CSS patch;
 #   - control: the patch reverted in the same tree, its bytes proved equal to the product's, the WebKit probe again.
 # No product suite, size lane or Node step runs here. Every case runs sequentially on one runner.
-# HEAD must be the product commit (tree PRODUCT_TREE) plus one commit that adds exactly WORKFLOW_FILE, PROBE_FILE and
-# PATCH_FILE with the pinned SHA-256 values below.
+# HEAD must descend from PRODUCT_SHA (tree PRODUCT_TREE) through commits that touch only WORKFLOW_FILE, PROBE_FILE and
+# PATCH_FILE and together add exactly those three files, the probe and the patch with the pinned SHA-256 values below.
 name: Room model 4780 tier CSS hypothesis
 on:
   push:
@@ -18,6 +19,7 @@ on:
 permissions:
   contents: read
 env:
+  PRODUCT_SHA: '3b6e509f88f95cec03871d21a3c072ab0153fb94'
   PRODUCT_TREE: '00be50158944f904f7361b4277e80f3b25fcff97'
   BASE_SHA: 'e7b55849b97ed2523501c6fe0bfbe36dd304f3b3'
   STYLE_BLOB: 'db6b16a1bb01e5c1094f1b97e3a2d8f2dff83653'      # web/style.css in BASE_SHA and in the product tree
@@ -38,27 +40,34 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      - name: HEAD is the product tree plus this recipe's three files
+      - name: HEAD is the product commit plus this recipe's three files
         run: |
           set -euo pipefail
-          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 2 ] || { echo "::error::HEAD must have one parent"; exit 1; }
-          changed="$(git diff --no-renames --name-status HEAD^ HEAD | sort)"
+          [ "$(git rev-parse "$PRODUCT_SHA^{tree}")" = "$PRODUCT_TREE" ] || { echo "::error::PRODUCT_SHA's tree is not PRODUCT_TREE"; exit 1; }
+          git merge-base --is-ancestor "$PRODUCT_SHA" HEAD || { echo "::error::PRODUCT_SHA is not an ancestor of HEAD"; exit 1; }
+          [ -z "$(git rev-list --merges "$PRODUCT_SHA..HEAD")" ] || { echo "::error::a merge lies between PRODUCT_SHA and HEAD"; exit 1; }
+          paths="$(printf '%s\n%s\n%s\n' "$WORKFLOW_FILE" "$PROBE_FILE" "$PATCH_FILE" | sort)"
+          touched="$(git log --format= --name-only --no-renames "$PRODUCT_SHA..HEAD" | sed '/^$/d' | sort -u)"
+          [ "$touched" = "$paths" ] || { echo "::error::a commit after PRODUCT_SHA touches more than the recipe's three files"; printf '%s\n' "$touched"; exit 1; }
+          changed="$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD | sort)"
           expected="$(printf 'A\t%s\nA\t%s\nA\t%s\n' "$WORKFLOW_FILE" "$PROBE_FILE" "$PATCH_FILE" | sort)"
-          [ "$changed" = "$expected" ] || { echo "::error::HEAD must add the recipe's three files only"; printf '%s\n' "$changed"; exit 1; }
-          [ "$(git rev-parse 'HEAD^^{tree}')" = "$PRODUCT_TREE" ] || { echo "::error::HEAD^ is not PRODUCT_TREE"; exit 1; }
-          git merge-base --is-ancestor "$BASE_SHA" HEAD^ || { echo "::error::BASE_SHA is not an ancestor of HEAD^"; exit 1; }
+          [ "$changed" = "$expected" ] || { echo "::error::HEAD must add the recipe's three files to PRODUCT_SHA only"; printf '%s\n' "$changed"; exit 1; }
+          git merge-base --is-ancestor "$BASE_SHA" "$PRODUCT_SHA" || { echo "::error::BASE_SHA is not an ancestor of PRODUCT_SHA"; exit 1; }
           echo "$PROBE_SHA256  $PROBE_FILE" | sha256sum -c -
           echo "$PATCH_SHA256  $PATCH_FILE" | sha256sum -c -
-          [ "$(git rev-parse "HEAD^:web/style.css")" = "$STYLE_BLOB" ] || { echo "::error::product style.css is not STYLE_BLOB"; exit 1; }
+          [ "$(git rev-parse "$PRODUCT_SHA:web/style.css")" = "$STYLE_BLOB" ] || { echo "::error::product style.css is not STYLE_BLOB"; exit 1; }
           [ "$(git rev-parse "$BASE_SHA:web/style.css")" = "$STYLE_BLOB" ] || { echo "::error::base style.css is not STYLE_BLOB"; exit 1; }
-          printf 'product tree %s (commit %s)\nbase %s\nprobe %s\npatch %s\n' "$PRODUCT_TREE" "$(git rev-parse HEAD^)" \
-            "$BASE_SHA" "$PROBE_SHA256" "$PATCH_SHA256" >> "$GITHUB_STEP_SUMMARY"
+          printf 'product tree %s (commit %s)\nhead %s\nbase %s\nprobe %s\npatch %s\n' "$PRODUCT_TREE" "$PRODUCT_SHA" \
+            "$(git rev-parse HEAD)" "$BASE_SHA" "$PROBE_SHA256" "$PATCH_SHA256" >> "$GITHUB_STEP_SUMMARY"
       - uses: ./.github/actions/setup-python-env
         id: python
         with:
           interpreter: shipped
           install-project: 'false'
-      # The pinned Playwright's own hit check, read from the driver this job runs (the diagnosis read 1.58.0 locally).
+      # The pinned Playwright's own hit check, read from the driver this job runs. No file need be named
+      # injectedScriptSource.js: a bundle may carry the injected script as one escaped string, so every script of the
+      # driver's package is searched for the implementation's own lines; each file holding them is written with its
+      # path, size and SHA-256, and none is written as not_found.
       - name: The Playwright this job runs and its hit-target check
         id: playwright
         if: ${{ steps.python.outcome == 'success' }}
@@ -67,21 +76,30 @@ jobs:
           out="$RUNNER_TEMP/qa4780/proof/playwright"
           mkdir -p "$out"
           python - "$out/hit-target.txt" <<'PY'
-          import importlib.metadata, pathlib, sys
+          import hashlib, importlib.metadata, pathlib, sys
           import playwright
-          lines = [f"playwright {importlib.metadata.version('playwright')}"]
-          root = pathlib.Path(playwright.__file__).parent / "driver" / "package" / "lib"
+          root = pathlib.Path(playwright.__file__).parent / "driver" / "package"
           keys = ("_mouseHitTargetInterceptorEvents = ", "_setupHitTargetInterceptors() {",
                   "setupHitTargetInterceptor(node, action, hitPoint, blockAllEvents) {", "expectHitTarget(hitPoint, targetElement) {")
-          for path in sorted(root.rglob("injectedScriptSource.js")):
-              text = path.read_text(encoding="utf-8", errors="replace").replace("\\n", "\n").replace('\\"', '"')
-              for key in keys:
-                  at = text.find(key)
-                  lines += [f"--- {path.relative_to(root)} {key!r} @{at}", text[at:at + 1800] if at >= 0 else "(not found)"]
+          scripts = sorted(path for path in root.rglob("*") if path.suffix in (".js", ".mjs", ".cjs") and path.is_file())
+          found, body = [], []
+          for path in scripts:
+              raw = path.read_bytes()
+              offsets = {key: raw.find(key.encode()) for key in keys}
+              if max(offsets.values()) < 0:
+                  continue
+              found.append(f"{path.relative_to(root)} ({len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()})")
+              for key, at in offsets.items():
+                  text = (raw[at:at + 3000].decode("utf-8", "replace").replace("\\n", "\n").replace('\\"', '"')
+                          .replace("\\'", "'")[:1800] if at >= 0 else "(not found)")
+                  body += [f"--- {path.relative_to(root)} {key!r} @byte {at}", text]
+          lines = [f"playwright {importlib.metadata.version('playwright')}",
+                   "hit-target implementation: " + ("; ".join(found) if found else
+                                                    f"not_found (no key in {len(scripts)} scripts under {root})"), *body]
           pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n", encoding="utf-8")
-          print(lines[0])
+          print("\n".join(lines[:2]))
           PY
-          head -1 "$out/hit-target.txt" >> "$GITHUB_STEP_SUMMARY"
+          head -2 "$out/hit-target.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: Install locked browser toolchain
         id: browsers
         if: ${{ !cancelled() && steps.python.outcome == 'success' }}
@@ -105,7 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           trees="$RUNNER_TEMP/qa4780-trees"
-          product="$(git rev-parse HEAD^)"
+          product="$PRODUCT_SHA"
           mkdir -p "$trees"
           for leg in base product fix; do git clone -q --no-local --no-hardlinks "$GITHUB_WORKSPACE" "$trees/$leg"; done
           git -C "$trees/base" checkout -q -b qa4780/base "$BASE_SHA"
@@ -136,26 +154,28 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
           PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
         run: |
-          set -uo pipefail
+          set -euo pipefail
+          # GitHub starts this shell with -e, and set -u and pipefail leave it on. A leg's exit belongs to the leg: it
+          # is captured beside the leg's own command and written down, and the next leg runs; the judge reads it
+          # against the leg's JUnit. Every other command here still stops the step.
           trees="$RUNNER_TEMP/qa4780-trees"
           out="$RUNNER_TEMP/qa4780"
           mkdir -p "$out/private"
           : > "$out/private/exits.txt"
           leg() {  # tree label node...
-            local tree="$1" label="$2"; shift 2
+            local tree="$1" label="$2" code=0; shift 2
             printf '%s\n' "$@" > "$out/private/$label.nodes"
             ( cd "$trees/$tree" && OUROBOROS_UI_EVIDENCE_DIR="$out/frames/$label" \
                 python -I -S scripts/safe_test.py --timeout 1800 --evidence-dir "$out/raw/$label" \
                 -- python -m pytest -vv -o addopts="" -m ui_browser --timeout=840 "$@" \
-                --junitxml="$out/private/$label.xml" --ci-evidence-dir="$out/proof/$label" )
-            local code=$?
+                --junitxml="$out/private/$label.xml" --ci-evidence-dir="$out/proof/$label" ) || code=$?
             echo "$label $code" >> "$out/private/exits.txt"
             echo "$label: exit $code" | tee -a "$GITHUB_STEP_SUMMARY"
           }
           probe='tests/test_qa4780_tier_probe_browser.py::test_qa4780_main_chat_first_fast_press'
           consumer='tests/test_model_sheet_browser.py::test_the_main_chat_a_finger_and_the_keyboard'
           card='tests/test_model_sheet_browser.py::test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_control'
-          leg product product-probe "$probe[webkit]" "$probe[chromium]"
+          # The product tree's own probe is recorded in run 47477830608 attempt 1 and is not rerun.
           leg base base-probe "$probe[webkit]" "$probe[chromium]"
           leg fix fix-probe "$probe[webkit]" "$probe[chromium]"
           leg fix fix-consumer "$consumer[chromium]" "$consumer[webkit]"
@@ -179,7 +199,9 @@ jobs:
           python - <<'PY'
           import json, os, pathlib, xml.etree.ElementTree as ET
           out = pathlib.Path(os.environ["OUT"])
-          labels = ("product-probe", "base-probe", "fix-probe", "fix-consumer", "fix-card", "control-probe")
+          labels = ("base-probe", "fix-probe", "fix-consumer", "fix-card", "control-probe")  # product-probe: run 47477830608
+          exits_file = out / "private" / "exits.txt"
+          exits = dict(line.split(None, 1) for line in exits_file.read_text().splitlines() if line.strip()) if exits_file.exists() else {}
           outcomes, problems = {}, []
           for label in labels:
               nodes_file = out / "private" / f"{label}.nodes"
@@ -196,15 +218,24 @@ jobs:
               seen = [case.get("name") for case in cases]
               if sorted(seen) != sorted(wanted):
                   problems.append(f"{label}: ran {sorted(seen)} instead of {sorted(wanted)}")
-              for case in cases:
-                  outcomes[(label, case.get("name"))] = next(
-                      (kind for kind in ("failure", "error", "skipped") if case.find(kind) is not None), "passed")
+              found = {case.get("name"): next((kind for kind in ("failure", "error", "skipped") if case.find(kind) is not None),
+                                              "passed") for case in cases}
+              # The leg's own exit must account for its cases: 0, or 1 beside a case that failed or erred. Any other
+              # exit, a 1 no case explains or no recorded exit leaves every case of the leg undecided, never passed.
+              code = exits.get(label, "not recorded")
+              if not (code == "0" or (code == "1" and {"failure", "error"} & set(found.values()))):
+                  problems.append(f"{label}: exit {code} does not account for its cases {sorted(found.items())}")
+                  found = {name: f"{kind}, exit {code}" for name, kind in found.items()}
+              outcomes.update({(label, name): kind for name, kind in found.items()})
 
           def probe(label, engine):
               path = out / "frames" / label / f"tier-probe-{engine}.json"
               if not path.exists():
                   return None
-              report = json.loads(path.read_text(encoding="utf-8"))
+              try:
+                  report = json.loads(path.read_text(encoding="utf-8"))
+              except ValueError:  # a record cut off mid-write is no record: a gap
+                  return None
               rest, after, events = report.get("rest") or {}, report.get("after") or {}, report.get("events") or []
               ty = lambda g: (g or {}).get("track", [None, None])[1] if (g or {}).get("track") else None
               bh = lambda g: (g or {}).get("meansbox", [None] * 4)[3] if (g or {}).get("meansbox") else None
@@ -256,11 +287,14 @@ jobs:
           split = lambda p: bool(p) and "model-tier-track" in (p["down"]["target"] or "") and 'data-tier="fast"' in (p["up"]["target"] or "") \
               and "model-tier-track" in (p["click_target"] or "")
           product, fixed, control = probes["product-probe[webkit]"], probes["fix-probe[webkit]"], probes["control-probe[webkit]"]
-          webkit_probes = (("product-probe", product), ("base-probe", probes["base-probe[webkit]"]), ("fix-probe", fixed), ("control-probe", control))
-          gaps = [f"{label} {webkit}: {outcomes.get((label, webkit), 'not run')}" for label, _ in webkit_probes
-                  if outcomes.get((label, webkit)) not in ("passed", "failure")]
+          webkit_probes = (("base-probe", probes["base-probe[webkit]"]), ("fix-probe", fixed), ("control-probe", control))
+          # The product tree's WebKit probe failed its assertion in run 47477830608 attempt 1, its geometry and events
+          # kept there; this run neither reruns nor reads it, so here its reproduction is unknown and decides nothing.
+          gaps = [f"product-probe {webkit}: recorded in run 47477830608 attempt 1 only, not in this run"]
+          gaps += [f"{label} {webkit}: {outcomes.get((label, webkit), 'not run')}" for label, _ in webkit_probes
+                   if outcomes.get((label, webkit)) not in ("passed", "failure")]
           gaps += [gap for label, p in webkit_probes for gap in unread(f"{label}[webkit]", p)]
-          reproduced = outcomes.get(("product-probe", webkit)) == "failure" and split(product)
+          reproduced = None
           # The fix's WebKit probe decides only when it ran to its end and read every phase. Then a click that sent no
           # POST, or a box that still grows, refutes; a POST with a box that held is the fix's part of support. An
           # error, a skip, a missing run or an unread phase decides nothing.
@@ -282,7 +316,7 @@ jobs:
           result = {"verdict": verdict, "reproduced_on_product_webkit": reproduced, "box_grew_on_product_webkit": grew(product),
                     "box_grew_on_base_webkit": grew(probes["base-probe[webkit]"]), "fix_webkit_decides": fix_decides,
                     "fix_webkit_ok": fix_ok, "fix_webkit_refutes": fix_refutes,
-                    "control_bytes_ok": control_ok, "failure_returned_in_control": returned, "gaps": gaps,
+                    "control_bytes_ok": control_ok, "failure_returned_in_control": returned, "gaps": gaps, "exits": exits,
                     "outcomes": {f"{label} {node}": value for (label, node), value in sorted(outcomes.items())},
                     "probes": probes, "problems": problems}
           (out / "proof").mkdir(parents=True, exist_ok=True)
