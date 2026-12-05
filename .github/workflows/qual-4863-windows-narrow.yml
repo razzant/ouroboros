@@ -1,0 +1,256 @@
+# QA ONLY. Never merged and never part of the #4863 pull request. It runs once, from a throwaway verification
+# branch named qual/4863-windows-narrow whose single extra commit adds this file as
+# .github/workflows/qual-4863-windows-narrow.yml on top of the exact candidate (README.md beside this file).
+#
+# On the post-merge Windows leg's own setup (windows-latest; setup-python 3.10 through the shared pinned action,
+# dependencies only; TEMP/TMP on the runner's work disk; four test workers; Node 22; MSYS2 rsync) it checks:
+#   1. a real dialogue store opened by the product runs journal PERSIST with synchronous FULL (2) on that disk;
+#      any drift is red, so a green run cannot silently stop checking the Windows PERSIST leg;
+#   2. tests/test_dialogue_store.py and the classifier's crash, flaky and summary scenarios pass in the leg's two
+#      passes (scripts/run_tests.py --lane-pass: xdist loadgroup, --max-worker-restart=0, --timeout=300), with every
+#      phase's duration kept;
+#   3. negative control: in a disposable worktree whose classify `flaky` rule alone is reverted to the base's (every
+#      passing retry is flaky), the existing crash regression test fails at its crash-row assertion, not at an
+#      import or collection.
+# Public code and synthetic data only: no secret, no private path. Its token can only read; it writes nothing but
+# its own artifact (setup-uv may save its usual dependency cache): no issue, comment, label or status.
+name: qual-4863-windows-narrow
+run-name: "qual-4863: Windows PERSIST narrow check of ${{ github.sha }}"
+
+on:
+  push:
+    branches: ['qual/4863-windows-narrow']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qual-4863-windows-narrow
+  cancel-in-progress: true
+
+jobs:
+  windows-persist:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # As in post-merge.yml's windows leg: the plugins and Node must be present, and four workers.
+      OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS: "1"
+      OUROBOROS_PREFLIGHT_REQUIRE_NODE: "1"
+      OUROBOROS_PREFLIGHT_TEST_WORKERS: "4"
+      QA_WORKFLOW: .github/workflows/qual-4863-windows-narrow.yml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2  # the candidate commit under this file's one commit
+          persist-credentials: false
+      - name: The branch is the candidate plus this file alone
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-status HEAD~1 HEAD)"
+          printf 'candidate %s\nverification commit %s\n%s\n' "$(git rev-parse HEAD~1)" "$(git rev-parse HEAD)" "$changed"
+          if [[ "$changed" != $'A\t'"$QA_WORKFLOW" ]]; then
+            echo "::error title=qual-4863 tree::the verification commit must add $QA_WORKFLOW and change nothing else"
+            exit 1
+          fi
+      # Test temp on the runner's work disk (D:, beside the checkout), as in post-merge.yml and ci.yml.
+      - name: Put Windows test temp on the work disk
+        run: |
+          set -euo pipefail
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "EVIDENCE=$RUNNER_TEMP/qual-4863" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/qual-4863"
+          git rev-parse HEAD~1 > "$RUNNER_TEMP/qual-4863/candidate-sha.txt"
+      # Dependencies only, never the project, as the post-merge leg installs them.
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: setup-python
+          install-project: 'false'
+      - name: A real dialogue store runs PERSIST with synchronous FULL on the work disk (red on drift)
+        id: store
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, sqlite3, sys, tempfile
+          from ouroboros import dialogue_store as ds, store
+
+          def same(a, b):
+              return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+          root = pathlib.Path(tempfile.mkdtemp(prefix="qual-4863-store-"))
+          probe = root / "probe.sqlite"
+          probe.touch()
+          choice = store._journal_mode(probe, store.TIER_ENFORCED)  # the post-merge leg's own journal check
+          ds.append(root, "chat", {"ts": "2026-12-05T00:00:00+00:00", "direction": "out", "chat_id": 1, "user_id": 1,
+                                   "text": "synthetic", "client_message_id": ""})
+          with ds.transaction(root, write=False) as conn:  # the readers' lease, as the product opens it
+              journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+              synchronous = conn.execute("PRAGMA synchronous").fetchone()[0]
+          store.close_connections()
+          facts = {"python": sys.version.split()[0], "executable": sys.executable, "sqlite": sqlite3.sqlite_version,
+                   "tempdir": tempfile.gettempdir(), "runner_temp": os.environ["RUNNER_TEMP"],
+                   "tempdir_is_runner_temp": same(tempfile.gettempdir(), os.environ["RUNNER_TEMP"]),
+                   "store": str(ds.path(root)), "filesystem": store._filesystem_type(probe), "tier": ds.header_tier(root),
+                   "journal_mode_choice": choice, "journal_mode": journal, "synchronous": synchronous}
+          pathlib.Path(os.environ["EVIDENCE"], "store-facts.json").write_text(json.dumps(facts, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(facts, indent=2))
+          expected = {"tempdir_is_runner_temp": True, "journal_mode_choice": "PERSIST", "journal_mode": "persist", "synchronous": 2}
+          drift = {key: facts[key] for key, wanted in expected.items() if facts[key] != wanted}
+          for key, seen in drift.items():
+              print(f"::error title=qual-4863 store drift::{key} is {seen!r}, not {expected[key]!r}: "
+                    "this run would not check the Windows PERSIST leg")
+          sys.exit(1 if drift else 0)
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: '22'
+      # The POSIX utilities the post-merge leg gives the same tests (rsync among them).
+      - name: Set up Windows POSIX test utilities
+        if: ${{ !cancelled() }}
+        id: posix_tools
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+        with:
+          msystem: MSYS
+          release: false
+          update: true
+          install: rsync
+      - name: Select Windows POSIX test utilities
+        if: ${{ !cancelled() && steps.posix_tools.outcome == 'success' }}
+        shell: pwsh
+        run: '"${{ steps.posix_tools.outputs.msys2-location }}\usr\bin" >> $env:GITHUB_PATH'
+      - name: The dialogue store module and the classifier's crash scenarios, in the leg's two passes
+        id: targeted
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set -uo pipefail
+          # `shell: bash` inherits -e. Record both passes even when one is red;
+          # DEFAULT_PASS_EMPTY turns an empty share of collected tests into exit 0.
+          set +e
+          targets=(
+            tests/test_dialogue_store.py
+            "tests/test_post_merge_check.py::test_a_crashed_worker_stays_failed_when_its_retry_passes"
+            "tests/test_post_merge_check.py::test_one_retry_separates_failed_from_flaky"
+            "tests/test_post_merge_check.py::test_a_reported_worker_crash_is_a_failure_and_an_unreported_start_is_not"
+            "tests/test_post_merge_check.py::test_the_summary_is_red_only_for_failures_left_after_their_retry"
+          )
+          python scripts/run_tests.py --evidence-dir "$EVIDENCE/parallel" --lane-pass parallel "${targets[@]}" 2>&1 | tee "$EVIDENCE/parallel.log"
+          parallel=${PIPESTATUS[0]}
+          python scripts/run_tests.py --evidence-dir "$EVIDENCE/exclusive" --lane-pass exclusive "${targets[@]}" 2>&1 | tee "$EVIDENCE/exclusive.log"
+          exclusive=${PIPESTATUS[0]}
+          printf '{"parallel": %d, "exclusive": %d}\n' "$parallel" "$exclusive" | tee "$EVIDENCE/pass-exits.json"
+          # The exclusive share is empty for these targets; the lane reports DEFAULT_PASS_EMPTY and exit 0.
+          [[ $parallel -eq 0 && $exclusive -eq 0 ]]
+      - name: Durations on this leg (information, never a verdict)
+        if: ${{ !cancelled() && steps.targeted.outcome != 'skipped' }}
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          evidence = pathlib.Path(os.environ["EVIDENCE"])
+          totals, rows = {}, []
+          for results in sorted(path for name in ("parallel", "exclusive") for path in (evidence / name).rglob("results.json")):
+              for report in json.loads(results.read_text(encoding="utf-8")).get("reports", []):
+                  row = {key: report.get(key) for key in ("nodeid", "phase", "outcome", "duration_seconds")}
+                  rows.append({"results": results.relative_to(evidence).as_posix(), **row})
+                  entry = totals.setdefault(row["nodeid"], {"seconds": 0.0, "outcomes": []})
+                  entry["seconds"] += float(row["duration_seconds"] or 0)
+                  entry["outcomes"].append(f'{row["phase"]}:{row["outcome"]}')
+          slowest = sorted(totals.items(), key=lambda item: -item[1]["seconds"])
+          (evidence / "durations.json").write_text(json.dumps({"tests": dict(slowest), "reports": rows}, indent=2) + "\n", encoding="utf-8")
+          lines = ["### qual-4863 durations (setup + call + teardown)", "", "| seconds | test | phases |", "|---:|---|---|"]
+          lines += [f'| {facts["seconds"]:.2f} | `{nodeid}` | {" ".join(facts["outcomes"])} |' for nodeid, facts in slowest[:15]]
+          print("\n".join(lines) if rows else "::warning title=qual-4863 durations::no results.json under the passes' evidence")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines) + "\n")
+          PY
+      - name: Negative control - the crash regression test fails on the base's flaky rule
+        id: control
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          control="$EVIDENCE/negative-control"
+          copy="$RUNNER_TEMP/qual-4863-base-classify"
+          mkdir -p "$control"
+          git worktree add --detach "$copy" HEAD
+          python - "$copy/scripts/post_merge_check.py" "$control" <<'PY'
+          import pathlib, sys
+          target, control = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          candidate = (b'        flaky = row["retry"] == "passed" and "crash" not in original_phases.get(nodeid, ())'
+                       b'  # no retry excuses a crash')
+          base = b'        flaky = row["retry"] == "passed"  # the base rule: every passing retry is flaky'
+          lines = target.read_bytes().splitlines(keepends=True)
+          hits = [n for n, line in enumerate(lines) if line.rstrip(b"\r\n") == candidate]
+          if len(hits) != 1:
+              print(f"::error title=qual-4863 negative control::the candidate flaky line occurs {len(hits)} times, not once")
+              sys.exit(1)
+          [n] = hits
+          lines[n] = base + lines[n][len(candidate):]  # the line's own ending kept
+          target.write_bytes(b"".join(lines))
+          (control / "reverted-line.txt").write_text(f"scripts/post_merge_check.py:{n + 1}\n- {candidate.decode()}\n+ {base.decode()}\n",
+                                                     encoding="utf-8")
+          PY
+          git -C "$copy" diff | tee "$control/reverted.diff"
+          set +e
+          (cd "$copy" && python -m pytest -p no:cacheprovider --timeout=300 --junitxml="$control/junit.xml" \
+            "tests/test_post_merge_check.py::test_a_crashed_worker_stays_failed_when_its_retry_passes") 2>&1 | tee "$control/pytest.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          python - "$control" "$code" "$copy/tests/test_post_merge_check.py" <<'PY'
+          import pathlib, re, sys
+          import xml.etree.ElementTree as ET
+          control, code, test_file = pathlib.Path(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3])
+          expected = [n for n, line in enumerate(test_file.read_text(encoding="utf-8").splitlines(), 1)
+                      if '== [(crashed, "its worker crashed", "passed")]' in line]
+          cases = ET.parse(control / "junit.xml").getroot().findall(".//testcase")
+          failures = [item for case in cases for item in case.findall("failure")]
+          errors = [item for case in cases for item in case.findall("error")]
+          skips = [item for case in cases for item in case.findall("skipped")]
+          text = "\n".join((item.get("message") or "") + "\n" + (item.text or "") for item in failures)
+          named = {int(n) for n in re.findall(r"test_post_merge_check\.py:(\d+)", text)}
+          checks = {
+              "pytest exit 1 (a test failed), not 2, 3, 4 or 5": code == 1,
+              "exactly the crash regression test ran": [case.get("name") for case in cases] == ["test_a_crashed_worker_stays_failed_when_its_retry_passes"],
+              "one failure, no error, no skip": len(failures) == 1 and not errors and not skips,
+              "it failed at the crash row's assertion": len(expected) == 1 and expected[0] in named and "its worker crashed" in text,
+              "no import, syntax or collection error": not re.search(r"ImportError|ModuleNotFoundError|SyntaxError|ERROR collecting", text),
+          }
+          verdict = "\n".join(f"{'PASS' if ok else 'FAIL'} {name}" for name, ok in checks.items())
+          print(verdict)
+          (control / "verdict.txt").write_text(verdict + "\n", encoding="utf-8")
+          if not all(checks.values()):
+              print("::error title=qual-4863 negative control::the crash regression test did not fail as expected on the base's flaky rule")
+              sys.exit(1)
+          PY
+      - name: Verdict
+        if: ${{ always() }}
+        env:
+          STORE: ${{ steps.store.outcome }}
+          TARGETED: ${{ steps.targeted.outcome }}
+          CONTROL: ${{ steps.control.outcome }}
+        run: |
+          evidence="${EVIDENCE:-$RUNNER_TEMP/qual-4863}"
+          mkdir -p "$evidence"
+          printf '{"store_persist_full": "%s", "targeted_passes": "%s", "negative_control": "%s"}\n' "$STORE" "$TARGETED" "$CONTROL" | tee "$evidence/verdict.json"
+          {
+            echo "### qual-4863 (Windows PERSIST narrow check)"
+            echo "- real store PERSIST with synchronous FULL: $STORE"
+            echo "- tests/test_dialogue_store.py and the classifier's crash scenarios, two passes: $TARGETED"
+            echo "- negative control on the base's flaky rule: $CONTROL"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$STORE" == success && "$TARGETED" == success && "$CONTROL" == success ]]
+      - name: Upload the evidence (synthetic data only)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qual-4863-windows-narrow-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-4863
+            !${{ runner.temp }}/qual-4863/negative-control/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
