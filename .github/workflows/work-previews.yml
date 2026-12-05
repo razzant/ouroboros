@@ -1,48 +1,53 @@
-name: Work previews – focused qualification
+name: Work previews – cold card and pairwise checks
 on:
   push:
     branches: ['qual/work-previews-4ee2993f']
 permissions:
   contents: read
 jobs:
-  previews:
+  remaining:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Select the exact product commit
+      - name: Select the product used in the previous qualification
         run: |
-          set -euo pipefail
-          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/work-preview-browsers" >> "$GITHUB_ENV"
+          set -eu
           cp -R qa/work-previews "$RUNNER_TEMP/preview-walks"
-          git checkout --detach "$GITHUB_SHA^"
+          mkdir "$RUNNER_TEMP/preview-evidence"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/work-preview-browsers" >> "$GITHUB_ENV"
+          git checkout --detach 25bd094b560d712782170b72baa66edaae1eb7f5
           test "$(git rev-parse 'HEAD^{tree}')" = 4ee2993f6c4bbc96fa6345f0d26e3f8ba017b72a
           test "$(git show -s --format=%P)" = 'adf8b35875dd1acb74be14a591a6d447f65c9a5a 1e85a544a41c38f20dd9323b97fccfd75573b7fb'
-          git show -s --format='Product %H, tree %T, parents %P'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: '22'
       - uses: ./.github/actions/setup-python-env
         id: setup
         with:
           profile: test
           install-project: 'false'
-      - name: Check the preview readers, counts and generated inventory
-        run: .venv/bin/python "$RUNNER_TEMP/preview-walks/verify.py" checks "$RUNNER_TEMP/work-preview-evidence"
-      - name: Install the two test browsers
+      - name: Measure texts on the two explicit commits
+        run: |
+          p="$PWD/.venv/bin/python"
+          "$p" -I -S scripts/safe_test.py --timeout 150 -- "$p" "$RUNNER_TEMP/preview-walks/remainder.py" texts "$RUNNER_TEMP/preview-evidence"
+      - name: Install test browser builds
         id: browsers
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: .venv/bin/python -I -S scripts/ci_browser_install.py --python "$PWD/.venv/bin/python" chromium webkit
-      - name: Walk the card, list, Main, MCP editor and neighboring Continue
+      - name: Read a cold card from history and from its first Details opening
         if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
-        run: .venv/bin/python "$RUNNER_TEMP/preview-walks/verify.py" browser "$RUNNER_TEMP/work-preview-evidence"
+        run: |
+          p="$PWD/.venv/bin/python"
+          failed=0
+          for engine in chromium webkit; do
+            "$p" -I -S scripts/safe_test.py --timeout 150 -- env "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" OUROBOROS_RUN_UI_SMOKE=1 "OUROBOROS_UI_BROWSER_ENGINE=$engine" "$p" "$RUNNER_TEMP/preview-walks/remainder.py" "$engine" "$RUNNER_TEMP/preview-evidence" || failed=1
+          done
+          exit "$failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         with:
-          name: work-preview-checks
-          path: ${{ runner.temp }}/work-preview-evidence
+          name: work-preview-remainder
+          path: ${{ runner.temp }}/preview-evidence
           if-no-files-found: error
           retention-days: 7
