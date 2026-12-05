@@ -296,9 +296,34 @@ def _wait(condition, timeout: float = 5.0) -> None:
         time.sleep(0.01)
 
 
+# The product's own refusal sentences of a Save (skills/telegram/scripts/telegram_settings.py). A refused Save names
+# its class from this list only: any other body, or a message that is not a string, is "unknown" and never printed.
+_SAVE_REFUSALS = {
+    "Telegram settings are busy.": "busy",
+    "Telegram settings lock is unsafe.": "lock_unsafe",
+    "Could not persist Telegram settings.": "persist_failed",
+    "Could not read Telegram settings.": "unreadable",
+    "Telegram settings are invalid.": "invalid_stored",
+    "Telegram settings are an unsafe link.": "unsafe_link",
+    "Telegram state must be a real directory.": "state_directory",
+}
+
+
+def _refusal_class(reply) -> str:
+    """The HTTP status and the safe class of a refused Save: never the body itself."""
+    status = getattr(reply, "status_code", None)
+    try:
+        message = json.loads(reply.body).get("message")
+    except (AttributeError, TypeError, ValueError):
+        message = None
+    kind = _SAVE_REFUSALS.get(message, "unknown") if isinstance(message, str) else "unknown"
+    return f"HTTP {status if isinstance(status, int) else 'unknown'}, class={kind}"
+
+
 def _save(plugin, api, base: str) -> None:
     reply = asyncio.run(plugin._make_settings_save(api)(_RouteRequest({"TELEGRAM_API_BASE": base}, host="127.0.0.1")))
-    assert reply.status_code == 200
+    if reply.status_code != 200:  # the corrected save must succeed; only its safe class is reported
+        pytest.fail(f"the save was refused: {_refusal_class(reply)}")
 
 
 def _status(state) -> dict:
@@ -895,3 +920,29 @@ def test_a2_reply_panic_is_unconfirmed_only_when_the_host_says_not_accepted(tmp_
 
     asyncio.run(scenario())
     assert len(posts) == 2 and posts[0] == posts[1] and posts[0]["text"] == "/panic"
+
+
+@pytest.mark.parametrize(("raised", "expected"), [
+    ("Telegram settings are busy.", "HTTP 409, class=busy"),
+    ("Could not persist Telegram settings.", "HTTP 409, class=persist_failed"),
+    ("http://127.0.0.1:9/bot123:SECRET", "HTTP 409, class=unknown"),
+])
+def test_a_refused_corrected_save_reports_only_its_safe_class(tmp_path, monkeypatch, raised, expected):
+    """The real Save handler refusing, read through ``_save``: its failure line, never the body or the address."""
+    plugin, _api_mod, _notifier = _load()
+    _state_dir, api = _state(tmp_path)
+    module = sys.modules[plugin._make_settings_save.__module__]
+
+    def refuse(_state_dir, _payload, _api):
+        raise module.TelegramSettingsError(raised)
+
+    monkeypatch.setattr(module, "merge_settings", refuse)
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _save(plugin, api, "http://127.0.0.1:8081")
+    assert str(failure.value) == f"the save was refused: {expected}"
+
+
+def test_a_save_refusal_message_that_is_not_a_string_is_unknown_not_a_crash():
+    for body in (b'{"message": {"a": 1}}', b'{"message": [1]}', b'{"message": 5}', b"not json", b"[]", None):
+        line = _refusal_class(types.SimpleNamespace(status_code=409, body=body))
+        assert line == "HTTP 409, class=unknown"

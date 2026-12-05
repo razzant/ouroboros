@@ -614,20 +614,37 @@ def test_a_name_excluded_file_arriving_after_the_verdict_keeps_the_candidate(can
 # ---- a saved file's bytes, not its Git form --------------------------------------------------
 
 
-def test_a_file_whose_bytes_differ_from_its_clean_form_stays(copies):
-    (copies[1] / ".gitattributes").write_text("*.txt text eol=lf\n", encoding="utf-8")  # the copy's baseline carries it
+def _captured_eol_sample(copies, name, raw):
+    # The existing a.txt was committed before these rules; leave its Git form alone.
+    (copies[1] / ".gitattributes").write_bytes(b"/lf.txt text eol=lf\n/crlf.txt text eol=lf\n")
     handle = _copy(copies)
     path = Path(handle.path)
-    (path / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+    sample = path / name
+    sample.write_bytes(raw)
+    assert _git(path, "status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=all") == f"?? {name}\0"
     assert _capture(copies, handle)["status"] == "ready_with_changes"
-    assert _prune(copies)["removed"] == 0 and (path / "crlf.txt").read_bytes() == b"one\r\ntwo\r\n"
+    return handle, sample
+
+
+def test_a_file_whose_bytes_differ_from_its_clean_form_stays(copies):
+    _, sample = _captured_eol_sample(copies, "crlf.txt", b"one\r\ntwo\r\n")
+    assert _prune(copies)["removed"] == 0 and sample.read_bytes() == b"one\r\ntwo\r\n"
 
 
 def test_a_file_whose_bytes_equal_its_clean_form_goes_under_the_same_attributes(copies):
-    (copies[1] / ".gitattributes").write_text("*.txt text eol=lf\n", encoding="utf-8")
-    handle = _copy(copies)
-    (Path(handle.path) / "lf.txt").write_bytes(b"one\ntwo\n")
-    assert _capture(copies, handle)["status"] == "ready_with_changes"
+    from ouroboros import copy_capture_proof as proof
+
+    lf = b"one\ntwo\n"
+    handle, sample = _captured_eol_sample(copies, "lf.txt", lf)
+    row = sw._record_at(handle.path, copies[0])
+    held = {"remove": True, "keep_branch": False, "reason": "capture_holds"}
+    unproven = {"remove": False, "keep_branch": True, "reason": proof.CAPTURE_UNPROVEN}
+
+    assert proof.plain_copy_verdict(row, copies[0]) == held
+    sample.write_bytes(b"one\r\ntwo\r\n")
+    assert proof.plain_copy_verdict(row, copies[0]) == unproven
+    sample.write_bytes(lf)
+    assert proof.plain_copy_verdict(row, copies[0]) == held
     assert _prune(copies)["removed"] == 1
 
 

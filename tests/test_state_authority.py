@@ -1602,7 +1602,7 @@ def test_panic_requests_every_physical_stop_before_any_persistence_and_never_wai
 
 def test_an_owner_restart_never_replaces_a_panic_flag_still_owed_its_controls(root, monkeypatch):
     import ouroboros.server_restart as restart
-    from supervisor import worker_chat_lane
+    from supervisor import worker_chat_lane, workspace_preparation
 
     flag = root / "state" / "panic_stop.flag"
     _write(flag, b"panic")  # boot kept it: the disabled controls were not durable yet
@@ -1610,7 +1610,17 @@ def test_an_owner_restart_never_replaces_a_panic_flag_still_owed_its_controls(ro
     monkeypatch.setattr(restart, "_safe_restart_serialized", lambda *a, **k: (True, ""))
     monkeypatch.setattr(restart, "_stop_owned_work", lambda ctx: [])
     monkeypatch.setattr(restart, "_request_restart_exit", lambda owner=False: None)
-    assert restart._perform_owner_restart(SimpleNamespace(safe_restart=None)) == (True, "")
+    monkeypatch.setattr(workspace_preparation, "pause_admission", lambda: True)
+    monkeypatch.setattr(restart, "_LAST_RETURN_TX", {})
+    ambient_stop = restart._OWNER_STOP_BEGAN
+    was_stopped = ambient_stop.is_set()
+    simulated_stop = threading.Event()
+    # The stubbed exit returns to this interpreter; the stop fact belongs only to that Restart.
+    with monkeypatch.context() as simulated:
+        simulated.setattr(restart, "_OWNER_STOP_BEGAN", simulated_stop)
+        assert restart._perform_owner_restart(SimpleNamespace(safe_restart=None)) == (True, "")
+    assert ambient_stop.is_set() == was_stopped, "simulated Restart set the worker's stop fact"
+    assert simulated_stop.is_set(), "the Restart must set its own stop fact"
     from ouroboros.delegate_recovery import active_restart_transaction
     assert flag.read_text() == "panic" and active_restart_transaction(root)["door"] == "owner_restart"
     monkeypatch.setattr(worker_chat_lane, "_pool", lambda: SimpleNamespace(DRIVE_ROOT=root, load_state=state.load_state))

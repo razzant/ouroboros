@@ -31,8 +31,11 @@ def as_server() -> None:
 def settings_and_repo(monkeypatch, repo_root: pathlib.Path) -> None:
     from ouroboros import config
 
-    monkeypatch.setattr(config, "load_settings", lambda: {})
-    monkeypatch.setattr(config, "get_skills_repo_path", lambda: str(repo_root))
+    # Both functions can be bound by the first ToolRegistry constructed here.
+    settings_path = repo_root.parent / "extension-dispatch-settings.json"
+    settings_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(repo_root))
 
 
 def batch(registry, drive_root, *calls, task_id: str = "genprobe-task"):

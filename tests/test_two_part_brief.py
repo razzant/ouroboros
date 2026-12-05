@@ -31,17 +31,17 @@ def _git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
 
 
-def _subject(tmp_path):
+def _subject(tmp_path, *, before="def f():\n    return 1\n", after="def f():\n    return 2\n"):
     repo = tmp_path / "system"
     repo.mkdir()
     _git(repo, "init", "-q")
     _git(repo, "config", "user.email", "t@example.com")
     _git(repo, "config", "user.name", "t")
     _git(repo, "config", "commit.gpgsign", "false")
-    (repo / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    (repo / "mod.py").write_text(before, encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "base")
-    (repo / "mod.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    (repo / "mod.py").write_text(after, encoding="utf-8")
     _git(repo, "add", "-A")
     data = tmp_path / "data"
     (data / "logs").mkdir(parents=True)
@@ -709,23 +709,67 @@ def test_a_many_file_change_gets_every_full_body_at_its_measured_window(tmp_path
 
 
 def test_the_fallback_step_buys_no_second_density_probe(monkeypatch):
-    """A cold overflowing route is probed once: switching to the governance fallback reuses the first pass's
-    calibrated limit instead of re-entering the cold-density rung (a provider without usage would be probed again)."""
+    """The fallback still overflows with the full diff; it fits only after stripping unchanged context."""
     from ouroboros.tools import review as review_tool, review_admission
 
-    monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: 1_000)
+    cap = 1_000
+    change = "+One new report title."
+    full_diff = change + "\n" + " Unchanged context.\n" * 60
+    monkeypatch.setattr(review_tool, "estimate_tokens", len)
+    monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: cap)
     monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
     probes = []
     monkeypatch.setattr(review_admission, "density_probe_before_size_refusal",
                         lambda *a, **k: probes.append(a[1]) or "no_sample")
-    state = {"governance": "x" * 8_000}
+    state = {"governance": "x" * 1_200}
 
     def assemble(files, diff):
         return state["governance"] + files + diff, 0
 
     def fallback():
-        state["governance"] = "small"
+        state["governance"] = "Fallback governance."
     assemble.fallback = fallback
-    prompt, _stable, error = review_admission.fit_triad_prompt(["openai/gpt-y"], assemble, "", "+one line", "a.py",
-                                                               ".", compact_diff=lambda: "+one line")
-    assert not error and prompt.startswith("small") and probes == ["openai/gpt-y"]
+    prompt, _stable, error = review_admission.fit_triad_prompt(["openai/gpt-y"], assemble, "", full_diff, "a.py",
+                                                               ".", compact_diff=lambda: change)
+    assert not error and prompt.startswith("Fallback governance.")
+    assert len(prompt) <= cap < len(full_diff) and prompt.endswith(change) and "Unchanged context." not in prompt
+    assert probes == ["openai/gpt-y"]
+
+
+@pytest.mark.parametrize("entry", ["frozen-brief", "commit-gate"])
+def test_both_packet_callers_restore_the_words_section_on_fallback(tmp_path, monkeypatch, entry):
+    """The primary selection cannot fit even after dropping optional evidence; the fallback fits the full section."""
+    from ouroboros.review_words import HEADING
+    from ouroboros.tools import review as review_tool, review_admission
+    from ouroboros.tools.governance_context import GovernanceContext
+    from ouroboros.tools.registry import ToolContext
+    from tests.review_pool_rosters import set_review_pool
+
+    old, new = "The notebook is blue.", "The notebook is green."
+    frozen, repo = _subject(tmp_path, before=f'def caption():\n    return "{old}"\n',
+                           after=f'def caption():\n    return "{new}"\n')
+    fallback = "Fixture governance for the fallback packet."
+    governance = GovernanceContext(selected_inline="Selected fixture governance.\n" + "x" * 10_000,
+                                   fallback=GovernanceContext(selected_inline=fallback))
+    monkeypatch.setattr(review_tool, "_load_checklist_section", lambda *a, **k: "Fixture checklist.")
+    monkeypatch.setattr(review_tool, "_triad_governance_context", lambda *a, **k: governance)
+    monkeypatch.setattr(review_tool, "estimate_tokens", len)
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda *a, **k: 1_000_000)
+    monkeypatch.setattr(review_tool, "calibrated_input_token_limit", lambda *a, **k: 8_000)
+    monkeypatch.setattr(review_admission, "density_probe_before_size_refusal", lambda *a, **k: "no_sample")
+
+    if entry == "frozen-brief":
+        text = build_two_part_brief(frozen, PACKET, drive_root=tmp_path / "data")["system"]
+    else:
+        set_review_pool(monkeypatch, [PACKET["model"]])
+        monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
+        ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "data")
+        prepared, early, exited = review_tool._prepare_unified_review(ctx, "Review this caption")
+        assert not exited and prepared, early
+        text = prepared["prompt"]
+
+    assert fallback in text and "Selected fixture governance." not in text
+    assert text.count(HEADING) == 1
+    words = text.split(HEADING, 1)[1].split("\n## Staged diff", 1)[0]
+    assert words.count(f'"{old}" → "{new}"') == 1
+    assert "OMISSION NOTE" not in words

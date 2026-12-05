@@ -15,7 +15,7 @@ import pathlib
 
 import pytest
 
-from ouroboros import mcp_client, tool_effects
+from ouroboros import config, mcp_client, tool_effects
 from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.tool_policy import list_non_core_tools
@@ -27,12 +27,16 @@ REAL_EFFECT_OF = tool_effects.effect_of  # bound before the Supervisor fixture s
 
 
 @pytest.fixture(autouse=True)
-def _isolate_manager(monkeypatch):
-    from ouroboros import config
+def _isolate_manager(tmp_path, monkeypatch):
+    settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
     configure = mcp_client.reconfigure_from_settings
+
     def configured(settings):
-        monkeypatch.setattr(config, "load_settings", lambda: settings)
+        # Tool modules first imported here must keep the reader, not this fixture's value.
+        settings_path.write_text(json.dumps(settings), encoding="utf-8")
         configure(settings)
+
     monkeypatch.setattr(mcp_client, "reconfigure_from_settings", configured)
     mcp_client.reset_manager_for_tests()
     yield
@@ -176,19 +180,13 @@ def test_web_tool_restriction_preserves_mcp_discovery_and_dispatch(
     assert len(fake.call_calls) == 1
 
 
-def test_schemas_cold_worker_adopts_catalog_without_listing(registry, monkeypatch):
+def test_schemas_cold_worker_adopts_catalog_without_listing(registry):
     fake = _FakeTransport(
         [{"name": "ping", "description": "Ping", "input_schema": {"type": "object", "properties": {}}}]
     )
     _wire_singleton(fake)
 
-    import ouroboros.config as config_mod
-
-    monkeypatch.setattr(
-        config_mod,
-        "load_settings",
-        lambda: _settings(_good_server(id="svc")),
-    )
+    config.SETTINGS_PATH.write_text(json.dumps(_settings(_good_server(id="svc"))), encoding="utf-8")
 
     assert not any(row["function"]["name"].startswith("mcp_") for row in registry.schemas())
     assert fake.list_calls == []
@@ -273,6 +271,10 @@ def test_local_readonly_subagent_can_call_mcp_tool(tmp_path, monkeypatch):
     mcp_client.reconfigure_from_settings(_settings(_good_server(id="svc")))
     mcp_client.get_manager().refresh_server("svc")
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    from ouroboros.tools import control
+
+    assert control.load_settings is config.load_settings
+    assert control.load_settings(strict=True)["MCP_SERVERS"][0]["id"] == "svc"
     registry.set_context(
         ToolContext(
             repo_dir=tmp_path,
