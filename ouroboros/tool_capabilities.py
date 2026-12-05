@@ -79,6 +79,7 @@ LOCAL_READONLY_SUBAGENT_MODE: str = "local_readonly_subagent"
 # by explicit product decision, so this mode is not a remote website sandbox.
 LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "inspect_harness",
+    "inspect_route",
     "inspect_subagent",
     "finish_task",
     *OWN_FORM_TOOL_NAMES,
@@ -141,6 +142,7 @@ ACTING_SUBAGENT_MODE: str = "acting_subagent"
 # explicitly granted per-child via TaskConstraint.external_tool_grants.
 ACTING_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "inspect_harness",
+    "inspect_route",
     "inspect_subagent",
     "finish_task",
     *OWN_FORM_TOOL_NAMES,
@@ -209,8 +211,10 @@ READ_ONLY_PARALLEL_TOOLS: frozenset[str] = frozenset({
 # (owner 06.11, A; _outcome_tool_errors.warns_without_review). Every parallel-safe read, plus reads that cannot run in
 # parallel. A tool not named here stays loud unless its leftover is details-only (a command that ran and failed, a call
 # refused before running: _outcome_tool_errors).
+# Note: inspect_route stays in PURE_READ_TOOLS (not INERT_READ_TOOLS / READ_ONLY_PARALLEL_TOOLS)
+# because refresh_catalog=True performs an outbound HTTP fetch to public OpenRouter /endpoints.
 PURE_READ_TOOLS: frozenset[str] = READ_ONLY_PARALLEL_TOOLS | frozenset({
-    "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read",
+    "inspect_route", "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read",
 })
 
 # Enqueue-only tools safe to emit in parallel within one tool-call round.

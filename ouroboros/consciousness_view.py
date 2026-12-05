@@ -673,15 +673,49 @@ def spend_text(rows) -> str:
 
 
 def cache_writes_text(drive_root, now: float = 0.0) -> str:
-    """The install's cache writes of the last 24 hours as one wake fact (``gateway.cost_period``, the Costs page's own
-    view, read once per wake). A view that cannot be read is said as unknown, never as none, and the wake goes on."""
+    """The install's cache writes (and measured 24 h uncached input / upstream switches, Fork 5A)
+    as one wake fact (``gateway.cost_period``, read once per wake). A view that cannot be read is
+    said as unknown, never as none, and the wake goes on."""
     try:
         from ouroboros.gateway.cost_period import cost_period
 
-        return _cache_writes_line(cost_period(pathlib.Path(drive_root), "24h", now=now or None)["cache_writes"])
+        view = cost_period(pathlib.Path(drive_root), "24h", now=now or None)
+        base = _cache_writes_line(view["cache_writes"])
+        extra = _uncached_input_line(view.get("uncached_input") or ())
+        return f"{base}\n- install uncached input (24 h): {extra}" if extra else base
     except Exception:
         log.warning("The last day's cache writes could not be read for this wake", exc_info=True)
         return "unknown (could not be read)"
+
+
+def _uncached_input_line(rows) -> str:
+    """Compact 24 h uncached-input summary with % shares (empty when no measured uncached input exists, e.g. local/idle).
+
+    Lists every cause without silently dropping ``moved_upstream`` (matching ``_cache_writes_line``).
+    """
+    classes: dict[str, dict] = {}
+    for row in rows:
+        held = classes.setdefault(row["class"], {"calls": 0, "tokens": 0})
+        held["calls"] += int(row.get("calls") or 0)
+        held["tokens"] += int(row.get("uncached_tokens") or 0)
+    if not classes:
+        return ""
+    calls = sum(h["calls"] for h in classes.values())
+    tokens = sum(h["tokens"] for h in classes.values())
+    if tokens <= 0:
+        return ""
+    order = sorted(classes.items(), key=lambda item: (-item[1]["tokens"], item[0]))
+    parts = [
+        f"{name} {held['calls']} ({held['tokens']:,} tok, {round(held['tokens'] / tokens * 100)}%)"
+        for name, held in order
+    ]
+    moved = classes.get("moved_upstream")
+    moved_note = (
+        f"; after upstream switch: {round(moved['tokens'] / tokens * 100)}% ({moved['tokens']:,} tok / {moved['calls']} calls)"
+        if moved and moved["tokens"] > 0
+        else ""
+    )
+    return f"{calls} calls, {tokens:,} tokens{moved_note}; causes: " + ", ".join(parts)
 
 
 def _cache_writes_line(rows) -> str:

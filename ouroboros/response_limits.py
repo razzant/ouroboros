@@ -6,7 +6,6 @@ Metadata adapters publish only fields meaning a maximum; no error-number learnin
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import os
 from typing import Any
 
 
@@ -70,49 +69,88 @@ class ResponseLimit:
                                                if isinstance(routing, dict) else routing)  # an empty list excludes nothing
 
 
-def _target_or_provider(target: dict, routing: Any = None) -> Any:
+def _target_or_provider(target: dict, routing: Any = None, *, drive_root: Any = None) -> Any:
     if routing is not None:
         return routing
-    if "capability_route" in target and target.get("provider_routing") is None and "OUROBOROS_OR_PROVIDER" not in os.environ:
-        return {}
-    from ouroboros.llm_routing import _resolve_or_provider
+    from collections.abc import Mapping
+    from ouroboros.config import runtime_setting
+    from ouroboros.llm_routing import _resolve_or_provider, current_work_route_options, openrouter_chat_routing
 
+    model = str((target.get("capability_route") or {}).get("model") or target.get("model")
+                or target.get("resolved_model") or "")
+    work_opts = (
+        target.get("work_route_options")
+        if isinstance(target.get("work_route_options"), Mapping)
+        else current_work_route_options(model)
+    )
+    has_work = bool(work_opts)
+    has_setting = bool(str(runtime_setting("OUROBOROS_OR_PROVIDER", "") or "").strip())
+    if "capability_route" in target and target.get("provider_routing") is None and not has_setting and not has_work:
+        if not model:
+            return {}
+        from ouroboros.serving_preferences import get_serving_preference
+
+        if not get_serving_preference(model, drive_root=drive_root):
+            return {}
+    if target.get("provider") == "openrouter" and model:
+        composed = openrouter_chat_routing(target, [], drive_root=drive_root)
+        if composed:
+            return composed
     return _resolve_or_provider(target.get("provider_routing"))
 
 
-def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None) -> tuple[int, int] | None:
-    """``(min_max, max_max)`` completion tokens across strictly pinned OpenRouter endpoints, or ``None``."""
+def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, drive_root: Any = None) -> tuple[int, int] | None:
+    """``(proven_min, ceiling_max)`` completion tokens across admitted OpenRouter endpoints, or ``None``.
+
+    Grounded in Probe P-R3 (2026-12-05): OpenRouter runs ``Tier Endpoint Rows -> Filter by Context
+    Length -> order / Filter by Fallback``.
+    - Filter-only dicts (e.g. bare ``{"allow_fallbacks": False}`` / ``repro`` or
+      ``{"require_parameters": True}``) do not narrow the endpoint pool beyond OpenRouter's
+      top-provider guarantee, so they return ``None`` and keep the model's proven top-provider ceiling.
+    - Hard-pinned subsets (``allow_fallbacks is False`` with explicit ``only`` or ``order``) prove
+      ``(min(limits), max(limits))`` only when every admitted endpoint declares a positive limit.
+    - Soft routing (``allow_fallbacks`` not ``False``) lets OpenRouter skip under-sized endpoints
+      before ranking, so known positive limits prove ``(max(known), max(known))``.
+    """
+    from ouroboros.llm_routing import routing_admits_any_endpoint
     from ouroboros.openrouter_attribution import is_public_openrouter_api
+    from ouroboros.openrouter_routing import admitted_endpoints
     from ouroboros.pricing import PartialEndpointCatalog, _read_endpoint_catalog
 
     base_url = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
     if base_url and not is_public_openrouter_api(base_url):
         return None
-    effective = _target_or_provider(target, routing)
+    effective = _target_or_provider(target, routing, drive_root=drive_root)
     if not isinstance(effective, dict):
         return None
-    cleaned = {k: v for k, v in effective.items() if v not in ([], {}, "")}
-    only = cleaned.get("only")
-    if (set(cleaned) > {"only", "allow_fallbacks", "require_parameters"} or cleaned.get("allow_fallbacks") is not False
-            or not isinstance(only, list) or not only or not all(isinstance(s, str) and s.strip() for s in only)):
+    cleaned = {k: v for k, v in effective.items() if v not in ([], {}, "", None)}
+    if not cleaned or not routing_admits_any_endpoint(cleaned):
         return None
     model = str((target.get("capability_route") or {}).get("model") or target.get("model")
                 or target.get("resolved_model") or "")
     catalog = _read_endpoint_catalog(model, allow_live_fetch=False) if model else {}
     if not catalog or isinstance(catalog, PartialEndpointCatalog):
         return None
-    matched = {}
-    for raw_sel in only:
-        sel = raw_sel.strip().lower()
-        hits = {tag: row for tag, row in catalog.items()
-                if tag.lower() == sel or tag.lower().startswith(sel + "/")}
-        if not hits:
-            return None
-        matched.update(hits)
-    limits = [positive_limit(getattr(row, "source", {}).get("max_completion_tokens")) for row in matched.values()]
-    if not limits or not all(limits):
+    from ouroboros.model_slots import resolve_processing_preference
+
+    proc_mode = (
+        str(target["processing_preference"] or "").strip()
+        if "processing_preference" in target
+        else str(resolve_processing_preference() or "").strip()
+    )
+    matched = admitted_endpoints(catalog, cleaned, processing_mode=proc_mode, model=model)
+    if not matched:
         return None
-    return min(limits), max(limits)
+    limits = [positive_limit(getattr(row, "source", {}).get("max_completion_tokens")) for row in matched.values()]
+    if cleaned.get("allow_fallbacks") is False and (cleaned.get("only") or cleaned.get("order")):
+        if not limits or not all(limits):
+            return None
+        return min(limits), max(limits)
+    known = [x for x in limits if x > 0]
+    if not known:
+        return None
+    top = max(known)
+    return top, top
 
 
 # These providers derive the endpoint from dispatch, not a preview's URL.
@@ -456,11 +494,12 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
     allow_fetch = route.get("allow_fetch", True)
     eff_target = target or {"provider": provider, "model": route["model"], "base_url": base_url}
     if provider == "openrouter" and allow_fetch:
+        from ouroboros.llm_routing import routing_admits_any_endpoint
         from ouroboros.openrouter_attribution import is_public_openrouter_api
 
         eff_base = str((eff_target.get("capability_route") or {}).get("dispatch_base_url") or base_url or "")
-        eff_or = _target_or_provider(eff_target)
-        if (not eff_base or is_public_openrouter_api(eff_base)) and isinstance(eff_or, dict) and eff_or.get("only"):
+        eff_or = _target_or_provider(eff_target, drive_root=drive_root)
+        if (not eff_base or is_public_openrouter_api(eff_base)) and isinstance(eff_or, dict) and routing_admits_any_endpoint(eff_or):
             from ouroboros.pricing import _read_endpoint_catalog
 
             _read_endpoint_catalog(route["model"], allow_live_fetch=True)
@@ -468,7 +507,7 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
         options=options or None, allow_fetch=allow_fetch, api_key=api_key, read_failed=read_failed,
         observed=read or None)
     if provider == "openrouter" and res.source not in {"owner_ack", "legacy_owner_ceiling"}:
-        pinned = _pinned_openrouter_endpoint_limits(eff_target)
+        pinned = _pinned_openrouter_endpoint_limits(eff_target, drive_root=drive_root)
         if pinned is not None:
             res = replace(res, max_output_tokens=pinned[0], status="confirmed",
                           source="openrouter_endpoints", observed_at=utc_now_iso(), stale=False)
@@ -578,11 +617,12 @@ def response_allowance(model: str, requested: int, *, use_local=False, model_rol
     provider = target.get("provider", "")
     pinned_routing = {} if capability_route else None
     if provider == "openrouter" and allow_fetch:
+        from ouroboros.llm_routing import routing_admits_any_endpoint
         from ouroboros.openrouter_attribution import is_public_openrouter_api
 
         eff_base = str((target.get("capability_route") or {}).get("dispatch_base_url") or target.get("base_url") or "")
         eff_or = _target_or_provider(target, pinned_routing)
-        if (not eff_base or is_public_openrouter_api(eff_base)) and isinstance(eff_or, dict) and eff_or.get("only"):
+        if (not eff_base or is_public_openrouter_api(eff_base)) and isinstance(eff_or, dict) and routing_admits_any_endpoint(eff_or):
             from ouroboros.pricing import _read_endpoint_catalog
 
             _read_endpoint_catalog(model, allow_live_fetch=True)

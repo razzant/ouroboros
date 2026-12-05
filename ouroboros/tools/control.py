@@ -314,18 +314,40 @@ def _finish_task_entry() -> ToolEntry:
 
 def get_tools() -> List[ToolEntry]:
     from ouroboros.native_task_wait import SLEEP_PARAMS
+    from ouroboros.route_inspection import inspect_route_tool
     from ouroboros.subagent_inspection import inspect_subagent_tool
 
     return [
         *_sibling_tool_entries(),
+        ToolEntry("inspect_route", {
+            "name": "inspect_route",
+            "description": (
+                "Inspect any model route (current acting route by default, or named route, role, or configured subagent_id): "
+                "active serving controls & floors, dated OpenRouter endpoint catalog (prices, cache discount, quantization, "
+                "uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
+                "effective $/M, cache hit %, upstream switches, p50/p90 latency/TTFT, errors), cold/warm counterfactual cost, "
+                "and passive subscription quota/computer facts for Claudexor subagents. Zero OpenRouter HTTP calls on non-OpenRouter lanes."
+            ),
+            "parameters": {"type": "object", "properties": {
+                "route": {"type": "string", "description": "Exact model route (e.g. openrouter::z-ai/glm-5.3). Omit to inspect current acting route."},
+                "subagent_id": {"type": "string", "description": "Configured actor id or handle from Available subagents."},
+                "role": {"type": "string", "enum": ["main", "light", "consciousness"], "description": "Configured role slot to inspect."},
+                "period": {"type": "string", "enum": ["24h", "7d", "30d"], "default": "24h", "description": "Empirical history window."},
+                "request_kind": {"type": "string", "enum": ["text", "image"], "default": "text"},
+                "refresh_catalog": {"type": "boolean", "default": False, "description": "Force live OpenRouter /endpoints refresh (no-op on other lanes)."},
+                "sample_prompt_tokens": {"type": "integer", "default": 200000, "description": "Prompt size for conditional cold/warm cost math."},
+                "sample_output_tokens": {"type": "integer", "default": 4000, "description": "Output size for conditional cold/warm cost math."},
+                "sample_cache_hit_rate": {"type": "number", "default": 0.9, "description": "Cache hit rate (0..1) for conditional warm cost math."},
+            }, "required": [], "additionalProperties": False},
+        }, inspect_route_tool, safety_policy="skip"),
         ToolEntry("inspect_subagent", {
             "name": "inspect_subagent",
-            "description": "Inspect one configured actor from this task's captured catalog: exact route, model, account pin and access, with dated passive engine quota/resource facts. Works without Quotas. Never starts or refreshes an engine/provider, changes accounts, or chooses an executor. Missing/stale facts and unhonored model/request selectors remain unknown; availability is not an execution guarantee.",
+            "description": "Compatibility alias for inspect_route on a configured actor: exact route, model, account pin and access, with dated passive engine quota/resource facts.",
             "parameters": {"type": "object", "properties": {
                 "subagent_id": {"type": "string", "description": "Exact configured actor id or handle."},
                 "request_kind": {"type": "string", "enum": ["text", "image"], "default": "text"},
             }, "required": ["subagent_id"], "additionalProperties": False},
-        }, inspect_subagent_tool),
+        }, inspect_subagent_tool, alias_for="inspect_route"),
         _finish_task_entry(),
         ToolEntry("set_tool_timeout", {
             "name": "set_tool_timeout",
@@ -551,6 +573,11 @@ def get_tools() -> List[ToolEntry]:
                                             "paid alternatives; after its content filter's stop nothing is there to wait for, "
                                             "so this run ends as interrupted, without them. The next real request tests it; no timer or probe does. "
                                             "Not with model.")},
+                "route_options": {"type": "object", "description": "OpenRouter provider routing object (only/ignore/order/sort/quantizations/max_price/preferred_*/allow_fallbacks/zdr/data_collection); {} clears caller's layer. Inspect options via inspect_route."},
+                "route_scope": {"type": "string", "enum": ["work", "standing"], "default": "work",
+                                "description": "With route_options: work applies to this task only; standing saves per-route preference for all calls on that route (integrating foci / Full Consciousness)."},
+                "route": {"type": "string", "description": "With route_options and route_scope='standing': target exact route (e.g. openrouter::z-ai/glm-5.3) without switching this work's acting model."},
+                "why": {"type": "string", "description": "Brief rationale recorded alongside a standing route_options preference."},
             }, "required": []},
         }, _switch_model),
         get_task_result_entry(),

@@ -283,6 +283,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         "route": {key: getattr(ctx, key, None) for key in (
             "active_model", "active_effort", "active_use_local", "active_context_mode",
             "active_model_override", "active_effort_override", "active_use_local_override",
+            "active_route_options", "active_route_options_route", "active_route_options_by",
             "active_role_override", "_switch_role", "route_wait_on_primary", "primary_route", "_route_facts_pending",
             "route_choice", "_pending_handover_reason",  # a host switch may still be waiting for its first reply
             "_lead_episode", "_lead_cause", "_lead_return_from", "_lead_role",  # one departure fact, including an unaccepted return

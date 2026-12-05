@@ -307,15 +307,31 @@ class _RecoveryLadderMixin:
         routing = extra.get("provider", {}) if isinstance(extra, dict) else None
         if not isinstance(routing, dict) or routing.get("allow_fallbacks") is False:
             return None  # fallbacks already forbidden, or a carrier shape this rung does not rewrite
+        incumbent_only = routing.get("only")
+        if isinstance(incumbent_only, list) and incumbent_only:
+            from ouroboros.openrouter_routing import intersect_provider_selectors
+            from ouroboros.pricing import _read_endpoint_catalog
+
+            route_model = str(target.get("usage_model") or target.get("resolved_model") or "")
+            cat = _read_endpoint_catalog(route_model, allow_live_fetch=False) if route_model else None
+            narrowed = (
+                intersect_provider_selectors(incumbent_only, providers, catalog=cat if isinstance(cat, dict) else None)
+                if providers else list(incumbent_only)
+            )
+            if not narrowed:
+                return None  # do not widen an exact incumbent 'only' outside its authorized pool
+            only_for_reask = narrowed
+        else:
+            only_for_reask = providers
         retry_payload = copy.deepcopy(payload)
         retry_routing = retry_payload.setdefault("extra_body", {}).setdefault("provider", {})
-        retry_routing.update({"allow_fallbacks": False, **({"only": providers} if providers else {})})
+        retry_routing.update({"allow_fallbacks": False, **({"only": only_for_reask} if only_for_reask else {})})
         log.warning(
             "OpenRouter final status %s is not among its upstream attempts' statuses %s; "
             "re-asking %s once on %s without provider fallbacks",
             status, sorted(statuses),
             str(target.get("usage_model") or target.get("resolved_model") or "(unknown model)"),
-            ", ".join(providers) or "its own choice of provider",
+            ", ".join(only_for_reask) or "its own choice of provider",
         )
         return retry_payload
 
@@ -405,11 +421,25 @@ class _RecoveryLadderMixin:
         retry_kwargs = copy.deepcopy(kwargs)
         retry_kwargs["messages"] = self._strip_openrouter_roundtrip_metadata(messages)
         if not self._has_replayed_reasoning_metadata(retry_kwargs["messages"]):
+            from ouroboros.llm_routing import openrouter_chat_routing
+
             extra_body = retry_kwargs.get("extra_body")
-            provider = extra_body.get("provider") if isinstance(extra_body, dict) else None
-            if isinstance(provider, dict):
-                provider.pop("allow_fallbacks", None)
-                if not provider:
+            if isinstance(extra_body, dict) and isinstance(extra_body.get("provider"), dict):
+                # Keep THIS attempt's authorized selectors/ranking intact so concurrent standing edits
+                # cannot redirect the retry to an unauthorized pool or combine order + sort; drop ONLY
+                # the host-synthesized sealed-reasoning allow_fallbacks=False pin when sources allow it.
+                repaired = copy.deepcopy(extra_body["provider"])
+                if repaired.get("allow_fallbacks") is False:
+                    stripped_sources = openrouter_chat_routing(target, retry_kwargs["messages"])
+                    if stripped_sources.get("allow_fallbacks") is False:
+                        pass  # owner floor, owner_words, or work explicitly requires allow_fallbacks=False
+                    elif "allow_fallbacks" in stripped_sources:
+                        repaired["allow_fallbacks"] = stripped_sources["allow_fallbacks"]
+                    else:
+                        repaired.pop("allow_fallbacks", None)
+                if repaired:
+                    extra_body["provider"] = repaired
+                else:
                     extra_body.pop("provider", None)
                 if not extra_body:
                     retry_kwargs.pop("extra_body", None)
@@ -527,11 +557,22 @@ class _RecoveryLadderMixin:
 
             def dispatch():
                 timeout = physical_dispatch_timeout(transport_timeout)
+                t_dispatch = time.monotonic()
                 try:
                     response = create_fn(**candidate, **({"timeout": timeout} if timeout is not None else {}))
                     if candidate.get("stream"):
                         response = consume_stream(response, expected_choices=candidate.get("n", 1),
-                                                  responses=responses_route(target), opencode_go=request.opencode_go)
+                                                  responses=responses_route(target), opencode_go=request.opencode_go,
+                                                  started_mono=t_dispatch)
+                    else:
+                        elapsed_ms = round(max(0.0, time.monotonic() - t_dispatch) * 1000)
+                        try:
+                            if isinstance(response, dict):
+                                response["_physical_timing"] = {"duration_ms": elapsed_ms}
+                            else:
+                                object.__setattr__(response, "_physical_timing", {"duration_ms": elapsed_ms})
+                        except Exception:
+                            pass
                 except Exception as error:
                     if search_server_tool:
                         refusal_failure_payload(error)  # Retain charges on non-tier search failures too.
@@ -744,11 +785,22 @@ class _RecoveryLadderMixin:
 
             async def dispatch():
                 timeout = physical_dispatch_timeout(transport_timeout)
+                t_dispatch = time.monotonic()
                 try:
                     response = await create_fn(**candidate, **({"timeout": timeout} if timeout is not None else {}))
                     if candidate.get("stream"):
                         response = await consume_stream_async(response, expected_choices=candidate.get("n", 1),
-                                                              responses=responses_route(target), opencode_go=request.opencode_go)
+                                                              responses=responses_route(target), opencode_go=request.opencode_go,
+                                                              started_mono=t_dispatch)
+                    else:
+                        elapsed_ms = round(max(0.0, time.monotonic() - t_dispatch) * 1000)
+                        try:
+                            if isinstance(response, dict):
+                                response["_physical_timing"] = {"duration_ms": elapsed_ms}
+                            else:
+                                object.__setattr__(response, "_physical_timing", {"duration_ms": elapsed_ms})
+                        except Exception:
+                            pass
                 except Exception as error:
                     refusal = processing_refusal(target, candidate, error)
                     if refusal is error:

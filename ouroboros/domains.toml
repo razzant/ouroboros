@@ -464,6 +464,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/agent_note.py" = "D11"  # the command door's agent-note variant: a program's words, never the owner's
 "ouroboros/gateway/update_progress.py" = "D11"
 "ouroboros/gateway/cost_breakdown.py" = "D11"
+"ouroboros/gateway/route_preferences_api.py" = "D11"
 "ouroboros/gateway/cost_period.py" = "D11"
 "ouroboros/gateway/extensions.py" = "D11"
 "ouroboros/gateway/widgets.py" = "D11"
@@ -592,6 +593,8 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/llm_pricing.py" = "D02"
 "ouroboros/llm_substitution.py" = "D02"
 "ouroboros/llm_routing.py" = "D02"
+"ouroboros/openrouter_routing.py" = "D02"
+"ouroboros/serving_preferences.py" = "D02"
 "ouroboros/llm_observability.py" = "D02"
 "ouroboros/llm_probe.py" = "D02"
 "ouroboros/llm_stream.py" = "D02"
@@ -923,6 +926,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/delegate_directory.py" = "D07"
 "ouroboros/subagents.py" = "D07"
 "ouroboros/subagent_route_health.py" = "D07"
+"ouroboros/route_inspection.py" = "D07"
 "ouroboros/subagent_inspection.py" = "D07"
 "ouroboros/claudexor_observations.py" = "D07"
 "ouroboros/engine_facts.py" = "D07"
@@ -986,6 +990,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/compact_context.py" = "D03"
 "ouroboros/tools/control.py" = "D08"
 "ouroboros/tools/control_maintenance.py" = "D08"
+"ouroboros/tools/control_route_options.py" = "D07"
 "ouroboros/tools/control_scheduling.py" = "D07"
 "ouroboros/tools/control_subagent_spec.py" = "D07"
 "ouroboros/tools/control_task_results.py" = "D07"
@@ -1533,6 +1538,7 @@ lazy_only = [
   "D01->D11",
   "D02->D05",
   "D02->D11",
+  "D02->D13",
   "D02->D17",
   "D03->D05",
   "D03->D06",

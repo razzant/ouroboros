@@ -305,6 +305,7 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
         # upstream's); ``cache_write_tokens_by_ttl``: the provider's own split of the writes by lifetime.
         **{key: copy.deepcopy(normalized[key]) for key in (
             "effort", "effort_resolution", "processing", "speed", "service_tier", "cost_basis", "cost_coverage",
-            "price_source", "cost_invalid", "response_provider", "cache_write_tokens_by_ttl", "cache_write_tokens_invalid")
+            "price_source", "cost_invalid", "response_provider", "duration_ms", "ttft_ms",
+            "cache_write_tokens_by_ttl", "cache_write_tokens_invalid")
            if key in normalized},
     )

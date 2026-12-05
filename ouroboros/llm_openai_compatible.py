@@ -621,9 +621,22 @@ class _OpenAICompatibleLaneMixin:
             usage["service_tier"] = resp_dict["service_tier"]
         attach_processing_receipt(target, usage)
         usage.pop("stream_receipt", None)  # host-owned stream receipt, never a provider usage extension
+        usage.pop("duration_ms", None)
+        usage.pop("ttft_ms", None)
         if (wire_completion is None or isinstance(wire_completion, AssembledResponse)) and isinstance(
                 resp_dict.get("_stream_receipt"), dict):
             usage["stream_receipt"] = dict(resp_dict["_stream_receipt"])
+            for timing_key in ("duration_ms", "ttft_ms"):
+                if isinstance(usage["stream_receipt"].get(timing_key), (int, float)):
+                    usage[timing_key] = int(usage["stream_receipt"][timing_key])
+        phys_timing = (
+            wire_completion.get("_physical_timing")
+            if isinstance(wire_completion, dict)
+            else getattr(wire_completion, "_physical_timing", None)
+        )
+        if isinstance(phys_timing, dict) and "duration_ms" not in usage:
+            if isinstance(phys_timing.get("duration_ms"), (int, float)):
+                usage["duration_ms"] = int(phys_timing["duration_ms"])
         if isinstance(usage, dict):
             # These keys are host-owned projections of designated outer fields;
             # provider usage extensions must not spoof their provenance.

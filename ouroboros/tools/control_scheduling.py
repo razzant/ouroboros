@@ -284,11 +284,22 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
     )
     from ouroboros.helper_receipt import build, render
 
+    ro_note = ""
+    if isinstance(configured, dict) and "route_options" in configured:
+        ro_val = configured.get("route_options")
+        q_sum = configured.get("route_options_quantization") if isinstance(configured.get("route_options_quantization"), dict) else {}
+        ro_bits = [f"route_options={json.dumps(ro_val, ensure_ascii=False, sort_keys=True)}"]
+        if q_sum.get("catalog_complete"):
+            admitted_f = ", ".join(q_sum.get("admitted_formats") or []) or "none"
+            excluded_f = ", ".join(q_sum.get("excluded_formats") or []) or "none"
+            ro_bits.append(f"quantizations admitted=[{admitted_f}] excluded=[{excluded_f}]")
+        ro_note = "\nServing: " + "; ".join(ro_bits)
     return (
         f"Subagent request queued {task_ids[0]}: {objective} "
         f"(subagent_id={selected_name}, route={route_kind}, {commitment})"
         f"{worker_note}{pool_note}{legacy_note}\n{render(build(_schedule_receipt_facts(emission, route_kind, selected_name)))}"
         f"{_effort_request_note(configured, str(emission.get('requested_effort') or ''), getattr(ctx, 'task_metadata', None))}"
+        f"{ro_note}"
         f"{emission.get('held_note') or ''}"
         + "".join(f"\n{note}" for note in emission.get("knowledge_notes_feedback") or ())
     )
@@ -840,6 +851,21 @@ def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, 
             ",".join(code for code, _problem in found if code))
 
 
+def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_subagent: Dict[str, Any]):
+    """Check route compatibility and optional ``route_options``; returns ``(route, configured, refusal, reason)``."""
+    route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
+    route_refusal, route_reason = _route_refusal(fields, route)
+    if route_refusal:
+        return route, configured_subagent, route_refusal, route_reason
+    if "route_options" in fields:
+        from ouroboros.tools.control_route_options import attach_subagent_route_options
+
+        configured_subagent, ro_err = attach_subagent_route_options(ctx, fields, route, configured_subagent)
+        if ro_err:
+            return route, configured_subagent, ro_err, "invalid_route_options"
+    return route, configured_subagent, "", ""
+
+
 def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, **params: Any) -> str:
     allowed_params = schedule_subagent_param_names() | HIDDEN_LEGACY_SCHEDULE_PARAMS
     unsupported = sorted(str(key) for key in params if key not in allowed_params)
@@ -886,8 +912,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             ctx, configured_subagent, settings, **({"supervisor": params["supervisor"]} if "supervisor" in params else {}))
     except SubagentSelectionError as exc:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ {exc.code}: {exc.detail}", reason=exc.code)
-    route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
-    route_refusal, route_reason = _route_refusal(fields, route)
+    route, configured_subagent, route_refusal, route_reason = _apply_route_checks(ctx, fields, configured_subagent)
     if route_refusal:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", route_refusal, reason=route_reason)
     requested_model_lane = "auto"  # bounded historical projection only

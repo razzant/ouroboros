@@ -6949,9 +6949,27 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 [data-cost-class="uncached_input"] { background: var(--text-meta); }
 [data-cost-class="unclassified"], [data-cost-class="unsplit"] { background: var(--text-meta); opacity: 0.4; }  /* outside the four classes */
 .costs-period-writes td:first-child { overflow-wrap: anywhere; }
+.costs-period-upstreams { margin-top: var(--space-1); }
+.costs-period-upstream-table td:first-child { overflow-wrap: anywhere; }
+.costs-route-prefs { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.costs-route-prefs[hidden] { display: none; }
+.costs-route-prefs-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.costs-pref-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.costs-pref-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-2) var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid rgba(var(--neutral-rgb), 0.06); min-width: 0; }
+.costs-pref-row:last-child { border-bottom: 0; }
+.costs-pref-body { display: grid; gap: var(--space-1); flex: 1 1 14rem; min-width: 0; }
+.costs-pref-route { color: var(--text-primary); font-weight: 600; overflow-wrap: anywhere; }
+.costs-pref-summary { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.costs-pref-meta { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.costs-pref-error { margin: 0; font-size: var(--type-meta); overflow-wrap: anywhere; }
+.costs-pref-error[hidden] { display: none; }
+.costs-pref-clear { flex: none; align-self: center; }
 /* The period choice wraps on a narrow card: under a finger it takes the touch minimum as its height. */
 @media (pointer: coarse) {
     .costs-period-choice { --control-h: var(--touch-target-min); }
+    .costs-period-upstreams > summary,
+    .costs-pref-clear,
+    .costs-pref-settings { min-height: var(--touch-target-min); }
 }
 /* Costs › the widgets their authors place here (costs_widgets.js): one card per widget in the Widgets board's own
    anatomy, its head (title; status and Start/Stop; the door to its board card) over its frame, which lies on the card
@@ -7055,6 +7073,18 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     .cost-table.costs-period-writes :is(th, td) { border-bottom: 0; white-space: normal; }
     .costs-period-writes tr > :first-child { grid-column: 1 / -1; }
     .costs-period-writes tr > :nth-child(2) { text-align: left; }
+    .costs-period-writes.costs-period-uncached tr { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .costs-period-upstream-table, .costs-period-upstream-table :is(thead, tbody, th, td) { display: block; }
+    .costs-period-upstream-table tr {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        column-gap: var(--space-2);
+        border-bottom: 1px solid rgba(var(--neutral-rgb), 0.04);
+    }
+    .costs-period-upstream-table thead tr { border-bottom-color: var(--divider); }
+    .cost-table.costs-period-upstream-table :is(th, td) { border-bottom: 0; white-space: normal; }
+    .costs-period-upstream-table tr > :first-child { grid-column: 1 / -1; }
+    .costs-period-upstream-table tr > :nth-child(2) { text-align: left; }
 }
 
 /* Dashboard Storage (the owner-started count and the free-space tray): shared card, type, spacing

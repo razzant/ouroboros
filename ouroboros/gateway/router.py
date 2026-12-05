@@ -138,6 +138,7 @@ def collect_routes(
         file_browser_routes,
     )
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
+    from ouroboros.gateway.route_preferences_api import route_preferences_routes
     from ouroboros.gateway.logs import api_logs_raw, api_logs_tail
     from ouroboros.gateway.storage import storage_routes
     from ouroboros.gateway.marketplace import (
@@ -345,6 +346,7 @@ def collect_routes(
         Route("/api/update/description", endpoint=api_update_description, methods=["POST"]),
         Route("/api/update/apply", endpoint=api_update_apply, methods=["POST"]),
         Route("/api/cost-breakdown", endpoint=make_cost_breakdown_endpoint(data_dir)),
+        *route_preferences_routes(data_dir),
         *storage_routes(data_dir), *_kept_service_routes(),
         Route("/api/evolution-data", endpoint=api_evolution_data),
         *_room_reading_routes(data_dir),

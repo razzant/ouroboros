@@ -888,11 +888,18 @@ def _record_llm_call_error(
         "model": ctx.model,
     }
     display_code = "403" if private_frame else classification.provider_code
+    err_resp_provider = str(
+        (getattr(error, "usage", None) or {}).get("response_provider")
+        or (getattr(error, "route", None) or {}).get("response_provider")
+        or getattr(error, "response_provider", "")
+        or ""
+    ).strip()
     error_event = {
         "ts": utc_now_iso(), "type": "llm_api_error", **identity, "error": display_error,
         "error_kind": classification.kind, "retry_same_request": will_retry,
         "status_code": classification.status_code, "provider_code": display_code,
         "provider_message": provider_message, "use_local": ctx.use_local, "provider": "local" if ctx.use_local else _resolver_route(ctx.model).kind,  # where it went
+        **({"response_provider": err_resp_provider} if err_resp_provider else {}),
         "requested_profile": ((getattr(error, "usage", {}) or {}).get("claudexor") or {}).get("requested_profile", ctx.requested_profile),
         "observed_route": dict(getattr(error, "route", {}) or {}),
         **public_custody, **display_fields, **({"operation_id": str(error.operation_id)} if getattr(error, "operation_id", "") else {}),
@@ -1177,17 +1184,35 @@ def _send_main_candidate(
     predicate = candidate_predicate if candidate_predicate is not None else physical_fit_predicate
     if candidate_predicate is not None and physical_fit_predicate is not None:
         predicate = lambda request: candidate_predicate(request) is not False and physical_fit_predicate(request) is not False
+    tool_ctx = getattr(current_model_wait(), "tool_context", None)
     if physical_context is not None:
         from ouroboros.context_assembly_trace import bind_contribution_input
 
-        physical_context = bind_contribution_input(physical_context, kwargs, canonical_messages,
-                                                  getattr(current_model_wait(), 'tool_context', None))
+        physical_context = bind_contribution_input(physical_context, kwargs, canonical_messages, tool_ctx)
     binding = (contextlib.nullcontext() if physical_context is None and predicate is None else
                bind_physical_attempt_context(physical_context, candidate_predicate=predicate))
     if (reader := _main_schema_reader(kwargs.get("tools"), use_local=use_local)) is not None:
         kwargs = {**kwargs, "schema_reader": reader}
+    from ouroboros.config import get_runtime_mode
+    from ouroboros.consciousness_authority import effective_runtime_mode
+    from ouroboros.llm_routing import with_work_route_options
+
+    work_opts = getattr(tool_ctx, "active_route_options", None) if tool_ctx is not None else None
+    work_route = str(getattr(tool_ctx, "active_route_options_route", "") or "") if work_opts is not None else ""
+    work_by = str(getattr(tool_ctx, "active_route_options_by", "mind") or "mind") if work_opts is not None else "mind"
+    if work_opts is None and tool_ctx is not None:
+        sub_cfg = (getattr(tool_ctx, "task_metadata", None) or {}).get("configured_subagent")
+        if isinstance(sub_cfg, dict) and isinstance(sub_cfg.get("route_options"), dict):
+            work_opts = sub_cfg["route_options"]
+            work_route = str(sub_cfg.get("route_options_route") or "")
+    eff_rt_mode = effective_runtime_mode(get_runtime_mode(), getattr(tool_ctx, "task_metadata", None) or {}) if tool_ctx is not None else ""
+    route_scope = (
+        contextlib.nullcontext()
+        if work_opts is None and not eff_rt_mode
+        else with_work_route_options(work_opts, route=work_route, by=work_by, runtime_mode=eff_rt_mode)
+    )
     # Main's clock line per physical send; the consumed one joins ``canonical_messages``.
-    with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, main_send_scope(send_clock_policy, canonical_messages):
+    with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, route_scope, main_send_scope(send_clock_policy, canonical_messages):
         return llm.chat(**kwargs)
 
 

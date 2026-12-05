@@ -744,6 +744,8 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     normalized.pop("effort", None)
     normalized.pop("effort_resolution", None)
     normalized.pop("response_provider", None)  # the response's own outer label below, never a nested claim
+    normalized.pop("duration_ms", None)  # host-measured physical timings only, never provider usage extensions
+    normalized.pop("ttft_ms", None)
     normalized.pop("processing", None)  # Native session receipts enter through model_operation_usage.
     normalized.pop("provider_reported_cost_only", None)
     # Messages reports capacity in usage and speed separately. Chat/Responses report tier on the envelope.
@@ -755,6 +757,26 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
             normalized["response_provider"] = upstream
         if has_reported_service_tier(response, payload):
             normalized["service_tier"] = payload["service_tier"]
+        # Host-owned physical timings: stream assembly receipt (AssembledResponse / dict) or dispatch timer.
+        stream_rcpt = (
+            payload.get("_stream_receipt")
+            if isinstance(payload.get("_stream_receipt"), dict)
+            and (isinstance(response, dict) or type(response).__name__ == "AssembledResponse")
+            else None
+        )
+        if stream_rcpt is not None:
+            for timing_key in ("duration_ms", "ttft_ms"):
+                if isinstance(stream_rcpt.get(timing_key), (int, float)) and not isinstance(stream_rcpt.get(timing_key), bool):
+                    normalized[timing_key] = int(stream_rcpt[timing_key])
+    phys_timing = (
+        response.get("_physical_timing")
+        if isinstance(response, dict)
+        else getattr(response, "_physical_timing", None)
+    )
+    if isinstance(phys_timing, dict) and "duration_ms" not in normalized:
+        raw_dur = phys_timing.get("duration_ms")
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool):
+            normalized["duration_ms"] = int(raw_dur)
     creation = usage.get("cache_creation")
     if isinstance(creation, dict):
         split = {

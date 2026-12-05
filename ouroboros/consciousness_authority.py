@@ -403,11 +403,12 @@ def observe_argument_refusal(task_metadata: Any, name: str, args: Mapping[str, A
         )
     if (tool == "switch_model" and is_consciousness_origin(metadata)
             and normalize_level(metadata.get("consciousness_autonomy")) != LEVEL_FULL
-            and str(values.get("scope") or "") in {"room", "new", "main"}):
+            and (str(values.get("scope") or "") in {"room", "new", "main"}
+                 or str(values.get("route_scope") or "").strip().lower() == "standing")):
         return (
             "⚠️ RESOURCE_CONSTRAINT_BLOCKED: below Full autonomy a wake does not change Main, "
-            "a room's model or the model new work starts on; your human changes them in the "
-            "Model capsule or by a word in Main, a Full wake may carry the cite."
+            "a room's model, the model new work starts on, or standing route preferences; your human "
+            "changes them in Settings/Costs or by a word in Main, a Full wake may carry the change."
         )
     if not is_observe_origin(task_metadata):
         return ""
