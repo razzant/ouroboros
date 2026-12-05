@@ -7887,6 +7887,13 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     overflow-y: auto;
     overscroll-behavior: contain;
 }
+/* Docked, the column is the room's: it starts where the sidebar ends, so neither a notice nor the column's shadow room,
+   nor its scrollbar once cut, covers the sidebar; the notices wrap inside it. Its width is a share of the box a fixed
+   element spans (100%), not of 100vw, which is wider where the Interface size scales the page. A docked page without a
+   sidebar (first-run setup, onboarding.css) states a sidebar of no width, so its notices keep their own. */
+html[data-layout="docked"] #toast-stack {
+    max-inline-size: calc(100% - var(--app-inset-start) - var(--sidebar-effective-width));
+}
 /* Cut (toast.js names it a region), the column takes the pointer itself, as any scrolling box does: a wheel or a finger
    anywhere over it scrolls it in every engine (Linux WebKit finds a scroller only where it takes pointer events).
    Uncut, its empty box lets the page through and it does not scroll: a wheel or a finger over a whole notice would
@@ -7924,8 +7931,11 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
    only the measured shift). */
 .toast { transition: transform var(--motion-close) var(--ease-sheet); }
 .toast[data-gliding] { transform: translateY(var(--toast-shift, 0px)); transition: none; }
+/* Under reduced motion a notice appears and leaves at once: a leaving one is already out of flow with its siblings in
+   its place, so it stops showing and taking presses while it waits to be removed. */
 @media (prefers-reduced-motion: reduce) {
-    .toast { transition: none; }
+    .toast { transition: none; animation: none; }
+    .toast.is-hiding { animation: none; visibility: hidden; }
 }
 
 .skills-tab-panel {
