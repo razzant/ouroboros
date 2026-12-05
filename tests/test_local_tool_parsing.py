@@ -237,6 +237,38 @@ class TestParseToolCallsWithThink(unittest.TestCase):
         self.assertIsNone(parsed["content"])
         self.assertEqual(parsed["reasoning"], "I need to read the file first.")
 
+    def test_repeated_unclosed_xml_parameter_tags_are_linear(self):
+        import time
+        from ouroboros.llm import LLMClient
+
+        valid = "<tool_call><function=f><parameter=a>1</parameter></function></tool_call>"
+        for lead in ("", valid):
+            for prefix in ("", "<parameter=ok>1</parameter>"):
+                for bad in ("<parameter=a>", "<parameter=a", "<parameter="):
+                    content = lead + "<tool_call><function=f>" + prefix + (bad * 25_000) + "</function></tool_call>"
+                    msg = {"content": content, "tool_calls": []}
+                    start = time.process_time()
+                    parsed = LLMClient._parse_tool_calls_from_content(msg, {"f"})
+                    elapsed = time.process_time() - start
+                    # One refused block refuses the whole reply, a valid call before it included.
+                    self.assertIs(parsed, msg)
+                    self.assertEqual(msg, {"content": content, "tool_calls": []})
+                    self.assertLess(elapsed, 2.0)
+
+        nested = "<tool_call><function=f>" + ("<parameter=a>" * 25_000) + "</parameter></function></tool_call>"
+        start = time.process_time()
+        parsed_nested = LLMClient._parse_tool_calls_from_content({"content": nested, "tool_calls": []}, {"f"})
+        self.assertLess(time.process_time() - start, 2.0)
+        # The first opener opens the value and the first closer ends it: the openers between are its text.
+        self.assertIsNone(parsed_nested["content"])
+        self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"]))
+                          for c in parsed_nested["tool_calls"]], [("f", {"a": "<parameter=a>" * 24_999})])
+
+        unclosed_fn = "<tool_call><function=f</function></tool_call>"
+        msg = {"content": unclosed_fn, "tool_calls": []}
+        self.assertIs(LLMClient._parse_tool_calls_from_content(msg, {"f"}), msg)
+        self.assertEqual(msg, {"content": unclosed_fn, "tool_calls": []})
+
     def test_reasoning_preserved_beside_the_calls(self):
         """The think-text is kept in ``reasoning``; content holds no reasoning."""
         from ouroboros.llm import LLMClient
@@ -424,6 +456,22 @@ class TestCurrentQwenToolCalls(unittest.TestCase):
         # The template writes "\nVALUE\n" around a value: exactly one newline goes on each side, the rest is the file.
         self.assertEqual(json.loads(parsed["tool_calls"][0]["function"]["arguments"]),
                          {"path": "notes.md", "content": "# Notes\n\nFirst line.\nSecond line.\n"})
+
+    def test_crlf_unicode_spaces_and_a_repeated_key_read_as_before(self):
+        from ouroboros.llm import LLMClient
+
+        # Only one LF leaves each side of a value, so a CR stays its text. A Unicode space between parts separates
+        # them, inside a value it is text, inside a name it refuses the reply. A repeated key keeps its last value.
+        reply = ("<tool_call>\r\n<function=f>\r\n<parameter=a>\r\n1\r\n</parameter>\u3000"
+                 "<parameter=b>x</parameter>\u2028<parameter=путь>\nфайл\u00a0📄\n</parameter>\r\n"
+                 "<parameter=b>\ny\n</parameter>\r\n</function>\r\n</tool_call>")
+        parsed = LLMClient._parse_tool_calls_from_content({"content": reply}, {"f"})
+        self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"]))
+                          for c in parsed["tool_calls"]], [("f", {"a": "\r\n1\r", "b": "y", "путь": "файл\u00a0📄"})])
+        for reply in ("<tool_call><function=f\u3000></function></tool_call>",
+                      "<tool_call><function=f><parameter=a\u00a0b>1</parameter></function></tool_call>"):
+            msg = {"content": reply, "tool_calls": []}
+            self.assertIs(LLMClient._parse_tool_calls_from_content(msg), msg, reply)
 
     def test_reasoning_that_only_closes_does_not_hide_a_json_call(self):
         from ouroboros.llm import LLMClient
