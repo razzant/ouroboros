@@ -101,6 +101,11 @@ def test_every_bridge_table_is_registered_with_the_generator(plugin):
         if english is not None:
             assert item["text"] == english
         assert item["context"]["table"] == f"tg.{table}"
+    # Words only a panel asks for, and the window's reason codes (two of them stand for several sentences), are in no
+    # table: registering them would start a batch nobody asked for.
+    assert not {"code:tg.menu.unavailable", "code:tg.health.running", "code:tg.health.pending",
+                "code:work.because.project_admission", "code:work.because.peer_answer"} & set(entries)
+    assert not [key for key in entries if key.startswith("code:work.")]
 
 
 def test_relayed_host_sentences_are_sent_as_the_host_wrote_them_and_are_never_translation_keys(plugin, tmp_path, monkeypatch):
@@ -266,6 +271,55 @@ def test_a_row_the_memory_lacks_is_reported_once_and_wakes_the_generator(plugin,
     assert pending["code:tg.menu.btn_metrics"]["context"] == {"source": "📉 Status & Metrics", "table": "tg.menu", "role": "telegram"}
 
 
+def test_a_panels_missing_rows_are_asked_for_together_once_drawn_and_wake_nothing_else(plugin, tmp_path, monkeypatch):
+    from ouroboros import ui_translation as gen
+
+    worker = gen._Worker()
+    worker.thread = types.SimpleNamespace(is_alive=lambda: True)  # scheduled, never run here
+    monkeypatch.setattr(gen, "_WORKER", worker)
+    i18n, root = plugin.telegram_i18n, tmp_path / "data"
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+    _seed(root, "ru", {})
+    woken = []
+    monkeypatch.setattr(i18n, "_wake_generator", lambda r, tag: woken.append(tag))
+    monkeypatch.setattr(i18n, "_REPORTED", {})
+    texts = plugin._LOCALIZED_TEXTS["ru"]
+
+    async def draw(fail=False):
+        async with i18n.panel_draw("ru"):
+            await asyncio.to_thread(lambda: (texts["btn_back"], texts["btn_back"]))  # a panel is built in a thread
+            assert memory.pending_count(root, "ru") == 0
+            if fail:
+                raise RuntimeError("the panel was not sent")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(draw(fail=True))
+    assert memory.pending_count(root, "ru") == 0 and not worker.wake.is_set()
+    asyncio.run(draw())
+    assert list(worker.asked["ru"]) == ["code:tg.menu.btn_back"] and not worker.due
+    assert woken == [] and memory.pending_count(root, "ru") == 1
+    assert texts["btn_back"] and woken == ["ru"], "outside a panel a missing row starts the generator as before"
+
+
+def test_a_row_someone_emptied_is_empty_on_a_panel_and_a_button_keeps_its_words(plugin, tmp_path, monkeypatch):
+    i18n, root = plugin.telegram_i18n, tmp_path / "data"
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+    memory.update_memory(root, "ru", lambda doc: (memory.apply_import(doc, {"entries": {
+        "code:tg.menu.tasks_title": {"text": ""}, "code:tg.menu.btn_back": {"text": ""},
+        "code:tg.menu.metrics_title": {"text": ""}}}), doc)[1], create=True)
+    asked = []
+    monkeypatch.setattr(i18n, "request_words", lambda tag, misses: asked.append(misses))
+    texts = plugin._LOCALIZED_TEXTS["ru"]
+
+    async def draw():
+        async with i18n.panel_draw("ru"):
+            return texts["tasks_title"], texts["btn_back"], texts.format("metrics_title", info_text="12 works")
+
+    title, button, metrics = asyncio.run(draw())
+    assert title == "" and button == "⬅️ Back to main panel" and "12 works" in metrics and asked == []
+    assert texts["tasks_title"] == "📋 Tasks", "a line sent by itself is never an empty message"
+
+
 def test_format_falls_back_to_the_english_row_when_a_generated_template_does_not_fit(plugin, tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
     _seed(tmp_path / "data", "ru", {"code:tg.menu.lang_changed": {"text": "✅ Язык: {langauge}"}})  # a mangled placeholder
@@ -273,6 +327,24 @@ def test_format_falls_back_to_the_english_row_when_a_generated_template_does_not
     assert texts.format("lang_changed", language="Русский") == "✅ Interface language changed to Русский"
     _seed(tmp_path / "data", "ru", {"code:tg.menu.lang_changed": {"text": "✅ Язык: {language}"}})
     assert plugin._LOCALIZED_TEXTS["ru"].format("lang_changed", language="Русский") == "✅ Язык: Русский"
+
+
+def test_format_fills_the_fields_str_format_reads_so_an_escaped_slot_never_drops_the_value(plugin, tmp_path, monkeypatch):
+    """An import of ``{{info_text}}`` passes the memory's placeholder rule, yet ``str.format`` reads no field there: such
+    a template, as text or as plural forms, renders the English row with its value; a fitting one puts each value once."""
+    root, english = tmp_path / "data", "📊 **Ouroboros live metrics**\n\n{info_text}\n---"
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "fr")
+
+    def pin(entry):
+        memory.update_memory(root, "fr", lambda doc: (memory.apply_import(doc, {"entries": {
+            "code:tg.menu.metrics_title": {**entry, "source": english}}}), doc)[1], create=True)
+        return plugin._LOCALIZED_TEXTS["fr"]
+
+    for escaped in ({"text": "📊 État\n\n{{info_text}}\n---"}, {"forms": {"other": "📊 État\n\n{{info_text}}\n---"}}):
+        assert pin(escaped).format("metrics_title", info_text="12 works") == english.format(info_text="12 works")
+    texts = pin({"text": "📊 État\n\n{info_text}\n---"})
+    assert texts.format("metrics_title", info_text="12 works") == "📊 État\n\n12 works\n---"
+    assert texts.format("metrics_title", info_text="{info_text} {0} {{x}}") == "📊 État\n\n{info_text} {0} {{x}}\n---"
 
 
 def test_proactive_pushes_read_the_install_language_not_the_retired_bridge_key(plugin, monkeypatch):
@@ -291,3 +363,85 @@ def test_format_falls_back_for_any_formatting_failure_of_a_translated_template(p
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
     _seed(tmp_path / "data", "ru", {"code:tg.menu.lang_changed": {"text": "✅ Язык: {language.foo}"}})  # an attribute field no caller supplies
     assert plugin._LOCALIZED_TEXTS["ru"].format("lang_changed", language="Русский") == "✅ Interface language changed to Русский"
+
+
+def test_a_text_keys_generated_words_are_read_only_while_they_translate_that_sentence(plugin, tmp_path, monkeypatch):
+    """#3889/#3992: a window's template keyed by a sentence may have bought another English under it. ``say`` reads a
+    generated entry of a text key only while it translates this sentence (its ``source``, else the key itself) and asks
+    for the sentence again; a person's or an import's words hold whatever English they name."""
+    i18n, root, behind = plugin.telegram_i18n, tmp_path / "data", "behind “{name}”"
+    part = {"text": behind, "params": {"name": "“⁨Atlas⁩”"}}
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+
+    def said(write):
+        memory.update_memory(root, "ru", lambda doc: (write(doc), doc)[1], create=True)
+        with i18n.held() as misses:
+            return i18n.say(part, "ru"), {key: ask["source"] for key, ask in misses.items()}, i18n.standing(part, "ru")
+
+    window = "queued after {name}"
+    assert said(lambda doc: memory.apply_generated(doc, {behind: {"text": "в очереди за {name}"}}, model="t",
+                                                   sources={behind: window})) == (None, {behind: behind}, 0)
+    assert said(lambda doc: memory.apply_generated(doc, {behind: {"text": "после {name}"}}, model="t")) == (
+        "после “⁨Atlas⁩”", {}, 1)
+    pin = {behind: {"text": "за {name}", "source": window}}
+    assert said(lambda doc: memory.apply_import(doc, {"entries": pin})) == ("за “⁨Atlas⁩”", {}, 2)
+    # a store written before text keys kept their source: the hash names the English, else the key is taken as it
+    for hashed, read in ((window, (None, {behind: behind}, 0)), (behind, ("после “⁨Atlas⁩”", {}, 1)),
+                         (None, ("после “⁨Atlas⁩”", {}, 1))):
+        older = {behind: {"text": "после {name}", "provenance": "generated",
+                          **({"source_hash": memory.source_hash(hashed)} if hashed else {})}}
+        assert said(lambda doc: (memory.regenerate_reset(doc), doc["entries"].update(older))) == read, hashed
+
+
+def test_draft_says_what_the_memory_has_and_where_each_english_piece_starts(plugin, tmp_path, monkeypatch):
+    """A cut Tasks line may say a reason as far as the memory has it. ``draft`` says each missing part in its English
+    and names where that part's own wording starts in the sentence as the translation lays it out: a moved slot moves
+    it, a value's length moves what follows, a part whose own text is whitespace and filled slots shows none
+    (``None``). ``say`` is that sentence only when nothing is missing; both report the same misses."""
+    i18n, root = plugin.telegram_i18n, tmp_path / "data"
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+    mail = {"text": "a message arrives", "code": "work.sleep.mail"}
+    task = {"text": "“{name}” finishes", "params": {"name": "Atlas 🌙"}}
+    sleep = {"text": "Sleeping until {what}", "params": {"what": {"text": "{a} {b}", "params": {"a": task, "b": mail}}}}
+
+    def drafted(entries):
+        _seed(root, "ru", entries)
+        with i18n.held() as said:
+            spoken = i18n.say(sleep, "ru")
+        with i18n.held() as drew:
+            text, holes = i18n.draft(sleep, "ru")
+        assert set(said) == set(drew)
+        return text, holes, spoken, set(drew)
+
+    text, holes, spoken, asked = drafted({"Sleeping until {what}": {"text": "Спит до: {what}"},
+                                          "“{name}” finishes": {"text": "завершится «{name}»"}})
+    assert text == "Спит до: завершится «Atlas 🌙» a message arrives" and holes == [text.index("a message"), None]
+    assert spoken is None and asked == {"code:work.sleep.mail", "{a} {b}"}
+    text, holes, _, _ = drafted({"Sleeping until {what}": {"text": "{what} — спит"}})
+    assert text == "завершится «Atlas 🌙» a message arrives — спит" and holes == [text.index("a message"), None]
+    text, holes, spoken, asked = drafted({"Sleeping until {what}": {"text": "Спит до: {what}"},
+                                          "“{name}” finishes": {"text": "{name} завершит работу и ещё долго"}})
+    assert holes == [text.index("a message"), None] and text.startswith("Спит до: Atlas")
+    text, holes, spoken, asked = drafted({"code:work.sleep.mail": {"text": "придёт письмо"},
+                                          "{a} {b}": {"text": "{a}, {b}"}})
+    assert text == "Спит до: Atlas 🌙 завершит работу и ещё долго, придёт письмо"
+    assert (holes, spoken, asked) == ([], text, set())
+    assert i18n.draft("plain", "ru") == ("plain", []) and i18n.draft({"text": "{x} y"}, "ru")[1] == [0]
+
+
+def test_unseen_names_the_parts_whose_own_words_a_cut_hides_whole(plugin):
+    """Offsets of the English ``say`` shows: a part stands where its own first character is (a slot's value is not its
+    own), a shared code asks by its text, and nothing is hidden when the kept start is not that sentence's."""
+    unseen, mail = plugin.telegram_i18n.unseen, {"text": "a message arrives", "code": "work.sleep.mail"}
+    task = {"text": "“{name}” finishes", "params": {"name": "Atlas"}}
+    either = {"text": "{a} or {b}", "params": {"a": task, "b": mail}}
+    sleep = {"text": "Sleeping until {what}", "params": {"what": either}}
+    english = "Sleeping until “Atlas” finishes or a message arrives"
+    hidden = {"{a} or {b}", "“{name}” finishes", "code:work.sleep.mail"}
+    cases = ((15, hidden), (16, hidden - {"“{name}” finishes"}), (32, hidden - {"“{name}” finishes"}),
+             (33, {"code:work.sleep.mail"}), (36, set()), (len(english), set()))
+    for kept, gone in cases:
+        assert unseen(sleep, english[:kept]) == gone, kept
+    assert unseen(sleep, "Sleeping until “Orion”") == set() and unseen({}, "") == set()
+    shared = {"text": "Waiting for Project verification", "code": "work.because.project_admission", "shared": True}
+    assert unseen(shared, "") == {shared["text"]} and unseen(shared, "W") == set()

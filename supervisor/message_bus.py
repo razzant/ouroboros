@@ -183,13 +183,15 @@ class LocalChatBridge:
         if settings:
             self.configure_from_settings(settings)
 
-    def broadcast(self, payload: dict) -> None:
-        """Broadcast to WebSocket clients, excluding A2A virtual chat_ids."""
+    def broadcast(self, payload: dict) -> bool:
+        """Broadcast to WebSocket clients, excluding A2A virtual chat_ids. True only when the bound
+        sender says a running server loop took the frame; never a window's read."""
         chat_id = payload.get("chat_id")
         if is_a2a_chat_id(chat_id):
-            return
+            return False
         if self._broadcast_fn:
-            self._broadcast_fn(payload)
+            return self._broadcast_fn(payload) is True
+        return False
 
     def get_updates(self, offset: int, timeout: int = 10) -> List[Dict[str, Any]]:
         """Return the waiting message and a bounded snapshot of its queued peers.

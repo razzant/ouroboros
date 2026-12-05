@@ -69,13 +69,15 @@ def _notify(event: str, drive_root: pathlib.Path, tag: str) -> None:
             log.warning("ui language hook %s failed on %s", getattr(fn, "__name__", fn), event, exc_info=True)
 
 
-def _broadcast(message: Dict[str, Any]) -> None:
+def _broadcast(message: Dict[str, Any]) -> bool:
+    """Whether a running server loop took the frame; never whether a window read it."""
     try:
         from ouroboros.gateway.ws import broadcast_ws_sync
 
-        broadcast_ws_sync(message)
+        return broadcast_ws_sync(message) is True
     except Exception:
         log.debug("ui language broadcast skipped", exc_info=True)
+        return False
 
 
 def _source_hashes() -> Optional[Dict[str, str]]:
@@ -95,6 +97,19 @@ def _source_hashes() -> Optional[Dict[str, str]]:
         return None
 
 
+def _announce(drive_root: pathlib.Path, tag: str, revision: int) -> None:
+    """``ui_i18n_updated`` for every window, handed on through the generator's one lock: a taken frame settles the
+    quiet writes it covers, so no catch-up repeats them; one not taken settles nothing; a revision a taken frame
+    already told of is not sent again."""
+    try:
+        from ouroboros.ui_translation import announce
+    except Exception:
+        log.debug("ui translation generator unavailable; frame sent alone", exc_info=True)
+        _broadcast({"type": "ui_i18n_updated", "language": tag, "revision": revision})
+        return
+    announce(drive_root, tag, revision, send=_broadcast)
+
+
 def _generator_status() -> Dict[str, Any]:
     try:
         from ouroboros.ui_translation import generator_status
@@ -102,6 +117,15 @@ def _generator_status() -> Dict[str, Any]:
         return generator_status()
     except Exception:
         return {"state": "idle", "error": "", "updated_at": "", "applied": 0, "language": "", "in_flight": 0}
+
+
+def _readable(entries: Dict[str, Any]) -> Dict[str, Any]:
+    """The entries a window reads. An older generated text-key row without a source whose hash proves it translated
+    another English than its key's (a window's template, written before text keys kept their source) is left out: the
+    key's own English then asks for its words, and the template's miss names that row's source without a model
+    (``ui_translation._name_sources``). The file keeps every row as it is."""
+    return {key: entry for key, entry in entries.items() if memory.is_code_key(key) or "source" in entry
+            or memory.translates(entry, memory.split_scope(key)[0])}
 
 
 def memory_payload(drive_root: pathlib.Path, tag: str) -> Dict[str, Any]:
@@ -115,7 +139,8 @@ def memory_payload(drive_root: pathlib.Path, tag: str) -> Dict[str, Any]:
         except memory.MemoryFormatError as exc:
             error = str(exc)
     generator = _generator_status()
-    pending = 0 if english else memory.pending_count(drive_root, tag)
+    # What waits for any window: a Telegram panel's own words wait for its next press, uncounted.
+    pending = 0 if english else memory.pending_count(drive_root, tag, ordinary=True)
     if not english and generator.get("language") == tag:
         pending += int(generator.get("in_flight") or 0)  # a batch out at the model is still pending work
     # The lexicon (up to 60k chars of an invented language's rules) is the generator's prompt
@@ -129,7 +154,7 @@ def memory_payload(drive_root: pathlib.Path, tag: str) -> Dict[str, Any]:
         "profile": profile,
         "plural_select": doc.get("plural_select") if doc else None,
         "plural_categories": doc.get("plural_categories") if doc else None,
-        "entries": doc["entries"] if doc else {},
+        "entries": _readable(doc["entries"]) if doc else {},
         "stats": memory.stats(doc, source_hashes=_source_hashes(), pending=pending),
         "updated_at": str(doc.get("updated_at") or "") if doc else "",
         "memory_error": error,
@@ -304,11 +329,11 @@ async def api_ui_i18n_import_post(request: Request) -> JSONResponse:
     except TimeoutError as exc:
         return json_error(str(exc), 503, code="memory_busy")
     if tag == memory.current_language():
-        _broadcast({"type": "ui_i18n_updated", "language": tag, "revision": doc["revision"]})
+        _announce(drive_root, tag, doc["revision"])
     _notify("imported", drive_root, tag)
     return JSONResponse({"ok": True, "language": tag, "revision": doc["revision"], "result": counts,
                          "stats": memory.stats(doc, source_hashes=_source_hashes(),
-                                               pending=memory.pending_count(drive_root, tag))})
+                                               pending=memory.pending_count(drive_root, tag, ordinary=True))})
 
 
 async def api_ui_i18n_export_get(request: Request) -> JSONResponse:
@@ -347,11 +372,11 @@ async def api_ui_i18n_regenerate_post(request: Request) -> JSONResponse:
         return json_error(f"the stored memory is malformed: {exc}", 409, code="memory_invalid")
     except TimeoutError as exc:
         return json_error(str(exc), 503, code="memory_busy")
-    _broadcast({"type": "ui_i18n_updated", "language": tag, "revision": doc["revision"]})
+    _announce(drive_root, tag, doc["revision"])
     _notify("regenerate", drive_root, tag)
     return JSONResponse({"ok": True, "language": tag, "revision": doc["revision"], "removed": removed["count"],
                          "stats": memory.stats(doc, source_hashes=_source_hashes(),
-                                               pending=memory.pending_count(drive_root, tag))})
+                                               pending=memory.pending_count(drive_root, tag, ordinary=True))})
 
 
 __all__ = [
