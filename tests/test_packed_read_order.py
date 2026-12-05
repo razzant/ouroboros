@@ -385,6 +385,7 @@ def test_a_root_that_cannot_answer_now_leaves_the_order_hint_to_the_next_root(ro
         holder.join(10)
     copy = obs.write_blob_bytes(root, packs.blob_bytes(child, {**ref, "encoding": "gzip"}, task_id=task))
     pack, copied = packs.write_pack(root, "parent-copy", 1, [{**ref, "source": pathlib.Path(copy["path"])}])
+    packs.ensure_index(root)  # the pass's one rebuild, before its writer (``index_upsert``)
     packs.index_upsert(root, pack, copied)
     pathlib.Path(copy["path"]).unlink()
     assert walk._position(node) == (str(pack), int(copied["members"][0]["offset"]))

@@ -23,9 +23,21 @@ def _write(path, data):
     return True
 
 
-def unpack(sidecar_path):
-    with open(sidecar_path, encoding="utf-8") as handle:
-        sidecar = json.load(handle)
+def _could_be_task_sidecar(name, task):
+    # Mirror the writer's pack_name spelling without importing the app: generation 1 is bare.
+    # Old bodies run this script on Pythons without str.removesuffix (3.9) or str.isascii (3.7):
+    # the slice below is removesuffix exactly, and the all-ascii-digits test is isascii with
+    # isdecimal together, so the a / a.2 selection is unchanged, as are --all and --usage-archive.
+    suffix = ".members.json"
+    stem = name[:-len(suffix)] if name.endswith(suffix) else name
+    prefix = task + "."
+    generation = stem[len(prefix):]
+    digits = bool(generation) and all("0" <= char <= "9" for char in generation)
+    return stem == task or (stem.startswith(prefix) and digits
+                            and not generation.startswith("0") and generation != "1")
+
+
+def _unpack(sidecar_path, sidecar):
     task, members = sidecar["task_id"], sorted(sidecar["members"], key=lambda m: m["offset"])
     pack = sidecar_path[:-len(".members.json")] + ".xz"
     with lzma.open(pack, "rb") as stream:
@@ -63,10 +75,19 @@ def main(argv):
     if len(argv) != 1:
         print(__doc__)
         return 2
-    sidecars = [os.path.join(HERE, n) for n in sorted(os.listdir(HERE)) if n.endswith(".members.json")]
-    if argv != ["--all"]:
-        sidecars = [p for p in sidecars if json.load(open(p, encoding="utf-8"))["task_id"] == argv[0]]
-    print("restored %d file(s) from %d pack(s)" % (sum(unpack(p) for p in sidecars), len(sidecars)))
+    task = None if argv == ["--all"] else argv[0]
+    written = count = 0
+    for name in sorted(os.listdir(HERE)):
+        if not name.endswith(".members.json") or (task is not None and not _could_be_task_sidecar(name, task)):
+            continue
+        path = os.path.join(HERE, name)
+        with open(path, encoding="utf-8") as handle:
+            sidecar = json.load(handle)
+        # The name a.2 may be generation 2 of a or generation 1 of the task a.2.
+        if task is None or sidecar["task_id"] == task:
+            written += _unpack(path, sidecar)
+            count += 1
+    print("restored %d file(s) from %d pack(s)" % (written, count))
     return 0
 
 

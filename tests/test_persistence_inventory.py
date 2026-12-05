@@ -1064,7 +1064,12 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # 533 -> 534: name the routing journal's compaction hint at its writer.
 # 534 -> 535: a brief retains its applied account excerpt beside the private selection.
 # 535 -> 536: bounded per-route serving preferences ``state/serving_preferences.json`` (``serving_preferences``).
-EXPECTED_SCAN_PATHS = 536
+# 536 -> 538: the packer's two existing name locks, now spelled where their holder is observed for a retry witness:
+# ``state/packs_index.lock`` (``evidence_packs``) and a retained child's ``state/packs_sweep.lock``
+# (``evidence_packer``); both already stand in the evidence-pack row.
+# 538 -> 540: ``state/evidence_enrollments/<hash>.json`` and its folder, a read's index enrollment the held parent
+# store refused, recorded and removed by the packing lane (``evidence_packer.drain_enrollments``; evidence-pack row).
+EXPECTED_SCAN_PATHS = 540
 
 # Scanned paths that must always be present — guards the scanner itself
 # against a silent regression that would shrink coverage while keeping counts

@@ -52,6 +52,7 @@ def test_digest_addressed_source_uses_redacted_projection_after_promotion_pack_a
     members = packs.loose_members(parent, task_id)
     assert members
     pack_path, sidecar = packs.write_pack(parent, task_id, 1, members)
+    packs.ensure_index(parent)  # the pass's one rebuild, before its writer (``index_upsert``)
     packs.index_upsert(parent, pack_path, sidecar)
     for member in members:
         source = Path(member["source"])

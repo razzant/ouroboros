@@ -247,8 +247,10 @@ def test_page_damage_behind_a_sound_header_is_marked_where_it_is_met_and_healed_
 
 @pytest.mark.parametrize("busy", ["facts", "packs", "packs_sql"])
 def test_real_contention_never_waits_and_discovery_defers_without_recording(root, monkeypatch, busy):
-    """The server's look never waits on a held store (it defers the spawn); in the child,
-    discovery under contention defers too and records nothing, so the job stays due."""
+    """The server's look never waits on a held store (it defers the spawn). In the child no contention advances the
+    census or leaves a quiet fact. The index's name lock, which another process holds, is recorded as its witness:
+    the job ends ``pending`` and rests while that very lock stays. Any other contention raises. Either way the job is
+    due again once the holder lets go."""
     _task(root, "candidate", blobs=1)
     packs.ensure_index(root)
     spawns = []
@@ -271,6 +273,15 @@ def test_real_contention_never_waits_and_discovery_defers_without_recording(root
             assert time.monotonic() - started < store.STORE_WAIT_SEC, "the look waited on a held store"
             if busy == "facts":
                 assert spawns == [], "a held fact store still spawned"
+            elif busy == "packs":
+                from ouroboros import evidence_index_retry as index_retry, maintenance_jobs
+
+                held_lock = index_retry.lock_state(root / "state" / packs.INDEX_LOCK_NAME, packs._INDEX_LOCK_STALE_SEC)
+                assert maintenance.run_job(root, "evidence_packing") == {"state": "pending", "items": 0}
+                row = maintenance_jobs.job(root, "evidence_packing")
+                assert held_lock and row["index_retry"] == {"kind": "lock", "identity": held_lock}
+                assert row["state"] == "pending" and "census" not in row and "quiet" not in row
+                assert maintenance.due(root, lane="packing") == []
             else:
                 with pytest.raises(Exception) as caught:
                     maintenance.run_job(root, "evidence_packing")
