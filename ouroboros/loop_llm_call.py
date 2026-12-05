@@ -1173,6 +1173,7 @@ def _send_main_candidate(
     candidate_predicate: Optional[Callable[[Any], Any]],
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,
     send_clock_policy: Any = None, canonical_messages: Optional[List[Dict[str, Any]]] = None,
+    native_source_target: tuple | None = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     predicate = candidate_predicate if candidate_predicate is not None else physical_fit_predicate
     if candidate_predicate is not None and physical_fit_predicate is not None:
@@ -1187,7 +1188,8 @@ def _send_main_candidate(
     if (reader := _main_schema_reader(kwargs.get("tools"), use_local=use_local)) is not None:
         kwargs = {**kwargs, "schema_reader": reader}
     # Main's clock line per physical send; the consumed one joins ``canonical_messages``.
-    with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, main_send_scope(send_clock_policy, canonical_messages):
+    with model_concurrency.model_call_scope(model, use_local, deadline_ts), binding, main_send_scope(
+            send_clock_policy, canonical_messages, source_target=native_source_target):
         return llm.chat(**kwargs)
 
 
@@ -1420,7 +1422,8 @@ def call_llm_with_retry(
                 msg, usage = _send_main_candidate(
                     llm, kwargs, model=model, use_local=use_local, deadline_ts=deadline_ts,
                     physical_context=physical_context, candidate_predicate=candidate_predicate if attempt == 0 else None,
-                    physical_fit_predicate=physical_fit_predicate, send_clock_policy=send_clock_policy, canonical_messages=messages)
+                    physical_fit_predicate=physical_fit_predicate, send_clock_policy=send_clock_policy,
+                    canonical_messages=messages, native_source_target=(drive_root, task_id))
             physical = _own_capture(last_physical_attempt_capture(), prior)
             included = letter.observe(physical, usage) if letter else None
             mark_last_answer(accumulated_usage)

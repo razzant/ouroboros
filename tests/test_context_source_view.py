@@ -141,6 +141,32 @@ def test_reused_call_id_and_identical_text_keep_both_visible_outcomes(tmp_path):
     _assert_exact_restore(tmp_path, messages, request, receipt)
 
 
+@pytest.mark.parametrize("sent", ["sidecar_omitted", "result_shortened"])
+def test_the_bodies_rung_reads_a_shown_unit_by_its_source_never_its_sidecar(tmp_path, sent):
+    """A recorded synthetic result whose turn carried a flat reasoning field (synthetic label M): a send without the
+    field still shows the unit to the bodies rung, which may fold it; a send with a shortened body never does."""
+    from ouroboros.context_source_view import _exposed_units
+    from ouroboros.model_send_seal import replay_field_exposure
+
+    pair = _tool(invocation="recorded-occurrence", facts={"status": "ok", "is_error": False, "exit_code": 0})
+    pair[0]["reasoning_content"] = "Synthetic label M."
+    messages = [*_prefix(), *pair]
+    wire = [{key: value for key, value in row.items() if key not in ("reasoning_content", TOOL_RESULT_RECORD_KEY)}
+            for row in messages]
+    if sent == "result_shortened":
+        wire[-1]["content"] = wire[-1]["content"][:-len("CONSEQUENTIAL-TAIL\r\n")]
+    refs = list(replay_field_exposure(messages, cc._source_atoms(wire)))
+    [unit] = cc.context_units(messages, scope="dialogue")
+    shown = sent == "sidecar_omitted"
+    assert refs == ([{"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256, "replay_field": "omitted"}] if shown else [])
+    observation = {"messages": deepcopy(messages), "exposed_units": refs}
+    assert _exposed_units(messages, [unit], observation) == ({unit.unit_id} if shown else set())
+    rebuilt, receipt = emergency_address_view(messages, _request(messages, 100_000), rung="bodies",
+                                              observation=observation, drive_root=tmp_path, task_id="source-view")
+    assert receipt.status == ("applied" if shown else "no_eligible")
+    assert any(row.get("role") == "tool" for row in rebuilt) is not shown
+
+
 @pytest.mark.parametrize("change,reason", [("legacy", "record_missing"), ("content", "content_mismatch"),
                                           ("call", "tool_result_mismatch")])
 def test_unbound_outcome_does_not_borrow_a_global_call_id_trace(tmp_path, change, reason):

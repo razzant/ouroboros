@@ -31,7 +31,8 @@ from ouroboros.llm_ollama_policy import (
     load_version, record_window, shown_manifest, thinking_mode_from_show, tools_from_show)
 from ouroboros.llm_ollama_policy import native_target_key as _identity
 from ouroboros.llm_ollama_wire import (  # noqa: F401 - error classes are this module's public names
-    OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, names_go_template, native_error_body, payload_for)
+    OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, names_go_template, native_error_body, ollama_exposure,
+    payload_for)
 from ouroboros.llm_stream import ProviderStreamError
 from ouroboros.local_role_order import (
     OLLAMA, alternating_sent, alternating_sent_async, note_accepted, note_props, ordinary_accepted, role_order_refused,
@@ -939,7 +940,7 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
 
         def execute():
             sender = _native_send(target, send, no_proxy, requested, window, previous_load)
-            return _execute_candidate(request, sender, _candidate_before_dispatch(payload, request))
+            return _execute_candidate(request, sender, _candidate_before_dispatch(payload, request, exposure=ollama_exposure))
 
         try:
             response = execute()
@@ -1015,7 +1016,7 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
 
         def execute():
             return _execute_candidate_async(request, _native_send(target, send, no_proxy, requested, window, previous_load),
-                                            _candidate_before_dispatch(payload, request))
+                                            _candidate_before_dispatch(payload, request, exposure=ollama_exposure))
 
         try:
             response = await execute()

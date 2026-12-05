@@ -83,7 +83,7 @@ def test_reclaim_request_and_receipt_are_exact_frozen_records():
         "checkpoint_ref",
         "capsule_refs",
         "observed_view_revision", "view_revision", "retained_unit_ids", "restored_unit_refs",
-        "source_refs", "schema_names", "fit", "replaced_notes",
+        "source_refs", "schema_names", "fit", "replaced_notes", "replay_fields",
     ]
     request = cb.ContextReclaimRequest("route", "round", "a" * 64, "cold_estimate", 1.0, 1)
     with pytest.raises(dataclasses.FrozenInstanceError):

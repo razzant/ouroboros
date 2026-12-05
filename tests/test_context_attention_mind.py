@@ -363,7 +363,7 @@ def test_facts_largest_components_include_core_and_schemas(tmp_path, monkeypatch
     monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([_fit()]))
     assert append_context_facts(context, money={})
     line = context.messages[-1]["content"]
-    assert "core and body map" in line and "tool schemas" in line and "tool calls and results" in line
+    assert "system block (origin unrecorded)" in line and "tool schemas" in line and "tool calls and results" in line
     assert "core and books" not in line
 
 
@@ -529,8 +529,11 @@ def test_facts_line_counts_each_kind_in_rows_and_names_the_largest_part_once(tmp
     big = next(unit for unit in cc.context_units(context.messages, scope="dialogue") if unit.start == 2)
     line = context_facts_line(context, measured=False)
     assert "largest by kind tool calls and results ×6 ~" in line
-    assert f"; largest single {big.unit_id} ~{big.context_size_tokens:,}" in line
+    import re
+
+    single = re.search(rf"; largest single {re.escape(big.unit_id)} ~([\d,]+)", line)
+    assert single is not None and 0 < int(single[1].replace(",", "")) < big.context_size_tokens
     del context.messages[5:]  # one batch left: its unit is its kind's only part
     line = context_facts_line(context, measured=False)
-    assert f"largest by kind tool calls and results ×3 ({big.unit_id}) ~{big.context_size_tokens:,}" in line
+    assert f"largest by kind tool calls and results ×3 ({big.unit_id}) ~{single[1]}" in line
     assert "largest single" not in line and line.count(big.unit_id) == 1

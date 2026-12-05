@@ -331,6 +331,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/context_budget.py" = "D03"
 "ouroboros/context_compaction.py" = "D03"
 "ouroboros/arrival_notes.py" = "D03"  # the working-view notes in view, named when the owner's words or press arrive
+"ouroboros/context_review_menu.py" = "D03"
 "ouroboros/context_source_view.py" = "D03"
 "ouroboros/context_fit.py" = "D03"
 "ouroboros/context_start_bound.py" = "D03"  # the lower bound of a start, refused before the memory capture

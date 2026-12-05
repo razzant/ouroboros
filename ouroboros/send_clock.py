@@ -137,7 +137,8 @@ _SCOPE: contextvars.ContextVar[Optional[MainSendClock]] = contextvars.ContextVar
 
 @contextlib.contextmanager
 def main_send_scope(policy: Optional[SendClockPolicy],
-                    canonical: Optional[List[Dict[str, Any]]] = None) -> Iterator[MainSendClock]:
+                    canonical: Optional[List[Dict[str, Any]]] = None, *,
+                    source_target: tuple | None = None) -> Iterator[MainSendClock]:
     """Bind one Main send's clock; when the provider returned, replay its line.
 
     The consumed line is appended to ``canonical`` (the loop's transcript) before
@@ -157,9 +158,12 @@ def main_send_scope(policy: Optional[SendClockPolicy],
     with clock.bound():
         yield clock
     if pop_replay_omission() and isinstance(canonical, list):
+        from ouroboros.context_renewal import preserve_native_fold_holds
         from ouroboros.llm import LLMClient
 
-        canonical[:] = LLMClient._strip_openrouter_roundtrip_metadata(canonical, keep_reasoning_content=True)
+        canonical[:] = preserve_native_fold_holds(
+            canonical, LLMClient._strip_openrouter_roundtrip_metadata(canonical, keep_reasoning_content=True),
+            source_target=source_target)
         log.warning("The answered recovery send omitted the replayed reasoning; the transcript adopts the omission")
     note = clock.consumed_note() if policy is not None else None
     if note and isinstance(canonical, list):

@@ -18,6 +18,7 @@ import hashlib
 import logging
 import time
 from dataclasses import replace
+from functools import partial
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
@@ -49,6 +50,7 @@ from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.pricing_catalog import pin_tariff
 from ouroboros.llm_stream import consume_stream, consume_stream_async
 from ouroboros.openai_responses import responses_route
+from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.provider_models import OPENAI_API_SURFACES
 from ouroboros.transport_custody import ProviderNotDispatched, is_processing_refusal
 from ouroboros.reasoning_artifacts import (
@@ -75,6 +77,14 @@ def _wire_surface(target: Dict[str, Any]) -> str:
     if target.get("provider") == "anthropic":
         return "messages"
     return OPENAI_API_SURFACES["responses"] if responses_route(target) else OPENAI_API_SURFACES["chat_completions"]
+
+
+def _before_dispatch(target, candidate, request):
+    if responses_route(target):
+        return _candidate_before_dispatch(candidate, request, exposure=partial(
+            replay_exposure, spans=tuple(target.get(REPLAYED_TARGET_KEY) or ()),
+            canonical_spans=tuple(target.get(EXCHANGE_TARGET_KEY) or ())))
+    return _candidate_before_dispatch(candidate, request)
 
 
 def _retryable_body_error(client: Any, body: Any) -> Optional[Dict[str, Any]]:
@@ -547,7 +557,7 @@ class _RecoveryLadderMixin:
                 result = _execute_candidate(
                     request,
                     limit_compatible_send(target, dispatch, self._resolve_remote_target),
-                    _candidate_before_dispatch(candidate, request),
+                    _before_dispatch(target, candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
                 note_accepted(target, candidate, result)  # a local route's answer disproves its display facts
@@ -761,7 +771,7 @@ class _RecoveryLadderMixin:
                 result = await _execute_candidate_async(
                     request,
                     limit_compatible_send(target, dispatch, self._resolve_remote_target),
-                    _candidate_before_dispatch(candidate, request),
+                    _before_dispatch(target, candidate, request),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target, unpriced_add_on=request.unpriced_add_on)
                 await note_accepted_async(target, candidate, result)  # as the sync send; store work off the loop

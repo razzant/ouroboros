@@ -380,6 +380,17 @@ def _remember_llm_call(
     usage.setdefault("llm_call_refs", []).append(call_meta)
 
 
+def _without_working_fold_holds(messages: Any) -> Any:
+    """Working native protections and source addresses are neither sent content nor exposure witnesses."""
+    from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY
+
+    hidden = {NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY}
+    if not isinstance(messages, (list, tuple)):
+        return messages
+    return [{key: value for key, value in row.items() if key not in hidden}
+            if isinstance(row, dict) and hidden.intersection(row) else row for row in messages]
+
+
 def record_main_request(
     drive_root: pathlib.Path, *, task_id: str, llm_call_id: str,
     messages: Any, send_messages: Any, tools: Any, model: str, effort: str,
@@ -392,8 +403,8 @@ def record_main_request(
     return persist(
         drive_root, task_id=task_id, call_id=f"{llm_call_id}_request", call_type="llm_request",
         payload={
-            "messages": messages,
-            "send_messages": send_messages,  # shares its equal elements with ``messages`` (stored once)
+            "messages": _without_working_fold_holds(messages),
+            "send_messages": _without_working_fold_holds(send_messages),  # equal elements are stored once
             "tools": tools or [],
             "model": model,
             "reasoning_effort": effort,

@@ -395,6 +395,163 @@ def _section(text: str, title: str) -> str:
 MAIN_TASK = {"id": "turn0001", "type": "task", "chat_id": 1, "_is_direct_chat": True}
 
 
+EXCERPT = "Release 7.13.2 is out."  # the reacted message's words: no shown row holds them
+
+
+def _compact_reaction_history(root):
+    from ouroboros import places
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+
+    _install(root)
+    place = places.connect_place(root, connector="bridge", provider="telegram", account_id="bot-1", label="Team")
+    places.edit_place(root, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="anton",
+                      account_id="bot-1")
+    rooms = {thread: presence_chat_id(conversation_key("telegram", "bot-1", "-100", thread)) for thread in ("t1", "t2")}
+
+    def row(thread, minute, actor, text="", *, account="bot-1", reaction=None, recorded=("thread_id",), excerpt=True):
+        transport = {"provider": "telegram", "account_id": account, "conversation_id": "-100",
+                     **({"thread_id": thread} if recorded else {}),
+                     "actor": {"kind": "user", "platform_actor_id": actor, "display_name": actor.title()}}
+        if reaction:
+            transport["message"] = {"reaction": {"schema_version": 1, **reaction, "target": {
+                "message_id": "m42", "author": {"is_self": True},
+                **({"excerpt": {"text": EXCERPT, "truncated": False}} if excerpt else {})}}}
+        return shared.msg(_ts(minute), text, chat_id=rooms[thread], source="presence:telegram", transport=transport,
+                          presence_provenance={"place_id": place.place_id})
+
+    rows = {"no thread": row("t1", 39, "fay", "Which notes?", recorded=()),
+            "ann": row("t1", 40, "ann", "Could you check the release notes?"),
+            "added": row("t1", 41, "bo", reaction={"change": "add", "new": [{"value": "👍"}]}),
+            "removed": row("t1", 42, "bo", reaction={"change": "remove", "old": [{"value": "👍"}]}),
+            "other account": row("t1", 43, "cy", "Posted from the other account.", account="bot-2"),
+            "my human": row("t1", 44, "anton", "Ship it."),
+            "mine": shared.msg(_ts(45), "Checked: fine.", chat_id=rooms["t1"], direction="out", type="presence_delivery",
+                               task_id="p1", source="presence:telegram", transport={
+                                   "provider": "telegram", "account_id": "bot-1", "conversation_id": "-100",
+                                   "thread_id": "t1", "delivery": {"state": "delivered"}}),
+            "dee": row("t2", 46, "dee", "Same question here."),
+            "counted": row("t2", 47, "eve", reaction={"change": "count", "counts": [{"value": "👍", "count": 3}]})}
+    # A history import makes t1 read by send time; the reaction itself is a late live arrival, not an import.
+    rows["imported"] = {**row("t1", 38, "fay", "Earlier context."), "type": "place_arrival", "place_id": place.place_id,
+                        "historical_import": {"version": 1, "import_id": "earlier", "authorship": "participant",
+                                              "received_at": _ts(49)}}
+    late = row("t1", 50, "gia", reaction={"change": "add", "new": [{"value": "💡"}]}, excerpt=False)
+    rows["no excerpt"] = {**late, "type": "place_arrival", "place_id": place.place_id,
+                          "source_order": {"time": _ts(37), "order": None}}
+    shared.append(root / "logs" / "chat.jsonl", *rows.values())
+    return {thread: str(chat) for thread, chat in rooms.items()}, rows
+
+
+def test_one_head_and_short_reactions_through_capture_render_and_memory_read(tmp_path):
+    """Read reaction forms and stored-order holding ranges from the same captured two-thread history."""
+    from ouroboros import memory_form_facts as form_facts, memory_view_conversation_forms as forms
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    rooms, rows = _compact_reaction_history(tmp_path)
+    # Then a note of mine written in thread t1 by no transport at all; its root task is Main's. And my human's answer
+    # to a card a work asked there, as ``task_decision._record_quiz_answer_history`` writes it where the card was
+    # published: a root that is no Presence turn asks in its own room (``presence_owner_contact.contact_origin``),
+    # a place room for one a link's letter started (``peer_letters_api._room``). Its label is fixed: "Owner".
+    local = shared.msg(_ts(48), "Local tool note.", direction="out", task_id="work-Z", root_task_id="work-Z",
+                       chat_id=int(rooms["t1"]))
+    answer = shared.msg(_ts(49), "Ship it today", chat_id=int(rooms["t1"]), direction="system", type="quiz_answer",
+                        source="owner_quiz_answer", task_id="letter-1",
+                        quiz={"quiz_id": "q-7", "options": ["Ship today", "Wait"], "answered_index": 0})
+    shared.append(tmp_path / "logs" / "chat.jsonl", local, answer)
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    block = text[text.index("## Other conversations"):]
+    # Main shows these rows, once, in this room: no room line there states a transport.
+    assert f"\n[Ouroboros (task work-Z); {_addr(local)}] Local tool note." in text[:text.index("## Other conversations")]
+    assert f"\n[Owner; {_addr(answer)}] [answer q-7] chose (1) Ship today" in text[:text.index("## Other conversations")]
+    line = {name: next(shown for shown in block.splitlines() if _addr(row) in shown) for name, row in rows.items()}
+    via = "provider=telegram; account=bot-1; conversation=-100; thread="
+    for thread, room in rooms.items():  # the transport once, in its room line
+        assert f"rows via [{via}{thread}] unless a row names its own; memory_read(room_id='{room}', rows=true)" in block
+    assert line["ann"] == f"[Ann; {_addr(rows['ann'])}] Could you check the release notes?"
+    assert line["mine"] == f"[Ouroboros (task p1) [delivery=delivered]; {_addr(rows['mine'])}] Checked: fine."
+    assert line["other account"] == (f"[Cy [provider=telegram; account=bot-2; conversation=-100; thread=t1]; "
+                                     f"{_addr(rows['other account'])}] Posted from the other account.")
+    assert line["no thread"] == (f"[Fay [provider=telegram; account=bot-1; conversation=-100]; "
+                                 f"{_addr(rows['no thread'])}] Which notes?")
+    assert line["my human"].startswith(f"[my human: Anton [{via}t1]; {_addr(rows['my human'])}] Ship it.")
+    short = "on this account's message m42 (excerpt by address)]"
+    assert line["added"] == f"[Bo; {_addr(rows['added'])}] [Reaction, not speech: added 👍 {short}"
+    assert line["removed"] == f"[Bo; {_addr(rows['removed'])}] [Reaction, not speech: removed 👍 {short}"
+    assert line["counted"] == f"[Eve; {_addr(rows['counted'])}] [Reaction, not speech: counts observed: 👍 3 {short}"
+    assert line["no excerpt"] == (f"[Gia; {_addr(rows['no excerpt'])}] [Reaction, not speech: added 💡 "
+                                 "on this account's message m42]")
+    assert block.index(line["no excerpt"]) < block.index(line["added"]) < block.index(line["removed"])
+    assert all(line[name].count(row["ts"]) == 1 for name, row in rows.items()) and EXCERPT not in block
+
+    # Seen from a Project's work, Main is another conversation and the note and the answer stand in the room they were
+    # written in: in one room block, under its room line, the group's rows leave it their transport, and the note and
+    # the fixed label say they have none, never seeming to have come by it.
+    elsewhere = _view(tmp_path, {"id": "bound", "type": "task", "chat_id": 1})[1]
+    room_block = elsewhere[elsewhere.index(f"[chat_id={rooms['t1']}] — "):]
+    room_block = room_block[:room_block.index("\n####")]
+    assert f"rows via [{via}t1] unless a row names its own" in room_block
+    assert f"\n[Ann; {_addr(rows['ann'])}] Could you check the release notes?" in room_block
+    assert f"\n[Ouroboros (task work-Z) [transport not recorded]; {_addr(local)}] Local tool note." in room_block
+    assert (f"\n[Owner [transport not recorded; source=owner_quiz_answer]; {_addr(answer)}] [answer q-7] chose (1) "
+            "Ship today") in room_block
+
+    # The same old address reads its stored row whole: the transport and the target's words.
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    added = _addr(rows["added"])
+    parts = {part["sources"][0]["address"]: part
+             for part in form_facts.ordinary_composition(snapshot)["blocks"]["room"]["parts"]
+             if part["kind"] == "conversation_row"}
+    for name, thread in (("added", "t1"), ("removed", "t1"), ("counted", "t2"), ("no excerpt", "t1")):
+        address = _addr(rows[name])
+        part = parts[address]
+        assert part["form"] == ("whole" if name == "no excerpt" else "reaction_excerpt_omitted")
+        [source] = part["sources"]
+        reader = source["read"]
+        assert reader == {"tool": "memory_read", "arguments": {"room_id": rooms[thread], "rows": True,
+                                                               "from": address, "to": address}}
+        read = _memory_read(ctx, **reader["arguments"])
+        assert _ROWS.findall(read) == [address]
+        assert (EXCERPT in read) == (name != "no excerpt")
+        if name == "added":
+            assert (f"[Bo [{via}t1]; {added}] [Reaction, not speech: added 👍 on this account's message m42: "
+                    f"\"{EXCERPT}\" (excerpt)]") in read
+    answered = _addr(answer)
+    assert f"[Owner; {answered}] [answer q-7] chose (1) Ship today" in _memory_read(
+        ctx, room_id=rooms["t1"], rows=True, **{"from": answered, "to": answered})
+
+    # What the view carries is what its holding prices: each room's shown reaction lines, once, never as words.
+    priced, counts = [], {}
+    def hold(kind, _text, reader, **held):
+        if kind == "reactions in other conversations":
+            priced.append((held["tokens"], reader))
+
+    form_facts._hold_conversations(snapshot, {}, hold, len, counts)
+    shown = ["\n".join(line[name] for name in names) for names in (("no excerpt", "added", "removed"), ("counted",))]
+    chars = sum(mv.json_chars(piece) for piece in shown) + 2 * (len(shown) - 1)
+    assert sum(tokens for tokens, _reader in priced) == (chars + 5) // 4
+    assert counts["reactions in other conversations"] == {"conversations": 1}
+
+    # Follow the holding's actual recipe. It encloses the selected rows in stored order; other rows may lie inside.
+    readers = [_READER.fullmatch(reader) for _tokens, reader in priced]
+    assert all(readers)
+    [(room, first, last)] = [match.groups() for match in readers if match.group(1) == rooms["t1"]]
+    stored = _ROWS.findall(_memory_read(ctx, room_id=room, rows=True, **{"from": first, "to": last}))
+    expected = [_addr(rows[name]) for name in ("added", "removed", "no excerpt")]
+    assert [address for address in stored if address in expected] == expected
+    assert (first, last) == (expected[0], expected[-1])
+
+    # A view captured before words kept their author still names one: the label its head prints, in either head's
+    # shape, a provenance bracket's ";" included (the older head led with the time).
+    word = next(word for group in snapshot.conversations for room in group["rooms"] for word in room["words"]
+                if word["address"] == _addr(rows["dee"]))
+    old = {key: value for key, value in word.items() if key not in ("author", "speaker")}
+    assert old["head"] == f"[Dee; {_addr(rows['dee'])}]" and forms._latest_unread([old])[1] == "Dee"
+    older = {**old, "head": f"[{old['ts']}; Dee [{via}t2]; {old['address']}]"}
+    assert forms._latest_unread([older])[1] == f"Dee [{via}t2]"
+
+
 def test_lane_one_is_people_and_my_words_verbatim_and_nothing_else_is_signed_ouroboros(tmp_path):
     rooms, rows = _install(tmp_path)
     assert ChronicleStore(tmp_path).activation()["metadata"]["lineage_epoch"]["pos"] == 4
@@ -404,13 +561,13 @@ def test_lane_one_is_people_and_my_words_verbatim_and_nothing_else_is_signed_our
     mine = {_addr(rows[i]) for i in (3, 8, 10, 17)}  # after the epoch: my answer, quiz, proactive word, reply
     for line in lane1.split("\n")[1:]:
         if line.startswith("["):
-            label, address = line[1:].split("] ", 1)[0].split("; ")[1:3]
+            label, _then, address = line[1:].split("] ", 1)[0].rpartition("; ")
             assert not label.startswith("Ouroboros") or address in mine, line
     for i in (1, 2, 4, 5, 6, 7, 15, 16, 19, 20, 21, 23, 24, 25):  # unattributed, child, helper and host rows
         assert _addr(rows[i]) not in lane1, i
-    assert f"[{_ts(5)}; Ouroboros (task root1); {_addr(rows[3])}] my answer to you" in lane1  # the work that sent it
-    assert f"[{_ts(10)}; Ouroboros (task root4); {_addr(rows[8])}] [question q1] Which way? — options: (1) Left (2) Right" in lane1
-    assert f"; Owner; {_addr(rows[9])}]" in lane1 and "Right" in lane1.split(_addr(rows[9]))[1].split("\n")[0]
+    assert f"[Ouroboros (task root1); {_addr(rows[3])}] my answer to you" in lane1  # the work that sent it
+    assert f"[Ouroboros (task root4); {_addr(rows[8])}] [question q1] Which way? — options: (1) Left (2) Right" in lane1
+    assert f"[Owner; {_addr(rows[9])}]" in lane1 and "Right" in lane1.split(_addr(rows[9]))[1].split("\n")[0]
     assert f"Ouroboros (task root4); {_addr(rows[10])}] A word on my own initiative." in lane1
     assert f"{_addr(rows[17])}] line one\n  ## a heading in my reply" in lane1  # never a section of its own
     assert f"Ann [provider=telegram; conversation=c7]; {_addr(rows[18])}] transport words" in lane1
@@ -464,6 +621,21 @@ def test_an_old_task_summary_without_a_kind_is_model_prose_and_never_a_status(tm
 def _lane2_by_task(text: str) -> dict:
     lane2 = _section(text, "### Task facts of this conversation").split("\n")[1:]
     return {line.split("; task ", 1)[1].split("]", 1)[0]: line for line in lane2 if "; host; task " in line}
+
+
+def test_untasked_host_notice_has_one_time_and_keeps_its_exact_row_address(tmp_path):
+    _install(tmp_path)
+    notice = shared.msg(_ts(28), "A plain host notice survives.\nHere is the second line.",
+                        direction="system", type="system_notice")
+    shared.append(tmp_path / "logs" / "chat.jsonl", notice)
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    address = _addr(notice)
+    row = next(x for x in snapshot.room["lane2"] if x["first"] == address)
+    assert row["task"] == "" and row["first"] == row["last"] == address
+    assert row["line"].count(notice["ts"]) == 1
+    assert f"; {address}] A plain host notice survives." in row["line"]
+    assert "Here is the second line." in row["line"]
+    assert row["line"] in _section(text, "### Task facts of this conversation")
 
 
 def test_an_earlier_roots_line_names_its_kept_notes_beside_a_reader_that_returns_them(tmp_path, monkeypatch):
@@ -543,7 +715,7 @@ def test_other_conversations_hold_every_room_with_open_rows_or_notes_and_where_i
     group = _section(block, f"### Project Beta [chat_id={beta}]")
     assert group.startswith(f"### Project Beta [chat_id={beta}]\nopen 2026-09-05 10:15Z → 2026-09-05 10:16Z; people 1, "
                             f"mine 1, task facts 0, ~20 chars; no page of that room yet; memory_read(room_id='{beta}', rows=true)")
-    assert "] beta words" in group and f"; Ouroboros (task tb1); {_addr(rows[14])}] beta reply" in group
+    assert "] beta words" in group and f"Ouroboros (task tb1); {_addr(rows[14])}] beta reply" in group
     _snap, without = _view(tmp_path, MAIN_TASK, other_conversations=False)  # the spec field, both ways
     assert "## Other conversations" not in without and "beta words" not in without
     child = {"id": "kid", "chat_id": 1, "delegation_role": "subagent", "parent_task_id": "root2", "root_task_id": "root2"}
@@ -867,11 +1039,11 @@ def test_private_contact_reads_as_private_with_its_exact_source_in_main_and_its_
     for task in ({"id": "bound", "chat_id": 1}, MAIN_TASK):  # the Project's own root and Main's integrator
         _snapshot, text = _view(tmp_path, task)
         words = _section(text, "### Open conversation")
-        assert f"; Ouroboros (task bound), privately to the owner; row:1@{_ts(40)}#" in words, task
-        assert f"; Ouroboros (task bound), privately to the owner; row:1@{_ts(41)}#" in words and "[question qp]" in words
-        assert f"; Owner; row:1@{_ts(42)}#" in words and "[answer qp] chose (1) Research only" in words
+        assert f"[Ouroboros (task bound), privately to the owner; row:1@{_ts(40)}#" in words, task
+        assert f"[Ouroboros (task bound), privately to the owner; row:1@{_ts(41)}#" in words and "[question qp]" in words
+        assert f"[Owner; row:1@{_ts(42)}#" in words and "[answer qp] chose (1) Research only" in words
         assert words.count(source) == 3 and "f" * 64 not in words  # exact source facts, no fingerprints
-        assert f"; Ouroboros (task bound); row:1@{_ts(43)}#" in words  # an ordinary notice stays ordinary
+        assert f"[Ouroboros (task bound); row:1@{_ts(43)}#" in words  # an ordinary notice stays ordinary
     read = _memory_read(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="bound", current_chat_id=1), rows=True)
     assert read.count(source) == 3
     evidence = [row for row in read_room_source(tmp_path, rooms["alpha"])["rows"]
@@ -1304,6 +1476,34 @@ def test_the_floors_estimate_of_my_humans_addressed_words_is_the_line_it_draws(t
             assert lines == [forms.owner_pointer(word) for word in owners.values()]
         held = holding_room(snapshot, level)["tokens"]
         assert held["owner words in other rooms"] == view_tokens("\n".join(lines))
+
+
+def test_standalone_host_notices_keep_their_own_route_in_a_place_room(tmp_path):
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+
+    rooms, _ = _compact_reaction_history(tmp_path)
+    room = rooms["t1"]
+    telegram = {"provider": "telegram", "account_id": "bot-1", "conversation_id": "-100", "thread_id": "t1"}
+    slack = {"provider": "slack", "account_id": "bot-3", "conversation_id": "C000012"}
+    rows = [shared.msg(_ts(51 + n), text, chat_id=int(room), direction="system", type="terminal_incident",
+                       task_id="subject-only", **({"transport": transport} if transport else {}))
+            for n, (text, transport) in enumerate((("Local incident.", {}), ("Slack incident.", slack),
+                                                  ("Telegram incident.", telegram)))]
+    shared.append(tmp_path / "logs" / "chat.jsonl", *rows)
+    _, text = _view(tmp_path, {"id": "bound", "type": "task", "chat_id": 1})
+    block = text[text.index("## Other conversations"):]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    telegram_label = "provider=telegram; account=bot-1; conversation=-100; thread=t1"
+    labels = ("transport not recorded", "provider=slack; account=bot-3; conversation=C000012", telegram_label)
+    assert f"rows via [{telegram_label}] unless a row names its own" in block
+    for index, (row, label) in enumerate(zip(rows, labels)):
+        addr = _addr(row)
+        assert f"\n[host [{label}]; {addr}] {row['text']}" in block
+        exact = _memory_read(ctx, room_id=room, rows=True, **{"from": addr, "to": addr})
+        standalone = "host" if index == 0 else f"host [{label}]"
+        assert f"[{standalone}; {addr}] {row['text']}" in exact
+        assert _ROWS.findall(exact) == [addr]
 
 
 def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and_honest_reading(tmp_path):

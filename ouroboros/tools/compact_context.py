@@ -6,6 +6,7 @@ import logging
 import copy
 import hashlib
 import json
+import math
 import threading
 from collections import Counter
 from pathlib import Path
@@ -36,6 +37,9 @@ def receipt_head(receipt: dict, observed, candidate: list) -> dict:
 
     wrote = (observed is not None and fold_note_position(candidate, receipt) is not None
              and fold_note_position(observed, receipt) is None)
+    if receipt["status"] == "selection_not_exposed":
+        return {"status": receipt["status"], "reason": "Full delivery was not established for a unit needed by this choice; "
+                "no note or replacement was applied. Inspect the current view before selecting again."}
     return {"status": receipt["status"], **({"note": "view:" + receipt["selection_fingerprint"]} if wrote else {})}
 
 
@@ -208,6 +212,7 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.section_floor import shown_core
+    from ouroboros.context_view_facts import system_block_origins
 
     observed = copy.deepcopy(messages)
     plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
@@ -221,51 +226,22 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
         "memory_mode": mode if memory else None,
         "memory_facts": copy.deepcopy(plan.projection(mode).memory_facts) if memory else {},
         "fit_measurement": copy.deepcopy(fit_measurement),
+        "origin_estimator": _origin_estimator(ctx, physical_capture),
+        "system_origins": system_block_origins(observed[0], plan, mode) if observed else [],
     }
+    if physical_capture is not _CANONICAL_OBSERVATION:  # non-Main keeps its own observation boundary
+        from ouroboros.model_send_seal import PHYSICAL_EXPOSURE_VERSION, read_context_observation_exposure
+
+        ref = getattr(physical_capture, "candidate_manifest_ref", None)
+        observation["chronicle_lead_rule"] = ref.get("chronicle_lead_rule") if isinstance(ref, dict) else None
+        observation.update(exposed_units=[], exposure_version=PHYSICAL_EXPOSURE_VERSION, physical_source_status="unavailable")
+        if ref and (proof := read_context_observation_exposure(
+                ctx, observed, ref, answered_attempt_id=physical_capture.attempt_id)) is not None:
+            basis, exposed = proof
+            observation.update(exposed_units=list(exposed), exposure_basis=basis,
+                               physical_source_status="observed_projection",
+                               physical_attempt_id=physical_capture.attempt_id, physical_source_ref=ref)
     publish_context_observation(ctx, observation)
-    if physical_capture is _CANONICAL_OBSERVATION:
-        return  # Existing non-Main actors retain their own observation boundary.
-    ref = getattr(physical_capture, "candidate_manifest_ref", None)
-    observation["chronicle_lead_rule"] = ref.get("chronicle_lead_rule") if isinstance(ref, dict) else None
-    observation.update(exposed_units=[], physical_source_status="unavailable")
-    if physical_capture is None or not physical_capture.candidate_manifest_ref:
-        return
-    from ouroboros.context_compaction import exposed_context_units, exposed_context_units_from_atoms, physical_message_rows
-    from ouroboros.observability import read_blob_ref, read_call_manifest_ref
-
-    for root in (getattr(ctx, "budget_drive_root", None), getattr(ctx, "drive_root", None)):
-        if root is None:
-            continue
-        try:
-            manifest = read_call_manifest_ref(Path(root), physical_capture.candidate_manifest_ref, task_id=ctx.task_id)
-            # The send path records the content identities of the exact prepared bytes before
-            # observability redaction (``model_send_seal.persist_physical_candidate``): a unit
-            # whose result carries a redacted secret or native content is still recognized.
-            # Older manifests fall back to the redacted custody projection they stored. The
-            # physical source status names the same attempt manifest either way (the
-            # historical-input reader copies its redacted projection); ``exposure_basis``
-            # tells which identities decided the exposure.
-            atoms = manifest.get("exposure_atoms")
-            if isinstance(atoms, dict) and atoms:
-                exposed = exposed_context_units_from_atoms(observed, atoms)
-                basis = str(manifest.get("exposure_atoms_basis") or "prepared_atoms")
-                from ouroboros.child_result_handoff import observe_answered_request
-
-                observe_answered_request(ctx, atoms, attempt_id=physical_capture.attempt_id)
-            else:
-                payload = read_blob_ref(Path(root), manifest["full_payload_ref"], task_id=ctx.task_id)
-                physical_messages = physical_message_rows(payload)
-                if physical_messages is None:
-                    continue
-                exposed, basis = exposed_context_units(observed, physical_messages), "redacted_projection"
-            observation.update(
-                exposed_units=list(exposed), exposure_basis=basis,
-                physical_source_status="observed_projection", physical_attempt_id=physical_capture.attempt_id,
-                physical_source_ref=physical_capture.candidate_manifest_ref,
-            )
-            return
-        except (OSError, ValueError, KeyError, TypeError):
-            log.debug("Physical context source unavailable", exc_info=True)
 
 
 def _producing_view(ctx):
@@ -331,7 +307,8 @@ FOLD_FACT_KEYS = ("replaced_notes", "notes_kept", "restore_checkpoint", "bodies_
 def fold_receipt_facts(observed: list, candidate: list, receipt: dict) -> dict:
     """An applied view's facts for the receipt its author reads, and no instruction: the notes in view after it
     (``notes_kept``, ``view_notes``) and each unit of the observed view whose body left it (``bodies_removed``:
-    ``{source, address}``), restorable from ``restore_checkpoint`` by the address. Notes the author replaced stay
+    ``{source, address}``, plus ``replay_field`` when its prior reasoning carrier was not plainly replayed),
+    restorable from ``restore_checkpoint`` by the address. Notes the author replaced stay
     named by ``replaced_notes``; a body whose unit no longer matches its id and hash is not named. An unapplied
     receipt changed nothing and has none. The stored receipt keeps these lists; the receipt row in view carries only
     their counts (``at_source``) beside its address (``loop_round_limits._run_authored_context_view``)."""
@@ -349,8 +326,10 @@ def fold_receipt_facts(observed: list, candidate: list, receipt: dict) -> dict:
         except (ValueError, IndexError):
             continue
         if unit is not None and unit.unit_id == unit_id and unit_id not in replaced:
+            field = (receipt.get("replay_fields") or {}).get(unit_id)
             bodies.append({"source": _body_source(observed, unit),
-                           "address": {"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256}})
+                           "address": {"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256},
+                           **({"replay_field": field} if field else {})})
     checkpoint = receipt.get("checkpoint_ref")
     if bodies and isinstance(checkpoint, dict):
         facts.update(restore_checkpoint={key: checkpoint[key] for key in ("kind", "root", "path", "size", "sha256")
@@ -478,6 +457,67 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
         return unavailable("metadata_source_unavailable")
 
 
+def _origin_estimator(ctx, capture) -> dict:
+    """Take the estimator inputs at the usable send, never from the route current at inspection."""
+    physical = getattr(capture, "physical_context", None)
+    provider = getattr(capture, "provider", None) or None
+    effort = (getattr(capture, "effort", None) or {}).get("requested") or None
+    route, basis = getattr(physical, "route_fp", ""), getattr(physical, "measurement_basis", "")
+    density = getattr(physical, "measurement_density", None)
+    if density is None and route:  # older capture; only the same usable Main round can supply the fit
+        usage = getattr(ctx, "_accumulated_usage", None) or {}
+        last = usage.get("_last_llm_call_meta") or {}
+        if (last.get("usable_solve_response") and last.get("round_id") == physical.round_id
+                and usage.get("_context_route_fp") == route and usage.get("_context_measurement_basis") == basis):
+            density = usage.get("_context_measurement_density")
+    known = (provider and effort and route and basis in {"fresh_route_usage", "fresh_model_usage", "refused_input"}
+             and isinstance(density, (int, float)) and math.isfinite(density) and density > 0)
+    return {"provider": provider, "requested_effort": effort, "density": density if known else None,
+            "calibration_basis": basis if known else None, "api_surface": getattr(capture, "api_surface", None) or None}
+
+
+def _origin_totals(observed: dict, raw_units) -> dict:
+    """Page one's whole-request measure: every producer kind the size facts name, all of them, not only
+    ``largest_parts``' three largest — over the same walk (``context_view_facts.producer_parts``), so the
+    facts row, the size terminal and this page speak one vocabulary and one accounting. Kinds count
+    unique transcript rows, not blocks: a system row split over several blocks is one row of each kind
+    its blocks name, and no part is aggregated twice. Memory sits inside the system kinds and is never
+    added again; only the observed send is counted, so a piece a later address reads is not part of it.
+    The unit page keeps its own kinds and prices: this names what fills the view, never what a fold selects."""
+    from ouroboros.context_view_facts import part_kinds, producer_parts
+
+    estimator = {"api_surface": None, **(observed.get("origin_estimator") or {})}
+    provider, effort, api_surface = (estimator.get(key) for key in ("provider", "requested_effort", "api_surface"))
+    has_schema_shape = bool(provider and effort and (provider != "openai" or api_surface))
+    # The observation keeps no compatible endpoint layout; a missing shape cannot carry its density into this estimate.
+    if not has_schema_shape or provider == "openai-compatible":
+        estimator.update(density=None, calibration_basis=None)
+    density = estimator.get("density")
+    parts = producer_parts(observed["messages"], observed["tool_schemas"],
+                           provider=provider if has_schema_shape else "", active_effort=effort or "",
+                           density=density or 1.0, system_origins=observed.get("system_origins", ()),
+                           raw_units=raw_units, api_surface=api_surface or "", schema_reference=lambda _: None)
+    basis = ("one whole-request fit estimate by producer over the observed canonical rows and schemas; "
+             "memory in system kinds, shared framing and unattributed projection separate; "
+             "canonical shares scaled if the projected body is shorter")
+    if has_schema_shape:
+        basis += f"; schema estimate uses provider {provider}, requested effort {effort}"
+        if api_surface:
+            basis += f", API {api_surface}"
+        if provider == "openai" and api_surface in {"chat.completions", "chat_completions"}:
+            basis += "; schema-reference availability not captured; estimate with inline annotations"
+        if provider == "openai-compatible":
+            basis += "; endpoint system layout unknown; generic message shape"
+    else:
+        basis += "; generic schema estimate (provider, requested effort or direct OpenAI API surface unknown for this observation)"
+    basis += (f"; calibrated estimate ({estimator['calibration_basis']}, density {density:g})" if density is not None
+              else "; raw estimate, no bound calibration")
+    kinds = part_kinds(parts)
+    return {"accounting": "whole_request_v1", "total": sum(tokens for _kind, (tokens, _rows, _parts) in kinds),
+            "basis": basis, "estimator": estimator,
+            "kinds": [[kind, tokens, len(rows)] for kind, (tokens, rows, _parts) in kinds]}
+
+
 _LATER_PAGE_FIELDS = frozenset({"view_revision", "restore_checkpoint", "ordinary_memory"})  # beside units and paging
 
 
@@ -495,6 +535,8 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     ``not_applied`` names the note and selectors this call carried: inspection lists the view and applies none."""
     from ouroboros.context_compaction import (_capsule_metadata, _first_line, context_units, note_written,
                                               owner_protected_unit_ids, unit_kind)
+    from ouroboros.context_review_menu import bounded_review_menu
+    from ouroboros.context_renewal import native_visible_source_rows
     from ouroboros.review_history_view import attachment_transfer_options, review_note_options
     from ouroboros.tool_capabilities import tool_result_limit
 
@@ -523,10 +565,28 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     # Keep the full reader hint on the pinned observation, outside this reply.
     restore_checkpoint = ({key: checkpoint[key] for key in ("kind", "root", "path", "size", "sha256")}
                           if checkpoint else None)
-    transfers = attachment_transfer_options(ctx) if getattr(ctx, "task_id", "") else {}
-    decisions = review_note_options(ctx) if getattr(ctx, "task_id", "") else {}
-    observed["review_decisions"] = copy.deepcopy(decisions)
-    exposed = ({(ref.get("unit_id"), ref.get("raw_sha256")) for ref in observed["exposed_units"]}
+    start, limit = max(0, int(offset or 0)), tool_result_limit("compact_context")
+    # The review menus and the totals are page one's price, built once per observed view and pinned on it:
+    # a later page carries only its units and the fields every page shares, so it builds no menu and counts
+    # no totals. Every selector stays addressable from the pinned map; the fold re-checks its choices against
+    # the live ledger anyway (``resolve_observed_review_notes``, ``_available_review_notes``).
+    transfers = decisions = origin = menu = None
+    if not start:
+        transfers = observed.get("review_attachment_transfers")
+        if transfers is None:
+            transfers = attachment_transfer_options(ctx) if getattr(ctx, "task_id", "") else {}
+            observed["review_attachment_transfers"] = copy.deepcopy(transfers)
+        decisions = observed.get("review_decisions")
+        if decisions is None:
+            decisions = review_note_options(ctx) if getattr(ctx, "task_id", "") else {}
+            observed["review_decisions"] = copy.deepcopy(decisions)
+        # Old caches inferred system authorship from headings; the first read recomputes them without a witness.
+        origin = observed.get("origin_totals") if "system_origins" in observed else None
+        if origin is None or origin.get("accounting") != "whole_request_v1":
+            observed.setdefault("system_origins", [])
+            origin = observed["origin_totals"] = _origin_totals(observed, units)
+        menu = bounded_review_menu(ctx, decisions, limit)
+    exposed = ({(ref.get("unit_id"), ref.get("raw_sha256")): ref.get("replay_field") for ref in observed["exposed_units"]}
                if "exposed_units" in observed else None)
     rows, counts, tokens = [], Counter(), Counter()
     standing, unit_at = standing_rows(messages), {unit.start: unit.unit_id for unit in units}
@@ -545,6 +605,8 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
                        **({} if meta.get("retention") == "source_view" else {"written": note_written(meta)}))
         if exposed is not None:
             row["exposed"] = (unit.unit_id, unit.raw_sha256) in exposed
+            if field := exposed.get((unit.unit_id, unit.raw_sha256)):  # a prior reasoning carrier not plainly replayed
+                row["replay_field"] = field
         rows.append(row)
     from ouroboros.memory_floor import view_inventory
     from ouroboros.section_floor import own_view, shown_core
@@ -559,7 +621,6 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     for row in memory_rows:
         counts[row['kind']] += 1
         tokens[row['kind']] += row['tokens']
-    start = max(0, int(offset or 0))
     measurement = observed.get('fit_measurement')
     if measurement is None and not start:
         from ouroboros.loop_model_call import _measure_main_context_view
@@ -567,13 +628,13 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
             getattr(ctx, 'active_context_mode', '') or 'max', getattr(ctx, 'active_effort', ''), 'inspect')
     body = {"view_revision": observed["revision"], "restore_checkpoint": restore_checkpoint,
             "ordinary_memory": _ordinary_memory(ctx, observed, continuation_page=True)} if start else {
+        **({"review_decisions": menu} if menu else {}),
         "fit_measurement": measurement,
         "work_room": observed.get('work_room'),
         "resident_memory": (observed.get('memory_facts') or {}).get('blocks', {}),
         "selected_memory_mode": observed.get("memory_mode") if observed.get("memory_core_sha256") else None,
         "ordinary_memory": _ordinary_memory(ctx, observed, continuation_page=start > 0),
         **({"review_attachment_transfer": transfers} if transfers else {}),
-        **({"review_decisions": decisions} if decisions else {}),
         "view_revision": observed["revision"],
         "restore_checkpoint": restore_checkpoint,
         "memory_view_status": "unavailable" if not memory_available else "observed_snapshot" if drawn_from is plan else (
@@ -583,13 +644,21 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         "inventory": {"units": len(rows), "eligible": sum(row["eligible"] for row in rows),
                       "tokens": sum(tokens.values()),
                       "by_kind": {kind: {"units": counts[kind], "tokens": tokens[kind]} for kind in sorted(counts)}},
+        "origin_totals": origin,
         "schema_names": [s["function"]["name"] for s in observed["tool_schemas"]],
         "rule": ("This revision names the observed messages; schemas are listed separately. Units are complete tool "
                  "units, earlier records, your own completed replies (kind assistant) and completed prose rows (kind user; "
                  "eligibility distinguishes governing owner words); a unit with eligible=false carries protected dialogue "
                  "and stays whole, or stands (stands says why) until an explicit keep_unit_ids list omits it or its note is replaced. units is one page in transcript order (offset, total; next_offset while more remain: "
                  "call inspect again with that offset; a later page repeats only view_revision, restore_checkpoint and "
-                 "ordinary_memory beside its units and the paging). Select complete unit IDs to keep and write a local working_note; "
+                 "ordinary_memory beside its units and the paging). native_visible_sources can appear within the same paging: "
+                  "row positions and retained redacted search projections or gaps, not units, exposure proofs or replay. "
+                  "For read_mode=paged follow read_file's source-character cursor. For fixed_cursor request the whole JSON once; "
+                  "if delivery cuts it, that reader cannot advance. origin_totals is page one's whole-request "
+                 "measure by the size facts' producer kinds — review decisions, the assignment and the schemas "
+                 "included — never a unit list; the review menus are the observation's pinned capture, built on page "
+                 "one. A large menu lists counts and sample addresses. "
+                 "Select complete unit IDs to keep and write a local working_note; "
                  "a restore_unit_refs entry is {checkpoint_ref: restore_checkpoint, unit_id, raw_sha256}. Earlier notes "
                  "stay unless replace_note_ids names them (capsule rows show authorship and first_line, a note's also "
                  "when it was written). Restored "
@@ -601,13 +670,18 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     told = {"not_applied": ", ".join(not_applied) + ": inspection lists the view and applies nothing; send them again "
             "with inspect=false."} if not_applied else {}
 
+    rows.extend(native_visible_source_rows(ctx, messages))
+
     def render(page: list, next_offset, over="") -> str:
+        sources = [item for item in page if item["kind"] == "native_visible_source"]
+        units = [item for item in page if item["kind"] != "native_visible_source"]
         return json.dumps({**({"limitation": over} if over else {}), **told, **body, "offset": start,
-                           "total": len(rows), "units": page,
+                           "total": len(rows), "units": units,
+                           **({"native_visible_sources": sources} if sources else {}),
                            **({"next_offset": next_offset} if next_offset is not None else {})},
                           ensure_ascii=False, separators=(",", ":"))
 
-    limit, page = tool_result_limit("compact_context"), []
+    page = []
     for index in range(start, len(rows)):
         candidate = [*page, rows[index]]
         if page and len(render(candidate, index + 1)) > limit:
@@ -743,6 +817,7 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
     whole, named_at = standing_rows(rows), {unit.start for unit in units if unit.unit_id in named}
     standing = {i: owner for i, owner in whole.items() if owner not in named_at}  # a replaced note releases its own
     stand = _standing_unit_ids(units, standing, named)
+    required = ()
     if fold_last_n is not None:
         # The newest N completed tool units that do not stand fold, with everything from the first of them
         # onward (prose and host rows between and after them; owner words and notes stay as always).
@@ -750,7 +825,9 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
         if not tool_units:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
                 "fold_last_n found no completed tool unit to fold in the observed view. Current context is unchanged.")))
-        anchor = tool_units[-min(fold_last_n, len(tool_units))].start
+        selected = tool_units[-min(fold_last_n, len(tool_units)):]
+        required = tuple(unit.unit_id for unit in selected)
+        anchor = selected[0].start
         keep_unit_ids = [unit.unit_id for unit in units if unit.unit_id not in named and unit.start < anchor]
     elif keep_unit_ids is None and keep_last_n is not None:
         # keep_last_n counts completed tool units; everything from the N-th most recent
@@ -778,6 +855,7 @@ def _compact_context(ctx, keep_last_n: int | None = None, *, inspect: bool = Fal
         "expected_view_revision": observed["revision"],
         "keep_unit_ids": None if keep_unit_ids is None else tuple(keep_unit_ids),
         "replace_note_ids": tuple(named),
+        "required_exposed_unit_ids": required,
         "restore_unit_refs": tuple(restore_unit_refs or ()),
         "schema_names": None if schema_names is None else tuple(schema_names),
         # When the mind wrote its note: the boundary that applies it may come later (a pause keeps it queued).

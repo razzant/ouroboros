@@ -166,7 +166,7 @@ def section_fact(part, addressed, receipts, books):
 def layout_witnesses(core, governance, addressed, receipts, live, *, story_whole, room_pieces, story_selection=None,
                      appendix=''):
     """Coordinates of the renderer's already-joined blocks; group names never come from text."""
-    common, handbook, shared, story, head, room, dynamic, stable, changing = live
+    common, handbook, shared, story, head, room, dynamic, stable, (changing, changing_origin) = live
     books = {book.book_id: book for book in core.reference_books}
     receipts = {receipt['section_id']: receipt for receipt in receipts}
 
@@ -220,9 +220,11 @@ def layout_witnesses(core, governance, addressed, receipts, live, *, story_whole
     from ouroboros.section_floor import stable_roles
 
     groups = [common_groups, *([list(span_groups([(handbook_group(), handbook[0])]))] if handbook else ()), shared_groups]
-    selected = [(block, parts, role) for block, parts, role in zip(stable, groups, stable_roles(handbook))
-                if block.strip()]
-    return tuple(row for i, (block, parts, role) in enumerate([*selected, (changing, changing_groups, 'C')])
+    selected = [(block, parts, role, origin)
+                 for (block, origin), parts, role in zip(stable, groups, stable_roles(handbook)) if block.strip()]
+    return tuple({**row, 'producer_kind': origin}
+                 for i, (block, parts, role, origin) in enumerate(
+                     [*selected, (changing, changing_groups, 'C', changing_origin)])
                  if (row := source_rows(block, i, parts, changing=i == len(selected), role=role)) is not None)
 
 
