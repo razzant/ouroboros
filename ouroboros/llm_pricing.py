@@ -414,6 +414,8 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
         if payload.get("id") != model or not isinstance(endpoints, list):
             return {}
         bound, seen = {}, set()
+        duplicate_rows: list[dict[str, Any]] = []
+        duplicate_tags: set[str] = set()
         incomplete = False
         for endpoint in endpoints:
             tag = endpoint.get("tag") if isinstance(endpoint, dict) else None
@@ -421,28 +423,70 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
                 incomplete = True
             elif tag in seen:
                 incomplete = True
-                bound.pop(tag, None)  # No unique endpoint behind this tag, regardless of row order.
+                duplicate_tags.add(tag)
+                prev = bound.pop(tag, None)  # No unique endpoint behind this tag, regardless of row order.
+                if prev is not None:
+                    duplicate_rows.append(prev)
+                duplicate_rows.append(endpoint)
             else:
                 seen.add(tag)
                 bound[tag] = endpoint
+        from ouroboros.utils import utc_now_iso
+
+        fetched_at = utc_now_iso()
+        _EXTRA_META_KEYS = (
+            "provider_name",
+            "quantization",
+            "supports_implicit_caching",
+            "supported_parameters",
+            "uptime_last_5m",
+            "uptime_last_30m",
+            "uptime_last_1d",
+            "latency_last_30m",
+            "throughput_last_30m",
+            "is_zdr",
+        )
+
+        def _endpoint_source(ep_tag: str, ep: dict[str, Any], *, mode: Optional[str],
+                             price: Optional[dict[str, Any]], condition: str) -> dict[str, Any]:
+            native = ep.get("service_tier")
+            return {
+                "provider": "openrouter", "model": model, "endpoint_tag": ep_tag, "url": url,
+                "status": ep.get("status"), "fetched_at": fetched_at,
+                **({"service_tier": native} if "service_tier" in ep and (
+                    native is None or isinstance(native, str)) else {}),
+                **({"processing": mode} if mode else {}), **({"price": price} if price else {}),
+                **({"unpriced": True} if condition else {}),
+                # The endpoint's declared token limits, kept beside its tariff (``pricing.declared_token_limits``).
+                **{key: ep[key] for key in ("context_length", "max_prompt_tokens", "max_completion_tokens")
+                   if ep.get(key) is not None},
+                **{key: ep[key] for key in _EXTRA_META_KEYS if ep.get(key) is not None},
+            }
+
         rows = {}
         for tag, endpoint in bound.items():
             mode, pricing = openrouter_endpoint_mode(endpoint), endpoint.get("pricing")
             condition = _charge_condition(pricing)
             price = None if condition else openrouter_catalog_price({"id": tag, "pricing": pricing})
-            native = endpoint.get("service_tier")
-            source = {"provider": "openrouter", "model": model, "endpoint_tag": tag, "url": url,
-                      "status": endpoint.get("status"),
-                      **({"service_tier": native} if "service_tier" in endpoint and (
-                          native is None or isinstance(native, str)) else {}),
-                      **({"processing": mode} if mode else {}), **({"price": price} if price else {}),
-                      **({"unpriced": True} if condition else {}),
-                      # The endpoint's declared token limits, kept beside its tariff (``pricing.declared_token_limits``).
-                      **{key: endpoint[key] for key in ("context_length", "max_prompt_tokens", "max_completion_tokens")
-                         if endpoint.get(key) is not None}}
+            source = _endpoint_source(tag, endpoint, mode=mode, price=price, condition=condition)
             # An unreadable schedule shows no rates at all; an unpriced one still shows what it is dearer than.
             rows[tag] = _endpoint_pricing_schedule(None if condition == "unknown" else pricing, source)
-        return PartialEndpointCatalog(rows) if incomplete and rows else rows
+        dup_summary = tuple(
+            {
+                "tag": str(ep.get("tag") or ""),
+                "provider_name": ep.get("provider_name"),
+                "quantization": ep.get("quantization"),
+                "status": ep.get("status"),
+                "pricing": ep.get("pricing") if isinstance(ep.get("pricing"), dict) else {},
+                "context_length": ep.get("context_length"),
+                "max_completion_tokens": ep.get("max_completion_tokens"),
+                "fetched_at": fetched_at,
+            }
+            for ep in duplicate_rows
+        )
+        if incomplete and (rows or dup_summary):
+            return PartialEndpointCatalog(rows, dup_summary)
+        return rows
     except (requests.RequestException, TypeError, ValueError, AttributeError) as error:
         log.warning("Failed to fetch OpenRouter endpoint pricing for %s: %s", model, error)
         return {}

@@ -452,7 +452,11 @@ def note_prefix_answer(usage: Any, response_usage: Any, model: Any, use_local: A
         return
     import time
 
-    usage[ANSWER_KEY] = {"n": _answer(usage)[0] + 1, "route": route_key(model, use_local), "at": round(time.time(), 1)}
+    served_by = str(response_usage.get("response_provider") or "").strip()
+    usage[ANSWER_KEY] = {
+        "n": _answer(usage)[0] + 1, "route": route_key(model, use_local), "at": round(time.time(), 1),
+        **({"served_by": served_by} if served_by else {}),
+    }
 
 
 def _answer(usage: Any) -> tuple:
@@ -466,7 +470,13 @@ def _answer(usage: Any) -> tuple:
         return 0, "", None
 
 
-def _promote(slot: Any, route: str, record: Mapping[str, Any], at: Any, carried: Optional[int] = None) -> None:
+def _answer_served_by(usage: Any) -> str:
+    held = usage.get(ANSWER_KEY) if isinstance(usage, Mapping) else None
+    return str(held.get("served_by") or "").strip() if isinstance(held, Mapping) else ""
+
+
+def _promote(slot: Any, route: str, record: Mapping[str, Any], at: Any, carried: Optional[int] = None,
+             served_by: str = "") -> None:
     """``record`` becomes ``route``'s base; four full bases are kept, an older route keeps its name alone. The seams
     the answered request carried are consumed: all of them, or the first ``carried`` (a deferred promotion keeps the
     seams named after the candidate's measurement for the next request)."""
@@ -474,7 +484,7 @@ def _promote(slot: Any, route: str, record: Mapping[str, Any], at: Any, carried:
     routes = {key: value for key, value in (kept if isinstance(kept, Mapping) else {}).items() if key != route}
     routes[route] = {"tools": record.get("tools"), "blocks": list(record.get("blocks") or ()),
                      "messages": list(record.get("messages") or ()), "at": at, "sent_at": record.get("at"),
-                     "sender": record.get("sender")}
+                     "sender": record.get("sender"), **({"served_by": served_by} if served_by else {})}
     for stale in [name for name, held in routes.items() if "messages" in held][:-_ROUTES_KEPT]:
         routes[stale] = {"dropped": True}  # its name stays: a later request on it has no base, and says so
     setattr(slot, ROUTE_SENDS_ATTR, routes)
@@ -495,7 +505,8 @@ def _settle_pending(slot: Any, usage: Any) -> None:
         return
     setattr(slot, PENDING_ROUTE_ATTR, None)
     if route == pending.get("route"):
-        _promote(slot, route, pending, at if at is not None else pending.get("at"), int(pending.get("seams") or 0))
+        _promote(slot, route, pending, at if at is not None else pending.get("at"),
+                 int(pending.get("seams") or 0), served_by=_answer_served_by(usage))
 
 
 def _remember_route_send(slot: Any, messages: Sequence[Mapping[str, Any]], digests: List[str], tools_identity: str,
@@ -511,8 +522,10 @@ def _remember_route_send(slot: Any, messages: Sequence[Mapping[str, Any]], diges
         setattr(slot, ORIGINS_ATTR, [])  # a helper's answer on this slot: the candidate that waited was not answered
         return
     count, _route, at = _answer(usage)
+    answered_now = count > int(pending.get("seen") or 0)
     _promote(slot, str(pending["route"]), {**record, **{key: pending.get(key) for key in ("at", "lease", "sender")}},
-             at if count > int(pending.get("seen") or 0) and at is not None else pending.get("at"))
+             at if answered_now and at is not None else pending.get("at"),
+             served_by=_answer_served_by(usage) if answered_now else "")
 
 
 def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools: Any, route: str,
@@ -579,6 +592,8 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
         fact["from_route"] = str(last)
     if isinstance(base, Mapping) and isinstance(base.get("at"), (int, float)):
         fact["base_at"] = round(float(base["at"]), 1)
+    if isinstance(base, Mapping) and str(base.get("served_by") or "").strip():
+        fact["base_served_by"] = str(base["served_by"]).strip()
     # The answered request starts with this candidate (the send may add its own later rows, as its clock line);
     # ``seen`` tells a later answer from those before its measurement, ``seams`` how many seams it carries.
     setattr(slot, PENDING_ROUTE_ATTR, {"route": route, "at": now, "seen": _answer(usage)[0], "lease": lease,
@@ -590,12 +605,14 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
 _CACHE_LIFETIME_SEC = {"5m": 300.0, "1h": 3600.0}  # the provider's two published cache lifetimes (a tariff fact)
 
 
-def prefix_class(fact: Any, ttl: Any = "", dispatched_at: Any = None) -> tuple[str, str]:
+def prefix_class(fact: Any, ttl: Any = "", dispatched_at: Any = None, *,
+                 served_by: Any = None) -> tuple[str, str]:
     """What a request did to its route's cached start, named for a reader from the stored fact: ``(class, detail)``.
 
-    The order is the provider's own: a model keeps its own cache, then tools, system blocks, messages, and last the
-    entry's lifetime. ``paused`` is arithmetic over recorded facts: from the answer of this route's previous
-    request (``base_at``) to this attempt's own dispatch (``dispatched_at``, the row's) more than the lifetime
+    The order is the provider's own: a model keeps its own cache, then upstream serving host (another
+    upstream is another physical cache), then tools, system blocks, messages, and last the entry's lifetime.
+    ``paused`` is arithmetic over recorded facts: from the answer of this route's previous request
+    (``base_at``) to this attempt's own dispatch (``dispatched_at``, the row's) more than the lifetime
     ``ttl`` names, so that request's start was longer ago still; it says nothing of the provider's state, and
     without a named lifetime or a dispatch time it is never derived. A row without a comparison (written before
     the record, or sent outside Main's own loop) is ``not_recorded``."""
@@ -606,6 +623,10 @@ def prefix_class(fact: Any, ttl: Any = "", dispatched_at: Any = None) -> tuple[s
         return "first_request", ""
     if departs == "route":
         return "entered_model", str(fact.get("from_route") or "")
+    prev_upstream = str(fact.get("base_served_by") or "").strip()
+    cur_upstream = str(served_by or "").strip()
+    if prev_upstream and cur_upstream and prev_upstream != cur_upstream:
+        return "moved_upstream", f"{prev_upstream} -> {cur_upstream}"
     if departs == "tools":
         return "tools_changed", origins
     if departs == "system":
@@ -776,8 +797,11 @@ def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     stamped = f", cache TTL {ttl}" if cache_ttl_seconds(ttl) is not None else ""
     if previous:
         account, moved = previous.get("served_account"), previous.get("previous_served_account")
+        upstream, moved_up = previous.get("served_upstream"), previous.get("previous_served_upstream")
         served = (f", served by account {account}" + (f" (moved from {moved})" if moved and moved != account else "")
-                  if account else "")
+                  if account else
+                  f", served by upstream {upstream}" + (f" (moved from {moved_up})" if moved_up and moved_up != upstream else "")
+                  if upstream else "")
         cache += f" [round {previous['round']}, {previous.get('provider') or 'provider unknown'}, {previous.get('model') or 'model unknown'}{served}{stamped}]"
         cache += f"; write {int(written):,} tokens" if written is not None else "; write unknown"
         cache += _previous_call_money(previous) + history_change_text(usage.get("_recent_prefix_breaks"), previous["round"])
@@ -813,15 +837,21 @@ _TALLY_KEY, _PENDING_KEY = "_rewrite_tally", "_rewrite_pending"
 
 
 def served_account_fields(usage: Mapping[str, Any], earlier: Mapping[str, Any], provider: str, model: str) -> dict:
-    """The account the engine reports serving an answered call and, on the same route, the one before it.
+    """The account or upstream provider reported serving an answered call and, on the same route, the one before it.
 
-    A move between them is a named local fact of the round facts (C2 S5); without an engine
-    report nothing is recorded, and the requested account stays ``call_account``'s."""
-    served = ((usage.get("claudexor") or {}).get("route") or {}).get("credentialProfileId")
-    if not served:
-        return {}
+    Keeps subscription accounts (Claudexor ``credentialProfileId``) distinct from API upstreams
+    (OpenRouter ``response_provider``). Quiet when neither is reported."""
     same = (earlier.get("provider"), earlier.get("model")) == (provider, model)
-    return {"served_account": str(served), "previous_served_account": earlier.get("served_account") if same else None}
+    out: Dict[str, Any] = {}
+    served_account = ((usage.get("claudexor") or {}).get("route") or {}).get("credentialProfileId")
+    if served_account:
+        out["served_account"] = str(served_account)
+        out["previous_served_account"] = earlier.get("served_account") if same else None
+    served_upstream = str(usage.get("response_provider") or "").strip()
+    if served_upstream:
+        out["served_upstream"] = served_upstream
+        out["previous_served_upstream"] = earlier.get("served_upstream") if same else None
+    return out
 
 
 def settle_rewrite_reread(usage: dict) -> None:

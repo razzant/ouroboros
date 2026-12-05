@@ -307,15 +307,25 @@ class _RecoveryLadderMixin:
         routing = extra.get("provider", {}) if isinstance(extra, dict) else None
         if not isinstance(routing, dict) or routing.get("allow_fallbacks") is False:
             return None  # fallbacks already forbidden, or a carrier shape this rung does not rewrite
+        incumbent_only = routing.get("only")
+        if isinstance(incumbent_only, list) and incumbent_only:
+            from ouroboros.openrouter_routing import intersect_provider_selectors
+
+            narrowed = intersect_provider_selectors(incumbent_only, providers) if providers else list(incumbent_only)
+            if not narrowed:
+                return None  # do not widen an exact incumbent 'only' outside its authorized pool
+            only_for_reask = narrowed
+        else:
+            only_for_reask = providers
         retry_payload = copy.deepcopy(payload)
         retry_routing = retry_payload.setdefault("extra_body", {}).setdefault("provider", {})
-        retry_routing.update({"allow_fallbacks": False, **({"only": providers} if providers else {})})
+        retry_routing.update({"allow_fallbacks": False, **({"only": only_for_reask} if only_for_reask else {})})
         log.warning(
             "OpenRouter final status %s is not among its upstream attempts' statuses %s; "
             "re-asking %s once on %s without provider fallbacks",
             status, sorted(statuses),
             str(target.get("usage_model") or target.get("resolved_model") or "(unknown model)"),
-            ", ".join(providers) or "its own choice of provider",
+            ", ".join(only_for_reask) or "its own choice of provider",
         )
         return retry_payload
 
@@ -405,11 +415,22 @@ class _RecoveryLadderMixin:
         retry_kwargs = copy.deepcopy(kwargs)
         retry_kwargs["messages"] = self._strip_openrouter_roundtrip_metadata(messages)
         if not self._has_replayed_reasoning_metadata(retry_kwargs["messages"]):
+            from ouroboros.llm_routing import openrouter_chat_routing
+
             extra_body = retry_kwargs.get("extra_body")
-            provider = extra_body.get("provider") if isinstance(extra_body, dict) else None
-            if isinstance(provider, dict):
-                provider.pop("allow_fallbacks", None)
-                if not provider:
+            if isinstance(extra_body, dict) and isinstance(extra_body.get("provider"), dict):
+                # Recompose from sources on the stripped transcript so ONLY the host-synthesized
+                # sealed-reasoning allow_fallbacks=False pin drops, preserving owner/work pins.
+                recomposed = openrouter_chat_routing(target, retry_kwargs["messages"])
+                # Retain any narrow repair selector carried on this payload if not in sources.
+                old_provider = extra_body["provider"]
+                for keep_key in ("only", "ignore", "order", "sort", "quantizations", "max_price",
+                                 "preferred_min_throughput", "preferred_max_latency", "zdr", "data_collection"):
+                    if keep_key in old_provider and keep_key not in recomposed:
+                        recomposed[keep_key] = copy.deepcopy(old_provider[keep_key])
+                if recomposed:
+                    extra_body["provider"] = recomposed
+                else:
                     extra_body.pop("provider", None)
                 if not extra_body:
                     retry_kwargs.pop("extra_body", None)

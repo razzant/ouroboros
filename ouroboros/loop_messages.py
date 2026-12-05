@@ -978,8 +978,11 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     facts = dict(money or {})
     parts.extend(_money_facts(facts))
     parts.extend([f"quota {facts['quota']}"] if facts.get("quota") is not None else [])  # never a standing "unknown"
+    _prev_cache = usage.get("_last_round_cache_usage") or {}
+    _prev_up = str(_prev_cache.get("served_upstream") or "") if _prev_cache.get("model") == ctx.active_model else ""
     parts.extend(filter(None, [cached_tariff_text(ctx.active_model, getattr(ctx.context_fit_plan, "provider", ""),
-                                                  usage.get("_context_prompt_estimate"), unknown="")]))  # a quote, never a standing "unknown"
+                                                  usage.get("_context_prompt_estimate"), unknown="",
+                                                  served_provider=_prev_up)]))  # a quote, never a standing "unknown"
     if tool_ctx is not None:
         try:  # a facts row never takes the round down: an unreadable clock is said, not raised
             parts.append(round_clock_fact(tool_ctx, now))
@@ -1100,16 +1103,57 @@ def _tool_results_fact(usage: Dict[str, Any]) -> str:
     return f"observed tool results {calls} ({errors} errored)"
 
 
-def cached_tariff_text(model: str, provider: str, prompt: Optional[int], *, unknown: str = "tariff unknown") -> str:
-    """Quote fresh exact-model endpoint rates when they agree; never invent one. ``unknown`` words their absence: [ROUTE FACTS] says it, the round facts pass ""."""
+def _fmt_tariff_rate(rate: float) -> str:
+    """Format per-1M USD rate preserving sub-$0.10 precision (e.g. $0.069 vs $0.070)."""
+    val = float(rate)
+    if val == 0.0:
+        return "$0.00"
+    if abs(val) < 0.10:
+        return f"${val:.3g}" if abs(val) < 0.01 else f"${val:.3f}"
+    return f"${val:.2f}"
+
+
+def cached_tariff_text(
+    model: str,
+    provider: str,
+    prompt: Optional[int],
+    *,
+    unknown: str = "tariff unknown",
+    served_provider: str = "",
+    routing: Any = None,
+) -> str:
+    """Quote fresh exact-model endpoint rates: unique served upstream match, else honest [min-max] range across admitted pool."""
     try:
+        from ouroboros.openrouter_routing import admitted_endpoints
         from ouroboros.pricing import get_pricing, pricing_at_prompt
         from ouroboros.provider_models import normalize_model_identity
 
         provider = str(provider or "")
         model = str(model or "") if provider == "openrouter" else normalize_model_identity(str(model or ""))
         catalog = get_pricing(provider=provider, model=model if provider == "openrouter" else "", allow_live_fetch=False)
-        rows = list(catalog.values()) if provider == "openrouter" else [catalog[model]] if model in catalog else []
+        if provider == "openrouter":
+            pool = admitted_endpoints(catalog, routing) if routing else catalog
+            if not pool:
+                return unknown
+            # Quote uniquely matched advertised upstream tariff when provider_name identifies one endpoint.
+            served = str(served_provider or "").strip().lower()
+            if served:
+                matched = [
+                    row for row in pool.values()
+                    if str((getattr(row, "source", {}) or {}).get("provider_name") or "").strip().lower() == served
+                ]
+                if len(matched) == 1:
+                    row = matched[0]
+                    if getattr(row, "tiers", ()) and prompt is None:
+                        return unknown and "tariff unknown (input tier unmeasured)"
+                    rates = pricing_at_prompt(row, prompt or 0)
+                    if len(rates) == 4 and rates[0] is not None and rates[3] is not None:
+                        cache = "unknown" if rates[1] is None else f"{_fmt_tariff_rate(rates[1])}/M"
+                        return (f"cached catalog tariff {_fmt_tariff_rate(rates[0])}/M in, {_fmt_tariff_rate(rates[3])}/M out, "
+                                f"cache read {cache} (advertised for {served_provider}, estimated input tier)")
+            rows = list(pool.values())
+        else:
+            rows = [catalog[model]] if model in catalog else []
         quoted = []
         for row in rows:
             if getattr(row, "tiers", ()) and prompt is None:
@@ -1118,10 +1162,24 @@ def cached_tariff_text(model: str, provider: str, prompt: Optional[int], *, unkn
             if len(rates) != 4 or rates[0] is None or rates[3] is None:
                 return unknown
             quoted.append(tuple(rates))
-        if quoted and all(row == quoted[0] for row in quoted):
+        if not quoted:
+            return unknown
+        if all(row == quoted[0] for row in quoted):
             rates = quoted[0]  # pricing SSOT already uses dollars per MILLION tokens.
-            cache = "unknown" if rates[1] is None else f"${rates[1]:.2f}/M"
-            return f"cached catalog tariff ${rates[0]:.2f}/M in, ${rates[3]:.2f}/M out, cache read {cache} (estimated input tier)"
+            cache = "unknown" if rates[1] is None else f"{_fmt_tariff_rate(rates[1])}/M"
+            return (f"cached catalog tariff {_fmt_tariff_rate(rates[0])}/M in, {_fmt_tariff_rate(rates[3])}/M out, "
+                    f"cache read {cache} (estimated input tier)")
+        in_min, in_max = min(r[0] for r in quoted), max(r[0] for r in quoted)
+        out_min, out_max = min(r[3] for r in quoted), max(r[3] for r in quoted)
+        cache_rates = [r[1] for r in quoted if r[1] is not None]
+        if len(cache_rates) == len(quoted):
+            c_min, c_max = min(cache_rates), max(cache_rates)
+            cache = f"{_fmt_tariff_rate(c_min)}/M" if c_min == c_max else f"{_fmt_tariff_rate(c_min)}-{_fmt_tariff_rate(c_max)}/M"
+        else:
+            cache = "unknown"
+        in_s = f"{_fmt_tariff_rate(in_min)}/M" if in_min == in_max else f"{_fmt_tariff_rate(in_min)}-{_fmt_tariff_rate(in_max)}/M"
+        out_s = f"{_fmt_tariff_rate(out_min)}/M" if out_min == out_max else f"{_fmt_tariff_rate(out_min)}-{_fmt_tariff_rate(out_max)}/M"
+        return f"cached catalog tariff {in_s} in, {out_s} out, cache read {cache} ({len(quoted)} endpoints)"
     except Exception:
         log.debug("cached tariff unavailable for the facts line", exc_info=True)
     return unknown

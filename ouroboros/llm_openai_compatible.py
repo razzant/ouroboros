@@ -624,6 +624,9 @@ class _OpenAICompatibleLaneMixin:
         if (wire_completion is None or isinstance(wire_completion, AssembledResponse)) and isinstance(
                 resp_dict.get("_stream_receipt"), dict):
             usage["stream_receipt"] = dict(resp_dict["_stream_receipt"])
+            for timing_key in ("duration_ms", "ttft_ms"):
+                if isinstance(usage["stream_receipt"].get(timing_key), (int, float)):
+                    usage[timing_key] = int(usage["stream_receipt"][timing_key])
         if isinstance(usage, dict):
             # These keys are host-owned projections of designated outer fields;
             # provider usage extensions must not spoof their provenance.

@@ -24,10 +24,7 @@ survives independently of the response's completeness or cancellation.
 
 from __future__ import annotations
 
-import base64
-import copy
-import json
-import re
+import base64, copy, json, re, time
 from typing import Any, Callable
 
 from ouroboros._usage_response import (
@@ -753,6 +750,7 @@ class _StreamAssembly:
                             ChatAccumulator(expected_choices, self.observe_generation, attempt_id=attempt_id))
         self.frames = _SSEFrames()
         self.raw: list[bytes] = []
+        self._started_mono, self._ttft_ms = time.monotonic(), None
         headers = getattr(response, "headers", {})
         self.observe_generation(headers.get("x-generation-id"))
 
@@ -853,6 +851,8 @@ class _StreamAssembly:
         # watchdog abandons an in-flight stream to return its wrapper sooner.
         for event, data in self.frames.feed(chunk):
             self.accumulator.accept(event, data)
+            if self._ttft_ms is None and self.accumulator.output_received():
+                self._ttft_ms = round(max(0.0, time.monotonic() - self._started_mono) * 1000)
         return self.accumulator.done
 
     def retain(self, *, complete: bool, error: BaseException | None = None) -> dict:
@@ -864,6 +864,8 @@ class _StreamAssembly:
         attempt_id = str(getattr(capture, "attempt_id", "") or "")
         facts = {"attempt_id": attempt_id, "complete": complete,
                  "generation_id": self.generation_id or self.accumulator.body.get("id", ""),
+                 "duration_ms": round(max(0.0, time.monotonic() - self._started_mono) * 1000),
+                 **({"ttft_ms": self._ttft_ms} if self._ttft_ms is not None else {}),
                  "anomalies": self.accumulator.anomaly_facts()}
         if limits := getattr(self.accumulator, "later_output_limits", None):  # Chat: per choice of this attempt
             facts["later_output_limits"] = {str(index): label for index, label in limits.items()}
