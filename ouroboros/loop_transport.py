@@ -461,8 +461,9 @@ def reconcile_transport_wait(
                 outcome_custody=episode.outcome_custody,
             )
             if error_kind == "transport_unavailable":  # the grant note said "continuing"; the owner must hear otherwise
-                emit_progress(CONSENT_WAIT_WORDS if episode.consent_unconfirmed else "🌐 The new attempt could not reach "
-                              "the provider — waiting and redialing automatically (that attempt was $0).", incident=None)
+                emit_progress(CONSENT_WAIT_WORDS if episode.consent_unconfirmed else
+                              "🌐 The new attempt could not reach the provider — waiting and redialing "
+                              "automatically (that attempt was $0).", incident=None)
             return episode
     if (episode is not None and not msg_present
             and episode.wait_cause != "provider_outcome_unknown" and unknown_again):
