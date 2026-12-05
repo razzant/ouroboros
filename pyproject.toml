@@ -41,6 +41,8 @@ dependencies = [
     "ddgs",
     "dulwich",
     "huggingface_hub",
+    # Set a floor for unlocked Hub installs; Python 3.10 cache guidance is in docs/DEPLOYMENT.md.
+    "filelock>=4.3.3; python_version >= '3.11'",
     "starlette",
     "python-multipart",
     # Pillow 13 (decoder security fixes) has no Python 3.10 wheels. An installed app whose
