@@ -387,11 +387,11 @@ def test_a_later_word_of_my_human_earns_a_waiting_call_one_new_reading(superviso
     ok, message = h.module.check_safety("place_reply", issue(6), ctx=h.ctx)
     assert not ok and len(h.calls) == 2, "the step that got the verdict buys no reading"
     for n, (routing, failure, cause) in enumerate(OUTAGES, start=7):
-        monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda routing=routing: routing)
+        monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda _selection=None, routing=routing: routing)
         h.replies.extend([RuntimeError(failure)] if failure else [])
         ok, message = check(n)
         assert not ok and LATER in message and f"{UNMADE}{cause}" in message, message
-    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda: (False, False, None))
+    monkeypatch.setattr(h.module, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
     h.replies.append({"status": "DANGEROUS", "reason": "still apart"})
     assert not check(10)[0] and len(h.calls) == 5, "the next issue tries again"
     ok, message = check(11)

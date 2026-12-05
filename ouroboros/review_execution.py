@@ -432,6 +432,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
             slot.model,
             getattr(slot, "transport_timeout_sec", None),
             getattr(request, "deadline_at", ""),
+            bool(slot.use_local),
         )
         self._chat_kwargs.update(caller_deadline_arguments(getattr(request, "deadline_at", ""),
                                 getattr(self, "_logical_deadline_monotonic", None), reserve_sec=get_finalization_grace_sec()))

@@ -99,7 +99,7 @@ def _run_cross_model_fallback_chain(
     from ouroboros import fallback_cooldown as _fcd
     from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
                                           fallback_trial_evidence, received_terminal_failure, restorable_provider_failure)
-    from ouroboros.model_slots import task_model_binding, route_binding
+    from ouroboros.model_slots import local_lane_label, route_binding, task_model_binding
     from ouroboros.model_wait import current_model_wait
     from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY, _COOLDOWN_ERROR_KINDS as _cooldown_kinds
     from ouroboros.primary_route_observation import (failure_facts, fallback_adoption_text, fallback_route_words,
@@ -286,7 +286,7 @@ def _run_cross_model_fallback_chain(
             break  # an exhausted candidate replied unusably: its outcome is the round's, no further route is dialed
         _cooled(fallback_model, fallback_use_local, fallback_role)
     if tried and not adopted:  # before any wait or re-aim
-        route_name = f"{previous_model}{' (local)' if previous_use_local else ''}"
+        route_name = local_lane_label(previous_model, previous_use_local)
         if skip:
             why = " because it did not fit that context window" if skip.get("size") else ""
             emit_progress(f"⚡ Fallback: the request to {route_name} was not sent{why}.")
@@ -1065,13 +1065,9 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
         )
     if observe := getattr(physical_attempt_tracker(), "prepared_messages", None):
         observe(kwargs["messages"])
-    from ouroboros.llm_claudexor import cache_key_for_model
-    from ouroboros.provider_models import provider_for_model
-    kwargs["cache_affinity"] = "" if use_local else cache_key_for_model(model)
-    kwargs["allow_server_web_search"] = (_loop()._server_web_allowed_by_task(ctx.tools._ctx)
-                                         and not use_local and provider_for_model(model) != "claudexor")
-    if provider_for_model(model) == "claudexor":
-        kwargs["bypass_response_cache"] = False
+    kwargs.update(task_pacing.main_loop_wire_options(
+        model, use_local=use_local, allow_server_web_search=_loop()._server_web_allowed_by_task(ctx.tools._ctx),
+        bypass_response_cache=bool(kwargs.get("bypass_response_cache"))))
     physical = with_attempt_prefix(_physical_context_for_fit(disposition, ctx.context_fit_plan), ctx.accumulated_usage) if disposition else None
     if physical is not None:
         physical = ctx.accumulated_usage[REBOUND_PHYSICAL_CONTEXT_KEY] = bind_contribution_input(physical, kwargs, ctx.messages, ctx.tools._ctx)

@@ -33,7 +33,7 @@ def test_resource_refusal_does_not_suspend_cyber_execution(live_wait, tmp_path, 
     factory = lambda: client
     factory.supports_response_format = lambda *args, **kwargs: False
     monkeypatch.setattr(safety, "LLMClient", factory)
-    monkeypatch.setattr(safety, "get_safety_model", lambda: MODEL)
+    monkeypatch.setattr(safety, "safety_route", lambda: (MODEL, False))
     monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
     monkeypatch.setattr(safety, "get_runtime_mode", lambda: mode)
     monkeypatch.setattr(safety, "get_safety_mode", lambda kind="owner": "full")

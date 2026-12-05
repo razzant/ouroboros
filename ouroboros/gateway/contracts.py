@@ -1405,7 +1405,7 @@ class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding
     skill_source_trust: Dict[str, str]  # {hub row id: trusted|review}; marks those rows confirmed
     attempt_id: str  # client-made per save (16-128 of A-Z a-z 0-9 _ -); read back by GET with ?attempt=
     assignments_if_unchanged: Dict[str, str]  # a preview's read of saved agents and engines; moved: 409, nothing saved
-    propose_models: List[str]  # preview only: allowed model setting keys; omitted: any, []: none, null: invalid
+    propose_models: List[str]  # roles still the wizard's proposal: preview offers only these (omitted: any, []: none, null: invalid); Start leaves such a Light/Fallbacks equal to the access's proposal unsaved
     consciousness: bool  # setup's Consciousness switch: true turns it on (owner's start); false and absent change nothing
     recipient_confirmation: RecipientConfirmation  # Start: the owner's answer about a server engine, not a setting
 

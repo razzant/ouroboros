@@ -18,7 +18,6 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 from ouroboros.model_wait import current_model_wait, model_waitable
 from ouroboros.utils import emit_cognitive_operation_event
 from ouroboros.observability import new_call_id
-from ouroboros.config import runtime_setting
 
 log = logging.getLogger(__name__)
 
@@ -171,7 +170,7 @@ def _vision_query_with_timeout(client: Any, *, model_role: str = "vision",
     from ouroboros.deadline_utils import dispatch_window_end_ts, dispatch_window_remaining_sec
     from ouroboros.tools.vision_process import run_vision_child
 
-    subscription = not kwargs.get("use_local") and provider_for_model(kwargs.get("model", "")) == "claudexor"
+    subscription = provider_for_model(kwargs.get("model", ""), use_local=bool(kwargs.get("use_local"))) == "claudexor"
     provider_timeout = float(kwargs.get("timeout") or get_vision_caption_timeout_sec())
     # The deadline less both margins and the reserve, as an instant: the parent's remaining time and the child's
     # send window both come from it, so time spent here cannot extend the window (#572).
@@ -212,7 +211,7 @@ def _vision_tool_timeout(ctx: Any, tool_args: dict | None) -> Optional[float]:
     model = override.get("model") or _resolve_vlm_model(
         _get_llm_client(), str((tool_args or {}).get("model") or ""), ctx=ctx,
     )
-    if provider_for_model(model) != "claudexor":
+    if provider_for_model(model, use_local=False) != "claudexor":
         return 0.0
     window = _vision_execution_window()
     return None if window is None else window + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
@@ -313,44 +312,20 @@ def _vlm_failure(ctx: Any, label: str, error: BaseException, model: str, images:
     ))
 
 
-def _vision_capable_slot_candidates(client: Any, ctx: Any = None) -> List[str]:
-    """Configured models that may serve a VLM sub-call, most-local/cheapest first
+def _vision_capable_slot_candidates(client: Any, ctx: Any = None) -> List[Tuple[str, bool]]:
+    """Configured routes that may serve a VLM sub-call, most-local/cheapest first
     (active task model -> vision -> light -> main -> fallback chain). Reviewer/scope slots
     are deliberately NOT poached. De-duplicated, order-preserving, empties dropped."""
-    from ouroboros.model_slots import local_lane_label, slot_lane_label
+    from ouroboros.route_choice import following_route
+    from ouroboros.vision_routing import acting_candidate, candidate_routes, chain_candidates
 
-    # Each candidate as it routes: a slot on our local lane (its USE_LOCAL_* flag, or the
-    # task's active local route) is named so, and the image policy passes it over.
-    out: List[str] = [local_lane_label(
-        getattr(ctx, "active_model", "") or getattr(ctx, "task_model_override", ""),
-        bool(getattr(ctx, "active_use_local", False)))]
+    # Each candidate as it routes: the image policy passes over one on our local lane.
+    out: list = [acting_candidate(ctx), following_route("vision"), following_route("light")]
     try:
-        from ouroboros.config import get_vision_model
-        from ouroboros.route_choice import following_route
-        out.append(slot_lane_label("vision", get_vision_model()))
-        out.append(local_lane_label(*following_route("light")))
+        out.append(following_route("main", client))
     except Exception:
         pass
-    try:
-        out.append(slot_lane_label("main", client.default_model()))
-    except Exception:
-        pass
-    out.append(slot_lane_label("main", runtime_setting("OUROBOROS_MODEL", "")))
-    # Fallbacks is a comma chain -> add each link as its own candidate (via the shared
-    # SSOT parser, which also honors the legacy singular env), not the raw comma-string
-    # (which would never match a vision-capable model id).
-    try:
-        from ouroboros.config import parse_fallback_chain
-        out.extend(slot_lane_label("fallback", model) for model in parse_fallback_chain())
-    except Exception:
-        pass
-    seen: set = set()
-    uniq: List[str] = []
-    for model in out:
-        if model and model not in seen:
-            seen.add(model)
-            uniq.append(model)
-    return uniq
+    return candidate_routes([*out, following_route("main"), *chain_candidates()], set())
 
 
 def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
@@ -364,9 +339,9 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
     first, then an unknown; a confirmed no and our own lanes that cannot carry
     images are passed over. A route that refused one of ``images`` earlier in
     this task is passed over too, even when it was named explicitly."""
-    from ouroboros.vision_routing import choose_image_model, query_image_digests, refusal_check
-
+    from ouroboros.route_choice import model_role_slot_override
     from ouroboros.vision_image_limits import prepare_query_images
+    from ouroboros.vision_routing import choose_image_model, query_image_digests, refusal_check
 
     def refused(model):
         try:
@@ -380,12 +355,12 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
     if override:
         if override.get("use_local"):
             return "", [(str(override["model"]), "our local llama.cpp transport lane cannot carry images")]
-        return choose_image_model([override["model"]], (), refused=refused)
+        return choose_image_model([(override["model"], False)], (), refused=refused)
     requested = str(requested_model or "").strip()
     if requested:
         return choose_image_model([requested], (), refused=refused)
-    explicit = str(runtime_setting("OUROBOROS_MODEL_VISION", "") or "").strip()
-    return choose_image_model([explicit], _vision_capable_slot_candidates(client, ctx), refused=refused)
+    explicit = model_role_slot_override({"model_role": "vision"})  # None: the slot is empty and follows Main
+    return choose_image_model([explicit or ""], _vision_capable_slot_candidates(client, ctx), refused=refused)
 
 
 def _resolve_vlm_model(client: Any, requested_model: str = "", *, ctx: Any = None, images: Any = ()) -> str:

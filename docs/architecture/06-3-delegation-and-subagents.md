@@ -84,7 +84,7 @@ At receipt, `owner_relay` mails every live tree member and `delegate_interaction
 
 #### Supervision, activity and recovery
 
-**Supervision.** The nanny's `delegate_wait` sleeps via `run_wait` (§5); it and `await_messages(runs=…)` refuse reviewer runs before sleep, naming the original collector, reader or gap. A selected terminal, owned question, child attention, mail, owner input, cancel, deadline or checkpoint wakes it; progress does not; deadline, ceiling, budget and cancel still bind. Delivery, fallback, ACK and pacing: `delegate_supervision.py` docstring.
+**Supervision.** The nanny's `delegate_wait` sleeps via `run_wait` (§5); it and `await_messages(runs=…)` refuse reviewer runs before sleep, naming the original collector, reader or gap. A selected terminal, owned question, child attention, mail, owner input, cancel, deadline or checkpoint wakes it; progress does not; deadline, ceiling, budget and cancel still bind. A live run's answered read adds its tool/compaction rows after any question (`delegate_progress.observed_activity`); a checkpoint keeps its facts or refusal. Delivery, fallback, ACK, pacing: `delegate_supervision.py` docstring.
 
 **Delegated activity.** `delegate_activity.py` emits message/thinking/problem parts in `progress_meta.delegated_activity`, apart from the answer; observation (`narration=False`) proves neither authorship nor execution. `source_handles/delegated_activity/` keeps redacted ranges with size/digest and loss disclosure; unnumbered SSE errors keep partial events; a permanent gap ends reads, not execution (docstring). Task-file `?source=`: §4; UI: §3.
 

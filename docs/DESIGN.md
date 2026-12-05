@@ -3162,7 +3162,8 @@ there lists and prices its models before any save); its limits step says Dashboa
 `Not counted: …`, then `Partly counted: …` with each group's condition. Nothing forecasts a call's tokens or cost. The account is a property of that role: Auto
 rotates compatible accounts and an explicit pin stays pinned. A model inherited
 from Main remains visibly inherited while its account can be pinned
-independently. Fallbacks use the same row in their saved order, with adjacent
+independently. A route typed or pasted into Model from another source starts without the previous
+account and window, as choosing that source does; back on the first one they return. Fallbacks use the same row in their saved order, with adjacent
 move/remove controls and the group's Add action.
 
 Accounts has one program row per family, regardless of account count. Installed and
@@ -3289,10 +3290,11 @@ contextual Retry that keeps the fields. Connected accounts the engine names as a
 what they can run and what Ouroboros itself still needs beside Continue, and a healthy read then has
 no Retry. A known model source allows
 Continue and manual model entry even when its inventory or automatic suggestions
-cannot be read; an unknown source explains why not. New
-subscription-only installs clear only untouched shipped API suggestions without
-access, requiring Main while Light can inherit it and Fallback can stay empty.
-Stored or edited values remain intact.
+cannot be read; an unknown source explains why not. With a subscription Main,
+untouched Light follows Main or takes a model from that subscription's catalog,
+and a Vision only the key proposed leaves until Main is back on it; Safety
+inherits Light unless set separately. An API key alone adds no Fallback.
+Start keeps saved roles a client omits, including empty values.
 
 Review & start computes the skipped model and reviewer steps before showing
 Summary. An untouched role may take a proposal there; a role the owner keeps, a

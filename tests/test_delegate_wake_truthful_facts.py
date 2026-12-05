@@ -360,7 +360,12 @@ def test_expiry_absent_is_not_an_observed_null(async_only):
 
 @pytest.mark.parametrize("oversize", ["wake_events", "sleep"], ids=["fitted-envelope", "last-resort-envelope"])
 def test_both_spilled_envelopes_carry_the_question_facts(tmp_path, oversize):
-    payload = {"status": "no_progress", "run_id": "run-a", "state": "running", "last_seq": 1,
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    activity = {"extent": "run_detail_timeline_snapshot", "rows": 3, "tool_call_rows": 1, "tool_result_rows": 1,
+                "result_status_rows": {"ok": 1}, "compaction_completed_rows": 1}
+    payload = {"status": "inspection_checkpoint", "run_id": "run-a", "state": "running", "last_seq": 1,
+               "observed_status": "no_progress", "observed_activity": activity,
                "waiting_on_user": True, "async_questions_only": True, "supervision_wake_id": "wake-1",
                "continuation": "same_session", "previous_model_response": {
                    "finished_at": "2026-11-17T14:00:00+00:00", "request_cache_ttl": "5m"},
@@ -374,3 +379,9 @@ def test_both_spilled_envelopes_carry_the_question_facts(tmp_path, oversize):
     assert shown["waiting_on_user"] is True and shown["async_questions_only"] is True
     assert shown["previous_model_response"] == payload["previous_model_response"]
     assert shown["receipt"] == payload["receipt"], "each shortening keeps the cache facts AND the helper receipt"
+    assert shown["observed_status"] == "no_progress", "an inspection's read status survives either shortening"
+    # The last resort keeps the question first; the activity then only says where it is whole.
+    pointer = {"state": "in_full_wake_source"}
+    assert shown.get("observed_activity") == (activity if oversize == "wake_events" else pointer)
+    source = read_actor_source_bytes(tmp_path, "t-spill", shown["wake_delivery"]["source"])
+    assert json.loads(source) == payload, "the full source keeps what an envelope sheds, the activity included"

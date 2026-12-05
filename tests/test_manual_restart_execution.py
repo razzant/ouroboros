@@ -17,8 +17,10 @@ from ouroboros import cancel_intents, claudexor_daemon as owned, claudexor_runti
 from ouroboros import delegate_custody as custody, server_restart
 from ouroboros.post_task_checkpoint import POST_TASK_SYNTHESIS_INFLIGHT, POST_TASK_SYNTHESIS_LOCK
 from supervisor import active_activity
+from tests._work_stop_helpers import owner_restart_generation  # noqa: F401 - fixture reuse
 from tests.test_claudexor_startup_lifetime import startup  # noqa: F401 - fixture reuse (real fake engine)
 
+pytestmark = pytest.mark.usefixtures("owner_restart_generation")
 STOP_NOTICE = "Stopping active task. New settings apply to the next message."
 
 
@@ -41,12 +43,6 @@ def _bridge():
                      "message": {"chat": {"id": 1}, "from": {"id": 1}, "text": "/restart"}}]
 
     return Bridge()
-
-
-@pytest.fixture(autouse=True)
-def _fresh_owner_stop_fact(monkeypatch):
-    """Each Restart here begins its own stop; that process-local fact never reaches another test."""
-    monkeypatch.setattr(server_restart, "_OWNER_STOP_BEGAN", threading.Event())
 
 
 @pytest.fixture

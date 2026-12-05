@@ -866,12 +866,13 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
         self.engine_ref = remote_ref(self.tunnel) if recorded else None
         return body
 
-    def get_run(self, run_id: str, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+    def get_run(self, run_id: str, *, timeout_sec: Optional[float] = None,
+                timeline_facts: bool = False) -> Dict[str, Any]:
         """Read status, listing and facts with one transport budget when given. The host's path moves to
         ``remoteRunDir``. Only a complete snapshot from THIS read is exposed as local ``runDir``; no stale substitute.
         A bounded terminal returns before fact files; its ordinary collector records the end and reads them."""
         deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
-        detail = super().get_run(run_id, timeout_sec=time_left(deadline))
+        detail = super().get_run(run_id, timeout_sec=time_left(deadline), timeline_facts=timeline_facts)
         from ouroboros.delegate_custody import names_another_run
 
         if names_another_run(detail, run_id):
@@ -1243,6 +1244,7 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
     The dialogs before confirmation and the line in Main both come from here."""
     from ouroboros import config, remote_deadline, remote_placement
     from ouroboros.provider_models import claudexor_engine
+    from ouroboros.route_choice import box_checked
 
     guaranteed = next_reads is not None
     missing = frozenset(BINDING_KINDS) - (next_reads or frozenset())
@@ -1253,7 +1255,7 @@ def downgrade_report(next_reads: Optional[frozenset] = None, settings: Optional[
     main = str(settings.get("OUROBOROS_MODEL") or "")
     fallbacks = [item.strip() for item in str(settings.get("OUROBOROS_MODEL_FALLBACKS") or "").split(",")
                  if item.strip()]
-    main_engine = claudexor_engine(main)
+    main_engine = claudexor_engine(main, use_local=box_checked(settings.get("USE_LOCAL_MAIN")))
     if main_engine and "remote_main" in missing:
         used.append("remote_main")
         refused = "is refused" if guaranteed else "may be refused"

@@ -17,11 +17,13 @@ import shlex
 import time
 from typing import Tuple, Dict, Any, List, Optional
 
-from ouroboros.config import get_safety_model, get_runtime_mode, get_safety_call_timeout_sec, get_safety_max_tokens, get_safety_mode
+from ouroboros.config import get_runtime_mode, get_safety_call_timeout_sec, get_safety_max_tokens, get_safety_mode
+from ouroboros.model_slots import safety_route
 from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import classify_llm_exception, is_rate_limit_text
-from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost, infer_provider_from_model
+from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost
+from ouroboros.provider_models import provider_for_model
 from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.config import runtime_setting
 from ouroboros.settings_integrity import SettingsDocumentUnknown, runtime_catalog_settings
@@ -771,9 +773,10 @@ def _any_local_routing_enabled() -> bool:
 
 
 def _light_model_has_reachable_provider(light_model: str) -> bool:
-    """Return whether the light model's connection is reachable (its key, or a keyless endpoint)."""
+    """Return whether a network model's connection is reachable (its key, or a keyless endpoint)."""
     from ouroboros.provider_models import PROVIDER_KINDS, model_has_credentials, parse_model_route, provider_has_credentials
 
+    light_model = light_model.removesuffix(" (local)")  # on this lane a part of the id, which no key depends on
     if parse_model_route(light_model).connection:
         return model_has_credentials(light_model)
     try:
@@ -803,30 +806,24 @@ def _safety_deadline_epoch(ctx: Optional[Any]) -> Optional[float]:
 def _route_has_access(model: str, use_local: bool) -> bool:
     """Whether a deployment's Supervisor route may be asked: local and subscription routes may; an API route
     needs its connection's credential, the test ``_resolve_safety_routing`` applies to the Supervisor's own route."""
-    from ouroboros.provider_models import provider_for_model
-
-    return use_local or provider_for_model(model) == "claudexor" or _light_model_has_reachable_provider(model)
+    return use_local or provider_for_model(model, use_local=False) == "claudexor" or _light_model_has_reachable_provider(model)
 
 
-def _resolve_safety_routing() -> Tuple[bool, bool, Optional[str]]:
+def _resolve_safety_routing(selection: tuple[str, bool] | None = None) -> Tuple[bool, bool, Optional[str]]:
     """Choose local/remote safety backend; unreachable fallback fails open.
 
     Only no-backend cases fail open with a ``SAFETY_NOTE``: no local lane and either no provider key or one not
     covering the light model's provider; a fallback local runtime that fails or is rate-limited, never a chain route
     (``_unanswered``). An explicit local runtime (``USE_LOCAL_LIGHT``) that fails holds."""
-    selected = get_safety_model()
+    light_model, local = safety_route() if selection is None else selection
     explicit = bool(str(runtime_setting("OUROBOROS_MODEL_SAFETY", "") or "").strip())
     local_light = str(runtime_setting("USE_LOCAL_LIGHT", "") or "").lower() in ("true", "1")
-    # The lane is the one the resolved model names (``get_safety_model`` labels it): an empty Light follows
-    # route_choice's rule, so its own ticked local box means the local runtime (owner 2026-11-15, #3292).
-    if selected.endswith(" (local)"):
+    # A following checker uses the selected model's actual lane; display text is not a routing decision.
+    if local:
         inherited_main = not explicit and not local_light and not str(runtime_setting("OUROBOROS_MODEL_LIGHT", "") or "").strip()
         return True, inherited_main, None
 
-    light_model = get_safety_model().removesuffix(" (local)")
-    from ouroboros.provider_models import provider_for_model
-
-    if provider_for_model(light_model) == "claudexor":
+    if provider_for_model(light_model, use_local=False) == "claudexor":
         # Subscription credentials and readiness belong to the model transport.
         return False, False, None
 
@@ -1038,9 +1035,11 @@ def _safety_model_call(
     from ouroboros.llm_observability import chat_observed
     from ouroboros.tools.review_helpers import cached_prompt_blocks
     if model_role == "safety":
-        from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, resolve_processing_preference
-        if account is None:
-            account = str(model_role_option(MODEL_ACCOUNTS_KEY, "safety"))
+        from ouroboros.model_slots import resolve_processing_preference, route_binding
+        from ouroboros.model_wait import current_model_wait
+        if account is None:  # the account of the binding sent: none on a key or the local runtime
+            overrides = getattr(current_model_wait(), "overrides", None)
+            account = route_binding(light_model, use_local, "safety", overrides=overrides)[2]
         if processing is None:
             processing = resolve_processing_preference("safety")
 
@@ -1121,8 +1120,8 @@ def _safety_routes(model: str, use_local: bool, overrides: Optional[dict] = None
     routes, seen = [], set()
     for row in rows:
         binding = route_binding(*row, overrides=overrides)
-        if binding not in seen:
-            seen.add(binding)
+        if (key := (binding[0].removesuffix(" (local)"), *binding[1:]) if binding[1] else binding) not in seen:
+            seen.add(key)  # the local lane's trailing `` (local)`` is a label: one runtime, walked once as first chosen
             routes.append((binding[0], binding[1], row[2], binding))
     return routes
 
@@ -1174,15 +1173,22 @@ def _run_llm_check(
     if held:  # over the bound: the same capture smaller without loss (as it was when it fits), else held
         return _hold(ctx, tool_name, **held)
     # A deployment's walk judges each of its own routes (below): its primary's access never stops the others.
-    managed = checker()
-    _use_local_light, _is_local_fallback, _skip_reason = (False, False, None) if managed else _resolve_safety_routing()
-    if _skip_reason is not None:
-        if _needs_checker(ctx):
-            return _hold(ctx, tool_name, _skip_reason)
-        return _Assessment(True, _let_through(_skip_reason), status="UNAVAILABLE", cause=_skip_reason)
+    from ouroboros.model_wait import current_model_wait, model_wait_reason, propagate_model_control
+    from ouroboros.route_choice import live_route_scope
+    with live_route_scope():  # one reading of the routes, chain and accounts this check and its repair use (not the sends)
+        managed = checker()
+        selection = safety_route()
+        _use_local_light, _is_local_fallback, _skip_reason = (False, False, None) if managed else _resolve_safety_routing(selection)
+        if _skip_reason is not None:
+            if _needs_checker(ctx):
+                return _hold(ctx, tool_name, _skip_reason)
+            return _Assessment(True, _let_through(_skip_reason), status="UNAVAILABLE", cause=_skip_reason)
+        light_model = selection[0].removesuffix(" (local)") if _use_local_light and not selection[1] else selection[0]
+        fail_open = _use_local_light and _is_local_fallback and not _needs_checker(ctx)
+        waiter = current_model_wait()
+        routes = _safety_routes(light_model, _use_local_light, waiter.overrides if waiter else None)
     client = LLMClient()
     system_prompt = _get_safety_prompt()
-    light_model = get_safety_model().removesuffix(" (local)")
     log.info(f"Running safety check on {tool_name} using {light_model} (local={_use_local_light})")
 
     def _emit_safety_usage(usage_payload: Optional[Dict[str, Any]]) -> None:
@@ -1190,7 +1196,7 @@ def _run_llm_check(
             return
         cost, model_name, provider, _estimated = normalize_usage_cost(
             usage_payload, model=light_model, use_local=_use_local_light,
-            provider=infer_provider_from_model(light_model),
+            provider=provider_for_model(light_model, use_local=_use_local_light),
         )
         _eq = getattr(ctx, "event_queue", None) if ctx is not None else None
         if _eq is not None:
@@ -1209,16 +1215,12 @@ def _run_llm_check(
     # body) is an infrastructure fact, not a verdict: the check moves along the owner's chain. With no answer the
     # Supervisor's own route decides the outcome exactly as before, its owner question (a model wait) included.
     from ouroboros.llm_claudexor import propagate_model_error
-    from ouroboros.model_wait import current_model_wait, model_wait_reason, propagate_model_control
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
-    fail_open = _use_local_light and _is_local_fallback and not _needs_checker(ctx)
-    waiter = current_model_wait()
-    routes = _safety_routes(light_model, _use_local_light, waiter.overrides if waiter else None)
     skipped: List[Dict[str, str]] = []  # routes that answered nothing, then the one that answered
 
-    def pinned(binding: tuple) -> Dict[str, Any]:  # a deployment's route: its own account, no inherited preference
-        return {"account": binding[2], "processing": ""} if managed is not None else {}
+    def pinned(binding: tuple) -> Dict[str, Any]:  # the walk's account, Auto too; a deployment's: no inherited tier
+        return {"account": binding[2], **({"processing": ""} if managed is not None else {})}
 
     def record_skips(answered: Optional[Dict[str, str]]) -> None:  # None: no route of the walk answered
         _emit_durable_safety_event(ctx, {"type": "safety_route_fallback", "tool": tool_name,
