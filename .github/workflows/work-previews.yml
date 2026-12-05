@@ -1,0 +1,48 @@
+name: Work previews – focused qualification
+on:
+  push:
+    branches: ['qual/work-previews-4ee2993f']
+permissions:
+  contents: read
+jobs:
+  previews:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the exact product commit
+        run: |
+          set -euo pipefail
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/work-preview-browsers" >> "$GITHUB_ENV"
+          cp -R qa/work-previews "$RUNNER_TEMP/preview-walks"
+          git checkout --detach "$GITHUB_SHA^"
+          test "$(git rev-parse 'HEAD^{tree}')" = 4ee2993f6c4bbc96fa6345f0d26e3f8ba017b72a
+          test "$(git show -s --format=%P)" = 'adf8b35875dd1acb74be14a591a6d447f65c9a5a 1e85a544a41c38f20dd9323b97fccfd75573b7fb'
+          git show -s --format='Product %H, tree %T, parents %P'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/setup-python-env
+        id: setup
+        with:
+          profile: test
+          install-project: 'false'
+      - name: Check the preview readers, counts and generated inventory
+        run: .venv/bin/python "$RUNNER_TEMP/preview-walks/verify.py" checks "$RUNNER_TEMP/work-preview-evidence"
+      - name: Install the two test browsers
+        id: browsers
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: .venv/bin/python -I -S scripts/ci_browser_install.py --python "$PWD/.venv/bin/python" chromium webkit
+      - name: Walk the card, list, Main, MCP editor and neighboring Continue
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: .venv/bin/python "$RUNNER_TEMP/preview-walks/verify.py" browser "$RUNNER_TEMP/work-preview-evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        with:
+          name: work-preview-checks
+          path: ${{ runner.temp }}/work-preview-evidence
+          if-no-files-found: error
+          retention-days: 7
