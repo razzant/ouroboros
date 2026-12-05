@@ -9,11 +9,11 @@
  * Retry Continue) and is no episode yet. Names, projects or an origin message shared by two tasks are
  * not a chain.
  */
-import { escapeHtmlAttr, escapeHtmlText as escapeHtml, formatMsgTime, observedTerminalDate, terminalTimeNote } from './utils.js';
+import { escapeHtmlAttr, escapeHtmlText as escapeHtml, formatMsgTime, observedTerminalDate, plainCauseText, terminalTimeNote } from './utils.js';
 import { isTerminalTaskDetail, reasonCodesNote, taskDoneIsTerminal, taskPresentation, taskReasonCodes, taskReasonDetail, taskTerminalPhase } from './log_events.js';
 import { fmt, tr } from './i18n.js';
 import { outcomeTone } from './task_phase_chip.js';
-import { attemptOf, ownsClosingSentence } from './settled_card.js';
+import { attemptOf, keepsHeldLine, ownsClosingSentence, repeatsTiedSentence } from './settled_card.js';
 
 export function admittedSuccessor(row) {
     const admitted = (link) => (link && typeof link === 'object' && link.state === 'admitted' ? link.successor_task_id : '');
@@ -49,17 +49,78 @@ function continuedSubject(name) {
     return subject !== String(name || '').trim() ? subject : '';
 }
 
+// The admission stamp keeps the whole name; the host cuts the title at 80 code points (continuation_admission.py).
+const cutTo80 = (text) => Array.from(text).slice(0, 80).join('');
+
+/** A `task_named` folded into what is known of the work's name, on a card or before it mounts (chat.js's early buffer):
+ *  a `title` that is this name is the author's adoption, and an ordinary announcement never takes it back, nor a name the
+ *  work's own record says as its `title`, all a reload knows of one (`project_naming.work_name_adopted`). The one title
+ *  no author wrote is an admitted successor's: either the chain (`successor`) or the record's admission stamp
+ *  (`admission`, the subject it proved) identifies the host title. There a plain announcement can name the episode;
+ *  the subject stays beside that name, for the work's head. A prefix alone proves nothing. */
+export function namedFacts(previous, name, title, successor = false, modelCoined = false) {
+    const { name: held, title: recorded } = previous || {};
+    const adopted = name && title === name ? name : previous?.adopted;
+    const kept = adopted || (!successor && !previous?.admission && held === recorded && held);
+    const next = { ...previous, name: kept || name, ...(adopted && { adopted }) };
+    if (modelCoined === true && name === next.name) next.coinedName = name;
+    else if (next.coinedName !== next.name) delete next.coinedName;
+    return next;
+}
+
+// A row of the work's own record: its `title` is the work's authored name, alone or beside its `suggested_name`. A links,
+// card or document row's `title` is its own heading, and any other System row speaks of something else.
+const ofRecord = (row) => !row.msg_type && (!row.system_type || ['task_summary', 'task_evidence'].includes(row.system_type));
+
 /** Fold one row's facts into a task's episode: when its attempt started, when and how it ended. */
 export function noteEpisodeFacts(previous = {}, row = {}) {
     const attempt = attemptOf(row);
     if (previous.attempt != null && (attempt == null || attempt < previous.attempt)) return previous;
     // Same task, new physical attempt: keep its work name, not the prior interval or outcome.
-    const next = attempt == null || attempt === previous.attempt ? { ...previous } : { name: previous.name, attempt };
-    const name = String(row.suggested_name || row.task_name || row.title || '').trim();
-    if (name) next.name = name;
+    const next = attempt == null || attempt === previous.attempt ? { ...previous }
+        : { name: previous.name, attempt, ...Object.fromEntries(['title', 'admission', 'adopted', 'coinedName']
+            .filter((key) => previous[key]).map((key) => [key, previous[key]])) };
+    const own = ofRecord(row);
+    const name = String(row.suggested_name || row.task_name || (own && row.title) || '').trim();
+    // An older row cannot take back the author's adoption, nor another row's copy (a Main mirror, a replayed answer) the
+    // name the work's own record titled: that record is the one word on its current name.
+    if (name && !next.adopted && (own || !next.title)) {
+        next.name = name;
+        if (next.coinedName !== name) delete next.coinedName;
+    }
+    if (own && row.title) {
+        next.title = String(row.title).trim();
+        const stamped = row.metadata?.continuation;
+        const subject = cutTo80(String(stamped?.work_name || '')).trimEnd();
+        // A plain replay of the same title makes no new claim about its origin. Keep the proven host subject
+        // beside the episode's mutable name; another title must establish its own origin.
+        const proven = stamped?.work_id && subject && next.title === `Continue: ${subject}` ? subject : '';
+        next.admission = proven || (next.title === previous.title ? previous.admission : '') || '';
+    }
     // The closing sentence is its own fact: renaming the work must not take it from this episode's history.
     const summary = String(row.wake_summary || '').trim();
-    if (Object.hasOwn(row, 'wake_summary') || (next.summary && ownsClosingSentence(row))) next.summary = summary;
+    const mirror = row.system_type === 'project_completion_summary';
+    // An unmarked older mirror confirms no origin. It can repeat a fact already tied to this attempt's exact name
+    // and sentence (and keep its line), but cannot establish it or keep it when either word changes.
+    const keeps = repeatsTiedSentence(next, row);
+    if (Object.hasOwn(row, 'wake_summary') || (next.summary && ownsClosingSentence(row))) {
+        const line = String(row.wake_line || '').trim();  // its longer shown form, read only beside its own sentence
+        if (summary && line.startsWith(summary)) next.line = line;
+        else if (!keepsHeldLine(next, row, next.summary)) delete next.line;
+        next.summary = summary;
+    }
+    // `cut`: the host's word on whether this exact name came from this exact sentence (`named`; absent is yes). The Main
+    // mirror freezes it for its `task_name` (or says none); the work's own untitled record says it as `named_by_summary`,
+    // from the whole record (`project_naming.summary_stands_as_name`: a coined name is not the sentence's, an older one
+    // may be its whole gist); a legacy record without it, only by equal words, which never take back a word said.
+    const named = String(row.suggested_name || '').trim();
+    if (mirror) {
+        if (row.named_by_summary === true && row.task_name && summary) next.cut = { name: String(row.task_name).trim(), summary };
+        else if (!keeps) delete next.cut;
+    } else if (own && summary && !row.title && Object.hasOwn(row, 'wake_summary') && named) {
+        if (typeof row.named_by_summary === 'boolean') next.cut = { name: named, summary, named: row.named_by_summary };
+        else if (named === summary && hostWord({ name: named, summary, cut: next.cut }) === undefined) next.cut = { name: summary, summary };
+    }
     const time = row?.terminal_time && typeof row.terminal_time === 'object' ? row.terminal_time : null;
     next.started ||= String(time?.attempt?.started_at || row?.started_at || '');
     if (row.task_phase === 'finalizing' || row.outcome_final === false) return next;
@@ -93,6 +154,36 @@ export function noteEpisodeFacts(previous = {}, row = {}) {
     }
     return next;
 }
+
+const shownWords = (text) => plainCauseText(text, 0);  // how a head or a line reads; never what decides a name's origin
+
+/** The host's word (`cut`) for exactly this name, presented or raw, and this sentence; undefined where it said none. */
+const hostWord = ({ name, summary, cut }) => (cut && summary === cut.summary && [cut.name, cut.summary].includes(name)
+    ? cut.named !== false : undefined);
+
+/** The name stands in for its closing sentence and no author named the work: its record has no `title`, whatever its
+ *  words, and no Continue adopted the name (`project_naming.summary_stands_as_name`). The host's word decides; without
+ *  one, equal words (`equal`) do, never for a Main portal, whose legacy row gives no such origin. */
+const standsIn = (episode, equal = true) => Boolean(episode.name) && !episode.title && !episode.adopted
+    && episode.name !== episode.coinedName
+    && (hostWord(episode) ?? (equal && episode.name === episode.summary));
+
+/** An episode's head: its name (a portal's read plain), or, where that name stands in for its closing sentence, the
+ *  sentence's longer shown line in its place, plain and said once. A portal's name is presented, cut at
+ *  80 characters: with no longer line its sentence is shown whole. */
+export function episodeHead(episode = {}, portal = false) {
+    const name = episode.name || '';
+    if (!standsIn(episode, !portal)) return portal ? shownWords(name) : name;
+    return portal ? shownWords(episode.line || episode.summary) : episode.line ? shownWords(episode.line) : name;
+}
+
+/** The closing words an episode shows beside its head, or '' where the head already says them whole. */
+const episodeLine = (episode, head) => {
+    const words = episode.line || episode.summary || '';
+    return words && shownWords(words) !== shownWords(head) ? words : '';
+};
+
+const isPortal = (record) => record?.root?.dataset?.portal === '1';
 
 const pad = (n) => String(n).padStart(2, '0');
 const toDate = (raw) => {
@@ -130,24 +221,24 @@ function episodeTime(episode, finished, addedAt = episode.addedAt) {
  * Paint the episode lines. One episode is not a chain: the block stays empty and hidden.
  * `current` is the last episode: its chip is the card's, so its line carries its own name and time.
  */
-export function renderEpisodes(el, episodes = []) {
+export function renderEpisodes(el, episodes = [], portal = false) {
     if (!el) return false;
     const lines = episodes.length > 1 ? episodes.map((episode, index) => {
         const current = index === episodes.length - 1;
         const span = episodeTime(episode, !current || episode.finished || episode.phase);
         const outcome = !current && episode.phase ? taskPresentation(episode.phase).headline : '';
         const tone = outcomeTone(episode.phase) || 'neutral';  // the chips' outcome tones
+        const name = episodeHead(episode, portal);
         const parts = [`<span class="chat-live-episode-label">${escapeHtml(fmt('Episode {n}', { n: index + 1 }))}</span>`];
-        if (episode.name) parts.push(`<span class="chat-live-episode-name">${escapeHtml(episode.name)}</span>`);
+        if (name) parts.push(`<span class="chat-live-episode-name">${escapeHtml(name)}</span>`);
         if (span) parts.push(`<span class="chat-live-episode-span">${escapeHtml(span)}</span>`);
         if (outcome) {
             const cause = String(episode.cause || '').trim();
             parts.push(`<span class="chat-live-episode-outcome" data-tone="${escapeHtmlAttr(tone)}">${escapeHtml(outcome)}</span>`
                 + (cause ? `<span class="chat-live-episode-cause">: ${escapeHtml(cause)}</span>` : ''));
         }
-        if (!current && episode.summary && episode.summary !== episode.name) {
-            parts.push(`<span class="chat-live-episode-summary" data-i18n-authored>${escapeHtml(episode.summary)}</span>`);
-        }
+        const line = !current && episodeLine(episode, name);
+        if (line) parts.push(`<span class="chat-live-episode-summary" data-i18n-authored>${escapeHtml(line)}</span>`);
         return `<div class="chat-live-episode" data-episode="${index + 1}"${current ? ' data-current="1"' : ''}>${parts.join(' · ')}</div>`;
     }) : [];
     const html = lines.join('');
@@ -205,12 +296,13 @@ export function createTaskEpisodes({ records, reanchor, activity, follow = () =>
                 previous.episodeDisclosureDispose = () => disclosure.removeEventListener('toggle', onToggle);
             }
             const facts = previous.episode || {};
-            const label = [fmt('Episode {n}', { n: index + 1 }), facts.name,
+            const name = episodeHead(facts, isPortal(record));
+            const label = [fmt('Episode {n}', { n: index + 1 }), name,
                 episodeTime(facts, true, ''), facts.phase && taskPresentation(facts.phase).headline,
-                facts.cause, facts.summary !== facts.name && facts.summary].filter(Boolean).join(' · ');
+                facts.cause, episodeLine(facts, name)].filter(Boolean).join(' · ');
             let changed = disclosure.firstElementChild.textContent !== label;
             if (changed) disclosure.firstElementChild.textContent = label;
-            previous.episodeHeadingWords = [facts.name, facts.summary].filter(Boolean);  // the authored words this heading carries
+            previous.episodeHeadingWords = [name, facts.summary, facts.line].filter(Boolean);  // the authored words this heading carries
             const codes = disclosure.querySelector('.chat-episode-codes');
             codes.textContent = reasonCodesNote(facts.codes);
             codes.hidden = !codes.textContent;
@@ -235,16 +327,26 @@ export function createTaskEpisodes({ records, reanchor, activity, follow = () =>
         const successorId = [...predecessors].find(([, predecessor]) => predecessor === record.groupId)?.[0];
         if (successorId && records.get(successorId)) return sync(records.get(successorId));
         const chain = chainOf(record.groupId).map((id) => records.get(id)).filter(Boolean);
-        if (!chain.length) return false;
+        // A lone card's head is its line only while its name stands in for its closing sentence; else the name returns.
+        // A portal's own rows and a record's own title need no `task_named` to be painted on a cold card.
+        if (!chain.length) {
+            const { episode } = record;
+            const portal = isPortal(record), shown = episodeHead(episode, portal);
+            if (!portal && shown === episode.name && !record.lineHead && episode.title !== episode.name) return false;
+            record.lineHead = shown !== episode.name;
+            return head(record, shown);
+        }
         let changed = false;
         // The work keeps its first name (a successor's own "Continue: …" title is the mechanism's); a closing
         // sentence standing in for one gives way to the subject the host admitted its successor under.
         const first = chain[0].episode || {};
-        const summaries = new Set(chain.map(r => r.episode?.summary).filter(Boolean));
-        const subject = first.name && first.name === first.summary
-            ? [...chain.slice(1), record].map((r) => continuedSubject(r.episode?.name))
-                .find(value => value && !summaries.has(value)) : '';
-        const name = subject || first.name || chain[0].suggestedName || chain[0].titleEl?.textContent || '';
+        const sentence = [first.summary, first.line, first.cut?.name];  // a legacy Continue may only repeat it
+        const subject = standsIn(first)
+            ? [...chain.slice(1), record].map((r) => r.episode?.admission || continuedSubject(r.episode?.name))
+                .find(value => value && !sentence.includes(value)) : '';
+        const portal = isPortal(record);
+        const name = (subject && (portal ? shownWords(subject) : subject)) || episodeHead(first, portal)
+            || chain[0].suggestedName || chain[0].titleEl?.textContent || '';
         if (name && record.episodeName !== name) {
             record.episodeName = name;
             record.suggestedName = name;
@@ -269,19 +371,31 @@ export function createTaskEpisodes({ records, reanchor, activity, follow = () =>
             current.started = Number.isFinite(startedSec) && startedSec > 0 ? startedSec * 1000
                 : current.finished || current.ended ? '' : record.ownStartedAt || '';
         }
-        return renderEpisodes(record.episodesEl, [...chain.map((r) => r.episode || {}), current]) || changed;
+        return renderEpisodes(record.episodesEl, [...chain.map((r) => r.episode || {}), current], portal) || changed;
+    }
+
+    // The card's one head, written by its naming owner: the name it shows, never the name operations use.
+    function head(record, name) {
+        const el = record.titleEl;
+        if (!name || (record.suggestedName === name && (!el || el.textContent === name))) return false;
+        record.suggestedName = name;
+        if (el && el.textContent !== name) el.textContent = name;
+        renamed(record);
+        return true;
     }
 
     return {
         /** Naming belongs with the chain: physical names and the work heading differ. */
-        rename(record, name) {
+        rename(record, name, title, modelCoined) {
             if (!record || record.isSubagent) return false;
-            record.episode = { ...record.episode, name };
+            record.episode = namedFacts(record.episode, name, title, predecessors.has(record.groupId), modelCoined);
             if (record.episodeName) return sync(record);
-            const titleChanged = Boolean(record.titleEl && record.titleEl.textContent !== name);
-            let changed = record.suggestedName !== name || titleChanged;
-            record.suggestedName = name;
-            if (titleChanged) record.titleEl.textContent = name;
+            const shown = episodeHead(record.episode, isPortal(record));
+            record.lineHead = shown !== record.episode.name;
+            const titleChanged = Boolean(record.titleEl && record.titleEl.textContent !== shown);
+            let changed = record.suggestedName !== shown || titleChanged;
+            record.suggestedName = shown;
+            if (titleChanged) record.titleEl.textContent = shown;
             changed = Boolean(renamed(record)) || changed;  // the owner restores a line deferred until the card had a name
             changed = sync(record) || changed;
             return Boolean(changed && record.root?.isConnected);
