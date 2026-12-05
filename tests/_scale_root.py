@@ -432,7 +432,16 @@ def checkout(exec_root: pathlib.Path, name: str, *, legacy: bool = False) -> Tup
     shutil.copy2(loose, kept)
     os.chmod(kept, 0o444)
     (evidence / "check.log").write_text("ran the checks\n" * 50, encoding="utf-8")
-    os.symlink(os.path.join("..", "README.md"), evidence / "linked-readme")
+    try:
+        os.symlink(os.path.join("..", "README.md"), evidence / "linked-readme")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        import _winapi
+
+        target = exec_root.parent.parent / "sources" / f"{name}-target"
+        target.mkdir(parents=True, exist_ok=True)
+        _winapi.CreateJunction(str(target), str(evidence / "linked-dir"))
     return area, handle.baseline_sha
 
 

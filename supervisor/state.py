@@ -652,7 +652,9 @@ def budget_remaining(
     total = float(TOTAL_BUDGET_LIMIT or 0.0)
     if total <= 0:
         return float('inf')
-    if projection is not None and projection.get("limit_usd") != round(max(0.0, total), 6):
+    if projection is not None and (
+            projection.get("limit_usd") is None
+            or round(float(projection["limit_usd"]), 6) != round(max(0.0, total), 6)):
         projection = None
     try:
         if projection is None:
