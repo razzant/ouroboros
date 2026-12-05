@@ -78,6 +78,8 @@ def scope_window(model: str, *, session: bool = False, model_role: str = "",
     read live serving evidence each time. ``capability_evidence.probe`` owns this
     distinction; process-lifetime memoization would outlive either kind of fact."""
     model = str(model or "")
+    if not session and use_local is None:
+        use_local = review_model_uses_local(model)
     try:
         # Probe the scope slot, not the active main route (which honors USE_LOCAL_MAIN).
         # ``session`` is the ROW's configured delivery: a retrieving row's target is a
@@ -85,17 +87,17 @@ def scope_window(model: str, *, session: bool = False, model_role: str = "",
         # predicate does not apply to it (see `reviewer_window.reviewer_route`).
         resolved = _resolve_reviewer_window(
             model,
-            use_local=None if session else review_model_uses_local(model) if use_local is None else use_local,
+            use_local=None if session else use_local,
             session=session,
             **({"model_role": model_role, "credential_profile_id": credential_profile_id,
                 "model_route": model_route} if model_role or credential_profile_id is not None or model_route else {}),
         )
-        if int(resolved.window_tokens) > 0 or provider_for_model(model) == "claudexor":
+        if int(resolved.window_tokens) > 0 or provider_for_model(model, use_local=use_local) == "claudexor":
             return resolved
     except Exception:
         pass
-    if provider_for_model(model) == "claudexor":
-        return ReviewerWindow(model=model)
+    if provider_for_model(model, use_local=use_local) == "claudexor":
+        return ReviewerWindow(model=model, use_local=use_local)
     return ReviewerWindow(
         window_tokens=(
             REVIEWER_FULL_WINDOW if is_designated_default_reviewer(model)

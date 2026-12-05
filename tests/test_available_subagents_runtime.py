@@ -989,9 +989,11 @@ def test_one_shot_checkpoint_is_reasoned_and_consumed(monkeypatch, tmp_path):
     assert coordination_context["parent_intent"]["state"] == "absent"
     assert coordination_context["time"]["state"] == "not_set"
     assert out.pop("sleep")["slept_sec"] == 2.0 and out.pop("leaf_live_input") == "unknown"
+    # The inspection keeps what its read saw: the read's own status beside it; this scripted read served no snapshot.
     assert out == {
         "status": "inspection_checkpoint", "run_id": "run-1",
-        "reason": "inspect a promised artifact", "last_seq": 0,
+        "reason": "inspect a promised artifact", "last_seq": 0, "observed_status": "no_progress",
+        "observed_activity": {"extent": "missing"},
     }
     events = [json.loads(line) for line in custody.event_log_path(tmp_path).read_text().splitlines()]
     assert "delegate_supervision_checkpoint_scheduled" in [event["type"] for event in events]

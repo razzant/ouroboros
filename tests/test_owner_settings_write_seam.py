@@ -928,14 +928,15 @@ def test_a_catalog_save_retires_the_stored_review_lanes(monkeypatch, isolated_se
     assert "OUROBOROS_REVIEWER_SLOTS" not in stored and stored[SUBAGENTS_SETTING] == canonical
 
 
-def _pool_world(monkeypatch, *, records=None):
-    """The endpoint's durable-state seams (the last-run file, package C's migration records,
-    the tariff lookup) bound in memory; the pool itself is package A's real reading."""
+def _pool_world(monkeypatch, tmp_path, *, records=None):
+    """Fake the endpoint's last run, migration records and tariffs; isolate its snapshot directory."""
     from ouroboros import reviewer_slot_config, server_maintenance
     from ouroboros.gateway import settings as settings_mod
 
     monkeypatch.setattr(reviewer_slot_config, "reviewer_slot_last_executions", lambda: {
         "api-critic": {"surface": "commit_gate", "observed_model": "openai/gpt-5.6-luna", "record_id": "rec-1"}})
+    # The real payload overlays unrecorded files; patching the ledger alone is not isolation.
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", tmp_path)
     monkeypatch.setattr(server_maintenance, "review_pool_migration_records", lambda: records or {})
     monkeypatch.setattr(settings_mod, "_review_pool_costs", lambda items: {
         "api-critic": {"usd_per_review": 0.12, "basis": "route_tariff"},
@@ -958,13 +959,13 @@ _POOL_CATALOG = {"enabled": False, "items": [
 ]}
 
 
-def test_review_pool_endpoint_reports_the_pool_in_catalog_order(monkeypatch):
+def test_review_pool_endpoint_reports_the_pool_in_catalog_order(monkeypatch, tmp_path):
     """``GET /api/review-pool`` (contract §1.4): package A's pool slots in catalog order,
     each joined with its row's stored facts, price and last run; a marked row that is
     switched off is excluded by name; the catalog switch does not empty the pool."""
     from ouroboros.configured_subagents import MAX_CONFIGURED_SUBAGENTS
 
-    settings_mod = _pool_world(monkeypatch)
+    settings_mod = _pool_world(monkeypatch, tmp_path)
     body = settings_mod.review_pool_payload({"OUROBOROS_SUBAGENTS": json.dumps(_POOL_CATALOG)})
 
     assert body["limits"] == {"rows": MAX_CONFIGURED_SUBAGENTS}
@@ -986,11 +987,11 @@ def test_review_pool_endpoint_reports_the_pool_in_catalog_order(monkeypatch):
     assert body["config_error"] == "" and body["migration"] is None
 
 
-def test_review_pool_endpoint_lists_catalog_rows_only_when_the_main_model_reviews_alone(monkeypatch):
+def test_review_pool_endpoint_lists_catalog_rows_only_when_the_main_model_reviews_alone(monkeypatch, tmp_path):
     """An empty pool reviews on the Main seat, which is no catalog row: ``GET /api/review-pool``
     keeps its frozen shape and lists none (no invented row, no credentials fact about it, no
     error), while the same catalog with one mark lists exactly that row."""
-    settings_mod = _pool_world(monkeypatch)
+    settings_mod = _pool_world(monkeypatch, tmp_path)
     for key in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     helper = {"subagent_id": "helper", "recommended_use": "Helps.",
@@ -1005,7 +1006,7 @@ def test_review_pool_endpoint_lists_catalog_rows_only_when_the_main_model_review
     assert [row["subagent_id"] for row in marked["pool"]] == ["helper"] and marked["pool_without_credentials"] == ["helper"]
 
 
-def test_review_pool_endpoint_types_a_bad_catalog_and_names_the_migration_snapshot(monkeypatch):
+def test_review_pool_endpoint_types_a_bad_catalog_and_names_the_migration_snapshot(monkeypatch, tmp_path):
     """A catalog package A cannot read is a typed ``config_error`` with an empty pool,
     never a 500; the newest lanes-to-pool record (package C) names its snapshot."""
     import asyncio
@@ -1016,7 +1017,7 @@ def test_review_pool_endpoint_types_a_bad_catalog_and_names_the_migration_snapsh
         "newer": {"ts": "20261007T214000Z", "snapshot": "state/review_migrations/20261007T214000Z-slots-to-pool.json",
                   "reported": None},
     }
-    settings_mod = _pool_world(monkeypatch, records=records)
+    settings_mod = _pool_world(monkeypatch, tmp_path, records=records)
     unreadable = {**_POOL_CATALOG, "items": [{**_POOL_CATALOG["items"][0], "delivery": "x"}, *_POOL_CATALOG["items"][1:]]}
     monkeypatch.setenv("OUROBOROS_SUBAGENTS", json.dumps(unreadable))
     response = asyncio.run(settings_mod.api_review_pool(None))
@@ -1150,11 +1151,11 @@ def test_the_live_handler_judges_the_receipt_by_the_document_on_disk_not_the_pro
     assert (served["error"].startswith("OUROBOROS_REVIEWER_SLOTS: ")) is refused and not served["reported"]
 
 
-def test_review_pool_payload_states_which_pool_rows_have_no_credentials(monkeypatch):
+def test_review_pool_payload_states_which_pool_rows_have_no_credentials(monkeypatch, tmp_path):
     """VD3-08: ``pool_without_credentials`` lists every pool row whose model this install holds
     no credentials for — all of them is the loud fact the Settings note needs; a subscription
     seat logs in itself and is never listed. The pool (the pinning) is unchanged either way."""
-    settings_mod = _pool_world(monkeypatch)
+    settings_mod = _pool_world(monkeypatch, tmp_path)
     for key in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     catalog = json.dumps(_POOL_CATALOG)
@@ -1177,7 +1178,7 @@ def test_review_pool_endpoint_reads_the_saved_catalog_and_says_unknown_for_an_un
     cannot read is a typed ``config_error`` with no pool, never the defaults' factory rows or the Main seat."""
     from ouroboros import config as cfg
 
-    settings_mod = _pool_world(monkeypatch)
+    settings_mod = _pool_world(monkeypatch, tmp_path)
     path = tmp_path / "settings.json"
     monkeypatch.setattr(cfg, "SETTINGS_PATH", path)
     monkeypatch.delenv("OUROBOROS_SUBAGENTS", raising=False)

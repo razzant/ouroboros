@@ -527,18 +527,17 @@ def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]
     from ouroboros.capability_evidence import model_account_options
     from ouroboros.config import runtime_settings
     from ouroboros.gateway.settings import _active_main_route
-    from ouroboros.route_choice import task_lead
+    from ouroboros.route_choice import box_checked, task_lead
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
     settings, _changed, _keys = apply_runtime_provider_defaults(runtime_settings())
     carried = None if task.get("model") else task_lead(task.get("task_metadata", task.get("metadata")))  # sized from its first plan
+    model = str((carried or task).get("model") or "").strip()
     local_override = carried["use_local"] if carried else task.get("use_local_model")
-    route = _active_main_route(
-        settings, model_override=str((carried or task).get("model") or "").strip(),
-        use_local_override=(
-            bool(local_override) if local_override is not None else None
-        ),
-    )
+    if local_override is None and not model:  # Main's own route: its box is the lane its send takes
+        local_override = box_checked(settings.get("USE_LOCAL_MAIN"))
+    route = _active_main_route(settings, model_override=model,
+                               use_local_override=None if local_override is None else bool(local_override))
     from ouroboros.model_slots import task_model_binding
     role, account = task_model_binding(task)
     route["model_role"] = role
@@ -593,8 +592,8 @@ def resolve_context_fit_route(
     target = route.get("_resolved_target") or {}
     window = route.get("bound_role_window") if target.get("requested_load_window") is not None else None
     if window is None:
-        window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"],
-                                       settings=settings, model=route["model"]))
+        window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings,
+                                       model=route["model"], use_local=bool(route.get("use_local"))))
     return route, with_role_window(evidence, window)
 
 

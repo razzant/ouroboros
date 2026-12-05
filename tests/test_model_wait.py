@@ -319,6 +319,21 @@ def test_a_wait_without_a_confirmed_refusal_proves_no_access_reason(live_wait):
     assert waiting["state"] == "waiting" and (waiting["reason"], waiting["access_reason"]) == ("auth", "")
 
 
+def test_a_wait_on_the_local_runtime_observes_no_subscription_access(live_wait):
+    """A call the local runtime serves has no subscription access to watch, whatever its model text names: its wait
+    names no source, watches no catalog and never continues by itself; the same text on the network is the control."""
+    _root, _transport, client, controller, events, _decide = live_wait
+    for local in (True, False):
+        error = RuntimeError("fixture refusal")
+        error.task_resource_wait_reason = "quota"  # a primary round's classified refusal
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            controller.wait(client, error, {"model": MODEL, "model_role": "main", "use_local": local,
+                                            "model_poll_control": lambda: "cancelled"})
+        waiting = [row for row in events.queue if row["state"] == "waiting"][-1]
+        assert (waiting["source"], waiting["auto_continue"]) == (("", False) if local else ("codex", True)), local
+        assert ("availability_observation" in waiting, "access_reason" in waiting) == (local, not local), local
+
+
 def test_async_cancellation_resolves_only_its_wait_and_keeps_shared_task(live_wait, monkeypatch):
     root, transport, client, controller, events, _decide = live_wait
     transport.results = [_refusal()]

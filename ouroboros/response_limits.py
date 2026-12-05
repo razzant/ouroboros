@@ -156,7 +156,7 @@ def _response_fingerprint(*, provider, model, base_url="", options=None):
     # Never fold a vendor/model OpenRouter id into a direct route.
     from ouroboros.provider_models import parse_model_route
 
-    route = parse_model_route(model)
+    route = parse_model_route(model, use_local=provider == "local")
     if route.valid and route.kind == provider and provider not in {"local", "claudexor"}:
         model = route.model
     elif provider not in {"openrouter", "local", "claudexor"} and model.startswith(provider + "/"):
@@ -527,8 +527,9 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
         owner = response.get("source") in {"owner_ack", "legacy_owner_ceiling"}
         ceiling = {"max_output_tokens": int(response.get("max_output_tokens") or 0) if owner else 0,
                    "source": response.get("source") if owner else "none", "route_fp": response.get("route_fp", "")}
-    window = (int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings, model=model)) if window is None
-              else int(window))
+    window = (int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings, model=model,
+                                    use_local=bool(route.get("use_local", route["provider"] == "local"))))
+              if window is None else int(window))
     evidence = ce.with_role_window(evidence, window)
     reserve = main_output_reserve_tokens(use_local=bool(route.get("use_local")), evidence=evidence)
     if role in {"light", "deep_review"}:

@@ -223,7 +223,8 @@ def has_remote_provider(settings: dict) -> bool:
     from ouroboros.provider_models import parse_claudexor_model, provider_for_model
 
     main = str(settings.get("OUROBOROS_MODEL") or "")
-    if provider_for_model(main) == "claudexor":
+    local = _truthy_setting(settings.get("USE_LOCAL_MAIN"))
+    if provider_for_model(main, use_local=None if local else False) == "claudexor":  # a local Main still names its access
         try:
             parse_claudexor_model(main)
             return True
@@ -295,9 +296,34 @@ def authored_model_slots(document) -> set[str]:
     return {key for key in _ALL_MODEL_SLOT_KEYS if key in document}
 
 
-def provider_slot_proposals(settings: dict) -> dict:
+def subscription_slot_defaults(settings: dict) -> dict:
+    """An unauthored Light and Fallbacks on a subscription Main, new or updated install alike: Light stays
+    blank and follows Main, Fallbacks stay empty (the local runtime when its Fallback box is ticked), so a key
+    added for another purpose never becomes a role's paid route. A saved slot, blank included, keeps its value.
+
+    Main is read on its own lane, as its send resolves it: one that runs local (USE_LOCAL_MAIN) keeps the other
+    proposals.
+    """
+    from ouroboros.model_slots import local_lane_label
+    from ouroboros.provider_models import parse_claudexor_model, parse_model_route
+
+    main = _setting_text(settings, "OUROBOROS_MODEL")
+    route = parse_model_route(main, use_local=_truthy_setting(settings.get("USE_LOCAL_MAIN")))
+    if not route.valid or route.kind != "claudexor":
+        return {}
+    try:
+        parse_claudexor_model(main)
+    except ValueError:
+        return {}
+    fallback = local_lane_label(main, True) if _truthy_setting(settings.get("USE_LOCAL_FALLBACK")) else ""
+    return {"OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": fallback}
+
+
+def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dict:
     """What an UNAUTHORED Main/Light/Fallbacks slot takes, from the configured access.
 
+    On a subscription Main, Light and Fallbacks take ``subscription_slot_defaults`` instead (``by_key_only``: what the
+    access alone proposes, as releases before that rule ran it: ``upgrade_notices.subscription_roles_notice``).
     One exclusive direct provider: its own defaults. Several direct providers or a compatible
     endpoint with no OpenRouter serving, or a local-only install: blank Light (it follows
     Main) and blank Fallbacks (no cross-model chain until chosen) — matching the setup
@@ -316,9 +342,10 @@ def provider_slot_proposals(settings: dict) -> dict:
     def on_connection(value: str) -> str:  # Fallbacks is a chain: each entry on the connection
         return _serialize_model_list([route_on_connection(model, kind, name or "") for model in _parse_model_list(value)])
 
+    subscription = {} if by_key_only else subscription_slot_defaults(settings)
     if provider:  # its connection's own profile: an OpenAI one on Responses proposes that profile
         defaults = direct_provider_defaults(provider, settings, name)
-        return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults}
+        return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults} | subscription
     proposals = {key: on_connection(_setting_text(SETTINGS_DEFAULTS, key)) for key in _ALL_MODEL_SLOT_KEYS}
     local_only = not has_remote_provider(settings) and bool(_setting_text(settings, "LOCAL_MODEL_SOURCE"))
     kinds = configured_kinds(settings)  # the shipped Light and Fallbacks are OpenRouter ids: none serves, they reach no key
@@ -327,7 +354,7 @@ def provider_slot_proposals(settings: dict) -> dict:
         local_main = _truthy_setting(settings.get("USE_LOCAL_MAIN"))
         proposals.update({key: "" for key, flag in _LOCAL_LANE_FLAG_FOR_SLOT.items()
                           if local_main or not _truthy_setting(settings.get(flag))})
-    return proposals
+    return proposals | subscription
 
 
 def _proposal_connection(settings) -> tuple[str, str, str | None]:
@@ -339,7 +366,8 @@ def _proposal_connection(settings) -> tuple[str, str, str | None]:
     provider = _exclusive_direct_remote_provider(settings)
     kind = provider or "openrouter"
     name = proposal_connection(kind, settings)
-    main = parse_model_route(_setting_text(settings, "OUROBOROS_MODEL"))
+    main = parse_model_route(_setting_text(settings, "OUROBOROS_MODEL"),
+                             use_local=None if _truthy_setting(settings.get("USE_LOCAL_MAIN")) else False)
     if name is None and main.valid and main.kind == kind and (kind, main.connection) in configured_connections(settings):
         name = main.connection  # the owner's Main chose the key; its Light and Fallbacks follow it
     return provider, kind, name
@@ -361,10 +389,26 @@ def main_connection_choice(settings: dict, document) -> list[str]:
 
 
 def propose_unauthored_model_slots(settings: dict, authored) -> dict:
-    """``settings`` with every slot outside ``authored`` set to its proposal (in place)."""
+    """Apply the provider proposals in place only to slots outside ``authored`` (saved blanks count)."""
     proposals = provider_slot_proposals(settings)
     settings.update({key: proposals[key] for key in _ALL_MODEL_SLOT_KEYS if key not in authored})
     return settings
+
+
+def local_fallback_only(document, settings: dict) -> dict:
+    """``{Fallbacks: "<Main> (local)"}`` while the owner's choice of the local runtime alone stands: ``document`` holds
+    it (``settings_scales.LOCAL_FALLBACK_ONLY_KEY``) beside its saved blank chain and the Fallback box is ticked in
+    ``settings``; else ``{}``. The blank stays the document's chain, so an older reader reads no chain there, clearing
+    the box brings that blank back (an operator's variable it kept off stays off), and a blank saved without the choice
+    keeps meaning no chain. An absent chain needs no such reading: its proposal follows the box."""
+    from ouroboros.model_slots import local_lane_label
+    from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY
+
+    chain, document = "OUROBOROS_MODEL_FALLBACKS", document or {}
+    if not (_truthy_setting(document.get(LOCAL_FALLBACK_ONLY_KEY)) and chain in document
+            and not _setting_text(document, chain) and _truthy_setting(settings.get("USE_LOCAL_FALLBACK"))):
+        return {}
+    return {chain: local_lane_label(_setting_text(settings, "OUROBOROS_MODEL"), True)}
 
 
 def repropose_unedited_slots(settings: dict, document, written, shown) -> set[str]:

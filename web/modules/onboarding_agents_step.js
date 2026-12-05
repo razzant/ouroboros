@@ -184,6 +184,21 @@ export function onboardingSettingsDraft({
     };
 }
 
+/** Settings' local-only Fallback (`initialState.localFallbackOnly`) reads as Main's local label, which is no saved chain:
+ *  a draft names it untouched in `propose_models` until an edit types, picks, adds or removes a Fallback route (the roles
+ *  editor's `route`). From then on its text is the owner's, that very label included; it is never told by the text. */
+export const keptLocalFallback = (state) => (state.localFallbackOnly === true ? ['OUROBOROS_MODEL_FALLBACKS'] : []);
+
+/** While it is kept, the Fallback shown is what the server reads from the choice (server_runtime.local_fallback_only):
+ *  Main's local label while the Fallback lane runs local (`localOn`), the saved blank once it does not, never a key's
+ *  default. `adopt(patch)` puts a changed one into the shown roles editor. */
+export function followKeptFallback(state, localOn, adopt) {
+    if (state.localFallbackOnly !== true) return;
+    const main = String(state.mainModel || '').trim();
+    const value = main && localOn ? (main.endsWith(' (local)') ? main : `${main} (local)`) : '';
+    if (value !== state.fallbackModel) adopt({ OUROBOROS_MODEL_FALLBACKS: (state.fallbackModel = value) });
+}
+
 export const UNCONFIRMED_COMPLETION_TEXT =
     'Onboarding was not confirmed: the server answered without the completion receipt.';
 

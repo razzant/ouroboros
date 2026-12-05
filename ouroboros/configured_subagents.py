@@ -750,19 +750,17 @@ def _append_legacy_model_rows(
     *,
     include_ids: Optional[set[str]] = None,
 ) -> None:
+    from ouroboros.model_slots import own_lane_text
     from ouroboros.provider_models import model_has_credentials_in_settings
+    from ouroboros.route_choice import box_checked, following_route
 
     # A legacy row is an unpinned stand-in for its model: a row already running that model,
     # in whatever binding (a compiled role row carries its role's pin), covers it.
     seen = {(row.route.kind, row.route.target_id) for row in items}
-    heavy = _legacy_model_target(settings, "HEAVY", "OUROBOROS_MODEL_HEAVY")
-    if str(settings.get("OUROBOROS_MODEL_LIGHT") or "").strip():
-        light = _legacy_model_target(settings, "LIGHT", "OUROBOROS_MODEL_LIGHT")
-    else:  # an empty Light is Main's model on the lane the one rule gives it (its own box under a cloud Main)
-        from ouroboros.model_slots import local_lane_label
-        from ouroboros.route_choice import following_route
-
-        light = local_lane_label(settings.get("OUROBOROS_MODEL"), following_route("light", read=settings.get)[1])
+    heavy = own_lane_text(settings.get("OUROBOROS_MODEL_HEAVY"), box_checked(settings.get("USE_LOCAL_HEAVY")))
+    # An empty Light is Main's model; its lane is the one rule's (its own box under a cloud Main).
+    light = own_lane_text(str(settings.get("OUROBOROS_MODEL_LIGHT") or "").strip() or settings.get("OUROBOROS_MODEL"),
+                          following_route("light", read=settings.get)[1])
     for row_id, recommendation, model, effort in (  # Auto rows: the owner's effort range decides
         ("legacy-heavy", PRIMARY_RECOMMENDATION, heavy, ""),
         ("fast-scout", SCOUT_RECOMMENDATION, light, ""),
@@ -822,16 +820,6 @@ def _append_candidate_rows(
             )
         )
         used_ids.add(row_id)
-
-
-def _legacy_model_target(settings: Mapping[str, Any], slot: str, key: str) -> str:
-    model = str(settings.get(key) or "").strip()
-    local = str(settings.get(f"USE_LOCAL_{slot}") or "").strip().lower()
-    if local not in {"1", "true", "yes", "on"}:
-        return model
-    if not model:
-        return ""
-    return model if model.endswith(" (local)") else f"{model} (local)"
 
 
 def make_configured_subagents(

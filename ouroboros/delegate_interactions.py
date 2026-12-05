@@ -210,12 +210,16 @@ ASYNC_SESSION_CONTINUATION: Dict[str, str] = {
 def _waiting_on_user_payload(ctx: ToolContext, run_id: str, state: str,
                              last_seq: int, pending: List[Dict[str, Any]],
                              source_request: Any = None, source_verification: Any = None,
-                             async_only: bool = False, detail: Any = None) -> str:
+                             async_only: bool = False, detail: Any = None, facts: str = "") -> str:
     """The IMMEDIATE typed return for a run that is waiting on an answer.
 
     ``async_only`` says no question of this WHOLE set holds the run; given the run
     ``detail`` it is judged there (``claudexor_observation.question_attention``),
-    before any preview below can shed the only blocking row.
+    before any preview below can shed the only blocking row. The same ``detail`` gives
+    what its snapshot reports of tool rows and compactions (``observed_activity``,
+    ``facts``: how the read asked): a spilled set's artifact holds it whole, and inline
+    it takes only the room the questions leave (``delegate_progress.fit_activity``), else
+    the address where this read keeps it.
 
     The full question text rides inline when it fits the tool budget; otherwise
     the WHOLE set spills to the task drive (sha256/size receipt — never the
@@ -247,8 +251,22 @@ def _waiting_on_user_payload(ctx: ToolContext, run_id: str, state: str,
     artifact_payload = {key: full[key] for key in (
         "run_id", "pending_interactions", "work_order_source_request", "work_order_verification",
     ) if key in full}
-    return json.dumps(_interactions_payload(ctx, full, "delegate_wait", artifact_payload),
-                      ensure_ascii=False, indent=2)
+    if detail is None:
+        return json.dumps(_interactions_payload(ctx, full, "delegate_wait", artifact_payload),
+                          ensure_ascii=False, indent=2)
+    from ouroboros.delegate_progress import activity_source, compact_activity, fit_activity, observed_activity
+
+    stage = activity_source(ctx, run_id)
+    artifact_payload["observed_activity"] = whole = observed_activity(detail, facts=facts, stage=stage)
+    payload = _interactions_payload(ctx, full, "delegate_wait", artifact_payload)
+    room = tool_result_limit("delegate_wait") - _PAYLOAD_ENVELOPE_HEADROOM
+    spilled = bool((payload.get("interactions_delivery") or {}).get("artifact"))
+    # Whole questions that leave no room for even the counts keep this read's activity at an address (or say why
+    # none): the wake carrying this payload spills whole when that state overflows it.
+    fit_activity(payload, whole, lambda: compact_activity(whole, stage), room,
+                 "in_interactions_artifact" if spilled else "withheld_for_the_questions",
+                 source=None if spilled else activity_source(ctx, run_id, view=True))
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def _interactions_payload(ctx: ToolContext, full: Dict[str, Any], tool_name: str,

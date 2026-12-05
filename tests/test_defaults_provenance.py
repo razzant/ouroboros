@@ -46,10 +46,15 @@ ANTHROPIC = (ANTHROPIC_DIRECT_DEFAULTS["main"], ANTHROPIC_DIRECT_DEFAULTS["light
 OPENAI = (OPENAI_DIRECT_DEFAULTS["main"], OPENAI_DIRECT_DEFAULTS["light"], OPENAI_DIRECT_DEFAULTS["fallback"])
 SHIPPED = tuple(SETTINGS_DEFAULTS[key] for key in SLOTS)
 ROUTER_HELPERS = [model for _row_id, model, _use in OPENROUTER_HELPER_DEFAULTS]  # beside a reachable OpenRouter
+ONLY = "_local_fallback_only"  # the local runtime chosen alone as the fallback, as the document holds it
 
 
 def _write(path, document):
     path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def _saved(path):
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _task_start():
@@ -273,6 +278,107 @@ def test_an_operator_variable_slot_survives_an_unrelated_save_in_this_process_an
     assert response.status_code == 200, response.text
     assert key not in json.loads(install.read_text(encoding="utf-8"))
     assert [_task_start().settings[key] for _task in range(2)] == [runs, runs]
+
+
+@pytest.mark.parametrize("as_shown", [False, True], ids=["box-only", "row-as-shown"])
+def test_the_fallback_box_moves_a_chain_nobody_chose_and_keeps_a_chosen_one(install, monkeypatch, as_shown):
+    """Main on a named engine and Fallbacks never chosen: the ticked box proposes ``<Main> (local)``, and a typed network
+    chain on another computer is still refused. Clearing the box, alone as the Models page posts it or beside that chain
+    as shown, leaves the chain unchosen rather than reading the label as a network id on another computer: no chain while
+    the box is clear, the label once it is ticked again. Remove saves no chain, and that blank stays through both. The
+    local model ticked on the only, new fallback (Settings › Models) keeps the blank on its read token and saves the choice
+    beside it, which names the lane; clearing the box ends the choice, and the blank means no chain again."""
+    main, key = "claudexor@studio::codex=fixture-main", "OUROBOROS_MODEL_FALLBACKS"
+    _write(install, {"OUROBOROS_MODEL": main, "OPENAI_API_KEY": "sk-openai-present-key", "USE_LOCAL_FALLBACK": True})
+    pin_safety_model()
+    client = _settings_client(monkeypatch)
+
+    def save(**changes):
+        response = client.post("/api/settings", json=changes)
+        assert response.status_code == 200, response.text
+        return _saved(install).get(key), _task_start().settings[key]
+
+    shown = client.get("/api/settings").json()[key]
+    assert shown == f"{main} (local)"
+    refused = client.post("/api/settings", json={key: "claudexor@studio::codex=fixture-spare", "USE_LOCAL_FALLBACK": False})
+    assert refused.status_code == 400 and refused.json()["code"] == "remote_route_role_invalid", refused.text
+    assert save(USE_LOCAL_FALLBACK=False, **({key: shown} if as_shown else {})) == (None, "")
+    assert save(USE_LOCAL_FALLBACK=True) == (None, shown)
+    assert save(**{key: "", "USE_LOCAL_FALLBACK": False}) == ("", ""), "Remove"
+    for box in (False, True):
+        assert save(USE_LOCAL_FALLBACK=box) == ("", ""), "a blank saved without the choice is no chain"
+    read = client.get("/api/settings").json()
+    assert read["_meta"]["effects"][ONLY] == "next_call", "its Save says it applies from the next model call"
+    chosen = client.post("/api/settings", json={ONLY: True, "if_unchanged": {key: read["_meta"]["tokens"][key]}})
+    assert chosen.status_code == 200, chosen.text
+    assert (_saved(install).get(key), _saved(install).get(ONLY), _task_start().settings[key]) == ("", True, shown)
+    assert save(USE_LOCAL_FALLBACK=False) == ("", "") and ONLY not in _saved(install)
+
+
+def test_a_local_only_fallback_cleared_again_keeps_an_operators_chain_off(install, monkeypatch):
+    """A saved blank keeps off the paid chain an operator's variable names. The local model ticked on the only, new
+    fallback (Settings › Models) keeps that blank beside the choice that names the lane; clearing the box ends the
+    choice, so the next start runs no chain."""
+    main, key = "claudexor::codex=fixture-main", "OUROBOROS_MODEL_FALLBACKS"
+    _write(install, {"OUROBOROS_MODEL": main, "OPENAI_API_KEY": "sk-openai-present-key", key: ""})
+    pin_safety_model()
+    client = _settings_client(monkeypatch)
+
+    def start():  # the server's, with the operator's variable as its shell sets it
+        monkeypatch.setenv(key, "openai::operator-reserve")
+        return _task_start().settings[key]
+
+    assert start() == ""
+    token = client.get("/api/settings").json()["_meta"]["tokens"][key]
+    ticked = client.post("/api/settings", json={"USE_LOCAL_FALLBACK": True, ONLY: True, "if_unchanged": {key: token}})
+    assert ticked.status_code == 200, ticked.text
+    assert (_saved(install)[key], _saved(install)[ONLY], start()) == ("", True, f"{main} (local)")
+    cleared = client.post("/api/settings", json={"USE_LOCAL_FALLBACK": False})
+    assert cleared.status_code == 200, cleared.text
+    assert (_saved(install)[key], ONLY in _saved(install), start()) == ("", False, "")
+
+
+@pytest.mark.parametrize("found, off, on", [
+    ({"OUROBOROS_MODEL_FALLBACKS": ""}, "", "claudexor::codex=fixture-main (local)"),
+    ({}, "openai::fixture-reserve", "openai::fixture-reserve"),
+], ids=["saved-blank", "never-saved"])
+def test_a_local_only_fallback_keeps_the_chain_it_found_through_a_cold_start(install, monkeypatch, found, off, on):
+    """The local model ticked on the only, new fallback, the app started again with the operator's usual
+    variables, the box cleared, started again. The chain found stays the owner's or the administrator's through all of
+    it: a saved blank keeps the operator's paid chain off on every start, the lane named beside it from the choice only
+    while the box stays ticked; a chain never saved keeps the operator's variable, and no choice is stored for it."""
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
+
+    main, key = "claudexor::codex=fixture-main", "OUROBOROS_MODEL_FALLBACKS"
+    _write(install, {"OUROBOROS_MODEL": main, "OPENAI_API_KEY": "sk-openai-present-key", **found})
+    pin_safety_model()
+
+    def launch():  # a new process from the operator's shell: its variable set, nothing an earlier one projected
+        for name in (PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(key, "openai::fixture-reserve")
+        return _settings_client(monkeypatch)
+
+    def state():
+        document = _saved(install)
+        return document.get(key, "absent"), document.get(ONLY), _task_start().settings[key]
+
+    chain = found.get(key, "absent")
+    client = launch()
+    assert state() == (chain, None, off)
+    tokens = client.get("/api/settings").json()["_meta"]["tokens"]
+    ticked = client.post("/api/settings", json={"USE_LOCAL_FALLBACK": True, ONLY: True,
+                                                "if_unchanged": {k: tokens[k] for k in (key, "USE_LOCAL_FALLBACK")}})
+    assert ticked.status_code == 200, ticked.text
+    choice = True if found else None
+    assert state() == (chain, choice, on)
+    client = launch()
+    assert state() == (chain, choice, on), "the start keeps the chain the choice stood beside"
+    cleared = client.post("/api/settings", json={"USE_LOCAL_FALLBACK": False})
+    assert cleared.status_code == 200, cleared.text
+    assert state() == (chain, None, off)
+    launch()
+    assert state() == (chain, None, off), "no paid chain the owner did not choose comes on"
 
 
 def test_an_owner_endpoint_write_does_not_materialize_unauthored_slots_or_the_factory_catalog(install, monkeypatch):
@@ -687,16 +793,24 @@ def test_the_wizard_proposes_no_router_ids_for_several_direct_providers():
     assert defaults["direct-multi"]["main"] == "" and not any(defaults["direct-multi"].values())
 
 
-def test_the_colab_document_proposes_for_unauthored_slots_and_keeps_saved_blanks():
-    from ouroboros.colab_bootstrap import build_colab_settings
+def test_the_colab_document_proposes_for_unauthored_slots_and_keeps_saved_blanks(install):
+    """An OpenAI-only Colab runs OpenAI's ids in the roles nobody chose, and a saved blank Light stays blank. The
+    document saves the Main it proposes and the first launch's factory catalog; an unset Light and Fallbacks stay
+    unsaved, so the server's read of the written Drive file (as the quickstart publishes it) proposes them."""
+    from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
 
     settings = build_colab_settings({"OPENAI_API_KEY": "k"}, drive_document_present=False)
-    assert tuple(settings[key] for key in SLOTS) == OPENAI
     assert [row["subagent_id"] for row in _items(settings) if not row.get("review_eligible")] == [
         "primary-builder", "fast-scout"]
     assert _pool_targets(settings) == [OPENAI[0]]
+    write_colab_settings(install.parent, settings)
+    saved = _saved(install)
+    assert saved[SLOTS[0]] == OPENAI[0] and set(SLOTS[1:]).isdisjoint(saved)
+    assert _slots(_task_start()) == OPENAI
     kept = build_colab_settings({"OPENAI_API_KEY": "k"}, existing={"OUROBOROS_MODEL_LIGHT": ""})
-    assert kept["OUROBOROS_MODEL_LIGHT"] == ""
+    write_colab_settings(install.parent, kept)
+    assert _saved(install)["OUROBOROS_MODEL_LIGHT"] == ""
+    assert _task_start().settings["OUROBOROS_MODEL_LIGHT"] == ""
 
 
 # --- continuation: the contract gaps the first candidate left open -------------------------
@@ -919,7 +1033,7 @@ LOCAL_ALL = {"LOCAL_MODEL_SOURCE": "/models/m.gguf", "USE_LOCAL_MAIN": True, "US
 
 
 def test_a_local_only_setup_proposes_blank_light_and_fallbacks_at_boot_wizard_and_colab(install, monkeypatch):
-    from ouroboros.colab_bootstrap import build_colab_settings
+    from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
     from ouroboros.settings_setup_contract import build_setup_bootstrap, derive_provider_profile
 
     _write(install, LOCAL_ALL)
@@ -929,7 +1043,9 @@ def test_a_local_only_setup_proposes_blank_light_and_fallbacks_at_boot_wizard_an
     colab = build_colab_settings({}, existing=dict(LOCAL_ALL))
     assert boot == (SETTINGS_DEFAULTS["OUROBOROS_MODEL"], "", "")
     assert (wizard["main"], wizard["light"], wizard["fallback"]) == boot
-    assert tuple(colab[key] for key in SLOTS) == boot
+    write_colab_settings(install.parent, colab)  # Light and Fallbacks stay unsaved; the server's read proposes them
+    assert set(SLOTS[1:]).isdisjoint(_saved(install))
+    assert _slots(_task_start()) == boot
     # A saved choice stays; a router key makes the shipped Light reachable again (mixed setup).
     _write(install, {**LOCAL_ALL, "OUROBOROS_MODEL_LIGHT": "my-light (local)"})
     assert _task_start().settings["OUROBOROS_MODEL_LIGHT"] == "my-light (local)"
