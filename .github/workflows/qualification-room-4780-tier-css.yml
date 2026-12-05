@@ -1,0 +1,322 @@
+# One-off verification for #4780 / PR #4871 only; never part of the product PR (artifact of task ef86f3e32a73e8b9).
+# It tests one hypothesis about the WebKit Fast press that wrote nothing: in a Model sheet at its height cap, the tier
+# strip's explanation box grows when the pointer previews Fast, so the track moves under the pointer between the
+# press's hit test and its release. The candidate fix is one CSS token (`.model-tier-sizer { display: contents }`).
+#   - origin: one identical short probe of the Main chat's first Fast press on BASE_SHA and on the product tree
+#     (the consumer's click timing; geometry at the pointer's arrival before any preview, at each pointer event of
+#     the real click, after; the real click and its POST);
+#   - fix: the same probe, the unchanged consumer case in both engines and the nearest room/card tier path in both
+#     engines, on the product tree plus the CSS patch;
+#   - control: the patch reverted in the same tree, its bytes proved equal to the product's, the WebKit probe again.
+# No product suite, size lane or Node step runs here. Every case runs sequentially on one runner.
+# HEAD must be the product commit (tree PRODUCT_TREE) plus one commit that adds exactly WORKFLOW_FILE, PROBE_FILE and
+# PATCH_FILE with the pinned SHA-256 values below.
+name: Room model 4780 tier CSS hypothesis
+on:
+  push:
+    branches: ['verify/room-model-4780-tier-css']
+permissions:
+  contents: read
+env:
+  PRODUCT_TREE: '00be50158944f904f7361b4277e80f3b25fcff97'
+  BASE_SHA: 'e7b55849b97ed2523501c6fe0bfbe36dd304f3b3'
+  STYLE_BLOB: 'db6b16a1bb01e5c1094f1b97e3a2d8f2dff83653'      # web/style.css in BASE_SHA and in the product tree
+  FIX_STYLE_BLOB: '9968a5b03338a9d867ba9d5c16715f6b7a5a5a11'  # web/style.css with PATCH_FILE applied
+  WORKFLOW_FILE: .github/workflows/qualification-room-4780-tier-css.yml
+  PROBE_FILE: .github/qa-4780-tier/test_qa4780_tier_probe_browser.py
+  PROBE_SHA256: 'c3e0027c0453e6d35652b9ed56f4c19cb616911a9b422bd4a61e164d6b0e0e12'
+  PATCH_FILE: .github/qa-4780-tier/fix-hypothesis.patch
+  PATCH_SHA256: 'b4ab34e0ffeb2238030156d86e0e6a79ecf6aaf0961aaadfb6aeb03a712e162f'
+defaults:
+  run:
+    shell: bash
+jobs:
+  tier-css:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: HEAD is the product tree plus this recipe's three files
+        run: |
+          set -euo pipefail
+          [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 2 ] || { echo "::error::HEAD must have one parent"; exit 1; }
+          changed="$(git diff --no-renames --name-status HEAD^ HEAD | sort)"
+          expected="$(printf 'A\t%s\nA\t%s\nA\t%s\n' "$WORKFLOW_FILE" "$PROBE_FILE" "$PATCH_FILE" | sort)"
+          [ "$changed" = "$expected" ] || { echo "::error::HEAD must add the recipe's three files only"; printf '%s\n' "$changed"; exit 1; }
+          [ "$(git rev-parse 'HEAD^^{tree}')" = "$PRODUCT_TREE" ] || { echo "::error::HEAD^ is not PRODUCT_TREE"; exit 1; }
+          git merge-base --is-ancestor "$BASE_SHA" HEAD^ || { echo "::error::BASE_SHA is not an ancestor of HEAD^"; exit 1; }
+          echo "$PROBE_SHA256  $PROBE_FILE" | sha256sum -c -
+          echo "$PATCH_SHA256  $PATCH_FILE" | sha256sum -c -
+          [ "$(git rev-parse "HEAD^:web/style.css")" = "$STYLE_BLOB" ] || { echo "::error::product style.css is not STYLE_BLOB"; exit 1; }
+          [ "$(git rev-parse "$BASE_SHA:web/style.css")" = "$STYLE_BLOB" ] || { echo "::error::base style.css is not STYLE_BLOB"; exit 1; }
+          printf 'product tree %s (commit %s)\nbase %s\nprobe %s\npatch %s\n' "$PRODUCT_TREE" "$(git rev-parse HEAD^)" \
+            "$BASE_SHA" "$PROBE_SHA256" "$PATCH_SHA256" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      # The pinned Playwright's own hit check, read from the driver this job runs (the diagnosis read 1.58.0 locally).
+      - name: The Playwright this job runs and its hit-target check
+        id: playwright
+        if: ${{ steps.python.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/qa4780/proof/playwright"
+          mkdir -p "$out"
+          python - "$out/hit-target.txt" <<'PY'
+          import importlib.metadata, pathlib, sys
+          import playwright
+          lines = [f"playwright {importlib.metadata.version('playwright')}"]
+          root = pathlib.Path(playwright.__file__).parent / "driver" / "package" / "lib"
+          keys = ("_mouseHitTargetInterceptorEvents = ", "_setupHitTargetInterceptors() {",
+                  "setupHitTargetInterceptor(node, action, hitPoint, blockAllEvents) {", "expectHitTarget(hitPoint, targetElement) {")
+          for path in sorted(root.rglob("injectedScriptSource.js")):
+              text = path.read_text(encoding="utf-8", errors="replace").replace("\\n", "\n").replace('\\"', '"')
+              for key in keys:
+                  at = text.find(key)
+                  lines += [f"--- {path.relative_to(root)} {key!r} @{at}", text[at:at + 1800] if at >= 0 else "(not found)"]
+          pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(lines[0])
+          PY
+          head -1 "$out/hit-target.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install locked browser toolchain
+        id: browsers
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 70
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      # As ui-browser.yml "Let Chromium's sandbox start on this runner".
+      - name: Let Chromium's sandbox start on this runner
+        id: chromium_sandbox
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      # Three plain clones (no linked worktrees), each on its own local branch; the probe is an untracked test file
+      # there, which the browser fixture copies with the tree's other bytes (tests/candidate_checkout.py).
+      - name: The base, product and fix trees
+        id: trees
+        if: ${{ !cancelled() && steps.chromium_sandbox.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          trees="$RUNNER_TEMP/qa4780-trees"
+          product="$(git rev-parse HEAD^)"
+          mkdir -p "$trees"
+          for leg in base product fix; do git clone -q --no-local --no-hardlinks "$GITHUB_WORKSPACE" "$trees/$leg"; done
+          git -C "$trees/base" checkout -q -b qa4780/base "$BASE_SHA"
+          git -C "$trees/product" checkout -q -b qa4780/product "$product"
+          git -C "$trees/fix" checkout -q -b qa4780/fix "$product"
+          git -C "$trees/fix" apply --check "$GITHUB_WORKSPACE/$PATCH_FILE"
+          git -C "$trees/fix" apply "$GITHUB_WORKSPACE/$PATCH_FILE"
+          [ "$(git -C "$trees/fix" diff --name-only)" = "web/style.css" ] || { echo "::error::the patch changed more than web/style.css"; exit 1; }
+          [ "$(git -C "$trees/fix" hash-object web/style.css)" = "$FIX_STYLE_BLOB" ] || { echo "::error::fix style.css is not FIX_STYLE_BLOB"; exit 1; }
+          for leg in base product; do
+            [ -z "$(git -C "$trees/$leg" status --porcelain)" ] || { echo "::error::$leg tree is not clean"; exit 1; }
+          done
+          [ "$(git -C "$trees/product" rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE" ] || { echo "::error::product tree"; exit 1; }
+          [ "$(git -C "$trees/base" rev-parse HEAD)" = "$BASE_SHA" ] || { echo "::error::base commit"; exit 1; }
+          for leg in base product fix; do
+            cp "$GITHUB_WORKSPACE/$PROBE_FILE" "$trees/$leg/tests/test_qa4780_tier_probe_browser.py"
+            printf '%s: HEAD %s, tree %s, style.css %s, status %s\n' "$leg" "$(git -C "$trees/$leg" rev-parse HEAD)" \
+              "$(git -C "$trees/$leg" rev-parse 'HEAD^{tree}')" "$(git -C "$trees/$leg" hash-object web/style.css)" \
+              "$(git -C "$trees/$leg" status --porcelain | tr '\n' ';')" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Origin probes, the fix's cases and the control, sequentially
+        id: legs
+        if: ${{ !cancelled() && steps.trees.outcome == 'success' }}
+        timeout-minutes: 75
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -uo pipefail
+          trees="$RUNNER_TEMP/qa4780-trees"
+          out="$RUNNER_TEMP/qa4780"
+          mkdir -p "$out/private"
+          : > "$out/private/exits.txt"
+          leg() {  # tree label node...
+            local tree="$1" label="$2"; shift 2
+            printf '%s\n' "$@" > "$out/private/$label.nodes"
+            ( cd "$trees/$tree" && OUROBOROS_UI_EVIDENCE_DIR="$out/frames/$label" \
+                python -I -S scripts/safe_test.py --timeout 1800 --evidence-dir "$out/raw/$label" \
+                -- python -m pytest -vv -o addopts="" -m ui_browser --timeout=840 "$@" \
+                --junitxml="$out/private/$label.xml" --ci-evidence-dir="$out/proof/$label" )
+            local code=$?
+            echo "$label $code" >> "$out/private/exits.txt"
+            echo "$label: exit $code" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          probe='tests/test_qa4780_tier_probe_browser.py::test_qa4780_main_chat_first_fast_press'
+          consumer='tests/test_model_sheet_browser.py::test_the_main_chat_a_finger_and_the_keyboard'
+          card='tests/test_model_sheet_browser.py::test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_control'
+          leg product product-probe "$probe[webkit]" "$probe[chromium]"
+          leg base base-probe "$probe[webkit]" "$probe[chromium]"
+          leg fix fix-probe "$probe[webkit]" "$probe[chromium]"
+          leg fix fix-consumer "$consumer[chromium]" "$consumer[webkit]"
+          leg fix fix-card "$card[chromium]" "$card[webkit]"
+          # The control: the same tree without the patch, byte for byte the product's, then the WebKit probe again.
+          git -C "$trees/fix" apply -R "$GITHUB_WORKSPACE/$PATCH_FILE"
+          if [ "$(git -C "$trees/fix" hash-object web/style.css)" = "$STYLE_BLOB" ] \
+              && [ -z "$(git -C "$trees/fix" status --porcelain --untracked-files=no)" ] \
+              && [ "$(git -C "$trees/fix" rev-parse 'HEAD^{tree}')" = "$PRODUCT_TREE" ]; then
+            echo ok > "$out/private/control-bytes.txt"
+            leg fix control-probe "$probe[webkit]"
+          else
+            echo mismatch > "$out/private/control-bytes.txt"
+            echo "::error::the reverted tree is not the product's bytes; the control did not run"
+          fi
+      - name: Judge the hypothesis and the fix's cases
+        if: ${{ !cancelled() && steps.trees.outcome == 'success' }}
+        env:
+          OUT: ${{ runner.temp }}/qa4780
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, xml.etree.ElementTree as ET
+          out = pathlib.Path(os.environ["OUT"])
+          labels = ("product-probe", "base-probe", "fix-probe", "fix-consumer", "fix-card", "control-probe")
+          outcomes, problems = {}, []
+          for label in labels:
+              nodes_file = out / "private" / f"{label}.nodes"
+              if not nodes_file.exists():
+                  problems.append(f"{label}: not run")
+                  continue
+              wanted = {line.split("::", 1)[1] for line in nodes_file.read_text().split() if line}
+              junit = out / "private" / f"{label}.xml"
+              try:
+                  cases = ET.parse(junit).getroot().findall(".//testcase") if junit.exists() else []
+              except ET.ParseError as exc:  # a run cut off mid-write: its cases count as not run
+                  cases = []
+                  problems.append(f"{label}: unreadable JUnit ({exc})")
+              seen = [case.get("name") for case in cases]
+              if sorted(seen) != sorted(wanted):
+                  problems.append(f"{label}: ran {sorted(seen)} instead of {sorted(wanted)}")
+              for case in cases:
+                  outcomes[(label, case.get("name"))] = next(
+                      (kind for kind in ("failure", "error", "skipped") if case.find(kind) is not None), "passed")
+
+          def probe(label, engine):
+              path = out / "frames" / label / f"tier-probe-{engine}.json"
+              if not path.exists():
+                  return None
+              report = json.loads(path.read_text(encoding="utf-8"))
+              rest, after, events = report.get("rest") or {}, report.get("after") or {}, report.get("events") or []
+              ty = lambda g: (g or {}).get("track", [None, None])[1] if (g or {}).get("track") else None
+              bh = lambda g: (g or {}).get("meansbox", [None] * 4)[3] if (g or {}).get("meansbox") else None
+              def first(kind, inside):
+                  return next((e for e in events if e.get("type") == kind
+                               and (not inside or "model-tier" in (e.get("target") or ""))), None)
+              # Hover is the probe's own: the first record after the pointer's arrival in the strip.
+              hover, down, up, click = report.get("hover"), first("pointerdown", False), first("pointerup", False), first("click", False)
+              # The press's pointerover on the track, read before the strip's listener: the layout its hit test saw.
+              press_over = next((e for e in events if e.get("type") == "pointerover"
+                                 and "model-tier-track" in (e.get("target") or "")), None)
+              copies = (rest.get("sizer") or {}).get("copies") or []
+              return {
+                  "playwright": report.get("playwright"), "browser": report.get("browser"),
+                  "at_cap": rest.get("atCap"), "sheet": rest.get("sheet"), "max_height": rest.get("maxHeight"),
+                  "list": rest.get("list"), "sizer_display": (rest.get("sizer") or {}).get("display"),
+                  "sizer_h": ((rest.get("sizer") or {}).get("box") or [None] * 4)[3], "copies": copies,
+                  "tallest_copy_h": max((copy["box"][3] for copy in copies if copy.get("box")), default=None),
+                  "rest": {"track_y": ty(rest), "box_h": bh(rest), "text": rest.get("text")},
+                  "hover": {"track_y": ty(hover), "box_h": bh(hover), "text": (hover or {}).get("text")},
+                  "press_over": {"hit": (press_over or {}).get("hit"), "track_y": ty(press_over), "box_h": bh(press_over)},
+                  "down": {"target": (down or {}).get("target"), "hit": (down or {}).get("hit"), "track_y": ty(down), "box_h": bh(down)},
+                  "up": {"target": (up or {}).get("target"), "hit": (up or {}).get("hit"), "track_y": ty(up), "box_h": bh(up)},
+                  "click_target": (click or {}).get("target"),
+                  "after": {"track_y": ty(after), "box_h": bh(after), "text": after.get("text")},
+                  "chosen": report.get("chosen"), "answer": report.get("answer"),
+                  "posts": sum(1 for post in report.get("posts") or [] if post.get("method") == "POST"),
+                  "events": [(e.get("type"), e.get("target"), e.get("hit"), ty(e), bh(e), e.get("read_ms")) for e in events],
+              }
+
+          probes = {f"{label}[{engine}]": probe(label, engine) for label in ("product-probe", "base-probe", "fix-probe", "control-probe")
+                    for engine in ("webkit", "chromium")}
+          name = "test_qa4780_main_chat_first_fast_press[{}]"
+          webkit = name.format("webkit")
+
+          def grew(p):
+              # Whether Fast's preview grew the explanation box; None, never False, while either box is unread.
+              if not p or None in (p["rest"]["box_h"], p["hover"]["box_h"]):
+                  return None
+              return p["hover"]["box_h"] - p["rest"]["box_h"] > 0.5
+
+          def unread(key, p):
+              # What a probe did not read is a gap: it decides nothing, either way.
+              if not p:
+                  return [f"{key}: no probe record"]
+              return [f"{key}: {phase} geometry not read" for phase in ("rest", "hover", "down", "up", "after")
+                      if None in (p[phase]["track_y"], p[phase]["box_h"])]
+
+          split = lambda p: bool(p) and "model-tier-track" in (p["down"]["target"] or "") and 'data-tier="fast"' in (p["up"]["target"] or "") \
+              and "model-tier-track" in (p["click_target"] or "")
+          product, fixed, control = probes["product-probe[webkit]"], probes["fix-probe[webkit]"], probes["control-probe[webkit]"]
+          webkit_probes = (("product-probe", product), ("base-probe", probes["base-probe[webkit]"]), ("fix-probe", fixed), ("control-probe", control))
+          gaps = [f"{label} {webkit}: {outcomes.get((label, webkit), 'not run')}" for label, _ in webkit_probes
+                  if outcomes.get((label, webkit)) not in ("passed", "failure")]
+          gaps += [gap for label, p in webkit_probes for gap in unread(f"{label}[webkit]", p)]
+          reproduced = outcomes.get(("product-probe", webkit)) == "failure" and split(product)
+          # The fix's WebKit probe decides only when it ran to its end and read every phase. Then a click that sent no
+          # POST, or a box that still grows, refutes; a POST with a box that held is the fix's part of support. An
+          # error, a skip, a missing run or an unread phase decides nothing.
+          fix_outcome = outcomes.get(("fix-probe", webkit))
+          fix_decides = fix_outcome in ("passed", "failure") and not unread("fix-probe[webkit]", fixed)
+          fix_refutes = fix_decides and (fixed["posts"] == 0 or grew(fixed) is True)
+          fix_ok = fix_decides and fix_outcome == "passed" and fixed["posts"] > 0 and grew(fixed) is False
+          control_ok = (out / "private" / "control-bytes.txt").read_text().strip() == "ok" if (out / "private" / "control-bytes.txt").exists() else False
+          returned = outcomes.get(("control-probe", webkit)) == "failure" and split(control)
+          verdict = ("refuted" if fix_refutes
+                     else "supported" if reproduced and grew(product) is True and fix_ok and control_ok and returned
+                     else "inconclusive")
+          required = [("fix-probe", name.format("webkit")), ("fix-probe", name.format("chromium")),
+                      *[("fix-consumer", f"test_the_main_chat_a_finger_and_the_keyboard[{e}]") for e in ("chromium", "webkit")],
+                      *[("fix-card", f"test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_control[{e}]") for e in ("chromium", "webkit")]]
+          problems += [f"{label} {node}: {outcomes.get((label, node), 'missing')}" for label, node in required if outcomes.get((label, node)) != "passed"]
+          if not control_ok:
+              problems.append("control bytes did not equal the product's (or the control never ran)")
+          result = {"verdict": verdict, "reproduced_on_product_webkit": reproduced, "box_grew_on_product_webkit": grew(product),
+                    "box_grew_on_base_webkit": grew(probes["base-probe[webkit]"]), "fix_webkit_decides": fix_decides,
+                    "fix_webkit_ok": fix_ok, "fix_webkit_refutes": fix_refutes,
+                    "control_bytes_ok": control_ok, "failure_returned_in_control": returned, "gaps": gaps,
+                    "outcomes": {f"{label} {node}": value for (label, node), value in sorted(outcomes.items())},
+                    "probes": probes, "problems": problems}
+          (out / "proof").mkdir(parents=True, exist_ok=True)
+          (out / "proof" / "verdict.json").write_text(json.dumps(result, indent=1, default=str), encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"\n### Hypothesis: {verdict}\n\n| case | outcome |\n| --- | --- |\n")
+              for key, value in result["outcomes"].items():
+                  summary.write(f"| {key} | {value} |\n")
+              summary.write("\n| probe | at cap | box rest→hover (px) | track y rest→hover→press over→down→up | down / up / click targets | POST |\n"
+                            "| --- | --- | --- | --- | --- | --- |\n")
+              for key, p in probes.items():
+                  if p:
+                      summary.write(f"| {key} | {p['at_cap']} | {p['rest']['box_h']}→{p['hover']['box_h']} | "
+                                    f"{p['rest']['track_y']}→{p['hover']['track_y']}→{p['press_over']['track_y']}→{p['down']['track_y']}→{p['up']['track_y']} | "
+                                    f"{p['down']['target']} / {p['up']['target']} / {p['click_target']} | {p['posts']} |\n")
+              summary.write("\n" + ("Gaps, deciding nothing either way: " + "; ".join(gaps) if gaps else "No gaps in the WebKit probes.") + "\n")
+              summary.write("\n" + ("Problems: " + "; ".join(problems) if problems else "The fix's required cases passed.") + "\n")
+          print(json.dumps({key: result[key] for key in result if key not in ("probes",)}, indent=1, default=str))
+          raise SystemExit(1 if problems else 0)
+          PY
+      - name: Export declared diagnostics only
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: >-
+          python -m ouroboros.test_evidence export-diagnostics
+          "${{ runner.temp }}/qa4780/raw"
+          "${{ runner.temp }}/qa4780/diagnostics"
+      - name: Upload the verdict, the probes' records and frames
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: room-model-4780-tier-css-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qa4780/proof/
+            ${{ runner.temp }}/qa4780/frames/
+            ${{ runner.temp }}/qa4780/diagnostics/
+          retention-days: 30
+          if-no-files-found: error
